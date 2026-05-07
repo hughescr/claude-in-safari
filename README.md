@@ -93,6 +93,18 @@ Manual fallback (no UI required):
 claude mcp add claude-in-safari "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
 ```
 
+The merged entry has three installer-owned keys: `type: "stdio"`
+(transport discriminator required by Claude Code), `command`
+(absolute path to this build's binary), and `args` (always empty for
+v1). Other keys you set on the entry — `env`, `cwd`, `timeout`, etc. —
+are preserved on every re-merge.
+
+The Status tab's "Claude installs" list shows whether the entry is
+already present and points at the running binary. If the .app moves
+(e.g. dev build → /Applications copy), the row badges as "Path
+mismatch" and clicking the now-relabelled "Update path…" button
+re-runs the merge so `command` updates to the new location.
+
 After registering, restart any running Claude Code session — the new
 tools appear under the `mcp__claude-in-safari__*` prefix.
 

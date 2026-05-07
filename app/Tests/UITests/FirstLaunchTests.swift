@@ -26,6 +26,10 @@ final class FirstLaunchTests: XCTestCase {
         let our = try XCTUnwrap(mcpServers["claude-in-safari"] as? [String: Any])
         XCTAssertEqual(our["command"] as? String, entry.command)
         XCTAssertEqual(our["args"] as? [String], [])
+        // `type: "stdio"` is required by Claude Code as the transport
+        // discriminator for stdio-based MCP servers; the installer
+        // owns this field on every merge.
+        XCTAssertEqual(our["type"] as? String, "stdio")
     }
 
     func testMergeIntoConfigWithoutMcpServersAddsKey() throws {
@@ -144,6 +148,253 @@ final class FirstLaunchTests: XCTestCase {
                 return
             }
         }
+    }
+
+    // MARK: - type: "stdio" handling
+
+    /// Pre-existing entries written by older builds (or by a manual
+    /// `claude mcp add` invocation that didn't set `type`) lack the
+    /// transport discriminator. A re-merge must add it without
+    /// disturbing user-customized keys.
+    func testMergeAddsTypeStdioToLegacyEntryMissingType() throws {
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "command": "/old/path",
+                    "args": [],
+                    "env": ["DEBUG": "true"],
+                ],
+            ],
+        ]
+        let merged = try FirstLaunchManager.merged(existing: existing, entry: entry)
+        let mcp = try XCTUnwrap(merged["mcpServers"] as? [String: Any])
+        let our = try XCTUnwrap(mcp["claude-in-safari"] as? [String: Any])
+        XCTAssertEqual(our["type"] as? String, "stdio")
+        XCTAssertEqual(our["command"] as? String, entry.command)
+        // User-customized env survives.
+        let env = try XCTUnwrap(our["env"] as? [String: String])
+        XCTAssertEqual(env["DEBUG"], "true")
+    }
+
+    /// `type` joins `command`/`args` as installer-owned. If a user (or
+    /// migration) somehow stored a different transport, we replace it
+    /// — only "stdio" is correct for our binary.
+    func testMergeOverwritesNonStdioType() throws {
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "type": "sse",       // wrong — this is a stdio server
+                    "command": "/old/path",
+                    "args": [],
+                ],
+            ],
+        ]
+        let merged = try FirstLaunchManager.merged(existing: existing, entry: entry)
+        let our = try XCTUnwrap(
+            (merged["mcpServers"] as? [String: Any])?["claude-in-safari"] as? [String: Any]
+        )
+        XCTAssertEqual(our["type"] as? String, "stdio")
+    }
+
+    /// An entry that already says `type: "stdio"` should remain
+    /// `type: "stdio"` after re-merge — the installer owning a key is
+    /// idempotent, not destructive.
+    func testMergePreservesExistingStdioType() throws {
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "type": "stdio",
+                    "command": "/old/path",
+                    "args": [],
+                ],
+            ],
+        ]
+        let merged = try FirstLaunchManager.merged(existing: existing, entry: entry)
+        let our = try XCTUnwrap(
+            (merged["mcpServers"] as? [String: Any])?["claude-in-safari"] as? [String: Any]
+        )
+        XCTAssertEqual(our["type"] as? String, "stdio")
+    }
+
+    // MARK: - registrationStatus() pure helper
+
+    private let currentExePath =
+        "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+
+    func testRegistrationStatusNilExistingReturnsNotInstalled() {
+        let status = FirstLaunchManager.registrationStatus(
+            in: nil,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusNonObjectRootReturnsNotInstalled() {
+        // Top-level isn't a JSON object (array of strings).
+        let status = FirstLaunchManager.registrationStatus(
+            in: ["this", "is", "an", "array"] as [Any],
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusNoMcpServersKeyReturnsNotInstalled() {
+        let existing: [String: Any] = ["someOtherKey": "value"]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusMcpServersNotObjectReturnsNotInstalled() {
+        // mcpServers exists but isn't a dict — buggy/manually-edited config.
+        let existing: [String: Any] = ["mcpServers": "garbage"]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusNoMatchingServerReturnsNotInstalled() {
+        // mcpServers exists with other servers but no claude-in-safari.
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "another-server": ["command": "/usr/local/bin/other", "args": []],
+            ],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusEntryIsBareStringReturnsNotInstalled() {
+        // Malformed entry (bare string instead of an object). The merge
+        // path treats this as something to clobber; detection should
+        // report not-installed so the UI prompts.
+        let existing: [String: Any] = [
+            "mcpServers": ["claude-in-safari": "not-an-object"],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusCommandMissingReturnsNotInstalled() {
+        // Entry exists as an object but lacks `command`.
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": ["args": []] as [String: Any],
+            ],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusCommandNonStringReturnsNotInstalled() {
+        // Entry exists with `command` but it's not a string (e.g. number).
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "command": 42,
+                    "args": [],
+                ] as [String: Any],
+            ],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    func testRegistrationStatusMatchingPathReturnsAlreadyInstalledHere() {
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "type": "stdio",
+                    "command": currentExePath,
+                    "args": [],
+                ],
+            ],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .alreadyInstalledHere)
+    }
+
+    func testRegistrationStatusMismatchedPathReturnsInstalledElsewhere() {
+        let oldPath = "/Users/dev/Build/Debug/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "type": "stdio",
+                    "command": oldPath,
+                    "args": [],
+                ],
+            ],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "claude-in-safari",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .installedElsewhere(commandPath: oldPath))
+    }
+
+    func testRegistrationStatusServerNameLookupIsExact() {
+        // Asking about a different server name (e.g. another MCP
+        // server on the same user's machine) must not be confused
+        // with our own.
+        let existing: [String: Any] = [
+            "mcpServers": [
+                "claude-in-safari": [
+                    "type": "stdio",
+                    "command": currentExePath,
+                    "args": [],
+                ],
+            ],
+        ]
+        let status = FirstLaunchManager.registrationStatus(
+            in: existing,
+            serverName: "some-other-server",
+            currentExePath: currentExePath
+        )
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    /// A registration written by the very same merge code we just
+    /// updated must round-trip back through detection as
+    /// `.alreadyInstalledHere`. This is the behavioural contract that
+    /// matters most for the UI: re-launching the app must surface
+    /// "already installed" without a re-prompt.
+    func testRegistrationStatusRoundTripsWithMergedOutput() throws {
+        let merged = try FirstLaunchManager.merged(existing: nil, entry: entry)
+        let status = FirstLaunchManager.registrationStatus(
+            in: merged,
+            serverName: entry.name,
+            currentExePath: entry.command
+        )
+        XCTAssertEqual(status, .alreadyInstalledHere)
     }
 
     // MARK: - JSON round-trip

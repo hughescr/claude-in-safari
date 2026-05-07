@@ -116,26 +116,65 @@ struct StatusView: View {
             Text("Claude installs")
                 .font(.headline)
             ForEach(state.claudeInstalls) { install in
-                HStack(spacing: 12) {
-                    Image(systemName: install.installed ? "checkmark.seal.fill" : "questionmark.circle")
-                        .foregroundStyle(install.installed ? .green : .secondary)
-                    VStack(alignment: .leading) {
-                        Text(install.kind.displayName)
-                            .font(.body)
-                        Text(install.configPath.path)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    Spacer()
-                    Button("Register…") {
-                        Task { await state.registerWithClaude(install) }
-                    }
-                }
+                installRow(install)
             }
             if let result = state.lastRegistrationResult {
                 resultBanner(result)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func installRow(_ install: ClaudeInstall) -> some View {
+        let status = state.registrationStatuses[install.kind] ?? .notInstalled
+        HStack(spacing: 12) {
+            Image(systemName: install.installed ? "checkmark.seal.fill" : "questionmark.circle")
+                .foregroundStyle(install.installed ? .green : .secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(install.kind.displayName)
+                    .font(.body)
+                Text(install.configPath.path)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                // Surface the previously-installed path when it's not
+                // ours. The user can compare it to "Executable path" in
+                // Settings to see what moved.
+                if case .installedElsewhere(let oldPath) = status {
+                    Text("Currently points at: \(oldPath)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            RegistrationBadge(status: status)
+            Button(buttonLabel(for: status)) {
+                Task { await state.registerWithClaude(install) }
+            }
+            .help(buttonHelp(for: status))
+        }
+    }
+
+    /// Per-status button label. We keep the action identical (re-run
+    /// `registerWithClaude`); only the affordance changes.
+    private func buttonLabel(for status: RegistrationStatus) -> String {
+        switch status {
+        case .notInstalled:           return "Register…"
+        case .alreadyInstalledHere:   return "Re-register…"
+        case .installedElsewhere:     return "Update path…"
+        }
+    }
+
+    private func buttonHelp(for status: RegistrationStatus) -> String {
+        switch status {
+        case .notInstalled:
+            return "Add this app to the Claude config's MCP server list."
+        case .alreadyInstalledHere:
+            return "Re-write the existing entry (preserves env/cwd; refreshes command/args/type)."
+        case .installedElsewhere:
+            return "Update the existing entry's command to point at this .app's current location."
         }
     }
 
@@ -211,6 +250,35 @@ struct StatusView: View {
             return "~" + p.dropFirst(home.count)
         }
         return p
+    }
+}
+
+/// Compact pill indicating whether our `mcpServers["claude-in-safari"]`
+/// entry is already present in the install's config and where it
+/// points. Read-only; the adjacent button drives the actual action.
+private struct RegistrationBadge: View {
+    let status: RegistrationStatus
+
+    var body: some View {
+        switch status {
+        case .notInstalled:
+            // Nothing to surface — the default "Register…" button is
+            // already self-explanatory and a "Not installed" pill would
+            // just add visual noise.
+            EmptyView()
+        case .alreadyInstalledHere:
+            Label("Installed", systemImage: "checkmark.circle.fill")
+                .labelStyle(.titleAndIcon)
+                .font(.caption)
+                .foregroundStyle(.green)
+                .help("This .app is already registered in the config at the current path.")
+        case .installedElsewhere:
+            Label("Path mismatch", systemImage: "arrow.triangle.2.circlepath")
+                .labelStyle(.titleAndIcon)
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .help("An entry exists but points at a different binary. Click Update path… to refresh.")
+        }
     }
 }
 

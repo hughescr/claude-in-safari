@@ -46,6 +46,21 @@ public enum RegistrationResult {
     case failed(error: Error)
 }
 
+/// State of the user's existing `mcpServers["claude-in-safari"]` entry,
+/// observed without writing or popping any panels. The UI uses this to
+/// label the install row ("Connect" vs "Installed" vs "Update path").
+public enum RegistrationStatus: Equatable {
+    /// No `mcpServers["claude-in-safari"]` entry in the config (or we
+    /// can't read the file because the user hasn't granted access yet).
+    case notInstalled
+    /// Entry exists with `command` matching the current executable path.
+    case alreadyInstalledHere
+    /// Entry exists but `command` points elsewhere (e.g. a previous
+    /// .app at a different path). The UI can offer "update to current
+    /// path" — `mergeAndWrite` will overwrite `command` on the next run.
+    case installedElsewhere(commandPath: String)
+}
+
 /// Domain-specific failure modes for the registration path.
 public enum FirstLaunchError: Error, LocalizedError {
     case noBookmarkAccess
@@ -264,13 +279,21 @@ public final class FirstLaunchManager {
     ///  - If an `mcpServers` map exists we add/update our entry by name.
     ///  - Other entries under `mcpServers` are preserved verbatim.
     ///  - Top-level keys outside `mcpServers` are preserved.
-    ///  - **Within our own `mcpServers[entry.name]` entry**, we preserve
-    ///    user-customized keys we don't own. We update only `command`
-    ///    and `args` (the fields we generate); keys like `env`, `cwd`,
-    ///    `timeout`, or any forward-compatible Claude-side fields that
-    ///    the user has set survive a re-run of registration. Pre-fix,
-    ///    the merge replaced the whole entry on every launch and
-    ///    silently destroyed those customizations.
+    ///  - **Within our own `mcpServers[entry.name]` entry**, the installer
+    ///    owns three keys: `type`, `command`, and `args`. Those are
+    ///    overwritten on every merge so the canonical wiring stays
+    ///    consistent with what this build of the .app expects (e.g. when
+    ///    the .app is moved from a dev DerivedData path to /Applications,
+    ///    `command` updates to point at the new binary). Any other key
+    ///    a user (or future Claude-side migration) has set — `env`, `cwd`,
+    ///    `timeout`, or forward-compatible fields we don't know about —
+    ///    is preserved verbatim.
+    ///  - `type` is constant `"stdio"` for v1: the .app is a stdio-based
+    ///    MCP server and only that transport makes sense for it. If a
+    ///    user has manually set `type` to something else we overwrite,
+    ///    which is the correct behaviour — Claude Code requires this
+    ///    discriminator on stdio servers and a mismatched value would
+    ///    break the wiring.
     public static func merged(
         existing: Any?,
         entry: McpServerEntry
@@ -287,16 +310,128 @@ public final class FirstLaunchManager {
 
         var mcpServers: [String: Any] = (root["mcpServers"] as? [String: Any]) ?? [:]
         // Preserve any user-customized keys (env, cwd, timeout, ...) on
-        // our own entry. We only own `command` and `args`; any other
-        // shape lives in user space. If the existing entry isn't an
-        // object (string/number/null/etc.) we replace it wholesale —
+        // our own entry. We only own `type`, `command`, and `args`; any
+        // other shape lives in user space. If the existing entry isn't
+        // an object (string/number/null/etc.) we replace it wholesale —
         // that's a malformed config the user would want clobbered.
         var ourEntry: [String: Any] = (mcpServers[entry.name] as? [String: Any]) ?? [:]
+        // "stdio" is required by Claude Code for stdio-based servers; "type" identifies the transport.
+        ourEntry["type"] = "stdio"
         ourEntry["command"] = entry.command
         ourEntry["args"] = entry.args
         mcpServers[entry.name] = ourEntry
         root["mcpServers"] = mcpServers
         return root
+    }
+
+    // MARK: Existing-registration detection
+
+    /// Pure helper: walk a parsed JSON root and decide whether our MCP
+    /// server is already registered, and if so where its `command`
+    /// points. Lifted out so unit tests can exercise every branch
+    /// without disk / bookmarks.
+    ///
+    /// - Parameters:
+    ///   - existing: Anything `JSONSerialization` returned. We accept
+    ///     `nil` (no file) and arbitrary types — non-object roots,
+    ///     missing/non-object `mcpServers`, and non-object/non-string
+    ///     entries all collapse to `.notInstalled`.
+    ///   - serverName: The key under `mcpServers` we're looking for
+    ///     (always `AppConstants.mcpServerName` in production).
+    ///   - currentExePath: Absolute path to the running executable.
+    ///     Compared verbatim against the stored `command`; we don't
+    ///     resolve symlinks or canonicalize because the value the
+    ///     installer wrote was itself a literal `Bundle.main.executablePath`.
+    public static func registrationStatus(
+        in existing: Any?,
+        serverName: String,
+        currentExePath: String
+    ) -> RegistrationStatus {
+        guard let root = existing as? [String: Any] else {
+            return .notInstalled
+        }
+        guard let mcpServers = root["mcpServers"] as? [String: Any] else {
+            return .notInstalled
+        }
+        guard let entry = mcpServers[serverName] as? [String: Any] else {
+            // Either no entry at all, or it's a non-object (e.g. a bare
+            // string left over from a buggy migration). Treat both as
+            // "not installed" — `mergeAndWrite` will replace the slot.
+            return .notInstalled
+        }
+        guard let command = entry["command"] as? String else {
+            // Entry exists but `command` is missing or non-string. We
+            // can't tell where it points; treat as not-installed so
+            // the UI prompts the user to (re-)register.
+            return .notInstalled
+        }
+        if command == currentExePath {
+            return .alreadyInstalledHere
+        }
+        return .installedElsewhere(commandPath: command)
+    }
+
+    /// Read the user's Claude config (if accessible via the saved
+    /// security-scoped bookmark) and determine whether our MCP server
+    /// is already registered.
+    ///
+    /// Returns `.notInstalled` when:
+    ///   - No saved bookmark exists yet (the user hasn't gone through
+    ///     the panel flow for this install kind).
+    ///   - The bookmark resolves but the file is missing or empty.
+    ///   - The file exists but has no `mcpServers["claude-in-safari"]`
+    ///     entry (or the entry is malformed).
+    ///   - The file exists but reading it fails for any reason.
+    ///
+    /// Returns `.alreadyInstalledHere` when the existing entry's
+    /// `command` matches the current `Bundle.main.executablePath`.
+    ///
+    /// Returns `.installedElsewhere(commandPath:)` when the entry
+    /// exists with a different command path. The UI can use this to
+    /// offer "update to current path".
+    ///
+    /// Sandbox notes: this method ONLY reads through a previously-
+    /// granted security-scoped bookmark. It does NOT pop NSOpenPanel;
+    /// if the user hasn't granted access yet, we treat that as
+    /// `.notInstalled` (the user will go through the normal panel flow
+    /// when they click Connect).
+    @MainActor
+    public func detectExistingRegistration(for install: ClaudeInstall) async -> RegistrationStatus {
+        guard let url = resolveSavedBookmark(for: install.kind) else {
+            return .notInstalled
+        }
+
+        let needsScope = url.startAccessingSecurityScopedResource()
+        defer {
+            if needsScope { url.stopAccessingSecurityScopedResource() }
+        }
+
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .notInstalled
+        }
+
+        let parsed: Any?
+        do {
+            let data = try Data(contentsOf: url)
+            if data.isEmpty {
+                return .notInstalled
+            }
+            parsed = try JSONSerialization.jsonObject(with: data, options: [])
+        } catch {
+            logger.warning("detectExistingRegistration read failed: \(error.localizedDescription, privacy: .public)")
+            return .notInstalled
+        }
+
+        // Same fallback as `makeMcpServerEntry()` so detection and
+        // registration agree on what "current path" means even in the
+        // unlikely case where `Bundle.main.executablePath` returns nil.
+        let currentExePath = Bundle.main.executablePath
+            ?? "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+        return Self.registrationStatus(
+            in: parsed,
+            serverName: AppConstants.mcpServerName,
+            currentExePath: currentExePath
+        )
     }
 
     // MARK: Disk I/O (uses security-scoped url)

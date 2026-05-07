@@ -76,10 +76,23 @@ Expected output:
 
 ```json
 {
+  "type": "stdio",
   "command": "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector",
   "args": []
 }
 ```
+
+`type: "stdio"` is the transport discriminator newer Claude Code
+versions require. The installer owns this key alongside `command`
+and `args` and re-applies it on every registration.
+
+After the entry is written, the **Status** tab's "Claude installs"
+list shows a green **Installed** badge next to the install you just
+registered, and the action button changes from "Register…" to
+"Re-register…". If the .app later moves (e.g. dev build → /Applications
+copy), the badge turns into an orange **Path mismatch** pill and the
+button becomes "Update path…", which re-runs the merge so `command`
+points at the new binary.
 
 ## 6. Restart any running Claude Code session [OK]
 

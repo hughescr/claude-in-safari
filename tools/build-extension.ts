@@ -121,7 +121,7 @@ interface BundleOneArgs {
  *     would also work but we already use Bun.write everywhere else.
  *   - Symlinks are followed (Bun.file dereferences). The asset tree
  *     is hand-curated and shouldn't contain symlinks; if that changes
- *     this becomes a TODO to switch to `lstat`-based traversal.
+ *     we would need to switch to `lstat`-based traversal.
  *   - Nonexistent `srcDir` is a silent no-op so the build step stays
  *     usable on a clean checkout where no assets have been added yet.
  */

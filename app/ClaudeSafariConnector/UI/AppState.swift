@@ -32,6 +32,17 @@ final class AppState: ObservableObject {
 
     @Published var claudeInstalls: [ClaudeInstall] = []
 
+    /// Per-install registration state, keyed by `ClaudeInstall.Kind`.
+    /// Defaults to `.notInstalled` until `refreshRegistrationStatus()`
+    /// runs (and stays `.notInstalled` for any install where we don't
+    /// yet have a security-scoped bookmark — see
+    /// `FirstLaunchManager.detectExistingRegistration` for why).
+    ///
+    /// We use a dictionary rather than per-install `@Published`
+    /// properties so adding a new `ClaudeInstall.Kind` doesn't require
+    /// a parallel field on AppState.
+    @Published var registrationStatuses: [ClaudeInstall.Kind: RegistrationStatus] = [:]
+
     /// Last result from a registration attempt — surfaced in the UI as a
     /// transient banner / sheet.
     @Published var lastRegistrationResult: RegistrationResult?
@@ -73,6 +84,7 @@ final class AppState: ObservableObject {
         refreshAppGroup()
         refreshPermissions()
         Task { await refreshInstalls() }
+        Task { await refreshRegistrationStatus() }
     }
 
     func refreshSafariRunning() {
@@ -102,6 +114,32 @@ final class AppState: ObservableObject {
         let installs = await FirstLaunchManager.shared.detectClaudeInstalls()
         await MainActor.run {
             self.claudeInstalls = installs
+        }
+    }
+
+    /// Read each known Claude config (when we already have a saved
+    /// security-scoped bookmark for it) and update
+    /// `registrationStatuses` with what we find. No NSOpenPanel — see
+    /// `FirstLaunchManager.detectExistingRegistration` for the sandbox
+    /// contract.
+    ///
+    /// Cheap to call on every `refreshAll()`: it's bounded by the
+    /// number of `ClaudeInstall.Kind` cases (currently 2) and each
+    /// call short-circuits to `.notInstalled` when no bookmark is
+    /// saved.
+    func refreshRegistrationStatus() async {
+        // Use the canonical install list from `standardInstalls()`
+        // rather than `claudeInstalls` — detection works the same
+        // whether or not the file currently exists, and we don't want
+        // to race with `refreshInstalls`.
+        let installs = FirstLaunchManager.shared.standardInstalls()
+        var fresh: [ClaudeInstall.Kind: RegistrationStatus] = [:]
+        for install in installs {
+            fresh[install.kind] = await FirstLaunchManager.shared
+                .detectExistingRegistration(for: install)
+        }
+        await MainActor.run {
+            self.registrationStatuses = fresh
         }
     }
 
@@ -172,6 +210,12 @@ final class AppState: ObservableObject {
         }
         lastRegistrationResult = result
         await refreshInstalls()
+        // After a successful write the saved bookmark either already
+        // existed or was just persisted by `registerMcpServer`, so a
+        // subsequent detection will see the entry and surface it as
+        // `.alreadyInstalledHere`. Refresh so the UI updates without
+        // requiring the user to relaunch.
+        await refreshRegistrationStatus()
     }
 
     /// Open System Settings → Accessibility.
