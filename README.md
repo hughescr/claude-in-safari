@@ -68,10 +68,14 @@ Safari Web Extension toolbar icon (manifest `icons` /
 checked in and wired up — no extra steps. See
 [`app/README.md`](app/README.md#app-icon) for the layout.
 
-In Safari, enable **Develop → Allow Unsigned Extensions** before first
-run (you may need to toggle **Settings → Advanced → Show Develop menu**
-first). Apple resets this flag every time Safari quits, so re-enable it
-after each Safari restart.
+If you build with the maintainer's configured team (`GVYZ6YPF25`,
+or your own team after editing `project.yml` for a fork), Xcode signs
+the .app and the embedded extension automatically and Safari loads
+the extension on first launch with no further setup. If you're
+building ad-hoc, with a free personal team, or otherwise without a
+paid Developer Program cert, see
+[`app/README.md#code-signing`](app/README.md#code-signing) for the
+"Allow Unsigned Extensions" fallback.
 
 ## Configure Claude
 
@@ -199,10 +203,13 @@ between Swift and TypeScript.
 
 ## Troubleshooting
 
-- **"Safari extension not loading."** Did you toggle **Develop → Allow
-  Unsigned Extensions**? Safari resets this flag every time it quits.
-  Then in Safari → Settings → Extensions, tick the Claude Safari
-  Connector Extension.
+- **"Safari extension not loading."** First, in Safari → Settings →
+  Extensions, tick the Claude Safari Connector Extension. If you built
+  ad-hoc or with a free personal team (so the .appex isn't signed by a
+  paid Apple Developer cert), you'll also need
+  **Develop → Allow Unsigned Extensions** — see
+  [`app/README.md#code-signing`](app/README.md#code-signing). Safari
+  resets that flag every time it quits.
 - **MCP server not appearing in Claude.** Restart Claude Code after
   registering the server. Verify the entry is present:
   `cat ~/.claude.json | jq '.mcpServers."claude-in-safari"'`.

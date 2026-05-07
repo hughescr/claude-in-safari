@@ -15,10 +15,10 @@ struct PermissionsView: View {
 
                 permissionRow(
                     title: "Accessibility",
-                    subtitle: "Required for the computer tool, which posts mouse and keyboard events.",
+                    subtitle: "Required for the computer tool, which posts mouse and keyboard events. Found under Privacy & Security \u{2192} Accessibility \u{2014} not the top-level Accessibility settings (which is for VoiceOver, zoom, and captions). macOS caches this status per process: if you just granted access, quit and relaunch this app to update the indicator (the Refresh button can\u{2019}t bypass the cache).",
                     statusText: state.accessibilityGranted ? "Granted" : "Not granted",
                     statusOk: state.accessibilityGranted,
-                    primaryActionTitle: "Open Accessibility Settings",
+                    primaryActionTitle: "Open Privacy \u{2192} Accessibility",
                     primaryAction: state.openAccessibilitySettings,
                     requestActionTitle: "Request Accessibility access",
                     requestAction: state.requestAccessibilityAccess,
@@ -30,7 +30,7 @@ struct PermissionsView: View {
                     subtitle: "Required for resize_window fallback and AppleScript JS evaluation.",
                     statusText: appleEventsLabel,
                     statusOk: state.appleEventsStatus == .granted,
-                    primaryActionTitle: "Open Automation Settings",
+                    primaryActionTitle: "Open Privacy \u{2192} Automation",
                     primaryAction: state.openAppleEventsSettings,
                     requestActionTitle: "Request Apple Events access",
                     requestAction: state.requestAppleEventsAccess,

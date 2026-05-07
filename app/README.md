@@ -37,8 +37,10 @@ root).
   brew install xcodegen swift-format swiftlint
   ```
 
-- An **Apple Developer account** for code signing & distribution. You can
-  build & run locally without one (see "Code signing" below).
+- An **Apple Developer account** for code signing & distribution. The
+  configured team (`GVYZ6YPF25`) is the maintainer's; forks should swap
+  in their own. You can build & run locally without a paid developer
+  account using the fallback flow described under "Code signing" below.
 
 ## Generating the Xcode project
 
@@ -121,27 +123,57 @@ do not need to be edited.
 
 ## Code signing
 
-`DEVELOPMENT_TEAM` is set in `project.yml` to `GVYZ6YPF25` (the project
-maintainer's Apple Developer team ID). Forks should override this value
-in `project.yml` before regenerating the Xcode project. For one-off
-headless builds you can also override at the command line:
+`project.yml` sets `DEVELOPMENT_TEAM: GVYZ6YPF25` (the maintainer's Apple
+Developer team) and `CODE_SIGN_STYLE: Automatic`. When you open the
+project in Xcode with that team's Mac Developer cert in your keychain,
+Xcode signs the .app **and** the embedded .appex on every build, and
+Safari loads the extension out of the box — no developer-mode toggles
+required.
+
+### Headless / CI builds
+
+You can override the team at the command line:
 
 ```bash
 xcodebuild \
   -project ClaudeSafariConnector.xcodeproj \
   -scheme ClaudeSafariConnector \
-  DEVELOPMENT_TEAM=GVYZ6YPF25 \
+  DEVELOPMENT_TEAM=YOURTEAMID \
   build
 ```
 
-For local development without a paid developer account:
+### Tests (any developer, any environment)
 
-1. In Safari open **Settings → Advanced → Show Develop menu**.
-2. **Develop → Allow Unsigned Extensions** (re-enable after each Safari
-   restart).
-3. Build with Xcode using your free personal team, or run
-   `xcodebuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO …`
-   for an ad-hoc local build.
+`xcodebuild test` is run with ad-hoc signing — see "Testing" below. The
+flag set
+(`CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO`)
+propagates to the host app and embedded extension and avoids
+provisioning churn during testing. This is independent of the
+dev / archive signing path; you do not need any cert in the keychain to
+run the test suite.
+
+### Forks (without access to `GVYZ6YPF25`)
+
+If you're forking and don't have access to the maintainer's team:
+
+1. Change `DEVELOPMENT_TEAM` in `project.yml` to your own team ID
+   (a paid Apple Developer account is recommended).
+2. Update bundle IDs (see "Bundle IDs" above) so they match a
+   namespace your team owns.
+3. Re-run `xcodegen generate`, then build.
+
+If you only have a **free personal team** (no paid Developer Program),
+or you build ad-hoc via
+`xcodebuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO …`,
+Safari treats the resulting extension as unsigned and won't load it
+unless you toggle:
+
+1. Safari → **Settings → Advanced → Show Develop menu**.
+2. **Develop → Allow Unsigned Extensions** (Safari resets this every
+   restart, so re-enable after each Safari launch).
+
+This is a development-only workaround. Distribution requires proper
+signing.
 
 ### Code signing for distribution
 

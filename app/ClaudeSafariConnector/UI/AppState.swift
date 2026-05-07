@@ -49,11 +49,17 @@ final class AppState: ObservableObject {
 
     // MARK: Derived state
 
-    /// "Connected" means: app group OK + Claude config detected. The actual
-    /// MCP-stdio plumbing is between Claude Code and a fresh process; we
-    /// can't observe that from the UI process.
+    /// "Connected" means: app group OK + at least one Claude install has
+    /// our MCP server registered (registration status is the only
+    /// signal that's reliable inside App Sandbox — `fileExists` on the
+    /// user's real `~/.claude.json` returns false even when the file is
+    /// there, because the sandbox blocks the read). The actual
+    /// MCP-stdio plumbing is between Claude Code and a fresh process;
+    /// we can't observe that from the UI process.
     var isConnected: Bool {
-        appGroupAvailable && claudeInstalls.contains(where: { $0.installed })
+        appGroupAvailable && registrationStatuses.values.contains(where: {
+            $0 == .alreadyInstalledHere
+        })
     }
 
     var headlineStatus: String {
@@ -233,8 +239,38 @@ final class AppState: ObservableObject {
     /// Accessibility pane; the result we read back here is the *current*
     /// trust state (still likely false until they grant + relaunch),
     /// hence the explicit refresh.
+    ///
+    /// `AXIsProcessTrustedWithOptions` only shows its system prompt the
+    /// first time it's called for a given (uid, app) pair — once the
+    /// user has dismissed or denied, subsequent calls are silent
+    /// no-ops. For a sandboxed .app this means the button often does
+    /// nothing visible. As a fallback, when the call returns false
+    /// (i.e. we're still not trusted), open the Privacy &
+    /// Security > Accessibility pane in System Settings so the user
+    /// has an obvious next step. This mirrors the symmetry users
+    /// expect with the Apple Events button (which prompts reliably
+    /// via `AEDeterminePermissionToAutomateTarget`).
     func requestAccessibilityAccess() {
+        if PermissionsHelper.isAccessibilityGranted() {
+            // Already trusted; just refresh state.
+            refreshPermissions()
+            return
+        }
+        // `AXIsProcessTrustedWithOptions(prompt: true)` only fires its system
+        // prompt the first time it's called for a given (uid, app) pair.
+        // Once the user has been asked once (granted or denied), the call is
+        // a silent no-op — leaving the user with no obvious next step.
+        // Opening the Privacy & Security > Accessibility pane in System
+        // Settings is the reliable cross-state action: the user can grant
+        // (or revoke) from there regardless of TCC's prior state.
+        //
+        // We call `requestAccessibility(promptUser: true)` ALSO (best-effort)
+        // so a literal first-time user still sees the system prompt. If the
+        // prompt is shown, Settings will open behind it — Cmd-Tab brings the
+        // user to either window. If the prompt doesn't fire (already-asked),
+        // Settings is the only thing visible, which is what we want.
         _ = PermissionsHelper.requestAccessibility(promptUser: true)
+        _ = PermissionsHelper.openAccessibilitySettings()
         refreshPermissions()
         LogStore.shared.info("Requested Accessibility access", category: "Permissions")
     }

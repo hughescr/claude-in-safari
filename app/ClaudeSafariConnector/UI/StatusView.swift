@@ -5,10 +5,19 @@ struct StatusView: View {
     @EnvironmentObject var state: AppState
 
     /// Used to disambiguate when there are 0 vs. multiple Claude installs
-    /// detected. When exactly one is detected we offer it as the default
-    /// target; otherwise the user picks from the list.
+    /// detected. We prefer an install we already have a registration for
+    /// (so the prominent "Connect to Claude" button targets the one the
+    /// user is already using); otherwise we fall back to the first
+    /// standard install, which lets the user click Connect to walk
+    /// through the NSOpenPanel flow (the file-exists check is
+    /// unreliable under App Sandbox so we can't use it as a gate here).
     private var primaryInstall: ClaudeInstall? {
-        state.claudeInstalls.first(where: { $0.installed })
+        if let registered = state.claudeInstalls.first(where: {
+            (state.registrationStatuses[$0.kind] ?? .notInstalled) != .notInstalled
+        }) {
+            return registered
+        }
+        return state.claudeInstalls.first
     }
 
     var body: some View {
@@ -59,12 +68,20 @@ struct StatusView: View {
                 ok: state.appGroupAvailable
             )
             ForEach(state.claudeInstalls) { install in
+                // The previous file-exists check was unreliable under
+                // App Sandbox (the user's real `~/.claude.json` is
+                // outside our container, so `fileExists` returns false
+                // even when the file is there). The registration-status
+                // pipeline reads the same file through the saved
+                // security-scoped bookmark, so its answer is the one
+                // the rest of this view trusts. Drive this row off
+                // that signal instead.
+                let regStatus = state.registrationStatuses[install.kind] ?? .notInstalled
+                let row = Self.registrationDetailRow(for: install, status: regStatus)
                 DetailRow(
-                    label: "\(install.kind.displayName) config",
-                    value: install.installed
-                        ? "Detected at \(prettyPath(install.configPath))"
-                        : "Not detected",
-                    ok: install.installed
+                    label: install.kind.displayName,
+                    value: row.text,
+                    ok: row.ok
                 )
             }
             DetailRow(
@@ -81,6 +98,23 @@ struct StatusView: View {
         .padding(16)
         .background(Color(nsColor: .controlBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// Pure helper: derive the detail-card text/ok pair for a given
+    /// install + registration status. Lifted out so it can be unit
+    /// tested without standing up SwiftUI.
+    static func registrationDetailRow(
+        for install: ClaudeInstall,
+        status: RegistrationStatus
+    ) -> (text: String, ok: Bool) {
+        switch status {
+        case .notInstalled:
+            return ("Not registered (click Connect)", false)
+        case .alreadyInstalledHere:
+            return ("Registered at \(install.configPath.path)", true)
+        case .installedElsewhere(let oldPath):
+            return ("Registered at different path: \(oldPath)", false)
+        }
     }
 
     private var actionsRow: some View {
@@ -127,9 +161,12 @@ struct StatusView: View {
     @ViewBuilder
     private func installRow(_ install: ClaudeInstall) -> some View {
         let status = state.registrationStatuses[install.kind] ?? .notInstalled
+        // Drive the icon off registration status (not the file-exists
+        // check, which is unreliable in App Sandbox — see bug 2).
+        let isRegistered = (status == .alreadyInstalledHere)
         HStack(spacing: 12) {
-            Image(systemName: install.installed ? "checkmark.seal.fill" : "questionmark.circle")
-                .foregroundStyle(install.installed ? .green : .secondary)
+            Image(systemName: isRegistered ? "checkmark.seal.fill" : "questionmark.circle")
+                .foregroundStyle(isRegistered ? .green : .secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(install.kind.displayName)
                     .font(.body)
@@ -243,9 +280,14 @@ struct StatusView: View {
     }
 
     /// Replace `$HOME` with `~` to keep paths short on screen.
+    ///
+    /// Uses `FirstLaunchManager.realHomeDirectory()` (the passwd-database
+    /// home, not the sandbox container path) so config-file paths under
+    /// the user's real home collapse correctly even when the .app is
+    /// sandboxed.
     private func prettyPath(_ url: URL) -> String {
         let p = url.path
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let home = FirstLaunchManager.realHomeDirectory().path
         if p.hasPrefix(home) {
             return "~" + p.dropFirst(home.count)
         }

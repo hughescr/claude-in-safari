@@ -164,4 +164,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
+
+    /// Opt into secure coding for restorable state. Required on macOS 14+
+    /// (otherwise NSApplication logs a runtime warning). We don't actually
+    /// persist or restore window state — the placeholder window is rebuilt
+    /// from scratch on each launch — so the only behaviour change is
+    /// silencing the warning.
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
+        true
+    }
 }

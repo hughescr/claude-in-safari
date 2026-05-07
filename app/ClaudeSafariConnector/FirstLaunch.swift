@@ -139,10 +139,27 @@ public final class FirstLaunchManager {
 
     // MARK: Detection
 
+    /// Real home directory of the current user, even when the .app is sandboxed.
+    ///
+    /// `FileManager.default.homeDirectoryForCurrentUser` and `NSHomeDirectory()`
+    /// both return the sandbox container path (`~/Library/Containers/<bundleId>/Data/`)
+    /// inside an App Sandbox. To resolve config files outside the container
+    /// (which is exactly what we need: ~/.claude.json belongs to the *user*, not the
+    /// sandboxed app), we read the passwd database directly. NSUserName() returns
+    /// the real login name unaffected by the sandbox.
+    static func realHomeDirectory() -> URL {
+        if let pw = getpwuid(getuid()), let pwHome = pw.pointee.pw_dir {
+            let path = String(cString: pwHome)
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        // Fallback: derive from NSUserName.
+        return URL(fileURLWithPath: "/Users/\(NSUserName())", isDirectory: true)
+    }
+
     /// Standard config locations. We use absolute paths under the user's
     /// HOME so they're stable across machines.
     public func standardInstalls() -> [ClaudeInstall] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let home = Self.realHomeDirectory()
         return [
             ClaudeInstall(
                 kind: .claudeCode,
@@ -238,7 +255,11 @@ public final class FirstLaunchManager {
         panel.title = "Grant access to Claude config"
         panel.message = "Pick \(install.configPath.lastPathComponent) so Claude Safari Connector can register itself."
         panel.directoryURL = install.configPath.deletingLastPathComponent()
-        panel.nameFieldStringValue = install.configPath.lastPathComponent
+        // `nameFieldStringValue` is an `NSSavePanel`-only property; setting it
+        // on `NSOpenPanel` logs "Ignoring NSSavePanel method sent to
+        // NSOpenPanel" at runtime. The pre-set `directoryURL` already
+        // navigates to the right folder, and the user clicks the file from
+        // there — pre-selecting by name isn't supported on open panels.
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false

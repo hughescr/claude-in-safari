@@ -26,16 +26,26 @@ xcodebuild \
   -project ClaudeSafariConnector.xcodeproj \
   -scheme ClaudeSafariConnector \
   -configuration Debug \
-  CODE_SIGN_IDENTITY=- \
-  CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGNING_ALLOWED=NO \
   build
 ```
 
-Drop the resulting `.app` from `~/Library/Developer/Xcode/DerivedData/.../Build/Products/Debug/`
+This uses the team configured in `project.yml` (`GVYZ6YPF25` for the
+maintainer's keychain) and produces a signed .app + signed embedded
+.appex. Drop the resulting `.app` from
+`~/Library/Developer/Xcode/DerivedData/.../Build/Products/Debug/`
 (or your custom `-derivedDataPath`) into `/Applications/`.
 
-## 2. Enable Develop → Allow Unsigned Extensions in Safari [PERM]
+If you don't have access to the configured team and are building
+ad-hoc / with a free personal team, append
+`CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO`
+to the `xcodebuild` invocation **and** complete step 2 below; otherwise
+skip step 2.
+
+## 2. Enable Develop → Allow Unsigned Extensions in Safari [PERM, fallback only]
+
+Only required if your .appex is unsigned (ad-hoc / free personal team
+build). Skip this step if you built with a paid Apple Developer cert
+(the default flow in step 1).
 
 1. Safari → Settings → Advanced → tick **Show Develop menu**.
 2. **Develop → Allow Unsigned Extensions**.

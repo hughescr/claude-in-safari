@@ -462,7 +462,11 @@ final class FirstLaunchTests: XCTestCase {
 
     func testStandardInstallsResolveUnderHome() {
         let installs = FirstLaunchManager.shared.standardInstalls()
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        // Compare against the real (passwd-database) home rather than
+        // `homeDirectoryForCurrentUser`, which under App Sandbox returns
+        // the container path. The standard installs intentionally point
+        // at the user's real home — that's the whole point of bug 1.
+        let home = FirstLaunchManager.realHomeDirectory().path
         for install in installs {
             XCTAssertTrue(install.configPath.path.hasPrefix(home),
                           "Expected \(install.configPath.path) under \(home)")
