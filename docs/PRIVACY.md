@@ -1,0 +1,197 @@
+# Privacy Policy — Claude Safari Connector
+
+_Last updated: see `git log docs/PRIVACY.md` for the authoritative timestamp._
+
+This document describes what data Claude Safari Connector accesses, how it
+is used, and what controls the user retains. It is the human-readable
+companion to the technical "Known information leaks" table in
+[`docs/PROTOCOL.md`](PROTOCOL.md#known-information-leaks). When the App
+Store submission lists a privacy-policy URL, this is the file it points
+to.
+
+In one sentence: **the connector forwards what you ask Claude to see in
+Safari, to Claude, and to nowhere else.**
+
+## Threat model
+
+This connector is designed to give Claude (the model) the same level of
+control over Safari that the user has. The model is treated as a TRUSTED
+actor, not a threat. It can:
+
+- Navigate to any URL Safari accepts, including `javascript:` URLs
+  (equivalent to `javascript_tool`).
+- Read all open tabs.
+- Run arbitrary JavaScript in any page.
+- Submit forms, click buttons (with Accessibility permission), capture
+  screenshots.
+- Read cookies, `localStorage`, password fields via DOM access.
+
+**The threat surface is NOT the model. It is:**
+
+1. **Malicious web pages** — pages the user navigates to that try to
+   confuse, exploit, or extract data from the connector itself. The
+   connector defends against these via input validation, ref-map
+   randomization, throwing-getter guards in serializers, redaction in
+   capture buffers, and origin checks on `postMessage`.
+2. **Malicious local processes** — apps on the user's machine that try
+   to impersonate the IPC mailbox or read App Group state. The connector
+   defends via App Group sandboxing and signed code requirements.
+3. **Resource exhaustion bugs** — model bugs (typos, runaway loops) that
+   could exhaust connector memory. The connector defends via bounded
+   buffers, depth caps, and timeouts.
+
+**Permissions the user must consciously grant:**
+
+- **Accessibility** (for `computer` mouse/keyboard synthesis) — System
+  Settings → Privacy & Security → Accessibility.
+- **Apple Events for Safari** (for `resize_window` fallback and the
+  `do JavaScript` AppleScript path) — System Settings → Privacy &
+  Security → Automation.
+- **Develop > Allow JavaScript from Apple Events** (for the AppleScript
+  JS fallback).
+
+Without these grants, the corresponding tools fail with
+`permission_denied` and a `requires` field pointing to the relevant
+grant. The connector never bypasses or works around denied permissions.
+
+Reviewers (model-based or human) auditing this codebase should treat
+"the model can do X via the connector" as by-design rather than a
+finding. Concrete vulnerabilities arise only when one of the three
+threat surfaces above can subvert connector internals (e.g. a malicious
+page that escapes the ref-map sandbox, or a local process that bypasses
+App Group isolation).
+
+## Data the connector accesses
+
+The connector only accesses what is needed to fulfil a tool call the model
+issues to it. Each item below is gated by an explicit tool invocation —
+nothing is collected proactively.
+
+| Surface | What is accessed | When |
+| --- | --- | --- |
+| **Open tabs** | URL, title, and tab id of every tab in the current Safari profile. | On `tabs_context_mcp` calls. |
+| **Page DOM** | Rendered HTML of the active document, including text content, attribute values, and any `data-*` attributes. | On `read_page`, `get_page_text`, `find`, and `javascript_tool` calls. |
+| **Page console output** | `console.log` / `info` / `warn` / `error` / `debug` from the active page after the content script attaches. Stored per-tab in a bounded ring buffer in the extension's service worker. Cleared on tab close. | On `read_console_messages` calls. |
+| **Network activity (in-page)** | Page-initiated `fetch` and `XMLHttpRequest` calls — URL, method, status, and a truncated body. **Not** intercepted: navigation, image / CSS / font loads, `WebSocket`, `EventSource`, `navigator.sendBeacon`. Same per-tab ring-buffer pattern as console messages. | On `read_network_requests` calls. |
+| **Screenshots** | Visible-viewport pixels of the current Safari tab. Frames are collected only while a `gif_creator` recording is active or for an explicit `computer.screenshot` call; nothing is captured passively. | On `gif_creator` (`start_recording` / `stop_recording` / `export` / `clear`) and `computer.screenshot` calls. |
+| **Synthetic input** | Mouse and keyboard events delivered to the active app at OS level via the Accessibility API. The connector synthesizes — it does **not** observe — these events. | On `computer` calls (only when Accessibility is granted). |
+| **Bundle paths and config files** | The connector reads (and on first-launch consent, writes) the user's `~/.claude.json` or `~/Library/Application Support/Claude/claude_desktop_config.json` to register itself as an MCP server. The user picks the file via `NSOpenPanel`; the OS returns a sandboxed bookmark. | Once at first launch (or when the user clicks "Connect to Claude"). |
+
+### Redaction
+
+The console and network drains in
+[`src/extension/shims/`](../src/extension/shims/) apply best-effort
+redaction before buffering:
+
+- `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, and similar
+  credential-bearing headers are replaced with the literal string
+  `<redacted>` (lowercase, angle-bracketed) in the network drain. See
+  the placeholder constant in
+  [`src/extension/shims/network.ts`](../src/extension/shims/network.ts)
+  for the authoritative source-of-truth.
+- URL query parameters whose names match common credential conventions
+  (`api_key`, `apikey`, `access_token`, `token`, `secret`, `password`,
+  `auth`) are masked with the same `<redacted>` placeholder.
+- Bodies are truncated to a configured byte cap to bound buffer size.
+
+Redaction is best-effort and is **not** a substitute for closing
+sensitive tabs before invoking the connector — see [User controls](#user-controls)
+below.
+
+## What the connector does with the data
+
+- **Forwards on demand to the Claude model** the user is talking to (via
+  the user's local Claude Code or Claude Desktop). The MCP server
+  delivers the tool's response over stdio to the same process that
+  spawned it.
+- **Persists nothing on disk** beyond the user-configured MCP server
+  registration (`~/.claude.json` / `claude_desktop_config.json`) and the
+  security-scoped bookmark used to re-open that config without
+  re-prompting (`UserDefaults`).
+- **Does not transmit to any third-party server.** All network egress is
+  whatever Claude itself does with the response; the connector has no
+  network calls of its own to non-Anthropic infrastructure.
+
+## What the connector does NOT do
+
+- **No analytics or telemetry.** The connector does not phone home,
+  count tool calls, log usage, or report crashes to any service.
+- **No persistent storage of captured content.** Tab snapshots, console
+  buffers, network buffers, and screenshot frames live only in the
+  extension service worker's process memory. They are cleared when the
+  tab closes, when the buffer's bounded capacity is exceeded, or when
+  Safari restarts the service worker.
+- **No transmission to any server other than via Claude.** The connector
+  is a local IPC bridge — Safari ↔ macOS app ↔ Claude (over stdio). The
+  human-talking-to-Claude end of that chain is governed by the user's
+  Claude Code / Desktop privacy settings and Anthropic's privacy
+  policy, not ours.
+- **No access to other apps.** The Apple Events entitlement is scoped
+  to Safari and System Settings; the connector cannot drive Mail,
+  Notes, your password manager, or any other app.
+- **No background activity.** The extension's service worker is
+  spawned only when Safari has the extension enabled and a tool call
+  arrives; it idles between calls.
+
+## User controls
+
+The user retains direct, immediate control at every level:
+
+- **Close sensitive tabs** before invoking the connector. `tabs_context_mcp`
+  returns every open tab in the current profile, including tabs the model
+  did not open.
+- **Decline Accessibility permission** to disable input synthesis. The
+  `computer` tool will return `permission_denied` (`requires:
+  "accessibility_grant"`) until granted.
+- **Decline Apple Events permission** for Safari to disable the
+  AppleScript-driven `do JavaScript` back-channel and `resize_window`
+  fallback.
+- **Disable the Safari extension** in Settings → Extensions to halt all
+  tab/DOM/console/network access. The MCP server can still be
+  registered with Claude, but every tool call will fail because the
+  extension side of the IPC has nothing listening.
+- **Quit the app** to close the IPC mailbox; subsequent tool calls fail
+  fast.
+- **Reset onboarding** via the SwiftUI Settings → Reset button to
+  forget the saved bookmark and re-prompt next launch.
+- **Inspect what is captured** via Safari → Develop → Web Extension
+  Background Pages to see the live ring buffers in the service-worker
+  inspector.
+
+## Data retention
+
+| Surface | Retention |
+| --- | --- |
+| Per-tab console buffer | In-memory only; bounded ring; cleared on tab close. |
+| Per-tab network buffer | Same. |
+| Recording frames (`gif_creator`) | In-memory only; bounded by `MAX_FRAMES` and `MAX_RECORDING_MS`; cleared on stop / tab close. |
+| Tool call inputs / outputs | Not buffered; pass through to Claude immediately. |
+| Bookmark to user's Claude config | Persisted in `UserDefaults` for the .app bundle. Cleared by the Settings "Reset" button. |
+| MCP server registration | Persisted in the user's `~/.claude.json` or `claude_desktop_config.json`. The user controls this file. |
+
+Nothing else lands on disk.
+
+## Third-party services
+
+**None.** The connector communicates only with:
+
+- **Safari** (via the Web Extension API and Apple Events).
+- **The user's Claude Code or Claude Desktop client** (via stdio MCP).
+- **The local filesystem** for the user-selected config file and the
+  bookmark store, both governed by the macOS sandbox and security-scoped
+  bookmark grant.
+
+Anthropic's Claude API receives whatever the model is shown — that
+relationship is governed by Anthropic's own privacy policy
+(<https://www.anthropic.com/legal/privacy>), not this document. The
+connector does not have its own API key, account, or analytics
+identifier.
+
+## Reporting concerns
+
+Privacy-related issues should be reported via the project's GitHub
+issues tracker. If you discover a leak that materially diverges from
+this document or from
+[`docs/PROTOCOL.md`](PROTOCOL.md#known-information-leaks), please file
+it; protocol-level surfaces require a documentation update before
+landing.

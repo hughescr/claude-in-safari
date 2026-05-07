@@ -1,0 +1,208 @@
+import Carbon
+import Foundation
+
+/// Wraps `NSAppleScript` so the dispatcher can drive Safari (or System
+/// Events) for things the Web Extension can't reach: resizing the front
+/// window, fetching window bounds, and (as a fallback) running JavaScript
+/// in the active tab.
+///
+/// All public methods first check `PermissionsHelper.isAppleEventsGrantedFor`
+/// and throw `BridgeError.appleEventsDenied` if the user hasn't granted
+/// Automation access for the target. This avoids the macOS "would like
+/// to control X" prompt firing during a tool call (the dispatcher is
+/// expected to drive prompts from the UI, not in-band).
+///
+/// ### Apple-Events permission denial codes
+///
+/// Two error numbers unconditionally indicate an Automation / "Allow Apple
+/// Events" denial; both map to `BridgeError.appleEventsDenied` so the
+/// dispatcher's `mapBridgeError` emits the documented
+/// `requires: "apple_events_grant"` payload (see `docs/PROTOCOL.md`):
+///
+/// - **`-1743`** (`errAEEventNotPermitted`) — canonical "Automation pane in
+///   System Settings has not been granted for this app/target".
+/// - **`-10005`** (`errAENotPermittedToSend`) — older variant of the same
+///   denial; some macOS releases / inter-app paths surface this code
+///   instead of `-1743`.
+///
+/// A third code, `1002`, is *context-dependent*. AppleScript reports it
+/// as a generic application error (wrong argument count, syntax errors,
+/// etc.). It ONLY signals "Develop > Allow JavaScript from Apple Events"
+/// when it surfaces from a `do JavaScript` call against Safari. The
+/// `executeAppleScript` helper takes an `isJavaScriptCall` flag so the
+/// `do JavaScript` path can opt in to the narrower mapping, while the
+/// `set bounds` path falls through to `appleScriptFailed` (a misuse of
+/// bounds shouldn't get misreported as a permissions denial).
+public final class AppleScriptBridge: WindowControlBridge {
+    /// Bundle identifier of the application this bridge primarily targets.
+    /// Used for the Apple Events permission check on every call.
+    public static let safariBundleId = "com.apple.Safari"
+
+    public init() {}
+
+    // MARK: - Safari window management
+
+    /// Resizes the front Safari window so its bounds become
+    /// `{0, 0, width, height}` (top-left origin). Both dimensions must be
+    /// positive.
+    public func resizeSafariWindow(width: Int, height: Int) throws {
+        try setSafariWindowBounds(x: 0, y: 0, width: width, height: height)
+    }
+
+    /// Sets the front Safari window's bounds to an arbitrary rectangle.
+    public func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws {
+        guard width > 0, height > 0 else {
+            throw BridgeError.invalidInput("width and height must be > 0; got \(width)x\(height)")
+        }
+        let right = x + width
+        let bottom = y + height
+        let source = """
+        tell application "Safari"
+            set bounds of front window to {\(x), \(y), \(right), \(bottom)}
+        end tell
+        """
+        // `set bounds` is a plain Apple Event, not a `do JavaScript` call,
+        // so any `1002` we surface from this path is a generic AppleScript
+        // application error (wrong arg count, syntax, …) — NOT the Safari
+        // "Develop > Allow JavaScript from Apple Events" toggle. Pass
+        // `isJavaScriptCall: false` so the mapper falls through to
+        // `appleScriptFailed` for that code.
+        _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
+    }
+
+    /// Runs `js` inside Safari's active tab via `do JavaScript`. The user
+    /// must have enabled "Develop > Allow JavaScript from Apple Events"
+    /// in Safari (a one-time toggle) for this to succeed; otherwise the
+    /// AppleScript bridge surfaces a `BridgeError.appleScriptFailed`.
+    /// Result is the script's evaluated value coerced to a string.
+    public func doJavaScriptInActiveTab(_ js: String) throws -> String {
+        let escaped = Self.escapeForAppleScriptString(js)
+        let source = """
+        tell application "Safari"
+            do JavaScript "\(escaped)" in current tab of front window
+        end tell
+        """
+        // `do JavaScript` is the only path where AppleScript code `1002`
+        // specifically means "Safari's Develop > Allow JavaScript from
+        // Apple Events toggle is off". We tell the mapper to apply that
+        // narrower interpretation here.
+        let descriptor = try executeAppleScript(
+            source,
+            target: Self.safariBundleId,
+            isJavaScriptCall: true
+        )
+        return descriptor.stringValue ?? ""
+    }
+
+    // MARK: - Generic helper
+
+    /// Compiles and executes `source` after gating on Apple Events
+    /// permission for `target` (defaults to Safari). Returns the result
+    /// descriptor; callers can read `stringValue`, `int32Value`, etc.
+    ///
+    /// `isJavaScriptCall` narrows how we interpret AppleScript error
+    /// `1002`. Only `do JavaScript` callers should pass `true`; bounds /
+    /// generic-tell paths pass `false` so a `1002` from those isn't
+    /// misclassified as a Safari "Develop menu" denial. See
+    /// `mapAppleScriptErrorCode` for the full taxonomy.
+    @discardableResult
+    public func executeAppleScript(
+        _ source: String,
+        target: String = AppleScriptBridge.safariBundleId,
+        isJavaScriptCall: Bool = false
+    ) throws -> NSAppleEventDescriptor {
+        let status = PermissionsHelper.isAppleEventsGrantedFor(bundleId: target)
+        if status == .denied {
+            throw BridgeError.appleEventsDenied(bundleId: target)
+        }
+        guard let script = NSAppleScript(source: source) else {
+            throw BridgeError.appleScriptFailed(message: "Failed to compile AppleScript", code: 0)
+        }
+        var errorInfo: NSDictionary?
+        let result = script.executeAndReturnError(&errorInfo)
+        if let info = errorInfo {
+            let message = info[NSAppleScript.errorMessage] as? String
+                ?? info[NSAppleScript.errorBriefMessage] as? String
+                ?? "AppleScript error"
+            let code = info[NSAppleScript.errorNumber] as? Int ?? 0
+            throw Self.mapAppleScriptErrorCode(
+                code,
+                message: message,
+                target: target,
+                isJavaScriptCall: isJavaScriptCall
+            )
+        }
+        return result
+    }
+
+    /// Translate a raw `NSAppleScript.errorNumber` into a `BridgeError`.
+    ///
+    /// Two error numbers always indicate an Automation / "Apple Events"
+    /// denial regardless of context:
+    ///
+    /// - `-1743` (`errAEEventNotPermitted`): canonical Automation denial.
+    /// - `-10005` (`errAENotPermittedToSend`): older variant; some macOS
+    ///   versions / inter-app paths surface this instead of `-1743`.
+    ///
+    /// `1002` is *context-dependent*. AppleScript reports it as a generic
+    /// application error — wrong argument count, syntax errors, etc. ONLY
+    /// when `1002` surfaces from a Safari `do JavaScript` call does it
+    /// specifically mean "Develop > Allow JavaScript from Apple Events"
+    /// is off. The `isJavaScriptCall` flag lets the bridge tell the mapper
+    /// which interpretation applies:
+    ///
+    /// - `isJavaScriptCall == true`: 1002 → `appleEventsDenied` with the
+    ///   Safari-Develop-menu hint (the dispatcher propagates as `data.hint`).
+    /// - `isJavaScriptCall == false`: 1002 falls through to
+    ///   `appleScriptFailed` so a misuse of `set bounds` (or any other
+    ///   non-JS Apple Event) doesn't get misreported as a permissions
+    ///   denial — the user sees the actual AppleScript error message.
+    ///
+    /// Static so tests can drive the mapping deterministically without
+    /// invoking real AppleScript.
+    static func mapAppleScriptErrorCode(
+        _ code: Int,
+        message: String,
+        target: String,
+        isJavaScriptCall: Bool = false
+    ) -> BridgeError {
+        if code == -1_743 || code == -10_005 {
+            return BridgeError.appleEventsDenied(bundleId: target)
+        }
+        if code == 1_002, isJavaScriptCall {
+            return BridgeError.appleEventsDenied(
+                bundleId: target,
+                hint: "Open Safari > Develop > Allow JavaScript from Apple Events."
+            )
+        }
+        return BridgeError.appleScriptFailed(message: message, code: code)
+    }
+
+    // MARK: - Escaping
+
+    /// Escapes a Swift string for embedding inside an AppleScript double-
+    /// quoted string literal. Order matters: backslashes first, then
+    /// quotes; control characters become `\\n` / `\\r` / `\\t`. Anything
+    /// else is passed through (AppleScript handles unicode in source).
+    public static func escapeForAppleScriptString(_ input: String) -> String {
+        var output = ""
+        output.reserveCapacity(input.count)
+        for character in input {
+            switch character {
+            case "\\":
+                output.append("\\\\")
+            case "\"":
+                output.append("\\\"")
+            case "\n":
+                output.append("\\n")
+            case "\r":
+                output.append("\\r")
+            case "\t":
+                output.append("\\t")
+            default:
+                output.append(character)
+            }
+        }
+        return output
+    }
+}

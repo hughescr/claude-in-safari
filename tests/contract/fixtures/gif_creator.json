@@ -1,0 +1,81 @@
+{
+  "tool": "gif_creator",
+  "examples": [
+    {
+      "name": "start-recording",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000120",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": { "action": "start_recording", "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000120",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "tabId": 1, "action": "start_recording", "frameCount": 0, "durationMs": 0 }
+      }
+    },
+    {
+      "name": "stop-recording",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000121",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": { "action": "stop_recording", "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000121",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "tabId": 1, "action": "stop_recording", "frameCount": 5, "durationMs": 1000 }
+      }
+    },
+    {
+      "name": "export-not-supported",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000122",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": { "action": "export", "tabId": 1, "download": true }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000122",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "not_supported",
+          "message": "gif_creator: export action requires the GIF encoder bundle. Frames captured so far are retained — call action=\"clear\" to drop them.",
+          "data": { "tool": "gif_creator", "requires": "gif_encoder_bundle", "action": "export", "frameCount": 0, "durationMs": 0 }
+        }
+      }
+    },
+    {
+      "name": "invalid-state",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000123",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": { "action": "start_recording", "tabId": 1 }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000123",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "invalid_state",
+          "message": "gif_creator: start_recording was canceled by a concurrent clear()/start_recording call",
+          "data": { "tabId": 1, "action": "start_recording" }
+        }
+      }
+    }
+  ]
+}

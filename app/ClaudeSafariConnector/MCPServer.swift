@@ -1,0 +1,406 @@
+import Foundation
+import Darwin
+import os.log
+
+/// MCP stdio server. Reads newline-delimited JSON-RPC 2.0 messages from
+/// stdin and writes newline-delimited JSON-RPC responses to stdout.
+///
+/// MCP stdio framing is **newline-delimited JSON**, not LSP-style
+/// `Content-Length` framing. Each message is a single line. We mirror the
+/// behavior of the official `@modelcontextprotocol/sdk` stdio transport.
+///
+/// ## Critical I/O constraint
+///
+/// **stdout MUST contain only valid JSON-RPC responses.** A stray `print(...)`
+/// or `NSLog(...)` corrupts the stream and the client tears down. We log
+/// exclusively via `os.log` (which goes to the unified log) and `stderr`.
+final class MCPServer {
+
+    /// Hard ceiling on a single stdin line. JSON-RPC requests are O(KB);
+    /// 16 MiB matches `MailboxFraming.maxFrameBytes` so the two transports
+    /// have symmetric defenses. A peer that streams bytes without ever
+    /// emitting a `\n` past this limit is treated as malicious or wedged
+    /// — we log to stderr and exit non-zero so the host can distinguish
+    /// an honest EOF (exit 0) from a fault (exit 1) and relaunch us.
+    static let maxLineBytes: Int = 16 * 1024 * 1024
+
+    /// Peel newline-delimited lines off the front of `buffer`, trimming
+    /// any trailing `\r` (CRLF tolerance). `buffer` is mutated in place
+    /// so the unconsumed tail (a partial line still being received) is
+    /// preserved. Empty lines are skipped.
+    ///
+    /// Pulled out as a static helper so it's unit-testable without
+    /// faking stdin.
+    static func extractLines(buffer: inout Data) -> [Data] {
+        var lines: [Data] = []
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let lineRange = buffer.startIndex ..< nl
+            var line = buffer.subdata(in: lineRange)
+            buffer.removeSubrange(buffer.startIndex ... nl)
+            // Trim trailing CR for CRLF-terminated input. Some MCP
+            // transports (and Windows-style tooling) emit `\r\n`; the
+            // bare-`\n` split would otherwise leave a stray `\r` at the
+            // end of the JSON body and trip the decoder.
+            if line.last == 0x0D {
+                line = line.dropLast()
+            }
+            if line.isEmpty { continue }
+            lines.append(line)
+        }
+        return lines
+    }
+
+    // MARK: - Wire types
+
+    /// JSON-RPC 2.0 request envelope (we only handle a small fixed set of
+    /// methods). `id` may be a number, string, or absent (notification).
+    private struct RPCRequest: Decodable {
+        let jsonrpc: String
+        let id: JSONValue?
+        let method: String
+        let params: JSONValue?
+    }
+
+    private struct RPCError: Encodable {
+        let code: Int
+        let message: String
+        let data: JSONValue?
+    }
+
+    // MARK: - Dependencies
+
+    private let registry: ToolRegistry
+    private let dispatcher: ToolDispatcher
+    private let mailbox: IPCMailbox
+    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+                                category: "MCPServer")
+
+    /// stdout writes must be serialized to keep responses non-interleaved.
+    /// Sole writer hops onto this queue before emitting.
+    private let writeQueue = DispatchQueue(label: "com.hughescr.ClaudeSafariConnector.mcp.write")
+
+    init(registry: ToolRegistry, dispatcher: ToolDispatcher, mailbox: IPCMailbox) {
+        self.registry = registry
+        self.dispatcher = dispatcher
+        self.mailbox = mailbox
+    }
+
+    // MARK: - Run loop
+
+    /// Block forever (until stdin EOF) running the JSON-RPC dispatch loop.
+    func run() {
+        logger.info("MCPServer starting (server=\(AppConstants.mcpServerName, privacy: .public))")
+
+        // Buffered line reader on stdin. We use `FileHandle.standardInput`
+        // directly because the binary is launched with stdin/stdout as pipes
+        // and is allowed to block.
+        let stdin = FileHandle.standardInput
+        var buffer = Data()
+
+        readLoop: while true {
+            let chunk: Data
+            do {
+                // `availableData` blocks until at least one byte is readable
+                // (or returns empty on EOF). Using it keeps us off a busy
+                // loop without pulling in an event source.
+                chunk = stdin.availableData
+            }
+            if chunk.isEmpty {
+                // Review pass #10: a trailing partial line (bytes received
+                // that never got a `\n` before EOF) used to be silently
+                // dropped. JSON-RPC stdio is conventionally newline-delimited
+                // but a robust server should at least try to parse the
+                // residual buffer as a final message — anything else is
+                // silent data loss. If parsing fails we log to stderr
+                // (NEVER stdout — that channel is reserved for JSON-RPC
+                // responses and a stray write would corrupt the stream).
+                Self.flushResidualBuffer(&buffer, handle: handleLine, logger: logger)
+                logger.info("stdin EOF; shutting down")
+                break readLoop
+            }
+            buffer.append(chunk)
+
+            for line in Self.extractLines(buffer: &buffer) {
+                handleLine(line)
+            }
+
+            // Cap how much we'll buffer between newlines. A peer streaming
+            // bytes without a delimiter past this limit is treated as
+            // malicious / wedged — log and exit non-zero so the host
+            // distinguishes a fault from a clean EOF (exit 0) and can
+            // relaunch us with a clear failure signal.
+            if buffer.count > Self.maxLineBytes {
+                FileHandle.standardError.write(
+                    Data("MCPServer: stdin line exceeded \(Self.maxLineBytes) bytes without newline; exiting\n".utf8)
+                )
+                logger.error("stdin line exceeded max line bytes; shutting down")
+                Darwin.exit(1)
+            }
+        }
+    }
+
+    /// Flush a non-empty residual buffer at EOF. Trims a trailing `\r`
+    /// (CRLF tolerance, same as `extractLines`) and dispatches the bytes
+    /// as a final JSON-RPC line. If the buffer is empty this is a no-op.
+    /// Pulled out as a static helper so the EOF-flush behavior is
+    /// unit-testable without faking stdin (mirroring `extractLines`).
+    static func flushResidualBuffer(
+        _ buffer: inout Data,
+        handle: (Data) -> Void,
+        logger: Logger? = nil
+    ) {
+        guard !buffer.isEmpty else { return }
+        var line = buffer
+        if line.last == 0x0D { line = line.dropLast() }
+        // The post-trim line may be empty (e.g. a bare `\r` before EOF);
+        // skip in that case so we don't ask `handleLine` to parse zero
+        // bytes (it would emit a spurious `-32700 Parse error`).
+        if !line.isEmpty {
+            logger?.info("flushing \(line.count, privacy: .public)-byte residual buffer at EOF")
+            handle(line)
+        }
+        buffer.removeAll(keepingCapacity: false)
+    }
+
+    // MARK: - Per-message handling
+
+    private func handleLine(_ line: Data) {
+        let req: RPCRequest
+        do {
+            req = try JSONDecoder().decode(RPCRequest.self, from: line)
+        } catch {
+            // Parse error — JSON-RPC defines error code -32700.
+            sendError(id: nil, code: -32700, message: "Parse error: \(error)")
+            return
+        }
+
+        guard req.jsonrpc == "2.0" else {
+            sendError(id: req.id, code: -32600, message: "Invalid JSON-RPC version")
+            return
+        }
+
+        switch req.method {
+        case "initialize":
+            handleInitialize(req)
+        case "initialized", "notifications/initialized":
+            // Notification: no response.
+            return
+        case "tools/list":
+            handleToolsList(req)
+        case "tools/call":
+            // Async — we return the response when the dispatcher resolves.
+            Task.detached { [weak self] in
+                await self?.handleToolsCall(req)
+            }
+        case "ping":
+            sendResult(id: req.id, result: .object([:]))
+        default:
+            sendError(id: req.id, code: -32601, message: "Method not found: \(req.method)")
+        }
+    }
+
+    /// MCP `serverInfo.version` value. Pulled from the bundle's
+    /// `CFBundleShortVersionString` (which xcodegen wires to
+    /// `MARKETING_VERSION` in `app/project.yml`) so bumping the bundle
+    /// version automatically updates the MCP advertisement. Falls back to
+    /// `"0.0.0"` when running outside a bundle (e.g. unit tests against
+    /// the built XCTest bundle).
+    static var serverInfoVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+    }
+
+    private func handleInitialize(_ req: RPCRequest) {
+        // Reply with our capabilities. We advertise `tools` only.
+        let result: JSONValue = .object([
+            "protocolVersion": .string("2024-11-05"),
+            "capabilities": .object([
+                "tools": .object([
+                    "listChanged": .bool(false)
+                ])
+            ]),
+            "serverInfo": .object([
+                "name": .string(AppConstants.mcpServerName),
+                "version": .string(Self.serverInfoVersion)
+            ])
+        ])
+        sendResult(id: req.id, result: result)
+    }
+
+    private func handleToolsList(_ req: RPCRequest) {
+        // Apply the Safari-specific overlays at the serving layer so the
+        // snapshot resource (the upstream-pin source of truth) stays
+        // untouched while the model still sees a Safari-correct view of
+        // each tool. Two layers of overlay run here:
+        //
+        //   * `applyAddendum` appends per-tool prose addenda to the
+        //     description (e.g. `tabs_context_mcp` returning all profile
+        //     tabs, `switch_browser` being unsupported single-instance).
+        //   * `applyOverlay` rewrites targeted slots in the inputSchema
+        //     (today: `form_input.value` accepts `string[]` to reach the
+        //     `<select multiple>` REPLACE-semantics path).
+        //
+        // Both paths preserve the snapshot bytes on disk; the upstream
+        // pin test (`tests/schemas/upstream-pin.test.ts`) verifies that
+        // invariant.
+        let tools: [JSONValue] = registry.tools.map { def in
+            .object([
+                "name": .string(def.name),
+                "description": .string(ToolRegistry.applyAddendum(name: def.name, base: def.description)),
+                "inputSchema": ToolRegistry.applyOverlay(name: def.name, base: def.inputSchema)
+            ])
+        }
+        sendResult(id: req.id, result: .object([
+            "tools": .array(tools)
+        ]))
+    }
+
+    private func handleToolsCall(_ req: RPCRequest) async {
+        guard case let .object(params)? = req.params else {
+            sendError(id: req.id, code: -32602, message: "Invalid params: expected object")
+            return
+        }
+        guard case let .string(name)? = params["name"] else {
+            sendError(id: req.id, code: -32602, message: "Invalid params: missing 'name'")
+            return
+        }
+        let arguments = params["arguments"] ?? .object([:])
+
+        // Defense in depth: validate `arguments` against the tool's
+        // declared `inputSchema` *before* we burn an IPC round-trip.
+        // The TS handlers re-validate via Zod, but rejecting obvious
+        // garbage here gives the MCP client a clear, fast error.
+        //
+        // We validate against the OVERLAID schema (the same schema served
+        // to clients via `tools/list`) so a Safari client honoring the
+        // documented schema isn't rejected here. Today this only matters
+        // for `form_input.value: string[]` — the snapshot-only schema
+        // would still pass validation because `oneOf` is unsupported by
+        // our minimal validator, but tying validation to the same view
+        // the client sees keeps the two paths from drifting later.
+        if let def = registry.getTool(name: name) {
+            let effectiveSchema = ToolRegistry.applyOverlay(name: name, base: def.inputSchema)
+            let validation = SchemaValidator.validate(arguments, against: effectiveSchema)
+            if case let .invalid(path, message) = validation {
+                sendError(
+                    id: req.id,
+                    code: -32602,
+                    message: "Invalid params for tool '\(name)': \(path): \(message)"
+                )
+                return
+            }
+        }
+
+        do {
+            let result = try await dispatcher.call(name: name, params: arguments)
+            // MCP `tools/call` result shape: `{ content: [{ type: "text", text: <stringified> }] }`.
+            // We pass the raw JSON through as the text payload. Clients that
+            // know the schema (which is what `tools/list` returns) parse it.
+            let text = jsonString(from: result)
+            let mcpResult: JSONValue = .object([
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string(text)
+                    ])
+                ]),
+                "isError": .bool(false)
+            ])
+            sendResult(id: req.id, result: mcpResult)
+        } catch let err as ToolDispatcher.DispatchError {
+            // Surface tool errors as `isError: true` content so MCP clients
+            // can display them. The wire-level error code goes into `data`
+            // alongside the optional error data payload.
+            let code = err.code.rawValue
+            let mcpResult: JSONValue = .object([
+                "content": .array([
+                    .object([
+                        "type": .string("text"),
+                        "text": .string("[\(code)] \(err.message)")
+                    ])
+                ]),
+                "isError": .bool(true),
+                "_meta": .object([
+                    "code": .string(code),
+                    "data": err.data ?? .null
+                ])
+            ])
+            sendResult(id: req.id, result: mcpResult)
+        } catch {
+            sendError(id: req.id, code: -32603, message: "Internal error: \(error)")
+        }
+    }
+
+    // MARK: - Output helpers
+
+    private func sendResult(id: JSONValue?, result: JSONValue) {
+        var obj: [String: JSONValue] = [
+            "jsonrpc": .string("2.0"),
+            "result": result
+        ]
+        if let id { obj["id"] = id }
+        emit(.object(obj))
+    }
+
+    private func sendError(id: JSONValue?, code: Int, message: String, data: JSONValue? = nil) {
+        var errObj: [String: JSONValue] = [
+            "code": .int(Int64(code)),
+            "message": .string(message)
+        ]
+        if let data { errObj["data"] = data }
+        var obj: [String: JSONValue] = [
+            "jsonrpc": .string("2.0"),
+            "error": .object(errObj)
+        ]
+        if let id { obj["id"] = id } else { obj["id"] = .null }
+        emit(.object(obj))
+    }
+
+    /// Serialize the JSON value and write it as a single newline-terminated
+    /// line to stdout. All writes go through the dedicated queue so async
+    /// completions don't interleave bytes.
+    ///
+    /// If stdout's read end has been closed (e.g. Claude Code exited),
+    /// `write(2)` returns `EPIPE`. Continuing past that wedges the server
+    /// in a state where every response is silently dropped — better to
+    /// log to stderr and exit non-zero so the host can distinguish an
+    /// honest EOF (exit 0) from an aborted run (exit 1) and the process
+    /// is reaped cleanly so the host can relaunch us on the next request.
+    private func emit(_ value: JSONValue) {
+        let line = jsonString(from: value) + "\n"
+        guard let data = line.data(using: .utf8) else { return }
+        writeQueue.sync {
+            data.withUnsafeBytes { ptr in
+                guard let base = ptr.baseAddress else { return }
+                var written = 0
+                while written < data.count {
+                    let n = Darwin.write(1, base.advanced(by: written), data.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        let e = errno
+                        let msg = "MCPServer: stdout write failed (errno=\(e)); shutting down\n"
+                        FileHandle.standardError.write(Data(msg.utf8))
+                        Darwin.exit(1)
+                    }
+                    if n == 0 {
+                        FileHandle.standardError.write(
+                            Data("MCPServer: stdout returned 0 bytes; shutting down\n".utf8)
+                        )
+                        Darwin.exit(1)
+                    }
+                    written += n
+                }
+            }
+        }
+    }
+
+    private func jsonString(from value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        do {
+            let data = try encoder.encode(value)
+            return String(data: data, encoding: .utf8) ?? "null"
+        } catch {
+            return "null"
+        }
+    }
+}

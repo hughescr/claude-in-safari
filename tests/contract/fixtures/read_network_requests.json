@@ -1,0 +1,47 @@
+{
+  "tool": "read_network_requests",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000110",
+        "kind": "tool_request",
+        "tool": "read_network_requests",
+        "params": { "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000110",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "requests": [
+            { "t": 1700000000000, "type": "fetch", "method": "GET", "url": "https://api.example.com/v1/things", "status": 200 }
+          ],
+          "cleared": false
+        }
+      }
+    },
+    {
+      "name": "filtered-and-cleared",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000111",
+        "kind": "tool_request",
+        "tool": "read_network_requests",
+        "params": { "tabId": 1, "urlPattern": "api.example.com", "limit": 25, "clear": true }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000111",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "requests": [],
+          "cleared": true
+        }
+      }
+    }
+  ]
+}

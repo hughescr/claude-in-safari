@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(bun install:*)",
+      "Bash(bun run lint*)",
+      "Bash(bun run typecheck:*)",
+      "Bash(bun test*)",
+      "Bash(bun run test:*)",
+      "Bash(bun run dead-code*)",
+      "Bash(bun run clones*)",
+      "Bash(bun run check:*)",
+      "Bash(bun run build*)",
+      "Bash(bun run snapshot:*)"
+    ]
+  }
+}

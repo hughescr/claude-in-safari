@@ -1,0 +1,70 @@
+{
+  "tool": "read_console_messages",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000100",
+        "kind": "tool_request",
+        "tool": "read_console_messages",
+        "params": { "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000100",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "messages": [
+            { "t": 1700000000000, "level": "log", "args": ["hello"] }
+          ],
+          "cleared": false
+        }
+      }
+    },
+    {
+      "name": "filtered-and-cleared",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000101",
+        "kind": "tool_request",
+        "tool": "read_console_messages",
+        "params": { "tabId": 1, "onlyErrors": true, "limit": 50, "clear": true }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000101",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "messages": [
+            { "t": 1700000000000, "level": "error", "args": ["boom"] }
+          ],
+          "cleared": true
+        }
+      }
+    },
+    {
+      "name": "permission-denied",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000102",
+        "kind": "tool_request",
+        "tool": "read_console_messages",
+        "params": { "tabId": 7 }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000102",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "permission_denied",
+          "message": "read_console_messages: tab 7 is on a privileged URL where content scripts cannot attach",
+          "data": { "tabId": 7, "url": "safari-web-extension://internal" }
+        }
+      }
+    }
+  ]
+}

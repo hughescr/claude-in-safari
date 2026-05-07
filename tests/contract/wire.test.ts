@@ -1,0 +1,817 @@
+/**
+ * Wire-protocol contract tests (P13).
+ *
+ * For every tool registered in `dispatch.ts`, exercise:
+ *   1. A valid `ToolRequest` envelope (parsed via `parseEnvelope`)
+ *   2. dispatched via `dispatch(env, send)` against a real production-shaped
+ *      registry (using the mock browser/refMap/drainSource).
+ *   3. The captured response envelope is then re-validated via `parseEnvelope`.
+ *   4. We assert `kind`, `id`, and `ok` match the expected outcome and that
+ *      the result/error shape is JSON-serializable.
+ *
+ * NotSupportedError-only tools (file_upload, upload_image, switch_browser,
+ * shortcuts_*) and the export action of gif_creator are exercised on the
+ * error path.
+ *
+ * The 20-tool coverage assertion at the bottom guarantees this test file
+ * stays exhaustive: a new tool added to `TOOL_NAMES` will fail the count
+ * check until a case is added here.
+ */
+
+import { beforeEach, describe, expect, it } from 'bun:test';
+import { ErrorCode, InvalidStateError } from '@/errors';
+import {
+    dispatch,
+    type ToolHandler,
+    type ToolRegistry
+} from '@/extension/background/dispatch';
+import {
+    type BatchHandlerLookup,
+    buildBrowserBatchHandler
+} from '@/extension/batch';
+import {
+    buildComputerHandler,
+    buildGifCreatorHandler,
+    resetGifStateForTesting
+} from '@/extension/capture';
+import {
+    buildFindHandler,
+    buildGetPageTextHandler,
+    buildReadPageHandler,
+    refMap,
+    resetRefMapForTesting
+} from '@/extension/dom';
+import {
+    buildReadConsoleMessagesHandler,
+    buildReadNetworkRequestsHandler,
+    type DrainConsoleEntry,
+    type DrainNetworkEntry,
+    type DrainSource
+} from '@/extension/drains';
+import {
+    buildFormInputHandler,
+    buildJavascriptHandler
+} from '@/extension/input';
+import {
+    buildFileUploadHandler,
+    buildShortcutsExecuteHandler,
+    buildShortcutsListHandler,
+    buildSwitchBrowserHandler,
+    buildUploadImageHandler
+} from '@/extension/stubs';
+import {
+    buildNavigateHandler,
+    buildResizeWindowHandler,
+    buildTabsCloseHandler,
+    buildTabsContextHandler,
+    buildTabsCreateHandler
+} from '@/extension/tabs';
+import {
+    parseEnvelope,
+    PROTOCOL_VERSION,
+    type ToolName,
+    TOOL_NAMES,
+    type ToolRequest,
+    type ToolResponse,
+    type ToolResponseErr,
+    type ToolResponseOk
+} from '@/shared';
+
+interface ContractCaseExpect {
+    ok:         boolean
+    /** Required when ok=false. */
+    errorCode?: ErrorCode
+}
+
+interface ContractCase {
+    name:    string
+    request: { tool: ToolName, params: unknown }
+    expect:  ContractCaseExpect
+}
+
+interface ToolContract {
+    tool:  ToolName
+    cases: ContractCase[]
+}
+
+// ─── Mock browser API used across all handlers ────────────────────────────
+
+interface ScriptingFrameResult<T> { result?: T, error?: unknown }
+
+interface ContractTabRecord {
+    id:       number
+    windowId: number
+    index:    number
+    url:      string
+    title:    string
+    active:   boolean
+}
+
+interface ContractBrowserOptions {
+    tabs?:                  ContractTabRecord[]
+    /** Default screenshot data URL. */
+    screenshot?:            string
+    /**
+     * Per-call executeScript stub keyed on the function name. The injected
+     * functions all carry a `.name` we can switch on (e.g. `readPageInjected`).
+     */
+    executeScriptByFnName?: Record<string, unknown>
+}
+
+interface ContractBrowser {
+    tabs: {
+        get:               (tabId: number) => Promise<{ id: number, windowId?: number }>
+        update:            (tabId: number, props: { url: string }) => Promise<{ id: number, url: string }>
+        goForward:         (tabId: number) => Promise<void>
+        goBack:            (tabId: number) => Promise<void>
+        query:             (q: Record<string, unknown>) => Promise<ContractTabRecord[]>
+        create:            (props: Record<string, unknown>) => Promise<ContractTabRecord>
+        remove:            (tabId: number) => Promise<void>
+        captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
+    }
+    windows: {
+        update: (windowId: number, props: { width: number, height: number }) => Promise<{ id: number, width: number, height: number }>
+    }
+    scripting: {
+        executeScript: <T, A extends unknown[]>(details: {
+            target: { tabId: number, allFrames?: boolean }
+            func:   (...args: A) => T
+            args:   A
+            world?: 'MAIN' | 'ISOLATED'
+        }) => Promise<ScriptingFrameResult<T>[]>
+    }
+}
+
+function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser {
+    const baseTab: ContractTabRecord = {
+        id:       1,
+        windowId: 100,
+        index:    0,
+        url:      'about:blank',
+        title:    '',
+        active:   true,
+    };
+    let tabsList = opts.tabs === undefined ? [baseTab] : [...opts.tabs];
+    const screenshot = opts.screenshot ?? 'data:image/png;base64,AAA';
+    const findTab = (tabId: number): ContractTabRecord | undefined => tabsList.find(t => t.id === tabId);
+    return {
+        tabs: {
+            get(tabId) {
+                const tab = findTab(tabId);
+                if(tab === undefined) {
+                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                }
+                return Promise.resolve({ id: tab.id, windowId: tab.windowId });
+            },
+            update(tabId, props) {
+                const tab = findTab(tabId);
+                if(tab === undefined) {
+                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                }
+                tab.url = props.url;
+                return Promise.resolve({ id: tab.id, url: tab.url });
+            },
+            goForward(tabId) {
+                if(findTab(tabId) === undefined) {
+                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                }
+                return Promise.resolve();
+            },
+            goBack(tabId) {
+                if(findTab(tabId) === undefined) {
+                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                }
+                return Promise.resolve();
+            },
+            query(_q) {
+                return Promise.resolve([...tabsList]);
+            },
+            create(props) {
+                const created: ContractTabRecord = {
+                    id:       (tabsList.at(-1)?.id ?? 0) + 1,
+                    windowId: 1,
+                    index:    tabsList.length,
+                    url:      typeof props.url === 'string' ? props.url : 'about:blank',
+                    title:    '',
+                    active:   true,
+                };
+                tabsList.push(created);
+                return Promise.resolve(created);
+            },
+            remove(tabId) {
+                const idx = tabsList.findIndex(t => t.id === tabId);
+                if(idx === -1) {
+                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                }
+                tabsList = [...tabsList.slice(0, idx), ...tabsList.slice(idx + 1)];
+                return Promise.resolve();
+            },
+            captureVisibleTab(_windowId, _options) {
+                return Promise.resolve(screenshot);
+            },
+        },
+        windows: {
+            update(windowId, props) {
+                return Promise.resolve({ id: windowId, width: props.width, height: props.height });
+            },
+        },
+        scripting: {
+            executeScript<T, A extends unknown[]>(details: {
+                target: { tabId: number, allFrames?: boolean }
+                func:   (...args: A) => T
+                args:   A
+                world?: 'MAIN' | 'ISOLATED'
+            }): Promise<ScriptingFrameResult<T>[]> {
+                if(findTab(details.target.tabId) === undefined) {
+                    return Promise.reject(new Error(`No tab with id: ${details.target.tabId.toString()}`));
+                }
+                const fnName = details.func.name;
+                const stubResult = opts.executeScriptByFnName?.[fnName];
+                // boundary cast: stubbed result is shaped to match the per-injected-function output type by the test author
+                return Promise.resolve([{ result: stubResult as T }]);
+            },
+        },
+    };
+}
+
+// ─── Drain source built around in-memory queues ───────────────────────────
+
+interface ContractDrainSeed {
+    console?: Map<number, DrainConsoleEntry[]>
+    network?: Map<number, DrainNetworkEntry[]>
+}
+
+function makeDrainSource(seed: ContractDrainSeed = {}): DrainSource {
+    const consoleMap = seed.console ?? new Map<number, DrainConsoleEntry[]>();
+    const networkMap = seed.network ?? new Map<number, DrainNetworkEntry[]>();
+    return {
+        drainConsole(tabId, options): DrainConsoleEntry[] {
+            const arr = consoleMap.get(tabId) ?? [];
+            const snapshot = [...arr];
+            if(options.clear === true) {
+                consoleMap.set(tabId, []);
+            }
+            return snapshot;
+        },
+        drainNetwork(tabId, options): DrainNetworkEntry[] {
+            const arr = networkMap.get(tabId) ?? [];
+            const snapshot = [...arr];
+            if(options.clear === true) {
+                networkMap.set(tabId, []);
+            }
+            return snapshot;
+        },
+    };
+}
+
+// ─── Build a fully-wired registry with stubs for each handler ─────────────
+
+const SEED_TIMESTAMP = 1_700_000_000_000;
+
+function buildContractRegistry(): { registry: ToolRegistry } {
+    resetRefMapForTesting();
+
+    // Seed the ref-map for handlers that use it (form_input, computer.scroll_to).
+    refMap.allocate(1, '[data-claude-ref="el-1"]');
+
+    const consoleByTab = new Map<number, DrainConsoleEntry[]>([
+        [1, [
+            { t: SEED_TIMESTAMP, level: 'log', args: ['hello'] },
+            { t: SEED_TIMESTAMP + 1, level: 'error', args: ['boom'] },
+        ]],
+    ]);
+    const networkByTab = new Map<number, DrainNetworkEntry[]>([
+        [1, [
+            { t: SEED_TIMESTAMP, type: 'fetch', method: 'GET', url: 'https://api.example.com/v1/things', status: 200 },
+        ]],
+    ]);
+    const drainSource = makeDrainSource({ console: consoleByTab, network: networkByTab });
+
+    // executeScript stubs keyed by injected fn name.
+    const executeScriptByFnName: Record<string, unknown> = {
+        readPageInjected: {
+            root: {
+                refId:      'inj_1',
+                tagName:    'BODY',
+                role:       '',
+                name:       '',
+                selector:   '[data-claude-ref="inj_1"]',
+                attributes: {},
+                children:   [],
+            },
+            truncated: false,
+            chars:     100,
+            url:       'https://example.com',
+            title:     'Example',
+        },
+        getPageTextInjected: {
+            text:      'Example body text',
+            url:       'https://example.com',
+            title:     'Example',
+            truncated: false,
+        },
+        findInjected: {
+            matches: [
+                {
+                    refId:      'inj_1',
+                    selector:   '[data-claude-ref="inj_1"]',
+                    tagName:    'BUTTON',
+                    text:       'Sign in',
+                    role:       'button',
+                    attributes: { type: 'submit' },
+                    score:      100,
+                },
+            ],
+            total: 1,
+        },
+        javascriptInjected: { ok: true, result: 2 },
+        formInputInjected:  { value: 'hello', applied: true },
+        scrollInjected:     { scrolledX: 0, scrolledY: 300 },
+        scrollToInjected:   { scrolled: true },
+        hoverInjected:      { hovered: true },
+        typeInjected:       { typed: true, method: 'execCommand' },
+        clickInjected:      { clicked: true, coordinate: [100, 200] },
+    };
+
+    const browser = makeContractBrowser({ executeScriptByFnName });
+
+    const stubs: Record<ToolName, ToolHandler> = Object.fromEntries(
+        TOOL_NAMES.map((name): readonly [ToolName, ToolHandler] => [
+            name,
+            () => Promise.reject(new Error(`overlay missing for ${name}`)),
+        ])
+    ) as Record<ToolName, ToolHandler>;
+
+    // Use a fixed timer api for gif_creator so start_recording doesn't kick off
+    // a real interval that leaks past the test.
+    const gifTimerApi = {
+        setInterval:   (_cb: () => void, _ms: number): unknown => 0,
+        clearInterval: (_h: unknown): void => undefined,
+        now:           (): number => SEED_TIMESTAMP,
+    };
+    const syncSetTimeout = (cb: () => void, _ms: number): unknown => {
+        cb();
+        return 0;
+    };
+
+    const overlay: Partial<Record<ToolName, ToolHandler>> = {
+        navigate:              buildNavigateHandler(browser),
+        tabs_create_mcp:       buildTabsCreateHandler(browser),
+        tabs_close_mcp:        buildTabsCloseHandler(browser),
+        tabs_context_mcp:      buildTabsContextHandler(browser),
+        read_page:             buildReadPageHandler({ browser, refMap }),
+        get_page_text:         buildGetPageTextHandler({ browser, refMap }),
+        find:                  buildFindHandler({ browser, refMap }),
+        javascript_tool:       buildJavascriptHandler({ browser, refMap }),
+        form_input:            buildFormInputHandler({ browser, refMap }),
+        resize_window:         buildResizeWindowHandler(browser),
+        read_console_messages: buildReadConsoleMessagesHandler(drainSource),
+        read_network_requests: buildReadNetworkRequestsHandler(drainSource),
+        gif_creator:           buildGifCreatorHandler({ browser, timerApi: gifTimerApi }),
+        computer:              buildComputerHandler({ browser, refMap, setTimeout: syncSetTimeout }),
+        file_upload:           buildFileUploadHandler(),
+        upload_image:          buildUploadImageHandler(),
+        switch_browser:        buildSwitchBrowserHandler(),
+        shortcuts_execute:     buildShortcutsExecuteHandler(),
+        shortcuts_list:        buildShortcutsListHandler(),
+    };
+    const composed: Record<ToolName, ToolHandler> = { ...stubs, ...overlay };
+    const lookup: BatchHandlerLookup = name => composed[name as ToolName];
+    composed.browser_batch = buildBrowserBatchHandler(lookup);
+    return { registry: composed };
+}
+
+// ─── Per-tool contract cases ─────────────────────────────────────────────
+
+const CONTRACTS: ToolContract[] = [
+    {
+        tool:  'navigate',
+        cases: [
+            {
+                name:    'happy',
+                request: { tool: 'navigate', params: { url: 'https://example.com', tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'tab-not-found',
+                request: { tool: 'navigate', params: { url: 'https://x.com', tabId: 999 } },
+                expect:  { ok: false, errorCode: ErrorCode.TabNotFound },
+            },
+        ],
+    },
+    {
+        tool:  'tabs_create_mcp',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'tabs_create_mcp', params: {} },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'tabs_close_mcp',
+        cases: [
+            {
+                name:    'happy',
+                request: { tool: 'tabs_close_mcp', params: { tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'tab-not-found',
+                request: { tool: 'tabs_close_mcp', params: { tabId: 999 } },
+                expect:  { ok: false, errorCode: ErrorCode.TabNotFound },
+            },
+        ],
+    },
+    {
+        tool:  'tabs_context_mcp',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'tabs_context_mcp', params: {} },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'read_page',
+        cases: [
+            {
+                name:    'happy',
+                request: { tool: 'read_page', params: { tabId: 1, depth: 5, max_chars: 5000 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'invalid-params',
+                request: { tool: 'read_page', params: { tabId: 'oops' } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidParams },
+            },
+        ],
+    },
+    {
+        tool:  'get_page_text',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'get_page_text', params: { tabId: 1 } },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'find',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'find', params: { query: 'Sign in', tabId: 1 } },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'javascript_tool',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'javascript_tool', params: { action: 'javascript_exec', text: '1 + 1', tabId: 1 } },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'form_input',
+        cases: [
+            {
+                name:    'happy',
+                request: { tool: 'form_input', params: { ref: 'ref_1', value: 'hello', tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'invalid-ref',
+                request: { tool: 'form_input', params: { ref: 'ref_missing', value: 'x', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidRef },
+            },
+            {
+                // Safari-specific schema overlay (review pass #14 fix #3):
+                // the `string[]` form is required for `<select multiple>`
+                // REPLACE semantics with multiple selected options. The
+                // upstream snapshot's `value.oneOf` lists 3 arms; the
+                // Safari `safariSchemaOverlays` map in `ToolRegistry.swift`
+                // appends a 4th array arm at `tools/list` time so the
+                // model sees the wider type. The runtime handler's
+                // `isStringArray` accept set is the upstream set ∪ the
+                // Safari extension, which is what makes this contract
+                // case pass through `dispatch()` without rejection.
+                // See `docs/PROTOCOL.md` "Safari-specific schema
+                // differences".
+                name:    'select-multiple-array-value',
+                request: { tool: 'form_input', params: { ref: 'ref_1', value: ['a', 'c'], tabId: 1 } },
+                expect:  { ok: true },
+            },
+        ],
+    },
+    {
+        tool:  'file_upload',
+        cases: [{
+            name:    'not-supported',
+            request: { tool: 'file_upload', params: { paths: ['/tmp/x'], ref: 'ref_1', tabId: 1 } },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+        }],
+    },
+    {
+        tool:  'read_console_messages',
+        cases: [
+            {
+                name:    'happy',
+                request: { tool: 'read_console_messages', params: { tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'only-errors-cleared',
+                request: { tool: 'read_console_messages', params: { tabId: 1, onlyErrors: true, clear: true } },
+                expect:  { ok: true },
+            },
+        ],
+    },
+    {
+        tool:  'read_network_requests',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'read_network_requests', params: { tabId: 1 } },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'gif_creator',
+        cases: [
+            {
+                name:    'start-recording',
+                request: { tool: 'gif_creator', params: { action: 'start_recording', tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'stop-recording',
+                request: { tool: 'gif_creator', params: { action: 'stop_recording', tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'export-not-supported',
+                request: { tool: 'gif_creator', params: { action: 'export', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+            },
+            {
+                name:    'clear',
+                request: { tool: 'gif_creator', params: { action: 'clear', tabId: 1 } },
+                expect:  { ok: true },
+            },
+        ],
+    },
+    {
+        tool:  'computer',
+        cases: [
+            {
+                name:    'screenshot',
+                request: { tool: 'computer', params: { action: 'screenshot', tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'wait',
+                request: { tool: 'computer', params: { action: 'wait', tabId: 1, duration: 0.5 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'scroll',
+                request: { tool: 'computer', params: { action: 'scroll', tabId: 1, scroll_direction: 'down' } },
+                expect:  { ok: true },
+            },
+            {
+                // Most-common pattern: model called read_page, got ref_1
+                // back, now clicks it. The Swift dispatcher routes
+                // ref-only clicks to this JS handler, which resolves the
+                // ref via the per-tab ref-map and dispatches a synthetic
+                // click in the page world.
+                name:    'left-click-by-ref',
+                request: { tool: 'computer', params: { action: 'left_click', tabId: 1, ref: 'ref_1' } },
+                expect:  { ok: true },
+            },
+            {
+                // Click without ref or coordinate is rejected by the JS
+                // path with a clear `invalid_params` error (the native
+                // dispatcher only handles the explicit-coordinate path
+                // and defers everything else here).
+                name:    'left-click-missing-positional',
+                request: { tool: 'computer', params: { action: 'left_click', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidParams },
+            },
+            {
+                // Drag with a ref endpoint is intentionally narrowed in
+                // v1 — see the JSDoc on doRefDrag in computer.ts.
+                name:    'drag-with-ref-not-yet-supported',
+                request: { tool: 'computer', params: { action: 'left_click_drag', tabId: 1, ref: 'ref_1' } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidParams },
+            },
+            {
+                // Wire-contract coverage for the unified `scroll_to`
+                // ref-missing path (Pass #7 unification: missing-ref now
+                // surfaces as `InvalidRefError`, not `InvalidParamsError`).
+                // Unit tests already pin this behavior at the handler
+                // level (`tests/unit/handlers/computer.test.ts:128-159`);
+                // this case proves the wire envelope carries the unified
+                // code through `dispatch()` and `parseEnvelope()` without
+                // drift. The seeded ref-map only contains `ref_1`, so
+                // `ref_missing` resolves to undefined and the handler
+                // rejects before any injection.
+                name:    'scroll-to-with-missing-ref',
+                request: { tool: 'computer', params: { action: 'scroll_to', tabId: 1, ref: 'ref_missing' } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidRef },
+            },
+            {
+                // Wire-contract counterpart for `hover` — same unified
+                // ref-missing lane as `scroll_to` above.
+                name:    'hover-with-missing-ref',
+                request: { tool: 'computer', params: { action: 'hover', tabId: 1, ref: 'ref_missing' } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidRef },
+            },
+        ],
+    },
+    {
+        tool:  'resize_window',
+        cases: [
+            {
+                name:    'happy',
+                request: { tool: 'resize_window', params: { width: 1280, height: 800, tabId: 1 } },
+                expect:  { ok: true },
+            },
+            {
+                name:    'tab-not-found',
+                request: { tool: 'resize_window', params: { width: 1280, height: 800, tabId: 999 } },
+                expect:  { ok: false, errorCode: ErrorCode.TabNotFound },
+            },
+        ],
+    },
+    {
+        tool:  'shortcuts_execute',
+        cases: [{
+            name:    'not-supported',
+            request: { tool: 'shortcuts_execute', params: { name: 'Some Shortcut' } },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+        }],
+    },
+    {
+        tool:  'shortcuts_list',
+        cases: [{
+            name:    'not-supported',
+            request: { tool: 'shortcuts_list', params: {} },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+        }],
+    },
+    {
+        tool:  'browser_batch',
+        cases: [{
+            name:    'happy',
+            request: { tool: 'browser_batch', params: { actions: [{ name: 'tabs_context_mcp', input: {} }] } },
+            expect:  { ok: true },
+        }],
+    },
+    {
+        tool:  'upload_image',
+        cases: [{
+            name:    'not-supported',
+            request: { tool: 'upload_image', params: { imageId: 'img_x', ref: 'ref_1', tabId: 1 } },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+        }],
+    },
+    {
+        tool:  'switch_browser',
+        cases: [{
+            name:    'not-supported',
+            request: { tool: 'switch_browser', params: { browser: 'chrome' } },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+        }],
+    },
+];
+
+// Sanity: every TOOL_NAME has at least one contract case.
+const COVERED_TOOLS = new Set(CONTRACTS.map(c => c.tool));
+
+describe('wire-protocol contract', () => {
+    beforeEach(() => {
+        // gif_creator owns module-singleton state keyed by tabId. Without an
+        // explicit reset, gif cases that ran here can leave entries behind
+        // that confuse `tests/unit/handlers/gif-creator.test.ts` (run later
+        // in the same Bun process).
+        resetGifStateForTesting();
+    });
+
+    it('covers every registered tool', () => {
+        const missing = TOOL_NAMES.filter(name => !COVERED_TOOLS.has(name));
+        expect(missing).toEqual([]);
+        expect(COVERED_TOOLS.size).toBe(TOOL_NAMES.length);
+    });
+
+    for(const contract of CONTRACTS) {
+        describe(contract.tool, () => {
+            for(const c of contract.cases) {
+                it(c.name, async () => {
+                    const { registry } = buildContractRegistry();
+                    const id = `req-${contract.tool}-${c.name}`;
+                    const rawRequest: ToolRequest = {
+                        v:      PROTOCOL_VERSION,
+                        id,
+                        kind:   'tool_request',
+                        tool:   c.request.tool,
+                        params: c.request.params,
+                    };
+                    // 1. Round-trip the request through parseEnvelope (validates outbound shape).
+                    const reqEnv = parseEnvelope(structuredClone(rawRequest));
+                    expect(reqEnv.kind).toBe('tool_request');
+
+                    // 2. Dispatch.
+                    const responses: ToolResponse[] = [];
+                    await dispatch(reqEnv, (r) => {
+                        responses.push(r);
+                    }, { registry });
+
+                    expect(responses).toHaveLength(1);
+                    const [resp] = responses as [ToolResponse];
+
+                    // 3. Round-trip through parseEnvelope (validates inbound wire shape).
+                    const reparsed = parseEnvelope(structuredClone(resp));
+                    expect(reparsed.kind).toBe('tool_response');
+                    expect(reparsed.id).toBe(id);
+                    expect(reparsed.v).toBe(PROTOCOL_VERSION);
+
+                    if(c.expect.ok) {
+                        expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+                        const ok = reparsed as ToolResponseOk;
+                        expect(ok.result).toBeDefined();
+                    } else {
+                        expect(reparsed.kind === 'tool_response' && reparsed.ok === false).toBe(true);
+                        const err = reparsed as ToolResponseErr;
+                        expect(err.error.code).toBe(c.expect.errorCode ?? ErrorCode.InternalError);
+                        expect(err.error.message).toBeTypeOf('string');
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Pass #9 addition: prove the wire envelope can carry the `invalid_state`
+     * error code end-to-end. The `gif_creator` race that throws this error
+     * (concurrent `clear()` during `start_recording`'s `tabs.get` await) is
+     * pinned at the unit-test level — see
+     * `tests/unit/handlers/gif-creator.test.ts` "REJECTS with InvalidStateError
+     * when clear races during the tabs.get await". Reproducing that race
+     * deterministically inside `dispatch()` would require threading a deferred
+     * `tabs.get` resolver through `buildContractRegistry`, which is more
+     * machinery than the contract test deserves.
+     *
+     * Instead we install a one-shot stub for `gif_creator` that throws
+     * `InvalidStateError` directly. The stub plays the same role as the real
+     * handler from the dispatcher's perspective — it returns a rejection
+     * carrying a `SafariConnectorError` subclass — and we assert the response
+     * envelope round-trips through `parseEnvelope` with `ok: false`,
+     * `error.code: 'invalid_state'`. This covers the wire-protocol contract
+     * for the new error code without simulating the underlying race twice.
+     */
+    it('gif_creator invalid_state round-trips through the wire envelope', async () => {
+        const { registry: baseRegistry } = buildContractRegistry();
+        // Override gif_creator with a handler that simulates the race-fix
+        // outcome: the handler observes a superseded session mid-call and
+        // throws InvalidStateError with the same shape the production
+        // handler emits in `startRecordingCanceledError`. The base registry
+        // is `Readonly<Record<...>>`, so we spread + override into a fresh
+        // mutable object before re-typing it as `ToolRegistry`.
+        const registry: ToolRegistry = {
+            ...baseRegistry,
+            gif_creator: () => Promise.reject(
+                new InvalidStateError(
+                    'gif_creator: start_recording was canceled by a concurrent clear()/start_recording call',
+                    { tabId: 1, action: 'start_recording' }
+                )
+            ),
+        };
+
+        const id = 'req-gif_creator-invalid-state';
+        const rawRequest: ToolRequest = {
+            v:      PROTOCOL_VERSION,
+            id,
+            kind:   'tool_request',
+            tool:   'gif_creator',
+            params: { action: 'start_recording', tabId: 1 },
+        };
+        const reqEnv = parseEnvelope(structuredClone(rawRequest));
+        expect(reqEnv.kind).toBe('tool_request');
+
+        const responses: ToolResponse[] = [];
+        await dispatch(reqEnv, (r) => {
+            responses.push(r);
+        }, { registry });
+
+        expect(responses).toHaveLength(1);
+        const [resp] = responses as [ToolResponse];
+        const reparsed = parseEnvelope(structuredClone(resp));
+        expect(reparsed.kind).toBe('tool_response');
+        expect(reparsed.id).toBe(id);
+        expect(reparsed.v).toBe(PROTOCOL_VERSION);
+        expect(reparsed.kind === 'tool_response' && reparsed.ok === false).toBe(true);
+        const err = reparsed as ToolResponseErr;
+        expect(err.error.code).toBe(ErrorCode.InvalidState);
+        expect(err.error.message).toMatch(/canceled by a concurrent/);
+        // The data payload survives serialization unchanged — callers can
+        // route off `tabId` and `action` to render targeted UI.
+        expect(err.error.data).toEqual({ tabId: 1, action: 'start_recording' });
+    });
+});

@@ -1,0 +1,67 @@
+# Dependencies
+node_modules/
+bun.lockb
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Testing
+coverage/
+*.lcov
+.stryker-tmp/
+stryker.log
+reports/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.eslintcache
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Cache
+.cache/
+
+# Claude local config options
+.claude/settings.local.json
+.claude/agent-memory/
+.claude/scheduled_tasks.lock
+.serena
+
+# Scratch space
+scratch/
+
+# Running worktree
+running/
+.claude/worktrees
+
+# Safari extension build artefacts
+app/build/
+app/*.xcodeproj/
+*.safariextz
+*.safariappex
+
+# Native Resources directory is populated by build:extension
+# (the JS bundle is checked in so the repo is buildable as-is — it is the only
+# inter-language coupling between the TS side and the Swift Xcode build)

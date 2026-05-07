@@ -1,0 +1,60 @@
+{
+  "tool": "form_input",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000080",
+        "kind": "tool_request",
+        "tool": "form_input",
+        "params": { "ref": "ref_1", "value": "hello", "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000080",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "ref": "ref_1", "value": "hello", "applied": true }
+      }
+    },
+    {
+      "name": "invalid-ref",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000081",
+        "kind": "tool_request",
+        "tool": "form_input",
+        "params": { "ref": "ref_missing", "value": "x", "tabId": 1 }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000081",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "invalid_ref",
+          "message": "form_input: ref \"ref_missing\" not found for tab 1",
+          "data": { "ref": "ref_missing", "tabId": 1 }
+        }
+      }
+    },
+    {
+      "name": "select-multiple-array-value",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000082",
+        "kind": "tool_request",
+        "tool": "form_input",
+        "params": { "ref": "ref_2", "value": ["a", "c"], "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000082",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "ref": "ref_2", "value": "a,c", "applied": true }
+      }
+    }
+  ]
+}

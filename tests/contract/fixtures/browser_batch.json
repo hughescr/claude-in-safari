@@ -1,0 +1,119 @@
+{
+  "tool": "browser_batch",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000170",
+        "kind": "tool_request",
+        "tool": "browser_batch",
+        "params": {
+          "actions": [
+            { "name": "tabs_context_mcp", "input": {} },
+            { "name": "navigate", "input": { "url": "https://example.com", "tabId": 1 } }
+          ]
+        }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000170",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "results": [
+            { "ok": true, "name": "tabs_context_mcp", "result": { "tabs": [] } },
+            { "ok": true, "name": "navigate", "result": { "tabId": 1, "url": "https://example.com" } }
+          ]
+        }
+      }
+    },
+    {
+      "name": "stops-at-first-error",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000171",
+        "kind": "tool_request",
+        "tool": "browser_batch",
+        "params": {
+          "actions": [
+            { "name": "switch_browser", "input": {} }
+          ]
+        }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000171",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "results": [
+            {
+              "ok": false,
+              "name": "switch_browser",
+              "error": {
+                "code": "not_supported",
+                "message": "Safari does not support multiple browser instances; switch_browser is a no-op.",
+                "data": { "tool": "switch_browser", "requires": "platform_specific_capability" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "envelope-parse-error",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000172",
+        "kind": "tool_request",
+        "tool": "browser_batch",
+        "params": {
+          "actions": [
+            { "name": "navigate", "input": { "url": "https://example.com", "tabId": 1 } }
+          ]
+        }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000172",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "envelope_parse_error",
+          "message": "browser_batch: failed to parse inbound batch envelope; Zod issue at params.actions[0].input.tabId",
+          "data": {
+            "issues": [
+              { "path": ["params", "actions", 0, "input", "tabId"], "message": "Expected number, received string" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown-tool",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000173",
+        "kind": "tool_request",
+        "tool": "browser_batch",
+        "params": {
+          "actions": [
+            { "name": "definitely_not_a_tool", "input": {} }
+          ]
+        }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000173",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "unknown_tool",
+          "message": "browser_batch: sub-action references unknown tool \"definitely_not_a_tool\"",
+          "data": { "tool": "definitely_not_a_tool", "actionIndex": 0 }
+        }
+      }
+    }
+  ]
+}

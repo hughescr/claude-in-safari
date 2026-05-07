@@ -1,0 +1,669 @@
+/**
+ * `computer` tool handler.
+ *
+ * The Chrome-upstream `computer` action is a kitchen sink covering pointer,
+ * keyboard, scroll, and capture. On Safari WebExtensions:
+ *
+ * | Action            | v1 status   | Why |
+ * |-------------------|-------------|-----|
+ * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab` |
+ * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s |
+ * | `scroll`          | implemented (JS, primary) | `executeScript` injects `window.scrollBy` |
+ * | `scroll_to`       | implemented (JS, primary) | ref-map → `scrollIntoView` |
+ * | `hover`           | partial (JS, primary)     | synthetic `mouseover` (no native CSS hover) |
+ * | `type`            | implemented (Swift `InputEventBridge`, primary) — JS `execCommand` impl below is a fallback |
+ * | `key`             | implemented (Swift `InputEventBridge`, primary) — JS throws `NotSupportedError` if reached |
+ * | `left_click` and friends | implemented (Swift `InputEventBridge` for `coordinate`; JS synthetic-event for `ref`) |
+ * | `left_click_drag` | implemented (Swift `InputEventBridge` for both-coords; JS path narrowed — see below) |
+ * | `zoom`            | NotSupported | OffscreenCanvas + cropping deferred to a future phase |
+ * | `save_to_disk` flag | NotSupported on this layer | will return data URL only; persistence needs the host app |
+ *
+ * ## Routing
+ *
+ * In production, `app/ClaudeSafariConnector/ToolDispatcher.swift` intercepts
+ * click / drag / type / key actions that carry an explicit `coordinate` and
+ * serves them via `CGEventBridge` (real OS-level HID events). When a click
+ * action carries a `ref` instead — the common pattern after `read_page` /
+ * `find` — the native path can't resolve the per-tab ref-map and defers to
+ * the JS code below.
+ *
+ * The JS click/drag handler resolves the ref through the per-tab ref-map,
+ * injects a page-world function via `executeScript({ world: 'MAIN' })` that
+ * scrolls the element into view and dispatches a synthetic `MouseEvent`,
+ * and echoes the resolved viewport-center coordinate back to the caller.
+ * Synthetic DOM events are not OS-level: most sites accept them
+ * transparently; a few sites (e.g. heavy anti-bot frameworks) distinguish
+ * synthesized from real events. Documented v1 trade-off.
+ *
+ * `left_click_drag` is intentionally narrowed in the JS path: only the
+ * "both endpoints are pixel coordinates" case routes through the native
+ * bridge; `ref`-based start/end raise `InvalidParamsError` here, with a
+ * clear pointer to use coordinates until follow-up work covers it.
+ *
+ * The remaining `NotSupportedError`s carry a `requires` tag identifying
+ * the missing capability (e.g. `native_bridge` for actions that need the
+ * Swift host process) so the dispatcher's tooling can surface a coherent
+ * message if a future code path does route through the .appex (e.g. a
+ * non-macOS host).
+ */
+
+import {
+    InvalidParamsError,
+    InvalidRefError,
+    InvariantViolationError,
+    NotSupportedError,
+    TabNotFoundError
+} from '../../errors';
+import { type RefMap, validateRefId } from '../../shared';
+import { isObject } from '../../utils';
+import {
+    type InjectedClickArgs,
+    type InjectedClickDefaults,
+    type InjectedClickResult,
+    type InjectedHoverArgs,
+    type InjectedHoverResult,
+    type InjectedScrollArgs,
+    type InjectedScrollResult,
+    type InjectedScrollToArgs,
+    type InjectedScrollToResult,
+    type InjectedTypeArgs,
+    type InjectedTypeResult,
+    clickInjected,
+    hoverInjected,
+    scrollInjected,
+    scrollToInjected,
+    typeInjected
+} from './injected-scroll';
+import { type CaptureBrowserApi, captureTabScreenshot } from './screenshot';
+
+interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
+
+/** Aggregate browser API surface used by computer. */
+export interface ComputerBrowserApi extends CaptureBrowserApi {
+    scripting: {
+        executeScript: <T, A extends unknown[]>(
+            details: {
+                target: { tabId: number, allFrames?: boolean }
+                func:   (...args: A) => T
+                args:   A
+                world?: 'MAIN' | 'ISOLATED'
+            }
+        ) => Promise<ExecuteScriptFrameResult<T>[]>
+    }
+}
+
+/** Action subset implemented client-side. */
+type ComputerAction
+    = | 'screenshot'
+      | 'wait'
+      | 'scroll'
+      | 'scroll_to'
+      | 'hover'
+      | 'type'
+      | 'key'
+      | 'left_click'
+      | 'right_click'
+      | 'double_click'
+      | 'triple_click'
+      | 'left_click_drag'
+      | 'zoom';
+
+const ALL_ACTIONS: ReadonlySet<ComputerAction> = new Set<ComputerAction>([
+    'screenshot', 'wait', 'scroll', 'scroll_to', 'hover', 'type', 'key',
+    'left_click', 'right_click', 'double_click', 'triple_click',
+    'left_click_drag', 'zoom',
+]);
+
+interface ComputerParams {
+    action:           ComputerAction
+    tabId:            number
+    duration?:        number
+    coordinate?:      readonly [number, number]
+    startCoordinate?: readonly [number, number]
+    region?:          readonly [number, number, number, number]
+    text?:            string
+    ref?:             string
+    scrollDirection?: 'up' | 'down' | 'left' | 'right'
+    scrollAmount?:    number
+    saveToDisk?:      boolean
+}
+
+const MAX_WAIT_SECONDS = 10;
+
+function parseParams(raw: unknown): ComputerParams {
+    if(!isObject(raw)) {
+        throw new InvalidParamsError('computer: params must be an object');
+    }
+    const { action, tabId } = raw;
+    if(typeof action !== 'string' || !ALL_ACTIONS.has(action as ComputerAction)) {
+        throw new InvalidParamsError(`computer: unknown action "${String(action)}"`, { received: action });
+    }
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('computer: tabId must be an integer', { received: tabId });
+    }
+    const out: ComputerParams = {
+        action: action as ComputerAction,
+        tabId,
+    };
+    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk } = raw;
+    if(duration !== undefined) {
+        if(typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
+            throw new InvalidParamsError('computer: duration must be a non-negative number', { received: duration });
+        }
+        out.duration = duration;
+    }
+    if(coordinate !== undefined) {
+        out.coordinate = parseTuple(coordinate, 2, 'coordinate') as [number, number];
+    }
+    if(startCoordinate !== undefined) {
+        out.startCoordinate = parseTuple(startCoordinate, 2, 'start_coordinate') as [number, number];
+    }
+    if(region !== undefined) {
+        out.region = parseTuple(region, 4, 'region') as [number, number, number, number];
+    }
+    if(text !== undefined) {
+        if(typeof text !== 'string') {
+            throw new InvalidParamsError('computer: text must be a string', { received: text });
+        }
+        out.text = text;
+    }
+    if(ref !== undefined) {
+        // Allowlist enforcement at the boundary: every ref-accepting computer
+        // action (left_click, right_click, double_click, triple_click,
+        // left_click_drag, scroll_to, hover) must reject anything outside
+        // `ref_<digits>` before the value is forwarded to the per-tab
+        // ref-map. See `validateRefId` docstring for the threat model.
+        validateRefId(ref, 'computer');
+        out.ref = ref;
+    }
+    if(scrollDirection !== undefined) {
+        if(scrollDirection !== 'up' && scrollDirection !== 'down' && scrollDirection !== 'left' && scrollDirection !== 'right') {
+            throw new InvalidParamsError('computer: scroll_direction must be up|down|left|right', { received: scrollDirection });
+        }
+        out.scrollDirection = scrollDirection;
+    }
+    if(scrollAmount !== undefined) {
+        if(typeof scrollAmount !== 'number' || !Number.isFinite(scrollAmount) || scrollAmount <= 0) {
+            throw new InvalidParamsError('computer: scroll_amount must be a positive number', { received: scrollAmount });
+        }
+        out.scrollAmount = scrollAmount;
+    }
+    if(saveToDisk !== undefined) {
+        if(typeof saveToDisk !== 'boolean') {
+            throw new InvalidParamsError('computer: save_to_disk must be a boolean', { received: saveToDisk });
+        }
+        out.saveToDisk = saveToDisk;
+    }
+    return out;
+}
+
+function parseTuple(value: unknown, length: 2 | 4, field: string): readonly number[] {
+    if(!Array.isArray(value) || value.length !== length) {
+        throw new InvalidParamsError(`computer: ${field} must be an array of length ${length.toString()}`, { received: value });
+    }
+    for(const v of value) {
+        if(typeof v !== 'number' || !Number.isFinite(v)) {
+            throw new InvalidParamsError(`computer: ${field} entries must be finite numbers`, { received: value });
+        }
+    }
+    return value as readonly number[];
+}
+
+interface ComputerHandlerDeps {
+    browser:     ComputerBrowserApi
+    refMap:      RefMap
+    /** Override `setTimeout` for `wait` action. Tests pass a deterministic stub. */
+    setTimeout?: (cb: () => void, ms: number) => unknown
+}
+
+function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], action: string, tabId: number): T {
+    if(frames.length === 0) {
+        throw new InvariantViolationError(`computer.${action}`, 'executeScript returned no frame results', { tabId });
+    }
+    const first = frames[0];
+    if(first === undefined) {
+        throw new InvariantViolationError(`computer.${action}`, 'first frame result undefined', { tabId });
+    }
+    if(first.error !== undefined) {
+        const err = first.error;
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`computer.${action}: tab ${tabId.toString()} not found`, { tabId });
+        }
+        if(err instanceof Error) {
+            throw err;
+        }
+        throw new InvariantViolationError(`computer.${action}`, 'executeScript reported a non-Error error', { error: err });
+    }
+    if(first.result === undefined) {
+        throw new InvariantViolationError(`computer.${action}`, 'executeScript returned no result', { tabId });
+    }
+    return first.result;
+}
+
+function callExecuteScript<T, A extends unknown[]>(
+    deps: ComputerHandlerDeps,
+    tabId: number,
+    func: (...args: A) => T,
+    args: A
+): Promise<ExecuteScriptFrameResult<T>[]> {
+    return deps.browser.scripting.executeScript<T, A>({
+        target: { tabId },
+        func,
+        args,
+        world:  'MAIN',
+    });
+}
+
+interface ComputerResult {
+    action:               ComputerAction
+    tabId:                number
+    /** Present for `screenshot` and `zoom`. */
+    imageId?:             string
+    format?:              'png'
+    dataUrl?:             string
+    /** Present for `wait`. */
+    waitedMs?:            number
+    /** Present for `scroll`. */
+    scrolledX?:           number
+    scrolledY?:           number
+    /** Present for `scroll_to`. */
+    scrolled?:            boolean
+    /** Present for `hover`. */
+    hovered?:             boolean
+    /** Present for `type`. */
+    typed?:               boolean
+    method?:              'execCommand' | 'value-set'
+    reason?:              string
+    /** Echo of the requested save_to_disk flag for the screenshot path. */
+    saveToDiskRequested?: boolean
+    /** Present for click actions: synthetic-event success + resolved center. */
+    clicked?:             boolean
+    /** Echo of the resolved ref (click via ref-map). */
+    ref?:                 string
+    /** Resolved viewport-center coordinate after a ref-based click. */
+    coordinate?:          readonly [number, number]
+    /**
+     * Present for click actions: `false` if the resolved element had a
+     * zero-area bounding rect (e.g. `display: none`, off-screen, collapsed).
+     * Events were still dispatched, but the click is unlikely to have a
+     * user-visible effect.
+     */
+    visible?:             boolean
+    /**
+     * Per-event `defaultPrevented` flags from the synthetic click sequence.
+     * Each key (`pointerdown`, `mousedown`, `pointerup`, `mouseup`, `click`
+     * or `contextmenu`, optional `dblclick`) is `true` when a page listener
+     * called `preventDefault()` on that step, `false` otherwise. Lets the
+     * model detect input throttling, drag-prevention, or anti-bot handlers
+     * that actively reject the click. See {@link InjectedClickDefaults}.
+     */
+    defaults?:            InjectedClickDefaults
+}
+
+export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown) => Promise<ComputerResult> {
+    const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
+    return async (rawParams: unknown): Promise<ComputerResult> => {
+        const parsed = parseParams(rawParams);
+        switch(parsed.action) {
+            case 'screenshot': {
+                return doScreenshot(parsed, deps.browser);
+            }
+            case 'wait': {
+                return doWait(parsed, setTimeoutFn);
+            }
+            case 'scroll': {
+                return doScroll(parsed, deps);
+            }
+            case 'scroll_to': {
+                return doScrollTo(parsed, deps);
+            }
+            case 'hover': {
+                return doHover(parsed, deps);
+            }
+            case 'type': {
+                return doType(parsed, deps);
+            }
+            case 'key': {
+                throw new NotSupportedError(
+                    'computer.key: synthetic KeyboardEvents do not trigger native input handling. '
+                    + 'Real key presses require the native bridge (planned: P11 CGEvent).',
+                    { tool: 'computer', action: 'key', requires: 'native_bridge' }
+                );
+            }
+            case 'left_click':
+            case 'right_click':
+            case 'double_click':
+            case 'triple_click': {
+                return doRefClick(parsed.action, parsed, deps);
+            }
+            case 'left_click_drag': {
+                return doRefDrag(parsed);
+            }
+            case 'zoom': {
+                throw new NotSupportedError(
+                    'computer.zoom: viewport-region capture (capture + canvas crop) is '
+                    + 'deferred to a follow-up phase.',
+                    { tool: 'computer', action: 'zoom' }
+                );
+            }
+        }
+    };
+}
+
+async function doScreenshot(
+    params: ComputerParams,
+    browser: ComputerBrowserApi
+): Promise<ComputerResult> {
+    const shot = await captureTabScreenshot(browser, params.tabId);
+    const out: ComputerResult = {
+        action:  'screenshot',
+        tabId:   params.tabId,
+        imageId: shot.imageId,
+        format:  shot.format,
+        dataUrl: shot.dataUrl,
+    };
+    if(params.saveToDisk === true) {
+        // Document that disk persistence is a P11 native-bridge job; we still
+        // return the data URL so the caller has the bytes.
+        out.saveToDiskRequested = true;
+    }
+    return out;
+}
+
+async function doWait(
+    params: ComputerParams,
+    setTimeoutFn: (cb: () => void, ms: number) => unknown
+): Promise<ComputerResult> {
+    if(params.duration === undefined) {
+        throw new InvalidParamsError('computer.wait: duration is required');
+    }
+    const seconds = Math.min(params.duration, MAX_WAIT_SECONDS);
+    const ms = Math.max(0, Math.floor(seconds * 1000));
+    await new Promise<void>((resolve) => {
+        setTimeoutFn(() => {
+            resolve();
+        }, ms);
+    });
+    return { action: 'wait', tabId: params.tabId, waitedMs: ms };
+}
+
+async function doScroll(
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    if(params.scrollDirection === undefined) {
+        throw new InvalidParamsError('computer.scroll: scroll_direction is required');
+    }
+    const args: InjectedScrollArgs = {
+        direction: params.scrollDirection,
+        amount:    params.scrollAmount ?? 3,
+    };
+    if(params.coordinate !== undefined) {
+        args.x = params.coordinate[0];
+        args.y = params.coordinate[1];
+    }
+    let frames: ExecuteScriptFrameResult<InjectedScrollResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, scrollInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`computer.scroll: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, 'scroll', params.tabId);
+    return {
+        action:    'scroll',
+        tabId:     params.tabId,
+        scrolledX: result.scrolledX,
+        scrolledY: result.scrolledY,
+    };
+}
+
+async function doScrollTo(
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    if(params.ref === undefined) {
+        throw new InvalidParamsError('computer.scroll_to: ref is required');
+    }
+    const entry = deps.refMap.resolve(params.tabId, params.ref);
+    if(entry === undefined) {
+        // Distinct from `InvalidParamsError`: the ref is well-formed (it
+        // passed `validateRefId` at parse time) but no longer present in the
+        // per-tab ref-map — typically because the tab was reloaded/navigated
+        // since `read_page` last allocated it. `InvalidRefError` signals
+        // "re-issue read_page", whereas `InvalidParamsError` would imply the
+        // caller sent garbage. Mirrors `doRefClick`'s behavior so the model
+        // sees a consistent error code across all ref-accepting actions.
+        throw new InvalidRefError(
+            `computer.scroll_to: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
+            { ref: params.ref, tabId: params.tabId }
+        );
+    }
+    const args: InjectedScrollToArgs = { selector: entry.selector };
+    let frames: ExecuteScriptFrameResult<InjectedScrollToResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, scrollToInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`computer.scroll_to: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, 'scroll_to', params.tabId);
+    if(!result.scrolled) {
+        // Ref was in the map but the element vanished from the live DOM
+        // between `read_page` and now (page rerendered). Same semantic as
+        // `doRefClick`: throw `InvalidRefError` so the caller knows to
+        // re-issue `read_page` rather than re-trying with the stale ref.
+        throw new InvalidRefError(
+            `computer.scroll_to: ref "${params.ref}" did not resolve to an element on the live page`,
+            { ref: params.ref, tabId: params.tabId, reason: result.reason }
+        );
+    }
+    const out: ComputerResult = {
+        action:   'scroll_to',
+        tabId:    params.tabId,
+        scrolled: result.scrolled,
+    };
+    if(result.reason !== undefined) {
+        out.reason = result.reason;
+    }
+    return out;
+}
+
+async function doHover(
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    const args: InjectedHoverArgs = {};
+    const ref = params.ref;
+    const usingRef = typeof ref === 'string';
+    if(usingRef) {
+        const entry = deps.refMap.resolve(params.tabId, ref);
+        if(entry === undefined) {
+            // See doScrollTo / doRefClick: ref well-formed but absent from
+            // the per-tab map — escalate to `InvalidRefError` so the model
+            // gets a uniform "re-issue read_page" signal.
+            throw new InvalidRefError(
+                `computer.hover: ref "${ref}" not found for tab ${params.tabId.toString()}`,
+                { ref, tabId: params.tabId }
+            );
+        }
+        args.selector = entry.selector;
+    } else if(params.coordinate === undefined) {
+        throw new InvalidParamsError('computer.hover: either ref or coordinate is required');
+    } else {
+        args.x = params.coordinate[0];
+        args.y = params.coordinate[1];
+    }
+    let frames: ExecuteScriptFrameResult<InjectedHoverResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, hoverInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`computer.hover: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, 'hover', params.tabId);
+    if(!result.hovered && usingRef) {
+        // Ref-based hover where the live DOM no longer holds the element.
+        // Coordinate-based hover staying with the soft `{hovered:false}`
+        // path is intentional: a coordinate that lands on whitespace is a
+        // legitimate user query, not a stale ref. Refs, by contrast, were
+        // earned via `read_page` and silent failure would leave the model
+        // with no recovery path other than refetching anyway.
+        throw new InvalidRefError(
+            `computer.hover: ref "${ref}" did not resolve to an element on the live page`,
+            { ref, tabId: params.tabId, reason: result.reason }
+        );
+    }
+    const out: ComputerResult = {
+        action:  'hover',
+        tabId:   params.tabId,
+        hovered: result.hovered,
+    };
+    if(result.reason !== undefined) {
+        out.reason = result.reason;
+    }
+    return out;
+}
+
+async function doType(
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    if(typeof params.text !== 'string') {
+        throw new InvalidParamsError('computer.type: text is required');
+    }
+    const args: InjectedTypeArgs = { text: params.text };
+    let frames: ExecuteScriptFrameResult<InjectedTypeResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, typeInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`computer.type: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, 'type', params.tabId);
+    if(!result.typed) {
+        throw new NotSupportedError(
+            'computer.type: synthetic typing failed for this element. Real keyboard '
+            + 'input requires the native bridge (planned: P11 CGEvent).',
+            { tool: 'computer', action: 'type', reason: result.reason, requires: 'native_bridge' }
+        );
+    }
+    const out: ComputerResult = {
+        action: 'type',
+        tabId:  params.tabId,
+        typed:  result.typed,
+    };
+    if(result.method !== undefined) {
+        out.method = result.method;
+    }
+    return out;
+}
+
+type ClickAction = 'left_click' | 'right_click' | 'double_click' | 'triple_click';
+
+/**
+ * Map a click action to the {@link InjectedClickArgs.kind} discriminator.
+ * The call site in {@link doRefClick} has already narrowed to {@link ClickAction},
+ * so this is a static record lookup with no runtime branching.
+ */
+const CLICK_KIND_BY_ACTION: Readonly<Record<ClickAction, InjectedClickArgs['kind']>> = {
+    left_click:   'left',
+    right_click:  'right',
+    double_click: 'double',
+    triple_click: 'triple',
+};
+
+/**
+ * Click resolution path for `left_click` / `right_click` / `double_click` /
+ * `triple_click`. The native Swift bridge already handles the
+ * `coordinate`-only case; this handler runs when the dispatcher deferred
+ * because the call carries a `ref` (or no positional info at all).
+ *
+ * Strategy: resolve the ref → CSS selector via the per-tab ref-map, then
+ * inject {@link clickInjected} into the page world to dispatch the
+ * appropriate synthetic `MouseEvent` and report back the bounding-rect
+ * center so callers can echo it.
+ */
+async function doRefClick(
+    action: ClickAction,
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    if(typeof params.ref !== 'string') {
+        throw new InvalidParamsError(
+            `computer.${action}: ref or coordinate is required`,
+            { tool: 'computer', action }
+        );
+    }
+    const entry = deps.refMap.resolve(params.tabId, params.ref);
+    if(entry === undefined) {
+        throw new InvalidRefError(
+            `computer.${action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
+            { ref: params.ref, tabId: params.tabId }
+        );
+    }
+    const args: InjectedClickArgs = {
+        kind:     CLICK_KIND_BY_ACTION[action],
+        selector: entry.selector,
+    };
+    let frames: ExecuteScriptFrameResult<InjectedClickResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, clickInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer.${action}: tab ${params.tabId.toString()} not found`,
+                { tabId: params.tabId }
+            );
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, action, params.tabId);
+    if(!result.clicked) {
+        throw new InvalidRefError(
+            `computer.${action}: ref "${params.ref}" did not resolve to an element on the live page`,
+            { ref: params.ref, tabId: params.tabId, reason: result.reason }
+        );
+    }
+    const out: ComputerResult = {
+        action,
+        tabId:   params.tabId,
+        clicked: true,
+        ref:     params.ref,
+    };
+    if(result.coordinate !== undefined) {
+        out.coordinate = result.coordinate;
+    }
+    if(result.visible !== undefined) {
+        out.visible = result.visible;
+    }
+    if(result.defaults !== undefined) {
+        out.defaults = result.defaults;
+    }
+    return out;
+}
+
+/**
+ * `left_click_drag` JS-path handler. The native Swift bridge serves the
+ * "both endpoints are pixel coordinates" case directly. This JS path is
+ * only reached when at least one endpoint is missing / `ref`-based — and
+ * for v1 that's an explicit error: drag with a ref endpoint requires
+ * resolving two element rects in the page world plus pointerdown /
+ * pointermove / pointerup synthesis, which is out of scope here.
+ */
+function doRefDrag(_params: ComputerParams): Promise<ComputerResult> {
+    return Promise.reject(new InvalidParamsError(
+        'computer.left_click_drag: ref-based drag start/end is not yet supported '
+        + 'in the JS path; pass both `start_coordinate` and `coordinate` as pixel '
+        + 'tuples so the native bridge can synthesize the drag.',
+        { tool: 'computer', action: 'left_click_drag', requires: 'native_bridge' }
+    ));
+}

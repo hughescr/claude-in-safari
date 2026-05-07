@@ -1,0 +1,195 @@
+import XCTest
+@testable import ClaudeSafariConnector
+
+/// Tests the `escapeForAppleScriptString` helper. The bridge interpolates
+/// caller-provided JS source into a `do JavaScript "<text>"` AppleScript
+/// literal, so escaping bugs would let user input break out of the string
+/// and inject AppleScript commands.
+final class AppleScriptBridgeTests: XCTestCase {
+
+    func testEscapesBackslashFirst() {
+        // Backslash must be escaped before quotes; otherwise `\"` produced
+        // by the quote pass would be re-mangled to `\\"` by the
+        // backslash pass and yield a literal backslash in the output.
+        let result = AppleScriptBridge.escapeForAppleScriptString("a\\b")
+        XCTAssertEqual(result, "a\\\\b")
+    }
+
+    func testEscapesDoubleQuote() {
+        let result = AppleScriptBridge.escapeForAppleScriptString("hello \"world\"")
+        XCTAssertEqual(result, "hello \\\"world\\\"")
+    }
+
+    func testEscapesNewlineAndTab() {
+        let result = AppleScriptBridge.escapeForAppleScriptString("line1\nline2\tindented")
+        XCTAssertEqual(result, "line1\\nline2\\tindented")
+    }
+
+    func testEscapesCarriageReturn() {
+        let result = AppleScriptBridge.escapeForAppleScriptString("a\rb")
+        XCTAssertEqual(result, "a\\rb")
+    }
+
+    func testPassesThroughUnicode() {
+        let result = AppleScriptBridge.escapeForAppleScriptString("hé llo 🌍")
+        XCTAssertEqual(result, "hé llo 🌍")
+    }
+
+    func testHandlesCombinedSpecialChars() {
+        // The classic injection probe: a backslash, a quote, and a newline.
+        let input = "x\\y\"z\n"
+        let escaped = AppleScriptBridge.escapeForAppleScriptString(input)
+        XCTAssertEqual(escaped, "x\\\\y\\\"z\\n")
+    }
+
+    func testEmptyString() {
+        XCTAssertEqual(AppleScriptBridge.escapeForAppleScriptString(""), "")
+    }
+
+    // MARK: - mapAppleScriptErrorCode
+
+    /// `-1743` is the canonical "Automation pane has not been granted for
+    /// this app/target" code. The bridge must surface it as
+    /// `appleEventsDenied` (no extra hint) so the dispatcher's
+    /// `mapBridgeError` emits `requires: "apple_events_grant"` with the
+    /// default System-Settings remediation message.
+    func testMapsMinus1743ToAppleEventsDenied() {
+        let target = "com.apple.Safari"
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(-1_743, message: "ignored", target: target)
+        guard case .appleEventsDenied(let bundleId, let hint) = err else {
+            XCTFail("expected appleEventsDenied for -1743, got \(err)")
+            return
+        }
+        XCTAssertEqual(bundleId, target)
+        XCTAssertNil(hint, "no override hint for the canonical Automation-denial code")
+        XCTAssertEqual(err.errorCode, "permission_denied")
+    }
+
+    /// -1743 stays an Automation denial regardless of the JS-call flag —
+    /// it's an unconditional Apple Events permission code, not Safari's
+    /// Develop-menu toggle. Defends against a future change accidentally
+    /// gating it on `isJavaScriptCall`.
+    func testMapsMinus1743ToAppleEventsDeniedEvenInJSContext() {
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(
+            -1_743,
+            message: "ignored",
+            target: "com.apple.Safari",
+            isJavaScriptCall: true
+        )
+        guard case .appleEventsDenied = err else {
+            XCTFail("expected appleEventsDenied for -1743 in JS context, got \(err)")
+            return
+        }
+    }
+
+    /// `-10005` (`errAENotPermittedToSend`) is the older variant of the
+    /// same denial. Some macOS releases / inter-app paths surface it
+    /// instead of `-1743`. Same mapping target — `appleEventsDenied`
+    /// without a hint override.
+    func testMapsMinus10005ToAppleEventsDenied() {
+        let target = "com.apple.Safari"
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(-10_005, message: "ignored", target: target)
+        guard case .appleEventsDenied(let bundleId, let hint) = err else {
+            XCTFail("expected appleEventsDenied for -10005, got \(err)")
+            return
+        }
+        XCTAssertEqual(bundleId, target)
+        XCTAssertNil(hint, "no override hint for the older Automation-denial code")
+        XCTAssertEqual(err.errorCode, "permission_denied")
+    }
+
+    /// Review pass #10 — `1002` is the Safari-specific code returned by
+    /// `do JavaScript` when the user has not toggled "Develop > Allow
+    /// JavaScript from Apple Events". The mapping is now narrowed: the
+    /// bridge only treats `1002` as a permissions denial when the caller
+    /// passes `isJavaScriptCall: true`. The remediation lives inside
+    /// Safari's menu (not System Settings), so the bridge attaches a
+    /// custom hint that the dispatcher surfaces as `data.hint`. Wire-level
+    /// code is still `permission_denied`.
+    func testMaps1002ToAppleEventsDeniedWithJavaScriptHintWhenJSContext() {
+        let target = "com.apple.Safari"
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(
+            1_002,
+            message: "ignored",
+            target: target,
+            isJavaScriptCall: true
+        )
+        guard case .appleEventsDenied(let bundleId, let hint) = err else {
+            XCTFail("expected appleEventsDenied for 1002 in JS context, got \(err)")
+            return
+        }
+        XCTAssertEqual(bundleId, target)
+        XCTAssertNotNil(hint, "1002 must carry a Safari-specific hint when from do JavaScript")
+        XCTAssertTrue(hint?.contains("Develop") == true,
+                      "hint should mention the Develop menu, got: \(hint ?? "nil")")
+        XCTAssertTrue(hint?.contains("JavaScript from Apple Events") == true,
+                      "hint should mention 'JavaScript from Apple Events', got: \(hint ?? "nil")")
+        XCTAssertEqual(err.errorCode, "permission_denied")
+    }
+
+    /// Review pass #10 — outside the `do JavaScript` path, `1002` is a
+    /// generic AppleScript application error (wrong argument count, syntax
+    /// errors, etc.). Misclassifying it as a "Develop menu" denial would
+    /// confuse the user about a problem that has nothing to do with the
+    /// Safari JS toggle. The mapper now falls through to
+    /// `appleScriptFailed` when `isJavaScriptCall` is false — the
+    /// dispatcher then emits `internal_error` carrying the underlying
+    /// AppleScript message.
+    func testMaps1002ToAppleScriptFailedWhenNotJSContext() {
+        let target = "com.apple.Safari"
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(
+            1_002,
+            message: "Some application isn't running",
+            target: target,
+            isJavaScriptCall: false
+        )
+        guard case .appleScriptFailed(let msg, let code) = err else {
+            XCTFail("expected appleScriptFailed for 1002 in non-JS context, got \(err)")
+            return
+        }
+        XCTAssertEqual(msg, "Some application isn't running")
+        XCTAssertEqual(code, 1_002)
+        XCTAssertEqual(err.errorCode, "internal_error")
+    }
+
+    /// Default value of `isJavaScriptCall` is `false`. A bare call (without
+    /// the flag) must NOT classify 1002 as a permission denial — the safe
+    /// default is "treat as generic AppleScript error".
+    func testMaps1002WithDefaultIsAppleScriptFailed() {
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(1_002, message: "ignored", target: "x")
+        guard case .appleScriptFailed = err else {
+            XCTFail("expected default 1002 to be appleScriptFailed, got \(err)")
+            return
+        }
+    }
+
+    /// Negative control: an unrelated AppleScript error code (e.g. a
+    /// generic syntax error) must NOT map to `appleEventsDenied`. The
+    /// bridge should surface it as `appleScriptFailed` so the dispatcher
+    /// emits `internal_error` rather than `permission_denied`.
+    func testMapsUnrelatedCodeToAppleScriptFailed() {
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(-2_741, message: "syntax error", target: "x")
+        guard case .appleScriptFailed(let msg, let code) = err else {
+            XCTFail("expected appleScriptFailed for -2741, got \(err)")
+            return
+        }
+        XCTAssertEqual(msg, "syntax error")
+        XCTAssertEqual(code, -2_741)
+        XCTAssertEqual(err.errorCode, "internal_error")
+    }
+
+    /// The bridge's description text honors the optional hint override:
+    /// for the 1002 case (Safari Develop-menu remediation), the hint
+    /// replaces the default System-Settings boilerplate so log lines
+    /// surface the right fix-up path.
+    func testDescriptionUsesOverrideHintFor1002() {
+        let err = AppleScriptBridge.mapAppleScriptErrorCode(
+            1_002,
+            message: "ignored",
+            target: "com.apple.Safari",
+            isJavaScriptCall: true
+        )
+        XCTAssertTrue(err.description.contains("Develop"),
+                      "description must surface the Safari-specific hint, got: \(err.description)")
+    }
+}

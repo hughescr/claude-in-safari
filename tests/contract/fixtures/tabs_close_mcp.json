@@ -1,0 +1,43 @@
+{
+  "tool": "tabs_close_mcp",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000020",
+        "kind": "tool_request",
+        "tool": "tabs_close_mcp",
+        "params": { "tabId": 7 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000020",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "tabId": 7, "closed": true }
+      }
+    },
+    {
+      "name": "tab-not-found",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000021",
+        "kind": "tool_request",
+        "tool": "tabs_close_mcp",
+        "params": { "tabId": 999 }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000021",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "tab_not_found",
+          "message": "tabs_close_mcp: tab 999 not found",
+          "data": { "tabId": 999 }
+        }
+      }
+    }
+  ]
+}

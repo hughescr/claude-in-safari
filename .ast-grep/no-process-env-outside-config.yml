@@ -1,0 +1,30 @@
+id: no-process-env-outside-config
+language: typescript
+severity: error
+message: |
+  Environment variable reads must be centralized in src/config/index.ts.
+
+  `loadConfig()` in that module is the single place that reads `process.env`
+  (via `readEnv()`); it validates each override, falls back to the documented
+  default on a parse failure, and records non-fatal warnings on the returned
+  `Config` object. Reads scattered across the codebase bypass that validation
+  layer and make env dependencies hard to audit.
+
+  To add a new env-driven setting, extend the `Config` interface, the
+  `DEFAULTS` table, and the `loadConfig()` body in `src/config/index.ts`,
+  then thread the typed `Config` field down through composition at the call
+  site (the dispatcher and extension build a `Config` once at startup and
+  hand it to consumers).
+
+  Allowlisted exceptions (see `ignores` below):
+  - `src/config/**` — canonical home for env reads.
+
+files:
+  - 'src/**/*.ts'
+  - 'src/**/*.tsx'
+
+ignores:
+  - 'src/config/**'
+
+rule:
+  pattern: process.env.$KEY

@@ -1,0 +1,27 @@
+{
+  "tool": "get_page_text",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000050",
+        "kind": "tool_request",
+        "tool": "get_page_text",
+        "params": { "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000050",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "text": "Example body text",
+          "url": "https://example.com",
+          "title": "Example",
+          "truncated": false
+        }
+      }
+    }
+  ]
+}

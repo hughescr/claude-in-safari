@@ -1,0 +1,536 @@
+import CoreGraphics
+import Foundation
+import os.log
+
+/// Synthesizes raw mouse and keyboard input. The dispatcher routes
+/// `computer.{left_click,right_click,double_click,triple_click,
+/// left_click_drag,key,type}` through this bridge instead of the Safari
+/// extension because Safari's WebExtension API can't synthesize OS-level
+/// HID events.
+///
+/// Conformance is provided by `CGEventBridge`. Concrete impls live in
+/// `app/ClaudeSafariConnector/Bridges/*.swift`.
+protocol InputEventBridge: AnyObject {
+    func leftClick(at point: CGPoint, modifiers: CGEventFlags) throws
+    func rightClick(at point: CGPoint, modifiers: CGEventFlags) throws
+    func doubleClick(at point: CGPoint, modifiers: CGEventFlags) throws
+    func tripleClick(at point: CGPoint, modifiers: CGEventFlags) throws
+    func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags) throws
+    func type(text: String) throws
+    func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int) throws
+    func keyCode(forName name: String) throws -> CGKeyCode
+}
+
+/// Manipulates the front Safari window. The dispatcher routes
+/// `resize_window` through this bridge in preference to the WebExtension's
+/// `browser.windows.update`, which Safari does not honor reliably from a
+/// Web Extension context.
+///
+/// Conformance is provided by `AppleScriptBridge`.
+protocol WindowControlBridge: AnyObject {
+    func resizeSafariWindow(width: Int, height: Int) throws
+    func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws
+}
+
+/// Routes MCP `tools/call` invocations to either:
+///   - a native bridge (P11 — CGEvent / AppleScript / etc.), or
+///   - the Safari extension via the IPC mailbox (the common case).
+///
+/// On a fresh subprocess where the user hasn't opened Safari yet the
+/// mailbox will be disconnected. The dispatcher transparently asks
+/// `BrowserLauncher` to open Safari and waits up to 5 s before failing with
+/// `browser_unavailable`.
+final class ToolDispatcher {
+
+    private let mailbox: IPCMailbox
+    private let registry: ToolRegistry
+    private let launcher: BrowserLauncher
+    private let inputBridge: InputEventBridge?
+    private let windowBridge: WindowControlBridge?
+    private let requestTimeout: TimeInterval
+    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+                                category: "ToolDispatcher")
+
+    /// `requestTimeout` defaults to 30 s, matching the TS-side
+    /// `requestTimeoutMs` default in `src/config/index.ts`.
+    ///
+    /// `inputBridge` and `windowBridge` are optional so tests can inject
+    /// fakes (or omit them entirely to force the mailbox path). In
+    /// production both are wired by `App.runMCPServerMode()`.
+    init(
+        mailbox: IPCMailbox,
+        registry: ToolRegistry,
+        launcher: BrowserLauncher,
+        inputBridge: InputEventBridge? = nil,
+        windowBridge: WindowControlBridge? = nil,
+        requestTimeout: TimeInterval = 30.0
+    ) {
+        self.mailbox = mailbox
+        self.registry = registry
+        self.launcher = launcher
+        self.inputBridge = inputBridge
+        self.windowBridge = windowBridge
+        self.requestTimeout = requestTimeout
+    }
+
+    /// Errors thrown by `call(...)`. Mapped to MCP wire errors by the caller.
+    enum DispatchError: Error {
+        case unknownTool(String)
+        case browserUnavailable(String)
+        case mailboxTimeout(String)
+        case toolError(MailboxErrorCode, String, JSONValue?)
+        case internalError(String)
+
+        var code: MailboxErrorCode {
+            switch self {
+            case .unknownTool:        return .unknownTool
+            case .browserUnavailable: return .browserUnavailable
+            case .mailboxTimeout:     return .mailboxTimeout
+            case .toolError(let c, _, _): return c
+            case .internalError:      return .internalError
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .unknownTool(let m), .browserUnavailable(let m), .mailboxTimeout(let m), .internalError(let m):
+                return m
+            case .toolError(_, let m, _):
+                return m
+            }
+        }
+
+        var data: JSONValue? {
+            if case .toolError(_, _, let d) = self { return d }
+            return nil
+        }
+    }
+
+    /// Dispatch a tool call. Returns the tool's `result` payload on success;
+    /// throws `DispatchError` on any failure.
+    func call(name: String, params: JSONValue) async throws -> JSONValue {
+        guard registry.getTool(name: name) != nil else {
+            throw DispatchError.unknownTool("Unknown tool: \(name)")
+        }
+
+        // Native fast-path: a small subset of tools can't be served by the
+        // .appex (Safari WebExtension API can't synthesize OS-level HID
+        // events, and `browser.windows.update` doesn't reliably resize the
+        // actual window). Route those through the appropriate native
+        // bridge before falling through to the IPC mailbox.
+        if let nativeResult = try await tryNativeDispatch(name: name, params: params) {
+            return nativeResult
+        }
+
+        // Default path: send through the IPC mailbox to the .appex.
+        if !mailbox.isConnected {
+            do {
+                try await launcher.openSafariAndWait(timeout: 5.0)
+            } catch {
+                throw DispatchError.browserUnavailable(
+                    "Safari is not connected and could not be launched: \(error)"
+                )
+            }
+        }
+
+        let id = UUID().uuidString
+        let request = ToolRequest(id: id, tool: name, params: params)
+
+        // Register the response waiter *before* sending — eliminates the
+        // race where a fast response arrives before we'd registered.
+        async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
+
+        do {
+            try mailbox.send(.toolRequest(request))
+        } catch {
+            // Cancel the pending await by waiting on it (it'll throw too).
+            _ = try? await response
+            throw DispatchError.browserUnavailable("Mailbox send failed: \(error)")
+        }
+
+        let resp: ToolResponse
+        do {
+            resp = try await response
+        } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+            throw DispatchError.mailboxTimeout(
+                "Tool \(name) did not respond within \(Int(requestTimeout))s"
+            )
+        } catch {
+            throw DispatchError.browserUnavailable("Mailbox receive failed: \(error)")
+        }
+
+        if resp.ok, let result = resp.result {
+            return result
+        } else if let err = resp.error {
+            throw DispatchError.toolError(err.code, err.message, err.data)
+        } else {
+            throw DispatchError.internalError("Malformed tool response")
+        }
+    }
+
+    // MARK: - Native bridge fast-path
+
+    /// Dispatch the call to a native bridge if one applies; returns nil
+    /// (so the caller falls through to the mailbox) otherwise. Catches
+    /// `BridgeError` and re-throws as a `DispatchError.toolError` so the
+    /// MCP layer can surface a stable wire-level error code (notably
+    /// `permission_denied` for Accessibility / Apple Events denials).
+    private func tryNativeDispatch(name: String, params: JSONValue) async throws -> JSONValue? {
+        do {
+            switch name {
+            case "computer":
+                return try dispatchComputerNatively(params: params)
+            case "resize_window":
+                return try dispatchResizeWindowNatively(params: params)
+            default:
+                return nil
+            }
+        } catch let bridgeErr as BridgeError {
+            throw mapBridgeError(bridgeErr)
+        }
+    }
+
+    /// Returns nil if the requested action isn't one of the natively-routed
+    /// computer actions, in which case the caller falls back to the
+    /// mailbox (so the JS handler in `src/extension/capture/computer.ts`
+    /// can serve `screenshot`, `wait`, `scroll`, `scroll_to`, `hover`,
+    /// `zoom`).
+    ///
+    /// Click-family actions (`left_click`, `right_click`, `double_click`,
+    /// `triple_click`, `left_click_drag`, `scroll_to`) accept either a
+    /// pixel `coordinate` or an element `ref` from `read_page`/`find`.
+    /// The native fast-path can synthesize HID events from explicit
+    /// coordinates but cannot resolve refs (the per-tab ref-map lives in
+    /// the JS extension). When `coordinate` is absent we therefore return
+    /// nil so the call falls through to the mailbox/JS path, which knows
+    /// how to look up a ref → element → bounding rect.
+    private func dispatchComputerNatively(params: JSONValue) throws -> JSONValue? {
+        guard let bridge = inputBridge else { return nil }
+        guard case let .object(obj) = params else { return nil }
+        guard case let .string(action)? = obj["action"] else { return nil }
+
+        switch action {
+        case "left_click", "right_click", "double_click", "triple_click":
+            // If only `ref` is supplied (or neither), defer to the JS path
+            // which owns the ref-map. If both are supplied we prefer
+            // `coordinate` (the schema doesn't formally define
+            // precedence; coordinate is the more direct input and the JS
+            // path makes the same choice).
+            guard obj["coordinate"] != nil, !isJSONNull(obj["coordinate"]) else { return nil }
+            let point = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+            let modifiers = try parseModifiers(obj["modifiers"])
+            switch action {
+            case "left_click":    try bridge.leftClick(at: point, modifiers: modifiers)
+            case "right_click":   try bridge.rightClick(at: point, modifiers: modifiers)
+            case "double_click":  try bridge.doubleClick(at: point, modifiers: modifiers)
+            case "triple_click":  try bridge.tripleClick(at: point, modifiers: modifiers)
+            default: break
+            }
+            return successPayload(obj: obj, action: action, extra: [
+                "coordinate": jsonCoordinate(point)
+            ])
+
+        case "left_click_drag":
+            // Drags need both endpoints as pixel coordinates. If either
+            // is missing or only `ref` is supplied, defer to JS.
+            guard obj["coordinate"] != nil, !isJSONNull(obj["coordinate"]),
+                  obj["start_coordinate"] != nil, !isJSONNull(obj["start_coordinate"]) else {
+                return nil
+            }
+            let start = try requireCoordinate(obj["start_coordinate"], field: "start_coordinate", action: action)
+            let end = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+            let modifiers = try parseModifiers(obj["modifiers"])
+            try bridge.mouseDrag(from: start, to: end, modifiers: modifiers)
+            return successPayload(obj: obj, action: action, extra: [
+                "start_coordinate": jsonCoordinate(start),
+                "coordinate":       jsonCoordinate(end)
+            ])
+
+        case "type":
+            guard case let .string(text)? = obj["text"] else {
+                throw BridgeError.invalidInput("computer.type: text must be a string")
+            }
+            // Cap input length so an adversarial tool call can't allocate
+            // millions of CGEvents on a single invocation. The cap is
+            // generous (16 KiB) — well above any realistic single typing
+            // burst — but bounded.
+            if text.count > Self.maxTypeLength {
+                throw BridgeError.invalidInput(
+                    "computer.type: text length \(text.count) exceeds maximum of \(Self.maxTypeLength) characters"
+                )
+            }
+            try bridge.type(text: text)
+            return successPayload(obj: obj, action: action, extra: [
+                "typed":  .bool(true),
+                "method": .string("native")
+            ])
+
+        case "key":
+            guard case let .string(text)? = obj["text"] else {
+                throw BridgeError.invalidInput("computer.key: text must be a string naming the key (e.g. \"Return\", \"cmd+a\", or space-separated like \"Backspace Backspace Delete\")")
+            }
+            let times = try parseRepeat(obj["repeat"])
+            // Schema allows space-separated key sequences. Parse each
+            // token as `modifier+modifier+key`. Pressing the whole
+            // sequence is one logical "press"; `repeat` multiplies the
+            // sequence as a unit (so "Tab Enter" with repeat=3 presses
+            // Tab,Enter,Tab,Enter,Tab,Enter).
+            let tokens = try parseKeySequence(text, bridge: bridge)
+            for _ in 0..<times {
+                for (keyCode, modifiers) in tokens {
+                    try bridge.pressKey(keyCode, modifiers: modifiers, times: 1)
+                }
+            }
+            return successPayload(obj: obj, action: action, extra: [
+                "pressed": .string(text),
+                "repeat":  .int(Int64(times))
+            ])
+
+        default:
+            // Anything not in the native subset (screenshot, wait, scroll,
+            // scroll_to, hover, zoom) is served by the JS handler.
+            return nil
+        }
+    }
+
+    /// Maximum characters accepted by `computer.type` in a single tool
+    /// invocation. Picked so that even a worst-case (one CGEvent pair per
+    /// grapheme) burst stays bounded. Larger payloads should be split by
+    /// the caller — that's also nicer for screen-reader / IME flows.
+    static let maxTypeLength = 16384
+
+    /// True iff `value` is nil-or-`.null` (the JSON `null` sentinel).
+    /// Used by click-family routing to treat an explicit `null` the same
+    /// as a missing field.
+    private func isJSONNull(_ value: JSONValue?) -> Bool {
+        guard let value = value else { return true }
+        if case .null = value { return true }
+        return false
+    }
+
+    private func dispatchResizeWindowNatively(params: JSONValue) throws -> JSONValue? {
+        guard let bridge = windowBridge else { return nil }
+        guard case let .object(obj) = params else { return nil }
+
+        let width = try parsePositiveInt(obj["width"], field: "width")
+        let height = try parsePositiveInt(obj["height"], field: "height")
+        try bridge.resizeSafariWindow(width: width, height: height)
+
+        var result: [String: JSONValue] = [
+            "width":  .int(Int64(width)),
+            "height": .int(Int64(height))
+        ]
+        if case let .int(tabId) = obj["tabId"] ?? .null {
+            result["tabId"] = .int(tabId)
+        } else if case let .double(tabId) = obj["tabId"] ?? .null {
+            result["tabId"] = .int(Int64(tabId))
+        }
+        return .object(result)
+    }
+
+    // MARK: - Native dispatch helpers
+
+    private func successPayload(
+        obj: [String: JSONValue],
+        action: String,
+        extra: [String: JSONValue]
+    ) -> JSONValue {
+        var out: [String: JSONValue] = [
+            "ok":     .bool(true),
+            "action": .string(action)
+        ]
+        if let tabId = obj["tabId"] {
+            out["tabId"] = tabId
+        }
+        for (k, v) in extra {
+            out[k] = v
+        }
+        return .object(out)
+    }
+
+    private func requireCoordinate(_ value: JSONValue?, field: String, action: String) throws -> CGPoint {
+        guard case let .array(arr) = value ?? .null, arr.count == 2 else {
+            throw BridgeError.invalidInput("computer.\(action): \(field) must be a 2-element [x, y] array")
+        }
+        let x = try numericDouble(arr[0], context: "\(field)[0]")
+        let y = try numericDouble(arr[1], context: "\(field)[1]")
+        return CGPoint(x: x, y: y)
+    }
+
+    private func numericDouble(_ value: JSONValue, context: String) throws -> Double {
+        switch value {
+        case .int(let v):    return Double(v)
+        case .double(let v): return v
+        default:
+            throw BridgeError.invalidInput("\(context) must be a number")
+        }
+    }
+
+    private func parsePositiveInt(_ value: JSONValue?, field: String) throws -> Int {
+        guard let value = value else {
+            throw BridgeError.invalidInput("\(field) is required")
+        }
+        let asDouble: Double
+        switch value {
+        case .int(let v):    asDouble = Double(v)
+        case .double(let v): asDouble = v
+        default:
+            throw BridgeError.invalidInput("\(field) must be a number")
+        }
+        guard asDouble > 0, asDouble.isFinite else {
+            throw BridgeError.invalidInput("\(field) must be a positive number, got \(asDouble)")
+        }
+        return Int(asDouble)
+    }
+
+    /// `repeat` is documented in the schema as "a positive integer between
+    /// 1 and 100". A fractional value (e.g. 1.5) was previously truncated
+    /// silently to 1 — confusing and a footgun for typo'd inputs. We now
+    /// reject anything that isn't an exact integer in the closed range
+    /// [1, 100]. Missing/null defaults to 1.
+    private func parseRepeat(_ value: JSONValue?) throws -> Int {
+        guard let value = value else { return 1 }
+        if case .null = value { return 1 }
+        let asInt: Int64
+        switch value {
+        case .int(let v):
+            asInt = v
+        case .double(let v):
+            guard v.isFinite else {
+                throw BridgeError.invalidInput("repeat must be a finite integer between 1 and 100, got \(v)")
+            }
+            // Reject non-integer doubles: 1.0 OK, 1.5 not.
+            guard v.rounded() == v else {
+                throw BridgeError.invalidInput("repeat must be an integer between 1 and 100, got \(v)")
+            }
+            asInt = Int64(v)
+        default:
+            throw BridgeError.invalidInput("repeat must be an integer between 1 and 100")
+        }
+        guard asInt >= 1, asInt <= 100 else {
+            throw BridgeError.invalidInput("repeat must be an integer between 1 and 100, got \(asInt)")
+        }
+        return Int(asInt)
+    }
+
+    /// Parse a "modifiers" string like "cmd+shift" into CGEventFlags.
+    /// Empty / nil yields no modifiers. Unknown tokens throw
+    /// `BridgeError.invalidInput` — matches the MCP schema.
+    private func parseModifiers(_ value: JSONValue?) throws -> CGEventFlags {
+        guard let value = value else { return [] }
+        if case .null = value { return [] }
+        guard case let .string(raw) = value else {
+            throw BridgeError.invalidInput("modifiers must be a string")
+        }
+        if raw.isEmpty { return [] }
+        var flags: CGEventFlags = []
+        for token in raw.lowercased().split(separator: "+") {
+            switch token {
+            case "ctrl", "control":              flags.insert(.maskControl)
+            case "shift":                        flags.insert(.maskShift)
+            case "alt", "option", "opt":         flags.insert(.maskAlternate)
+            case "cmd", "meta", "command",
+                 "win", "windows":               flags.insert(.maskCommand)
+            default:
+                throw BridgeError.invalidInput("unknown modifier: \(token)")
+            }
+        }
+        return flags
+    }
+
+    /// Parse a key spec line like "Return", "cmd+a", "ctrl+shift+t" using
+    /// the bridge's keycode map for the trailing token. The leading
+    /// tokens (if any) are modifiers. This is the per-token parser used
+    /// by `parseKeySequence` below — by itself it does *not* split on
+    /// whitespace.
+    private func parseKeySpec(_ raw: String, bridge: InputEventBridge) throws -> (CGKeyCode, CGEventFlags) {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            throw BridgeError.invalidInput("key text is empty")
+        }
+        let parts = trimmed.split(separator: "+").map { String($0) }
+        guard let last = parts.last else {
+            throw BridgeError.invalidInput("key text has no key name")
+        }
+        var flags: CGEventFlags = []
+        for token in parts.dropLast().map({ $0.lowercased() }) {
+            switch token {
+            case "ctrl", "control":              flags.insert(.maskControl)
+            case "shift":                        flags.insert(.maskShift)
+            case "alt", "option", "opt":         flags.insert(.maskAlternate)
+            case "cmd", "meta", "command",
+                 "win", "windows":               flags.insert(.maskCommand)
+            default:
+                throw BridgeError.invalidInput("unknown modifier in key spec: \(token)")
+            }
+        }
+        let keyCode = try bridge.keyCode(forName: last)
+        return (keyCode, flags)
+    }
+
+    /// Parse a `key` action's `text` field. The schema explicitly allows
+    /// space-separated sequences (e.g. "Backspace Backspace Delete") in
+    /// addition to single keys ("Return") and modifier+key combos
+    /// ("cmd+a"). Splits on whitespace first, then parses each token via
+    /// `parseKeySpec`. Returns at least one entry; throws on empty input.
+    private func parseKeySequence(_ raw: String, bridge: InputEventBridge) throws -> [(CGKeyCode, CGEventFlags)] {
+        // Split on any run of whitespace, then drop empty pieces (handles
+        // leading/trailing/double spaces gracefully).
+        let pieces = raw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !pieces.isEmpty else {
+            throw BridgeError.invalidInput("computer.key: text is empty")
+        }
+        var out: [(CGKeyCode, CGEventFlags)] = []
+        out.reserveCapacity(pieces.count)
+        for piece in pieces {
+            out.append(try parseKeySpec(piece, bridge: bridge))
+        }
+        return out
+    }
+
+    private func jsonCoordinate(_ point: CGPoint) -> JSONValue {
+        .array([.double(point.x), .double(point.y)])
+    }
+
+    /// Translate a `BridgeError` into the dispatcher's `DispatchError` so
+    /// the MCP layer can map it to a stable wire-level error code. This
+    /// is the contract that turns "Accessibility denied" into a
+    /// `permission_denied` response — without it the MCP client sees a
+    /// silent no-op.
+    private func mapBridgeError(_ error: BridgeError) -> DispatchError {
+        let code: MailboxErrorCode
+        switch error.errorCode {
+        case "permission_denied": code = .permissionDenied
+        case "invalid_params":    code = .invalidParams
+        case "internal_error":    code = .internalError
+        default:                  code = .internalError
+        }
+        var data: [String: JSONValue] = [:]
+        switch error {
+        case .accessibilityDenied:
+            // `requires` is a machine-readable taxonomy entry — see
+            // docs/PROTOCOL.md "Error data: the requires field". The
+            // human-readable `hint` stays so existing UI that surfaces it
+            // verbatim doesn't regress.
+            data["requires"] = .string("accessibility_grant")
+            data["hint"] = .string("Open System Settings > Privacy & Security > Accessibility and grant access to ClaudeSafariConnector.")
+        case .appleEventsDenied(let bundleId, let overrideHint):
+            data["requires"] = .string("apple_events_grant")
+            // `overrideHint` (set on the 1002 path inside
+            // `AppleScriptBridge.executeAppleScript`) wins over the default
+            // System-Settings nudge so callers see Safari-specific remediation
+            // instructions when the failure was Develop-menu-related, not a
+            // TCC denial. The default covers -1743 and -10005.
+            let hint = overrideHint
+                ?? "Open System Settings > Privacy & Security > Automation and allow ClaudeSafariConnector to control \(bundleId)."
+            data["hint"] = .string(hint)
+            data["bundleId"] = .string(bundleId)
+        case .appleScriptFailed(_, let osCode):
+            data["appleScriptCode"] = .int(Int64(osCode))
+        default:
+            break
+        }
+        let payload: JSONValue? = data.isEmpty ? nil : .object(data)
+        return .toolError(code, error.description, payload)
+    }
+}

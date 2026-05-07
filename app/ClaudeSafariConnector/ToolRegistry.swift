@@ -1,0 +1,269 @@
+import Foundation
+import os.log
+
+/// Registry of MCP tools, loaded from the `tool-schemas.snapshot.json` file
+/// the .app's project.yml copies into the bundle Resources.
+///
+/// Each tool definition carries:
+/// - `name`: bare tool name (e.g. `"navigate"`). MCP clients construct the
+///   prefixed display name from the server name themselves.
+/// - `description`: human-readable description forwarded verbatim.
+/// - `inputSchema`: the raw JSON-Schema dictionary preserved verbatim. We
+///   don't re-validate against `inputSchema` on the .app side — the TS
+///   handlers do that — but we expose it on `tools/list` so clients can.
+final class ToolRegistry {
+
+    /// One MCP tool entry. Mirrors the `Tool` shape MCP serializes for
+    /// `tools/list`: `{ name, description, inputSchema }`.
+    struct ToolDefinition: Sendable {
+        let name: String
+        let description: String
+        /// The raw JSON-Schema fragment as a JSONValue (so it round-trips
+        /// through `JSONSerialization` without us having to model every
+        /// keyword).
+        let inputSchema: JSONValue
+    }
+
+    /// All tools, in snapshot order.
+    let tools: [ToolDefinition]
+
+    private let lookup: [String: ToolDefinition]
+    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+                                category: "ToolRegistry")
+
+    /// Load and decode the snapshot from the .app bundle. Throws if the
+    /// resource is missing or malformed — this is fatal for the MCP server
+    /// (no tools means an empty `tools/list`).
+    init(bundle: Bundle = .main, resourceName: String = AppConstants.toolSchemasResourceName) throws {
+        let url = bundle.url(forResource: resourceName, withExtension: "json")
+        guard let url else {
+            throw RegistryError.snapshotMissing(resourceName: resourceName)
+        }
+        let data = try Data(contentsOf: url)
+        let decoded = try JSONDecoder().decode(Snapshot.self, from: data)
+        let defs = decoded.tools.map { t in
+            ToolDefinition(name: t.name, description: t.description, inputSchema: t.inputSchema)
+        }
+        tools = defs
+        lookup = Dictionary(uniqueKeysWithValues: defs.map { ($0.name, $0) })
+        logger.info("Loaded \(defs.count, privacy: .public) tools from \(resourceName, privacy: .public)")
+    }
+
+    /// Bare-name lookup. Returns `nil` for unknown tools; the dispatcher
+    /// translates that into the wire `unknown_tool` error.
+    func getTool(name: String) -> ToolDefinition? {
+        lookup[name]
+    }
+
+    // MARK: - Safari-specific description addenda
+
+    /// Per-tool description addenda appended to the upstream Chrome
+    /// description when the tool is served on Safari. Keyed by the bare
+    /// tool name (e.g. `"tabs_context_mcp"`).
+    ///
+    /// Why a serving-layer override instead of editing the snapshot? The
+    /// snapshot is the upstream-pin source of truth (verified by
+    /// `tests/schemas/upstream-pin.test.ts`); mutating it would either
+    /// drift from upstream or break the pin. By appending Safari-specific
+    /// addenda at `tools/list` time we keep the schema-pin tests green
+    /// while giving the model a Safari-correct mental model of each tool.
+    ///
+    /// Each addendum is a free-form Markdown string; it is appended to the
+    /// upstream description with a leading newline so the original sentence
+    /// remains the lede.
+    static let safariDescriptionAddenda: [String: String] = [
+        "tabs_context_mcp": "**Safari note**: this connector returns ALL open tabs in your Safari profile (not just MCP-managed ones — Safari has no equivalent of Chrome's tab-group concept). This is a deliberate enhancement over the Chrome connector for better cross-session discovery.",
+        "switch_browser": "**Safari note**: not supported on Safari (single-instance). This tool always returns NotSupportedError on Safari."
+    ]
+
+    /// Resolved description used for `tools/list` responses. Returns the
+    /// upstream description verbatim, with the Safari-specific addendum
+    /// appended (separated by a blank line) if one is registered.
+    ///
+    /// Unknown tools return `nil` so the caller can choose whether to fall
+    /// back to the wire `unknown_tool` error or skip the entry.
+    func displayDescription(for name: String) -> String? {
+        guard let def = lookup[name] else { return nil }
+        return Self.applyAddendum(name: name, base: def.description)
+    }
+
+    /// Internal helper used by `displayDescription(for:)` and any direct
+    /// callers that already hold a `ToolDefinition`. Pure: same inputs
+    /// always produce the same output.
+    static func applyAddendum(name: String, base: String) -> String {
+        guard let addendum = safariDescriptionAddenda[name] else {
+            return base
+        }
+        return base + "\n\n" + addendum
+    }
+
+    // MARK: - Safari-specific schema overlays
+
+    /// Targeted overlay for one named property's `oneOf` arm list AND its
+    /// description prose. Both are optional so a given overlay can append
+    /// arms without re-writing the prose, or revise prose without changing
+    /// shape.
+    ///
+    /// `appendOneOf` arms are appended, but each arm is deep-equality
+    /// checked against the existing `oneOf` and SKIPPED if an equal arm is
+    /// already present. JSON-Schema `oneOf` is XOR (exactly-one match), so
+    /// two equal arms make every value matching that arm fail validation
+    /// at every conforming client. The dedupe makes the overlay safe under
+    /// a future `bun run snapshot:upstream` that pulls in upstream which
+    /// already declares one of our extension arms — the overlay degrades
+    /// to a no-op for the duplicated arm rather than producing a
+    /// 5-arm-with-duplicate `oneOf`. The merge target is required to
+    /// already declare a `oneOf`; if it doesn't, the overlay is a no-op.
+    /// Similarly the property must exist in the upstream schema or the
+    /// overlay is a no-op (defensive: we never invent a property — that
+    /// would diverge from upstream beyond the documented surface).
+    struct PropertyOverlay: Sendable {
+        let appendOneOf: [JSONValue]
+        let description: String?
+
+        init(appendOneOf: [JSONValue] = [], description: String? = nil) {
+            self.appendOneOf = appendOneOf
+            self.description = description
+        }
+    }
+
+    /// Top-level overlay applied to a tool's `inputSchema` at `tools/list`
+    /// time. Today we only need property-level overlays; the struct leaves
+    /// room to grow (e.g. `requiredAdditions` or top-level `description`)
+    /// without churning every call site.
+    struct SchemaOverlay: Sendable {
+        let propertyOverlays: [String: PropertyOverlay]
+
+        init(propertyOverlays: [String: PropertyOverlay] = [:]) {
+            self.propertyOverlays = propertyOverlays
+        }
+    }
+
+    /// Per-tool schema-shape overrides applied at `tools/list` time. Same
+    /// rationale as `safariDescriptionAddenda`: the snapshot resource is
+    /// the upstream-pin source of truth and stays untouched. The overlay
+    /// produces the Safari-correct schema served to MCP clients while
+    /// keeping the upstream pin clean.
+    ///
+    /// Today the only schema-shape divergence is `form_input.value`,
+    /// which on Safari additionally accepts `string[]` so the
+    /// `<select multiple>` REPLACE-semantics path in
+    /// `injected-form-input.ts` is reachable from the wire. Without the
+    /// overlay the page-world array branch would be unreachable dead
+    /// code: a model that passes `value: ["a", "b"]` would be rejected
+    /// at the boundary by clients honoring the upstream-only `oneOf`.
+    ///
+    /// See `docs/PROTOCOL.md` "Safari-specific schema differences" for
+    /// the public contract.
+    static let safariSchemaOverlays: [String: SchemaOverlay] = [
+        "form_input": SchemaOverlay(propertyOverlays: [
+            "value": PropertyOverlay(
+                appendOneOf: [
+                    .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")])
+                    ])
+                ],
+                description: "The value to set. For checkboxes use boolean, for selects use option value or text, for other inputs use appropriate string/number. For <select multiple>, may be an array of strings to select multiple options under REPLACE semantics (every listed option selected, every other option deselected; this is a Safari-only extension over the Chrome connector)."
+            )
+        ])
+    ]
+
+    /// Resolved input-schema used for `tools/list` responses. Returns the
+    /// upstream `inputSchema` verbatim if no overlay is registered, or a
+    /// copy with the registered overlay applied. Unknown tools return
+    /// `nil` so the caller can route to the wire `unknown_tool` error.
+    func displayInputSchema(for name: String) -> JSONValue? {
+        guard let def = lookup[name] else { return nil }
+        return Self.applyOverlay(name: name, base: def.inputSchema)
+    }
+
+    /// Internal helper used by `displayInputSchema(for:)` and any direct
+    /// callers that already hold a `ToolDefinition`. Pure: same inputs
+    /// always produce the same output.
+    ///
+    /// The function is defensive: if the upstream schema doesn't have the
+    /// shape the overlay expects (e.g. `properties.<name>.oneOf` is
+    /// missing), the overlay's append step is silently skipped for that
+    /// property. This keeps a future upstream snapshot refresh from
+    /// crashing the server even if it deletes the property the overlay
+    /// targeted; instead the divergence simply stops applying. The
+    /// `safariSchemaOverlays` map should be re-reviewed when the snapshot
+    /// is refreshed.
+    static func applyOverlay(name: String, base: JSONValue) -> JSONValue {
+        guard let overlay = safariSchemaOverlays[name] else {
+            return base
+        }
+        return apply(overlay: overlay, to: base)
+    }
+
+    private static func apply(overlay: SchemaOverlay, to schema: JSONValue) -> JSONValue {
+        guard case var .object(schemaDict) = schema else {
+            return schema
+        }
+        guard case var .object(properties) = schemaDict["properties"] ?? .null else {
+            return schema
+        }
+        for (propName, propOverlay) in overlay.propertyOverlays {
+            guard case var .object(propDict) = properties[propName] ?? .null else {
+                // Property absent or not an object — defensively skip.
+                continue
+            }
+            // Append arms onto an existing `oneOf` array. We do NOT
+            // create a `oneOf` from scratch: if the upstream property
+            // doesn't declare one, the overlay's contract was that we'd
+            // be ADDING arms to a disjunction, which is meaningless if
+            // the disjunction doesn't exist. Treat that as a no-op so
+            // a future upstream change can't crash us.
+            //
+            // Each arm is deep-equality checked against the existing
+            // `oneOf` (via `JSONValue: Equatable`) and SKIPPED if already
+            // present. This guards against a future upstream snapshot
+            // refresh that pulls in an upstream version which already
+            // declares one of our extension arms — without dedupe the
+            // overlay would produce a `oneOf` with two equal arms, which
+            // JSON-Schema XOR rejects against every value matching that
+            // arm. With dedupe the overlay degrades to a no-op for the
+            // duplicated arm and the rest still apply.
+            if !propOverlay.appendOneOf.isEmpty {
+                if case var .array(existing) = propDict["oneOf"] ?? .null {
+                    for arm in propOverlay.appendOneOf where !existing.contains(arm) {
+                        existing.append(arm)
+                    }
+                    propDict["oneOf"] = .array(existing)
+                }
+            }
+            if let desc = propOverlay.description {
+                propDict["description"] = .string(desc)
+            }
+            properties[propName] = .object(propDict)
+        }
+        schemaDict["properties"] = .object(properties)
+        return .object(schemaDict)
+    }
+
+    // MARK: - Errors
+
+    enum RegistryError: Error, CustomStringConvertible {
+        case snapshotMissing(resourceName: String)
+
+        var description: String {
+            switch self {
+            case .snapshotMissing(let n):
+                return "Tool schemas resource \(n).json not found in app bundle"
+            }
+        }
+    }
+
+    // MARK: - Snapshot decoding
+
+    private struct Snapshot: Decodable {
+        let tools: [SnapshotTool]
+    }
+
+    private struct SnapshotTool: Decodable {
+        let name: String
+        let description: String
+        let inputSchema: JSONValue
+    }
+}

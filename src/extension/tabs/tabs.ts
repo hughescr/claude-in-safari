@@ -1,0 +1,173 @@
+/**
+ * `tabs_create_mcp`, `tabs_close_mcp`, `tabs_context_mcp` handlers.
+ *
+ * Chrome's connector implements an "MCP tab group" — a managed set of tabs
+ * scoped to the conversation. Safari's WebExtensions API has no tab-group
+ * primitive, so all three handlers operate over the full set of open tabs.
+ * This is intentionally documented as a divergence: the Safari connector
+ * trades the group abstraction for visibility into every tab the user has open
+ * (which is one of our wins over the upstream behavior).
+ */
+
+import { InvalidParamsError, TabNotFoundError } from '../../errors';
+import { isObject } from '../../utils';
+
+/** Subset of a Tabs.Tab returned by `tabs.create` / `tabs.query`. */
+interface BrowserTabSnapshot {
+    id?:       number
+    windowId?: number
+    index?:    number
+    url?:      string
+    title?:    string
+    active?:   boolean
+}
+
+/**
+ * Slice of `browser.tabs` the three tabs_* handlers depend on.
+ */
+export interface TabsBrowserApi {
+    tabs: {
+        create: (props: Record<string, unknown>) => Promise<BrowserTabSnapshot>
+        remove: (tabId: number) => Promise<unknown>
+        query:  (queryInfo: Record<string, unknown>) => Promise<BrowserTabSnapshot[]>
+    }
+}
+
+// ──────────────── tabs_create_mcp ────────────────
+
+interface TabsCreateResult {
+    tabId:    number
+    windowId: number
+    index:    number
+    url:      string
+}
+
+export function buildTabsCreateHandler(browser: TabsBrowserApi): () => Promise<TabsCreateResult> {
+    return async (): Promise<TabsCreateResult> => {
+        const tab = await browser.tabs.create({});
+        return shapeCreateResult(tab);
+    };
+}
+
+function shapeCreateResult(tab: BrowserTabSnapshot): TabsCreateResult {
+    return {
+        tabId:    tab.id ?? -1,
+        windowId: tab.windowId ?? -1,
+        index:    tab.index ?? -1,
+        url:      tab.url ?? '',
+    };
+}
+
+// ──────────────── tabs_close_mcp ────────────────
+
+interface TabsCloseParams { tabId: number }
+interface TabsCloseResult { tabId: number, closed: true }
+
+function parseCloseParams(params: unknown): TabsCloseParams {
+    if(!isObject(params)) {
+        throw new InvalidParamsError('tabs_close_mcp: params must be an object');
+    }
+    const { tabId } = params;
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('tabs_close_mcp: tabId must be an integer', { received: tabId });
+    }
+    return { tabId };
+}
+
+export function buildTabsCloseHandler(browser: TabsBrowserApi): (params: unknown) => Promise<TabsCloseResult> {
+    return async (rawParams: unknown): Promise<TabsCloseResult> => {
+        const { tabId } = parseCloseParams(rawParams);
+        try {
+            await browser.tabs.remove(tabId);
+        } catch (err) {
+            if(err instanceof Error && /no tab with id/i.test(err.message)) {
+                throw new TabNotFoundError(`tabs_close_mcp: tab ${tabId.toString()} not found`, { tabId });
+            }
+            throw err;
+        }
+        return { tabId, closed: true };
+    };
+}
+
+// ──────────────── tabs_context_mcp ────────────────
+
+interface TabsContextParams { createIfEmpty?: boolean }
+interface TabsContextEntry {
+    tabId:    number
+    windowId: number
+    url:      string
+    title:    string
+    active:   boolean
+    index:    number
+}
+interface TabsContextResult {
+    tabs: TabsContextEntry[]
+}
+
+function parseContextParams(params: unknown): TabsContextParams {
+    if(params === undefined || params === null) {
+        return {};
+    }
+    if(!isObject(params)) {
+        throw new InvalidParamsError('tabs_context_mcp: params must be an object');
+    }
+    const { createIfEmpty } = params;
+    if(createIfEmpty !== undefined && typeof createIfEmpty !== 'boolean') {
+        throw new InvalidParamsError('tabs_context_mcp: createIfEmpty must be boolean', { received: createIfEmpty });
+    }
+    return { createIfEmpty };
+}
+
+/**
+ * Shape a tab snapshot into the wire response. Returns `null` when the tab is
+ * missing an id — the WebExtensions Tabs.Tab type allows it (it's only set
+ * after the tab is fully realized), and silently emitting a `-1` sentinel
+ * leaks a confusing value onto the wire that downstream tools then have to
+ * special-case. The caller filters nulls out of the response and logs a
+ * warning so the operator can see if it happens.
+ */
+function shapeContextEntry(tab: BrowserTabSnapshot): TabsContextEntry | null {
+    if(tab.id === undefined) {
+        return null;
+    }
+    return {
+        tabId:    tab.id,
+        windowId: tab.windowId ?? -1,
+        url:      tab.url ?? '',
+        title:    tab.title ?? '',
+        active:   tab.active ?? false,
+        index:    tab.index ?? -1,
+    };
+}
+
+export function buildTabsContextHandler(browser: TabsBrowserApi): (params: unknown) => Promise<TabsContextResult> {
+    return async (rawParams: unknown): Promise<TabsContextResult> => {
+        const { createIfEmpty } = parseContextParams(rawParams);
+        let tabs = await browser.tabs.query({});
+        if(tabs.length === 0 && createIfEmpty === true) {
+            const created = await browser.tabs.create({});
+            tabs = [created];
+        }
+        // Skip tabs whose id is undefined rather than emitting a `-1`
+        // sentinel. The WebExtensions Tabs.Tab type technically allows
+        // `id` to be undefined (e.g. tabs not yet committed), but we'd
+        // rather drop them than confuse downstream tools that key on
+        // tabId. We do NOT throw — a single half-realized tab shouldn't
+        // kill the whole `tabs_context_mcp` call.
+        //
+        // No structured logger is wired at this layer (planned: P5/P6);
+        // raw `console.*` is banned by the project's ast-grep rule.
+        // The drop is silent — operators see fewer entries returned than
+        // tabs.query reported, which is the most we can convey without a
+        // logger.
+        const entries: TabsContextEntry[] = [];
+        for(const tab of tabs) {
+            const entry = shapeContextEntry(tab);
+            if(entry === null) {
+                continue;
+            }
+            entries.push(entry);
+        }
+        return { tabs: entries };
+    };
+}

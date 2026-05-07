@@ -1,0 +1,43 @@
+{
+  "tool": "resize_window",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000140",
+        "kind": "tool_request",
+        "tool": "resize_window",
+        "params": { "width": 1280, "height": 800, "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000140",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "windowId": 100, "width": 1280, "height": 800 }
+      }
+    },
+    {
+      "name": "tab-not-found",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000141",
+        "kind": "tool_request",
+        "tool": "resize_window",
+        "params": { "width": 1280, "height": 800, "tabId": 999 }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000141",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "tab_not_found",
+          "message": "resize_window: tab 999 not found",
+          "data": { "tabId": 999 }
+        }
+      }
+    }
+  ]
+}

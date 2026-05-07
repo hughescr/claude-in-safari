@@ -1,0 +1,1288 @@
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { type PageEnv, setupPageEnv } from '../../helpers/page-env';
+import {
+    type CapturedNetworkRequest,
+    type CapturedPayload,
+    installNetworkShim,
+    MAX_BODY_BYTES,
+    redactFormEncodedBody,
+    redactHeaders,
+    redactUrl,
+    REDACTED_PLACEHOLDER
+} from '@/extension/shims';
+// Deep import: `findCleanCutPoint` is an internal helper; we test it directly
+// rather than re-exporting via the barrel because callers should use
+// `truncateToBytes` / `streamCapBody` and not depend on the exact algorithm.
+import { findCleanCutPoint } from '@/extension/shims/network';
+
+interface ReceivedNet {
+    entry: CapturedNetworkRequest
+}
+
+function readPosted(env: PageEnv): ReceivedNet[] {
+    const out: ReceivedNet[] = [];
+    for(const post of env.window._posted) {
+        const data = post.data as { payload?: unknown };
+        const payload = data.payload;
+        if(typeof payload !== 'object' || payload === null) {
+            continue;
+        }
+        const p = payload as CapturedPayload;
+        if(p.channel === 'network') {
+            out.push({ entry: p.entry as CapturedNetworkRequest });
+        }
+    }
+    return out;
+}
+
+interface FakeResponse {
+    status:  number
+    headers: { entries: () => Iterable<[string, string]> }
+    clone:   () => FakeResponse
+    text:    () => Promise<string>
+}
+
+function makeFakeResponse(opts: { status?: number, body?: string, headers?: Record<string, string> } = {}): FakeResponse {
+    const status = opts.status ?? 200;
+    const body = opts.body ?? '';
+    const headers = opts.headers ?? {};
+    const make = (): FakeResponse => ({
+        status,
+        headers: {
+            entries: () => Object.entries(headers),
+        },
+        clone: () => make(),
+        text:  () => Promise.resolve(body),
+    });
+    return make();
+}
+
+describe('installNetworkShim — fetch', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+    let calls: { input: unknown, init: unknown }[];
+
+    beforeEach(() => {
+        env = setupPageEnv();
+        calls = [];
+        const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = (input: unknown, init?: unknown) => {
+            calls.push({ input, init });
+            return Promise.resolve(makeFakeResponse({ status: 200, body: '{"ok":true}', headers: { 'content-type': 'application/json' } }));
+        };
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('passes through to the original fetch and returns the same response', async () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        const res = await fetchFn('https://api.example.com/x');
+        expect(calls).toHaveLength(1);
+        expect((res as { status: number }).status).toBe(200);
+    });
+
+    it('captures status, headers, and body', async () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/y', { method: 'POST', body: 'hello' });
+        // Wait one microtask for the .then(captureFn).
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        expect(captured.length).toBeGreaterThan(0);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.method).toBe('POST');
+        expect(last?.entry.url).toBe('https://api.example.com/y');
+        expect(last?.entry.status).toBe(200);
+        expect(last?.entry.responseBody).toBe('{"ok":true}');
+        expect(last?.entry.responseHeaders?.['content-type']).toBe('application/json');
+        expect(last?.entry.requestBody).toBe('hello');
+    });
+
+    it('marks responseTruncated when the body exceeds MAX_BODY_BYTES', async () => {
+        const huge = 'x'.repeat(MAX_BODY_BYTES + 100);
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ body: huge }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/big');
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        // ASCII: byte length and char length coincide.
+        expect(last?.entry.responseBody?.length).toBe(MAX_BODY_BYTES);
+    });
+
+    it('caps the response body in BYTES, not UTF-16 code units (multi-byte chars)', async () => {
+        // Each emoji "🚀" is 4 UTF-8 bytes (and 2 UTF-16 code units in JS).
+        // If the cap were char-counted, `.length` would equal MAX_BODY_BYTES
+        // but the byte cost would be ~2× higher, defeating the data-leak
+        // budget. The console shim correctly byte-counts; the network shim
+        // missed it before review pass #11.
+        // Repeat enough rockets to exceed MAX_BODY_BYTES on the byte axis.
+        const rocketsNeeded = Math.ceil(MAX_BODY_BYTES / 4) + 100;
+        const huge = '🚀'.repeat(rocketsNeeded);
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ body: huge }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/emoji');
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        // Convert the captured string back to UTF-8 bytes — this is the
+        // axis the cap measures. Must be `<= MAX_BODY_BYTES`.
+        const responseBody = last?.entry.responseBody ?? '';
+        const captureBytes = new TextEncoder().encode(responseBody).length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+        // Sanity: the truncated string shouldn't contain a half-rocket.
+        // Because rockets are 2 UTF-16 code units each, the string length
+        // in code units must be even.
+        expect(responseBody.length % 2).toBe(0);
+        // And the last character should round-trip cleanly (no U+FFFD).
+        expect(responseBody.includes('�')).toBe(false);
+    });
+
+    it('caps response body with mixed CJK + ASCII on a character boundary', async () => {
+        // CJK chars encode to 3 bytes each in UTF-8. Build a string that
+        // exceeds MAX_BODY_BYTES on the byte axis and confirm we still
+        // truncate cleanly (no replacement chars, no half-character).
+        const cjkChunk = '中文测试'.repeat(20_000); // 4 chars × 3 bytes × 20k = 240KB
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ body: cjkChunk }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/cjk');
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        const responseBody = last?.entry.responseBody ?? '';
+        const captureBytes = new TextEncoder().encode(responseBody).length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+        expect(responseBody.includes('�')).toBe(false);
+    });
+
+    it('captures errors when fetch rejects', async () => {
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.reject(new TypeError('Failed'));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/bad').catch(() => {
+            // expected
+        });
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.error).toContain('Failed');
+    });
+
+    // ─── streaming bound (review pass #12 fix #1) ──────────────────────
+    //
+    // Before this fix, `cloneAndCapture` did `await cloned.text()`,
+    // which materialized the FULL response in memory before truncation.
+    // A page that did `fetch('/some-1GB-file')` would force the SW to
+    // allocate 1 GB even though MAX_BODY_BYTES is 64 KB. The fix uses
+    // `Response.body.getReader()` and stops as soon as MAX_BODY_BYTES
+    // bytes have been buffered, cancelling the stream so the network
+    // layer can stop pulling.
+
+    it('stream-reads response body, stops at MAX_BODY_BYTES, cancels (no full-body materialization)', async () => {
+        // Track how many chunks the reader was asked for and whether it
+        // was cancelled. If our shim materializes the whole body, it will
+        // continue reading every chunk; if it bails at the cap, it will
+        // stop after roughly ceil(MAX_BODY_BYTES / chunkSize) reads and
+        // call cancel().
+        const chunkSize = 16 * 1024;
+        const totalChunks = 1024; // 1024 × 16 KB = 16 MB simulated body
+        let readCalls = 0;
+        let cancelCalls = 0;
+        const fillByte = 'x'.codePointAt(0)!;
+
+        function makeStreamingResponse(): unknown {
+            const make = (): unknown => {
+                const body = {
+                    getReader(): unknown {
+                        let chunkIdx = 0;
+                        return {
+                            read(): Promise<{ done: boolean, value?: Uint8Array }> {
+                                readCalls += 1;
+                                if(chunkIdx >= totalChunks) {
+                                    return Promise.resolve({ done: true });
+                                }
+                                const buf = new Uint8Array(chunkSize);
+                                buf.fill(fillByte);
+                                chunkIdx += 1;
+                                return Promise.resolve({ done: false, value: buf });
+                            },
+                            cancel(): Promise<void> {
+                                cancelCalls += 1;
+                                return Promise.resolve();
+                            },
+                        };
+                    },
+                };
+                return {
+                    status:  200,
+                    headers: { entries: () => [['content-type', 'application/octet-stream']] as Iterable<[string, string]> },
+                    body,
+                    clone:   () => make(),
+                };
+            };
+            return make();
+        }
+
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeStreamingResponse());
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/huge');
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        const captureBytes = new TextEncoder().encode(last?.entry.responseBody ?? '').length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+        // Critical: we must NOT have read all chunks. Anything close to
+        // ceil(MAX_BODY_BYTES / chunkSize) reads = 4-5 means we bailed at
+        // the cap. If the bug regresses, readCalls would equal 1024+1.
+        expect(readCalls).toBeLessThan(20);
+        // And the stream must have been cancelled so the network layer
+        // can stop pulling bytes.
+        expect(cancelCalls).toBe(1);
+    });
+
+    it('falls back to .text() when body.getReader is unavailable (test stubs / old browsers)', async () => {
+        // Existing fakeResponse only stubs `text()`. Make sure the
+        // fallback path still produces a captured entry.
+        const huge = 'q'.repeat(MAX_BODY_BYTES + 10);
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ body: huge }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/fallback');
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        expect(last?.entry.responseBody?.length).toBe(MAX_BODY_BYTES);
+    });
+
+    it('streams multi-byte UTF-8 cleanly across chunk boundaries (no U+FFFD)', async () => {
+        // Build a body that splits a 4-byte rocket emoji across chunks.
+        const rocket = new TextEncoder().encode('🚀'); // 4 bytes
+        // Per-chunk size that intentionally cuts a rocket in half, repeated.
+        // 3 bytes per chunk means each rocket spans 2 chunks. Build enough
+        // rockets to definitely exceed MAX_BODY_BYTES.
+        const totalBytes = MAX_BODY_BYTES + 4096;
+        const rocketsNeeded = Math.ceil(totalBytes / rocket.length);
+        const all = new Uint8Array(rocketsNeeded * rocket.length);
+        for(let i = 0; i < rocketsNeeded; i++) {
+            all.set(rocket, i * rocket.length);
+        }
+        const chunkSize = 3;
+        const chunkCount = Math.ceil(all.length / chunkSize);
+
+        function makeStreamingResponse(): unknown {
+            const make = (): unknown => {
+                const body = {
+                    getReader(): unknown {
+                        let i = 0;
+                        return {
+                            read(): Promise<{ done: boolean, value?: Uint8Array }> {
+                                if(i >= chunkCount) {
+                                    return Promise.resolve({ done: true });
+                                }
+                                const start = i * chunkSize;
+                                const end = Math.min(start + chunkSize, all.length);
+                                const slice = all.slice(start, end);
+                                i += 1;
+                                return Promise.resolve({ done: false, value: slice });
+                            },
+                            cancel(): Promise<void> {
+                                return Promise.resolve();
+                            },
+                        };
+                    },
+                };
+                return {
+                    status:  200,
+                    headers: { entries: () => [] as Iterable<[string, string]> },
+                    body,
+                    clone:   () => make(),
+                };
+            };
+            return make();
+        }
+
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeStreamingResponse());
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/stream-emoji');
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        const body = last?.entry.responseBody ?? '';
+        const captureBytes = new TextEncoder().encode(body).length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+        // No replacement char from a half-decoded codepoint.
+        expect(body.includes('\u{FFFD}')).toBe(false);
+    });
+});
+
+interface FakeXhr {
+    method:                 string
+    url:                    string
+    sentBody:               unknown
+    sentHeaders:            Record<string, string>
+    status:                 number
+    responseText:           string
+    responseType:           string
+    loadendHandlers:        (() => void)[]
+    rawResponseHeaders:     string
+    open:                   (method: string, url: string) => void
+    send:                   (body?: unknown) => void
+    setRequestHeader:       (name: string, value: string) => void
+    addEventListener:       (type: string, handler: () => void) => void
+    getAllResponseHeaders?: () => string
+}
+
+/**
+ * Hoisted to module scope so the redaction-end-to-end suite can reuse it
+ * without duplicating the class body (the sonarjs/no-identical-functions
+ * rule fires otherwise).
+ *
+ * `defaultRawHeaders` configures what `getAllResponseHeaders()` returns;
+ * tests override per-instance via `xhr.rawResponseHeaders = …` if they
+ * need a different fixture.
+ */
+function makeFakeXhrCtor(
+    defaultRawHeaders = 'Content-Type: text/plain\r\nX-Test: yes'
+): { ctor: new() => FakeXhr, lastInstance: () => FakeXhr | undefined } {
+    const created: FakeXhr[] = [];
+    // Use a class so the patched prototype methods (open/send/etc.) live
+    // on `prototype`, where installXhrShim looks for them. The
+    // unicorn/no-this-assignment workaround uses a closure-bound counter
+    // rather than `last = this` inside the constructor.
+    class FakeXhrImpl implements FakeXhr {
+        public method = 'GET';
+
+        public url = '';
+
+        public sentBody: unknown = undefined;
+
+        public sentHeaders: Record<string, string> = {};
+
+        public status = 200;
+
+        public responseText = '';
+
+        public responseType = '';
+
+        public loadendHandlers: (() => void)[] = [];
+
+        public rawResponseHeaders = defaultRawHeaders;
+
+        public open(method: string, url: string): void {
+            this.method = method;
+            this.url = url;
+        }
+
+        public send(body?: unknown): void {
+            this.sentBody = body;
+            for(const h of this.loadendHandlers) {
+                h();
+            }
+        }
+
+        public setRequestHeader(name: string, value: string): void {
+            this.sentHeaders[name.toLowerCase()] = value;
+        }
+
+        public addEventListener(type: string, handler: () => void): void {
+            if(type === 'loadend') {
+                this.loadendHandlers.push(handler);
+            }
+        }
+
+        public getAllResponseHeaders(): string {
+            return this.rawResponseHeaders;
+        }
+
+        public constructor() {
+            // Push as the first action; `created` is the closed-over
+            // registry so we don't need an alias of `this`.
+            created.push(this);
+        }
+    }
+    return {
+        ctor:         FakeXhrImpl,
+        lastInstance: () => created[created.length - 1],
+    };
+}
+
+describe('installNetworkShim — XMLHttpRequest', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('captures method, url, headers, body, and status on completion', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'hi';
+        xhr.open('POST', 'https://api.example.com/z');
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.send('{"k":1}');
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.type).toBe('xhr');
+        expect(last?.entry.method).toBe('POST');
+        expect(last?.entry.url).toBe('https://api.example.com/z');
+        expect(last?.entry.requestHeaders?.['content-type']).toBe('application/json');
+        expect(last?.entry.requestBody).toBe('{"k":1}');
+        expect(last?.entry.status).toBe(200);
+        expect(last?.entry.responseHeaders?.['content-type']).toBe('text/plain');
+        expect(last?.entry.responseBody).toBe('hi');
+    });
+
+    it('truncates large XHR response bodies', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'y'.repeat(MAX_BODY_BYTES + 50);
+        xhr.open('GET', 'https://api.example.com/big');
+        xhr.send();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        // ASCII: byte length and char length coincide.
+        expect(last?.entry.responseBody?.length).toBe(MAX_BODY_BYTES);
+    });
+
+    it('caps XHR response body in BYTES (not UTF-16 code units) for multi-byte content', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        // Each "🎉" = 4 UTF-8 bytes; build a body that exceeds MAX_BODY_BYTES.
+        xhr.responseText = '🎉'.repeat(Math.ceil(MAX_BODY_BYTES / 4) + 50);
+        xhr.open('GET', 'https://api.example.com/celebrate');
+        xhr.send();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.responseTruncated).toBe(true);
+        const responseBody = last?.entry.responseBody ?? '';
+        const captureBytes = new TextEncoder().encode(responseBody).length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+        expect(responseBody.includes('�')).toBe(false);
+    });
+
+    it('idempotent install: only one wrapper layer is added', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        const first = installNetworkShim(globalThis as never);
+        const second = installNetworkShim(globalThis as never);
+        teardown = () => {
+            first();
+            second();
+        };
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'ok';
+        xhr.open('GET', 'https://api.example.com/i');
+        xhr.send();
+        const captured = readPosted(env);
+        // If the wrapper were doubled, we'd see two captures per call.
+        expect(captured).toHaveLength(1);
+    });
+});
+
+// ───────────────────────── redaction unit tests ─────────────────────────
+
+describe('redactUrl', () => {
+    it('redacts known sensitive query parameters', () => {
+        const out = redactUrl('https://example.com/x?token=abc&keep=me');
+        expect(out).toContain(`token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(out).toContain('keep=me');
+    });
+
+    it('redacts case-insensitively', () => {
+        const out = redactUrl('https://example.com/x?Token=abc&PASSWORD=hunter2');
+        expect(out).toContain(`Token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(out).toContain(`PASSWORD=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+    });
+
+    it('redacts every sensitive param synonym', () => {
+        const url = 'https://example.com/?token=1&password=2&pwd=3&secret=4&api_key=5&apikey=6&access_token=7&auth=8';
+        const out = redactUrl(url);
+        for(const name of ['token', 'password', 'pwd', 'secret', 'api_key', 'apikey', 'access_token', 'auth']) {
+            expect(out).toContain(`${name}=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        }
+    });
+
+    it('redacts each newly-added sensitive query parameter', () => {
+        // Each name redacted in isolation so a regression in any single
+        // name shows up as a focused failure.
+        const names = [
+            'auth_token',
+            'id_token',
+            'refresh_token',
+            'client_secret',
+            'code',
+            'nonce',
+            'assertion',
+            'session',
+            'sid',
+            'jsessionid',
+        ];
+        for(const name of names) {
+            const url = `https://example.com/?${name}=v&keep=me`;
+            const out = redactUrl(url);
+            expect(out).toContain(`${name}=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+            expect(out).toContain('keep=me');
+        }
+    });
+
+    it('does NOT redact OAuth `state` (CSRF nonce, often public)', () => {
+        const url = 'https://example.com/cb?state=abc&code=secret';
+        const out = redactUrl(url);
+        // state passes through verbatim
+        expect(out).toContain('state=abc');
+        // but the credential `code` is redacted
+        expect(out).toContain(`code=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+    });
+
+    it('redacts basic-auth credentials embedded in the URL', () => {
+        const out = redactUrl('https://alice:hunter2@example.com/path');
+        // userinfo is replaced with the placeholder for both user and
+        // pass. WHATWG URL percent-encodes the angle brackets when
+        // serializing userinfo, so check for the encoded form.
+        expect(out).not.toContain('alice');
+        expect(out).not.toContain('hunter2');
+        const encoded = encodeURIComponent(REDACTED_PLACEHOLDER);
+        expect(out).toContain(`${encoded}:${encoded}@example.com`);
+        // host/path preserved
+        expect(out).toContain('example.com/path');
+    });
+
+    it('redacts basic-auth even when only username is present', () => {
+        const out = redactUrl('https://aliceonly@example.com/path');
+        expect(out).not.toContain('aliceonly');
+        const encoded = encodeURIComponent(REDACTED_PLACEHOLDER);
+        expect(out).toContain(`${encoded}@example.com`);
+        expect(out).toContain('example.com/path');
+    });
+
+    it('leaves urls without sensitive params unchanged', () => {
+        const url = 'https://example.com/x?keep=me&also=fine';
+        expect(redactUrl(url)).toBe(url);
+    });
+
+    it('returns the input untouched when it does not parse', () => {
+        // The two-arg URL ctor accepts most strings, but a clearly
+        // malformed value with an unbalanced bracket still throws. We
+        // intentionally don't use a literal URL prefix here so the
+        // no-clear-text-protocols lint stays quiet.
+        // eslint-disable-next-line sonarjs/no-clear-text-protocols -- not a real URL; intentionally malformed test fixture
+        const garbage = 'http://[::malformed';
+        expect(redactUrl(garbage)).toBe(garbage);
+    });
+
+    it('handles relative URLs by preserving the path-and-query shape', () => {
+        const out = redactUrl('/api/x?token=abc');
+        expect(out.startsWith('/api/x')).toBe(true);
+        expect(out).toContain(`token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+    });
+
+    it('returns empty string unchanged', () => {
+        expect(redactUrl('')).toBe('');
+    });
+
+    // ─── URL-fragment redaction (OAuth implicit/hybrid flow) ─────────────
+    //
+    // OAuth implicit and hybrid grants return tokens in the URL fragment
+    // rather than the query string. Without redaction, a captured URL
+    // like `https://app/cb#access_token=xxx&id_token=yyy` flows through
+    // `read_network_requests` verbatim.
+    //
+    // The model has full DOM access (this is a connector for the model,
+    // not a sandbox against it), so a determined model can read
+    // window.location directly anyway — the fragment redaction is about
+    // hygiene in the captured network log, where tokens shouldn't be
+    // unnecessarily echoed back when paginating results.
+
+    it('redacts a single key in a URL fragment (#access_token=...)', () => {
+        const out = redactUrl('https://app.example.com/cb#access_token=secret123');
+        expect(out).not.toContain('secret123');
+        expect(out).toContain(`access_token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+    });
+
+    it('redacts multiple keys in a URL fragment', () => {
+        const out = redactUrl('https://app.example.com/cb#access_token=a&id_token=b&token_type=bearer');
+        expect(out).not.toContain('access_token=a');
+        expect(out).not.toContain('id_token=b');
+        expect(out).toContain(`access_token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(out).toContain(`id_token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        // Non-sensitive keys pass through unchanged.
+        expect(out).toContain('token_type=bearer');
+    });
+
+    it('redacts the same sensitive-param set in fragment as in query string', () => {
+        const names = [
+            'token',
+            'access_token',
+            'refresh_token',
+            'id_token',
+            'code',
+            'auth',
+            'auth_token',
+            'client_secret',
+            'session',
+        ];
+        for(const name of names) {
+            const out = redactUrl(`https://app.example.com/cb#${name}=v&keep=me`);
+            expect(out).toContain(`${name}=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+            expect(out).toContain('keep=me');
+        }
+    });
+
+    it('leaves plain (non-query-string-shaped) fragments unchanged', () => {
+        // No `=` in the fragment → treated as a plain anchor.
+        const url = 'https://example.com/page#section-name';
+        expect(redactUrl(url)).toBe(url);
+    });
+
+    it('leaves fragments with no sensitive keys unchanged', () => {
+        const url = 'https://example.com/page#harmless=value&another=thing';
+        expect(redactUrl(url)).toBe(url);
+    });
+
+    it('redacts both query string AND fragment when both contain sensitive keys', () => {
+        const out = redactUrl('https://example.com/cb?code=q-secret#access_token=f-secret');
+        const enc = encodeURIComponent(REDACTED_PLACEHOLDER);
+        expect(out).toContain(`code=${enc}`);
+        expect(out).toContain(`access_token=${enc}`);
+        expect(out).not.toContain('q-secret');
+        expect(out).not.toContain('f-secret');
+    });
+
+    it('handles empty fragment (just `#`)', () => {
+        // `#` with no body — leave alone (no sensitive content possible).
+        const url = 'https://example.com/page#';
+        // The WHATWG URL constructor strips the trailing `#` when the
+        // fragment is empty, so `parsed.hash` is `''`. Either we return
+        // the input verbatim, or `parsed.toString()` returns the input
+        // minus the trailing `#`. Both shapes are acceptable: assert the
+        // sensitive-key budget by structure rather than equality.
+        const out = redactUrl(url);
+        // Any output must NOT introduce a `<redacted>` placeholder when
+        // the input had nothing to redact.
+        expect(out).not.toContain('redacted');
+        // Basic shape preservation — host/path are intact.
+        expect(out).toContain('example.com/page');
+    });
+
+    it('leaves fragment-only key without value unchanged (e.g. `#flag`)', () => {
+        // `#flag` parses to a key with empty value via URLSearchParams,
+        // but our short-circuit (no `=`) bails before re-emission.
+        const url = 'https://example.com/x#flag';
+        expect(redactUrl(url)).toBe(url);
+    });
+});
+
+describe('redactHeaders', () => {
+    it('replaces all sensitive header values', () => {
+        const headers: Record<string, string> = {
+            authorization:         'Bearer secret',
+            cookie:                'sid=abc',
+            'set-cookie':          'sid=abc; HttpOnly',
+            'proxy-authorization': 'Basic xyz',
+            'x-api-key':           'abc',
+            'x-auth-token':        'def',
+            'authentication-info': 'nextnonce=zzz',
+            'content-type':        'application/json',
+        };
+        const out = redactHeaders(headers);
+        expect(out.authorization).toBe(REDACTED_PLACEHOLDER);
+        expect(out.cookie).toBe(REDACTED_PLACEHOLDER);
+        expect(out['set-cookie']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['proxy-authorization']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['x-api-key']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['x-auth-token']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['authentication-info']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['content-type']).toBe('application/json');
+    });
+
+    it('returns the same reference (mutates in place)', () => {
+        const headers = { authorization: 'Bearer x' };
+        const out = redactHeaders(headers);
+        expect(out).toBe(headers);
+    });
+
+    it('redacts each newly-added credential header', () => {
+        // Each header redacted in isolation so any regression is focused.
+        const names = [
+            'authentication',
+            'bearer',
+            'x-csrf-token',
+            'x-xsrf-token',
+            'x-amz-security-token',
+            'x-goog-api-key',
+            'anthropic-api-key',
+            'x-anthropic-api-key',
+            'openai-api-key',
+            'x-session-token',
+            'x-access-token',
+            'x-refresh-token',
+        ];
+        for(const name of names) {
+            const headers: Record<string, string> = { [name]: 'super-secret' };
+            const out = redactHeaders(headers);
+            expect(out[name]).toBe(REDACTED_PLACEHOLDER);
+        }
+    });
+
+    it('redacts PII headers (x-forwarded-for, x-real-ip)', () => {
+        const headers: Record<string, string> = {
+            'x-forwarded-for': '203.0.113.1',
+            'x-real-ip':       '203.0.113.1',
+            'content-type':    'application/json',
+        };
+        const out = redactHeaders(headers);
+        expect(out['x-forwarded-for']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['x-real-ip']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['content-type']).toBe('application/json');
+    });
+
+    it('header redaction is case-insensitive for new headers', () => {
+        const headers: Record<string, string> = {
+            'X-CSRF-Token':    'abc',
+            'OpenAI-API-Key':  'sk-xxx',
+            'X-Forwarded-For': '203.0.113.1',
+        };
+        const out = redactHeaders(headers);
+        expect(out['X-CSRF-Token']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['OpenAI-API-Key']).toBe(REDACTED_PLACEHOLDER);
+        expect(out['X-Forwarded-For']).toBe(REDACTED_PLACEHOLDER);
+    });
+});
+
+describe('redactFormEncodedBody', () => {
+    it('redacts known sensitive keys', () => {
+        const out = redactFormEncodedBody('username=alice&password=hunter2&keep=me');
+        expect(out).toContain(`password=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(out).toContain('username=alice');
+        expect(out).toContain('keep=me');
+    });
+
+    it('redacts OAuth credential params (code, client_secret, refresh_token)', () => {
+        const out = redactFormEncodedBody('code=auth-code-123&client_secret=cs&refresh_token=rt&grant_type=authorization_code');
+        for(const name of ['code', 'client_secret', 'refresh_token']) {
+            expect(out).toContain(`${name}=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        }
+        expect(out).toContain('grant_type=authorization_code');
+    });
+
+    it('does NOT redact `state` in form bodies (matches URL behavior)', () => {
+        const out = redactFormEncodedBody('state=abc&code=secret');
+        expect(out).toContain('state=abc');
+        expect(out).toContain(`code=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+    });
+
+    it('returns the input untouched when no sensitive keys are present', () => {
+        const body = 'a=1&b=2&c=3';
+        expect(redactFormEncodedBody(body)).toBe(body);
+    });
+
+    it('returns empty string unchanged', () => {
+        expect(redactFormEncodedBody('')).toBe('');
+    });
+
+    it('matches keys case-insensitively', () => {
+        const out = redactFormEncodedBody('PASSWORD=hunter2&Token=abc');
+        expect(out).toContain(`PASSWORD=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(out).toContain(`Token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+    });
+});
+
+describe('installNetworkShim — redaction end-to-end', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('redacts fetch request headers, response headers, and url query params', async () => {
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({
+            status:  200,
+            body:    'ok',
+            headers: {
+                'content-type': 'text/plain',
+                'set-cookie':   'sid=secret; HttpOnly',
+            },
+        }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/y?token=abc&keep=me', {
+            method:  'POST',
+            headers: { Authorization: 'Bearer top-secret', 'X-Trace': 'ok' },
+            body:    'hi',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.url).toContain(`token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(last?.entry.url).toContain('keep=me');
+        expect(last?.entry.requestHeaders?.authorization).toBe(REDACTED_PLACEHOLDER);
+        expect(last?.entry.requestHeaders?.['x-trace']).toBe('ok');
+        expect(last?.entry.responseHeaders?.['set-cookie']).toBe(REDACTED_PLACEHOLDER);
+        expect(last?.entry.responseHeaders?.['content-type']).toBe('text/plain');
+    });
+
+    it('redacts xhr request headers, response headers, and url query params', () => {
+        const fake = makeFakeXhrCtor('Content-Type: text/plain\r\nSet-Cookie: sid=secret');
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'ok';
+        xhr.open('POST', 'https://api.example.com/z?password=hunter2&keep=me');
+        xhr.setRequestHeader('Cookie', 'sid=secret');
+        xhr.setRequestHeader('X-Trace', 'ok');
+        xhr.send('{"k":1}');
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.url).toContain(`password=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(last?.entry.url).toContain('keep=me');
+        expect(last?.entry.requestHeaders?.cookie).toBe(REDACTED_PLACEHOLDER);
+        expect(last?.entry.requestHeaders?.['x-trace']).toBe('ok');
+        expect(last?.entry.responseHeaders?.['set-cookie']).toBe(REDACTED_PLACEHOLDER);
+        expect(last?.entry.responseHeaders?.['content-type']).toBe('text/plain');
+    });
+
+    it('redacts basic-auth credentials in fetch URLs end-to-end', async () => {
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://alice:hunter2@api.example.com/path');
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.url).not.toContain('alice');
+        expect(last?.entry.url).not.toContain('hunter2');
+        expect(last?.entry.url).toContain('api.example.com/path');
+    });
+
+    it('redacts form-encoded request body in fetch (Content-Type: application/x-www-form-urlencoded)', async () => {
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/oauth/token', {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body:    'grant_type=password&username=alice&password=hunter2&client_secret=cs',
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        const body = last?.entry.requestBody;
+        expect(typeof body).toBe('string');
+        expect(body).toContain('grant_type=password');
+        expect(body).toContain('username=alice');
+        expect(body).toContain(`password=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(body).toContain(`client_secret=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(body).not.toContain('hunter2');
+        expect(body).not.toContain('cs&');
+    });
+
+    it('does NOT redact form-keyed values when the body is JSON (Content-Type: application/json)', async () => {
+        // Documents the intentional limitation: JSON body redaction is out
+        // of scope. A `password` field passes through verbatim.
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        const json = '{"username":"alice","password":"hunter2"}';
+        await fetchFn('https://api.example.com/login', {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    json,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        // Verbatim — no redaction applied to JSON bodies.
+        expect(last?.entry.requestBody).toBe(json);
+    });
+
+    it('redacts form-encoded XHR request body', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'ok';
+        xhr.open('POST', 'https://api.example.com/login');
+        xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
+        xhr.send('user=alice&password=hunter2&token=abc');
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        const body = last?.entry.requestBody;
+        expect(body).toContain('user=alice');
+        expect(body).toContain(`password=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(body).toContain(`token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(body).not.toContain('hunter2');
+    });
+
+    it('redacts form-encoded XHR response body', () => {
+        const fake = makeFakeXhrCtor('Content-Type: application/x-www-form-urlencoded');
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        // Some legacy OAuth endpoints respond with form-encoded.
+        xhr.responseText = 'access_token=very-secret&token_type=bearer&refresh_token=rt';
+        xhr.open('POST', 'https://api.example.com/oauth/token');
+        xhr.send();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        const body = last?.entry.responseBody;
+        expect(body).toContain('token_type=bearer');
+        expect(body).toContain(`access_token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(body).toContain(`refresh_token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
+        expect(body).not.toContain('very-secret');
+    });
+});
+
+// ─────────────── findCleanCutPoint (review pass #13 fix #1) ───────────────
+//
+// The previous post-merge trim walked back across continuation bytes and
+// then unconditionally dropped the preceding lead byte. That's correct when
+// the cut lands MID-character (the lead byte is half of an incomplete
+// sequence) but WRONG when the cut lands EXACTLY on a codepoint boundary
+// after a complete multi-byte character — the lead byte then belongs to a
+// fully-decoded char and dropping it loses one full character. The
+// findCleanCutPoint helper checks the lead byte's expected continuation
+// count against the count of continuations actually present and only drops
+// the lead when the sequence is incomplete.
+
+describe('findCleanCutPoint', () => {
+    it('keeps a complete trailing 2-byte char when cut lands on a codepoint boundary', () => {
+        // `é` = 0xC3 0xA9 in UTF-8 (2 bytes).
+        const buf = new TextEncoder().encode('hé'); // [0x68, 0xC3, 0xA9]
+        // Cut at exactly `buf.length` — past the end of the multi-byte char.
+        const cut = findCleanCutPoint(buf, buf.length);
+        expect(cut).toBe(buf.length); // keep all bytes — `é` is intact
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, cut));
+        expect(decoded).toBe('hé');
+    });
+
+    it('drops a partial 2-byte char when cut lands mid-codepoint', () => {
+        // `é` = 0xC3 0xA9. Cut after just the lead byte — must drop it.
+        const buf = new TextEncoder().encode('hé'); // [0x68, 0xC3, 0xA9]
+        const cut = findCleanCutPoint(buf, 2); // includes lead but not continuation
+        expect(cut).toBe(1); // dropped the lead byte
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, cut));
+        expect(decoded).toBe('h');
+    });
+
+    it('returns input length unchanged for pure ASCII', () => {
+        const buf = new TextEncoder().encode('hello');
+        const cut = findCleanCutPoint(buf, buf.length);
+        expect(cut).toBe(buf.length);
+    });
+
+    it('handles cut at end of pure-ASCII string mid-buffer', () => {
+        const buf = new TextEncoder().encode('hello world');
+        const cut = findCleanCutPoint(buf, 5);
+        expect(cut).toBe(5);
+        expect(new TextDecoder().decode(buf.subarray(0, cut))).toBe('hello');
+    });
+
+    it('keeps a complete 4-byte emoji when cut lands on its boundary', () => {
+        // `🎉` = 0xF0 0x9F 0x8E 0x89 (4 bytes).
+        const buf = new TextEncoder().encode('a🎉');
+        const cut = findCleanCutPoint(buf, buf.length);
+        expect(cut).toBe(buf.length);
+        expect(new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, cut))).toBe('a🎉');
+    });
+
+    it('drops a partial 4-byte emoji when only 1 of 4 bytes is present', () => {
+        // Cut after 1 byte of the emoji — must drop the lead.
+        const buf = new TextEncoder().encode('a🎉'); // [0x61, 0xF0, 0x9F, 0x8E, 0x89]
+        const cut = findCleanCutPoint(buf, 2);
+        expect(cut).toBe(1); // only 'a' survives
+        expect(new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, cut))).toBe('a');
+    });
+
+    it('drops a partial 4-byte emoji when 2 of 4 bytes are present', () => {
+        const buf = new TextEncoder().encode('a🎉');
+        const cut = findCleanCutPoint(buf, 3);
+        expect(cut).toBe(1);
+    });
+
+    it('drops a partial 4-byte emoji when 3 of 4 bytes are present', () => {
+        const buf = new TextEncoder().encode('a🎉');
+        const cut = findCleanCutPoint(buf, 4);
+        expect(cut).toBe(1);
+    });
+
+    it('keeps a complete 3-byte CJK char when cut lands on its boundary', () => {
+        // `中` = 0xE4 0xB8 0xAD (3 bytes).
+        const buf = new TextEncoder().encode('a中');
+        const cut = findCleanCutPoint(buf, buf.length);
+        expect(cut).toBe(buf.length);
+        expect(new TextDecoder().decode(buf.subarray(0, cut))).toBe('a中');
+    });
+
+    it('drops a partial 3-byte CJK char when 1 of 3 bytes is present', () => {
+        const buf = new TextEncoder().encode('a中'); // [0x61, 0xE4, 0xB8, 0xAD]
+        const cut = findCleanCutPoint(buf, 2);
+        expect(cut).toBe(1);
+    });
+
+    it('drops a partial 3-byte CJK char when 2 of 3 bytes are present', () => {
+        const buf = new TextEncoder().encode('a中');
+        const cut = findCleanCutPoint(buf, 3);
+        expect(cut).toBe(1);
+    });
+
+    it('returns 0 when cut <= 0', () => {
+        const buf = new TextEncoder().encode('abc');
+        expect(findCleanCutPoint(buf, 0)).toBe(0);
+        expect(findCleanCutPoint(buf, -5)).toBe(0);
+    });
+
+    it('clamps cut to buf.length', () => {
+        const buf = new TextEncoder().encode('abc');
+        const cut = findCleanCutPoint(buf, 1000);
+        expect(cut).toBe(3);
+    });
+
+    it('handles a cut of 1 on a single-byte buffer', () => {
+        const buf = new Uint8Array([0x61]); // 'a'
+        expect(findCleanCutPoint(buf, 1)).toBe(1);
+    });
+
+    it('drops an invalid 5-byte UTF-8 lead byte', () => {
+        // 0xF8 (`11111xxx`) is not a valid UTF-8 lead byte.
+        const buf = new Uint8Array([0x61, 0xF8, 0x80]);
+        const cut = findCleanCutPoint(buf, buf.length);
+        // The 0xF8 has no expected continuation count — fall through to
+        // "invalid lead, drop it".
+        expect(cut).toBe(1);
+    });
+
+    it('preserves complete trailing emoji when cut at exact MAX', () => {
+        // Build a buffer of all-emoji whose total length is exactly some
+        // multiple of 4 — every cut lands on an emoji boundary.
+        const buf = new TextEncoder().encode('🎉🎉🎉'); // 12 bytes
+        // Cut at 8 — exactly 2 emoji.
+        const cut = findCleanCutPoint(buf, 8);
+        expect(cut).toBe(8);
+        expect(new TextDecoder('utf-8', { fatal: false }).decode(buf.subarray(0, cut))).toBe('🎉🎉');
+    });
+
+    it('preserves complete trailing emoji when used as the truncation primitive (regression)', () => {
+        // The bug: post-merge trim used to walk continuations and then
+        // unconditionally drop the lead byte, losing a complete emoji when
+        // the cut landed right at the end. Verify by direct call —
+        // findCleanCutPoint is the primitive both `streamCapBody` and
+        // `truncateToBytes` delegate to.
+        const rockets = new TextEncoder().encode('🎉🎉🎉🎉🎉');
+        // Cut at exactly the boundary after the 4th rocket (16 bytes).
+        const cut = findCleanCutPoint(rockets, 16);
+        expect(cut).toBe(16);
+        const decoded = new TextDecoder('utf-8', { fatal: false }).decode(rockets.subarray(0, cut));
+        expect(decoded).toBe('🎉🎉🎉🎉');
+        expect(decoded.includes('\u{FFFD}')).toBe(false);
+    });
+});
+
+// ─────────────── requestTruncated (review pass #13 fix #3) ───────────────
+//
+// `requestTruncated` mirrors `responseTruncated` so callers can distinguish
+// a request body that legitimately ends at the cap from one that overflowed.
+// Cut path is the same `truncateToBytes` shared by the response path.
+
+describe('requestTruncated symmetry parity', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('marks fetch requestTruncated when body overflows MAX_BODY_BYTES', async () => {
+        const huge = 'x'.repeat(MAX_BODY_BYTES + 100);
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/big-req', { method: 'POST', body: huge });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.requestTruncated).toBe(true);
+        // The captured body never exceeds MAX_BODY_BYTES (UTF-8 axis).
+        const reqBody = last?.entry.requestBody ?? '';
+        const captureBytes = new TextEncoder().encode(reqBody).length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+    });
+
+    it('does NOT set fetch requestTruncated when body fits within cap', async () => {
+        const fits = 'x'.repeat(MAX_BODY_BYTES - 10);
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/fits', { method: 'POST', body: fits });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.requestTruncated).toBeUndefined();
+    });
+
+    it('marks XHR requestTruncated when body overflows MAX_BODY_BYTES', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'ok';
+        xhr.open('POST', 'https://api.example.com/big-req');
+        const huge = 'q'.repeat(MAX_BODY_BYTES + 50);
+        xhr.send(huge);
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.requestTruncated).toBe(true);
+        const reqBody = last?.entry.requestBody ?? '';
+        const captureBytes = new TextEncoder().encode(reqBody).length;
+        expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
+    });
+
+    it('does NOT set XHR requestTruncated when body fits', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.responseText = 'ok';
+        xhr.open('POST', 'https://api.example.com/fits');
+        xhr.send('small body');
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.requestTruncated).toBeUndefined();
+    });
+
+    it('does NOT set requestTruncated when body is an [unread body: …] sentinel', async () => {
+        // FormData / Blob bodies emit a sentinel; they never overflow our cap
+        // because the sentinel is short, so requestTruncated must stay unset.
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        // FormData isn't readable as a string; we'd hit the sentinel branch.
+        type FormDataCtor = new() => unknown;
+        const formDataCtor = (globalThis as { FormData?: FormDataCtor }).FormData;
+        const fd = formDataCtor === undefined
+            ? { constructor: { name: 'FormData' } }
+            : new formDataCtor();
+        await fetchFn('https://api.example.com/fd', { method: 'POST', body: fd });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.requestTruncated).toBeUndefined();
+        expect(last?.entry.requestBody?.startsWith('[unread body:')).toBe(true);
+    });
+
+    it('preserves requestTruncated through a fetch error path', async () => {
+        const huge = 'x'.repeat(MAX_BODY_BYTES + 100);
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.reject(new TypeError('Network error'));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/err', { method: 'POST', body: huge }).catch(() => {
+            // expected
+        });
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        // Even on error, the request body was captured and truncated.
+        expect(last.entry.requestTruncated).toBe(true);
+        expect(last.entry.error).toContain('Network error');
+    });
+
+    it('truncates request bodies on a UTF-8 character boundary (no partial codepoint)', async () => {
+        // 4-byte emoji that exceeds MAX_BODY_BYTES — request body cap must
+        // never end on a partial codepoint.
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        const big = '🎉'.repeat(Math.ceil(MAX_BODY_BYTES / 4) + 100);
+        await fetchFn('https://api.example.com/emoji-req', { method: 'POST', body: big });
+        await Promise.resolve();
+        await Promise.resolve();
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        expect(last?.entry.requestTruncated).toBe(true);
+        const body = last?.entry.requestBody ?? '';
+        expect(body.includes('\u{FFFD}')).toBe(false);
+    });
+});

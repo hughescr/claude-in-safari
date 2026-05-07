@@ -1,0 +1,414 @@
+# Wire Protocol
+
+This document is the source of truth for the JSON envelope protocol shared
+between the Swift MCP server / app-extension handler and the TypeScript
+WebExtension. Both implementations must encode and decode the same shapes.
+
+The reference implementations are:
+
+- **TypeScript:** [`src/shared/envelope.ts`](../src/shared/envelope.ts) — types
+  + Zod schemas + `parseEnvelope` / `serializeEnvelope`.
+- **Swift:** [`app/Shared/MailboxProtocol.swift`](../app/Shared/MailboxProtocol.swift)
+  — `Envelope` enum + `Codable` conformances + `MailboxFraming`.
+
+The fixture corpus under [`tests/contract/fixtures/`](../tests/contract/fixtures)
+is the executable spec — every example there must round-trip through both
+parsers (see [Contract tests](#contract-tests) below).
+
+## Envelope versioning
+
+Every envelope carries `v: 1`. Bumping the protocol version means a coordinated
+change to both sides plus a fixture refresh.
+
+```ts
+export const PROTOCOL_VERSION = 1;
+```
+
+```swift
+public let mailboxProtocolVersion = 1
+```
+
+## Discriminator: `kind`
+
+The top-level envelope is a discriminated union on `kind`:
+
+| `kind`            | Direction                | Required fields                           |
+|-------------------|--------------------------|-------------------------------------------|
+| `tool_request`    | dispatcher → extension   | `v`, `id`, `kind`, `tool`, `params`       |
+| `tool_response`   | extension → dispatcher   | `v`, `id`, `kind`, `ok`, `result`/`error` |
+| `hello`           | extension → dispatcher   | `v`, `id`, `kind`, `extensionVersion`, `userAgent` |
+| `heartbeat`       | extension → dispatcher   | `v`, `id`, `kind`, `uptimeMs`             |
+
+`tool_response` has an inner discriminator on `ok`:
+
+- `ok: true` carries `result: unknown` (any JSON value).
+- `ok: false` carries `error: { code, message, data? }`.
+
+`code` is one of the wire-level error codes enumerated in
+[`src/errors/codes.ts`](../src/errors/codes.ts) and mirrored in
+`MailboxErrorCode` (Swift). Adding a code requires updating both files and the
+contract tests.
+
+## Error data: the `requires` field
+
+`tool_response.error.data` is an open-shape object whose contents are scoped
+per error. One key is standardized across tools:
+
+| Field      | Type             | Purpose                                                    |
+|------------|------------------|------------------------------------------------------------|
+| `requires` | string, optional | Machine-readable indicator of why the tool is unavailable. |
+
+Defined values for `requires`:
+
+| Value                            | Meaning                                                                                                                                                                                                                                              |
+|----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `"native_bridge"`                | The tool needs the Swift host's native bridge (e.g. `CGEventBridge` for OS-level input synthesis, `AppleScriptBridge` for Apple-Events-driven Safari control). Available when the .app is signed and the bridge classes are wired in; not present in some build configurations. |
+| `"platform_specific_capability"` | The tool exposes a capability that does not translate to Safari (e.g. `switch_browser` is a Chrome-only concept — Safari has a single browser instance and a single extension).                                                                       |
+| `"gif_encoder_bundle"`           | The tool needs the bundled gif.js encoder, which is not yet wired into the v1 build. Frame collection works; export does not.                                                                                                                       |
+| `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by mouse/keyboard actions in the `computer` tool whose native CGEvent path was rejected by `AXIsProcessTrusted`. The accompanying `hint` field carries a one-line user-facing instruction. |
+| `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation), and may additionally require Safari's "Develop > Allow JavaScript from Apple Events" toggle. Used by the AppleScript bridge for `resize_window`'s native fallback and for the `do JavaScript` escape hatch. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
+
+Stub and partial handlers that emit `requires` today:
+
+| Tool / action                                               | `requires` value                |
+|-------------------------------------------------------------|---------------------------------|
+| `file_upload`                                               | `native_bridge`                 |
+| `upload_image`                                              | `native_bridge`                 |
+| `switch_browser`                                            | `platform_specific_capability`  |
+| `shortcuts_execute`                                         | `native_bridge`                 |
+| `shortcuts_list`                                            | `native_bridge`                 |
+| `gif_creator` (action: `export`)                            | `gif_encoder_bundle`            |
+| `computer` (action: `key`)                                  | `native_bridge`                 |
+| `computer` (action: `type`, fallback failure)               | `native_bridge`                 |
+| `computer` (action: `left_click_drag` with `ref` endpoint)  | `native_bridge`                 |
+| `computer` (any natively-routed action, Accessibility denied) | `accessibility_grant`         |
+| `resize_window` (AppleScript fallback, Automation denied)   | `apple_events_grant`            |
+
+OS-permission-denial paths emit through the dispatcher's `mapBridgeError`
+(`app/ClaudeSafariConnector/ToolDispatcher.swift`): when the underlying
+bridge throws `BridgeError.accessibilityDenied` the response carries
+`requires: "accessibility_grant"` plus a `hint`; when it throws
+`BridgeError.appleEventsDenied(bundleId)` the response carries
+`requires: "apple_events_grant"` plus `hint` and `bundleId`. The wire code
+remains `permission_denied` for both — `requires` is the disambiguator
+that lets callers route the user to the right System Settings pane
+without parsing the `hint` string.
+
+Callers that know about `requires` can present a clearer message to the user
+(e.g. distinguishing "this needs a permission grant we haven't asked for yet"
+from "this concept doesn't exist on Safari, ever") instead of treating every
+`not_supported` the same way.
+
+## Result data: the `defaults` field on `computer` clicks
+
+`tool_response.result` for the click-family `computer` actions
+(`left_click`, `right_click`, `double_click`, `triple_click`,
+`left_click_drag`) carries an optional `defaults` object alongside the usual
+`action` / `tabId` / `coordinate` keys when the JS-path click dispatcher ran
+(i.e. the click was synthesized via the page-world `clickInjected` helper,
+not the native CGEvent bridge).
+
+Shape:
+
+```ts
+defaults?: {
+    pointerdown?: boolean
+    mousedown?:   boolean
+    pointerup?:   boolean
+    mouseup?:     boolean
+    /** `click` for left/double/triple, `contextmenu` for right. */
+    click?:       boolean
+    contextmenu?: boolean
+    /** Set for `double`/`triple` after the second cycle. */
+    dblclick?:    boolean
+}
+```
+
+Each flag is `true` if a page-side listener called `preventDefault()` on the
+corresponding event, `false` if not, or absent if that step was skipped (the
+legacy fallback path skips pointer events when `PointerEvent` is unavailable
+in the page world). The TS reference shape is `InjectedClickDefaults` in
+[`src/extension/capture/injected-scroll.ts`](../src/extension/capture/injected-scroll.ts).
+
+**Purpose:** lets the model see whether its click was canceled by
+page-side handlers — useful when the click visually "did nothing" because
+the page suppressed it for input throttling, drag prevention,
+focus-stealing protection, or anti-bot reasons. Without this signal the
+model cannot tell a successful click from a silently-cancelled one.
+
+The conservative policy is to dispatch the full pointer / mouse / click
+sequence regardless of cancellation (matching real browsers' behavior for
+non-trusted events) and report each step's result; the caller chooses
+whether to short-circuit on the flag.
+
+## Known information leaks
+
+The connector's design balances information density to the model against
+the principle of least surprise for page authors. The following surfaces
+expose page-internal observable state to the model and are documented here
+so they are not mistaken for accidental:
+
+| Surface                              | What leaks                                                                                                                             | Severity | Notes |
+|--------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------|----------|-------|
+| `computer.*click*.result.defaults`   | Whether page handlers called `preventDefault()` on each step of a synthetic click sequence.                                            | Low      | Functionally equivalent to the model running `el.addEventListener('click', e => console.log(e.defaultPrevented))` itself via `javascript_tool`; the field just surfaces it without an explicit eval. |
+| `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches.                                                    | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
+| `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. |
+| `read_page` / `find` `data-claude-ref` markers | The connector adds `data-claude-ref` attributes to elements it has handed out as refs; pages that mutation-observe their own DOM can see this. | Low | Marker is namespaced and cleared on top-frame URL navigation only — SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so refs (and the underlying attributes on any nodes that survive the route) persist past a SPA route change; refs from before `pushState` may resolve to stale elements and surface as `InvalidRefError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts`. |
+| `tabs_context_mcp` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context_mcp` row) so callers know to expect cross-tab visibility. |
+
+If a future surface adds a higher-severity leak (e.g. cross-origin DOM
+exfiltration, credential surfacing) it must be added here and reviewed
+before landing.
+
+The user-facing privacy policy that complements this technical table —
+covering retention, third parties, and user controls — lives at
+[`docs/PRIVACY.md`](PRIVACY.md). When App Store submission asks for a
+privacy-policy URL, that file is what it points to.
+
+## Limitations
+
+The wire protocol carries enough information to drive every tool, but the
+underlying browser APIs have known gaps. Tools surface these gaps as
+graceful failures or partial results rather than wire-level errors.
+
+| Limitation                                          | Affected tools                                          | Behavior |
+|-----------------------------------------------------|---------------------------------------------------------|----------|
+| **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `InvalidRefError` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. |
+| **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
+| **Synthetic events are not `isTrusted`**            | `computer` (JS-path clicks/typing), `form_input`        | DOM-dispatched events have `isTrusted: false`; sites that gate on `event.isTrusted` (anti-bot, native-menu triggers) ignore them. The native CGEvent bridge produces real OS events for sites that need this. |
+| **`gif_creator` viewport-only, no encoder yet**     | `gif_creator`                                           | Visible-viewport frames collected; export deferred. See `requires: gif_encoder_bundle`. |
+| **`gif_creator` bounded buffer (auto-stop)**        | `gif_creator`                                           | Recording sessions are capped at `MAX_FRAMES = 6000` (~20 minutes at the ~5 fps capture rate) AND `MAX_RECORDING_MS = 20 * 60 * 1000` (20-minute wall-clock ceiling). When either cap is reached the next interval tick clears the timer and flips `recording = false`; existing frames are retained. A subsequent `stop_recording` returns them with a normal success envelope (the already-stopped state short-circuits the final-frame capture). The auto-stop is silent (no audit log; structured logger pending P5/P6) — callers detect it by comparing returned `frameCount` / `durationMs` against the cap values. See `src/extension/capture/gif-creator.ts`. |
+| **Stub tools require native bridge**                | `file_upload`, `upload_image`, `shortcuts_*`            | Documented via the `requires` field on the error response. |
+
+When adding a new tool, document any new limitation here so callers can
+plan around it.
+
+## Identifiers
+
+`id` is a UUID v4 string (`crypto.randomUUID()` in TS, `UUID().uuidString` in
+Swift). For request/response pairs the value correlates the two; for `hello`
+and `heartbeat` it is informational.
+
+## Framing
+
+The two transports use different framing because their carriers differ:
+
+### TS extension ↔ Swift Safari extension handler
+
+- Carrier: WebExtensions `runtime.connectNative` Port.
+- Framing: managed by Safari/macOS native messaging — every
+  `port.postMessage(obj)` corresponds to exactly one `port.onMessage` callback
+  on the other side. We pass plain JSON-able objects; no length prefix is
+  required at the JS layer.
+
+### Swift app ↔ Swift Safari extension handler
+
+- Carrier: Unix domain socket inside the App Group container
+  (`<groupContainer>/mailbox.sock`).
+- Framing: each frame is `[u32 BE length][UTF-8 JSON bytes]`. Implemented in
+  `MailboxFraming.encode` / `MailboxFraming.decodeOne`. Frames are capped at
+  16 MiB; oversize frames terminate the connection.
+
+## Per-tool shapes
+
+Every one of the 20 registered tools has at least one fixture under
+`tests/contract/fixtures/<tool>.json`. Each fixture file has:
+
+```jsonc
+{
+  "tool": "navigate",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": { "v": 1, "id": "...", "kind": "tool_request", "tool": "...", "params": {...} },
+      "responseOk": { "v": 1, "id": "...", "kind": "tool_response", "ok": true, "result": {...} }
+    },
+    {
+      "name": "tab-not-found",
+      "request": { ... },
+      "responseErr": { "v": 1, "id": "...", "kind": "tool_response", "ok": false, "error": {...} }
+    }
+  ]
+}
+```
+
+The 20 tools (matching `TOOL_NAMES` in `src/shared/protocol.ts`):
+
+```
+navigate, tabs_create_mcp, tabs_close_mcp, tabs_context_mcp,
+read_page, get_page_text, find, javascript_tool, form_input,
+file_upload, read_console_messages, read_network_requests,
+gif_creator, computer, resize_window, shortcuts_execute,
+shortcuts_list, browser_batch, upload_image, switch_browser
+```
+
+## Safari-specific schema differences
+
+The schema snapshot at `tests/fixtures/tool-schemas.snapshot.json` is the
+**upstream-pin source of truth** and stays character-for-character
+verbatim from upstream `mcp__claude-in-chrome__*`. Safari-specific
+divergences are applied at runtime by two parallel overlays in
+`app/ClaudeSafariConnector/ToolRegistry.swift`, NOT by mutating the
+snapshot file. The overlays run on **both** code paths that touch the
+schema:
+
+- `tools/list` — advertisement to the model. The overlaid schema is
+  serialized into the `tools/list` response.
+- `tools/call` — pre-IPC validation. `MCPServer.handleToolsCall` runs
+  `SchemaValidator.validate(arguments, against: ToolRegistry.applyOverlay(...))`
+  before dispatching, so the same view served to clients is the one used
+  to fast-reject obvious garbage on the Swift side.
+
+Note that `SchemaValidator` (the minimal validator wired in pre-IPC) is
+deliberately a subset of JSON-Schema: it understands `type`, `required`,
+`properties`, `items`, `enum`, range / length / pattern keywords, and
+recurses, but **silently ignores** `oneOf` / `anyOf` / `allOf`. The TS
+Zod path on the receiving end enforces the full shape (including the
+`oneOf` disjunction); the Swift validator is just a fast reject for
+obvious garbage. Today this asymmetry is invisible to callers because
+Zod is the gate that actually rejects; if a future change moves more
+validation to the Swift side it must teach `SchemaValidator` about
+`oneOf` first.
+
+- **`safariDescriptionAddenda`** — per-tool prose appended to the
+  upstream tool description (separated by a blank line). Used when
+  Safari behavior diverges from the description's wording (e.g.
+  `tabs_context_mcp` returns all profile tabs, `switch_browser` is
+  unsupported single-instance).
+
+- **`safariSchemaOverlays`** — per-tool `inputSchema` deltas applied
+  via the `SchemaOverlay` / `PropertyOverlay` value types. Today the
+  overlay supports two orthogonal mutations:
+    1. `appendOneOf` — append additional arms to an existing
+       `properties.<name>.oneOf` array. The upstream property MUST
+       already declare `oneOf`; if it doesn't, the append is silently
+       skipped (defensive: prevents a future snapshot refresh from
+       changing schema shape under the overlay). Each arm is also
+       deep-equality checked against the existing `oneOf` and SKIPPED
+       if already present, so a future upstream that already declares
+       one of our extension arms degrades the overlay to a no-op for
+       that arm rather than producing a `oneOf` with two equal arms
+       (which JSON-Schema XOR rejects against every value matching
+       that arm).
+    2. `description` — replace the property's description prose with
+       a Safari-aware version that mentions the appended arm.
+
+Both overlays are pure functions (`ToolRegistry.applyAddendum` and
+`ToolRegistry.applyOverlay`); they return new `JSONValue`s without
+mutating the registry's stored definitions.
+
+The currently-registered overlay-driven divergences:
+
+| Tool        | Field      | Upstream                                | Safari (served at `tools/list`)                                                                  | Why                                                                                                                                                                                                  |
+|-------------|------------|-----------------------------------------|-----------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `form_input` | `value`   | `oneOf: [string, boolean, number]`      | `oneOf: [string, boolean, number, string[]]` (overlay appends the array arm)                       | The Safari `<select multiple>` REPLACE-semantics path needs an array form to select multiple options in one call; without the overlay the page-world array branch is unreachable dead code. See `src/extension/input/injected-form-input.ts` and the type guard `isStringArray` in `src/extension/input/handlers.ts`. The runtime handler accepts the Safari 4-arm view; the snapshot's 3-arm view is exposed only via `tests/schemas/upstream-pin.test.ts` (the byte-pinning test) so the upstream-pin invariant stays green while the model and pre-IPC validator both see the 4-arm Safari view.  |
+
+The upstream-pin test (`tests/schemas/upstream-pin.test.ts`) validates
+shape only — name set, count, presence of `description` and `inputSchema`
+— so it stays green as long as the snapshot bytes match upstream
+verbatim. The overlays live in code, not in the snapshot, so they
+don't trip the pin. The `WireProtocolClarityTests` Swift suite verifies
+both that the upstream pin remains 3-arm AND that the overlaid view
+reaches the model with the 4th arm. If a future change needs to add or
+remove a tool, that's a Schema-level change that requires upstream-pin
+test updates as well.
+
+When the snapshot is refreshed from upstream (`bun run snapshot:upstream`),
+the `safariSchemaOverlays` map should be re-reviewed to make sure it
+still targets fields that exist in the new snapshot. The overlay's
+defensive no-op on missing fields means a stale overlay degrades to
+upstream behavior rather than crashing the server.
+
+## Contract tests
+
+Three layers keep the protocol from drifting:
+
+1. **TS handler-level contract test** —
+   [`tests/contract/wire.test.ts`](../tests/contract/wire.test.ts)
+   exercises every tool through `dispatch()` against a production-shaped
+   registry, and round-trips both the request and response envelopes through
+   `parseEnvelope`. Covers happy and error paths.
+
+2. **Fixture validation (TS)** —
+   [`tests/contract/fixture-validation.test.ts`](../tests/contract/fixture-validation.test.ts)
+   loads every fixture and asserts that:
+   - the file name matches the tool;
+   - every example's `request` is a valid `tool_request` envelope;
+   - every example carries exactly one of `responseOk` / `responseErr`;
+   - request and response IDs match.
+
+3. **Fixture validation (Swift)** —
+   [`app/scripts/validate-fixtures.swift`](../app/scripts/validate-fixtures.swift)
+   is a standalone Swift script that decodes each fixture envelope through
+   the Swift `Envelope` Codable, round-trips it through the encoder, and
+   re-decodes the result. This is what `bun run validate:swift-fixtures` runs.
+
+   The script duplicates the Codable types from `MailboxProtocol.swift` for
+   ease of execution outside the Xcode build graph. When `MailboxProtocol.swift`
+   changes shape, this script must be updated to match. The XCTest target
+   `app/Tests/ContractTests/` is the long-term home for this check; the script
+   is a CI-friendly stop-gap.
+
+Running locally:
+
+```bash
+bun run test:contract             # TS contract + fixture validation tests
+bun run validate:swift-fixtures   # Swift cross-language validator
+bun run test:full                 # all gates including the above
+```
+
+## Authoring guide
+
+The protocol has accumulated a few conventions. New tools and new fields
+should follow them so callers see consistent shapes.
+
+### Adding a new tool
+
+1. **Snapshot the upstream schema** — `bun run snapshot:upstream`. Names
+   and parameter shapes pass through verbatim from
+   `mcp__claude-in-chrome__*`.
+2. **Register the literal name** in `TOOL_NAMES`
+   (`src/shared/protocol.ts`); the closed set drives fixture counts.
+3. **Add Swift codes** (if new). Any new wire-level error code must be
+   mirrored in `MailboxErrorCode` (`app/Shared/MailboxProtocol.swift`)
+   and `src/errors/codes.ts`.
+4. **Implement the handler** under the right module
+   (`src/extension/{dom,input,capture,drains,...}`) and register it in
+   `buildProductionRegistry` (`src/extension/background/dispatch.ts`).
+5. **Add a fixture** at `tests/contract/fixtures/<tool>.json` with at
+   least one happy-path and one error-path example. Fixtures are the
+   executable spec — both languages round-trip them.
+6. **Add a contract case** under `CONTRACTS` in
+   `tests/contract/wire.test.ts`.
+7. **Run `bun run test:full`** — the tool-count check and
+   fixture-validation tests will fail until every step lands.
+
+### Field conventions
+
+- **`requires`** (on `tool_response.error.data`) — see
+  [Error data: the `requires` field](#error-data-the-requires-field).
+  Use it for actionable unavailability (missing bridge, missing encoder,
+  platform-specific concept); do not invent new values without updating
+  the table.
+- **`defaults`** (on `computer` click results) — see
+  [Result data: the `defaults` field on `computer` clicks](#result-data-the-defaults-field-on-computer-clicks).
+  New event-dispatching actions should surface `defaultPrevented` the
+  same way; do not silently drop the signal.
+- **`ok` discriminator** — `tool_response` is a discriminated union on
+  `ok`. Never carry both `result` and `error` on one response.
+- **`tabId` echo** — actions taking a `tabId` echo it on the result so
+  the caller can correlate.
+
+### Documenting limitations and leaks
+
+Surfaces that deviate from upstream Chrome behavior or depend on
+browser-API gaps go in [Limitations](#limitations). Surfaces that expose
+page-internal observable state to the model go in
+[Known information leaks](#known-information-leaks). Both lists are part
+of the protocol contract.
+
+### Snapshot drift
+
+`tests/fixtures/tool-schemas.snapshot.json` ships in both the TS bundle
+and the .app's Resources. Drift between the bundled copy and the TS
+import surfaces as a startup-time mismatch in `MCPServer.swift`.

@@ -1,0 +1,199 @@
+/**
+ * Wire envelope and Zod validators for the native-messaging protocol.
+ *
+ * The Safari extension's background script connects to the Swift native handler
+ * via `runtime.connectNative(...)` and exchanges JSON messages over the
+ * resulting Port. We layer a small JSON-RPC-like envelope on top of that
+ * transport. The native messaging port handles framing for us (one
+ * `port.postMessage` corresponds to one `port.onMessage`), so this file is the
+ * complete wire format: parse + validate on receive, validate + serialize on
+ * send.
+ *
+ * The envelope is a discriminated union on `kind`:
+ *   - `tool_request`        — dispatcher → extension; requires a response
+ *   - `tool_response` (ok)  — extension → dispatcher; result of a request
+ *   - `tool_response` (err) — extension → dispatcher; typed failure
+ *   - `hello`               — extension → dispatcher; once at startup
+ *   - `heartbeat`           — extension → dispatcher; periodic liveness
+ *
+ * `v` is the protocol-version literal `1`. Bumping it forces a coordinated
+ * upgrade between the dispatcher and the extension.
+ *
+ * `id` is a UUID v4. For requests/responses it correlates the pair; for
+ * lifecycle messages it's informational (heartbeat ids may repeat).
+ */
+
+import { z } from 'zod';
+import { EnvelopeParseError, ErrorCode } from '../errors';
+
+/** Current protocol version. Bumping forces a coordinated upgrade. */
+export const PROTOCOL_VERSION = 1;
+
+// ─── Type definitions ────────────────────────────────────────────────────────
+
+export interface ToolRequest {
+    v:      typeof PROTOCOL_VERSION
+    id:     string
+    kind:   'tool_request'
+    tool:   string
+    params: unknown
+}
+
+export interface ToolResponseOk {
+    v:      typeof PROTOCOL_VERSION
+    id:     string
+    kind:   'tool_response'
+    ok:     true
+    result: unknown
+}
+
+export interface ToolResponseErr {
+    v:     typeof PROTOCOL_VERSION
+    id:    string
+    kind:  'tool_response'
+    ok:    false
+    error: {
+        code:    (typeof ErrorCode)[keyof typeof ErrorCode]
+        message: string
+        data?:   unknown
+    }
+}
+
+export type ToolResponse = ToolResponseOk | ToolResponseErr;
+
+export interface Hello {
+    v:                typeof PROTOCOL_VERSION
+    id:               string
+    kind:             'hello'
+    extensionVersion: string
+    userAgent:        string
+}
+
+export interface Heartbeat {
+    v:        typeof PROTOCOL_VERSION
+    id:       string
+    kind:     'heartbeat'
+    uptimeMs: number
+}
+
+export type Envelope = ToolRequest | ToolResponse | Hello | Heartbeat;
+
+// ─── Zod schemas ─────────────────────────────────────────────────────────────
+
+const zodVersion = z.literal(PROTOCOL_VERSION);
+const zodId = z.string().min(1);
+
+/**
+ * Reusable error-code schema. Built from the runtime ErrorCode object so that
+ * adding a new code in `errors/codes.ts` automatically narrows the wire schema.
+ */
+const zodErrorCode = z.enum(
+    Object.values(ErrorCode) as [
+        (typeof ErrorCode)[keyof typeof ErrorCode],
+        ...(typeof ErrorCode)[keyof typeof ErrorCode][]
+    ]
+);
+
+export const zodToolRequest = z.object({
+    v:      zodVersion,
+    id:     zodId,
+    kind:   z.literal('tool_request'),
+    tool:   z.string().min(1),
+    params: z.unknown(),
+});
+
+export const zodToolResponseOk = z.object({
+    v:      zodVersion,
+    id:     zodId,
+    kind:   z.literal('tool_response'),
+    ok:     z.literal(true),
+    result: z.unknown(),
+});
+
+export const zodToolResponseErr = z.object({
+    v:     zodVersion,
+    id:    zodId,
+    kind:  z.literal('tool_response'),
+    ok:    z.literal(false),
+    error: z.object({
+        code:    zodErrorCode,
+        message: z.string(),
+        data:    z.unknown().optional(),
+    }),
+});
+
+export const zodToolResponse = z.discriminatedUnion('ok', [
+    zodToolResponseOk,
+    zodToolResponseErr,
+]);
+
+export const zodHello = z.object({
+    v:                zodVersion,
+    id:               zodId,
+    kind:             z.literal('hello'),
+    extensionVersion: z.string().min(1),
+    userAgent:        z.string().min(1),
+});
+
+export const zodHeartbeat = z.object({
+    v:        zodVersion,
+    id:       zodId,
+    kind:     z.literal('heartbeat'),
+    uptimeMs: z.number().int().nonnegative(),
+});
+
+/**
+ * Top-level envelope schema.
+ *
+ * We can't naively put `zodToolResponseOk` and `zodToolResponseErr` into a
+ * single discriminated-union on `kind` (Zod rightly objects to the duplicate
+ * `tool_response` discriminator). Instead we hand-roll the discrimination:
+ * route on `kind`, and for `tool_response` defer to {@link zodToolResponse}'s
+ * inner discrimination on `ok`.
+ */
+export const zodEnvelope = z.union([
+    zodToolRequest,
+    zodToolResponse,
+    zodHello,
+    zodHeartbeat,
+]);
+
+// ─── Public API ──────────────────────────────────────────────────────────────
+
+/**
+ * Parse and validate an inbound envelope.
+ *
+ * @throws {@link EnvelopeParseError} on any validation failure. The thrown
+ * error's `data` field carries the Zod issue list (truncated to the first few
+ * issues) for programmatic inspection.
+ */
+export function parseEnvelope(raw: unknown): Envelope {
+    const parsed = zodEnvelope.safeParse(raw);
+    if(!parsed.success) {
+        throw new EnvelopeParseError(
+            `Invalid envelope: ${parsed.error.issues.map(i => i.message).join('; ')}`,
+            { issues: parsed.error.issues }
+        );
+    }
+    return parsed.data;
+}
+
+/**
+ * Serialize an envelope to a JSON string suitable for `port.postMessage`.
+ *
+ * Note: native messaging accepts plain objects too; this helper exists so the
+ * wire boundary is one symmetric round-trip with `parseEnvelope`. Tests rely
+ * on it for `serialize → parse → deepEqual`.
+ */
+export function serializeEnvelope(env: Envelope): string {
+    return JSON.stringify(env);
+}
+
+/**
+ * Generate a fresh UUID v4 for a new envelope id.
+ *
+ * `crypto.randomUUID()` is available in Bun (Node 19+) and Safari 15.4+.
+ */
+export function newId(): string {
+    return crypto.randomUUID();
+}

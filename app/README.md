@@ -1,0 +1,346 @@
+# Claude Safari Connector — Native macOS App
+
+This directory contains the Swift / Xcode side of the project: a Mac App Store
+`.app` that bundles a Safari Web Extension (`.appex`) and doubles as the MCP
+server Claude Code talks to over stdio.
+
+## Overview
+
+Two targets, one shared bundle:
+
+| Target | Type | Purpose |
+| --- | --- | --- |
+| `ClaudeSafariConnector` | `application` | Main `.app`. Hosts the SwiftUI settings/logs UI **and** doubles as the MCP server when Claude Code launches it with stdin/stdout piped. Embeds the extension. |
+| `Extension` | `app-extension` | Safari Web Extension `.appex`. The JavaScript payload (built from `src/extension/` at the repo root) is dropped into `Extension/Resources/` by the TS build pipeline (P7). |
+
+The two communicate over an **App Group** container
+(`group.com.hughescr.ClaudeSafariConnector`) using a small file-based mailbox
+(`IPCMailbox` in the main app, `MailboxClient` in the extension).
+
+`Shared/` is consumed by both targets — currently just `Constants.swift`
+(bundle IDs, App Group ID, MCP server name).
+
+### Why XcodeGen
+
+We treat `project.yml` as the source of truth and **do not** check in the
+generated `.xcodeproj`. This avoids merge conflicts on Xcode's project file
+format and lets reviewers diff a single YAML file. The generated
+`ClaudeSafariConnector.xcodeproj/` is gitignored (both here and at the repo
+root).
+
+## Prerequisites
+
+- **Xcode 15.x or later** (macOS 13+ deployment target).
+- **Homebrew tools:**
+
+  ```bash
+  brew install xcodegen swift-format swiftlint
+  ```
+
+- An **Apple Developer account** for code signing & distribution. You can
+  build & run locally without one (see "Code signing" below).
+
+## Generating the Xcode project
+
+From this directory:
+
+```bash
+cd app
+xcodegen generate
+open ClaudeSafariConnector.xcodeproj
+```
+
+Re-run `xcodegen generate` whenever you change `project.yml` or add/remove
+Swift sources. (Files are auto-discovered by directory, so simply creating a
+new `.swift` file under `ClaudeSafariConnector/`, `Extension/`, or `Shared/`
+followed by `xcodegen generate` is enough.)
+
+## Building
+
+From the Xcode UI: select the `ClaudeSafariConnector` scheme and hit Run.
+
+Or from the command line:
+
+```bash
+cd app
+xcodebuild \
+  -project ClaudeSafariConnector.xcodeproj \
+  -scheme ClaudeSafariConnector \
+  -configuration Debug \
+  build
+```
+
+### Building the TS extension bundle
+
+The extension's JavaScript is built from `src/extension/` at the repo root and
+copied into `app/Extension/Resources/` by the build pipeline (P7). From the
+repo root:
+
+```bash
+bun run build
+```
+
+The Swift build will pick up whatever `.js`, `manifest.json`, and assets are
+in `Extension/Resources/` at build time.
+
+## Bundle IDs
+
+Three IDs are referenced throughout. To rebrand for a fork, change them in
+all four places listed:
+
+| ID | Default | Where to change |
+| --- | --- | --- |
+| Main app | `com.hughescr.ClaudeSafariConnector` | `project.yml` `targets.ClaudeSafariConnector.settings.base.PRODUCT_BUNDLE_IDENTIFIER`; `Shared/Constants.swift` (`appBundleId`) |
+| Extension | `com.hughescr.ClaudeSafariConnector.Extension` | `project.yml` `targets.Extension.settings.base.PRODUCT_BUNDLE_IDENTIFIER`; `Shared/Constants.swift` (`extensionBundleId`) |
+| App Group | `group.com.hughescr.ClaudeSafariConnector` | Both `.entitlements` files; `Shared/Constants.swift` (`appGroupId`) |
+
+The `Info.plist` files reference these via `$(PRODUCT_BUNDLE_IDENTIFIER)` and
+do not need to be edited.
+
+## Code signing
+
+`DEVELOPMENT_TEAM` is intentionally empty in `project.yml`. On first open in
+Xcode you'll be prompted to choose a team — Xcode then writes that into the
+local copy without modifying `project.yml`. For headless builds:
+
+```bash
+xcodebuild \
+  -project ClaudeSafariConnector.xcodeproj \
+  -scheme ClaudeSafariConnector \
+  DEVELOPMENT_TEAM=ABC123XYZ \
+  build
+```
+
+For local development without a paid developer account:
+
+1. In Safari open **Settings → Advanced → Show Develop menu**.
+2. **Develop → Allow Unsigned Extensions** (re-enable after each Safari
+   restart).
+3. Build with Xcode using your free personal team, or run
+   `xcodebuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO …`
+   for an ad-hoc local build.
+
+### Code signing for distribution
+
+For TestFlight or App Store distribution you need:
+
+- A paid Apple Developer account.
+- A **Mac App** distribution certificate **and** a **Mac Installer
+  Distribution** certificate in your Keychain.
+- Two App Store Connect provisioning profiles — one for the main app
+  bundle id (`com.hughescr.ClaudeSafariConnector`) and one for the
+  extension bundle id (`com.hughescr.ClaudeSafariConnector.Extension`).
+  Both must enable the App Group capability for
+  `group.com.hughescr.ClaudeSafariConnector`.
+
+Either let Xcode manage signing automatically (set
+`DEVELOPMENT_TEAM`, leave `CODE_SIGN_STYLE: Automatic` as
+`project.yml` already does), or override at archive time:
+
+```bash
+xcodebuild archive \
+  -project ClaudeSafariConnector.xcodeproj \
+  -scheme ClaudeSafariConnector \
+  -archivePath build/ClaudeSafariConnector.xcarchive \
+  DEVELOPMENT_TEAM=ABC123XYZ \
+  PROVISIONING_PROFILE_SPECIFIER="Mac App Store: ClaudeSafariConnector"
+```
+
+## Privacy
+
+The connector accesses Safari tabs, page DOM, console output, and in-page
+network calls only when an MCP tool call requires it; nothing is collected
+passively or persisted. App Store reviewers and distribution maintainers:
+see [`../docs/PRIVACY.md`](../docs/PRIVACY.md) for the full privacy policy
+(this is the URL referenced from the App Store privacy-policy field).
+
+## App Store distribution
+
+As of late 2024 you no longer need to upload directly from Xcode — the
+recommended flow uses App Store Connect's zip-upload path:
+
+1. `xcodebuild archive` to produce a `.xcarchive`.
+2. Export a notarized `.pkg` (or `.app`) via `xcodebuild -exportArchive
+   -exportOptionsPlist ExportOptions.plist`.
+3. Upload the resulting bundle through the **Transporter** app or
+   `xcrun altool --upload-package` — Apple performs review &
+   notarization.
+
+Hardened runtime is already enabled (`ENABLE_HARDENED_RUNTIME: YES`).
+The App Store flow does not require a separate notarization step — App
+Store ingestion notarizes as part of review.
+
+## Bundles and entitlements
+
+The .app ships two separate bundles with separate entitlements files
+because the App Group sandbox model demands it.
+
+### Main app — `ClaudeSafariConnector.entitlements`
+
+| Entitlement | Why |
+| --- | --- |
+| `com.apple.security.app-sandbox` | App Store requirement. |
+| `com.apple.security.application-groups` (`group.com.hughescr.ClaudeSafariConnector`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
+| `com.apple.security.network.client` | Local mailbox + future telemetry. |
+| `com.apple.security.automation.apple-events` | Drive Safari & System Settings via AppleScript (`AppleScriptBridge`). |
+| `com.apple.security.temporary-exception.apple-events` (Safari + System Preferences) | Whitelist the specific Apple-Events targets we send to. |
+| `com.apple.security.files.user-selected.read-write` | Security-scoped bookmark for `~/.claude.json` / `claude_desktop_config.json` (first-launch onboarding). |
+
+### Extension — `Extension.entitlements`
+
+| Entitlement | Why |
+| --- | --- |
+| `com.apple.security.app-sandbox` | Required. |
+| `com.apple.security.application-groups` (`group.com.hughescr.ClaudeSafariConnector`) | Mailbox IPC with the main app. |
+
+The extension does **not** request `automation.apple-events`. Only the
+main app drives Safari directly; the extension's only external surface
+is the Web-Extension JS API.
+
+## Phase status (Swift side)
+
+As of P14 the Swift side is fully wired. The placeholders that shipped
+with P8 have been replaced; per-phase ownership:
+
+| Phase | Files | Status |
+| --- | --- | --- |
+| **P8** (skeleton) | `project.yml`, Info.plists, `.entitlements`, `Shared/Constants.swift`, `.gitignore`, format/lint config | done |
+| **P9** (MCP server) | `App.swift`, `MCPServer.swift`, `ToolRegistry.swift`, `ToolDispatcher.swift`, `IPCMailbox.swift`, `BrowserLauncher.swift`, `Shared/MailboxProtocol.swift` | done — `app/test/smoke-mcp.sh` exercises end-to-end |
+| **P10** (extension handler) | `Extension/SafariWebExtensionHandler.swift`, `Extension/MailboxClient.swift` | done |
+| **P11** (native bridges) | `Bridges/CGEventBridge.swift`, `Bridges/AppleScriptBridge.swift`, `Bridges/PermissionsHelper.swift`, `Shared/BridgeError.swift` | done — Accessibility / Apple Events gated |
+| **P12** (UI) | `ClaudeSafariConnector/FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift` | done |
+| **P13** (contract tests) | `scripts/validate-fixtures.swift`, fixture corpus under repo's `tests/contract/fixtures/` | done — runs as `bun run validate:swift-fixtures` |
+| **P14** (docs / release prep) | this file, repo `README.md`, `CLAUDE.md`, `docs/PROTOCOL.md`, `docs/MANUAL_SMOKE.md` | done |
+
+XCTest sources live under `app/Tests/`. Three of the four
+subdirectories — `BridgeTests/`, `SwiftIPCTests/`, and `UITests/` —
+are wired into the `ConnectorTests` xctest bundle in `project.yml` and
+run as part of the scheme's `test` action (see "Testing" below).
+`ExtensionTests/` is deferred because unit-testing a
+`bundle.app-extension` target requires meaningful test-host
+refactoring; see `app/Tests/ExtensionTests/README.md`.
+
+## Generated Xcode project
+
+`xcodegen generate` is the only supported way to produce the
+`.xcodeproj`. It is gitignored (both here and at the repo root) on
+purpose — `project.yml` is the source of truth.
+
+Add new Swift files anywhere under `ClaudeSafariConnector/`,
+`Extension/`, or `Shared/`, then run `xcodegen generate` to pick them
+up. No editing of `.xcodeproj` files by hand.
+
+## Testing
+
+Two layers of Swift-side gates:
+
+1. **Cross-language fixture validation** — runs from the repo root as
+   part of the TS gate set:
+
+   ```bash
+   bun run validate:swift-fixtures
+   ```
+
+   Drives `app/scripts/validate-fixtures.swift` against
+   `tests/contract/fixtures/*.json` to confirm the Swift `Envelope`
+   types decode every fixture the TS side produces.
+
+2. **XCTest** — wired via the `ConnectorTests` target in
+   `project.yml` and registered on the `ClaudeSafariConnector`
+   scheme. Run from this directory:
+
+   ```bash
+   cd app
+   xcodegen generate
+   xcodebuild test \
+     -scheme ClaudeSafariConnector \
+     CODE_SIGN_IDENTITY="-" \
+     CODE_SIGNING_REQUIRED=NO \
+     CODE_SIGNING_ALLOWED=NO
+   ```
+
+   The three signing flags propagate to dependencies (the host app
+   `ClaudeSafariConnector` and the embedded `Extension`) at the
+   command-line level, so no per-target signing tweaks are needed for
+   CI; the test bundle's own `project.yml` settings only cover the
+   xctest target itself. Omitting `-destination` lets `xcodebuild`
+   pick the host Mac, which is what the CI invocation expects.
+
+   ~115 test methods across 10+ suites (as of fix-up #9) covering bridges,
+   framing, schema validation, dispatcher routing, IPC FIFO ordering,
+   MCP-server JSON-RPC, wire-protocol clarity, and first-launch JSON merge
+   / bookmark handling. See `app/Tests/README.md` for the breakdown.
+
+   The .appex-side `ExtensionTests/` suite is **deferred** — unit-
+   testing a `bundle.app-extension` target requires test-host plumbing
+   that conflicts with the App Group / sandbox model. See
+   `app/Tests/ExtensionTests/README.md` for the rationale and the
+   pattern for wiring it later.
+
+## Native bridges
+
+Each bridge under `app/ClaudeSafariConnector/Bridges/` corresponds to
+a permission that macOS gates separately:
+
+| Bridge | Permission | What it does |
+| --- | --- | --- |
+| `CGEventBridge` | **Accessibility** (`AXIsProcessTrusted`) | Synthesizes mouse / keyboard events. Drives the `computer` tool. |
+| `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Runs `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
+| `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and `AEDeterminePermissionToAutomateTarget`; deep-links into the relevant System Settings panes. |
+
+The .app's Permissions pane (`UI/PermissionsView.swift`) drives both
+prompts so users don't hit a `permission_denied` error inside a tool
+call before they've granted access.
+
+## Layout
+
+```
+app/
+├── project.yml                          # XcodeGen source of truth
+├── .gitignore                           # Ignores generated .xcodeproj / build/
+├── .swift-format                        # 4-space, 120-col, sort imports
+├── .swiftlint.yml                       # Hygiene rules (advisory)
+├── README.md                            # This file
+├── scripts/
+│   └── validate-fixtures.swift          # Cross-language fixture validator (P13)
+├── test/
+│   └── smoke-mcp.sh                     # End-to-end MCP smoke driver
+├── ClaudeSafariConnector/
+│   ├── Info.plist
+│   ├── ClaudeSafariConnector.entitlements
+│   ├── App.swift                        # @main; UI vs MCP-mode branch (P9)
+│   ├── MCPServer.swift                  # JSON-RPC over stdio (P9)
+│   ├── ToolRegistry.swift               # Snapshot loader (P9)
+│   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
+│   ├── IPCMailbox.swift                 # Unix-socket server (P9)
+│   ├── BrowserLauncher.swift            # Auto-launch Safari (P9)
+│   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
+│   ├── Bridges/
+│   │   ├── CGEventBridge.swift          # Accessibility-gated input (P11)
+│   │   ├── AppleScriptBridge.swift      # Apple Events / NSAppleScript (P11)
+│   │   └── PermissionsHelper.swift      # Permissions façade (P11)
+│   └── UI/
+│       ├── AppState.swift               # Observable app state (P12)
+│       ├── ContentView.swift            # Top-level TabView (P12)
+│       ├── StatusView.swift             # Connection / install status (P12)
+│       ├── PermissionsView.swift        # Accessibility / Apple Events prompts (P12)
+│       ├── SettingsView.swift           # Onboarding + reset (P12)
+│       ├── LogsView.swift               # Live log stream (P12)
+│       └── LogStore.swift               # In-memory log ring buffer (P12)
+├── Extension/
+│   ├── Info.plist
+│   ├── Extension.entitlements
+│   ├── SafariWebExtensionHandler.swift  # appex entry-point (P10)
+│   ├── MailboxClient.swift              # Unix-socket client (P10)
+│   └── Resources/                       # Populated by `bun run build` (P7)
+├── Shared/
+│   ├── Constants.swift                  # Bundle IDs / App Group / MCP name
+│   ├── BridgeError.swift                # Shared error -> wire-code mapping (P11)
+│   └── MailboxProtocol.swift            # Envelope + framing (P9)
+└── Tests/                              # ConnectorTests xctest bundle
+    ├── README.md
+    ├── BridgeTests/                     # wired
+    ├── SwiftIPCTests/                   # wired (framing + schema validator)
+    ├── UITests/                         # wired (FirstLaunch merge)
+    └── ExtensionTests/                  # deferred — see ExtensionTests/README.md
+```

@@ -1,0 +1,136 @@
+{
+  "tool": "computer",
+  "examples": [
+    {
+      "name": "screenshot",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000130",
+        "kind": "tool_request",
+        "tool": "computer",
+        "params": { "action": "screenshot", "tabId": 1 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000130",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "action": "screenshot",
+          "tabId": 1,
+          "imageId": "img_xxx_1",
+          "format": "png",
+          "dataUrl": "data:image/png;base64,AAA"
+        }
+      }
+    },
+    {
+      "name": "wait",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000131",
+        "kind": "tool_request",
+        "tool": "computer",
+        "params": { "action": "wait", "tabId": 1, "duration": 0.5 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000131",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "action": "wait", "tabId": 1, "waitedMs": 500 }
+      }
+    },
+    {
+      "name": "scroll",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000132",
+        "kind": "tool_request",
+        "tool": "computer",
+        "params": { "action": "scroll", "tabId": 1, "scroll_direction": "down", "scroll_amount": 3 }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000132",
+        "kind": "tool_response",
+        "ok": true,
+        "result": { "action": "scroll", "tabId": 1, "scrolledX": 0, "scrolledY": 300 }
+      }
+    },
+    {
+      "name": "left-click-coordinate-native",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000133",
+        "kind": "tool_request",
+        "tool": "computer",
+        "params": { "action": "left_click", "tabId": 1, "coordinate": [10, 20] }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000133",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "ok": true,
+          "action": "left_click",
+          "tabId": 1,
+          "coordinate": [10, 20]
+        }
+      }
+    },
+    {
+      "name": "left-click-by-ref-with-defaults",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000135",
+        "kind": "tool_request",
+        "tool": "computer",
+        "params": { "action": "left_click", "tabId": 1, "ref": "ref_42" }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000135",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "action": "left_click",
+          "tabId": 1,
+          "clicked": true,
+          "ref": "ref_42",
+          "coordinate": [120, 240],
+          "visible": true,
+          "defaults": {
+            "pointerdown": true,
+            "mousedown": false,
+            "pointerup": false,
+            "mouseup": false,
+            "click": false
+          }
+        }
+      }
+    },
+    {
+      "name": "left-click-drag-ref-not-supported",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000134",
+        "kind": "tool_request",
+        "tool": "computer",
+        "params": { "action": "left_click_drag", "tabId": 1, "ref": "ref_1" }
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000134",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "invalid_params",
+          "message": "computer.left_click_drag: ref-based drag start/end is not yet supported in the JS path; pass both `start_coordinate` and `coordinate` as pixel tuples so the native bridge can synthesize the drag.",
+          "data": { "tool": "computer", "action": "left_click_drag", "requires": "native_bridge" }
+        }
+      }
+    }
+  ]
+}

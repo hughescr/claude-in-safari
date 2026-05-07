@@ -1,0 +1,155 @@
+# claude-safari-connector — project notes for Claude
+
+## What this project is
+
+A Safari port of Anthropic's `claude-in-chrome` MCP connector, packaged
+as a single Mac App Store-style `.app`. The `.app` embeds a Safari Web
+Extension (`.appex`) and the main binary doubles as the stdio MCP
+server. It exposes 20 tools whose names and schemas exactly mirror
+`mcp__claude-in-chrome__*`; the only externally visible difference is
+the prefix swap to `mcp__claude-in-safari__*` at the MCP-server
+registration layer.
+
+## Two-language layout
+
+- `src/` — TypeScript. Builds the Safari Web Extension JavaScript
+  bundle (background service worker + content scripts).
+- `app/` — Swift / Xcode. Two targets:
+  - `ClaudeSafariConnector` (`application`) — the main `.app`. Hosts
+    the SwiftUI onboarding/settings/logs UI **and** the stdio MCP
+    server. Mode is selected at launch in `App.swift`.
+  - `Extension` (`app-extension`) — the Safari Web Extension `.appex`.
+    Its JavaScript payload is built from `src/extension/` by `bun run
+    build` and lands in `app/Extension/Resources/`.
+- `tests/` — Bun test suite (TS), with the contract fixture corpus
+  under `tests/contract/fixtures/`.
+- `tools/`, `scripts/` — Bun-runnable build & maintenance helpers.
+- `docs/` — public-facing documentation. Notable entries:
+  - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — wire protocol spec and the
+    "known information leaks" surface table.
+  - [`docs/PRIVACY.md`](docs/PRIVACY.md) — human-readable privacy policy
+    (the file the App Store privacy-policy field points to).
+  - [`docs/MANUAL_SMOKE.md`](docs/MANUAL_SMOKE.md) — manual end-to-end
+    smoke procedure for release sign-off.
+
+The TS bundle landing zone (`app/Extension/Resources/`) is the only
+cross-language coupling at build time. P7 owns that pipeline.
+
+## Wire protocol contract
+
+The envelope shape used between the TS extension and the Swift app is
+the project's load-bearing invariant. It is defined twice — once per
+language — and the two definitions must stay in lockstep:
+
+- TS: [`src/shared/envelope.ts`](src/shared/envelope.ts) — types + Zod
+  schemas + `parseEnvelope` / `serializeEnvelope`.
+- Swift: [`app/Shared/MailboxProtocol.swift`](app/Shared/MailboxProtocol.swift)
+  — `Envelope` enum + `Codable` + `MailboxFraming`.
+
+The fixture corpus under
+[`tests/contract/fixtures/`](tests/contract/fixtures/) is the executable
+spec: every example must round-trip through both parsers. The
+cross-language gate is
+[`app/scripts/validate-fixtures.swift`](app/scripts/validate-fixtures.swift),
+runnable as `bun run validate:swift-fixtures`. Any change to one side
+that the other doesn't match makes that script fail.
+
+See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the public protocol
+documentation.
+
+## Tool surface
+
+20 tools, registered in
+[`src/extension/background/dispatch.ts`](src/extension/background/dispatch.ts)
+via `buildProductionRegistry`. The closed set of names lives in
+[`src/shared/protocol.ts`](src/shared/protocol.ts) (`TOOL_NAMES`).
+
+The schema snapshot used by both languages is
+[`tests/fixtures/tool-schemas.snapshot.json`](tests/fixtures/tool-schemas.snapshot.json),
+loaded by:
+
+- the TS side via `import ... with { type: 'json' }` in `protocol.ts`;
+- the Swift side from the .app bundle's Resources at runtime
+  (`tool-schemas.snapshot.json`, copied in by `project.yml`).
+
+The snapshot is character-for-character verbatim from the upstream
+`mcp__claude-in-chrome__*` tools. Renaming the prefix to
+`mcp__claude-in-safari__*` happens **only** at the MCP-server
+registration layer (Swift `MCPServer.swift`); descriptions, schemas,
+and parameter shapes pass through untouched so models trained on the
+Chrome connector work without prompt changes.
+
+## Module boundaries (TS)
+
+The TS side enforces an architectural hierarchy via
+[`eslint-boundaries.config.mjs`](eslint-boundaries.config.mjs). Roughly:
+
+1. `shared`, `utils`, `errors`, `config` (independent).
+2. Per-subsystem modules under `src/extension/{bridge,tabs,dom,input,capture,shims,drains,batch,stubs}`.
+3. `ext-content` (orchestration), `ext-bg` (composition root for the
+   service worker), `app` (final entry-points: the service-worker
+   composition root `src/extension/background/index.ts`, the
+   content-script composition root `src/extension/content/index.ts`,
+   and the build-time `src/extension/manifest.ts`).
+
+Don't add new `src/` subdirectories without updating that config — the
+ESLint rule will refuse the import otherwise. Only `index.ts` is a
+public entry-point per module; deeper paths are private.
+
+## Testing pyramid
+
+1. **TS unit tests** (`bun test`, ~670 tests as of fix-up #9) — per-module behaviour.
+2. **TS contract tests** (`bun run test:contract`) — every tool
+   round-trips through `dispatch()` and the parsed envelopes must match
+   the fixtures.
+3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
+   CLI Swift script that decodes/re-encodes the same fixtures via the
+   Swift `Envelope` Codable. This is the cross-language drift gate.
+4. **Swift unit tests** (`xcodebuild test`, ~115 tests across ~10 suites as of
+   fix-up #9) — sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
+   wired into the `ConnectorTests` xctest target via `project.yml` and the
+   `ClaudeSafariConnector` scheme's `test` action. The
+   `app/Tests/ExtensionTests/` suite remains deferred — unit-testing a
+   `bundle.app-extension` target requires test-host plumbing that conflicts
+   with the App Group / sandbox model. See [`app/README.md`](app/README.md)
+   and `app/Tests/README.md` for the per-suite breakdown.
+
+`bun run test:full` runs everything on the TS side; the Swift XCTest
+suites run separately via `cd app && xcodebuild test …`.
+
+## Build & run quickstart
+
+See [`README.md`](README.md) — "Install (developer)" and "Develop"
+sections.
+
+## Out of scope for v1
+
+- App Store submission and signing certs (the .app builds and runs
+  locally; release flow is documented in `app/README.md` but not
+  exercised).
+- A mitmproxy-style companion for capturing browser-initiated network
+  requests. `read_network_requests` will keep its
+  page-initiated-only limitation until a future milestone.
+- iOS Safari support. macOS only.
+
+## Where to look first
+
+- **Add a tool** — start at `src/shared/protocol.ts` (`TOOL_NAMES`),
+  the snapshot, and `src/extension/background/dispatch.ts`. Then a
+  fixture under `tests/contract/fixtures/<tool>.json` and a case in
+  `tests/contract/wire.test.ts`. See `docs/PROTOCOL.md` "Adding a new
+  tool".
+- **Change the wire shape** — both `src/shared/envelope.ts` and
+  `app/Shared/MailboxProtocol.swift`, then refresh fixtures and run
+  the validator.
+- **Debug the Safari side** — `src/extension/background/index.ts` is
+  the service-worker composition root; logs surface in Safari's
+  Develop → Web Extension Background Pages inspector.
+- **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
+  `ToolDispatcher.swift`, `IPCMailbox.swift`. Use
+  `app/test/smoke-mcp.sh` to drive the binary in MCP mode end-to-end.
+- **Native input / AppleScript** — `app/ClaudeSafariConnector/Bridges/`.
+  See [`app/README.md`](app/README.md) for the permissions each bridge
+  needs.
+- **First-launch / onboarding** — `app/ClaudeSafariConnector/FirstLaunch.swift`
+  and the SwiftUI views under `UI/`.

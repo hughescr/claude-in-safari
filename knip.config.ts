@@ -1,0 +1,47 @@
+import type { KnipConfig } from 'knip';
+
+const config: KnipConfig = {
+    $schema: 'https://unpkg.com/knip@6/schema.json',
+    // Composition roots live under `src/extension/` — the extension has
+    // separate background, content, and page-world entry points and no
+    // top-level umbrella entry.
+    entry:   [
+        'src/extension/background/index.ts',
+        'src/extension/content/index.ts',
+        // The manifest is consumed at build time by tools/build-manifest.ts.
+        // Mark as soft so knip tolerates the indirection.
+        'src/extension/manifest.ts!',
+        // P5 page-world entry: bundled separately by P7 and injected as a
+        // <script> tag from the content script.
+        'src/extension/shims/page-world/index.ts',
+        '*.config.mjs',
+        'tools/**/*.ts!',
+        'tests/**/*.test.ts',
+        'tests/helpers/**/*.ts',
+    ],
+    project: [
+        'src/**/*.ts',
+        'tools/**/*.ts!',
+    ],
+    // The `validate:swift-fixtures` script shells out to `swift` (Apple's Swift
+    // toolchain), which is provided by Xcode/CommandLineTools, not npm. Tell
+    // knip not to flag it as a missing binary.
+    ignoreBinaries: [
+        'swift',
+    ],
+    ignoreDependencies: [
+        // Required by ESLint config plugins via peer relationships
+        'eslint-plugin-package-json',
+        // P1 scaffolding: dependencies are added now and consumed in later phases
+        // (P3 onward). knip would otherwise flag them as unused on the empty src/.
+        '@types/lodash-es',
+        '@types/webextension-polyfill',
+        'gif.js',
+        'lodash-es',
+        'picomatch',
+        'webextension-polyfill',
+    ],
+    bun: true,
+};
+
+export default config;

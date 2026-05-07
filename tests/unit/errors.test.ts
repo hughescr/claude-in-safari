@@ -1,0 +1,147 @@
+import { describe, expect, it } from 'bun:test';
+import {
+    BrowserUnavailableError,
+    EnvelopeParseError,
+    ErrorCode,
+    InternalError,
+    InvalidParamsError,
+    InvalidRefError,
+    InvalidStateError,
+    InvariantViolationError,
+    MailboxTimeoutError,
+    NotSupportedError,
+    PermissionDeniedError,
+    SafariConnectorError,
+    type SafariConnectorErrorJSON,
+    TabNotFoundError,
+    UnknownToolError
+} from '@/errors';
+
+interface ErrorCase {
+    cls:  new (message: string, data?: unknown) => SafariConnectorError
+    name: string
+    code: (typeof ErrorCode)[keyof typeof ErrorCode]
+}
+
+const SIMPLE_CASES: ErrorCase[] = [
+    { cls: EnvelopeParseError,       name: 'EnvelopeParseError',       code: ErrorCode.EnvelopeParseError },
+    { cls: UnknownToolError,         name: 'UnknownToolError',         code: ErrorCode.UnknownTool },
+    { cls: InvalidParamsError,       name: 'InvalidParamsError',       code: ErrorCode.InvalidParams },
+    { cls: NotSupportedError,        name: 'NotSupportedError',        code: ErrorCode.NotSupported },
+    { cls: BrowserUnavailableError,  name: 'BrowserUnavailableError',  code: ErrorCode.BrowserUnavailable },
+    { cls: MailboxTimeoutError,      name: 'MailboxTimeoutError',      code: ErrorCode.MailboxTimeout },
+    { cls: InternalError,            name: 'InternalError',            code: ErrorCode.InternalError },
+    { cls: PermissionDeniedError,    name: 'PermissionDeniedError',    code: ErrorCode.PermissionDenied },
+    { cls: TabNotFoundError,         name: 'TabNotFoundError',         code: ErrorCode.TabNotFound },
+    { cls: InvalidRefError,          name: 'InvalidRefError',          code: ErrorCode.InvalidRef },
+    // Pass #8 addition; per-class behavior (toJSON, name, instanceof,
+    // wire-shape round-trip) must match the other 10 subclasses.
+    { cls: InvalidStateError,        name: 'InvalidStateError',        code: ErrorCode.InvalidState },
+];
+
+describe.each(SIMPLE_CASES)('$name', (cse) => {
+    it('is a SafariConnectorError + Error', () => {
+        const err = new cse.cls('msg');
+        expect(err).toBeInstanceOf(SafariConnectorError);
+        expect(err).toBeInstanceOf(Error);
+        expect(err).toBeInstanceOf(cse.cls);
+    });
+
+    it('exposes the expected code', () => {
+        const err = new cse.cls('msg');
+        expect(err.code).toBe(cse.code);
+    });
+
+    it('preserves the message', () => {
+        const err = new cse.cls('boom');
+        expect(err.message).toBe('boom');
+    });
+
+    it('sets name to the subclass name', () => {
+        const err = new cse.cls('msg');
+        expect(err.name).toBe(cse.name);
+    });
+
+    it('toJSON omits data when not provided', () => {
+        const err = new cse.cls('msg');
+        const json = err.toJSON();
+        expect(json).toEqual({ code: cse.code, message: 'msg' });
+    });
+
+    it('toJSON includes data when provided', () => {
+        const err = new cse.cls('msg', { detail: 1 });
+        const json: SafariConnectorErrorJSON = err.toJSON();
+        expect(json).toEqual({ code: cse.code, message: 'msg', data: { detail: 1 } });
+    });
+
+    it('JSON.stringify produces the wire shape', () => {
+        const err = new cse.cls('msg', { x: 'y' });
+        // We deliberately exercise the literal JSON serialize/parse path here
+        // because that's what crosses the native-messaging wire. structuredClone
+        // would test object cloning, not the wire format we care about.
+        // eslint-disable-next-line unicorn/prefer-structured-clone -- testing wire serialization
+        const wire = JSON.parse(JSON.stringify(err)) as SafariConnectorErrorJSON;
+        expect(wire).toEqual({ code: cse.code, message: 'msg', data: { x: 'y' } });
+    });
+
+    it('captures a stack trace', () => {
+        const err = new cse.cls('msg');
+        expect(typeof err.stack).toBe('string');
+        expect(err.stack?.length).toBeGreaterThan(0);
+    });
+});
+
+describe('InvariantViolationError', () => {
+    it('formats message from location + invariant', () => {
+        const err = new InvariantViolationError('place', 'thing must hold');
+        expect(err.message).toBe('Invariant violated in place: thing must hold');
+        expect(err.code).toBe(ErrorCode.InvariantViolation);
+        expect(err.name).toBe('InvariantViolationError');
+    });
+
+    it('falls back to {location, invariant} as data when none supplied', () => {
+        const err = new InvariantViolationError('place', 'thing');
+        expect(err.data).toEqual({ location: 'place', invariant: 'thing' });
+    });
+
+    it('honors explicit data argument', () => {
+        const err = new InvariantViolationError('place', 'thing', { extra: 1 });
+        expect(err.data).toEqual({ extra: 1 });
+    });
+
+    it('toJSON includes the data field', () => {
+        const err = new InvariantViolationError('place', 'thing');
+        expect(err.toJSON()).toEqual({
+            code:    ErrorCode.InvariantViolation,
+            message: 'Invariant violated in place: thing',
+            data:    { location: 'place', invariant: 'thing' },
+        });
+    });
+});
+
+describe('SafariConnectorError direct', () => {
+    it('still works as a plain typed throw', () => {
+        const err = new SafariConnectorError('x', ErrorCode.InternalError, { foo: 1 });
+        expect(err.code).toBe(ErrorCode.InternalError);
+        expect(err.toJSON()).toEqual({ code: ErrorCode.InternalError, message: 'x', data: { foo: 1 } });
+    });
+});
+
+describe('ErrorCode constants', () => {
+    it('matches the documented wire values', () => {
+        expect(ErrorCode).toEqual({
+            EnvelopeParseError: 'envelope_parse_error',
+            UnknownTool:        'unknown_tool',
+            InvalidParams:      'invalid_params',
+            NotSupported:       'not_supported',
+            BrowserUnavailable: 'browser_unavailable',
+            MailboxTimeout:     'mailbox_timeout',
+            InvariantViolation: 'invariant_violation',
+            InternalError:      'internal_error',
+            PermissionDenied:   'permission_denied',
+            TabNotFound:        'tab_not_found',
+            InvalidRef:         'invalid_ref',
+            InvalidState:       'invalid_state',
+        });
+    });
+});

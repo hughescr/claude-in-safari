@@ -1,0 +1,410 @@
+import { describe, expect, it } from 'bun:test';
+import { InvalidParamsError, InvalidRefError, NotSupportedError, TabNotFoundError } from '@/errors';
+import { buildComputerHandler } from '@/extension/capture';
+import { refMap, resetRefMapForTesting } from '@/extension/dom';
+
+interface ExecuteScriptCall {
+    tabId:  number
+    args:   unknown[]
+    fnName: string
+}
+
+interface FakeBrowserOpts {
+    tabs?:              { id: number, windowId: number }[]
+    executeScriptStub?: (call: ExecuteScriptCall) => unknown
+    capturedDataUrl?:   string
+}
+
+interface ScriptingFrameResult<T> { result?: T, error?: unknown }
+
+interface FakeBrowser {
+    tabs: {
+        get:               (tabId: number) => Promise<{ windowId?: number }>
+        captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
+    }
+    scripting: {
+        executeScript: <T, A extends unknown[]>(details: {
+            target: { tabId: number, allFrames?: boolean }
+            func:   (...args: A) => T
+            args:   A
+            world?: 'MAIN' | 'ISOLATED'
+        }) => Promise<ScriptingFrameResult<T>[]>
+    }
+    executeCalls: ExecuteScriptCall[]
+}
+
+function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
+    const tabs = opts.tabs ?? [{ id: 1, windowId: 100 }];
+    const executeCalls: ExecuteScriptCall[] = [];
+    return {
+        tabs: {
+            get(tabId) {
+                const tab = tabs.find(t => t.id === tabId);
+                if(tab === undefined) {
+                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                }
+                return Promise.resolve({ windowId: tab.windowId });
+            },
+            captureVisibleTab(_windowId, _options) {
+                return Promise.resolve(opts.capturedDataUrl ?? 'data:image/png;base64,XYZ');
+            },
+        },
+        scripting: {
+            executeScript<T, A extends unknown[]>(details: {
+                target: { tabId: number, allFrames?: boolean }
+                func:   (...args: A) => T
+                args:   A
+                world?: 'MAIN' | 'ISOLATED'
+            }) {
+                const call: ExecuteScriptCall = {
+                    tabId:  details.target.tabId,
+                    args:   details.args,
+                    fnName: details.func.name,
+                };
+                executeCalls.push(call);
+                const stub = opts.executeScriptStub;
+                const result = stub === undefined ? { ok: true } : stub(call);
+                return Promise.resolve([{ result } as ScriptingFrameResult<T>]);
+            },
+        },
+        executeCalls,
+    };
+}
+
+describe('computer', () => {
+    it('screenshot returns an imageId + dataUrl', async () => {
+        const browser = makeBrowser({ capturedDataUrl: 'data:image/png;base64,AAA' });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'screenshot', tabId: 1 });
+        expect(result.action).toBe('screenshot');
+        expect(result.format).toBe('png');
+        expect(result.dataUrl).toBe('data:image/png;base64,AAA');
+        expect(result.imageId).toMatch(/^img_/);
+    });
+
+    it('wait resolves after the requested duration (capped at 10s)', async () => {
+        const browser = makeBrowser();
+        let scheduledMs = -1;
+        const setTimeoutStub = (cb: () => void, ms: number): unknown => {
+            scheduledMs = ms;
+            cb();
+            return 0;
+        };
+        const handler = buildComputerHandler({ browser, refMap, setTimeout: setTimeoutStub });
+        const result = await handler({ action: 'wait', tabId: 1, duration: 0.5 });
+        expect(scheduledMs).toBe(500);
+        expect(result.waitedMs).toBe(500);
+        const capped = await handler({ action: 'wait', tabId: 1, duration: 30 });
+        expect(scheduledMs).toBe(10_000);
+        expect(capped.waitedMs).toBe(10_000);
+    });
+
+    it('scroll injects scrollInjected with the resolved direction', async () => {
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ scrolledX: 0, scrolledY: 300 }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({
+            action:           'scroll',
+            tabId:            1,
+            scroll_direction: 'down',
+            scroll_amount:    3,
+        });
+        expect(result.scrolledY).toBe(300);
+        expect(browser.executeCalls).toHaveLength(1);
+    });
+
+    it('scroll_to resolves the ref via the ref-map', async () => {
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, '[data-claude-ref="x"]');
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ scrolled: true }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'scroll_to', tabId: 1, ref: entry.refId });
+        expect(result.scrolled).toBe(true);
+    });
+
+    it('scroll_to throws InvalidRefError when the ref is not in the ref-map', async () => {
+        // Pass #7 unification: `doScrollTo` previously threw
+        // `InvalidParamsError` for a missing ref — same code as truly
+        // malformed inputs. `doRefClick` already used `InvalidRefError`
+        // for this. Now the three ref-accepting paths agree, so the model
+        // can react to "your ref is gone, re-issue read_page" via the
+        // error code alone.
+        resetRefMapForTesting();
+        const browser = makeBrowser();
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'scroll_to', tabId: 1, ref: 'ref_missing' }))
+            .rejects.toBeInstanceOf(InvalidRefError);
+        // Injection must NOT have fired when the ref didn't resolve.
+        expect(browser.executeCalls).toHaveLength(0);
+    });
+
+    it('scroll_to throws InvalidRefError when the page reports element-not-found', async () => {
+        // Pass #7: stale-ref escalation. The ref WAS in the map but the
+        // injected scrollTo couldn't find the element on the live page
+        // (page rerendered between read_page and scroll_to). Mirrors the
+        // existing doRefClick behavior so the model gets a single
+        // recovery code (re-issue read_page) regardless of which tool
+        // detected the staleness.
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, '[data-claude-ref="gone"]');
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ scrolled: false, reason: 'element-not-found' }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'scroll_to', tabId: 1, ref: entry.refId }))
+            .rejects.toBeInstanceOf(InvalidRefError);
+    });
+
+    it('hover with coordinate dispatches synthetic events', async () => {
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ hovered: true }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'hover', tabId: 1, coordinate: [10, 20] });
+        expect(result.hovered).toBe(true);
+    });
+
+    it('hover throws InvalidRefError when the ref is not in the ref-map', async () => {
+        // Pass #7 unification — see scroll_to counterpart above. The
+        // missing-ref code is now `InvalidRefError`, not `InvalidParamsError`.
+        resetRefMapForTesting();
+        const browser = makeBrowser();
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'hover', tabId: 1, ref: 'ref_missing' }))
+            .rejects.toBeInstanceOf(InvalidRefError);
+        expect(browser.executeCalls).toHaveLength(0);
+    });
+
+    it('hover throws InvalidRefError when ref is in the map but the page reports element-not-found', async () => {
+        // Pass #7: stale-ref escalation for hover, same as scroll_to and
+        // ref-clicks. Note the asymmetry — coordinate-based hover keeps
+        // the soft {hovered:false} path because hovering on whitespace is
+        // a legitimate query, but a ref earned via read_page should never
+        // silently no-op.
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, '[data-claude-ref="gone"]');
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ hovered: false, reason: 'element-not-found' }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'hover', tabId: 1, ref: entry.refId }))
+            .rejects.toBeInstanceOf(InvalidRefError);
+    });
+
+    it('hover with coordinate keeps the soft {hovered:false} path on element-not-found', async () => {
+        // Coordinate-based callers can legitimately hit empty viewport
+        // areas; we shouldn't spam them with InvalidRefError because there
+        // is no ref to invalidate. Confirm the soft return is preserved.
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ hovered: false, reason: 'element-not-found' }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'hover', tabId: 1, coordinate: [9999, 9999] });
+        expect(result.hovered).toBe(false);
+        expect(result.reason).toBe('element-not-found');
+    });
+
+    it('type returns the method on success', async () => {
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ typed: true, method: 'execCommand' }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'type', tabId: 1, text: 'hello' });
+        expect(result.typed).toBe(true);
+        expect(result.method).toBe('execCommand');
+    });
+
+    it('type rethrows as NotSupportedError when the page reports failure', async () => {
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ typed: false, reason: 'unsupported-active-element' }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'type', tabId: 1, text: 'x' }))
+            .rejects.toBeInstanceOf(NotSupportedError);
+    });
+
+    it('key throws NotSupportedError citing P11', async () => {
+        const browser = makeBrowser();
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'key', tabId: 1, text: 'a' }))
+            .rejects.toBeInstanceOf(NotSupportedError);
+    });
+
+    it('left_click without ref or coordinate throws InvalidParamsError', async () => {
+        // The native Swift dispatcher handles `coordinate`-only clicks
+        // before the call ever reaches this JS handler. When a click
+        // *does* reach JS without a `ref`, we have nothing to resolve.
+        const browser = makeBrowser();
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'left_click', tabId: 1, coordinate: [10, 20] }))
+            .rejects.toBeInstanceOf(InvalidParamsError);
+    });
+
+    describe('ref-based clicks', () => {
+        // Each click variant resolves a ref via the ref-map, injects
+        // clickInjected into the page world, and echoes the resolved
+        // viewport-center coordinate back to the caller.
+        const variants: {
+            action: 'left_click' | 'right_click' | 'double_click' | 'triple_click'
+            kind:   'left' | 'right' | 'double' | 'triple'
+        }[] = [
+            { action: 'left_click',   kind: 'left'   },
+            { action: 'right_click',  kind: 'right'  },
+            { action: 'double_click', kind: 'double' },
+            { action: 'triple_click', kind: 'triple' },
+        ];
+        for(const { action, kind } of variants) {
+            it(`${action} resolves the ref and echoes the bounding-rect center`, async () => {
+                resetRefMapForTesting();
+                const entry = refMap.allocate(1, '[data-claude-ref="btn-1"]');
+                const browser = makeBrowser({
+                    executeScriptStub: () => ({ clicked: true, coordinate: [42, 99] }),
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                const result = await handler({ action, tabId: 1, ref: entry.refId });
+                expect(result.action).toBe(action);
+                expect(result.clicked).toBe(true);
+                expect(result.ref).toBe(entry.refId);
+                expect(result.coordinate).toEqual([42, 99]);
+                expect(browser.executeCalls).toHaveLength(1);
+                const [call] = browser.executeCalls as [ExecuteScriptCall];
+                expect(call.fnName).toBe('clickInjected');
+                // Args[0] is the InjectedClickArgs payload; verify the
+                // selector was resolved via ref-map (not passed through
+                // raw) and the kind discriminator matches the action.
+                const [injectedArgs] = call.args as [{ kind: string, selector: string }];
+                expect(injectedArgs.selector).toBe('[data-claude-ref="btn-1"]');
+                expect(injectedArgs.kind).toBe(kind);
+            });
+        }
+
+        it('propagates the per-event defaults flags from clickInjected end-to-end', async () => {
+            // Fix-up #5 captured per-step `preventDefault` flags inside
+            // clickInjected; fix-up #6 surfaces them on the wire response so
+            // the model can detect when a page handler suppressed (part of)
+            // the synthetic click sequence — input throttling, anti-bot
+            // protection, drag-start prevention, etc. The fake injected
+            // result simulates a page that calls preventDefault on
+            // pointerdown only; the handler must echo every flag verbatim.
+            resetRefMapForTesting();
+            const entry = refMap.allocate(1, '[data-claude-ref="btn-2"]');
+            const fakeDefaults = {
+                pointerdown: true,
+                mousedown:   false,
+                pointerup:   false,
+                mouseup:     false,
+                click:       false,
+            };
+            const browser = makeBrowser({
+                executeScriptStub: () => ({
+                    clicked:    true,
+                    coordinate: [12, 24],
+                    visible:    true,
+                    defaults:   fakeDefaults,
+                }),
+            });
+            const handler = buildComputerHandler({ browser, refMap });
+            const result = await handler({ action: 'left_click', tabId: 1, ref: entry.refId });
+            // The handler must propagate the entire defaults object — not
+            // selectively pick keys, not stringify, not drop anything.
+            expect(result.defaults).toEqual(fakeDefaults);
+            expect(result.defaults?.pointerdown).toBe(true);
+            expect(result.defaults?.mousedown).toBe(false);
+            expect(result.defaults?.click).toBe(false);
+        });
+
+        it('omits defaults from the response when clickInjected does not return them', async () => {
+            // Belt-and-suspenders: the schema makes defaults optional, so
+            // the handler must not synthesize an empty `defaults` field when
+            // the injected return doesn't include one (older injected code
+            // path or a non-click variant added later).
+            resetRefMapForTesting();
+            const entry = refMap.allocate(1, '[data-claude-ref="btn-3"]');
+            const browser = makeBrowser({
+                executeScriptStub: () => ({ clicked: true, coordinate: [1, 2] }),
+            });
+            const handler = buildComputerHandler({ browser, refMap });
+            const result = await handler({ action: 'left_click', tabId: 1, ref: entry.refId });
+            expect(result.defaults).toBeUndefined();
+        });
+
+        it('throws InvalidRefError when the ref is not in the ref-map', async () => {
+            resetRefMapForTesting();
+            const browser = makeBrowser();
+            const handler = buildComputerHandler({ browser, refMap });
+            await expect(handler({ action: 'left_click', tabId: 1, ref: 'ref_does_not_exist' }))
+                .rejects.toBeInstanceOf(InvalidRefError);
+            // The injected script must NOT have been called when the ref
+            // resolution failed up front.
+            expect(browser.executeCalls).toHaveLength(0);
+        });
+
+        it('throws InvalidRefError when the page reports element-not-found', async () => {
+            resetRefMapForTesting();
+            const entry = refMap.allocate(1, '[data-claude-ref="gone"]');
+            // Ref exists in the map but the element was removed before
+            // we could click it (page DOM mutated). The injected script
+            // returns clicked:false with a reason, and we wrap that as
+            // InvalidRefError so the model can re-read_page.
+            const browser = makeBrowser({
+                executeScriptStub: () => ({ clicked: false, reason: 'element-not-found' }),
+            });
+            const handler = buildComputerHandler({ browser, refMap });
+            await expect(handler({ action: 'left_click', tabId: 1, ref: entry.refId }))
+                .rejects.toBeInstanceOf(InvalidRefError);
+        });
+
+        it('left_click_drag with a ref endpoint is rejected as InvalidParamsError (v1 narrowing)', async () => {
+            resetRefMapForTesting();
+            const browser = makeBrowser();
+            const handler = buildComputerHandler({ browser, refMap });
+            await expect(handler({ action: 'left_click_drag', tabId: 1, ref: 'ref_1' }))
+                .rejects.toBeInstanceOf(InvalidParamsError);
+        });
+
+        it('rejects ref that does not match the allowlist (selector-injection guard)', async () => {
+            // CSS-selector-injection payload: would close the
+            // `[data-claude-ref="..."]` attribute selector in clickInjected
+            // / scrollToInjected / hoverInjected. validateRefId must reject
+            // at parseParams before the ref ever reaches refMap.resolve or
+            // executeScript.
+            resetRefMapForTesting();
+            const browser = makeBrowser();
+            const handler = buildComputerHandler({ browser, refMap });
+            for(const action of ['left_click', 'right_click', 'double_click', 'triple_click', 'scroll_to', 'hover'] as const) {
+                await expect(handler({ action, tabId: 1, ref: 'x"],*[id="' }))
+                    .rejects.toBeInstanceOf(InvalidRefError);
+                await expect(handler({ action, tabId: 1, ref: 'ref_abc' }))
+                    .rejects.toBeInstanceOf(InvalidRefError);
+                await expect(handler({ action, tabId: 1, ref: '' }))
+                    .rejects.toBeInstanceOf(InvalidRefError);
+            }
+            // Injection MUST NOT have happened on any of the rejected paths.
+            expect(browser.executeCalls).toHaveLength(0);
+        });
+    });
+
+    it('zoom throws NotSupportedError', async () => {
+        const browser = makeBrowser();
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'zoom', tabId: 1, region: [0, 0, 100, 100] }))
+            .rejects.toBeInstanceOf(NotSupportedError);
+    });
+
+    it('throws InvalidParamsError for unknown action', async () => {
+        const browser = makeBrowser();
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'bogus', tabId: 1 }))
+            .rejects.toBeInstanceOf(InvalidParamsError);
+    });
+
+    it('throws TabNotFoundError when the screenshot target is missing', async () => {
+        const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
+        const handler = buildComputerHandler({ browser, refMap });
+        await expect(handler({ action: 'screenshot', tabId: 99 }))
+            .rejects.toBeInstanceOf(TabNotFoundError);
+    });
+});

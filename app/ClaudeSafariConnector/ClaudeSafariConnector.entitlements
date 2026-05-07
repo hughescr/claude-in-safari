@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>group.com.hughescr.ClaudeSafariConnector</string>
+    </array>
+    <key>com.apple.security.network.client</key>
+    <true/>
+    <!--
+        Apple Events / Automation. The canonical (post-Mojave/TCC) entitlement
+        for sending Apple Events from a sandboxed app. Per-target user consent
+        is handled at runtime via the Automation TCC pane; we never send Apple
+        Events without first calling AEDeterminePermissionToAutomateTarget
+        (see PermissionsHelper.isAppleEventsGrantedFor).
+    -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+    <!--
+        Pre-TCC whitelist of Apple-Events targets. Kept alongside the modern
+        `automation.apple-events` entitlement above for two reasons:
+
+        (a) Codesign / Gatekeeper on older macOS releases (Mojave-era and
+            before TCC was universal) checks this list when deciding whether
+            our sandboxed process may target Safari at all. Removing it
+            risks a regression on those releases.
+        (b) Acts as a defense-in-depth declaration: even with TCC granted,
+            this entitlement bounds the set of bundle IDs we *could* address
+            to a single value (`com.apple.Safari`), so a future code change
+            that accidentally tries to talk to a different app fails closed.
+
+        Review-pass #10 verified that the only AppleScript `tell application`
+        target in the codebase is `"Safari"` (see
+        Bridges/AppleScriptBridge.swift); `NSWorkspace.shared.open(url:)`
+        with the `x-apple.systempreferences:` URL scheme is not an Apple
+        Event so System Settings doesn't need to be in this list.
+
+        The "temporary-exception" naming is historical — App Store Review
+        may flag it as redundant; if so, the recommendation is to drop this
+        entry and rely on `automation.apple-events` alone (after testing
+        on the oldest deployment-target macOS we ship).
+    -->
+    <key>com.apple.security.temporary-exception.apple-events</key>
+    <array>
+        <string>com.apple.Safari</string>
+    </array>
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+</dict>
+</plist>

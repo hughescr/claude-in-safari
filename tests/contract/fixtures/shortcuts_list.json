@@ -1,0 +1,26 @@
+{
+  "tool": "shortcuts_list",
+  "examples": [
+    {
+      "name": "not-supported",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000160",
+        "kind": "tool_request",
+        "tool": "shortcuts_list",
+        "params": {}
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000160",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "not_supported",
+          "message": "shortcuts_list is not supported on Safari. A future release may surface macOS Shortcuts.app integration via the native bridge.",
+          "data": { "tool": "shortcuts_list", "requires": "native_bridge" }
+        }
+      }
+    }
+  ]
+}

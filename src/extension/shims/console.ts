@@ -1,0 +1,305 @@
+/**
+ * `console.*` capture shim.
+ *
+ * Overrides `window.console.{log,info,warn,error,debug,trace}` non-destructively:
+ * the original methods are preserved and called with the original arguments
+ * before the captured entry is dispatched. Each captured argument is run
+ * through {@link safeSerialize} so the payload is structured-clone-safe across
+ * the page-world → content-script → background hops.
+ *
+ * Idempotent: the second call to {@link installConsoleShim} on the same global
+ * is a no-op (guarded by a `Symbol.for` marker on the console object). This
+ * matters for the page-world entry, which can be injected twice if the page
+ * has multiple frames sharing a tab.
+ *
+ * **Size cap (data-leak mitigation):** each serialized argument is capped at
+ * {@link MAX_ARG_BYTES} so a single `console.log(hugeBlob)` can't exfiltrate
+ * megabytes of secrets through the capture channel. We deliberately do NOT
+ * do regex-based redaction on console output — too brittle and false-positive
+ * prone; the body cap is the only mitigation, identical philosophy to the
+ * network-shim body cap.
+ */
+
+import { dispatchCaptured } from './dispatch';
+import { safeSerialize } from './safe-serialize';
+
+/**
+ * Per-argument size cap (in UTF-8 bytes of the JSON serialization). Anything
+ * larger is truncated with a trailing marker so the model can see the value
+ * was clipped rather than silently dropped. We measure *bytes* (not JS string
+ * `.length`, which counts UTF-16 code units) so a payload of mostly multi-byte
+ * characters can't smuggle 2× to 4× the apparent size through the cap.
+ */
+export const MAX_ARG_BYTES = 2 * 1024;
+
+/**
+ * Per-entry size cap (sum of all serialized arg lengths). Defends against
+ * arg-multiplication: a single `console.log(a, b, c, ..., z)` with many
+ * just-under-{@link MAX_ARG_BYTES} arguments could otherwise leak
+ * unboundedly even though no single arg trips the per-arg cap. When the
+ * total exceeds this cap we truncate the args list at the boundary and
+ * append a sentinel marker so the consumer sees what happened.
+ *
+ * 16KB chosen as 8× the per-arg cap: enough to fit a healthy multi-arg log
+ * line (8 ~2KB args), small enough that arg-multiplication is bounded.
+ */
+export const MAX_ENTRY_BYTES = 16 * 1024;
+
+const TRUNCATED_SUFFIX = '…[truncated]';
+const ENTRY_TRUNCATED_MARKER = `[entry truncated: total exceeded ${MAX_ENTRY_BYTES / 1024}KB]`;
+
+/**
+ * Shared encoder/decoder used to measure UTF-8 byte length and to truncate
+ * strings on a character boundary. Both are stateless, so a single module-level
+ * instance is fine.
+ */
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8');
+
+/** UTF-8 byte length of a string. */
+function byteLength(str: string): number {
+    return utf8Encoder.encode(str).length;
+}
+
+/**
+ * Truncate `str` so its UTF-8 encoding fits within `maxBytes`, never breaking
+ * mid-character. The returned string's {@link byteLength} is guaranteed
+ * `<= maxBytes`.
+ *
+ * Strategy: encode once, then walk the byte buffer back from `maxBytes` past
+ * any trailing UTF-8 continuation bytes (`10xxxxxx`, range 0x80-0xBF). The
+ * resulting prefix ends on a complete character boundary. We deliberately do
+ * NOT use the `TextDecoder` "drop invalid sequence" trick: a non-fatal decoder
+ * substitutes U+FFFD (3 bytes) for the partial sequence, which can push the
+ * decoded byte count *back over* `maxBytes`.
+ */
+function truncateToBytes(str: string, maxBytes: number): string {
+    const encoded = utf8Encoder.encode(str);
+    if(encoded.length <= maxBytes) {
+        return str;
+    }
+    let cut = maxBytes;
+    // Continuation bytes: 0b10xxxxxx (0x80-0xBF). Step back so long as the
+    // byte at `cut` is a continuation byte — that means the cut is mid-
+    // character, so we'd be excluding the trailing partial codepoint.
+    // Stops when `cut` hits zero (degenerate empty-prefix case for a too-
+    // tight cap) or when `cut` lands on a leading byte (range 0x00-0x7F or
+    // 0xC0-0xFF, equivalently `byte & 0xC0 !== 0x80`).
+    // eslint-disable-next-line no-bitwise -- bitwise is the natural way to test UTF-8 byte category; this is the precise standard formulation.
+    while(cut > 0 && encoded[cut] !== undefined && (encoded[cut]! & 0xC0) === 0x80) {
+        cut -= 1;
+    }
+    return utf8Decoder.decode(encoded.slice(0, cut));
+}
+
+/** Levels we hook. Matches the upstream `read_console_messages` schema. */
+export const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
+export type ConsoleLevel = typeof CONSOLE_LEVELS[number];
+
+/**
+ * Captured console entry, sent via `dispatchCaptured('console', entry)`.
+ * Defined here (not in `shared/`) because no other layer constructs one.
+ */
+export interface CapturedConsoleMessage {
+    /** `Date.now()` at capture time. */
+    t:      number
+    level:  ConsoleLevel
+    /** Arguments after `safeSerialize`. */
+    args:   unknown[]
+    /** Best-effort `location.href` if available. */
+    url?:   string
+    /** Best-effort capture stack. Synthesized via `new Error().stack`. */
+    stack?: string
+}
+
+const INSTALL_MARKER = Symbol.for('csc.shims.console.installed');
+
+/** Minimal `console` shape we override. Avoids pulling in DOM types. */
+interface ConsoleLike {
+    log:   (...args: unknown[]) => void
+    info:  (...args: unknown[]) => void
+    warn:  (...args: unknown[]) => void
+    error: (...args: unknown[]) => void
+    debug: (...args: unknown[]) => void
+    trace: (...args: unknown[]) => void
+}
+
+/**
+ * Mutable view of a console object, used for the actual property writes.
+ * Overlaps with {@link ConsoleLike} on the level methods plus a generic key
+ * surface for the install marker; keeping this separate lets `ConsoleLike`
+ * (the public input shape) stay clean while the override path can write
+ * arbitrary keys without `as unknown as` double casts.
+ */
+type WritableConsole = ConsoleLike & Record<PropertyKey, unknown>;
+
+/**
+ * Install console overrides on the given target (defaults to
+ * `globalThis.console`). Returns a teardown function that restores the
+ * originals (mostly for tests).
+ */
+export function installConsoleShim(
+    target: ConsoleLike | undefined = (globalThis as { console?: ConsoleLike }).console
+): () => void {
+    if(target === undefined) {
+        return noop;
+    }
+    const writable = target as WritableConsole;
+    if(writable[INSTALL_MARKER] === true) {
+        return noop;
+    }
+
+    const originals: Partial<Record<ConsoleLevel, (...args: unknown[]) => void>> = {};
+
+    for(const level of CONSOLE_LEVELS) {
+        const original = target[level];
+        if(typeof original !== 'function') {
+            continue;
+        }
+        originals[level] = original.bind(target);
+        const wrapped = makeWrapper(level, originals[level]);
+        writable[level] = wrapped;
+    }
+
+    writable[INSTALL_MARKER] = true;
+
+    return () => {
+        for(const level of CONSOLE_LEVELS) {
+            const orig = originals[level];
+            if(orig !== undefined) {
+                writable[level] = orig;
+            }
+        }
+        delete writable[INSTALL_MARKER];
+    };
+}
+
+function makeWrapper(level: ConsoleLevel, original: (...args: unknown[]) => void): (...args: unknown[]) => void {
+    return function wrapped(...args: unknown[]): void {
+        // Always call original first so we never delay or break the page's
+        // observable behavior even if our capture path throws.
+        try {
+            original(...args);
+        } catch{
+            // Original threw — re-throw is unsafe (might break the page).
+            // Swallow and continue capture.
+        }
+        try {
+            const cappedArgs = args.map(arg => capArgSize(safeSerialize(arg)));
+            const entry: CapturedConsoleMessage = {
+                t:    Date.now(),
+                level,
+                args: capEntryTotal(cappedArgs),
+            };
+            const url = readLocationHref();
+            if(url !== undefined) {
+                entry.url = url;
+            }
+            const stack = captureStack();
+            if(stack !== undefined) {
+                entry.stack = stack;
+            }
+            dispatchCaptured('console', entry);
+        } catch{
+            // Capture path must never throw upward.
+        }
+    };
+}
+
+/**
+ * Per-entry cap. Walks the args left-to-right, tallying the serialized UTF-8
+ * byte length of each. Once the running total would exceed
+ * {@link MAX_ENTRY_BYTES}, we stop including further args and append the
+ * {@link ENTRY_TRUNCATED_MARKER} string so consumers see the entry was
+ * truncated. This is a separate axis from the per-arg cap: per-arg
+ * protects against a single huge blob, per-entry protects against
+ * arg-multiplication (`log(a, b, c, …, z)` of medium-size args).
+ *
+ * Byte accounting uses `JSON.stringify` for non-strings; if it returns
+ * `undefined` (e.g. a function that survived `safeSerialize`) we count
+ * zero — those values were already collapsed to small placeholders
+ * upstream and don't meaningfully add to the entry size.
+ */
+function capEntryTotal(args: unknown[]): unknown[] {
+    let total = 0;
+    const out: unknown[] = [];
+    for(const arg of args) {
+        const len = approximateByteLength(arg);
+        if(total + len > MAX_ENTRY_BYTES) {
+            out.push(ENTRY_TRUNCATED_MARKER);
+            return out;
+        }
+        out.push(arg);
+        total += len;
+    }
+    return out;
+}
+
+function approximateByteLength(value: unknown): number {
+    if(typeof value === 'string') {
+        return byteLength(value);
+    }
+    try {
+        const json = JSON.stringify(value);
+        return typeof json === 'string' ? byteLength(json) : 0;
+    } catch{
+        return 0;
+    }
+}
+
+/**
+ * Cap the size of a serialized console argument. Strings are truncated
+ * directly with a trailing marker; anything else is left alone if its JSON
+ * serialization fits, otherwise replaced with a string sentinel that
+ * preserves the JSON-prefix so callers can still see the rough shape.
+ *
+ * Size measurement is in **UTF-8 bytes**, not JS string `.length` (UTF-16
+ * code units): a string of all 4-byte emoji counts ~2× by `.length` but ~4×
+ * by bytes. We slice on character boundaries so the truncated output never
+ * contains a half-character.
+ *
+ * Functions/Errors/Elements are already small placeholders by the time they
+ * reach this stage (see `safe-serialize`), so the cap mostly affects bare
+ * strings, large plain objects, and arrays.
+ */
+function capArgSize(value: unknown): unknown {
+    if(typeof value === 'string') {
+        return byteLength(value) <= MAX_ARG_BYTES
+            ? value
+            : truncateToBytes(value, MAX_ARG_BYTES) + TRUNCATED_SUFFIX;
+    }
+    let serialized: string | undefined;
+    try {
+        // JSON.stringify is typed as `=> string` but it actually returns
+        // `undefined` for `undefined` and functions — the explicit fallback
+        // handles that without the assignment crashing.
+        serialized = JSON.stringify(value);
+    } catch{
+        return value;
+    }
+    if(typeof serialized !== 'string' || byteLength(serialized) <= MAX_ARG_BYTES) {
+        return value;
+    }
+    return truncateToBytes(serialized, MAX_ARG_BYTES) + TRUNCATED_SUFFIX;
+}
+
+function readLocationHref(): string | undefined {
+    const loc = (globalThis as { location?: { href?: unknown } }).location;
+    if(loc === undefined) {
+        return undefined;
+    }
+    return typeof loc.href === 'string' ? loc.href : undefined;
+}
+
+function captureStack(): string | undefined {
+    // `new Error().stack` is cheap and widely supported; we just want enough
+    // to attribute the call. Trim the leading frames that are inside the
+    // wrapper itself if possible — but only as a best-effort; some engines
+    // produce stacks that don't include this frame at all.
+    const stack = new Error('stack').stack;
+    return typeof stack === 'string' ? stack : undefined;
+}
+
+function noop(): void {
+    // Intentional fallback for "nothing to install"; see installConsoleShim.
+}

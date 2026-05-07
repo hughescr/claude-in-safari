@@ -1,0 +1,22 @@
+[run]
+silent = true
+
+[test]
+root = "./tests"
+preload = ["./tests/setup.ts"]
+coverage = true
+coverageThreshold = { line = 0.80, function = 0.80, statement = 0.80 }
+coverageReporter = ["text"]
+coverageSkipTestFiles = true
+coveragePathIgnorePatterns = [
+    # Exclude all test files and test helpers - these don't need coverage as they are the tests themselves
+    "tests/**",
+    # Build-time generated manifest
+    "src/extension/manifest.ts",
+    # Scratch and running directories - runtime/worktree areas
+    "scratch/**",
+    "running/**"
+]
+onlyFailures = true
+timeout = 5
+randomize = true

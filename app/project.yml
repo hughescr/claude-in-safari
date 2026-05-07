@@ -1,0 +1,120 @@
+name: ClaudeSafariConnector
+
+options:
+  bundleIdPrefix: com.hughescr
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    GENERATE_INFOPLIST_FILE: NO
+
+fileGroups:
+  - Shared
+
+targets:
+  ClaudeSafariConnector:
+    type: application
+    platform: macOS
+    sources:
+      - path: ClaudeSafariConnector
+        excludes:
+          - "Info.plist"
+          - "ClaudeSafariConnector.entitlements"
+      - path: Shared
+      - path: ../tests/fixtures/tool-schemas.snapshot.json
+        buildPhase: resources
+        group: Resources
+    dependencies:
+      - target: Extension
+        embed: true
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hughescr.ClaudeSafariConnector
+        PRODUCT_NAME: ClaudeSafariConnector
+        INFOPLIST_FILE: ClaudeSafariConnector/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ClaudeSafariConnector/ClaudeSafariConnector.entitlements
+
+  Extension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Extension
+        excludes:
+          - "Info.plist"
+          - "Extension.entitlements"
+          - "Resources/**"
+      - path: Extension/Resources
+        type: folder
+        buildPhase: resources
+        optional: true
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hughescr.ClaudeSafariConnector.Extension
+        PRODUCT_NAME: Extension
+        INFOPLIST_FILE: Extension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: "Claude Safari Connector Extension"
+
+  ConnectorTests:
+    type: bundle.unit-test
+    platform: macOS
+    # ExtensionTests/ is intentionally excluded: those tests `@testable
+    # import Extension`, and unit-testing a `bundle.app-extension`
+    # target requires test-host plumbing (BUNDLE_LOADER /
+    # TEST_HOST against a mach-o-bundle that the loader can resolve)
+    # that doesn't fit the App Group / sandbox model cleanly. Wiring
+    # the .appex tests is tracked as a follow-up — see
+    # `app/Tests/ExtensionTests/README.md`.
+    sources:
+      - path: Tests
+        excludes:
+          - "ExtensionTests/**"
+          - "README.md"
+    dependencies:
+      - target: ClaudeSafariConnector
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hughescr.ClaudeSafariConnector.Tests
+        PRODUCT_NAME: ConnectorTests
+        GENERATE_INFOPLIST_FILE: YES
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector"
+        # Tests don't ship; signing them ad-hoc is fine and avoids
+        # provisioning churn during `xcodebuild test`.
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+
+schemes:
+  ClaudeSafariConnector:
+    build:
+      targets:
+        ClaudeSafariConnector: all
+        Extension: all
+        ConnectorTests: [test]
+    run:
+      config: Debug
+      executable: ClaudeSafariConnector
+    test:
+      config: Debug
+      targets:
+        - ConnectorTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

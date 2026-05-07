@@ -1,0 +1,87 @@
+/**
+ * Cross-module ref-map types.
+ *
+ * `read_page` and `find` allocate `ref_id` strings (e.g. `ref_1`) that subsequent
+ * tools (`form_input`, `computer.scroll_to`, …) use to point back at a specific
+ * DOM element. The ref-map is a per-tab `Map<ref_id, CSS-selector>` that the
+ * background service worker owns.
+ *
+ * The map types live in `shared` rather than in `ext-dom` because both
+ * `ext-dom` (allocator) and `ext-input` (consumer) depend on them; per the
+ * boundaries config these two modules can only share via `shared`.
+ *
+ * The actual storage instance lives in `src/extension/dom/ref-map.ts` (a
+ * module-level singleton). This file is purely a contract.
+ */
+
+import { InvalidRefError } from '../errors';
+
+/**
+ * Strict allowlist for `ref_id` strings the per-tab ref-map allocates.
+ *
+ * The format is `ref_<digits>` (see `RefMapImpl.allocate`). Every per-tool
+ * handler that accepts a model-supplied `ref` / `ref_id` MUST validate against
+ * this regex before the value flows anywhere near a CSS selector literal —
+ * without it, a payload like `'x"],*[id="'` can break out of the
+ * `[data-claude-ref="..."]` attribute selector our injected scripts build and
+ * re-root the handler (read_page, click, form_input, …) at any element on the
+ * page. The risk is **CSS-selector injection** with the same blast radius as
+ * arbitrary `querySelector(<attacker-controlled>)`.
+ *
+ * This is the single source of truth for the format; ext-dom and the per-tool
+ * handlers in ext-input / ext-capture / ext-stubs all consume it via
+ * {@link validateRefId}.
+ */
+export const REF_ID_PATTERN = /^ref_\d+$/;
+
+/**
+ * Asserts that `value` is a `ref_<digits>` string. Throws {@link InvalidRefError}
+ * with a helpful `received` payload otherwise.
+ *
+ * `location` should be `tool.action` or `tool` so the wire-level error message
+ * tells the caller which boundary rejected the ref.
+ */
+export function validateRefId(
+    value: unknown,
+    location: string
+): asserts value is string {
+    if(typeof value !== 'string' || !REF_ID_PATTERN.test(value)) {
+        throw new InvalidRefError(
+            `${location}: ref must match ${REF_ID_PATTERN.source}`,
+            { received: value }
+        );
+    }
+}
+
+/**
+ * A ref entry resolves a `ref_id` allocated by `read_page` / `find` back to a
+ * CSS selector that can be re-resolved on the page's current DOM.
+ *
+ * We deliberately store a serializable selector rather than a live element
+ * handle — the background worker can be terminated and reloaded by Safari at
+ * any time, and a serializable string survives the round-trip (lossy: if the
+ * page's DOM has changed the lookup may miss; that's acceptable).
+ */
+export interface RefEntry {
+    /** Stable id, e.g. `ref_1`. */
+    refId:    string
+    /** CSS selector that locates this element on the current DOM. */
+    selector: string
+    /** Allocation timestamp (Date.now()). Used for eviction policies. */
+    t:        number
+}
+
+/**
+ * Tab-scoped ref-map API. Implementations live in
+ * `src/extension/dom/ref-map.ts` and bind to a module-level singleton.
+ */
+export interface RefMap {
+    /** Allocate the next `ref_N` id for this tab. */
+    allocate(tabId: number, selector: string): RefEntry
+    /** Resolve a ref_id to its selector for a given tab; returns undefined if unknown. */
+    resolve(tabId: number, refId: string): RefEntry | undefined
+    /** Drop all refs for a tab (e.g. on navigation, tabs.onRemoved). */
+    clearTab(tabId: number): void
+    /** Test introspection: number of refs allocated for a tab. */
+    size(tabId: number): number
+}

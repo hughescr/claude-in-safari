@@ -1,0 +1,299 @@
+/**
+ * Tool handlers for the `ext-input` module: `javascript_tool`, `form_input`.
+ *
+ * `javascript_tool` evaluates user-provided code in the page's main world via
+ * `executeScript({ world: "MAIN" })`. The injected wrapper (see
+ * `./injected-javascript.ts`) catches both sync and async-rejection errors
+ * and returns a structured payload.
+ *
+ * `form_input` resolves the user-supplied `ref_id` through the per-tab
+ * ref-map, then injects `formInputInjected` to set the value and dispatch
+ * `input`/`change` events.
+ */
+
+import {
+    InvalidParamsError,
+    InvalidRefError,
+    InvariantViolationError,
+    TabNotFoundError
+} from '../../errors';
+import { type RefMap, validateRefId } from '../../shared';
+import { isObject } from '../../utils';
+import {
+    type InjectedFormInputArgs,
+    type InjectedFormInputResult,
+    formInputInjected
+} from './injected-form-input';
+import {
+    type InjectedJavascriptArgs,
+    type InjectedJavascriptResult,
+    javascriptInjected
+} from './injected-javascript';
+
+interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
+
+export interface InputBrowserApi {
+    scripting: {
+        executeScript: <T, A extends unknown[]>(
+            details: {
+                target: { tabId: number, allFrames?: boolean }
+                func:   (...args: A) => T
+                args:   A
+                world?: 'MAIN' | 'ISOLATED'
+            }
+        ) => Promise<ExecuteScriptFrameResult<T>[]>
+    }
+}
+
+interface InputHandlerDeps {
+    browser: InputBrowserApi
+    refMap:  RefMap
+}
+
+function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tabId: number): T {
+    if(frames.length === 0) {
+        throw new InvariantViolationError(tool, 'executeScript returned no frame results', { tabId });
+    }
+    const first = frames[0];
+    if(first === undefined) {
+        throw new InvariantViolationError(tool, 'first frame result undefined', { tabId });
+    }
+    if(first.error !== undefined) {
+        const err = first.error;
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
+        }
+        if(err instanceof Error) {
+            throw err;
+        }
+        throw new InvariantViolationError(tool, 'executeScript reported a non-Error error', { error: err });
+    }
+    if(first.result === undefined) {
+        throw new InvariantViolationError(tool, 'executeScript returned no result', { tabId });
+    }
+    return first.result;
+}
+
+function callExecuteScript<T, A extends unknown[]>(
+    deps: InputHandlerDeps,
+    tabId: number,
+    func: (...args: A) => T,
+    args: A
+): Promise<ExecuteScriptFrameResult<T>[]> {
+    return deps.browser.scripting.executeScript<T, A>({
+        target: { tabId },
+        func,
+        args,
+        world:  'MAIN',
+    });
+}
+
+// ─────────────────── javascript_tool ───────────────────
+
+interface JavascriptToolParams {
+    action: string
+    text:   string
+    tabId:  number
+}
+
+interface JavascriptToolResult {
+    result?: unknown
+    error?:  { name: string, message: string }
+}
+
+/**
+ * Maximum size of the user-supplied script text, in UTF-16 code units
+ * (review pass #12 fix #4). Without this cap a buggy or hostile-page
+ * loop that hands us a 100 MB string forces `executeScript` to ferry the
+ * whole payload across the message boundary, then the page world to
+ * eval-allocate it. 1 MB is far larger than any reasonable script — the
+ * upstream connector's eval form fits in a few hundred bytes typically —
+ * and small enough to bound peak memory.
+ *
+ * Measured in JS string `.length` (UTF-16 code units). UTF-8 byte count is
+ * within 3× of that; we don't bother encoding to measure, the loose
+ * cap is sufficient.
+ */
+const MAX_JS_TEXT_LENGTH = 1_000_000;
+
+function parseJavascriptParams(raw: unknown): JavascriptToolParams {
+    if(!isObject(raw)) {
+        throw new InvalidParamsError('javascript_tool: params must be an object');
+    }
+    const { action, text, tabId } = raw;
+    if(typeof action !== 'string') {
+        throw new InvalidParamsError('javascript_tool: action must be a string', { received: action });
+    }
+    if(action !== 'javascript_exec') {
+        throw new InvalidParamsError(`javascript_tool: unsupported action "${action}"`, { received: action });
+    }
+    if(typeof text !== 'string') {
+        throw new InvalidParamsError('javascript_tool: text must be a string', { received: text });
+    }
+    if(text.length > MAX_JS_TEXT_LENGTH) {
+        throw new InvalidParamsError(
+            `javascript_tool: text exceeds ${MAX_JS_TEXT_LENGTH.toString()} chars (got ${text.length.toString()})`,
+            { length: text.length, limit: MAX_JS_TEXT_LENGTH }
+        );
+    }
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('javascript_tool: tabId must be an integer', { received: tabId });
+    }
+    return { action, text, tabId };
+}
+
+export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown) => Promise<JavascriptToolResult> {
+    return async (rawParams: unknown): Promise<JavascriptToolResult> => {
+        const { text, tabId } = parseJavascriptParams(rawParams);
+        const args: InjectedJavascriptArgs = { text };
+        let frames: ExecuteScriptFrameResult<InjectedJavascriptResult>[];
+        try {
+            frames = await callExecuteScript(deps, tabId, javascriptInjected, [args]);
+        } catch (err) {
+            if(err instanceof Error && /no tab with id/i.test(err.message)) {
+                throw new TabNotFoundError(`javascript_tool: tab ${tabId.toString()} not found`, { tabId });
+            }
+            throw err;
+        }
+        const result = unwrapFrame(frames, 'javascript_tool', tabId);
+        if(result.ok) {
+            return { result: result.result };
+        }
+        return { error: result.error };
+    };
+}
+
+// ─────────────────── form_input ───────────────────
+
+interface FormInputParams {
+    ref:   string
+    value: string | number | boolean | string[]
+    tabId: number
+}
+
+interface FormInputResult {
+    ref:     string
+    value:   string | number | boolean
+    applied: boolean
+    reason?: string
+}
+
+/**
+ * Type guard for the `string[]` form of `form_input.value`.
+ *
+ * **Safari-specific schema extension (review pass #14 fix #3).** Upstream
+ * `claude-in-chrome` accepts `string|number|boolean` only; the Safari
+ * connector additionally accepts `string[]` so the `<select multiple>`
+ * REPLACE-semantics path in `injected-form-input.ts` is reachable from
+ * the wire. Without this extension the page-world array branch is
+ * unreachable dead code: a model that passes `value: ["a", "b"]` would
+ * be rejected here at the boundary before ever reaching the page world.
+ *
+ * The schema-shape divergence is applied at `tools/list` time by the
+ * `safariSchemaOverlays` map in `app/ClaudeSafariConnector/ToolRegistry.swift`
+ * — the snapshot file (`tests/fixtures/tool-schemas.snapshot.json`)
+ * stays character-for-character verbatim from upstream, and the upstream
+ * pin test (`tests/schemas/upstream-pin.test.ts`) verifies that
+ * invariant. The runtime accept set here is the upstream set ∪ Safari
+ * extension; that asymmetry is intentional (the runtime is on the Safari
+ * side, so it MUST accept everything it advertises plus everything
+ * upstream advertises).
+ *
+ * Each array element is required to be a string. Mixed-type arrays
+ * (`["a", 1, true]`) are rejected — the page-world helper compares each
+ * element to option `value`/textContent which are strings, so a
+ * heterogeneous array would be ambiguous (does `1` mean the string
+ * `"1"`?). The strict shape avoids that ambiguity.
+ *
+ * Drift accepted because:
+ *   1. Safari has no equivalent of Chrome's multi-call protocol idioms;
+ *      a model that needs to select multiple options on a `<select
+ *      multiple>` realistically must send them in one call.
+ *   2. The upstream-pin test only checks tool count + name set + shape,
+ *      not specific schema content, so the runtime overlay doesn't break
+ *      the pin.
+ *   3. Documented in `docs/PROTOCOL.md` "Safari-specific schema differences".
+ */
+function isStringArray(v: unknown): v is string[] {
+    return Array.isArray(v) && v.every(item => typeof item === 'string');
+}
+
+/**
+ * Hard ceiling on `form_input.value: string[]` length (review pass #14
+ * Security review). The page-world helper builds `new Set(requested)`
+ * and walks every `<option>` against it; without a cap, a hostile or
+ * buggy producer that hands us `value: [...10_000_000 strings]` would
+ * blow service-worker memory before the request ever reached the page.
+ *
+ * 64 is comfortably above any realistic `<select multiple>` (the
+ * largest real-world cases — country / time-zone pickers — top out at
+ * ~250 options, and selecting more than a few of them at once is rare).
+ * Pinning the cap below the realistic upper bound on legitimate use is
+ * deliberate: above this size the array form is almost certainly a
+ * mistake or an attack, and the InvalidParamsError lets the caller
+ * notice and fall back to per-option calls.
+ */
+const MAX_FORM_INPUT_ARRAY_LENGTH = 64;
+
+function parseFormInputParams(raw: unknown): FormInputParams {
+    if(!isObject(raw)) {
+        throw new InvalidParamsError('form_input: params must be an object');
+    }
+    const { ref, value, tabId } = raw;
+    // Allowlist enforcement at the boundary: every ref-accepting tool must
+    // reject anything outside `ref_<digits>` before the value is forwarded
+    // to the per-tab ref-map (and from there into a CSS attribute selector
+    // the page-world injected helpers build). See `validateRefId` docstring.
+    validateRefId(ref, 'form_input');
+    if(
+        typeof value !== 'string'
+        && typeof value !== 'number'
+        && typeof value !== 'boolean'
+        && !isStringArray(value)
+    ) {
+        throw new InvalidParamsError(
+            'form_input: value must be string|number|boolean|string[]',
+            { received: value }
+        );
+    }
+    if(isStringArray(value) && value.length > MAX_FORM_INPUT_ARRAY_LENGTH) {
+        throw new InvalidParamsError(
+            `form_input: value array length ${value.length.toString()} exceeds maximum ${MAX_FORM_INPUT_ARRAY_LENGTH.toString()}`,
+            { length: value.length, limit: MAX_FORM_INPUT_ARRAY_LENGTH }
+        );
+    }
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('form_input: tabId must be an integer', { received: tabId });
+    }
+    return { ref, value, tabId };
+}
+
+export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown) => Promise<FormInputResult> {
+    return async (rawParams: unknown): Promise<FormInputResult> => {
+        const { ref, value, tabId } = parseFormInputParams(rawParams);
+        const entry = deps.refMap.resolve(tabId, ref);
+        if(entry === undefined) {
+            throw new InvalidRefError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
+        }
+        const args: InjectedFormInputArgs = { selector: entry.selector, value };
+        let frames: ExecuteScriptFrameResult<InjectedFormInputResult>[];
+        try {
+            frames = await callExecuteScript(deps, tabId, formInputInjected, [args]);
+        } catch (err) {
+            if(err instanceof Error && /no tab with id/i.test(err.message)) {
+                throw new TabNotFoundError(`form_input: tab ${tabId.toString()} not found`, { tabId });
+            }
+            throw err;
+        }
+        const result = unwrapFrame(frames, 'form_input', tabId);
+        const out: FormInputResult = {
+            ref,
+            value:   result.value,
+            applied: result.applied,
+        };
+        if(result.reason !== undefined) {
+            out.reason = result.reason;
+        }
+        return out;
+    };
+}

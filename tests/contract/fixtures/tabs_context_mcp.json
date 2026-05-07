@@ -1,0 +1,68 @@
+{
+  "tool": "tabs_context_mcp",
+  "examples": [
+    {
+      "name": "happy-path",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000030",
+        "kind": "tool_request",
+        "tool": "tabs_context_mcp",
+        "params": {}
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000030",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabs": [
+            { "tabId": 1, "windowId": 1, "index": 0, "url": "https://example.com", "title": "Example", "active": true }
+          ]
+        }
+      }
+    },
+    {
+      "name": "create-if-empty",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000031",
+        "kind": "tool_request",
+        "tool": "tabs_context_mcp",
+        "params": { "createIfEmpty": true }
+      },
+      "responseOk": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000031",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabs": [
+            { "tabId": 1, "windowId": 1, "index": 0, "url": "about:blank", "title": "", "active": true }
+          ]
+        }
+      }
+    },
+    {
+      "name": "mailbox-timeout",
+      "request": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000032",
+        "kind": "tool_request",
+        "tool": "tabs_context_mcp",
+        "params": {}
+      },
+      "responseErr": {
+        "v": 1,
+        "id": "00000000-0000-4000-8000-000000000032",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "mailbox_timeout",
+          "message": "tabs_context_mcp: extension did not respond within 5000ms",
+          "data": { "timeoutMs": 5000, "tool": "tabs_context_mcp" }
+        }
+      }
+    }
+  ]
+}

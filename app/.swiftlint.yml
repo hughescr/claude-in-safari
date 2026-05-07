@@ -1,0 +1,53 @@
+# SwiftLint config — complements swift-format (which handles whitespace/layout).
+# SwiftLint here flags semantic / API hygiene issues only.
+
+# Treat warnings as warnings; swift-format-as-errors is enforced via
+# SWIFT_TREAT_WARNINGS_AS_ERRORS at build time. SwiftLint runs as a
+# pre-commit / CI advisory step.
+strict: false
+
+included:
+  - ClaudeSafariConnector
+  - Extension
+  - Shared
+
+excluded:
+  - build
+  - DerivedData
+  - "*.xcodeproj"
+  - Extension/Resources
+
+disabled_rules:
+  - todo
+  - trailing_comma
+  - line_length
+
+opt_in_rules:
+  - unused_import
+  - unused_declaration
+  - empty_count
+  - explicit_init
+  - first_where
+  - last_where
+  - sorted_first_last
+  - redundant_nil_coalescing
+  - toggle_bool
+  - yoda_condition
+
+analyzer_rules:
+  - unused_import
+  - unused_declaration
+
+force_cast: error
+force_try: warning
+force_unwrapping: warning
+
+identifier_name:
+  min_length: 2
+  max_length:
+    warning: 60
+    error: 80
+  excluded:
+    - id
+    - x
+    - y
