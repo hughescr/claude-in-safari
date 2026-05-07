@@ -10,6 +10,13 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    # MARKETING_VERSION / CURRENT_PROJECT_VERSION are fallback values
+    # only. The real CFBundleShortVersionString / CFBundleVersion are
+    # written into the BUILT Info.plist by the
+    # `Build Scripts/Set-Bundle-Version.zsh` postBuildScript wired into
+    # both the ClaudeSafariConnector and Extension targets below.
+    # These are kept so `xcodebuild`-only consumers (the test target,
+    # which doesn't run the postBuildScript) still see valid values.
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Automatic
@@ -46,6 +53,18 @@ targets:
         INFOPLIST_FILE: ClaudeSafariConnector/Info.plist
         CODE_SIGN_ENTITLEMENTS: ClaudeSafariConnector/ClaudeSafariConnector.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    postBuildScripts:
+      # Runs after Process Info.plist + Copy Bundle Resources, before
+      # Code Sign — so the signature covers the git-tag version.
+      # `basedOnDependencyAnalysis: false` keeps this firing on every
+      # build; with no inputs/outputs declared Xcode would otherwise
+      # skip it and the Info.plist would go stale.
+      - script: |
+          source "${PROJECT_DIR}/Build Scripts/Set-Bundle-Version.zsh"
+        name: "Set Bundle Version from Git Tag"
+        runOnlyWhenInstalling: false
+        basedOnDependencyAnalysis: false
+        shell: /bin/zsh
 
   Extension:
     type: app-extension
@@ -68,6 +87,16 @@ targets:
         INFOPLIST_FILE: Extension/Info.plist
         CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: "Claude Safari Connector Extension"
+    postBuildScripts:
+      # Mirrors the host-app stamp so the embedded .appex's Info.plist
+      # version stays in lockstep with the .app's. Otherwise users
+      # see different versions for the host and the extension.
+      - script: |
+          source "${PROJECT_DIR}/Build Scripts/Set-Bundle-Version.zsh"
+        name: "Set Bundle Version from Git Tag"
+        runOnlyWhenInstalling: false
+        basedOnDependencyAnalysis: false
+        shell: /bin/zsh
 
   ConnectorTests:
     type: bundle.unit-test

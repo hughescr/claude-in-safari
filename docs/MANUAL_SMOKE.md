@@ -86,6 +86,12 @@ with the **Status** / **Permissions** / **Logs** / **Settings** tabs;
 the Status tab is the entry point, there's no separate first-launch
 flow.
 
+The **Settings** tab's `Version` row should show the git-tag
+revision and a 17-char build timestamp — e.g. `1.0.0 (2026.05.071230188)`
+for a clean Release tag, `1.0.0-dirty-Debug (...)` for a dirty Debug
+build. This is stamped by `app/Build Scripts/Set-Bundle-Version.zsh`
+during `xcodebuild`; if you see `0.1.0 (1)` the script didn't run.
+
 Click **Connect to Claude** on the **Status** tab (or any of the
 per-install **Register…** buttons in the "Claude installs" section at
 the bottom of the same tab):

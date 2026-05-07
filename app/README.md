@@ -85,6 +85,28 @@ bun run build
 The Swift build will pick up whatever `.js`, `manifest.json`, and assets are
 in `Extension/Resources/` at build time.
 
+### Bundle version stamping
+
+`Build Scripts/Set-Bundle-Version.zsh` is wired into both targets'
+`postBuildScripts` (see `project.yml`). It writes the **built**
+`Info.plist` files in place, before Code Sign:
+
+- `CFBundleShortVersionString` ← `git describe --tags --dirty`,
+  with a `-${CONFIGURATION}` suffix on non-Release builds (e.g.
+  `1.0.0-Debug`, `1.0.0-dirty-Debug`). Falls back to a short hash
+  then a literal `0.0.0-unknown` for tarball checkouts.
+- `CFBundleVersion` ← a 17-char nanosecond timestamp
+  (`YYYY.MM.DDHHMMSSnnn`), monotonic per App Store rules. The
+  timestamp is computed once per `xcodebuild` invocation via a
+  marker file in `${OBJROOT}` so the host app and embedded extension
+  end up with **identical** values (the embedded-binary validator
+  warns otherwise, and the App Store rejects).
+
+The static `MARKETING_VERSION: "0.1.0"` and `CURRENT_PROJECT_VERSION: "1"`
+in `project.yml` are kept as fallbacks for consumers that don't run
+the build phase (e.g. raw `xcodebuild -showBuildSettings`); the live
+build always overrides them.
+
 ### App icon
 
 The .app bundle icon ships through the asset catalog at
