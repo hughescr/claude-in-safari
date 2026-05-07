@@ -25,6 +25,15 @@ settings:
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
     MACOSX_DEPLOYMENT_TARGET: "13.0"
     GENERATE_INFOPLIST_FILE: NO
+    # Xcode-recommended modern defaults (applied 2026-05; from Xcode's
+    # "Update to recommended settings" dialog). These cascade to all
+    # targets so XcodeGen regeneration keeps them in sync.
+    DEAD_CODE_STRIPPING: YES
+    # Generates Swift symbols from .xcstrings string catalogs at compile
+    # time. We don't ship any catalogs today (no-op), but landing it now
+    # means future localization work behaves correctly without revisiting
+    # build settings.
+    STRING_CATALOG_GENERATE_SYMBOLS: YES
 
 fileGroups:
   - Shared
@@ -33,6 +42,15 @@ targets:
   ClaudeSafariConnector:
     type: application
     platform: macOS
+    # Register the App Groups capability in the target's TargetAttributes
+    # metadata so automatic-signing provisioning includes app-group
+    # provisioning. The actual entitlement is in
+    # `ClaudeSafariConnector.entitlements`; this metadata makes Xcode's
+    # capability list match.
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.Mac:
+          enabled: 1
     sources:
       - path: ClaudeSafariConnector
         excludes:
@@ -53,12 +71,49 @@ targets:
         INFOPLIST_FILE: ClaudeSafariConnector/Info.plist
         CODE_SIGN_ENTITLEMENTS: ClaudeSafariConnector/ClaudeSafariConnector.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Modern build-setting form of the entitlement we already declare
+        # in ClaudeSafariConnector.entitlements
+        # (`com.apple.security.app-sandbox = true`). Xcode 15+ uses this
+        # to drive entitlement processing.
+        ENABLE_APP_SANDBOX: YES
+        # Xcode recommends ENABLE_USER_SCRIPT_SANDBOXING = YES, but our
+        # `Set-Bundle-Version.zsh` postBuildScript has two cross-sandbox
+        # dependencies that the sandbox can't easily satisfy:
+        #   1. It runs `git describe --tags --dirty` against the repo
+        #      `.git/` directory at `${PROJECT_DIR}/..`, which sits
+        #      outside SRCROOT. We tried declaring the relevant refs
+        #      via `inputFiles:` (.git/HEAD, .git/refs/tags,
+        #      .git/packed-refs); the sandbox grants read access to
+        #      *those exact files*, but `git describe` walks the
+        #      `.git/refs/tags/` *directory tree* and reads many other
+        #      files (loose tag objects, packed-refs lock files), so
+        #      single-file declarations are insufficient.
+        #   2. It writes/reads a per-build-invocation timestamp marker
+        #      under `${OBJROOT}/.build-datestamp` so the host and the
+        #      embedded extension agree on CFBundleVersion. OBJROOT is
+        #      not in the sandbox's writable allowlist (only
+        #      BUILT_PRODUCTS_DIR / DERIVED_FILE_DIR / TARGET_TEMP_DIR
+        #      / TEMP_DIR are), and changing the marker location is a
+        #      build-script change rather than a project.yml change.
+        # Empirically: with the setting ON we hit
+        # `Sandbox: zsh deny(1) file-read-data .../.build-datestamp`,
+        # which breaks every Debug build. Until either (a) the marker
+        # moves under TARGET_TEMP_DIR and we stop reading `.git/`
+        # directories, or (b) we precompute the version at xcodegen
+        # time, leave this OFF. See `Build Scripts/Set-Bundle-Version.zsh`.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
     postBuildScripts:
       # Runs after Process Info.plist + Copy Bundle Resources, before
       # Code Sign — so the signature covers the git-tag version.
       # `basedOnDependencyAnalysis: false` keeps this firing on every
       # build; with no inputs/outputs declared Xcode would otherwise
       # skip it and the Info.plist would go stale.
+      #
+      # No `inputFiles:` declared because ENABLE_USER_SCRIPT_SANDBOXING
+      # is OFF for this target (see comment above for rationale). If we
+      # ever turn the sandbox on, we'd need to declare every file
+      # `git describe` reads under `.git/` plus a writable marker
+      # location under TARGET_TEMP_DIR — currently impractical.
       - script: |
           source "${PROJECT_DIR}/Build Scripts/Set-Bundle-Version.zsh"
         name: "Set Bundle Version from Git Tag"
@@ -69,6 +124,13 @@ targets:
   Extension:
     type: app-extension
     platform: macOS
+    # Mirrors the host: register App Groups capability so automatic-
+    # signing provisioning picks it up. The entitlement itself is in
+    # Extension.entitlements.
+    attributes:
+      SystemCapabilities:
+        com.apple.ApplicationGroups.Mac:
+          enabled: 1
     sources:
       - path: Extension
         excludes:
@@ -87,10 +149,17 @@ targets:
         INFOPLIST_FILE: Extension/Info.plist
         CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: "Claude Safari Connector Extension"
+        # Modern build-setting form of the existing app-sandbox
+        # entitlement in Extension.entitlements.
+        ENABLE_APP_SANDBOX: YES
     postBuildScripts:
       # Mirrors the host-app stamp so the embedded .appex's Info.plist
       # version stays in lockstep with the .app's. Otherwise users
       # see different versions for the host and the extension.
+      #
+      # The Extension target does NOT enable user-script sandboxing
+      # (only the host does). If sandboxing is later extended here,
+      # add the same `inputFiles:` block as the host script.
       - script: |
           source "${PROJECT_DIR}/Build Scripts/Set-Bundle-Version.zsh"
         name: "Set Bundle Version from Git Tag"
