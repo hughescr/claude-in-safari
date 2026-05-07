@@ -153,6 +153,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         win.contentViewController = host
         win.title = "Claude Safari Connector"
+        // We don't persist any window state — the window is rebuilt from
+        // scratch on each launch. Mark it non-restorable so macOS doesn't
+        // try to invoke a (non-existent) NSWindowRestoration class on the
+        // next launch and log "Unable to find className=(null)".
+        win.isRestorable = false
         win.setContentSize(NSSize(width: 700, height: 500))
         win.minSize = NSSize(width: 600, height: 400)
         win.center()

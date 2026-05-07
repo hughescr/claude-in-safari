@@ -26,14 +26,30 @@ xcodebuild \
   -project ClaudeSafariConnector.xcodeproj \
   -scheme ClaudeSafariConnector \
   -configuration Debug \
+  -derivedDataPath build \
   build
 ```
 
 This uses the team configured in `project.yml` (`GVYZ6YPF25` for the
 maintainer's keychain) and produces a signed .app + signed embedded
-.appex. Drop the resulting `.app` from
-`~/Library/Developer/Xcode/DerivedData/.../Build/Products/Debug/`
-(or your custom `-derivedDataPath`) into `/Applications/`.
+.appex. Setting `-derivedDataPath build` puts the output at a
+predictable spot: `app/build/Build/Products/Debug/ClaudeSafariConnector.app`
+(otherwise xcodebuild buries it under `~/Library/Developer/Xcode/DerivedData/`
+and you have to hunt for it).
+
+Install into `/Applications/` with `ditto` from the command line —
+**not** Finder drag (Finder can attach a quarantine xattr that triggers
+Gatekeeper friction) and **not** `mv` (that removes the build artifact
+so a re-install means a re-build):
+
+```bash
+ditto build/Build/Products/Debug/ClaudeSafariConnector.app \
+      "/Applications/ClaudeSafariConnector.app"
+```
+
+`ditto` is the right tool here because it copies and preserves macOS
+metadata (resource forks, extended attributes, code-signature
+sidecars).
 
 If you don't have access to the configured team and are building
 ad-hoc / with a free personal team, append
@@ -43,9 +59,14 @@ skip step 2.
 
 ## 2. Enable Develop → Allow Unsigned Extensions in Safari [PERM, fallback only]
 
-Only required if your .appex is unsigned (ad-hoc / free personal team
-build). Skip this step if you built with a paid Apple Developer cert
-(the default flow in step 1).
+**Skip this step entirely if step 1 used the configured paid team.**
+Safari trusts extensions signed by paid Apple Developer teams
+(including the configured `GVYZ6YPF25` for the maintainer's keychain)
+and loads them with no developer-mode toggle.
+
+Required only when the .appex was built **ad-hoc**
+(`CODE_SIGN_IDENTITY=-`) or with a **free personal team** — Safari
+treats both as "unsigned" for the purposes of this toggle.
 
 1. Safari → Settings → Advanced → tick **Show Develop menu**.
 2. **Develop → Allow Unsigned Extensions**.
@@ -60,11 +81,14 @@ This is required for the AppleScript-driven back-channel
 
 ## 4. Open the .app — UI appears [OK]
 
-Launch `Claude Safari Connector` from Applications. The first-launch
-window appears with the **Status** / **Permissions** / **Logs** /
-**Settings** tabs.
+Launch `ClaudeSafariConnector` from Applications. The window appears
+with the **Status** / **Permissions** / **Logs** / **Settings** tabs;
+the Status tab is the entry point, there's no separate first-launch
+flow.
 
-Click **Connect to Claude** in the Settings or first-launch flow:
+Click **Connect to Claude** on the **Status** tab (or any of the
+per-install **Register…** buttons in the "Claude installs" section at
+the bottom of the same tab):
 
 - A **security-scoped open panel** appears, defaulting to the user's
   HOME with hidden files visible.
@@ -87,7 +111,7 @@ Expected output:
 ```json
 {
   "type": "stdio",
-  "command": "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector",
+  "command": "/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector",
   "args": []
 }
 ```
@@ -96,13 +120,15 @@ Expected output:
 versions require. The installer owns this key alongside `command`
 and `args` and re-applies it on every registration.
 
-After the entry is written, the **Status** tab's "Claude installs"
-list shows a green **Installed** badge next to the install you just
-registered, and the action button changes from "Register…" to
-"Re-register…". If the .app later moves (e.g. dev build → /Applications
-copy), the badge turns into an orange **Path mismatch** pill and the
-button becomes "Update path…", which re-runs the merge so `command`
-points at the new binary.
+After the entry is written, the **Status** tab reflects the new state
+in two places: the detail card at the top shows
+"Registered at /Users/.../.claude.json" with a green check, and the
+"Claude installs" list at the bottom shows a green **Installed** badge
+next to the install you just registered with the action button now
+labelled "Re-register…". If the .app later moves (e.g. dev build →
+/Applications copy), the badge turns into an orange **Path mismatch**
+pill and the button becomes "Update path…", which re-runs the merge
+so `command` points at the new binary.
 
 ## 6. Restart any running Claude Code session [OK]
 
@@ -194,8 +220,13 @@ Use mcp__claude-in-safari__computer { "action": "type", "text": "hi" }
 ```
 
 First call: macOS shows the **Accessibility** prompt. Open System
-Settings → Privacy & Security → Accessibility and tick `Claude Safari
-Connector`. Re-run the tool.
+Settings → Privacy & Security → Accessibility and tick
+`ClaudeSafariConnector`. Re-run the tool.
+
+**After granting, quit and relaunch the .app** so the Permissions tab
+and the bridges pick up the new TCC state — `AXIsProcessTrusted()` is
+cached per process and the in-app status won't refresh otherwise (the
+Refresh button can't bypass the cache).
 
 Subsequent calls succeed and synthesize real CGEvents at the
 foreground app. The .app's Permissions pane has a "Grant access"
