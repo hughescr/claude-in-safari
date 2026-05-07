@@ -143,6 +143,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Install the standard macOS main menu so Cmd-Q, Cmd-H, Cmd-W,
+        // Cmd-M, Cmd-C, Cmd-A, etc. all work. NSApplication doesn't
+        // synthesize a default menu bar — without an `NSApp.mainMenu`
+        // every standard keyboard shortcut is dead because shortcuts are
+        // dispatched through menu items. We can't switch to SwiftUI's
+        // `@main App` (which would auto-build a menu) because the
+        // dual-mode entry needs our own `static func main()` that branches
+        // on stdin (MCP-server vs. UI), so we build the menu by hand.
+        installMainMenu()
+
         let contentView = ContentView()
         let host = NSHostingController(rootView: contentView)
         let win = NSWindow(
@@ -164,6 +174,186 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.window = win
+    }
+
+    // MARK: - Main menu
+
+    /// Resolves the user-facing app name from the bundle's Info.plist,
+    /// preferring `CFBundleDisplayName` over `CFBundleName`. Falls back
+    /// to a hard-coded literal for unbundled / test contexts.
+    private func appDisplayName() -> String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? "Claude Safari Connector"
+    }
+
+    /// Build a standard macOS menu bar (App / Edit / Window) and wire it
+    /// to `NSApp`. Window-list auto-population requires assigning the
+    /// Window submenu to `NSApp.windowsMenu`.
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        appMenuItem.submenu = buildAppMenu()
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        editMenuItem.submenu = buildEditMenu()
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenu = buildWindowMenu()
+        let windowMenuItem = NSMenuItem()
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        // macOS auto-populates this submenu with the open-windows list.
+        NSApp.windowsMenu = windowMenu
+    }
+
+    private func buildAppMenu() -> NSMenu {
+        let name = appDisplayName()
+        // The App menu's title is conventionally empty — macOS substitutes
+        // the running app's name in bold automatically.
+        let menu = NSMenu(title: "")
+
+        menu.addItem(NSMenuItem(
+            title: "About \(name)",
+            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+            keyEquivalent: ""
+        ))
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(NSMenuItem(
+            title: "Hide \(name)",
+            action: #selector(NSApplication.hide(_:)),
+            keyEquivalent: "h"
+        ))
+
+        let hideOthers = NSMenuItem(
+            title: "Hide Others",
+            action: #selector(NSApplication.hideOtherApplications(_:)),
+            keyEquivalent: "h"
+        )
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        menu.addItem(hideOthers)
+
+        menu.addItem(NSMenuItem(
+            title: "Show All",
+            action: #selector(NSApplication.unhideAllApplications(_:)),
+            keyEquivalent: ""
+        ))
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(NSMenuItem(
+            title: "Quit \(name)",
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q"
+        ))
+
+        return menu
+    }
+
+    private func buildEditMenu() -> NSMenu {
+        let menu = NSMenu(title: "Edit")
+
+        menu.addItem(NSMenuItem(
+            title: "Undo",
+            action: Selector(("undo:")),
+            keyEquivalent: "z"
+        ))
+        let redo = NSMenuItem(
+            title: "Redo",
+            action: Selector(("redo:")),
+            keyEquivalent: "z"
+        )
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(redo)
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(NSMenuItem(
+            title: "Cut",
+            action: #selector(NSText.cut(_:)),
+            keyEquivalent: "x"
+        ))
+        menu.addItem(NSMenuItem(
+            title: "Copy",
+            action: #selector(NSText.copy(_:)),
+            keyEquivalent: "c"
+        ))
+        menu.addItem(NSMenuItem(
+            title: "Paste",
+            action: #selector(NSText.paste(_:)),
+            keyEquivalent: "v"
+        ))
+
+        let pasteMatch = NSMenuItem(
+            title: "Paste and Match Style",
+            action: #selector(NSTextView.pasteAsPlainText(_:)),
+            keyEquivalent: "v"
+        )
+        pasteMatch.keyEquivalentModifierMask = [.command, .option, .shift]
+        menu.addItem(pasteMatch)
+
+        menu.addItem(NSMenuItem(
+            title: "Delete",
+            action: #selector(NSText.delete(_:)),
+            keyEquivalent: ""
+        ))
+        menu.addItem(NSMenuItem(
+            title: "Select All",
+            action: #selector(NSText.selectAll(_:)),
+            keyEquivalent: "a"
+        ))
+        menu.addItem(NSMenuItem.separator())
+
+        // Find submenu — `performFindPanelAction:` with tag 1 is "Find…".
+        // NSTextView responds to this by tag, so it works in any text view
+        // (including the Logs tab) without us wiring custom handlers.
+        let findItem = NSMenuItem(title: "Find", action: nil, keyEquivalent: "")
+        let findMenu = NSMenu(title: "Find")
+        let findEntry = NSMenuItem(
+            title: "Find…",
+            action: #selector(NSTextView.performFindPanelAction(_:)),
+            keyEquivalent: "f"
+        )
+        findEntry.tag = 1
+        findMenu.addItem(findEntry)
+        findItem.submenu = findMenu
+        menu.addItem(findItem)
+
+        return menu
+    }
+
+    private func buildWindowMenu() -> NSMenu {
+        let menu = NSMenu(title: "Window")
+
+        menu.addItem(NSMenuItem(
+            title: "Minimize",
+            action: #selector(NSWindow.performMiniaturize(_:)),
+            keyEquivalent: "m"
+        ))
+        menu.addItem(NSMenuItem(
+            title: "Zoom",
+            action: #selector(NSWindow.performZoom(_:)),
+            keyEquivalent: ""
+        ))
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(NSMenuItem(
+            title: "Close",
+            action: #selector(NSWindow.performClose(_:)),
+            keyEquivalent: "w"
+        ))
+        menu.addItem(NSMenuItem.separator())
+
+        menu.addItem(NSMenuItem(
+            title: "Bring All to Front",
+            action: #selector(NSApplication.arrangeInFront(_:)),
+            keyEquivalent: ""
+        ))
+
+        return menu
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

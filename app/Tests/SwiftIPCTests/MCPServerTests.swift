@@ -133,26 +133,33 @@ final class MCPServerTests: XCTestCase {
 
     /// Fix-up #12: the MCP `initialize` response previously hardcoded
     /// `serverInfo.version = "0.1.0"`. Now it reads from the bundle's
-    /// `CFBundleShortVersionString` (xcodegen wires this to
-    /// `MARKETING_VERSION` in `app/project.yml`) so bumping the bundle
-    /// version automatically updates the MCP advertisement.
+    /// `CFBundleShortVersionString`, which the `Set-Bundle-Version.zsh`
+    /// build phase derives from `git describe --tags --dirty` plus a
+    /// configuration suffix. Examples:
+    ///   - `1.0.0`                       (clean Release at exact tag)
+    ///   - `1.0.0-Debug`                 (clean Debug at exact tag)
+    ///   - `1.0.0-2-g3a4b5c6-Debug`      (Debug, 2 commits past tag)
+    ///   - `1.0.0-2-g3a4b5c6-dirty-Debug` (above, with dirty tree)
+    ///   - `0.0.0-unknown`               (no tags AND no git history)
     ///
     /// In the test bundle context `Bundle.main` resolves to the XCTest
-    /// host (the .app bundle), so the version we read here matches the
-    /// MARKETING_VERSION the test host was built with. The test asserts
-    /// the value is non-empty and dotted-numeric — a regression guard
+    /// host (the .app bundle), so the version we read here matches what
+    /// the build phase wrote. The test asserts the value is non-empty
+    /// and starts with a dotted-numeric prefix — a regression guard
     /// against accidentally stripping the lookup back to a hardcoded
-    /// string. The exact value isn't pinned because bumping the bundle
-    /// version (the whole point of this fix) shouldn't break the test.
+    /// string. The exact value isn't pinned because the version is
+    /// intentionally dynamic now.
     func testServerInfoVersionFromBundle() {
         let v = MCPServer.serverInfoVersion
         XCTAssertFalse(v.isEmpty,
                        "serverInfo.version must not be empty — even the 0.0.0 fallback is non-empty")
-        // Dotted-numeric: "X.Y.Z" or "X.Y" — accept either to avoid pinning
-        // the version scheme. We just want to catch a silent regression
-        // back to a hardcoded literal that doesn't reflect MARKETING_VERSION.
-        let pattern = #"^[0-9]+(\.[0-9]+)*$"#
+        // Accept the git-describe shape the build script produces:
+        //   <semver>(-<commits>-g<hash>)?(-dirty)?(-<config>|-unknown)?
+        // The leading dotted-numeric component is mandatory; the rest
+        // are optional suffixes contributed by `git describe --dirty`
+        // and the build configuration.
+        let pattern = #"^[0-9]+(\.[0-9]+)*(-[0-9]+-g[0-9a-f]+)?(-dirty)?(-[A-Za-z]+)?$"#
         let range = v.range(of: pattern, options: .regularExpression)
-        XCTAssertNotNil(range, "expected dotted-numeric version, got \(v)")
+        XCTAssertNotNil(range, "expected git-describe-shaped version, got \(v)")
     }
 }
