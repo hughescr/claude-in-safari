@@ -28,7 +28,7 @@ final class ToolRegistry {
     let tools: [ToolDefinition]
 
     private let lookup: [String: ToolDefinition]
-    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "ToolRegistry")
 
     /// Load and decode the snapshot from the .app bundle. Throws if the

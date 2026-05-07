@@ -1,7 +1,7 @@
 name: ClaudeSafariConnector
 
 options:
-  bundleIdPrefix: com.hughescr
+  bundleIdPrefix: com.rungie
   deploymentTarget:
     macOS: "13.0"
   createIntermediateGroups: true
@@ -13,7 +13,7 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Automatic
-    DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: GVYZ6YPF25
     ENABLE_HARDENED_RUNTIME: YES
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
     MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -41,10 +41,11 @@ targets:
         codeSign: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hughescr.ClaudeSafariConnector
+        PRODUCT_BUNDLE_IDENTIFIER: com.rungie.claude-in-safari
         PRODUCT_NAME: ClaudeSafariConnector
         INFOPLIST_FILE: ClaudeSafariConnector/Info.plist
         CODE_SIGN_ENTITLEMENTS: ClaudeSafariConnector/ClaudeSafariConnector.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
   Extension:
     type: app-extension
@@ -62,7 +63,7 @@ targets:
       - path: Shared
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hughescr.ClaudeSafariConnector.Extension
+        PRODUCT_BUNDLE_IDENTIFIER: com.rungie.claude-in-safari.Extension
         PRODUCT_NAME: Extension
         INFOPLIST_FILE: Extension/Info.plist
         CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
@@ -87,7 +88,7 @@ targets:
       - target: ClaudeSafariConnector
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.hughescr.ClaudeSafariConnector.Tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.rungie.claude-in-safari.Tests
         PRODUCT_NAME: ConnectorTests
         GENERATE_INFOPLIST_FILE: YES
         BUNDLE_LOADER: "$(TEST_HOST)"

@@ -1,18 +1,18 @@
 # Dependencies
 node_modules/
-bun.lockb
+/bun.lockb
 
 # Build outputs
-dist/
-build/
+/dist/
+/build/
 *.tsbuildinfo
 
 # Testing
-coverage/
+/coverage/
 *.lcov
 .stryker-tmp/
-stryker.log
-reports/
+/stryker.log
+/reports/
 
 # Environment
 .env
@@ -20,8 +20,8 @@ reports/
 .env.*.local
 
 # IDE
-.vscode/
-.idea/
+/.vscode/
+/.idea/
 *.swp
 *.swo
 *~
@@ -32,7 +32,7 @@ reports/
 Thumbs.db
 
 # Logs
-logs/
+/logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -50,10 +50,10 @@ lerna-debug.log*
 .serena
 
 # Scratch space
-scratch/
+/scratch/
 
 # Running worktree
-running/
+/running/
 .claude/worktrees
 
 # Safari extension build artefacts

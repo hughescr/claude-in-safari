@@ -48,7 +48,7 @@ final class ToolDispatcher {
     private let inputBridge: InputEventBridge?
     private let windowBridge: WindowControlBridge?
     private let requestTimeout: TimeInterval
-    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "ToolDispatcher")
 
     /// `requestTimeout` defaults to 30 s, matching the TS-side

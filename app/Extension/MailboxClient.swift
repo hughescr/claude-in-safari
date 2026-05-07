@@ -87,10 +87,10 @@ final class MailboxClient: @unchecked Sendable {
 
     private let socketURL: URL
     private let queue = DispatchQueue(
-        label: "com.hughescr.ClaudeSafariConnector.Extension.mailboxClient"
+        label: "com.rungie.claude-in-safari.Extension.mailboxClient"
     )
     private let logger = Logger(
-        subsystem: "com.hughescr.ClaudeSafariConnector.Extension",
+        subsystem: "com.rungie.claude-in-safari.Extension",
         category: "MailboxClient"
     )
 

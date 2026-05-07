@@ -33,7 +33,7 @@ describe('loadConfig', () => {
 
     it('returns sensible defaults with no env overrides', () => {
         const cfg = loadConfig();
-        expect(cfg.nativeMessagingHostName).toBe('com.hughescr.ClaudeSafariConnector');
+        expect(cfg.nativeMessagingHostName).toBe('com.rungie.claude-in-safari');
         expect(cfg.requestTimeoutMs).toBe(30_000);
         expect(cfg.heartbeatIntervalMs).toBe(15_000);
         expect(cfg.reconnectBackoffMs).toEqual([500, 1000, 2000, 5000, 10_000]);
@@ -115,7 +115,7 @@ describe('loadConfig', () => {
         process.env.CLAUDE_SAFARI_HOST = '';
         process.env.CLAUDE_SAFARI_LOG_LEVEL = '';
         const cfg = loadConfig();
-        expect(cfg.nativeMessagingHostName).toBe('com.hughescr.ClaudeSafariConnector');
+        expect(cfg.nativeMessagingHostName).toBe('com.rungie.claude-in-safari');
         expect(cfg.logLevel).toBe('info');
         expect(cfg.warnings).toEqual([]);
     });

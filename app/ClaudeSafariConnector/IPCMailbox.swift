@@ -35,8 +35,8 @@ final class IPCMailbox: @unchecked Sendable {
     // MARK: - Private state
 
     private let socketURL: URL
-    private let ipcQueue = DispatchQueue(label: "com.hughescr.ClaudeSafariConnector.ipc")
-    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+    private let ipcQueue = DispatchQueue(label: "com.rungie.claude-in-safari.ipc")
+    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "IPCMailbox")
 
     private var listenFd: Int32 = -1

@@ -97,7 +97,7 @@ public final class FirstLaunchManager {
     public static let shared = FirstLaunchManager()
 
     private let logger = Logger(
-        subsystem: "com.hughescr.ClaudeSafariConnector",
+        subsystem: "com.rungie.claude-in-safari",
         category: "FirstLaunch"
     )
 

@@ -72,12 +72,12 @@ final class MCPServer {
     private let registry: ToolRegistry
     private let dispatcher: ToolDispatcher
     private let mailbox: IPCMailbox
-    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "MCPServer")
 
     /// stdout writes must be serialized to keep responses non-interleaved.
     /// Sole writer hops onto this queue before emitting.
-    private let writeQueue = DispatchQueue(label: "com.hughescr.ClaudeSafariConnector.mcp.write")
+    private let writeQueue = DispatchQueue(label: "com.rungie.claude-in-safari.mcp.write")
 
     init(registry: ToolRegistry, dispatcher: ToolDispatcher, mailbox: IPCMailbox) {
         self.registry = registry

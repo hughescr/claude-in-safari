@@ -45,7 +45,7 @@
  *    bundle without re-architecting the build.
  */
 
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir } from 'node:fs/promises';
 import path from 'node:path';
 
 interface BuiltArtifact {
@@ -67,6 +67,17 @@ const OUT_DIR = path.resolve(REPO_ROOT, 'app/Extension/Resources');
 const PAGE_WORLD_ENTRY = path.resolve(SRC_EXT, 'shims/page-world/index.ts');
 const BACKGROUND_ENTRY_REAL = path.resolve(SRC_EXT, 'background/index.ts');
 const CONTENT_ENTRY_REAL = path.resolve(SRC_EXT, 'content/index.ts');
+
+/**
+ * Source directory for static asset files (PNGs, SVGs, etc.) that
+ * the manifest references but the bundler does not import. The tree
+ * mirrors the layout the manifest expects: e.g. `assets/icons/icon-16.png`
+ * lands as `Resources/icons/icon-16.png`. Adding a new asset family
+ * (e.g. `assets/sounds/`) is a new top-level subdirectory under here
+ * and the copy step below picks it up automatically — no changes to
+ * the manifest type or this file required.
+ */
+const ASSETS_DIR = path.resolve(SRC_EXT, 'assets');
 
 /**
  * Bun.build doesn't expose a "prepend a side-effect import" hook. We wrap the
@@ -95,6 +106,50 @@ interface BundleOneArgs {
     outFile:    string
     format:     'esm' | 'iife'
     define?:    Record<string, string>
+}
+
+/**
+ * Recursively copy every regular file under `srcDir` to the matching
+ * subpath under `dstDir`, preserving directory structure. Used to ship
+ * manifest-referenced assets (PNG icons today, anything tomorrow)
+ * that the bundler does not see because they are referenced only by
+ * `manifest.json`, not by an `import` in the TS graph.
+ *
+ * Implementation notes:
+ *   - `Bun.file().arrayBuffer()` + `Bun.write` is the simplest
+ *     copy primitive that works portably here; `node:fs/promises#copyFile`
+ *     would also work but we already use Bun.write everywhere else.
+ *   - Symlinks are followed (Bun.file dereferences). The asset tree
+ *     is hand-curated and shouldn't contain symlinks; if that changes
+ *     this becomes a TODO to switch to `lstat`-based traversal.
+ *   - Nonexistent `srcDir` is a silent no-op so the build step stays
+ *     usable on a clean checkout where no assets have been added yet.
+ */
+async function copyTree(srcDir: string, dstDir: string): Promise<readonly BuiltArtifact[]> {
+    const artifacts: BuiltArtifact[] = [];
+    let entries: readonly { name: string, isDirectory: () => boolean, isFile: () => boolean }[];
+    try {
+        entries = await readdir(srcDir, { withFileTypes: true });
+    } catch (err) {
+        if(err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+            return artifacts;
+        }
+        throw err;
+    }
+    await mkdir(dstDir, { recursive: true });
+    for(const entry of entries) {
+        const srcPath = path.resolve(srcDir, entry.name);
+        const dstPath = path.resolve(dstDir, entry.name);
+        if(entry.isDirectory()) {
+            const sub = await copyTree(srcPath, dstPath);
+            artifacts.push(...sub);
+        } else if(entry.isFile()) {
+            const data = await Bun.file(srcPath).arrayBuffer();
+            await Bun.write(dstPath, data);
+            artifacts.push({ path: dstPath, bytes: data.byteLength });
+        }
+    }
+    return artifacts;
 }
 
 async function bundleOne({ entrypoint, outFile, format, define }: BundleOneArgs): Promise<BuiltArtifact> {
@@ -172,7 +227,13 @@ export async function runBuildExtension(): Promise<BuildSummary> {
         },
     });
 
-    const artifacts: readonly BuiltArtifact[] = [pageWorld, background, content];
+    // ── 4. static assets ────────────────────────────────────────────────────
+    // Mirror the `src/extension/assets/` tree into `Resources/`. The manifest
+    // references these by relative path (e.g. `icons/icon-16.png`); they
+    // aren't part of the bundler graph, so we copy them explicitly.
+    const assets = await copyTree(ASSETS_DIR, OUT_DIR);
+
+    const artifacts: readonly BuiltArtifact[] = [pageWorld, background, content, ...assets];
     const totalBytes = artifacts.reduce((sum, a) => sum + a.bytes, 0);
     return { artifacts, totalBytes };
 }

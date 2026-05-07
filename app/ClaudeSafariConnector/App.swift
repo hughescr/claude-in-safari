@@ -56,7 +56,7 @@ struct ClaudeSafariConnectorApp {
     // MARK: - MCP-server mode
 
     private static func runMCPServerMode() {
-        let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector", category: "Main")
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Main")
         logger.info("Starting in MCP-server mode")
 
         let registry: ToolRegistry

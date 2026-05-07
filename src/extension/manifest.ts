@@ -28,12 +28,45 @@ export interface Manifest {
     name:                       string
     description:                string
     version:                    string
+    /**
+     * Icon set used by the Extensions list (48px) and the install /
+     * store-listing display (128px). The 16/32px entries provide
+     * Safari with high-DPI options on toolbar scaling. Paths are
+     * relative to the extension root (i.e. `app/Extension/Resources/`
+     * at runtime); `tools/build-extension.ts` copies the source PNGs
+     * from `src/extension/assets/icons/` to keep them next to the
+     * generated bundle.
+     */
+    icons:                      ManifestIcons
     background:                 ManifestBackground
+    /**
+     * Toolbar action button. Mirrors `icons` so the toolbar entry
+     * picks up the same artwork at 16/32/48/128px. Without
+     * `default_icon` Safari falls back to a generic placeholder.
+     */
+    action:                     ManifestAction
     content_scripts:            readonly ManifestContentScript[]
     permissions:                readonly ManifestPermission[]
     host_permissions:           readonly string[]
     web_accessible_resources:   readonly ManifestWebAccessibleResource[]
     browser_specific_settings?: ManifestBrowserSpecificSettings
+}
+
+/**
+ * Manifest V3 icon map. Browsers select the closest size for a given
+ * DPI; we ship the standard set (16, 32, 48, 128) so Safari has a
+ * dense source to scale from for both the toolbar button and the
+ * Extensions list / install-time display.
+ */
+export interface ManifestIcons {
+    '16':  string
+    '32':  string
+    '48':  string
+    '128': string
+}
+
+export interface ManifestAction {
+    default_icon: ManifestIcons
 }
 
 export interface ManifestBackground {
@@ -85,6 +118,12 @@ const DEFAULT_VERSION = '0.1.0';
  */
 export function buildManifest(options: BuildManifestOptions = {}): Manifest {
     const { version = DEFAULT_VERSION } = options;
+    const iconSet: ManifestIcons = {
+        '16':  'icons/icon-16.png',
+        '32':  'icons/icon-32.png',
+        '48':  'icons/icon-48.png',
+        '128': 'icons/icon-128.png',
+    };
     return {
         manifest_version: 3,
         name:             'Claude Safari Connector',
@@ -92,9 +131,19 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             'Bridges Safari to the Claude Code MCP-style tool dispatcher, '
             + 'mirroring the upstream Claude in Chrome connector surface.',
         version,
-        background: {
+        icons:            iconSet,
+        background:       {
             service_worker: 'background.js',
             type:           'module',
+        },
+        // `action` is the Manifest V3 toolbar-button declaration.
+        // We map every size to the same PNG set as the top-level
+        // `icons` so the toolbar artwork matches the Extensions
+        // list. Safari currently picks the 16/32 pair for toolbar
+        // rendering; the larger sizes future-proof against pinned-
+        // tab / popup / high-DPI changes.
+        action: {
+            default_icon: iconSet,
         },
         content_scripts: [
             {

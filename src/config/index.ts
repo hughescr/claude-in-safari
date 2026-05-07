@@ -26,7 +26,7 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export interface Config {
     /**
      * Native-messaging host name registered in the macOS app's
-     * `NativeMessagingHosts/com.hughescr.ClaudeSafariConnector.json` plist.
+     * `NativeMessagingHosts/com.rungie.claude-in-safari.json` plist.
      * The Safari extension's `runtime.connectNative` uses this string.
      */
     nativeMessagingHostName: string
@@ -67,7 +67,7 @@ export interface Config {
 }
 
 const DEFAULTS = {
-    nativeMessagingHostName: 'com.hughescr.ClaudeSafariConnector',
+    nativeMessagingHostName: 'com.rungie.claude-in-safari',
     requestTimeoutMs:        30_000,
     heartbeatIntervalMs:     15_000,
     /**

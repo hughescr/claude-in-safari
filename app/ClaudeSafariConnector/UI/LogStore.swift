@@ -62,7 +62,7 @@ final class LogStore: ObservableObject {
     @Published private(set) var entries: [Entry] = []
 
     private let serialQueue = DispatchQueue(
-        label: "com.hughescr.ClaudeSafariConnector.LogStore"
+        label: "com.rungie.claude-in-safari.LogStore"
     )
 
     private init(capacity: Int = 200) {

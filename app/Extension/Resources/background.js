@@ -1154,7 +1154,7 @@ function isObject(x) {
 
 // src/config/index.ts
 var DEFAULTS = {
-  nativeMessagingHostName: "com.hughescr.ClaudeSafariConnector",
+  nativeMessagingHostName: "com.rungie.claude-in-safari",
   requestTimeoutMs: 30000,
   heartbeatIntervalMs: 15000,
   reconnectBackoffMs: [500, 1000, 2000, 5000, 1e4],

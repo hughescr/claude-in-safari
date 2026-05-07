@@ -61,6 +61,13 @@ open ClaudeSafariConnector.xcodeproj
 Build the `ClaudeSafariConnector` target in Xcode (or run
 `xcodebuild -scheme ClaudeSafariConnector build` from `app/`).
 
+The .app icon (asset catalog under
+`app/ClaudeSafariConnector/Assets.xcassets/AppIcon.appiconset/`) and the
+Safari Web Extension toolbar icon (manifest `icons` /
+`action.default_icon`, sourced from `src/extension/assets/icons/`) are
+checked in and wired up — no extra steps. See
+[`app/README.md`](app/README.md#app-icon) for the layout.
+
 In Safari, enable **Develop → Allow Unsigned Extensions** before first
 run (you may need to toggle **Settings → Advanced → Show Develop menu**
 first). Apple resets this flag every time Safari quits, so re-enable it

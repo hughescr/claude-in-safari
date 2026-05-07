@@ -12,7 +12,7 @@ import os.log
 /// `BrowserUnavailable` to the MCP client.
 final class BrowserLauncher {
     private let mailbox: IPCMailbox
-    private let logger = Logger(subsystem: "com.hughescr.ClaudeSafariConnector",
+    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "BrowserLauncher")
 
     init(mailbox: IPCMailbox) {

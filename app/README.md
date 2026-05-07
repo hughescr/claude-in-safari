@@ -14,7 +14,7 @@ Two targets, one shared bundle:
 | `Extension` | `app-extension` | Safari Web Extension `.appex`. The JavaScript payload (built from `src/extension/` at the repo root) is dropped into `Extension/Resources/` by the TS build pipeline (P7). |
 
 The two communicate over an **App Group** container
-(`group.com.hughescr.ClaudeSafariConnector`) using a small file-based mailbox
+(`group.com.rungie.claude-in-safari`) using a small file-based mailbox
 (`IPCMailbox` in the main app, `MailboxClient` in the extension).
 
 `Shared/` is consumed by both targets — currently just `Constants.swift`
@@ -83,6 +83,28 @@ bun run build
 The Swift build will pick up whatever `.js`, `manifest.json`, and assets are
 in `Extension/Resources/` at build time.
 
+### App icon
+
+The .app bundle icon ships through the asset catalog at
+`ClaudeSafariConnector/Assets.xcassets/AppIcon.appiconset/`. The catalog
+holds eight pre-sized PNGs (`icon_16.png` … `icon_1024.png`) derived from
+a single 1024×1024 RGBA master via `sips`; `Contents.json` maps each
+slot of the macOS app-icon idiom (16/32/128/256/512 at 1× and 2×) onto
+those files. `project.yml` wires the catalog in via
+`ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon`, so Xcode picks up the
+icon set without needing a per-target `Info.plist` entry.
+
+### Toolbar icon
+
+The Safari Web Extension's toolbar icon is a separate concern from the
+app icon: extension PNGs are referenced by relative path inside
+`manifest.json` (`icons` and `action.default_icon`) and are not part of
+the asset catalog. The four sizes (16, 32, 48, 128) live as source files
+under `src/extension/assets/icons/` and are copied verbatim into
+`Extension/Resources/icons/` by `tools/build-extension.ts` during
+`bun run build`. The TS manifest module (`src/extension/manifest.ts`)
+is the source of truth for the manifest fields that point at them.
+
 ## Bundle IDs
 
 Three IDs are referenced throughout. To rebrand for a fork, change them in
@@ -90,24 +112,25 @@ all four places listed:
 
 | ID | Default | Where to change |
 | --- | --- | --- |
-| Main app | `com.hughescr.ClaudeSafariConnector` | `project.yml` `targets.ClaudeSafariConnector.settings.base.PRODUCT_BUNDLE_IDENTIFIER`; `Shared/Constants.swift` (`appBundleId`) |
-| Extension | `com.hughescr.ClaudeSafariConnector.Extension` | `project.yml` `targets.Extension.settings.base.PRODUCT_BUNDLE_IDENTIFIER`; `Shared/Constants.swift` (`extensionBundleId`) |
-| App Group | `group.com.hughescr.ClaudeSafariConnector` | Both `.entitlements` files; `Shared/Constants.swift` (`appGroupId`) |
+| Main app | `com.rungie.claude-in-safari` | `project.yml` `targets.ClaudeSafariConnector.settings.base.PRODUCT_BUNDLE_IDENTIFIER`; `Shared/Constants.swift` (`appBundleId`) |
+| Extension | `com.rungie.claude-in-safari.Extension` | `project.yml` `targets.Extension.settings.base.PRODUCT_BUNDLE_IDENTIFIER`; `Shared/Constants.swift` (`extensionBundleId`) |
+| App Group | `group.com.rungie.claude-in-safari` | Both `.entitlements` files; `Shared/Constants.swift` (`appGroupId`) |
 
 The `Info.plist` files reference these via `$(PRODUCT_BUNDLE_IDENTIFIER)` and
 do not need to be edited.
 
 ## Code signing
 
-`DEVELOPMENT_TEAM` is intentionally empty in `project.yml`. On first open in
-Xcode you'll be prompted to choose a team — Xcode then writes that into the
-local copy without modifying `project.yml`. For headless builds:
+`DEVELOPMENT_TEAM` is set in `project.yml` to `GVYZ6YPF25` (the project
+maintainer's Apple Developer team ID). Forks should override this value
+in `project.yml` before regenerating the Xcode project. For one-off
+headless builds you can also override at the command line:
 
 ```bash
 xcodebuild \
   -project ClaudeSafariConnector.xcodeproj \
   -scheme ClaudeSafariConnector \
-  DEVELOPMENT_TEAM=ABC123XYZ \
+  DEVELOPMENT_TEAM=GVYZ6YPF25 \
   build
 ```
 
@@ -128,10 +151,10 @@ For TestFlight or App Store distribution you need:
 - A **Mac App** distribution certificate **and** a **Mac Installer
   Distribution** certificate in your Keychain.
 - Two App Store Connect provisioning profiles — one for the main app
-  bundle id (`com.hughescr.ClaudeSafariConnector`) and one for the
-  extension bundle id (`com.hughescr.ClaudeSafariConnector.Extension`).
+  bundle id (`com.rungie.claude-in-safari`) and one for the
+  extension bundle id (`com.rungie.claude-in-safari.Extension`).
   Both must enable the App Group capability for
-  `group.com.hughescr.ClaudeSafariConnector`.
+  `group.com.rungie.claude-in-safari`.
 
 Either let Xcode manage signing automatically (set
 `DEVELOPMENT_TEAM`, leave `CODE_SIGN_STYLE: Automatic` as
@@ -142,7 +165,7 @@ xcodebuild archive \
   -project ClaudeSafariConnector.xcodeproj \
   -scheme ClaudeSafariConnector \
   -archivePath build/ClaudeSafariConnector.xcarchive \
-  DEVELOPMENT_TEAM=ABC123XYZ \
+  DEVELOPMENT_TEAM=GVYZ6YPF25 \
   PROVISIONING_PROFILE_SPECIFIER="Mac App Store: ClaudeSafariConnector"
 ```
 
@@ -180,7 +203,7 @@ because the App Group sandbox model demands it.
 | Entitlement | Why |
 | --- | --- |
 | `com.apple.security.app-sandbox` | App Store requirement. |
-| `com.apple.security.application-groups` (`group.com.hughescr.ClaudeSafariConnector`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
+| `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
 | `com.apple.security.network.client` | Local mailbox + future telemetry. |
 | `com.apple.security.automation.apple-events` | Drive Safari & System Settings via AppleScript (`AppleScriptBridge`). |
 | `com.apple.security.temporary-exception.apple-events` (Safari + System Preferences) | Whitelist the specific Apple-Events targets we send to. |
@@ -191,7 +214,7 @@ because the App Group sandbox model demands it.
 | Entitlement | Why |
 | --- | --- |
 | `com.apple.security.app-sandbox` | Required. |
-| `com.apple.security.application-groups` (`group.com.hughescr.ClaudeSafariConnector`) | Mailbox IPC with the main app. |
+| `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`) | Mailbox IPC with the main app. |
 
 The extension does **not** request `automation.apple-events`. Only the
 main app drives Safari directly; the extension's only external surface

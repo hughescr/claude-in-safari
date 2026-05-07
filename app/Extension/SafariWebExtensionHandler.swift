@@ -30,7 +30,7 @@ import os.log
 final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
     private let logger = Logger(
-        subsystem: "com.hughescr.ClaudeSafariConnector.Extension",
+        subsystem: "com.rungie.claude-in-safari.Extension",
         category: "SafariWebExtensionHandler"
     )
 
