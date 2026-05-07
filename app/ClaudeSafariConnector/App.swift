@@ -9,15 +9,15 @@ import SwiftUI
 /// The same executable serves two roles:
 ///
 /// 1. **MCP-server mode (stdio):** When Claude Code spawns us with
-///    `claude mcp add ... ClaudeSafariConnector`, our stdin is a pipe
-///    (FIFO). `stdinIsPipe()` detects this specifically. We then run the
-///    JSON-RPC server on stdin/stdout and never bring up an
+///    `claude mcp add ... ClaudeSafariConnector`, our stdin is wired to
+///    the parent process. `stdinSuggestsMCPMode()` detects this. We then
+///    run the JSON-RPC server on stdin/stdout and never bring up an
 ///    NSApplication.
 ///
 /// 2. **UI mode:** When the user opens the .app from /Applications or via
 ///    the Finder, stdin is /dev/null (a character device), and from a
-///    Terminal it's a TTY. In neither case is stdin a pipe, so we fall
-///    through to NSApplication that hosts the SwiftUI scaffold.
+///    Terminal it's a TTY. In neither case is stdin a pipe or socket, so
+///    we fall through to NSApplication that hosts the SwiftUI scaffold.
 ///
 /// We deliberately use the lower-level `@main` on a struct (rather than
 /// SwiftUI's `App` protocol) because SwiftUI's main can't easily branch on
@@ -26,31 +26,46 @@ import SwiftUI
 ///
 /// The earlier `isatty(0) == 0` heuristic misclassified Finder
 /// double-clicks (stdin = /dev/null) as MCP mode, which silently
-/// suppressed the UI. Detecting a pipe explicitly via `fstat` is the
-/// correct discriminator: only Claude Code's spawn gives us a FIFO on
-/// stdin.
+/// suppressed the UI. Detecting a pipe or socket explicitly via `fstat` is
+/// the correct discriminator: only a parent process's spawn gives us a
+/// FIFO or Unix socket on stdin.
 @main
 struct ClaudeSafariConnectorApp {
     static func main() {
-        if stdinIsPipe() {
+        if stdinSuggestsMCPMode() {
             runMCPServerMode()
         } else {
             runUIMode()
         }
     }
 
-    /// Returns true iff stdin is a pipe (FIFO, named or anonymous).
+    /// Returns true iff stdin looks like a parent-process pipe, indicating
+    /// MCP-server mode should be activated.
     ///
-    /// This is the signature of being launched as a child process whose
-    /// stdio has been wired to a parent (e.g. Claude Code's MCP spawn).
-    /// Finder launches give us /dev/null (a character device); Terminal
-    /// launches give us a TTY. Neither is a FIFO, so both fall through
-    /// to UI mode.
-    private static func stdinIsPipe() -> Bool {
+    /// Two fd types are recognised:
+    /// - `S_IFIFO` — anonymous or named pipe; used when a shell pipes into
+    ///   us (e.g. the `smoke-mcp.sh` integration test, or `echo | app`).
+    /// - `S_IFSOCK` — Unix-domain socket; used when a Node.js/libuv parent
+    ///   spawns us with `stdio: 'pipe'`. libuv calls `socketpair(AF_UNIX,
+    ///   SOCK_STREAM)` rather than `pipe(2)`, so the child's stdin fd is a
+    ///   socket, not a FIFO. Claude Code is a Node.js application and
+    ///   triggers this path.
+    ///
+    /// Finder launches (stdin = /dev/null, `S_IFCHR`) and Terminal launches
+    /// (stdin = a TTY, `isatty` returns true) both return false, letting the
+    /// process fall through to UI mode.
+    ///
+    /// The `fd` parameter defaults to `STDIN_FILENO`; tests may pass a
+    /// controlled fd (from `Darwin.pipe()` or `Darwin.socketpair()`) to
+    /// exercise each branch without touching the real stdin.
+    internal static func stdinSuggestsMCPMode(fd: Int32 = STDIN_FILENO) -> Bool {
         var st = stat()
-        guard fstat(STDIN_FILENO, &st) == 0 else { return false }
-        // S_IFMT masks the file-type bits; S_IFIFO indicates a pipe.
-        return (st.st_mode & S_IFMT) == S_IFIFO
+        guard fstat(fd, &st) == 0 else { return false }
+        let fileType = st.st_mode & S_IFMT
+        // S_IFIFO: shell pipe / named pipe.
+        // S_IFSOCK: libuv socketpair — Node.js parents (including Claude Code)
+        //           use socketpair(AF_UNIX, SOCK_STREAM) for stdio: 'pipe'.
+        return fileType == S_IFIFO || fileType == S_IFSOCK
     }
 
     // MARK: - MCP-server mode
