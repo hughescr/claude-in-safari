@@ -14,6 +14,8 @@
 #   - Safari shows the extension twice
 #   - Safari shows an extension whose path doesn't match /Applications
 #   - tabs_context_mcp times out with a connection error
+#   - dispatchMessage returns SFErrorNoExtensionFound (error 1) even though
+#     the extension is installed and enabled in Safari → Settings → Extensions
 #
 # Idempotent and safe to run repeatedly.
 
@@ -34,23 +36,45 @@ SEARCH_PATHS=(
     # Old project-relative build dir (legacy; fixed by switching to
     # ${TMPDIR}/claude-safari-build but old copies may persist).
     "$(cd "$(dirname "$0")/.." && pwd)/build"
-    # Current build dir per docs/MANUAL_SMOKE.md.
-    "${TMPDIR%/}/claude-safari-build"
     # Default xcodebuild output if no -derivedDataPath was given.
     "${HOME}/Library/Developer/Xcode/DerivedData"
 )
 
 found_any=0
 
+# Collect all found .app paths here, then unregister.
+unregister_app() {
+    echo "unregistering: $1"
+    "$LSREGISTER" -u "$1" || true
+    found_any=1
+}
+
+# Scan fixed SEARCH_PATHS first.
 for base in "${SEARCH_PATHS[@]}"; do
     [[ -d "$base" ]] || continue
     # Find every ClaudeSafariConnector.app under this base. -prune so we
     # don't descend into the .app bundle itself.
     while IFS= read -r app; do
-        echo "unregistering: $app"
-        "$LSREGISTER" -u "$app" || true
-        found_any=1
+        unregister_app "$app"
     done < <(find "$base" -name "ClaudeSafariConnector.app" -type d -prune 2>/dev/null)
+done
+
+# Scan all claude-safari-build* variants in TMPDIR.  The canonical name is
+# `claude-safari-build` but ad-hoc variants (e.g. `claude-safari-build-nosign`,
+# `claude-safari-build-prestest`) end up registered by LaunchServices and cause
+# Safari to see multiple copies of the extension with the same bundle id.  We
+# also cover /tmp/claude (the Claude Code sandbox TMPDIR) which is a second
+# write-able temp location that can accumulate stale builds.
+TMPDIR_REAL="${TMPDIR%/}"
+TMPDIR_REAL="$(cd "$TMPDIR_REAL" 2>/dev/null && pwd -P || echo "$TMPDIR_REAL")"
+
+for scan_root in "$TMPDIR_REAL" "/tmp/claude" "/private/tmp/claude"; do
+    [[ -d "$scan_root" ]] || continue
+    while IFS= read -r dir; do
+        while IFS= read -r app; do
+            unregister_app "$app"
+        done < <(find "$dir" -name "ClaudeSafariConnector.app" -type d -prune 2>/dev/null)
+    done < <(find "$scan_root" -maxdepth 1 -name "claude-safari-build*" -type d 2>/dev/null)
 done
 
 if [[ "$found_any" -eq 0 ]]; then
