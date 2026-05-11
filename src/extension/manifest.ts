@@ -20,6 +20,25 @@
  * The version is intentionally a parameter (defaulting to a hardcoded literal)
  * rather than read from `package.json` at module load time. The build script
  * resolves the real version and passes it in; this file stays runtime-free.
+ *
+ * ## Why we deviate from the MV3 spec (`background.service_worker`)
+ *
+ * The MV3 spec requires `background.service_worker`. We deliberately omit it
+ * and declare only `background.scripts` instead. Reason: Safari 26 has a
+ * confirmed WebKit bug (FB20518740 / FB20897011) where it honours `service_worker`
+ * in preference to `scripts` even when both keys are present — but the MV3
+ * service-worker lifecycle on Safari 26 is broken and the worker never loads
+ * (confirmed empirically: "not loaded" shown in Develop → Web Extension Background
+ * Content, dispatchMessage silently succeeds yet the SW never receives it).
+ *
+ * `scripts` causes Safari to run `background.js` as a **persistent background
+ * page** (the MV2 model), which works reliably. Chrome ignores `scripts` in MV3
+ * and requires `service_worker`, so this manifest is Safari-only — that is fine
+ * because this project targets Safari exclusively.
+ *
+ * Track Apple bugs FB20518740 / FB20897011. When those are resolved and a fixed
+ * Safari ships, switch back to `service_worker` (or add it alongside `scripts`
+ * and test which key Safari honours first).
  */
 
 /** Minimal Manifest V3 shape we emit. Extend as new fields are needed. */
@@ -69,36 +88,28 @@ export interface ManifestAction {
     default_icon:   ManifestIcons
     /**
      * Popup HTML shown when the user clicks the toolbar button. Providing a
-     * popup is the canonical Safari workaround for the MV3 service-worker
-     * chicken-and-egg: Safari won't run the SW until an event fires, but the
-     * SW must run to register its listeners. Loading the popup creates the
-     * extension's web context, which forces Safari to start the background
-     * service worker so bridge.connect() and the IPC mailbox are wired up.
+     * popup gives the user visible feedback and ensures the background page is
+     * already running before any tool request arrives (persistent background
+     * pages start on extension load, not lazily, so this is belt-and-suspenders
+     * rather than a required workaround — unlike with MV3 service workers).
      */
     default_popup?: string
 }
 
 export interface ManifestBackground {
-    service_worker: string
     /**
-     * `scripts` is the Safari-preferred key for the background script.
-     * Per MDN, Safari uses `scripts` when both keys are present unless
-     * `preferred_environment` says otherwise. Declaring both lets the same
-     * `background.js` artifact run in Safari (classic-script mode via
-     * `scripts`) and Chrome (service-worker mode via `service_worker`).
+     * `scripts` runs `background.js` as a persistent background page —
+     * the MV2-style model. We use this exclusively because Safari 26's
+     * MV3 service-worker lifecycle is broken (FB20518740 / FB20897011):
+     * Safari 26 honours `service_worker` over `scripts` when both are
+     * present, but the service worker never starts. Emitting only `scripts`
+     * forces Safari into the persistent-page model, which works reliably.
      *
-     * This is the documented workaround for Apple bug FB20518740 /
-     * FB20897011 — Safari 26 does not reliably start the service worker
-     * when only `service_worker` is declared.
+     * `background.js` must be a classic non-module script (no ESM syntax,
+     * no top-level `await`). The build (`tools/build-extension.ts`) emits
+     * it in IIFE format to satisfy this constraint.
      */
-    scripts?:       readonly string[]
-    /**
-     * `type: 'module'` enables top-level await in Chrome's service-worker
-     * mode. We deliberately OMIT it from the emitted manifest because
-     * `background.js` must also run as a classic script (Safari `scripts`
-     * mode), and classic scripts do not support top-level await.
-     */
-    type?:          'module'
+    scripts: readonly string[]
 }
 
 export interface ManifestContentScript {
@@ -158,15 +169,14 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             'Bridges Safari to the Claude Code MCP-style tool dispatcher, '
             + 'mirroring the upstream Claude in Chrome connector surface.',
         version,
-        icons:            iconSet,
-        background:       {
-            service_worker: 'background.js',
-            scripts:        ['background.js'],
-            // type: 'module' intentionally omitted — background.js must be
-            // valid as a classic script (Safari `scripts` mode) AND as a
-            // service worker (Chrome `service_worker` mode). Top-level await
-            // is illegal in classic scripts, so we cannot emit `type: 'module'`
-            // while also declaring `scripts`. See ManifestBackground for detail.
+        icons:      iconSet,
+        background: {
+            // `scripts` only — no `service_worker`. See file-level comment and
+            // ManifestBackground for the full rationale (Safari 26 bug
+            // FB20518740 / FB20897011). `background.js` is built as a classic
+            // IIFE (no ESM, no top-level await) to be compatible with the
+            // persistent-background-page model Safari uses for `scripts`.
+            scripts: ['background.js'],
         },
         // `action` is the Manifest V3 toolbar-button declaration.
         // We map every size to the same PNG set as the top-level
@@ -175,11 +185,10 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         // rendering; the larger sizes future-proof against pinned-
         // tab / popup / high-DPI changes.
         //
-        // `default_popup` is the Safari workaround for the MV3 service-worker
-        // chicken-and-egg: the SW must run to register its listeners, but
-        // Safari won't run the SW until an event fires. When the user clicks
-        // the toolbar icon, Safari is required to load the popup, which creates
-        // the extension's web context and forces the service worker to start.
+        // `default_popup` provides the user with visible feedback when clicking
+        // the toolbar icon and shows extension status. With persistent background
+        // pages (`scripts` mode) the background starts on extension load, so
+        // this is belt-and-suspenders rather than a required activation trick.
         action: {
             default_icon:  iconSet,
             default_popup: 'popup.html',

@@ -4,7 +4,7 @@
  * into the Safari Web Extension layout under `app/Extension/Resources/`.
  *
  * Three entry points:
- *   - `src/extension/background/index.ts`      → `background.js` (V3 service worker, ESM)
+ *   - `src/extension/background/index.ts`      → `background.js` (persistent background page, IIFE)
  *   - `src/extension/content/index.ts`         → `content.js`    (content script, ESM)
  *   - `src/extension/shims/page-world/index.ts` → `page-world.js` (page-main-world IIFE)
  *
@@ -22,11 +22,13 @@
  *    load and another moving piece in the manifest; bundling keeps the runtime
  *    surface flat. The cost (a few extra KB per bundle) is negligible.
  *
- * 2. **ESM is used for both background and content.** Safari 16+ supports ESM
- *    service workers (`background.type = "module"` is set in `manifest.ts`).
- *    Content scripts also run as ESM at `document_start` on Safari. The
- *    page-world bundle is emitted as IIFE so it can be inlined inside a
- *    `<script>textContent</script>` tag without any module import bookkeeping.
+ * 2. **`background.js` is IIFE; `content.js` is ESM.** The manifest uses
+ *    `background.scripts` (persistent background page) rather than
+ *    `background.service_worker`, because Safari 26's MV3 SW is broken
+ *    (FB20518740 / FB20897011). Classic background-page scripts cannot be ESM
+ *    modules, so `background.js` is emitted as IIFE. Content scripts run as
+ *    ESM on Safari 16+, so `content.js` stays ESM. The page-world bundle is
+ *    also IIFE so it can be inlined inside a `<script>textContent</script>` tag.
  *
  * 3. **`__PAGE_WORLD_BUNDLE__` substitution.** P5 designed the shims module
  *    to read a build-time global containing the bundled page-world source as a
@@ -98,12 +100,11 @@ const ASSETS_DIR = path.resolve(SRC_EXT, 'assets');
 /**
  * Write a polyfill wrapper for a given entry point.
  *
- * The manifest declares both `service_worker` (Chrome) and `scripts` (Safari).
- * Safari runs `scripts` as a classic script, NOT a module, so top-level `await`
- * is illegal in the output. We use a static `import` statement for the polyfill,
- * which Bun bundles into a synchronous CJS-interop call with no `await` or
- * `Promise` in the emitted output. The same constraint applies to content.js
- * (Safari content scripts also reject top-level await).
+ * The manifest uses `background.scripts` (persistent background page). Safari
+ * runs this as a classic non-module script, so top-level `await` is illegal in
+ * `background.js`. We use a static `import` statement for the polyfill, which
+ * Bun inlines into a synchronous CJS-interop call with no `await` or `Promise`
+ * in the emitted IIFE output. Content scripts also follow the same constraint.
  */
 async function writePolyfillWrapper(realEntry: string, wrapperPath: string): Promise<void> {
     const importPath = JSON.stringify(realEntry);
@@ -223,15 +224,17 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     await mkdir(wrapperDir, { recursive: true });
 
     // ── 2. background.js ────────────────────────────────────────────────────
-    // ESM, with `webextension-polyfill` injected ahead of the real entry. The
-    // polyfill installs `globalThis.browser`, which the bridge bootstrap reads
-    // at startup. No __PAGE_WORLD_BUNDLE__ needed in the background.
+    // IIFE format: the manifest declares `background.scripts`, so Safari runs
+    // this as a classic (non-module) persistent background page. Classic scripts
+    // cannot be ESM, hence IIFE rather than ESM. `webextension-polyfill` is
+    // injected ahead of the real entry; it installs `globalThis.browser`, which
+    // the bridge bootstrap reads at startup. No __PAGE_WORLD_BUNDLE__ needed.
     const bgWrapper = path.resolve(wrapperDir, 'background.bundle-entry.ts');
     await writePolyfillWrapper(BACKGROUND_ENTRY_REAL, bgWrapper);
     const background = await bundleOne({
         entrypoint: bgWrapper,
         outFile:    'background.js',
-        format:     'esm',
+        format:     'iife',
     });
 
     // ── 3. content.js ───────────────────────────────────────────────────────

@@ -41,7 +41,7 @@ interface ManifestShape {
     version:                  string
     icons:                    ManifestIconMap
     action:                   { default_icon: ManifestIconMap }
-    background:               { service_worker: string, scripts?: readonly string[], type?: string }
+    background:               { scripts: readonly string[], service_worker?: string }
     content_scripts:          readonly { js: readonly string[] }[]
     web_accessible_resources: readonly { resources: readonly string[] }[]
 }
@@ -109,7 +109,9 @@ describe('build pipeline smoke', () => {
         const parsed = JSON.parse(text) as ManifestShape;
         expect(parsed.manifest_version).toBe(3);
         expect(typeof parsed.version).toBe('string');
-        expect(parsed.background.service_worker).toBe('background.js');
+        // background.scripts (persistent page) — no service_worker: see manifest.ts file comment
+        expect(parsed.background.scripts).toContain('background.js');
+        expect(parsed.background.service_worker).toBeUndefined();
         expect(parsed.content_scripts[0]?.js).toContain('content.js');
         expect(parsed.web_accessible_resources[0]?.resources).toContain('page-world.js');
     });
