@@ -110,7 +110,6 @@ struct ClaudeSafariConnectorApp {
             // Non-fatal: tools/list can still work.
         }
 
-        let launcher = BrowserLauncher(mailbox: mailbox)
         // Wire the native bridges. CGEventBridge synthesizes mouse/keyboard
         // events for the `computer` tool's click / drag / type / key
         // actions; AppleScriptBridge resizes the front Safari window for
@@ -128,7 +127,6 @@ struct ClaudeSafariConnectorApp {
         let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
-            launcher: launcher,
             inputBridge: inputBridge,
             windowBridge: windowBridge
         )

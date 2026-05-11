@@ -110,11 +110,9 @@ final class ToolDispatcherTests: XCTestCase {
         let socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ClaudeSafariConnectorTests-\(UUID().uuidString).sock")
         let mailbox = IPCMailbox(socketURL: socketURL)
-        let launcher = BrowserLauncher(mailbox: mailbox)
         return ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
-            launcher: launcher,
             inputBridge: input,
             windowBridge: window
         )

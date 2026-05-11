@@ -1,6 +1,8 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import os.log
+import SafariServices
 
 /// Synthesizes raw mouse and keyboard input. The dispatcher routes
 /// `computer.{left_click,right_click,double_click,triple_click,
@@ -34,17 +36,16 @@ protocol WindowControlBridge: AnyObject {
 
 /// Routes MCP `tools/call` invocations to either:
 ///   - a native bridge (P11 — CGEvent / AppleScript / etc.), or
-///   - the Safari extension via the IPC mailbox (the common case).
-///
-/// On a fresh subprocess where the user hasn't opened Safari yet the
-/// mailbox will be disconnected. The dispatcher transparently asks
-/// `BrowserLauncher` to open Safari and waits up to 5 s before failing with
-/// `browser_unavailable`.
-final class ToolDispatcher {
+///   - the Safari extension via `SFSafariApplication.dispatchMessage` (the
+///     common case). dispatchMessage pushes the tool_request directly to
+///     the extension's background-script JS, bypassing the .appex
+///     `MailboxClient` round-trip. Safari is launched automatically by the
+///     API if not already running; a one-shot NSWorkspace fallback handles
+///     the case where dispatchMessage itself reports a launch failure.
+final class ToolDispatcher: @unchecked Sendable {
 
     private let mailbox: IPCMailbox
     private let registry: ToolRegistry
-    private let launcher: BrowserLauncher
     private let inputBridge: InputEventBridge?
     private let windowBridge: WindowControlBridge?
     private let requestTimeout: TimeInterval
@@ -60,14 +61,12 @@ final class ToolDispatcher {
     init(
         mailbox: IPCMailbox,
         registry: ToolRegistry,
-        launcher: BrowserLauncher,
         inputBridge: InputEventBridge? = nil,
         windowBridge: WindowControlBridge? = nil,
         requestTimeout: TimeInterval = 30.0
     ) {
         self.mailbox = mailbox
         self.registry = registry
-        self.launcher = launcher
         self.inputBridge = inputBridge
         self.windowBridge = windowBridge
         self.requestTimeout = requestTimeout
@@ -122,30 +121,56 @@ final class ToolDispatcher {
             return nativeResult
         }
 
-        // Default path: send through the IPC mailbox to the .appex.
-        if !mailbox.isConnected {
-            do {
-                try await launcher.openSafariAndWait(timeout: 5.0)
-            } catch {
-                throw DispatchError.browserUnavailable(
-                    "Safari is not connected and could not be launched: \(error)"
-                )
-            }
-        }
-
+        // Default path: push the tool_request to the Safari extension's
+        // background JS via SFSafariApplication.dispatchMessage.
+        // The API launches Safari if it isn't already running.
         let id = UUID().uuidString
         let request = ToolRequest(id: id, tool: name, params: params)
 
-        // Register the response waiter *before* sending — eliminates the
-        // race where a fast response arrives before we'd registered.
+        // Encode the envelope as a JSON-compatible [String: Any] dict.
+        // dispatchMessage's userInfo must be JSON-serialisable (Foundation
+        // objects only). We go through JSONEncoder → JSONSerialization so
+        // the encoding is always consistent with how the .appex currently
+        // encodes ToolResponse envelopes (see SafariWebExtensionHandler).
+        let userInfo: [String: Any]
+        do {
+            userInfo = try Self.encodeEnvelopeAsUserInfo(.toolRequest(request))
+        } catch {
+            throw DispatchError.internalError("Envelope encode failed: \(error)")
+        }
+
+        // Register the response waiter *before* dispatching — eliminates
+        // the race where a very fast response arrives before we'd registered.
         async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
 
-        do {
-            try mailbox.send(.toolRequest(request))
-        } catch {
-            // Cancel the pending await by waiting on it (it'll throw too).
-            _ = try? await response
-            throw DispatchError.browserUnavailable("Mailbox send failed: \(error)")
+        // Dispatch to the extension JS. completionHandler runs on an
+        // arbitrary thread; errors are surfaced as DispatchError so the
+        // MCP layer sees a stable wire-level code.
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            SFSafariApplication.dispatchMessage(
+                withName: "tool_request",
+                toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                userInfo: userInfo
+            ) { [weak self] error in
+                guard let self else {
+                    cont.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+                    return
+                }
+                if let error {
+                    // dispatchMessage failed — extension not installed/enabled
+                    // or Safari could not be launched. Try a one-shot NSWorkspace
+                    // launch and retry dispatchMessage ONCE.
+                    self.logger.warning(
+                        "dispatchMessage failed: \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
+                    )
+                    self.launchSafariAndRetryDispatch(
+                        userInfo: userInfo,
+                        continuation: cont
+                    )
+                } else {
+                    cont.resume()
+                }
+            }
         }
 
         let resp: ToolResponse
@@ -165,6 +190,79 @@ final class ToolDispatcher {
             throw DispatchError.toolError(err.code, err.message, err.data)
         } else {
             throw DispatchError.internalError("Malformed tool response")
+        }
+    }
+
+    // MARK: - dispatchMessage helpers
+
+    /// Encode an `Envelope` as the `[String: Any]` dict that
+    /// `SFSafariApplication.dispatchMessage(userInfo:)` requires. Mirrors
+    /// `SafariWebExtensionHandler.encodeToolResponseAsAny`: JSON-encode
+    /// then re-deserialise through JSONSerialization so we get a pure
+    /// Foundation tree (no Swift-only types).
+    static func encodeEnvelopeAsUserInfo(_ envelope: Envelope) throws -> [String: Any] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(envelope)
+        guard let dict = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            throw NSError(
+                domain: "com.rungie.claude-in-safari",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Envelope did not serialise to a JSON object"]
+            )
+        }
+        return dict
+    }
+
+    /// One-shot Safari launch + retry of `dispatchMessage`. Called when
+    /// the first `dispatchMessage` attempt returns an error (typically
+    /// because Safari was not running). We open Safari via NSWorkspace
+    /// then retry dispatchMessage once. If the retry also fails we surface
+    /// `browserUnavailable` to the caller — we do NOT loop.
+    private func launchSafariAndRetryDispatch(
+        userInfo: [String: Any],
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+
+        NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
+            guard let self else {
+                continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+                return
+            }
+            if let launchError {
+                self.logger.error(
+                    "Safari launch fallback failed: \(String(describing: launchError), privacy: .public)"
+                )
+                continuation.resume(throwing: DispatchError.browserUnavailable(
+                    "Safari is not running and could not be launched: \(launchError.localizedDescription)"
+                ))
+                return
+            }
+            // Retry dispatchMessage once. If this also fails, surface the error.
+            SFSafariApplication.dispatchMessage(
+                withName: "tool_request",
+                toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                userInfo: userInfo
+            ) { [weak self] retryError in
+                guard let self else {
+                    continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+                    return
+                }
+                if let retryError {
+                    self.logger.error(
+                        "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
+                    )
+                    continuation.resume(throwing: DispatchError.browserUnavailable(
+                        "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
+                    ))
+                } else {
+                    continuation.resume()
+                }
+            }
         }
     }
 
