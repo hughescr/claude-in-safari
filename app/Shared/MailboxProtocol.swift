@@ -411,7 +411,14 @@ public enum MailboxFraming {
             throw FramingError.lengthExceedsLimit(length: length)
         }
         guard buffer.count >= prefixSize + length else { return nil }
-        let body = buffer.subdata(in: prefixSize ..< (prefixSize + length))
+        let bodyStart = buffer.startIndex + prefixSize
+        let bodyEnd   = bodyStart + length
+        guard bodyEnd <= buffer.endIndex else {
+            // count-based guard above passed, so this should be unreachable in
+            // correct callers; treat as truncated frame rather than trapping.
+            return nil
+        }
+        let body = buffer.subdata(in: bodyStart ..< bodyEnd)
         do {
             let env = try JSONDecoder().decode(Envelope.self, from: body)
             return (env, prefixSize + length)

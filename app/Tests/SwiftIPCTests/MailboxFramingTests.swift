@@ -121,4 +121,61 @@ final class MailboxFramingTests: XCTestCase {
         XCTAssertEqual(req.v, 1)
         XCTAssertEqual(req.id, "r1")
     }
+
+    /// Regression test for the startIndex-relative index bug:
+    ///
+    /// `Data.removeFirst(_:)` advances `startIndex` without compacting backing
+    /// storage. The original `decodeOne` used the literal index `prefixSize`
+    /// (== 4) as the low bound for `subdata(in:)`, which is valid only when
+    /// `startIndex == 0`. After the first frame is consumed via `removeFirst`,
+    /// `startIndex > 0` and the literal-4 index falls outside the slice's valid
+    /// range, causing an `EXC_BREAKPOINT (SIGTRAP)` in Foundation's bounds
+    /// check (`Data._Representation.subscript.getter`).
+    ///
+    /// This test builds a single `Data` containing two concatenated valid
+    /// frames — WITHOUT resetting `startIndex` between them — to ensure the
+    /// pre-fix code path is exercised.
+    func testDecodeAfterRemoveFirstDoesNotTrap() throws {
+        // Frame 1: hello envelope.
+        let body1 = Data(#"{"v":1,"id":"h1","kind":"hello","extensionVersion":"1.0.0","userAgent":"Safari/26.0"}"#.utf8)
+        var frame1 = Data()
+        var len1 = UInt32(body1.count).bigEndian
+        withUnsafeBytes(of: &len1) { frame1.append(contentsOf: $0) }
+        frame1.append(body1)
+
+        // Frame 2: tool_request envelope.
+        let body2 = Data(#"{"v":1,"id":"r2","kind":"tool_request","tool":"navigate","params":{"url":"https://example.com"}}"#.utf8)
+        var frame2 = Data()
+        var len2 = UInt32(body2.count).bigEndian
+        withUnsafeBytes(of: &len2) { frame2.append(contentsOf: $0) }
+        frame2.append(body2)
+
+        // Build a single buffer with both frames appended — do NOT reconstruct
+        // via Data(buf) between appends, as that would reset startIndex and
+        // mask the bug.
+        var buffer = Data()
+        buffer.append(frame1)
+        buffer.append(frame2)
+
+        // Decode frame 1.
+        let (env1, consumed1) = try XCTUnwrap(try MailboxFraming.decodeOne(from: buffer))
+        guard case .hello(let hello) = env1 else {
+            XCTFail("expected hello, got \(env1)")
+            return
+        }
+        XCTAssertEqual(hello.id, "h1")
+
+        // Advance startIndex exactly as IPCMailbox.drainFrames / MailboxClient.drainFrames do.
+        // After this call, buffer.startIndex > 0 — the pre-fix code would trap here.
+        buffer.removeFirst(consumed1)
+
+        // Decode frame 2 — must not trap.
+        let (env2, consumed2) = try XCTUnwrap(try MailboxFraming.decodeOne(from: buffer))
+        guard case .toolRequest(let req) = env2 else {
+            XCTFail("expected toolRequest, got \(env2)")
+            return
+        }
+        XCTAssertEqual(req.id, "r2")
+        XCTAssertEqual(consumed2, frame2.count)
+    }
 }
