@@ -120,6 +120,24 @@ targets:
         # Xcode's manual-signing config path requires a provisioning
         # profile even for Developer ID, which is unnecessary friction —
         # post-build re-signing avoids that entirely.
+      # configs.Debug: disable code-signing on the host .app so that the
+      # unsigned ConnectorTests.xctest bundle (CODE_SIGNING_ALLOWED: NO
+      # below) can be injected into the test host process. macOS enforces
+      # that the mapping process and mapped file share the same Team ID; if
+      # the host is signed with team GVYZ6YPF25 and the test bundle is
+      # ad-hoc ("-") or unsigned, dlopen fails with "different Team IDs".
+      # Disabling signing on the Debug host resolves the mismatch without
+      # touching the Release/archive path used by build-and-install.sh.
+      # Note: xcodegen requires the `configs:` key for per-configuration
+      # overrides within a target's settings block; a bare config name key
+      # (e.g. `Debug:`) is silently ignored by the generator.
+      configs:
+        Debug:
+          CODE_SIGN_IDENTITY: "-"
+          CODE_SIGNING_REQUIRED: NO
+          CODE_SIGNING_ALLOWED: NO
+          CODE_SIGN_STYLE: Manual
+          DEVELOPMENT_TEAM: ""
     postBuildScripts:
       # Runs after Process Info.plist + Copy Bundle Resources, before
       # Code Sign — so the signature covers the git-tag version.
