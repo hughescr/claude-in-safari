@@ -39,10 +39,6 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     /// or `disconnected` if the .app has gone away.
     private var client: MailboxClient?
 
-    /// How long we wait for a tool response before surfacing a
-    /// `mailbox_timeout` error to the JS side.
-    private static let responseTimeoutSeconds: TimeInterval = 30.0
-
     override init() {
         super.init()
         // Try to build the client eagerly so we surface entitlement
@@ -101,14 +97,11 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             return
         }
 
-        // 3) Forward to the mailbox and await the matching response.
-        //    Anything other than a tool_request goes through unchanged
-        //    (hello/heartbeat are fire-and-forget on the JS side; we
-        //    just acknowledge with an empty response).
-        Task { [weak self] in
-            guard let self else { return }
-            await self.handle(envelope: envelope, envelopeId: envelopeId, context: context)
-        }
+        // 3) Forward to the mailbox and acknowledge. All JS-originated
+        //    envelopes (hello, heartbeat, tool_response) are forwarded
+        //    unchanged. Tool requests now arrive from the host via
+        //    SFSafariApplication.dispatchMessage and never reach here.
+        handle(envelope: envelope, envelopeId: envelopeId, context: context)
     }
 
     // MARK: - Per-request handling
@@ -117,7 +110,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         envelope: Envelope,
         envelopeId: String,
         context: NSExtensionContext
-    ) async {
+    ) {
         guard let client = client else {
             complete(
                 context: context,
@@ -150,92 +143,30 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             }
         }
 
-        // For non-`tool_request` envelopes we don't await a response,
-        // so just send and ack. (`hello`/`heartbeat` are fire-and-forget
-        // on the JS side; the native handler is not expected to echo
-        // lifecycle messages.)
-        guard case .toolRequest(let req) = envelope else {
-            do {
-                try client.send(envelope)
-            } catch {
-                logger.error(
-                    "Mailbox send failed: \(String(describing: error), privacy: .public)"
-                )
-                complete(
-                    context: context,
-                    response: makeProtocolErrorResponse(
-                        id: envelopeId,
-                        code: .browserUnavailable,
-                        message: "Failed to send to mailbox: \(error.localizedDescription)"
-                    )
-                )
-                return
-            }
-            complete(context: context, response: makeAck(id: envelopeId))
-            return
-        }
-
-        // Register the response waiter *before* sending — eliminates the
-        // race where a fast response arrives before we'd registered (the
-        // mailbox would then drop the response because no continuation
-        // is waiting for `req.id`). Mirrors `ToolDispatcher.call`.
-        async let responseTask: ToolResponse = client.awaitResponse(
-            id: req.id,
-            timeout: Self.responseTimeoutSeconds
-        )
-
+        // Forward the envelope to the host mailbox and acknowledge.
+        // After Phase 1, the JS service worker no longer sends tool_request
+        // envelopes to native — those arrive from the host via
+        // SFSafariApplication.dispatchMessage and are dispatched within JS.
+        // Envelopes arriving here are `hello`, `heartbeat`, and
+        // `tool_response`; all are forwarded unchanged and acknowledged
+        // with a null-result ok response so the JS port promise resolves.
         do {
             try client.send(envelope)
         } catch {
             logger.error(
                 "Mailbox send failed: \(String(describing: error), privacy: .public)"
             )
-            // Drain the pending await so we don't leak a continuation;
-            // it will throw `disconnected` once the client tears down.
-            _ = try? await responseTask
             complete(
                 context: context,
                 response: makeProtocolErrorResponse(
-                    id: req.id,
+                    id: envelopeId,
                     code: .browserUnavailable,
                     message: "Failed to send to mailbox: \(error.localizedDescription)"
                 )
             )
             return
         }
-
-        // Wait for the matching tool_response.
-        do {
-            let response = try await responseTask
-            complete(context: context, response: response)
-        } catch MailboxClientError.timeout {
-            complete(
-                context: context,
-                response: makeProtocolErrorResponse(
-                    id: req.id,
-                    code: .mailboxTimeout,
-                    message: "Mailbox did not produce a response within \(Int(Self.responseTimeoutSeconds))s."
-                )
-            )
-        } catch MailboxClientError.disconnected {
-            complete(
-                context: context,
-                response: makeProtocolErrorResponse(
-                    id: req.id,
-                    code: .browserUnavailable,
-                    message: "Mailbox disconnected while awaiting response."
-                )
-            )
-        } catch {
-            complete(
-                context: context,
-                response: makeProtocolErrorResponse(
-                    id: req.id,
-                    code: .internalError,
-                    message: "Mailbox await failed: \(error.localizedDescription)"
-                )
-            )
-        }
+        complete(context: context, response: makeAck(id: envelopeId))
     }
 
     // MARK: - Response plumbing
