@@ -31,10 +31,20 @@
  * (confirmed empirically: "not loaded" shown in Develop → Web Extension Background
  * Content, dispatchMessage silently succeeds yet the SW never receives it).
  *
- * `scripts` causes Safari to run `background.js` as a **persistent background
- * page** (the MV2 model), which works reliably. Chrome ignores `scripts` in MV3
- * and requires `service_worker`, so this manifest is Safari-only — that is fine
- * because this project targets Safari exclusively.
+ * `scripts` causes Safari to run `background.js` as a background page
+ * (the MV2 model). We emit `persistent: false` explicitly because the bg page
+ * must be non-persistent: per Apple's guidance, a bg page is woken by events it
+ * has registered top-level listeners for, and idle-unloading is expected and
+ * desirable. Fixing the message-dispatch wiring (not fighting the lifecycle) is
+ * the correct approach.
+ *
+ * The bg page registers a top-level `runtime.onMessage` listener so that Safari
+ * can wake it when a `dispatchMessage` tool_request arrives from the host app.
+ * See `src/extension/background/index.ts` for the listener wiring.
+ *
+ * Chrome ignores `scripts` in MV3 and requires `service_worker`, so this
+ * manifest is Safari-only — that is fine because this project targets Safari
+ * exclusively.
  *
  * Track Apple bugs FB20518740 / FB20897011. When those are resolved and a fixed
  * Safari ships, switch back to `service_worker` (or add it alongside `scripts`
@@ -98,18 +108,29 @@ export interface ManifestAction {
 
 export interface ManifestBackground {
     /**
-     * `scripts` runs `background.js` as a persistent background page —
-     * the MV2-style model. We use this exclusively because Safari 26's
-     * MV3 service-worker lifecycle is broken (FB20518740 / FB20897011):
-     * Safari 26 honours `service_worker` over `scripts` when both are
-     * present, but the service worker never starts. Emitting only `scripts`
-     * forces Safari into the persistent-page model, which works reliably.
+     * `scripts` runs `background.js` as a background page — the MV2-style
+     * model. We use this exclusively because Safari 26's MV3 service-worker
+     * lifecycle is broken (FB20518740 / FB20897011): Safari 26 honours
+     * `service_worker` over `scripts` when both are present, but the service
+     * worker never starts. Emitting only `scripts` forces Safari into the
+     * background-page model, which loads reliably.
      *
      * `background.js` must be a classic non-module script (no ESM syntax,
      * no top-level `await`). The build (`tools/build-extension.ts`) emits
      * it in IIFE format to satisfy this constraint.
      */
     scripts: readonly string[]
+    /**
+     * `persistent: false` makes the intent explicit: the bg page is
+     * non-persistent and may be unloaded when idle. Per Apple guidance,
+     * the correct fix for idle-unload is to wire top-level event listeners
+     * so Safari wakes the page on demand — not to fight the lifecycle.
+     *
+     * The MV3 spec dropped `persistent` entirely (Chrome errors on it in
+     * MV3). Safari still accepts it alongside `scripts`; we emit `false`
+     * to document intent, not as a behaviour flag.
+     */
+    persistent?: boolean
 }
 
 export interface ManifestContentScript {
@@ -174,9 +195,14 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // `scripts` only — no `service_worker`. See file-level comment and
             // ManifestBackground for the full rationale (Safari 26 bug
             // FB20518740 / FB20897011). `background.js` is built as a classic
-            // IIFE (no ESM, no top-level await) to be compatible with the
-            // persistent-background-page model Safari uses for `scripts`.
-            scripts: ['background.js'],
+            // IIFE (no ESM, no top-level await).
+            //
+            // `persistent: false` is explicit: the bg page is non-persistent
+            // and can be unloaded when idle. Per Apple guidance, the correct
+            // fix is top-level event listeners so Safari wakes the page on
+            // demand (see `src/extension/background/index.ts`).
+            scripts:    ['background.js'],
+            persistent: false,
         },
         // `action` is the Manifest V3 toolbar-button declaration.
         // We map every size to the same PNG set as the top-level

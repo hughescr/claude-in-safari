@@ -18853,7 +18853,6 @@
   }
 
   // src/extension/background/index.ts
-  var bridge = setupBridge();
   function resolveBrowserApi() {
     const root = globalThis;
     const candidate = root.browser ?? root.chrome;
@@ -18873,6 +18872,40 @@
   };
   var browserApi = resolveBrowserApi();
   var registry2 = browserApi === undefined ? undefined : buildProductionRegistry({ browser: browserApi, refMap, drainSource });
+  function resolveSendNativeMessage() {
+    const root = globalThis;
+    return root.browser?.runtime?.sendNativeMessage ?? root.chrome?.runtime?.sendNativeMessage;
+  }
+  function makeSendNativeMessageSendFn(hostName) {
+    const sendNativeMessage = resolveSendNativeMessage();
+    if (sendNativeMessage === undefined) {
+      return;
+    }
+    return (env) => {
+      sendNativeMessage(hostName, env, (_response) => {});
+    };
+  }
+  var onMessageHost = globalThis;
+  var onMessage = onMessageHost.browser?.runtime?.onMessage ?? onMessageHost.chrome?.runtime?.onMessage;
+  if (onMessage !== undefined) {
+    onMessage.addListener((message, _sender) => {
+      let env;
+      try {
+        env = parseEnvelope(message);
+      } catch {
+        return;
+      }
+      if (env.kind !== "tool_request") {
+        return;
+      }
+      const sendFn = makeSendNativeMessageSendFn(config2.nativeMessagingHostName);
+      if (sendFn !== undefined && registry2 !== undefined) {
+        dispatch(env, sendFn, { registry: registry2 });
+      }
+    });
+    attachShimListener(buffers, onMessage);
+  }
+  var bridge = setupBridge();
   bridge.onMessage((env) => {
     dispatch(env, (response) => {
       bridge.postMessage(response);
@@ -18880,11 +18913,6 @@
   });
   bridge.onStatus(() => {});
   bridge.connect();
-  var onMessageHost = globalThis;
-  var onMessage = onMessageHost.browser?.runtime?.onMessage ?? onMessageHost.chrome?.runtime?.onMessage;
-  if (onMessage !== undefined) {
-    attachShimListener(buffers, onMessage);
-  }
   wireTabLifecycleListeners({
     refMap,
     buffers,
