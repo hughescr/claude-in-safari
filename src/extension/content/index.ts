@@ -40,12 +40,14 @@ interface ContentToolResponse {
 }
 
 interface RuntimeMessageBus {
-    onMessage: {
-        addListener(callback: (
-            message: unknown,
-            sender: unknown,
-            sendResponse: (response: unknown) => void
-        ) => boolean | void): void
+    runtime: {
+        onMessage: {
+            addListener(callback: (
+                message: unknown,
+                sender: unknown,
+                sendResponse: (response: unknown) => void
+            ) => boolean | void): void
+        }
     }
 }
 
@@ -56,7 +58,7 @@ const browserApi = (globalThis as { browser?: RuntimeMessageBus, chrome?: Runtim
     ?? (globalThis as { browser?: RuntimeMessageBus, chrome?: RuntimeMessageBus }).chrome;
 
 if(browserApi !== undefined) {
-    browserApi.onMessage.addListener((message, _sender, sendResponse) => {
+    browserApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // Stub: respond with `not_supported` until the content-script side
         // gains a dispatcher analogous to background/dispatch.ts.
         const response: ContentToolResponse = {

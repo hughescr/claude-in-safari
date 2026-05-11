@@ -122,6 +122,30 @@ suites run separately via `cd app && xcodebuild test …`.
 See [`README.md`](README.md) — "Install (developer)" and "Develop"
 sections.
 
+### Canonical install (notarized — no toggle needed)
+
+```bash
+app/scripts/build-and-install.sh
+```
+
+Builds the Release configuration, signs with `Developer ID Application`,
+notarizes, staples, installs to `/Applications`, and refreshes
+LaunchServices. Safari loads the extension **without** the
+"Develop → Allow Unsigned Extensions" toggle. Takes 1–5 minutes due
+to the notary round-trip. See `docs/MANUAL_SMOKE.md` "Quick install
+(notarized)" for the step-by-step breakdown.
+
+### Debug / inner-loop builds
+
+Command-line `xcodebuild` invocations should use
+`-derivedDataPath "${TMPDIR}/claude-safari-build"` (not `./build` or
+any other project-relative path). Note: despite being under `${TMPDIR}`,
+macOS LaunchServices **does** auto-index this location — if the wrong
+extension copy appears in Safari, run `app/scripts/clean-registrations.sh`
+to unregister stragglers. Debug builds also require the
+"Develop → Allow Unsigned Extensions" toggle in Safari (resets on
+every Safari restart).
+
 ## Out of scope for v1
 
 - App Store submission and signing certs (the .app builds and runs

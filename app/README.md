@@ -146,11 +146,63 @@ do not need to be edited.
 ## Code signing
 
 `project.yml` sets `DEVELOPMENT_TEAM: GVYZ6YPF25` (the maintainer's Apple
-Developer team) and `CODE_SIGN_STYLE: Automatic`. When you open the
-project in Xcode with that team's Mac Developer cert in your keychain,
-Xcode signs the .app **and** the embedded .appex on every build, and
-Safari loads the extension out of the box — no developer-mode toggles
-required.
+Developer team) and a **dual signing strategy**:
+
+| Configuration | Cert | Toggle needed? | Install path |
+| --- | --- | --- | --- |
+| **Debug** | `Apple Development` (Automatic signing) | Yes — "Allow Unsigned Extensions" | Inner-loop dev only |
+| **Release** | `Developer ID Application` (Manual signing) | **No** | `app/scripts/build-and-install.sh` |
+
+### Debug builds (inner-loop development)
+
+Debug builds use Automatic signing and produce an `Apple Development`
+certificate. `spctl -a -vv` rejects these as "origin=Apple
+Development: …" — Safari treats them as untrusted regardless of
+paid-team status and requires the toggle:
+
+1. Safari → **Settings → Advanced → Show Develop menu**.
+2. **Develop → Allow Unsigned Extensions** (Safari resets this every
+   restart, so re-enable after each Safari launch).
+
+### Release builds (Developer ID, notarized — no toggle)
+
+The canonical Release install is:
+
+```bash
+app/scripts/build-and-install.sh
+```
+
+The script builds the Release configuration, verifies the Developer ID
+signature, notarizes via `xcrun notarytool` (keychain profile
+`claude-safari-notary`), staples the ticket, and installs to
+`/Applications`. After it completes, Safari loads the embedded
+extension **without** the "Allow Unsigned Extensions" toggle.
+
+See `docs/MANUAL_SMOKE.md` "Quick install (notarized)" for details.
+
+### Notarization setup (one-time prerequisites)
+
+1. **Developer ID Application cert** — in Xcode: Settings → Accounts →
+   select your Apple ID → Manage Certificates → `+` → Developer ID
+   Application.
+
+2. **App-specific password** — generate one at
+   [account.apple.com](https://account.apple.com) under
+   Sign-In and Security → App-Specific Passwords.
+
+3. **Store notary credentials** in the keychain (substitute your own
+   `<email>` for forks — the team ID `GVYZ6YPF25` is the maintainer's):
+
+   ```bash
+   xcrun notarytool store-credentials claude-safari-notary \
+     --apple-id <email> \
+     --team-id GVYZ6YPF25 \
+     --password <app-specific-password>
+   ```
+
+   The profile name `claude-safari-notary` is what `build-and-install.sh`
+   references. Run this command once; credentials are stored securely in
+   the login keychain and persist across reboots.
 
 ### Headless / CI builds
 
@@ -182,22 +234,16 @@ If you're forking and don't have access to the maintainer's team:
    (a paid Apple Developer account is recommended).
 2. Update bundle IDs (see "Bundle IDs" above) so they match a
    namespace your team owns.
-3. Re-run `xcodegen generate`, then build.
+3. Update the `CODE_SIGN_IDENTITY` values in `project.yml`'s Release
+   `configs:` blocks to match your own Developer ID Application identity.
+4. Re-run `xcrun notarytool store-credentials claude-safari-notary ...`
+   with your own Apple ID and team ID.
+5. Re-run `xcodegen generate`, then run `app/scripts/build-and-install.sh`.
 
-If you only have a **free personal team** (no paid Developer Program),
-or you build ad-hoc via
-`xcodebuild CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO …`,
-Safari treats the resulting extension as unsigned and won't load it
-unless you toggle:
+Debug / local builds without a Developer ID cert require the
+unsigned-extensions toggle in Safari (see "Debug builds" above).
 
-1. Safari → **Settings → Advanced → Show Develop menu**.
-2. **Develop → Allow Unsigned Extensions** (Safari resets this every
-   restart, so re-enable after each Safari launch).
-
-This is a development-only workaround. Distribution requires proper
-signing.
-
-### Code signing for distribution
+### Code signing for distribution (App Store)
 
 For TestFlight or App Store distribution you need:
 

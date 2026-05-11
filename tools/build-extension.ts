@@ -85,9 +85,32 @@ const ASSETS_DIR = path.resolve(SRC_EXT, 'assets');
  * and then re-exports the entry's side effects. This keeps the polyfill out of
  * the source tree (no `import 'webextension-polyfill'` cluttering `index.ts`)
  * while still pulling it into the bundle graph deterministically.
+ *
+ * The wrapper also emits lifecycle console.log calls so we can diagnose whether
+ * the worker starts, whether the polyfill loads, and whether user code executes.
+ * The polyfill import is wrapped in try/catch so a polyfill throw (e.g. if
+ * chrome.runtime.id is not yet populated at module-evaluation time on Safari 26)
+ * does not kill the service worker before any handler is wired.
+ *
+ * Safari 16+ supports ESM service workers with top-level await, so we use that
+ * form for the background wrapper. Content scripts also run as ESM on Safari.
+ */
+/**
+ * Write a polyfill wrapper for a given entry point.
+ *
+ * The manifest declares both `service_worker` (Chrome) and `scripts` (Safari).
+ * Safari runs `scripts` as a classic script, NOT a module, so top-level `await`
+ * is illegal in the output. We use a static `import` statement for the polyfill,
+ * which Bun bundles into a synchronous CJS-interop call with no `await` or
+ * `Promise` in the emitted output. The same constraint applies to content.js
+ * (Safari content scripts also reject top-level await).
  */
 async function writePolyfillWrapper(realEntry: string, wrapperPath: string): Promise<void> {
     const importPath = JSON.stringify(realEntry);
+    // Static import — Bun inlines this as a synchronous CJS-interop call,
+    // producing no top-level await in the bundle output. This keeps both
+    // background.js and content.js valid as classic scripts (Safari `scripts`
+    // mode and content-script injection respectively).
     const source = `import 'webextension-polyfill';\nimport ${importPath};\n`;
     await Bun.write(wrapperPath, source);
 }

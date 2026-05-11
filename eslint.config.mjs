@@ -50,6 +50,10 @@ const eslintConfig = [
             // covered. Keep the .gitkeep so the directory survives `git clean`.
             'app/Extension/Resources/*.js',
             'app/Extension/Resources/*.json',
+            // Static extension assets: plain JS files that ship verbatim into
+            // the extension bundle (e.g. popup.js). They are not TypeScript
+            // sources; linting them produces false positives (no-console, etc.).
+            'src/extension/assets/**/*.js',
             // Xcode build products
             'app/build/',
         ]

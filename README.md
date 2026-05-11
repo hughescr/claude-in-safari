@@ -68,14 +68,14 @@ Safari Web Extension toolbar icon (manifest `icons` /
 checked in and wired up — no extra steps. See
 [`app/README.md`](app/README.md#app-icon) for the layout.
 
-If you build with the maintainer's configured team (`GVYZ6YPF25`,
-or your own team after editing `project.yml` for a fork), Xcode signs
-the .app and the embedded extension automatically and Safari loads
-the extension on first launch with no further setup. If you're
-building ad-hoc, with a free personal team, or otherwise without a
-paid Developer Program cert, see
+Xcode signs the .app and embedded extension automatically using the
+configured team. **All local developer builds — including paid-team
+ones — require the Safari "Allow Unsigned Extensions" toggle** (Develop
+menu → Allow Unsigned Extensions) because automatic signing uses an
+`Apple Development` certificate, which Safari treats as untrusted. The
+toggle resets on each Safari restart. See
 [`app/README.md#code-signing`](app/README.md#code-signing) for the
-"Allow Unsigned Extensions" fallback.
+full explanation and the distribution paths that skip the toggle.
 
 ## Configure Claude
 

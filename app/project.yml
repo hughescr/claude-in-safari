@@ -7,6 +7,10 @@ options:
   createIntermediateGroups: true
   generateEmptyDirectories: true
 
+configs:
+  Debug: debug
+  Release: release
+
 settings:
   base:
     SWIFT_VERSION: "5.9"
@@ -22,6 +26,13 @@ settings:
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: GVYZ6YPF25
     ENABLE_HARDENED_RUNTIME: YES
+    # Apple Silicon only — Intel Macs are out of support. Setting both
+    # ARCHS and EXCLUDED_ARCHS makes the intent unambiguous so no future
+    # config flip accidentally produces a universal binary (which doubles
+    # the .app size and the notarization round-trip).
+    ARCHS: arm64
+    EXCLUDED_ARCHS: x86_64
+    ONLY_ACTIVE_ARCH: NO
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
     MACOSX_DEPLOYMENT_TARGET: "13.0"
     GENERATE_INFOPLIST_FILE: NO
@@ -102,6 +113,13 @@ targets:
         # directories, or (b) we precompute the version at xcodegen
         # time, leave this OFF. See `Build Scripts/Set-Bundle-Version.zsh`.
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+        # Both Debug and Release build with Automatic signing (Apple
+        # Development cert). The Release post-build re-sign with
+        # `Developer ID Application` is performed by
+        # `app/scripts/build-and-install.sh` via direct codesign calls;
+        # Xcode's manual-signing config path requires a provisioning
+        # profile even for Developer ID, which is unnecessary friction —
+        # post-build re-signing avoids that entirely.
     postBuildScripts:
       # Runs after Process Info.plist + Copy Bundle Resources, before
       # Code Sign — so the signature covers the git-tag version.
@@ -138,9 +156,34 @@ targets:
           - "Extension.entitlements"
           - "Resources/**"
       - path: Extension/Resources
+        buildPhase: resources
+        optional: true
+        # NOT `type: folder`. A folder reference would copy the whole
+        # `Resources/` directory verbatim into the .appex's
+        # `Contents/Resources/`, producing `Resources/Resources/manifest.json`
+        # — Safari then fails to find the manifest at the path declared
+        # in Info.plist (`SFSafariWebExtensionManifestPath = Resources/manifest.json`)
+        # and silently hides the extension from Settings → Extensions.
+        # Without `type: folder`, XcodeGen walks the directory and adds
+        # each file individually, so they end up flat at
+        # `Contents/Resources/manifest.json` etc.
+        excludes:
+          # Excluded so the icons subdir below can be added as a folder
+          # reference and preserve its structure (manifest.json declares
+          # paths like `icons/icon-16.png`).
+          - "icons"
+      - path: Extension/Resources/icons
         type: folder
         buildPhase: resources
         optional: true
+        # Folder reference here is intentional: Safari's manifest.json
+        # references icons via `icons/<file>.png`, so we need the
+        # `icons/` subdirectory preserved at
+        # `Extension.appex/Contents/Resources/icons/<file>.png`. With a
+        # folder reference, Xcode copies the whole folder by name into
+        # Resources/, giving the right layout. Without it, files would
+        # be flattened to `Resources/<file>.png` and the manifest paths
+        # would 404 (Safari then refuses to load the extension's icons).
       - path: Shared
     settings:
       base:
@@ -152,6 +195,9 @@ targets:
         # Modern build-setting form of the existing app-sandbox
         # entitlement in Extension.entitlements.
         ENABLE_APP_SANDBOX: YES
+        # See ClaudeSafariConnector target above: both configs use
+        # Automatic signing; Developer ID re-signing happens post-build
+        # in app/scripts/build-and-install.sh.
     postBuildScripts:
       # Mirrors the host-app stamp so the embedded .appex's Info.plist
       # version stays in lockstep with the .app's. Otherwise users
@@ -207,6 +253,36 @@ schemes:
     run:
       config: Debug
       executable: ClaudeSafariConnector
+      # Unregister the previous build artifact before Xcode launches the new
+      # one.  macOS LaunchServices auto-indexes the build output directory and
+      # registers any .app it finds; without this, Safari accumulates phantom
+      # copies of the embedded Extension.appex with the same bundle ID
+      # (com.rungie.claude-in-safari.Extension) and may bind to the wrong one.
+      #
+      # The pre-action runs in the build environment so BUILT_PRODUCTS_DIR
+      # points at the just-built .app; we unregister that path so the old
+      # registration is gone before the new binary starts.
+      #
+      # The post-action (on Stop) cleans up the registration left by the run
+      # that just ended, so terminated debug sessions don't accumulate.
+      preActions:
+        - name: "Unregister previous build from LaunchServices"
+          script: |
+            LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+            APP="${BUILT_PRODUCTS_DIR}/ClaudeSafariConnector.app"
+            if [[ -d "$APP" ]]; then
+              "$LSREGISTER" -u "$APP" 2>/dev/null || true
+            fi
+          settingsTarget: ClaudeSafariConnector
+      postActions:
+        - name: "Unregister build artifact from LaunchServices on Stop"
+          script: |
+            LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+            APP="${BUILT_PRODUCTS_DIR}/ClaudeSafariConnector.app"
+            if [[ -d "$APP" ]]; then
+              "$LSREGISTER" -u "$APP" 2>/dev/null || true
+            fi
+          settingsTarget: ClaudeSafariConnector
     test:
       config: Debug
       targets:

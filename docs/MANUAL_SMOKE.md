@@ -13,7 +13,41 @@ Each step is annotated:
 - **[STUB]** not yet implemented; included so you can confirm the
   rejection is wired through correctly.
 
-## 1. Build & install the .app (developer flow) [OK]
+## Quick install (notarized) — recommended
+
+```bash
+app/scripts/build-and-install.sh
+```
+
+This is the **recommended install path** for release testing and
+day-to-day use. The script:
+
+1. Rebuilds the TypeScript extension bundle (`bun run build`).
+2. Regenerates the Xcode project (`xcodegen generate`).
+3. Builds the **Release** configuration, signed with the
+   `Developer ID Application` cert.
+4. Notarizes the .app via `xcrun notarytool` (keychain profile
+   `claude-safari-notary`). The `--wait` flag blocks until Apple
+   finishes — typically **30 seconds to 5 minutes**.
+5. Staples the notarization ticket and validates it.
+6. Unregisters stale build artifacts from LaunchServices.
+7. Installs to `/Applications/ClaudeSafariConnector.app`.
+8. Refreshes the LaunchServices registration for the new copy.
+
+After this completes, Safari loads the extension **WITHOUT** the
+"Develop → Allow Unsigned Extensions" toggle. Skip steps 1–2 below
+and go directly to step 3.
+
+Prerequisites: Developer ID Application cert in the login keychain,
+and notary credentials stored as keychain profile `claude-safari-notary`
+(see `app/README.md` "Notarization setup").
+
+## 1. Manual / Debug install (faster, requires toggle) [OK]
+
+> **This path is for inner-loop development** where the notarization
+> round-trip (30 s – 5 min) is too slow. The Debug build is signed
+> with an `Apple Development` cert, so Safari's "Allow Unsigned
+> Extensions" toggle (step 2 below) is **always required**.
 
 From a clean checkout:
 
@@ -26,16 +60,17 @@ xcodebuild \
   -project ClaudeSafariConnector.xcodeproj \
   -scheme ClaudeSafariConnector \
   -configuration Debug \
-  -derivedDataPath build \
+  -derivedDataPath "${TMPDIR}/claude-safari-build" \
   build
 ```
 
 This uses the team configured in `project.yml` (`GVYZ6YPF25` for the
 maintainer's keychain) and produces a signed .app + signed embedded
-.appex. Setting `-derivedDataPath build` puts the output at a
-predictable spot: `app/build/Build/Products/Debug/ClaudeSafariConnector.app`
-(otherwise xcodebuild buries it under `~/Library/Developer/Xcode/DerivedData/`
-and you have to hunt for it).
+.appex. Setting `-derivedDataPath "${TMPDIR}/claude-safari-build"` puts
+the output at `${TMPDIR}/claude-safari-build/Build/Products/Debug/ClaudeSafariConnector.app`.
+Note: despite being under `${TMPDIR}`, macOS LaunchServices **does**
+auto-index this location — run `app/scripts/clean-registrations.sh`
+if Safari shows phantom or duplicate extension entries.
 
 Install into `/Applications/` with `ditto` from the command line —
 **not** Finder drag (Finder can attach a quarantine xattr that triggers
@@ -43,7 +78,7 @@ Gatekeeper friction) and **not** `mv` (that removes the build artifact
 so a re-install means a re-build):
 
 ```bash
-ditto build/Build/Products/Debug/ClaudeSafariConnector.app \
+ditto "${TMPDIR}/claude-safari-build/Build/Products/Debug/ClaudeSafariConnector.app" \
       "/Applications/ClaudeSafariConnector.app"
 ```
 
@@ -51,27 +86,49 @@ ditto build/Build/Products/Debug/ClaudeSafariConnector.app \
 metadata (resource forks, extended attributes, code-signature
 sidecars).
 
+If you previously built with `-derivedDataPath build` (the old default),
+clean up any stale LaunchServices registration before proceeding:
+
+```bash
+app/scripts/clean-registrations.sh
+```
+
+This unregisters any `ClaudeSafariConnector.app` found under `app/build/`,
+`${TMPDIR}/claude-safari-build/`, and
+`~/Library/Developer/Xcode/DerivedData/ClaudeSafariConnector-*`.
+Run it any time Safari shows a wrong-path extension or lists the
+extension twice.
+
 If you don't have access to the configured team and are building
 ad-hoc / with a free personal team, append
 `CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO`
-to the `xcodebuild` invocation **and** complete step 2 below; otherwise
-skip step 2.
+to the `xcodebuild` invocation. Either way, proceed to step 2 below.
 
-## 2. Enable Develop → Allow Unsigned Extensions in Safari [PERM, fallback only]
+## 2. Enable Develop → Allow Unsigned Extensions in Safari [PERM]
 
-**Skip this step entirely if step 1 used the configured paid team.**
-Safari trusts extensions signed by paid Apple Developer teams
-(including the configured `GVYZ6YPF25` for the maintainer's keychain)
-and loads them with no developer-mode toggle.
+> **Skip this step** if you installed via `app/scripts/build-and-install.sh`
+> (the notarized Release path). The toggle is only needed for Debug
+> builds signed with `Apple Development`.
 
-Required only when the .appex was built **ad-hoc**
-(`CODE_SIGN_IDENTITY=-`) or with a **free personal team** — Safari
-treats both as "unsigned" for the purposes of this toggle.
+This step is required for **all Debug / local builds** — including
+paid-team builds. Safari does not trust the `Apple Development` cert
+that automatic signing produces for local builds; `spctl -a` rejects it
+with "origin=Apple Development: …". Free personal team and ad-hoc
+builds (`CODE_SIGN_IDENTITY=-`) need the toggle for the same reason.
 
 1. Safari → Settings → Advanced → tick **Show Develop menu**.
 2. **Develop → Allow Unsigned Extensions**.
 
 Safari resets this every restart; re-toggle if you re-launch Safari.
+
+**Why:** Safari's Web Extension trust model only loads extensions
+without this toggle when the host .app is either (a) distributed via
+the Mac App Store, or (b) signed with a `Developer ID Application`
+cert **and** notarized via `xcrun notarytool`. `Apple Development`
+certs (what Xcode automatic signing picks for local development) are
+treated as untrusted regardless of paid-team status. The notarized
+Release install (`app/scripts/build-and-install.sh`) is path (b) — see
+`app/README.md` "Code signing".
 
 ## 3. Enable Develop → Allow JavaScript from Apple Events [PERM]
 

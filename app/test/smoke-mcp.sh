@@ -15,15 +15,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # Build (incremental) if the app hasn't been built yet.
-APP="build/Build/Products/Debug/ClaudeSafariConnector.app"
+# Use ${TMPDIR} so the output lands outside project directories that macOS
+# LaunchServices auto-indexes — a ./build path would register a phantom
+# copy of the .appex alongside any /Applications install.
+BUILD_DIR="${TMPDIR}/claude-safari-build"
+APP="${BUILD_DIR}/Build/Products/Debug/ClaudeSafariConnector.app"
 BIN="$APP/Contents/MacOS/ClaudeSafariConnector"
 if [[ ! -x "$BIN" ]]; then
+    mkdir -p "${BUILD_DIR}"
     xcodegen generate >/dev/null
     xcodebuild \
         -scheme ClaudeSafariConnector \
         -destination 'platform=macOS' \
         -configuration Debug \
-        -derivedDataPath ./build \
+        -derivedDataPath "${BUILD_DIR}" \
         CODE_SIGNING_ALLOWED=NO \
         build >/dev/null
 fi

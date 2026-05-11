@@ -66,12 +66,39 @@ export interface ManifestIcons {
 }
 
 export interface ManifestAction {
-    default_icon: ManifestIcons
+    default_icon:   ManifestIcons
+    /**
+     * Popup HTML shown when the user clicks the toolbar button. Providing a
+     * popup is the canonical Safari workaround for the MV3 service-worker
+     * chicken-and-egg: Safari won't run the SW until an event fires, but the
+     * SW must run to register its listeners. Loading the popup creates the
+     * extension's web context, which forces Safari to start the background
+     * service worker so bridge.connect() and the IPC mailbox are wired up.
+     */
+    default_popup?: string
 }
 
 export interface ManifestBackground {
     service_worker: string
-    type:           'module'
+    /**
+     * `scripts` is the Safari-preferred key for the background script.
+     * Per MDN, Safari uses `scripts` when both keys are present unless
+     * `preferred_environment` says otherwise. Declaring both lets the same
+     * `background.js` artifact run in Safari (classic-script mode via
+     * `scripts`) and Chrome (service-worker mode via `service_worker`).
+     *
+     * This is the documented workaround for Apple bug FB20518740 /
+     * FB20897011 — Safari 26 does not reliably start the service worker
+     * when only `service_worker` is declared.
+     */
+    scripts?:       readonly string[]
+    /**
+     * `type: 'module'` enables top-level await in Chrome's service-worker
+     * mode. We deliberately OMIT it from the emitted manifest because
+     * `background.js` must also run as a classic script (Safari `scripts`
+     * mode), and classic scripts do not support top-level await.
+     */
+    type?:          'module'
 }
 
 export interface ManifestContentScript {
@@ -134,7 +161,12 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         icons:            iconSet,
         background:       {
             service_worker: 'background.js',
-            type:           'module',
+            scripts:        ['background.js'],
+            // type: 'module' intentionally omitted — background.js must be
+            // valid as a classic script (Safari `scripts` mode) AND as a
+            // service worker (Chrome `service_worker` mode). Top-level await
+            // is illegal in classic scripts, so we cannot emit `type: 'module'`
+            // while also declaring `scripts`. See ManifestBackground for detail.
         },
         // `action` is the Manifest V3 toolbar-button declaration.
         // We map every size to the same PNG set as the top-level
@@ -142,8 +174,15 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         // list. Safari currently picks the 16/32 pair for toolbar
         // rendering; the larger sizes future-proof against pinned-
         // tab / popup / high-DPI changes.
+        //
+        // `default_popup` is the Safari workaround for the MV3 service-worker
+        // chicken-and-egg: the SW must run to register its listeners, but
+        // Safari won't run the SW until an event fires. When the user clicks
+        // the toolbar icon, Safari is required to load the popup, which creates
+        // the extension's web context and forces the service worker to start.
         action: {
-            default_icon: iconSet,
+            default_icon:  iconSet,
+            default_popup: 'popup.html',
         },
         content_scripts: [
             {

@@ -41,7 +41,7 @@ interface ManifestShape {
     version:                  string
     icons:                    ManifestIconMap
     action:                   { default_icon: ManifestIconMap }
-    background:               { service_worker: string, type: string }
+    background:               { service_worker: string, scripts?: readonly string[], type?: string }
     content_scripts:          readonly { js: readonly string[] }[]
     web_accessible_resources: readonly { resources: readonly string[] }[]
 }

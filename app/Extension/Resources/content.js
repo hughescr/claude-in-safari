@@ -2605,7 +2605,7 @@ function appendSrcScript(doc, url) {
 installShims();
 var browserApi = globalThis.browser ?? globalThis.chrome;
 if (browserApi !== undefined) {
-  browserApi.onMessage.addListener((message, _sender, sendResponse) => {
+  browserApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const response = {
       ok: false,
       error: {
