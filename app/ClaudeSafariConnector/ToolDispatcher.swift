@@ -216,9 +216,16 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// One-shot Safari launch + retry of `dispatchMessage`. Called when
     /// the first `dispatchMessage` attempt returns an error (typically
-    /// because Safari was not running). We open Safari via NSWorkspace
-    /// then retry dispatchMessage once. If the retry also fails we surface
-    /// `browserUnavailable` to the caller — we do NOT loop.
+    /// because Safari was not running). We open Safari via NSWorkspace,
+    /// wait for the .appex to connect to the mailbox (ensuring the
+    /// background script is alive), then retry dispatchMessage once.
+    /// If the retry also fails we surface `browserUnavailable` — no loop.
+    ///
+    /// The wait for mailbox connection is critical: `dispatchMessage` called
+    /// immediately after Safari launches still sees `SFErrorNoExtensionFound`
+    /// because the extension background hasn't loaded yet. By parking until
+    /// `mailbox.waitForFirstConnection` resolves we guarantee the background
+    /// is running before we push the tool_request.
     private func launchSafariAndRetryDispatch(
         userInfo: [String: Any],
         continuation: CheckedContinuation<Void, Error>
@@ -242,25 +249,47 @@ final class ToolDispatcher: @unchecked Sendable {
                 ))
                 return
             }
-            // Retry dispatchMessage once. If this also fails, surface the error.
-            SFSafariApplication.dispatchMessage(
-                withName: "tool_request",
-                toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                userInfo: userInfo
-            ) { [weak self] retryError in
+            // Safari is launching. Wait for the .appex background to connect
+            // to the mailbox before retrying dispatchMessage — calling it too
+            // early (before the background script runs `bridge.connect()`)
+            // still returns SFErrorNoExtensionFound even though Safari is up.
+            Task { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
                     return
                 }
-                if let retryError {
+                do {
+                    // 10s matches the previous BrowserLauncher poll-loop budget.
+                    try await self.mailbox.waitForFirstConnection(timeout: 10.0)
+                } catch {
                     self.logger.error(
-                        "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
+                        "Timed out waiting for extension to connect after Safari launch: \(String(describing: error), privacy: .public)"
                     )
                     continuation.resume(throwing: DispatchError.browserUnavailable(
-                        "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
+                        "Safari launched but extension did not become reachable within 10s"
                     ))
-                } else {
-                    continuation.resume()
+                    return
+                }
+                // Extension background is live. Retry dispatchMessage once.
+                SFSafariApplication.dispatchMessage(
+                    withName: "tool_request",
+                    toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                    userInfo: userInfo
+                ) { [weak self] retryError in
+                    guard let self else {
+                        continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+                        return
+                    }
+                    if let retryError {
+                        self.logger.error(
+                            "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
+                        )
+                        continuation.resume(throwing: DispatchError.browserUnavailable(
+                            "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
+                        ))
+                    } else {
+                        continuation.resume()
+                    }
                 }
             }
         }

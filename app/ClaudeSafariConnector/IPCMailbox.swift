@@ -92,6 +92,16 @@ final class IPCMailbox: @unchecked Sendable {
     /// Map from request id → continuation awaiting a matching tool_response.
     private var pendingResponses: [String: CheckedContinuation<ToolResponse, Error>] = [:]
 
+    /// Waiters registered by `waitForFirstConnection(timeout:)`. Resolved
+    /// the first time a client connects (when `hasEverBeenConnected` flips
+    /// to `true`). All waiting continuations are resumed at once; after
+    /// that the array is always empty because new callers return immediately.
+    private struct FirstConnectionWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    private var firstConnectionWaiters: [FirstConnectionWaiter] = []
+
     // MARK: - Init / start
 
     init(socketURL: URL) {
@@ -619,6 +629,42 @@ final class IPCMailbox: @unchecked Sendable {
         }
     }
 
+    /// Park until the .appex has connected at least once, or the timeout fires.
+    ///
+    /// Called by `ToolDispatcher.launchSafariAndRetryDispatch` after opening
+    /// Safari via NSWorkspace: we know Safari is launching but the extension
+    /// background script hasn't connected to the mailbox yet. Waiting here
+    /// before calling `dispatchMessage` ensures the background is live and
+    /// ready to receive the message.
+    ///
+    /// Returns normally when `hasEverBeenConnected` becomes true. Throws
+    /// `POSIXError(.ETIMEDOUT)` if no connection arrives within `timeout`.
+    ///
+    /// If the mailbox is already connected (first connection happened before
+    /// this call) it returns immediately.
+    func waitForFirstConnection(timeout: TimeInterval) async throws {
+        let waiterId = UUID()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            ipcQueue.async {
+                // Already connected (or was connected) — return immediately.
+                if self.hasEverBeenConnected {
+                    cont.resume()
+                    return
+                }
+                // Park until onConnect fires.
+                self.firstConnectionWaiters.append(FirstConnectionWaiter(id: waiterId, continuation: cont))
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self else { return }
+                self.ipcQueue.async {
+                    guard let idx = self.firstConnectionWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                    let waiter = self.firstConnectionWaiters.remove(at: idx)
+                    waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
+                }
+            }
+        }
+    }
+
     // MARK: - Accept / read loop (runs on ipcQueue)
 
     private func handleAccept() {
@@ -669,8 +715,19 @@ final class IPCMailbox: @unchecked Sendable {
             }
             clientFd = cfd
             isConnected = true
+            let firstConnect = !hasEverBeenConnected
             hasEverBeenConnected = true
             inboundBuffer.removeAll(keepingCapacity: true)
+
+            // Resolve any `waitForFirstConnection` waiters on the very first
+            // accept. All continuations are resumed simultaneously; the array
+            // is cleared so subsequent connections (reconnects) don't
+            // spuriously trigger timeouts on long-gone waiters.
+            if firstConnect && !firstConnectionWaiters.isEmpty {
+                let waiters = firstConnectionWaiters
+                firstConnectionWaiters.removeAll()
+                for w in waiters { w.continuation.resume() }
+            }
 
             var flags = fcntl(cfd, F_GETFL, 0)
             flags |= O_NONBLOCK

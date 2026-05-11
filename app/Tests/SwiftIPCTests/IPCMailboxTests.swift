@@ -836,4 +836,91 @@ final class IPCMailboxTests: XCTestCase {
         XCTAssertEqual(st.st_mode & S_IFMT, S_IFLNK,
                        "lockfile path should still be a symlink (not replaced)")
     }
+
+    // MARK: - waitForFirstConnection tests
+
+    /// `waitForFirstConnection` on a mailbox with no peer must time out with
+    /// ETIMEDOUT rather than returning immediately — it should park until a
+    /// client actually connects or the deadline fires.
+    func testWaitForFirstConnectionTimesOutWhenNoPeer() async throws {
+        let url = makeSocketURL()
+        let mailbox = IPCMailbox(socketURL: url)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        let start = Date()
+        do {
+            try await mailbox.waitForFirstConnection(timeout: 0.1)
+            XCTFail("expected ETIMEDOUT")
+        } catch let err as POSIXError where err.code == .ETIMEDOUT {
+            // ok — timed out as expected
+        } catch {
+            XCTFail("expected ETIMEDOUT, got \(error)")
+        }
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05,
+                                    "waitForFirstConnection returned too quickly — should wait for client")
+    }
+
+    /// `waitForFirstConnection` returns immediately when a peer connects before
+    /// the timeout fires. This is the happy-path: Safari launched and the
+    /// extension background script connected to the mailbox.
+    func testWaitForFirstConnectionReturnsWhenPeerConnects() async throws {
+        let url = makeSocketURL()
+        let mailbox = IPCMailbox(socketURL: url)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        // Start the wait concurrently with the delayed connect.
+        let waitTask = Task { try await mailbox.waitForFirstConnection(timeout: 5.0) }
+
+        // Pause briefly so the waiter is parked before we connect.
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let peer = try FakeMailboxPeer(socketURL: url)
+        defer { peer.close() }
+
+        // The wait should resolve within a reasonable window after the connect.
+        let start = Date()
+        try await waitTask.value
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0,
+                          "waitForFirstConnection should return promptly after peer connects")
+    }
+
+    /// `waitForFirstConnection` returns immediately when the mailbox is already
+    /// connected. Calling it after a peer is up should not park at all.
+    func testWaitForFirstConnectionReturnsImmediatelyIfAlreadyConnected() async throws {
+        let (mailbox, peer) = try await makeConnectedPair()
+        defer { mailbox.stop(); peer.close() }
+
+        // Already connected — should return without delay.
+        let start = Date()
+        try await mailbox.waitForFirstConnection(timeout: 5.0)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5,
+                          "waitForFirstConnection should return immediately when already connected")
+    }
+
+    /// `waitForFirstConnection` with multiple concurrent waiters: all of them
+    /// must be resolved when the first connection arrives (not just one).
+    func testWaitForFirstConnectionResolvesAllConcurrentWaiters() async throws {
+        let url = makeSocketURL()
+        let mailbox = IPCMailbox(socketURL: url)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        // Launch three concurrent waiters.
+        async let w1: Void = mailbox.waitForFirstConnection(timeout: 5.0)
+        async let w2: Void = mailbox.waitForFirstConnection(timeout: 5.0)
+        async let w3: Void = mailbox.waitForFirstConnection(timeout: 5.0)
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let peer = try FakeMailboxPeer(socketURL: url)
+        defer { peer.close() }
+
+        // All three must resolve without throwing.
+        let start = Date()
+        _ = try await (w1, w2, w3)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0,
+                          "all waiters should be resolved once the first connection arrives")
+    }
 }
