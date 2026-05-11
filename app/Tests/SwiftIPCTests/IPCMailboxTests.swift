@@ -176,35 +176,39 @@ final class IPCMailboxTests: XCTestCase {
         }
     }
 
-    /// `receiveAny` on a disconnected mailbox should fail fast rather than
-    /// holding the continuation for the full timeout. Symmetric with
-    /// `MailboxClient.receive`.
-    func testReceiveAnyFailsFastWhenDisconnected() async throws {
+    /// `receiveAny` on a mailbox with no peer connected must time out and
+    /// throw `ETIMEDOUT` — not fail immediately with ENOTCONN. In the
+    /// Phase 1 dispatchMessage flow the .appex client connects asynchronously
+    /// (after `SFSafariApplication.dispatchMessage` fires and Safari launches
+    /// the extension), so `receiveAny` must park its continuation and wait.
+    func testReceiveAnyTimesOutWhenDisconnected() async throws {
         let url = makeSocketURL()
         let mailbox = IPCMailbox(socketURL: url)
         try mailbox.start()
         defer { mailbox.stop() }
 
-        // No peer connected → isConnected is false. Should throw ENOTCONN
-        // promptly rather than waiting the timeout.
+        // No peer connected. The call should park and eventually time out.
         let start = Date()
         do {
-            _ = try await mailbox.receiveAny(timeout: 5.0)
-            XCTFail("expected ENOTCONN")
-        } catch let err as POSIXError where err.code == .ENOTCONN {
-            // ok
+            _ = try await mailbox.receiveAny(timeout: 0.1)
+            XCTFail("expected ETIMEDOUT")
+        } catch let err as POSIXError where err.code == .ETIMEDOUT {
+            // ok — timed out as expected
         } catch {
-            XCTFail("expected ENOTCONN, got \(error)")
+            XCTFail("expected ETIMEDOUT, got \(error)")
         }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0,
-                          "receiveAny should fail fast, not wait the full timeout")
+        // Should have waited roughly the timeout, not returned instantly.
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05,
+                                    "receiveAny returned too quickly — should wait for client")
     }
 
-    /// `awaitResponse` on a disconnected mailbox should fail fast rather than
-    /// holding the continuation for the full timeout. Without the
-    /// `isConnected` guard this would wait the full ~30s and asymmetrically
-    /// diverge from `MailboxClient.awaitResponse`.
-    func testAwaitResponseFailsFastWhenDisconnected() async throws {
+    /// `awaitResponse` on a mailbox with no peer connected must time out and
+    /// throw `ETIMEDOUT` — not fail immediately with ENOTCONN. In the
+    /// Phase 1 dispatchMessage flow the tool-response continuation is
+    /// registered before the .appex client connects; if the connection never
+    /// arrives within the deadline the timeout correctly surfaces as
+    /// `mailboxTimeout` at the MCP layer (not `browserUnavailable`).
+    func testAwaitResponseTimesOutWhenDisconnected() async throws {
         let url = makeSocketURL()
         let mailbox = IPCMailbox(socketURL: url)
         try mailbox.start()
@@ -212,15 +216,16 @@ final class IPCMailboxTests: XCTestCase {
 
         let start = Date()
         do {
-            _ = try await mailbox.awaitResponse(id: "missing", timeout: 5.0)
-            XCTFail("expected ENOTCONN")
-        } catch let err as POSIXError where err.code == .ENOTCONN {
-            // ok
+            _ = try await mailbox.awaitResponse(id: "missing", timeout: 0.1)
+            XCTFail("expected ETIMEDOUT")
+        } catch let err as POSIXError where err.code == .ETIMEDOUT {
+            // ok — timed out as expected
         } catch {
-            XCTFail("expected ENOTCONN, got \(error)")
+            XCTFail("expected ETIMEDOUT, got \(error)")
         }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0,
-                          "awaitResponse should fail fast, not wait the full timeout")
+        // Should have waited roughly the timeout, not returned instantly.
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05,
+                                    "awaitResponse returned too quickly — should wait for client")
     }
 
     /// `handleAccept` drains the backlog on a single readiness edge.
