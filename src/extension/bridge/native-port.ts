@@ -28,6 +28,38 @@ import { EnvelopeParseError } from '../../errors';
 import { type Envelope, parseEnvelope } from '../../shared';
 
 /**
+ * Shape delivered by `SFSafariApplication.dispatchMessage` on the JS side.
+ * Safari wraps the `userInfo` dict in an outer object:
+ *   { name: <withName parameter>, userInfo: <userInfo parameter> }
+ * This is distinct from a raw `Envelope` (which has `v` and `kind` at the
+ * top level). We detect and unwrap it before handing off to `parseEnvelope`.
+ */
+interface DispatchMessageShape {
+    name:     string
+    userInfo: unknown
+}
+
+function isDispatchMessageShape(raw: unknown): raw is DispatchMessageShape {
+    if(typeof raw !== 'object' || raw === null) {
+        return false;
+    }
+    const obj = raw as Record<string, unknown>;
+    // Must have a string `name` and a `userInfo` property.
+    if(typeof obj.name !== 'string') {
+        return false;
+    }
+    if(!('userInfo' in obj)) {
+        return false;
+    }
+    // Must NOT look like a raw Envelope (which has top-level `v` and `kind`).
+    // This guards against a valid Envelope that happens to have a `name` field.
+    if('v' in obj && 'kind' in obj) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Subset of the polyfill's `Runtime.Port` we depend on. Defining it locally
  * keeps the `webextension-polyfill` types from leaking into every module that
  * touches the bridge — and gives the test mock an obvious target to satisfy.
@@ -108,7 +140,13 @@ export class NativePort {
     /** Bound trampoline so `removeListener` finds the same reference. */
     private readonly handleRawMessage = (raw: unknown): void => {
         try {
-            const env = parseEnvelope(raw);
+            // `SFSafariApplication.dispatchMessage` wraps payloads as
+            //   { name: <withName>, userInfo: <envelope> }
+            // rather than delivering the envelope directly. Unwrap before
+            // parsing so both the direct-port and dispatchMessage paths share
+            // the same handler.
+            const payload: unknown = isDispatchMessageShape(raw) ? raw.userInfo : raw;
+            const env = parseEnvelope(payload);
             for(const handler of this.messageHandlers) {
                 handler(env);
             }

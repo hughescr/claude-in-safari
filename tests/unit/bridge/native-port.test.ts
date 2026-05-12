@@ -166,4 +166,74 @@ describe('NativePort', () => {
 
         expect(seen).toHaveLength(1);
     });
+
+    describe('dispatchMessage unwrapping', () => {
+        it('unwraps { name, userInfo } shape before parsing — valid envelope in userInfo', () => {
+            const port = new NativePort({
+                hostName:      'com.example.host',
+                connectNative: browser.connectNative,
+            });
+            port.connect();
+            const seen: Envelope[] = [];
+            port.onMessage(env => seen.push(env));
+
+            // Simulate SFSafariApplication.dispatchMessage wrapping:
+            // { name: <withName>, userInfo: <envelope> }
+            browser.latestPort()._emitMessage({ name: 'tool_request', userInfo: sampleRequest });
+
+            expect(seen).toEqual([sampleRequest]);
+        });
+
+        it('unwraps { name, userInfo } and routes invalid userInfo to onParseError', () => {
+            const errors: EnvelopeParseError[] = [];
+            const port = new NativePort({
+                hostName:      'com.example.host',
+                connectNative: browser.connectNative,
+                onParseError:  e => errors.push(e),
+            });
+            port.connect();
+            const seen: Envelope[] = [];
+            port.onMessage(env => seen.push(env));
+
+            // Wrapped shape but the userInfo payload is not a valid envelope.
+            browser.latestPort()._emitMessage({ name: 'tool_request', userInfo: { bad: true } });
+
+            expect(seen).toHaveLength(0);
+            expect(errors).toHaveLength(1);
+            expect(errors[0]).toBeInstanceOf(EnvelopeParseError);
+        });
+
+        it('does NOT unwrap a raw Envelope that happens to have a name field', () => {
+            // An Envelope with a top-level `v` and `kind` field must NOT be
+            // mistaken for a dispatchMessage wrapper, even if it also has a `name`.
+            const port = new NativePort({
+                hostName:      'com.example.host',
+                connectNative: browser.connectNative,
+            });
+            port.connect();
+            const seen: Envelope[] = [];
+            port.onMessage(env => seen.push(env));
+
+            // sampleRequest has `v` and `kind` at the top level — not a wrapper.
+            browser.latestPort()._emitMessage(sampleRequest);
+
+            expect(seen).toEqual([sampleRequest]);
+        });
+
+        it('does NOT unwrap an object with name but no userInfo property', () => {
+            const errors: EnvelopeParseError[] = [];
+            const port = new NativePort({
+                hostName:      'com.example.host',
+                connectNative: browser.connectNative,
+                onParseError:  e => errors.push(e),
+            });
+            port.connect();
+
+            // Has `name` but no `userInfo` — not a dispatchMessage wrapper.
+            browser.latestPort()._emitMessage({ name: 'something', other: 42 });
+
+            expect(errors).toHaveLength(1);
+            expect(errors[0]).toBeInstanceOf(EnvelopeParseError);
+        });
+    });
 });
