@@ -19318,7 +19318,12 @@
       bridge.postMessage(response);
     }, registry2 === undefined ? {} : { registry: registry2 });
   });
-  bridge.onStatus(() => {});
+  bridge.onStatus((status) => {
+    if (status === "disconnected" || status === "error") {
+      bufferFlusher?.commitNow();
+      refMapFlusher?.commitNow();
+    }
+  });
   bridge.connect();
   if (alarmsCandidate !== undefined) {
     installBridgeAlarms({ alarms: alarmsCandidate, bridge });
@@ -19329,4 +19334,20 @@
     dropGifState: dropTabFromGifState,
     host: globalThis
   });
+  var onSuspendHost = globalThis;
+  var onSuspend = onSuspendHost.browser?.runtime?.onSuspend ?? onSuspendHost.chrome?.runtime?.onSuspend;
+  if (onSuspend !== undefined) {
+    onSuspend.addListener(() => {
+      bufferFlusher?.commitNow();
+      refMapFlusher?.commitNow();
+    });
+  }
+  var tabsOnRemovedHost = globalThis;
+  var tabsOnRemovedForFlush = tabsOnRemovedHost.browser?.tabs?.onRemoved ?? tabsOnRemovedHost.chrome?.tabs?.onRemoved;
+  if (tabsOnRemovedForFlush !== undefined) {
+    tabsOnRemovedForFlush.addListener(() => {
+      bufferFlusher?.commitNow();
+      refMapFlusher?.commitNow();
+    });
+  }
 })();

@@ -35,7 +35,7 @@
  */
 
 import { loadConfig } from '../../config';
-import { type AlarmsLike, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
+import { type AlarmsLike, type BridgeStatus, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
@@ -222,8 +222,14 @@ bridge.onMessage((env) => {
     }, registry === undefined ? {} : { registry });
 });
 
-bridge.onStatus(() => {
+bridge.onStatus((status: BridgeStatus) => {
     // TODO: wire status changes to the structured logger.
+    // Commit-now on disconnect / error — flush before the port closes so the
+    // peer's next reconnect starts with up-to-date persisted state.
+    if(status === 'disconnected' || status === 'error') {
+        void bufferFlusher?.commitNow();
+        void refMapFlusher?.commitNow();
+    }
 });
 
 bridge.connect();
@@ -251,5 +257,48 @@ wireTabLifecycleListeners({
     dropGifState: dropTabFromGifState,
     host:         globalThis as LifecycleHost,
 });
+
+// ─────────────────────────── commit-now triggers ──────────────────────────────
+// These listeners force an immediate storage flush (bypassing the debounce
+// window) at points where the bg page is about to lose in-flight state:
+//   • `tabs.onRemoved` — a tab-close drops refMap + buffer state; the updated
+//     (smaller) snapshot must be committed before Safari recycles the tab ID.
+//   • `runtime.onSuspend` — Safari is about to unload the bg page. The timer
+//     in DebouncedFlusher won't survive the unload, so commitNow() serialises
+//     any pending debounced write.
+//
+// The `bridge.onStatus` disconnect/error trigger is wired above with the
+// bridge.onStatus call; it covers the case where the native port drops cleanly
+// (e.g. the host binary exits) while the bg page is still alive.
+
+const onSuspendHost = globalThis as {
+    browser?: { runtime?: { onSuspend?: { addListener: (cb: () => void) => void } } }
+    chrome?:  { runtime?: { onSuspend?: { addListener: (cb: () => void) => void } } }
+};
+const onSuspend = onSuspendHost.browser?.runtime?.onSuspend
+  ?? onSuspendHost.chrome?.runtime?.onSuspend;
+
+if(onSuspend !== undefined) {
+    onSuspend.addListener(() => {
+        void bufferFlusher?.commitNow();
+        void refMapFlusher?.commitNow();
+    });
+}
+
+// Second tabs.onRemoved listener: flushes storage after the lifecycle listener
+// has already cleared the dropped tab's state from the in-memory stores.
+const tabsOnRemovedHost = globalThis as {
+    browser?: { tabs?: { onRemoved?: { addListener: (cb: (tabId: number) => void) => void } } }
+    chrome?:  { tabs?: { onRemoved?: { addListener: (cb: (tabId: number) => void) => void } } }
+};
+const tabsOnRemovedForFlush = tabsOnRemovedHost.browser?.tabs?.onRemoved
+  ?? tabsOnRemovedHost.chrome?.tabs?.onRemoved;
+
+if(tabsOnRemovedForFlush !== undefined) {
+    tabsOnRemovedForFlush.addListener(() => {
+        void bufferFlusher?.commitNow();
+        void refMapFlusher?.commitNow();
+    });
+}
 
 export { bridge, buffers };
