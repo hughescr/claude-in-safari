@@ -38,9 +38,13 @@
  * desirable. Fixing the message-dispatch wiring (not fighting the lifecycle) is
  * the correct approach.
  *
- * The bg page registers a top-level `runtime.onMessage` listener so that Safari
- * can wake it when a `dispatchMessage` tool_request arrives from the host app.
- * See `src/extension/background/index.ts` for the listener wiring.
+ * The bg page registers a top-level `runtime.onMessage` listener for the
+ * content-script shim path (the shim forwards captured console / network
+ * payloads via `runtime.sendMessage`). The host app's tool_requests do NOT
+ * arrive on this listener — `SFSafariApplication.dispatchMessage` is
+ * delivered to the .appex `beginRequest`, which forwards to the bridge port
+ * (`port.onMessage`), not to `runtime.onMessage`. See
+ * `src/extension/background/index.ts` for the listener wiring.
  *
  * Chrome ignores `scripts` in MV3 and requires `service_worker`, so this
  * manifest is Safari-only — that is fine because this project targets Safari
@@ -97,11 +101,9 @@ export interface ManifestIcons {
 export interface ManifestAction {
     default_icon:   ManifestIcons
     /**
-     * Popup HTML shown when the user clicks the toolbar button. Providing a
-     * popup gives the user visible feedback and ensures the background page is
-     * already running before any tool request arrives (persistent background
-     * pages start on extension load, not lazily, so this is belt-and-suspenders
-     * rather than a required workaround — unlike with MV3 service workers).
+     * Popup HTML shown when the user clicks the toolbar button. Provides the
+     * user visible feedback that the extension is installed and active. The
+     * popup itself is intentionally inert — see `assets/popup.html`.
      */
     default_popup?: string
 }
@@ -211,10 +213,10 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         // rendering; the larger sizes future-proof against pinned-
         // tab / popup / high-DPI changes.
         //
-        // `default_popup` provides the user with visible feedback when clicking
-        // the toolbar icon and shows extension status. With persistent background
-        // pages (`scripts` mode) the background starts on extension load, so
-        // this is belt-and-suspenders rather than a required activation trick.
+        // `default_popup` provides the user with visible feedback when
+        // clicking the toolbar icon. The popup itself is intentionally
+        // inert (see `assets/popup.html`); it exists purely so the toolbar
+        // button has somewhere to land.
         action: {
             default_icon:  iconSet,
             default_popup: 'popup.html',

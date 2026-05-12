@@ -88,30 +88,23 @@ const ASSETS_DIR = path.resolve(SRC_EXT, 'assets');
  * the source tree (no `import 'webextension-polyfill'` cluttering `index.ts`)
  * while still pulling it into the bundle graph deterministically.
  *
- * The wrapper also emits lifecycle console.log calls so we can diagnose whether
- * the worker starts, whether the polyfill loads, and whether user code executes.
- * The polyfill import is wrapped in try/catch so a polyfill throw (e.g. if
- * chrome.runtime.id is not yet populated at module-evaluation time on Safari 26)
- * does not kill the service worker before any handler is wired.
- *
- * Safari 16+ supports ESM service workers with top-level await, so we use that
- * form for the background wrapper. Content scripts also run as ESM on Safari.
- */
 /**
  * Write a polyfill wrapper for a given entry point.
  *
- * The manifest uses `background.scripts` (persistent background page). Safari
- * runs this as a classic non-module script, so top-level `await` is illegal in
- * `background.js`. We use a static `import` statement for the polyfill, which
- * Bun inlines into a synchronous CJS-interop call with no `await` or `Promise`
- * in the emitted IIFE output. Content scripts also follow the same constraint.
+ * The manifest uses `background.scripts` (non-persistent background page).
+ * Safari runs `background.js` as a classic non-module script, so top-level
+ * `await` is illegal there — we emit IIFE output for that entry. Content
+ * scripts (`content.js`) are emitted as ESM, which Safari supports natively.
+ * In both cases the polyfill is pulled in via a static `import` statement
+ * that Bun inlines deterministically.
  */
 async function writePolyfillWrapper(realEntry: string, wrapperPath: string): Promise<void> {
     const importPath = JSON.stringify(realEntry);
     // Static import — Bun inlines this as a synchronous CJS-interop call,
-    // producing no top-level await in the bundle output. This keeps both
-    // background.js and content.js valid as classic scripts (Safari `scripts`
-    // mode and content-script injection respectively).
+    // producing no top-level await in the bundle output. Required for
+    // `background.js` (emitted as IIFE so Safari can run it as a classic
+    // non-module script under `background.scripts`). `content.js` is
+    // emitted as ESM, but the same static-import wrapper works there too.
     const source = `import 'webextension-polyfill';\nimport ${importPath};\n`;
     await Bun.write(wrapperPath, source);
 }
