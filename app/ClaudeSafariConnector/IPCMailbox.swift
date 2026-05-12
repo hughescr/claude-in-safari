@@ -862,23 +862,29 @@ final class IPCMailbox: @unchecked Sendable {
         return inboundBuffer.count <= prefixSize + length
     }
 
+    /// Tear down the current client connection.
+    ///
+    /// The .appex's mailbox connection is TRANSIENT by design:
+    /// `SafariWebExtensionHandler` creates a new `MailboxClient` per
+    /// `beginRequest` call, sends the response frame, then lets the handler
+    /// deallocate — which disconnects the socket. A disconnect here is normal
+    /// per-request lifecycle, NOT a sign that no further response can arrive.
+    ///
+    /// For that reason we do NOT fail `pendingResponses` or
+    /// `nextEnvelopeWaiters` with ENOTCONN on client disconnect. Waiters
+    /// survive across reconnects and are cleaned up only when their own 30s
+    /// timeout fires (via `awaitResponse` / `receiveAny` timeout handlers) or
+    /// when a matching response actually arrives.
     private func _closeClientLocked() {
         guard isConnected else { return }
         isConnected = false
         readSource?.cancel()
         readSource = nil
         // (cancel handler will close the fd)
-        // Fail any pending response waiters.
-        let pending = pendingResponses
-        pendingResponses.removeAll()
-        for (_, cont) in pending {
-            cont.resume(throwing: POSIXError(.ENOTCONN))
-        }
-        let waiters = nextEnvelopeWaiters
-        nextEnvelopeWaiters.removeAll()
-        for w in waiters {
-            w.continuation.resume(throwing: POSIXError(.ENOTCONN))
-        }
+        // NOTE: pendingResponses and nextEnvelopeWaiters are intentionally
+        // left intact. The .appex reconnects per-request; a disconnect does
+        // not mean the response is lost. Timeout handlers clean up orphaned
+        // entries after 30s.
         logger.info("Mailbox client disconnected")
         onDisconnect?()
     }
