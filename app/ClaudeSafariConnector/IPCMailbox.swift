@@ -35,17 +35,14 @@ final class IPCMailbox: @unchecked Sendable {
     // MARK: - Private state
 
     /// Set to `true` the first time a client is accepted and never reset.
-    /// Used by `awaitResponse` / `receiveAny` to distinguish two cases:
+    /// Used exclusively by `waitForFirstConnection(timeout:)` to decide
+    /// whether a caller should park or return immediately.
     ///
-    ///  - `isConnected == false && hasEverBeenConnected == false`:
-    ///    No client has connected yet. In the Phase 1 dispatchMessage flow
-    ///    the .appex client arrives asynchronously *after* the tool-request
-    ///    is dispatched. Continuations should be parked and allowed to wait.
-    ///
-    ///  - `isConnected == false && hasEverBeenConnected == true`:
-    ///    A client was connected and has since disconnected. No further
-    ///    response can arrive on this connection; fail fast with ENOTCONN
-    ///    so callers don't wait out the full timeout against a dead peer.
+    /// Note: `awaitResponse` and `receiveAny` do NOT use this flag. The
+    /// .appex connection is transient — `SafariWebExtensionHandler` creates
+    /// a new `MailboxClient` per `beginRequest` call, so "was connected,
+    /// is now disconnected" is NORMAL between tool invocations. Those
+    /// methods always park and wait for a response or timeout.
     private var hasEverBeenConnected: Bool = false
 
     private let socketURL: URL
@@ -541,28 +538,17 @@ final class IPCMailbox: @unchecked Sendable {
     /// outstanding, Call A's timeout MUST NOT wake up Call B's waiter —
     /// that's the FIFO-corruption bug fix mirrored from `MailboxClient`.
     ///
-    /// Note: when `isConnected == false` this method's behaviour depends on
-    /// `hasEverBeenConnected`:
-    ///
-    ///  - Never connected yet: the continuation is parked. In the Phase 1
-    ///    dispatchMessage flow the .appex client connects asynchronously
-    ///    after `SFSafariApplication.dispatchMessage` fires; the timeout
-    ///    handles the case where the client never arrives.
-    ///
-    ///  - Was connected and disconnected: fails immediately with ENOTCONN.
-    ///    No further envelope can arrive on the dead connection; fast-failing
-    ///    avoids waiting the full timeout against a peer that's gone.
+    /// When `isConnected == false` the continuation is always parked. The
+    /// .appex connection is transient — `SafariWebExtensionHandler` creates
+    /// a new `MailboxClient` per `beginRequest` call, so a "was connected,
+    /// is now disconnected" state is NORMAL and does NOT mean no further
+    /// response can arrive. Only the timeout (already implemented below)
+    /// or a mid-receive disconnect surfaced via `_closeClientLocked` should
+    /// resolve the continuation as an error.
     func receiveAny(timeout: TimeInterval) async throws -> Envelope {
         let waiterId = UUID()
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
             ipcQueue.async {
-                // Fast-fail only when the connection has been established and
-                // then dropped — not when we're still waiting for the first
-                // client to arrive (see `hasEverBeenConnected` doc-comment).
-                if !self.isConnected && self.hasEverBeenConnected {
-                    cont.resume(throwing: POSIXError(.ENOTCONN))
-                    return
-                }
                 self.nextEnvelopeWaiters.append(EnvelopeWaiter(id: waiterId, continuation: cont))
             }
             // Schedule the timeout on a separate queue so it can race the
@@ -585,27 +571,16 @@ final class IPCMailbox: @unchecked Sendable {
     /// pending continuations and resolves the matching one when a
     /// `tool_response` with the same id arrives.
     ///
-    /// Note: when `isConnected == false` this method's behaviour depends on
-    /// `hasEverBeenConnected`:
-    ///
-    ///  - Never connected yet: the continuation is registered in
-    ///    `pendingResponses` and waits. In the Phase 1 dispatchMessage flow
-    ///    the tool-response continuation is registered before the .appex
-    ///    client connects; if the client never arrives the timeout fires and
-    ///    throws ETIMEDOUT, which the MCP layer maps to `mailboxTimeout`.
-    ///
-    ///  - Was connected and disconnected: fails immediately with ENOTCONN.
-    ///    No further response can arrive; fast-failing avoids a 30-second
-    ///    stall against a dead connection.
+    /// When `isConnected == false` the continuation is always parked. The
+    /// .appex connection is transient — `SafariWebExtensionHandler` creates
+    /// a new `MailboxClient` per `beginRequest` call, so a "was connected,
+    /// is now disconnected" state is NORMAL between tool invocations and
+    /// does NOT mean no further response can arrive. Only the timeout
+    /// (already implemented below) or a mid-receive disconnect surfaced via
+    /// `_closeClientLocked` should resolve the continuation as an error.
     func awaitResponse(id: String, timeout: TimeInterval) async throws -> ToolResponse {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<ToolResponse, Error>) in
             ipcQueue.async {
-                // Fast-fail only when the connection has been established and
-                // then dropped — not while still waiting for the first client.
-                if !self.isConnected && self.hasEverBeenConnected {
-                    cont.resume(throwing: POSIXError(.ENOTCONN))
-                    return
-                }
                 // Defense-in-depth: detect a duplicate registration on the
                 // same id before we overwrite it. This shouldn't happen in
                 // practice (request ids are UUIDs), but if it ever does, the

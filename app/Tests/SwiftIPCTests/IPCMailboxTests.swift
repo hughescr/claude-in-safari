@@ -279,23 +279,33 @@ final class IPCMailboxTests: XCTestCase {
     }
 
     /// `send` tears down the client connection on write failure so
-    /// queued waiters fast-fail with `ENOTCONN` instead of holding the
-    /// continuation for the full timeout against a dead peer. Symmetric
-    /// with `MailboxClient.send` which calls `_disconnectLocked()` on
-    /// the same path. Pre-fix, `IPCMailbox.send` left `isConnected=true`
-    /// and `clientFd` unchanged after a write throw; the next
-    /// `awaitResponse` would wait its full ~30s timeout against the
-    /// dead fd before failing.
+    /// REGISTERED waiters (continuations already in `pendingResponses`) are
+    /// resolved immediately with `ENOTCONN` rather than held for the full
+    /// timeout against a dead peer. Symmetric with `MailboxClient.send` which
+    /// calls `_disconnectLocked()` on the same path.
     ///
-    /// We force the failure by closing the peer's read end and waiting
-    /// briefly for the kernel to deliver `EPIPE` to the server's
-    /// `write(2)`. Then we verify:
-    ///   1) the `send` throws,
-    ///   2) `isConnected` flips back to false,
-    ///   3) a subsequent `awaitResponse` fails fast with `ENOTCONN`.
+    /// Note: the .appex connection is transient — `SafariWebExtensionHandler`
+    /// creates a new `MailboxClient` per `beginRequest` call. After a
+    /// write-induced teardown the mailbox returns to a "disconnected but may
+    /// reconnect" state. New `awaitResponse` calls therefore park (timeout
+    /// governs) rather than fast-failing — the next .appex request will
+    /// reconnect and deliver the response. The test below verifies:
+    ///   1) a PENDING continuation (registered BEFORE the write failure) is
+    ///      resolved fast with ENOTCONN via `_closeClientLocked`.
+    ///   2) `isConnected` flips back to false after the failure.
+    ///   3) a NEW `awaitResponse` call (registered AFTER teardown) parks and
+    ///      times out with ETIMEDOUT — it does NOT fast-fail with ENOTCONN.
     func testSendTearsDownOnWriteFailure() async throws {
         let (mailbox, peer) = try await makeConnectedPair()
         defer { mailbox.stop(); peer.close() }
+
+        // Register a pending response BEFORE we trigger the write failure.
+        // `_closeClientLocked()` will immediately resume this with ENOTCONN.
+        let pendingTask = Task {
+            try await mailbox.awaitResponse(id: "pre-teardown", timeout: 5.0)
+        }
+        // Give the continuation time to land in pendingResponses.
+        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
 
         // Close the peer side. The server's next `write(2)` will return
         // -1 with errno=EPIPE (or get -1 with errno=ECONNRESET on some
@@ -321,6 +331,20 @@ final class IPCMailboxTests: XCTestCase {
         }
         XCTAssertTrue(sawThrow, "expected at least one send to throw against a dead peer")
 
+        // The pre-registered continuation must resolve fast with ENOTCONN
+        // (via _closeClientLocked, which drains pendingResponses immediately).
+        let pendingStart = Date()
+        do {
+            _ = try await pendingTask.value
+            XCTFail("expected ENOTCONN for pre-registered waiter")
+        } catch let err as POSIXError where err.code == .ENOTCONN {
+            // ok — _closeClientLocked resolved this fast
+        } catch {
+            XCTFail("expected ENOTCONN for pre-registered waiter, got \(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(pendingStart), 1.0,
+                          "pre-registered awaitResponse must resolve fast on write tear-down")
+
         // After tear-down `isConnected` must be false. Allow a brief
         // window because `_closeClientLocked` runs on the ipc queue and
         // the cancel handler is async. 200ms is generous.
@@ -331,19 +355,21 @@ final class IPCMailboxTests: XCTestCase {
         XCTAssertFalse(mailbox.isConnected,
                        "send() failure must tear down the connection")
 
-        // The headline: a subsequent `awaitResponse` must fail FAST
-        // (not wait the full timeout). Pre-fix this would block ~30s.
-        let start = Date()
+        // A NEW `awaitResponse` call after teardown must PARK (not fast-fail).
+        // The .appex may reconnect with a new MailboxClient on the next
+        // beginRequest; hard-failing here would prevent that recovery.
+        let newStart = Date()
         do {
-            _ = try await mailbox.awaitResponse(id: "post-teardown", timeout: 5.0)
-            XCTFail("expected ENOTCONN")
-        } catch let err as POSIXError where err.code == .ENOTCONN {
-            // ok
+            _ = try await mailbox.awaitResponse(id: "post-teardown", timeout: 0.2)
+            XCTFail("expected ETIMEDOUT for post-teardown waiter (no peer to respond)")
+        } catch let err as POSIXError where err.code == .ETIMEDOUT {
+            // ok — parked and timed out as expected
         } catch {
-            XCTFail("expected ENOTCONN, got \(error)")
+            XCTFail("expected ETIMEDOUT for post-teardown waiter, got \(error)")
         }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.0,
-                          "awaitResponse must fast-fail after a write tear-down")
+        // Must have waited at least the short timeout (not returned instantly).
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(newStart), 0.1,
+                                    "post-teardown awaitResponse should park, not fast-fail")
     }
 
     /// Fix-up #12: after `bind(2)` the socket file should be chmod'd to
