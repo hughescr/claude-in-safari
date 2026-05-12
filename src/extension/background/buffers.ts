@@ -66,10 +66,23 @@ export interface DrainOptions {
 }
 
 /**
+ * Options accepted by the {@link BufferStore} constructor.
+ */
+export interface BufferStoreOptions extends BufferCapacities {
+    /**
+     * Optional callback invoked synchronously after any mutation
+     * (push, drain-with-clear, dropTab). Used by the background page to
+     * schedule a debounced flush to `chrome.storage.local`. Kept cheap —
+     * must never block or throw.
+     */
+    onMutate?: () => void
+}
+
+/**
  * Per-tab buffer container. Keep `BufferStore` instances scoped per
  * background-page instance; the page may be unloaded and reloaded by Safari,
  * which is fine — buffers are inherently best-effort and don't survive
- * page restarts.
+ * page restarts without the Storage API integration.
  */
 export class BufferStore {
     private readonly consoleByTab = new Map<number, CapturedConsoleMessage[]>();
@@ -78,11 +91,25 @@ export class BufferStore {
 
     private readonly capacities: BufferCapacities;
 
-    public constructor(capacities: BufferCapacities = DEFAULT_CAPACITIES) {
+    private onMutate: (() => void) | undefined;
+
+    public constructor(opts: BufferStoreOptions = DEFAULT_CAPACITIES) {
         this.capacities = {
-            console: clampCap(capacities.console, DEFAULT_CAPACITIES.console),
-            network: clampCap(capacities.network, DEFAULT_CAPACITIES.network),
+            console: clampCap(opts.console, DEFAULT_CAPACITIES.console),
+            network: clampCap(opts.network, DEFAULT_CAPACITIES.network),
         };
+        this.onMutate = opts.onMutate;
+    }
+
+    /**
+     * Wire (or replace) the `onMutate` callback after construction. Used by
+     * `index.ts` to break the circular dependency between `BufferStore` and
+     * the `DebouncedFlusher` that needs a reference to `buffers.snapshot()`.
+     *
+     * Calling this replaces any `onMutate` supplied in the constructor.
+     */
+    public wireOnMutate(cb: () => void): void {
+        this.onMutate = cb;
     }
 
     /** Push a captured payload into the right buffer. Silently no-ops on bad data. */
@@ -90,34 +117,72 @@ export class BufferStore {
         if(!Number.isInteger(tabId) || tabId < 0) {
             return;
         }
+        if(!this.pushIntoBuffer(tabId, payload)) {
+            return;
+        }
+        this.onMutate?.();
+    }
+
+    private pushIntoBuffer(tabId: number, payload: CapturedPayload): boolean {
         if(payload.channel === 'console') {
             const entry = payload.entry as CapturedConsoleMessage;
             if(!isConsoleEntry(entry)) {
-                return;
+                return false;
             }
             pushBounded(this.consoleByTab, tabId, entry, this.capacities.console);
-        } else if(payload.channel === 'network') {
-            const entry = payload.entry as CapturedNetworkRequest;
-            if(!isNetworkEntry(entry)) {
-                return;
-            }
-            pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
+            return true;
         }
+        // channel === 'network' (the only other discriminant in CapturedPayload).
+        const entry = payload.entry as CapturedNetworkRequest;
+        if(!isNetworkEntry(entry)) {
+            return false;
+        }
+        pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
+        return true;
     }
 
     /** Snapshot the console buffer for a tab. Returns `[]` if the tab has none. */
     public drainConsole(tabId: number, options: DrainOptions = {}): CapturedConsoleMessage[] {
-        return drainBuffer(this.consoleByTab, tabId, options);
+        const result = drainBuffer(this.consoleByTab, tabId, options);
+        if(options.clear === true && result.length > 0) {
+            this.onMutate?.();
+        }
+        return result;
     }
 
     public drainNetwork(tabId: number, options: DrainOptions = {}): CapturedNetworkRequest[] {
-        return drainBuffer(this.networkByTab, tabId, options);
+        const result = drainBuffer(this.networkByTab, tabId, options);
+        if(options.clear === true && result.length > 0) {
+            this.onMutate?.();
+        }
+        return result;
     }
 
     /** Drop all buffered state for `tabId`. Used by the background's `tabs.onRemoved` hook. */
     public dropTab(tabId: number): void {
+        const had = this.consoleByTab.has(tabId) || this.networkByTab.has(tabId);
         this.consoleByTab.delete(tabId);
         this.networkByTab.delete(tabId);
+        if(had) {
+            this.onMutate?.();
+        }
+    }
+
+    /**
+     * Serializable snapshot of the entire store. Used by the storage flusher
+     * to persist the current state. The snapshot captures all tabs' buffers
+     * at the moment of the call; it is not live.
+     */
+    public snapshot(): { console: Record<number, CapturedConsoleMessage[]>, network: Record<number, CapturedNetworkRequest[]> } {
+        const consoleSnap: Record<number, CapturedConsoleMessage[]> = {};
+        for(const [tabId, entries] of this.consoleByTab) {
+            consoleSnap[tabId] = [...entries];
+        }
+        const networkSnap: Record<number, CapturedNetworkRequest[]> = {};
+        for(const [tabId, entries] of this.networkByTab) {
+            networkSnap[tabId] = [...entries];
+        }
+        return { console: consoleSnap, network: networkSnap };
     }
 
     /** Test introspection: number of entries currently buffered for a tab. */

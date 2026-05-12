@@ -191,6 +191,152 @@ describe('handleShimMessage', () => {
     });
 });
 
+function makeStoreWithCounter(
+    cap = 100
+): { store: BufferStore, count: () => number, reset: () => void } {
+    let calls = 0;
+    const store = new BufferStore({
+        console:  cap,
+        network:  cap,
+        onMutate: () => {
+            calls += 1;
+        },
+    });
+    return {
+        store,
+        count: () => calls,
+        reset: () => {
+            calls = 0;
+        },
+    };
+}
+
+describe('BufferStore onMutate callback', () => {
+    it('fires onMutate after push with a valid console payload', () => {
+        const { store, count } = makeStoreWithCounter();
+        store.push(1, consolePayload('a'));
+        expect(count()).toBe(1);
+    });
+
+    it('fires onMutate after push with a valid network payload', () => {
+        const { store, count } = makeStoreWithCounter();
+        store.push(1, networkPayload('https://x'));
+        expect(count()).toBe(1);
+    });
+
+    it('does NOT fire onMutate for invalid tab id', () => {
+        const { store, count } = makeStoreWithCounter();
+        store.push(-1, consolePayload('a'));
+        expect(count()).toBe(0);
+    });
+
+    it('does NOT fire onMutate for malformed payload', () => {
+        const { store, count } = makeStoreWithCounter();
+        const bad: CapturedPayload = {
+            kind:    'captured',
+            channel: 'console',
+            entry:   {} as unknown as CapturedConsoleMessage,
+        };
+        store.push(1, bad);
+        expect(count()).toBe(0);
+    });
+
+    it('fires onMutate after drainConsole({ clear: true }) with entries', () => {
+        const { store, count, reset } = makeStoreWithCounter();
+        store.push(1, consolePayload('a'));
+        reset(); // reset after push
+        store.drainConsole(1, { clear: true });
+        expect(count()).toBe(1);
+    });
+
+    it('does NOT fire onMutate after drainConsole({ clear: true }) on empty buffer', () => {
+        const { store, count } = makeStoreWithCounter();
+        store.drainConsole(42, { clear: true });
+        expect(count()).toBe(0);
+    });
+
+    it('fires onMutate after drainNetwork({ clear: true }) with entries', () => {
+        const { store, count, reset } = makeStoreWithCounter();
+        store.push(1, networkPayload('https://x'));
+        reset();
+        store.drainNetwork(1, { clear: true });
+        expect(count()).toBe(1);
+    });
+
+    it('does NOT fire onMutate after drainNetwork({ clear: false })', () => {
+        const { store, count, reset } = makeStoreWithCounter();
+        store.push(1, networkPayload('https://x'));
+        reset();
+        store.drainNetwork(1, { clear: false });
+        expect(count()).toBe(0);
+    });
+
+    it('fires onMutate after dropTab when state was present', () => {
+        const { store, count, reset } = makeStoreWithCounter();
+        store.push(1, consolePayload('a'));
+        reset();
+        store.dropTab(1);
+        expect(count()).toBe(1);
+    });
+
+    it('does NOT fire onMutate after dropTab when tab was empty', () => {
+        const { store, count } = makeStoreWithCounter();
+        store.dropTab(99);
+        expect(count()).toBe(0);
+    });
+
+    it('wireOnMutate replaces the constructor-supplied callback', () => {
+        let constructorCalls = 0;
+        let wireCalls = 0;
+        const store = new BufferStore({
+            console:  100,
+            network:  100,
+            onMutate: () => {
+                constructorCalls += 1;
+            },
+        });
+        store.wireOnMutate(() => {
+            wireCalls += 1;
+        });
+        store.push(1, consolePayload('a'));
+        expect(constructorCalls).toBe(0);
+        expect(wireCalls).toBe(1);
+    });
+});
+
+describe('BufferStore.snapshot', () => {
+    it('returns empty snapshot for a new store', () => {
+        const store = new BufferStore();
+        const snap = store.snapshot();
+        expect(snap.console).toEqual({});
+        expect(snap.network).toEqual({});
+    });
+
+    it('snapshot includes all tabs and entries', () => {
+        const store = new BufferStore();
+        for(const payload of [consolePayload('a'), consolePayload('b')]) {
+            store.push(1, payload);
+        }
+        store.push(2, networkPayload('https://x'));
+        const snap = store.snapshot();
+        expect(Object.keys(snap.console)).toEqual(['1']);
+        expect(snap.console[1]).toHaveLength(2);
+        expect(Object.keys(snap.network)).toEqual(['2']);
+        expect(snap.network[2]).toHaveLength(1);
+    });
+
+    it('snapshot is a copy — mutations do not affect the live store', () => {
+        const store = new BufferStore();
+        store.push(1, consolePayload('original'));
+        const snap = store.snapshot();
+        // The snapshot returns typed arrays; add a bogus entry to the snapshot copy
+        // and verify the live store is unaffected.
+        // Mutate the snapshot array — the live store should be unaffected.
+        snap.console[1]?.push({ t: 999, level: 'log', args: ['injected'] });
+        expect(store.sizes(1).console).toBe(1);
+    });
+});
+
 describe('attachShimListener', () => {
     it('subscribes to runtime.onMessage and routes payloads on emit', () => {
         const store = new BufferStore();

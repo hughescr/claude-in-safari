@@ -43,12 +43,11 @@ import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './bu
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
 import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
+import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, type StorageLocalLike } from './storage';
 
-// DEFERRED (T12): refMap, BufferStore, and gif-recorder state are in-memory
-// and are lost when the bg page is unloaded. Migrate to the Storage API so
-// that partial state (captured console/network buffers, ref_id allocations)
-// survives idle-unload cycles. Phase 1 smoke test (tabs_context_mcp) does
-// not exercise these.
+// DEFERRED (T12 — refMap): refMap is recreated fresh on every bg-page load.
+// Ref IDs allocated in a previous load are lost; the host would need to
+// re-query them. Migrate to Storage API for T12 commit 9.
 
 // ─────────────────────────── browser API resolution ──────────────────────────
 
@@ -86,13 +85,46 @@ function resolveBrowserApi(): ProductionBrowserApi | undefined {
  */
 const config = loadConfig();
 
-// DEFERRED (T12): BufferStore is recreated fresh on every bg-page load.
-// Console and network entries captured before an idle-unload are lost.
-// Acceptable for Phase 1; migrate to Storage API for T12.
+// Resolve the storage API surface. Mirrors the alarms resolution pattern.
+// In the Node/test environment neither `browser` nor `chrome` is available —
+// guard and keep `storageCandidate` undefined so flushers are no-ops.
+const storageLocalHost = globalThis as {
+    browser?: { storage?: { local?: StorageLocalLike } }
+    chrome?:  { storage?: { local?: StorageLocalLike } }
+};
+const storageCandidate = storageLocalHost.browser?.storage?.local ?? storageLocalHost.chrome?.storage?.local;
+
+const backgroundStorage = storageCandidate === undefined
+    ? undefined
+    : makeBackgroundStorage(storageCandidate);
+
+/**
+ * Per-tab capture buffers. `onMutate` is wired below after the flusher
+ * is constructed to avoid the circular-reference problem.
+ */
 const buffers = new BufferStore({
     console: config.maxConsoleBufferPerTab,
     network: config.maxNetworkBufferPerTab,
 });
+
+/**
+ * Debounced flusher that writes the buffers snapshot to storage when the
+ * BufferStore is mutated. Only created when storage is available.
+ */
+const bufferFlusher = backgroundStorage === undefined
+    ? undefined
+    : new DebouncedFlusher(
+        STORAGE_KEY_BUFFERS,
+        () => ({ ...buffers.snapshot(), savedAt: Date.now() }),
+        { storage: backgroundStorage }
+    );
+
+// Wire the onMutate callback now that both objects are initialized.
+if(bufferFlusher !== undefined) {
+    buffers.wireOnMutate(() => {
+        bufferFlusher.schedule();
+    });
+}
 
 /**
  * Adapter that lets `ext-drains` consume `BufferStore` without a hard
@@ -106,9 +138,6 @@ const drainSource: DrainSource = {
 
 const browserApi = resolveBrowserApi();
 
-// DEFERRED (T12): refMap is recreated fresh on every bg-page load. Ref IDs
-// allocated in a previous load are lost; the host would need to re-query them.
-// Acceptable for Phase 1. Migrate to Storage API for T12.
 const registry = browserApi === undefined
     ? undefined
     : buildProductionRegistry({ browser: browserApi, refMap, drainSource });
