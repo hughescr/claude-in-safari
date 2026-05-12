@@ -121,6 +121,77 @@ final class ToolDispatcher: @unchecked Sendable {
             return nativeResult
         }
 
+        // Cold-launch pre-check: gate dispatch on bg-page readiness.
+        //
+        // The root cause of the cold-launch timeout bug (0/7 first-call
+        // success in stress testing): `dispatchMessage`'s completion fires
+        // when the *.appex* accepts the message, not when the *background
+        // page* has wired up its `port.onMessage` listener. On cold launch
+        // there is a ~7-15s gap between the two events. Without this gate,
+        // the tool_request arrives in JS before the listener is wired and
+        // is silently dropped; the mailbox waiter then times out at 30s.
+        //
+        // Fix: if Safari isn't running OR the bg page hasn't yet sent its
+        // Hello handshake, pro-actively launch Safari now and wait up to
+        // 25s for the bg page to become ready. 25s gives generous headroom
+        // (empirically Safari + extension + bg page bootstrap in 7-13s
+        // under cold load) while leaving 5s for the actual dispatchMessage
+        // round-trip under the 30s total request timeout.
+        //
+        // On warm calls (Safari running, bg page already ready) the
+        // `isBgPageReady` check returns immediately — zero latency overhead.
+        // The pre-check is only meaningful when the mailbox is actually
+        // listening. In unit tests that exercise only the native dispatch
+        // fast-path, the mailbox is constructed but never started — the
+        // pre-check would wait forever for a Hello that can never arrive.
+        // Skip entirely in that case.
+        let safariRunning = !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.apple.Safari"
+        ).isEmpty
+        if mailbox.isListening && (!safariRunning || !mailbox.isBgPageReady) {
+            logger.info(
+                "Cold-launch pre-check: safariRunning=\(safariRunning, privacy: .public) isBgPageReady=\(self.mailbox.isBgPageReady, privacy: .public) — launching Safari and waiting for bg page"
+            )
+            // Launch Safari pro-actively. NSWorkspace.openApplication is
+            // idempotent when Safari is already running (returns the existing
+            // instance). We use `activates: false` so we don't steal focus
+            // from whatever the user is doing.
+            let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            config.addsToRecentItems = false
+            try await withCheckedThrowingContinuation { (launchCont: CheckedContinuation<Void, Error>) in
+                NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
+                    guard let self else {
+                        launchCont.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+                        return
+                    }
+                    if let launchError {
+                        self.logger.error(
+                            "Cold-launch pre-check: Safari launch failed: \(String(describing: launchError), privacy: .public)"
+                        )
+                        launchCont.resume(throwing: DispatchError.browserUnavailable(
+                            "Safari is not running and could not be launched: \(launchError.localizedDescription)"
+                        ))
+                    } else {
+                        launchCont.resume()
+                    }
+                }
+            }
+            // Wait for the bg page to announce itself via Hello.
+            // Headroom: 25s = generous bootstrap ceiling (empirical 7-13s)
+            // with 5s left for the dispatchMessage round-trip.
+            let bgReadyTimeout = requestTimeout - 5.0
+            do {
+                try await mailbox.waitForBgPageReady(timeout: max(bgReadyTimeout, 5.0))
+            } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+                throw DispatchError.browserUnavailable(
+                    "Safari did not become ready within \(Int(max(bgReadyTimeout, 5.0)))s — extension may not be installed or enabled"
+                )
+            }
+            logger.info("Cold-launch pre-check complete: bg page is ready, proceeding with dispatch")
+        }
+
         // Default path: push the tool_request to the Safari extension's
         // background JS via SFSafariApplication.dispatchMessage.
         // The API launches Safari if it isn't already running.
@@ -232,16 +303,17 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// One-shot Safari launch + retry of `dispatchMessage`. Called when
     /// the first `dispatchMessage` attempt returns an error (typically
-    /// because Safari was not running). We open Safari via NSWorkspace,
-    /// wait for the .appex to connect to the mailbox (ensuring the
-    /// background script is alive), then retry dispatchMessage once.
+    /// because Safari was not running or the extension wasn't found). We
+    /// open Safari via NSWorkspace, wait for the background page to send
+    /// its Hello handshake (ensuring it is alive and subscribed to
+    /// `port.onMessage`), then retry dispatchMessage once.
     /// If the retry also fails we surface `browserUnavailable` — no loop.
     ///
-    /// The wait for mailbox connection is critical: `dispatchMessage` called
+    /// The wait for bg-page readiness is critical: `dispatchMessage` called
     /// immediately after Safari launches still sees `SFErrorNoExtensionFound`
     /// because the extension background hasn't loaded yet. By parking until
-    /// `mailbox.waitForFirstConnection` resolves we guarantee the background
-    /// is running before we push the tool_request.
+    /// `mailbox.waitForBgPageReady` resolves we guarantee the background
+    /// is live and subscribed before we push the tool_request.
     private func launchSafariAndRetryDispatch(
         userInfo: [String: Any],
         continuation: CheckedContinuation<Void, Error>
@@ -265,25 +337,27 @@ final class ToolDispatcher: @unchecked Sendable {
                 ))
                 return
             }
-            // Safari is launching. Wait for the .appex background to connect
-            // to the mailbox before retrying dispatchMessage — calling it too
-            // early (before the background script runs `bridge.connect()`)
-            // still returns SFErrorNoExtensionFound even though Safari is up.
+            // Safari is launching. Wait for the background page to send its
+            // Hello handshake before retrying dispatchMessage — calling it
+            // too early (before `port.onMessage` is wired in the bg page)
+            // causes the tool_request to be dropped silently on the JS side.
             Task { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
                     return
                 }
                 do {
-                    // 10s: generous ceiling for Safari's extension background
-                    // to finish loading.
-                    try await self.mailbox.waitForFirstConnection(timeout: 10.0)
+                    // 15s: generous ceiling for Safari's extension background
+                    // page to finish loading after a dispatchMessage failure.
+                    // The normal (pre-check) path uses 25s; the retry path is
+                    // shorter because dispatchMessage already bought us some time.
+                    try await self.mailbox.waitForBgPageReady(timeout: 15.0)
                 } catch {
                     self.logger.error(
-                        "Timed out waiting for extension to connect after Safari launch: \(String(describing: error), privacy: .public)"
+                        "Timed out waiting for bg page Hello after Safari launch: \(String(describing: error), privacy: .public)"
                     )
                     continuation.resume(throwing: DispatchError.browserUnavailable(
-                        "Safari launched but extension did not become reachable within 10s"
+                        "Safari launched but extension background page did not become ready within 15s"
                     ))
                     return
                 }

@@ -29,8 +29,34 @@ final class IPCMailbox: @unchecked Sendable {
 
     // MARK: - Public state (read-only externally)
 
+    /// True iff the mailbox is actively listening for incoming connections.
+    /// False before `start()` is called and after `stop()`. Used by
+    /// `ToolDispatcher` to skip the cold-launch pre-check when the mailbox
+    /// was never started (e.g. in unit tests that only exercise the native
+    /// dispatch fast-path).
+    var isListening: Bool {
+        ipcQueue.sync { listenFd >= 0 }
+    }
+
     /// True iff a peer is currently connected.
     private(set) var isConnected: Bool = false
+
+    /// True iff the current Safari session's background page has sent a Hello
+    /// envelope and is therefore ready to receive `dispatchMessage` payloads.
+    ///
+    /// Set to `true` when a `.hello` envelope is delivered via the inbound
+    /// stream. Reset to `false` whenever the .appex disconnects (in
+    /// `_closeClientLocked`). This is distinct from `isConnected` (a live
+    /// socket) and `hasEverBeenConnected` (any connection ever): it tracks
+    /// whether the CURRENT Safari session's background script has finished
+    /// its startup handshake and is subscribed to `port.onMessage`.
+    ///
+    /// On cold launch: dispatchMessage fires → .appex spawns → accepts
+    /// message → completion callback fires (triggering `awaitResponse`
+    /// registration) → bg page hasn't loaded yet → message dropped. The fix
+    /// is to gate dispatch on `isBgPageReady` via `waitForBgPageReady`, which
+    /// parks until the Hello arrives (Hello = "bg page alive and wired").
+    private(set) var isBgPageReady: Bool = false
 
     // MARK: - Private state
 
@@ -98,6 +124,17 @@ final class IPCMailbox: @unchecked Sendable {
         let continuation: CheckedContinuation<Void, Error>
     }
     private var firstConnectionWaiters: [FirstConnectionWaiter] = []
+
+    /// Waiters registered by `waitForBgPageReady(timeout:)`. Resolved when
+    /// a `.hello` envelope arrives on the inbound stream (meaning the
+    /// background page has finished its startup handshake). All waiting
+    /// continuations are resumed at once; after the Hello lands `isBgPageReady`
+    /// is `true` and new callers return immediately.
+    private struct BgPageReadyWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    private var bgPageReadyWaiters: [BgPageReadyWaiter] = []
 
     // MARK: - Init / start
 
@@ -613,6 +650,41 @@ final class IPCMailbox: @unchecked Sendable {
         }
     }
 
+    /// Park until the current Safari session's background page has sent its
+    /// Hello envelope (meaning it is alive and subscribed to `port.onMessage`),
+    /// or until `timeout` seconds elapse.
+    ///
+    /// Called by `ToolDispatcher.call(...)` as a pre-dispatch gate on cold
+    /// launch: `dispatchMessage`'s completion fires as soon as the *.appex*
+    /// accepts the message — which is several seconds before the background
+    /// page finishes loading. Without this gate the tool_request is delivered
+    /// to JS before `port.onMessage` is wired up and is silently dropped.
+    ///
+    /// Returns immediately when `isBgPageReady` is already `true`.
+    /// Throws `POSIXError(.ETIMEDOUT)` if no Hello arrives within `timeout`.
+    func waitForBgPageReady(timeout: TimeInterval) async throws {
+        let waiterId = UUID()
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            ipcQueue.async {
+                // Already ready — return immediately.
+                if self.isBgPageReady {
+                    cont.resume()
+                    return
+                }
+                // Park until a Hello envelope is delivered.
+                self.bgPageReadyWaiters.append(BgPageReadyWaiter(id: waiterId, continuation: cont))
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                guard let self else { return }
+                self.ipcQueue.async {
+                    guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                    let waiter = self.bgPageReadyWaiters.remove(at: idx)
+                    waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
+                }
+            }
+        }
+    }
+
     // MARK: - Accept / read loop (runs on ipcQueue)
 
     private func handleAccept() {
@@ -800,6 +872,21 @@ final class IPCMailbox: @unchecked Sendable {
     }
 
     private func deliver(_ env: Envelope) {
+        // 0) Hello envelopes mark the background page as ready. Set the flag
+        //    and wake any `waitForBgPageReady` waiters. This happens before
+        //    the generic delivery routing below — the Hello is a handshake
+        //    signal, not a tool envelope, and we want the flag set regardless
+        //    of whether any other hook or waiter is registered.
+        if case .hello = env {
+            isBgPageReady = true
+            logger.info("Bg page ready (Hello received)")
+            if !bgPageReadyWaiters.isEmpty {
+                let waiters = bgPageReadyWaiters
+                bgPageReadyWaiters.removeAll()
+                for w in waiters { w.continuation.resume() }
+            }
+        }
+
         // 1) Tool responses route to the dispatcher's id-keyed waiters first.
         if case .toolResponse(let resp) = env {
             if let cont = pendingResponses.removeValue(forKey: resp.id) {
@@ -878,6 +965,10 @@ final class IPCMailbox: @unchecked Sendable {
     private func _closeClientLocked() {
         guard isConnected else { return }
         isConnected = false
+        // Reset bg-page readiness: the .appex disconnect means the current
+        // Safari session's background page may no longer be alive. The next
+        // connection must re-establish readiness by sending a fresh Hello.
+        isBgPageReady = false
         readSource?.cancel()
         readSource = nil
         // (cancel handler will close the fd)
@@ -885,6 +976,9 @@ final class IPCMailbox: @unchecked Sendable {
         // left intact. The .appex reconnects per-request; a disconnect does
         // not mean the response is lost. Timeout handlers clean up orphaned
         // entries after 30s.
+        // NOTE: bgPageReadyWaiters are also intentionally left intact on
+        // disconnect. The bg page will reconnect and send Hello — no need
+        // to fail existing waiters; they will be resolved by the next Hello.
         logger.info("Mailbox client disconnected")
         onDisconnect?()
     }
