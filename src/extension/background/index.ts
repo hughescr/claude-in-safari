@@ -50,11 +50,6 @@ import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
 // survives idle-unload cycles. Phase 1 smoke test (tabs_context_mcp) does
 // not exercise these.
 
-// DEFERRED (T11): setTimeout/setInterval in bridge/reconnect.ts,
-// capture/gif-creator.ts, and capture/computer.ts will not survive bg-page
-// unloads. Migrate to `browser.alarms` for reconnect scheduling and rethink
-// the gif/computer timer model. Phase 1 does not exercise these paths.
-
 // ─────────────────────────── browser API resolution ──────────────────────────
 
 /**
