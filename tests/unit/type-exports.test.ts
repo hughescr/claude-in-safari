@@ -97,12 +97,11 @@ describe('Bridge + dispatch types', () => {
         expect(state).toBe('idle');
 
         const reconnectOpts: ReconnectingBridgeOptions = {
-            hostName:            'h',
-            connectNative:       nativeOpts.connectNative,
-            reconnectBackoffMs:  [100],
-            heartbeatIntervalMs: 1000,
-            extensionVersion:    '0.0.0',
-            userAgent:           'ua',
+            hostName:           'h',
+            connectNative:      nativeOpts.connectNative,
+            reconnectBackoffMs: [100],
+            extensionVersion:   '0.0.0',
+            userAgent:          'ua',
         };
         const status: BridgeStatus = 'idle';
         const statusListener: StatusListener = _s => undefined;

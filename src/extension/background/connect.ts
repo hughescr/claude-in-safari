@@ -143,10 +143,9 @@ export function setupBridge(options: SetupBridgeOptions = {}): ReconnectingBridg
     const connectNative = options.connectNative ?? defaultConnectNative;
 
     return new ReconnectingBridgeImpl({
-        hostName:            config.nativeMessagingHostName,
+        hostName:           config.nativeMessagingHostName,
         connectNative,
-        reconnectBackoffMs:  config.reconnectBackoffMs,
-        heartbeatIntervalMs: config.heartbeatIntervalMs,
+        reconnectBackoffMs: config.reconnectBackoffMs,
         extensionVersion,
         userAgent,
     });

@@ -35,7 +35,10 @@ describe('loadConfig', () => {
         const cfg = loadConfig();
         expect(cfg.nativeMessagingHostName).toBe('com.rungie.claude-in-safari');
         expect(cfg.requestTimeoutMs).toBe(30_000);
-        expect(cfg.heartbeatIntervalMs).toBe(15_000);
+        // Default is now 60_000 ms (1 min) to match the alarms API granularity
+        // (periodInMinutes: 1). The 15_000 ms default was for the old
+        // setTimeout-based heartbeat chain which no longer runs.
+        expect(cfg.heartbeatIntervalMs).toBe(60_000);
         expect(cfg.reconnectBackoffMs).toEqual([500, 1000, 2000, 5000, 10_000]);
         expect(cfg.logLevel).toBe('info');
         expect(cfg.warnings).toEqual([]);
@@ -66,7 +69,7 @@ describe('loadConfig', () => {
         process.env.CLAUDE_SAFARI_HEARTBEAT = '0';
         process.env.CLAUDE_SAFARI_REQUEST_TIMEOUT = '-1';
         const cfg = loadConfig();
-        expect(cfg.heartbeatIntervalMs).toBe(15_000);
+        expect(cfg.heartbeatIntervalMs).toBe(60_000); // falls back to new default
         expect(cfg.requestTimeoutMs).toBe(30_000);
         expect(cfg.warnings.length).toBe(2);
     });

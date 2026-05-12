@@ -5,17 +5,18 @@
  * Responsibilities:
  *   - Open the port; on transport failure, walk the backoff schedule.
  *   - Send a `Hello` envelope immediately on every successful connect.
- *   - Run a periodic `Heartbeat` while connected.
  *   - Surface lifecycle to subscribers (`connecting | connected |
  *     disconnected | error`) without leaking the underlying `NativePort`.
  *
- * ## Why is the heartbeat a setTimeout chain rather than setInterval?
+ * ## Heartbeat delivery
  *
- * Non-persistent background pages can be unloaded by the browser between
- * tool calls; `setInterval` drift in that environment is a footgun. We
- * schedule the next tick after each successful post, which gives us natural
- * cancellation on disconnect and avoids the "fire 50 stacked heartbeats
- * when the page reloads" failure mode.
+ * Heartbeat ticks are no longer scheduled by a `setTimeout` chain inside
+ * this class. Instead, callers wire `browser.alarms` via
+ * `installBridgeAlarms` (see `src/extension/bridge/alarms.ts`) and call
+ * `sendHeartbeatTick()` on each alarm fire. This design survives idle-unload
+ * cycles of the non-persistent background page: alarms are persisted by the
+ * browser and delivered after a page reload, whereas a `setTimeout` callback
+ * is silently dropped when the page unloads.
  *
  * ## Backoff
  *
@@ -35,20 +36,26 @@ import {
 export type BridgeStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error';
 
 export interface ReconnectingBridgeOptions {
-    hostName:            string
-    connectNative:       ConnectNativeFn
+    hostName:           string
+    connectNative:      ConnectNativeFn
     /** Reconnect schedule (ms). Walked index-by-index; sticks at the last value. */
-    reconnectBackoffMs:  readonly number[]
-    /** Cadence of the lifecycle heartbeat. */
-    heartbeatIntervalMs: number
+    reconnectBackoffMs: readonly number[]
     /** Reported in the `Hello` envelope. */
-    extensionVersion:    string
+    extensionVersion:   string
     /** Reported in the `Hello` envelope. */
-    userAgent:           string
+    userAgent:          string
     /** Optional clock; defaults to `Date.now`. Tests inject a deterministic one. */
-    now?:                () => number
+    now?:               () => number
     /** Optional parse-error sink, forwarded to {@link NativePort}. */
-    onParseError?:       ParseErrorHandler
+    onParseError?:      ParseErrorHandler
+    /**
+     * Optional callback invoked when the reconnect backoff schedule enters
+     * its long-tail phase (index ≥ 3 of the schedule). The caller should
+     * register a `browser.alarms` one-shot to wake the bridge after an
+     * appropriate delay; without it the bridge simply waits for an explicit
+     * `connect()` call. See `makeRecoverAlarmTrigger` in `alarms.ts`.
+     */
+    onLongBackoffNeeded?: () => void
 }
 
 export type StatusListener = (status: BridgeStatus) => void;
@@ -61,8 +68,9 @@ export type EnvelopeListener = (env: Envelope) => void;
  * about it.
  */
 export class ReconnectingBridge {
-    private readonly opts: Required<Omit<ReconnectingBridgeOptions, 'onParseError'>> & {
-        onParseError?: ParseErrorHandler
+    private readonly opts: Required<Omit<ReconnectingBridgeOptions, 'onParseError' | 'onLongBackoffNeeded'>> & {
+        onParseError?:      ParseErrorHandler
+        onLongBackoffNeeded?: () => void
     };
 
     private port: NativePort | undefined;
@@ -75,8 +83,6 @@ export class ReconnectingBridge {
 
     private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
-    private heartbeatTimer: ReturnType<typeof setTimeout> | undefined;
-
     private stopped = false;
 
     private readonly statusListeners = new Set<StatusListener>();
@@ -88,11 +94,11 @@ export class ReconnectingBridge {
             hostName:            options.hostName,
             connectNative:       options.connectNative,
             reconnectBackoffMs:  options.reconnectBackoffMs,
-            heartbeatIntervalMs: options.heartbeatIntervalMs,
             extensionVersion:    options.extensionVersion,
             userAgent:           options.userAgent,
             now:                 options.now ?? ((): number => Date.now()),
             onParseError:        options.onParseError,
+            onLongBackoffNeeded: options.onLongBackoffNeeded,
         };
     }
 
@@ -148,13 +154,12 @@ export class ReconnectingBridge {
     }
 
     /**
-     * Permanently stop the bridge. Cancels any pending reconnect/heartbeat
-     * timers and disconnects the underlying port. Idempotent.
+     * Permanently stop the bridge. Cancels any pending reconnect timers
+     * and disconnects the underlying port. Idempotent.
      */
     public stop(): void {
         this.stopped = true;
         this.clearReconnectTimer();
-        this.clearHeartbeatTimer();
         if(this.port !== undefined) {
             this.port.disconnect();
             this.port = undefined;
@@ -220,26 +225,23 @@ export class ReconnectingBridge {
         // we reset the backoff counter on every transient connect, a
         // chronically-flapping host would loop at `schedule[0]` forever
         // — defeating the backoff schedule's purpose. The reset is
-        // deferred to `sendHeartbeat()`, which only fires after the
-        // connection has survived for at least `heartbeatIntervalMs`.
-        // An explicit `public connect()` call (user-initiated "try again
-        // now") still resets `attempt = 0` synchronously per Pass #10.
+        // deferred to `sendHeartbeatTick()`, which only fires after the
+        // alarm-scheduled heartbeat interval has elapsed. An explicit
+        // `public connect()` call (user-initiated "try again now") still
+        // resets `attempt = 0` synchronously per Pass #10.
         this.setStatus('connected');
         this.sendHello();
-        this.scheduleHeartbeat();
     }
 
     private handleDisconnect(disconnectedPort: NativePort): void {
         // If the disconnect is for a port that's no longer authoritative
         // (e.g. it was replaced by a fresh `connect()` before its
         // teardown completed), ignore it. Otherwise the stale disconnect
-        // would tear down our currently-live port, send the bridge
-        // through a needless reconnect cycle, and discard the in-flight
-        // heartbeat schedule.
+        // would tear down our currently-live port and send the bridge
+        // through a needless reconnect cycle.
         if(this.port !== undefined && this.port !== disconnectedPort) {
             return;
         }
-        this.clearHeartbeatTimer();
         this.port = undefined;
         if(this.stopped) {
             return;
@@ -278,25 +280,6 @@ export class ReconnectingBridge {
         }
     }
 
-    private scheduleHeartbeat(): void {
-        this.clearHeartbeatTimer();
-        this.heartbeatTimer = setTimeout(() => {
-            this.heartbeatTimer = undefined;
-            this.sendHeartbeat();
-            // Only schedule the next tick if we're still connected.
-            if(this.status === 'connected' && !this.stopped) {
-                this.scheduleHeartbeat();
-            }
-        }, this.opts.heartbeatIntervalMs);
-    }
-
-    private clearHeartbeatTimer(): void {
-        if(this.heartbeatTimer !== undefined) {
-            clearTimeout(this.heartbeatTimer);
-            this.heartbeatTimer = undefined;
-        }
-    }
-
     private sendHello(): void {
         const hello: Hello = {
             v:                PROTOCOL_VERSION,
@@ -308,7 +291,21 @@ export class ReconnectingBridge {
         this.port?.postMessage(hello);
     }
 
-    private sendHeartbeat(): void {
+    /**
+     * Send one heartbeat envelope if status is `'connected'`, else no-op.
+     *
+     * Called by `installBridgeAlarms` on each `bridge-heartbeat` alarm
+     * tick. Public so the alarms module can call it without bypassing the
+     * class boundary.
+     *
+     * Also resets the backoff attempt counter (Pass #11 semantics): a
+     * connection that survived long enough for an alarm-scheduled heartbeat
+     * to fire is no longer in the "rapid disconnect" flapping window.
+     */
+    public sendHeartbeatTick(): void {
+        if(this.status !== 'connected' || this.stopped) {
+            return;
+        }
         const startedAt = this.startedAt ?? this.opts.now();
         const uptimeMs = Math.max(0, this.opts.now() - startedAt);
         const heartbeat: Heartbeat = {
@@ -318,14 +315,8 @@ export class ReconnectingBridge {
             uptimeMs,
         };
         this.port?.postMessage(heartbeat);
-        // Pass #11 fix: a connection that survived long enough for the
-        // first heartbeat tick to fire is no longer in the "rapid
-        // disconnect" flapping window — reset the backoff counter so a
-        // future legitimate disconnect starts fresh from
-        // `schedule[0]`. We reset on every heartbeat (not just the
-        // first) for simplicity: it's idempotent, and "currently
-        // connected and posting heartbeats" is exactly the predicate
-        // we want.
+        // Reset the backoff counter so a future disconnect starts fresh
+        // from `schedule[0]`. Idempotent — we reset on every tick.
         this.attempt = 0;
     }
 

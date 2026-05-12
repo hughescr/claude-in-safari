@@ -17,16 +17,14 @@ import {
 } from '@/shared';
 
 const BACKOFF = [100, 250, 500] as const;
-const HEARTBEAT_MS = 1000;
 
 function buildBridge(browser: MockBrowser, now: () => number): ReconnectingBridge {
     return new ReconnectingBridge({
-        hostName:            'com.example.host',
-        connectNative:       browser.connectNative,
-        reconnectBackoffMs:  [...BACKOFF],
-        heartbeatIntervalMs: HEARTBEAT_MS,
-        extensionVersion:    '1.2.3',
-        userAgent:           'TestAgent/1.0',
+        hostName:           'com.example.host',
+        connectNative:      browser.connectNative,
+        reconnectBackoffMs: [...BACKOFF],
+        extensionVersion:   '1.2.3',
+        userAgent:          'TestAgent/1.0',
         now,
     });
 }
@@ -69,20 +67,23 @@ describe('ReconnectingBridge', () => {
         bridge.stop();
     });
 
-    it('emits a Heartbeat after heartbeatIntervalMs', () => {
+    it('sendHeartbeatTick emits a Heartbeat when connected', () => {
         const bridge = buildBridge(browser, () => now);
         bridge.connect();
         // Drop the Hello sent on connect.
         browser.latestPort().sentMessages.length = 0;
 
-        advanceClock(HEARTBEAT_MS);
-        jest.advanceTimersByTime(HEARTBEAT_MS);
+        // Advance the logical clock so uptimeMs is non-zero, then
+        // simulate an alarm tick by calling sendHeartbeatTick directly.
+        const elapsed = 60_000;
+        now += elapsed;
+        bridge.sendHeartbeatTick();
 
         const sent = browser.latestPort().sentMessages;
         expect(sent).toHaveLength(1);
         const heartbeat = sent[0] as Heartbeat;
         expect(heartbeat.kind).toBe('heartbeat');
-        expect(heartbeat.uptimeMs).toBe(HEARTBEAT_MS);
+        expect(heartbeat.uptimeMs).toBe(elapsed);
 
         bridge.stop();
     });
@@ -168,22 +169,23 @@ describe('ReconnectingBridge', () => {
         bridge.stop();
     });
 
-    it('stops scheduling heartbeats after disconnect', () => {
+    it('sendHeartbeatTick is a no-op when the bridge is disconnected', () => {
         const bridge = buildBridge(browser, () => now);
         bridge.connect();
         browser.latestPort().sentMessages.length = 0;
 
         browser.latestPort()._emitDisconnect();
-        // Advance past a heartbeat interval; nothing should be sent on the
-        // already-dead port (the new port hasn't been opened yet because the
-        // backoff hasn't elapsed either).
-        advanceClock(HEARTBEAT_MS);
-        jest.advanceTimersByTime(50);
+        expect(bridge.getStatus()).toBe('disconnected');
 
-        // Both ports — the dead one and the new one (after backoff) — must
-        // not have heartbeat traffic without an intervening Hello.
-        const livePort = browser.ports[0];
-        expect(livePort.sentMessages).toHaveLength(0);
+        // Simulate an alarm firing while the bridge is disconnected.
+        // sendHeartbeatTick must be a no-op — the dead port must receive
+        // no heartbeat, and no reconnect is triggered.
+        bridge.sendHeartbeatTick();
+
+        const deadPort = browser.ports[0];
+        expect(deadPort.sentMessages).toHaveLength(0);
+        // No reconnect happened from the heartbeat tick alone.
+        expect(browser.ports).toHaveLength(1);
 
         bridge.stop();
     });
@@ -319,7 +321,7 @@ describe('ReconnectingBridge', () => {
     });
 
     /// Pass #11 review (continued): once a heartbeat HAS fired (the
-    /// connection survived a full heartbeatIntervalMs), the bridge is
+    /// connection survived long enough for an alarm tick), the bridge is
     /// considered "stable" and the `attempt` counter resets — a future
     /// disconnect should restart the schedule from index 0.
     it('a heartbeat-confirmed stable connection resets the backoff schedule', () => {
@@ -338,11 +340,9 @@ describe('ReconnectingBridge', () => {
         expect(browser.ports).toHaveLength(4);
         expect(bridge.getStatus()).toBe('connected');
 
-        // Now let the connection survive long enough for the first
-        // heartbeat to fire — this signals "stable" and must reset
-        // `attempt = 0` for the next disconnect cycle.
-        advanceClock(HEARTBEAT_MS);
-        jest.advanceTimersByTime(HEARTBEAT_MS);
+        // Simulate an alarm-delivered heartbeat tick — this signals
+        // "stable" and must reset `attempt = 0` for the next disconnect.
+        bridge.sendHeartbeatTick();
 
         // Drop once more. The next reconnect MUST come from backoff[0]
         // (100ms), not the saturated tail (500ms).
@@ -418,13 +418,11 @@ describe('ReconnectingBridge', () => {
         expect(browser.ports).toHaveLength(2);
         expect(bridge.getStatus()).toBe('connected');
 
-        // Heartbeats on the live (second) port still fire on schedule:
-        // the stale disconnect must NOT have torn down the heartbeat
-        // timer (which is why the port-identity gate exists in the first
-        // place).
+        // Heartbeats on the live (second) port must still be deliverable
+        // via sendHeartbeatTick: the stale disconnect must NOT have
+        // corrupted the bridge's connected state.
         const heartbeatsBefore = secondPort.sentMessages.length;
-        advanceClock(HEARTBEAT_MS);
-        jest.advanceTimersByTime(HEARTBEAT_MS);
+        bridge.sendHeartbeatTick();
         expect(secondPort.sentMessages.length).toBeGreaterThan(heartbeatsBefore);
 
         bridge.stop();

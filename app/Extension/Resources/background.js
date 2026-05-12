@@ -1157,7 +1157,7 @@
   var DEFAULTS = {
     nativeMessagingHostName: "com.rungie.claude-in-safari",
     requestTimeoutMs: 30000,
-    heartbeatIntervalMs: 15000,
+    heartbeatIntervalMs: 60000,
     reconnectBackoffMs: [500, 1000, 2000, 5000, 1e4],
     logLevel: "info",
     maxConsoleBufferPerTab: 1000,
@@ -17608,7 +17608,6 @@
     attempt = 0;
     startedAt;
     reconnectTimer;
-    heartbeatTimer;
     stopped = false;
     statusListeners = new Set;
     messageListeners = new Set;
@@ -17617,11 +17616,11 @@
         hostName: options.hostName,
         connectNative: options.connectNative,
         reconnectBackoffMs: options.reconnectBackoffMs,
-        heartbeatIntervalMs: options.heartbeatIntervalMs,
         extensionVersion: options.extensionVersion,
         userAgent: options.userAgent,
         now: options.now ?? (() => Date.now()),
-        onParseError: options.onParseError
+        onParseError: options.onParseError,
+        onLongBackoffNeeded: options.onLongBackoffNeeded
       };
     }
     getStatus() {
@@ -17649,7 +17648,6 @@
     stop() {
       this.stopped = true;
       this.clearReconnectTimer();
-      this.clearHeartbeatTimer();
       if (this.port !== undefined) {
         this.port.disconnect();
         this.port = undefined;
@@ -17689,13 +17687,11 @@
       this.startedAt = this.opts.now();
       this.setStatus("connected");
       this.sendHello();
-      this.scheduleHeartbeat();
     }
     handleDisconnect(disconnectedPort) {
       if (this.port !== undefined && this.port !== disconnectedPort) {
         return;
       }
-      this.clearHeartbeatTimer();
       this.port = undefined;
       if (this.stopped) {
         return;
@@ -17729,22 +17725,6 @@
         this.reconnectTimer = undefined;
       }
     }
-    scheduleHeartbeat() {
-      this.clearHeartbeatTimer();
-      this.heartbeatTimer = setTimeout(() => {
-        this.heartbeatTimer = undefined;
-        this.sendHeartbeat();
-        if (this.status === "connected" && !this.stopped) {
-          this.scheduleHeartbeat();
-        }
-      }, this.opts.heartbeatIntervalMs);
-    }
-    clearHeartbeatTimer() {
-      if (this.heartbeatTimer !== undefined) {
-        clearTimeout(this.heartbeatTimer);
-        this.heartbeatTimer = undefined;
-      }
-    }
     sendHello() {
       const hello = {
         v: PROTOCOL_VERSION,
@@ -17755,7 +17735,10 @@
       };
       this.port?.postMessage(hello);
     }
-    sendHeartbeat() {
+    sendHeartbeatTick() {
+      if (this.status !== "connected" || this.stopped) {
+        return;
+      }
       const startedAt = this.startedAt ?? this.opts.now();
       const uptimeMs = Math.max(0, this.opts.now() - startedAt);
       const heartbeat = {
@@ -17996,7 +17979,6 @@
       hostName: config2.nativeMessagingHostName,
       connectNative,
       reconnectBackoffMs: config2.reconnectBackoffMs,
-      heartbeatIntervalMs: config2.heartbeatIntervalMs,
       extensionVersion,
       userAgent
     });

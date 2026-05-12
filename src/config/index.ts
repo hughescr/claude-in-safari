@@ -69,7 +69,10 @@ export interface Config {
 const DEFAULTS = {
     nativeMessagingHostName: 'com.rungie.claude-in-safari',
     requestTimeoutMs:        30_000,
-    heartbeatIntervalMs:     15_000,
+    // Alarm-based heartbeats fire every 60 s (periodInMinutes: 1 in the alarms API).
+    // This matches the alarm granularity; the setTimeout-based 15 s default is no
+    // longer used now that heartbeats are driven by browser.alarms.
+    heartbeatIntervalMs:     60_000,
     /**
      * Roughly Fibonacci to space out reconnect attempts on a flapping host.
      */
