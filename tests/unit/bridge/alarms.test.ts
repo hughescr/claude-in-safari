@@ -5,7 +5,7 @@ import {
     BRIDGE_RECOVER_ALARM,
     installBridgeAlarms,
     makeRecoverAlarmTrigger,
-    type BridgeLike,
+    type BridgeLike
 } from '@/extension/bridge';
 
 // ─────────────────────────── helpers ─────────────────────────────────────────

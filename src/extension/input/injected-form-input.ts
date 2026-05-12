@@ -79,7 +79,6 @@ export interface InjectedFormInputResult {
 const PAGE_WORLD_VALUE_ARRAY_CAP = 64;
 
 export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInputResult {
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- nested helper kept inside so the entire body serializes as a single self-contained function for executeScript({ func }).
     function echoValue(v: string | number | boolean | string[]): string | number | boolean {
         // The result type is a wire-protocol scalar; arrays (only reachable
         // when a future caller passes one through) are flattened to a

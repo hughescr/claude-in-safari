@@ -11,7 +11,7 @@ export {
     BRIDGE_HEARTBEAT_ALARM,
     BRIDGE_RECOVER_ALARM,
     installBridgeAlarms,
-    makeRecoverAlarmTrigger,
+    makeRecoverAlarmTrigger
 } from './alarms';
 export type { AlarmsLike, BridgeLike, InstallBridgeAlarmsOptions } from './alarms';
 

@@ -388,7 +388,7 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
         restore = installDoc(makeDoc(sel), FakeSelect);
 
         // 64-entry array — exactly at the cap.
-        const value: string[] = Array.from({ length: 64 }, (_, i) => i === 0 ? 'match' : `v${i.toString()}`);
+        const value: string[] = Array.from({ length: 64 }, (_, i) => (i === 0 ? 'match' : `v${i.toString()}`));
         const result = formInputInjected({ selector: '#multi', value });
 
         expect(result.applied).toBe(true);

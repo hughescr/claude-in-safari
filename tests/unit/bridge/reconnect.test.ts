@@ -21,14 +21,14 @@ const BACKOFF = [100, 250, 500] as const;
 function buildBridge(
     browser: MockBrowser,
     now: () => number,
-    onLongBackoffNeeded?: () => void,
+    onLongBackoffNeeded?: () => void
 ): ReconnectingBridge {
     return new ReconnectingBridge({
-        hostName:            'com.example.host',
-        connectNative:       browser.connectNative,
-        reconnectBackoffMs:  [...BACKOFF],
-        extensionVersion:    '1.2.3',
-        userAgent:           'TestAgent/1.0',
+        hostName:           'com.example.host',
+        connectNative:      browser.connectNative,
+        reconnectBackoffMs: [...BACKOFF],
+        extensionVersion:   '1.2.3',
+        userAgent:          'TestAgent/1.0',
         now,
         onLongBackoffNeeded,
     });

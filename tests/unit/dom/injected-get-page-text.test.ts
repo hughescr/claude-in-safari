@@ -204,8 +204,8 @@ describe('getPageTextInjected', () => {
             // Force-cast: the FakeDocument shape requires `body` to be
             // truthy in TS, but the runtime branch we want to test is
             // the null case for non-HTML documents.
-            body: null as unknown as { textContent: string },
-            URL:  'about:blank',
+            body:  null as unknown as { textContent: string },
+            URL:   'about:blank',
             title: 'No Body',
             createTreeWalker(_root: unknown, _whatToShow: number): FakeWalker {
                 throw new Error('createTreeWalker should not be called when body is null');

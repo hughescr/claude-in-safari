@@ -13,11 +13,11 @@
  */
 
 import { afterEach, describe, expect, it } from 'bun:test';
-import type { PortLike } from '@/extension/bridge';
 import { defaultConnectNative, setupBridge } from '@/extension/background/connect';
+import type { PortLike } from '@/extension/bridge';
 
 interface GlobalWithBrowser {
-    chrome?: unknown
+    chrome?:  unknown
     browser?: unknown
 }
 
@@ -110,8 +110,8 @@ describe('setupBridge', () => {
 
         // First message after connect() is always the Hello envelope.
         const hello = postedMessages.find(
-            (m): m is { kind: string; extensionVersion: string } =>
-                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello',
+            (m): m is { kind: string, extensionVersion: string } =>
+                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello'
         );
         expect(hello).toBeDefined();
         expect(hello?.extensionVersion).toBe(manifestVersion);
@@ -134,8 +134,8 @@ describe('setupBridge', () => {
         bridge.connect();
 
         const hello = postedMessages.find(
-            (m): m is { kind: string; extensionVersion: string } =>
-                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello',
+            (m): m is { kind: string, extensionVersion: string } =>
+                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello'
         );
         expect(hello?.extensionVersion).toBe('0.0.0');
 

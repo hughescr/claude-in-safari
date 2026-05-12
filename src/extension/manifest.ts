@@ -121,7 +121,7 @@ export interface ManifestBackground {
      * no top-level `await`). The build (`tools/build-extension.ts`) emits
      * it in IIFE format to satisfy this constraint.
      */
-    scripts: readonly string[]
+    scripts:     readonly string[]
     /**
      * `persistent: false` makes the intent explicit: the bg page is
      * non-persistent and may be unloaded when idle. Per Apple guidance,

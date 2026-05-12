@@ -350,6 +350,97 @@ export function createMockAlarms(options: CreateMockAlarmsOptions = {}): MockAla
     };
 }
 
+// ─────────────────────────── MockStorageLocal ────────────────────────────────
+
+/**
+ * Testable mock for `browser.storage.local` / `chrome.storage.local`.
+ * Implements the {@link StorageLocalLike} shape used by {@link BackgroundStorage}.
+ */
+export interface MockStorageLocal {
+    get(keys: string | string[]): Promise<Record<string, unknown>>
+    set(items: Record<string, unknown>): Promise<void>
+    remove(keys: string | string[]): Promise<void>
+    clear(): Promise<void>
+    /** Test-only: dump the full in-memory store. */
+    _dump(): Record<string, unknown>
+    /**
+     * Test-only: simulate a quota limit. Any `set` call whose total stored
+     * bytes (JSON) would exceed `n` throws a QuotaExceededError.
+     * Pass `Infinity` (the default) to disable.
+     */
+    _setQuotaBytes(n: number): void
+    /**
+     * Test-only: make the next `set` call throw the given error.
+     * Cleared after one use.
+     */
+    _failNextSet(err: Error): void
+}
+
+/**
+ * Build a fresh {@link MockStorageLocal}. Optionally pre-seed with data.
+ */
+export function createMockStorageLocal(initial?: Record<string, unknown>): MockStorageLocal {
+    let store: Record<string, unknown> = { ...initial };
+    let quotaBytes = Infinity;
+    let nextSetError: Error | undefined;
+
+    function checkQuota(incoming: Record<string, unknown>): void {
+        if(quotaBytes === Infinity) {
+            return;
+        }
+        const merged = { ...store, ...incoming };
+        const size = JSON.stringify(merged).length;
+        if(size > quotaBytes) {
+            const err = new Error(`QUOTA_BYTES exceeded: ${size.toString()} > ${quotaBytes.toString()}`);
+            err.name = 'QuotaExceededError';
+            throw err;
+        }
+    }
+
+    return {
+        get(keys) {
+            const keyList = typeof keys === 'string' ? [keys] : keys;
+            const result: Record<string, unknown> = {};
+            for(const k of keyList) {
+                if(Object.hasOwn(store, k)) {
+                    result[k] = store[k];
+                }
+            }
+            return Promise.resolve(result);
+        },
+        set(items) {
+            if(nextSetError !== undefined) {
+                const err = nextSetError;
+                nextSetError = undefined;
+                return Promise.reject(err);
+            }
+            checkQuota(items);
+            store = { ...store, ...items };
+            return Promise.resolve();
+        },
+        remove(keys) {
+            const keyList = typeof keys === 'string' ? [keys] : keys;
+            for(const k of keyList) {
+                delete store[k];
+            }
+            return Promise.resolve();
+        },
+        clear() {
+            store = {};
+            return Promise.resolve();
+        },
+        _dump() {
+            return { ...store };
+        },
+        _setQuotaBytes(n) {
+            quotaBytes = n;
+        },
+        _failNextSet(err) {
+            nextSetError = err;
+        },
+    };
+}
+
 // ─────────────────────────── MockBrowser ─────────────────────────────────────
 
 /**

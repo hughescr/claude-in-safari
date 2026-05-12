@@ -35,10 +35,10 @@
  */
 
 import { loadConfig } from '../../config';
+import { type AlarmsLike, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
-import { type AlarmsLike, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
 import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
@@ -150,9 +150,9 @@ const alarmsCandidate = (globalThis as {
 }).browser?.alarms ?? (globalThis as { chrome?: { alarms?: AlarmsLike } }).chrome?.alarms;
 
 const bridge = setupBridge({
-    onLongBackoffNeeded: alarmsCandidate !== undefined
-        ? makeRecoverAlarmTrigger(alarmsCandidate)
-        : undefined,
+    onLongBackoffNeeded: alarmsCandidate === undefined
+        ? undefined
+        : makeRecoverAlarmTrigger(alarmsCandidate),
 });
 
 bridge.onMessage((env) => {

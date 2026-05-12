@@ -36,18 +36,18 @@ import {
 export type BridgeStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error';
 
 export interface ReconnectingBridgeOptions {
-    hostName:           string
-    connectNative:      ConnectNativeFn
+    hostName:             string
+    connectNative:        ConnectNativeFn
     /** Reconnect schedule (ms). Walked index-by-index; sticks at the last value. */
-    reconnectBackoffMs: readonly number[]
+    reconnectBackoffMs:   readonly number[]
     /** Reported in the `Hello` envelope. */
-    extensionVersion:   string
+    extensionVersion:     string
     /** Reported in the `Hello` envelope. */
-    userAgent:          string
+    userAgent:            string
     /** Optional clock; defaults to `Date.now`. Tests inject a deterministic one. */
-    now?:               () => number
+    now?:                 () => number
     /** Optional parse-error sink, forwarded to {@link NativePort}. */
-    onParseError?:      ParseErrorHandler
+    onParseError?:        ParseErrorHandler
     /**
      * Optional callback invoked when the reconnect backoff schedule enters
      * its long-tail phase (index ≥ 3 of the schedule). The caller should
@@ -69,7 +69,7 @@ export type EnvelopeListener = (env: Envelope) => void;
  */
 export class ReconnectingBridge {
     private readonly opts: Required<Omit<ReconnectingBridgeOptions, 'onParseError' | 'onLongBackoffNeeded'>> & {
-        onParseError?:      ParseErrorHandler
+        onParseError?:        ParseErrorHandler
         onLongBackoffNeeded?: () => void
     };
 
