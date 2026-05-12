@@ -396,3 +396,69 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
         expect(opts[0]?.selected).toBe(true);
     });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Page-world self-containment regression tests
+//
+// `executeScript({ world: 'MAIN' })` serializes the function via `.toString()`
+// and evaluates the source text in the page's main world, which has NO access
+// to the extension's module scope. Any identifier that lives outside the
+// function body — such as a module-scope `const PAGE_WORLD_VALUE_ARRAY_CAP`
+// — becomes a `ReferenceError` at runtime in the page world.
+//
+// These tests faithfully reproduce that isolation via `new Function(src)()`:
+// the function is evaluated in a fresh top-level scope where module-private
+// identifiers are genuinely unreachable — exactly as Safari's page-world
+// sandbox behaves.
+//
+// Same fix class as `javascriptInjected` (commit b1e44e0). Prior to the fix,
+// `PAGE_WORLD_VALUE_ARRAY_CAP` was at module scope and would have caused a
+// `ReferenceError` when the function ran in the page world with a >64-entry
+// array — even though the wire handler normally prevented that path.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('formInputInjected page-world self-containment', () => {
+    it('returns value-array-too-long (not ReferenceError) for a 65-entry array in isolated scope', () => {
+        // Reproduce executeScript({ world: 'MAIN' }) semantics: serialize to
+        // string, evaluate in a context that has no access to the module's
+        // private identifiers. Pre-fix, PAGE_WORLD_VALUE_ARRAY_CAP at module
+        // scope was unreachable here and caused a ReferenceError.
+        const src = formInputInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; function source is from our own module
+        const detached = new Function(`return (${src})`)() as typeof formInputInjected;
+
+        const value: string[] = Array.from({ length: 65 }, (_, i) => `v${i.toString()}`);
+        const result = detached({ selector: '#multi', value });
+
+        expect(result.applied).toBe(false);
+        expect(result.reason).toBe('value-array-too-long');
+    });
+
+    it('proceeds past the cap check (no ReferenceError) for a small array in isolated scope', () => {
+        // Positive case: the detached function must get past the cap guard
+        // without ReferenceError and reach the DOM step. Stub
+        // globalThis.document.querySelector to return null so we get a
+        // clean element-not-found result — proving we passed the cap.
+        const src = formInputInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
+        const detached = new Function(`return (${src})`)() as typeof formInputInjected;
+
+        const root = globalThis as Record<string, unknown>;
+        const prevDoc = root.document;
+        const hadDoc = Object.hasOwn(root, 'document');
+        root.document = { querySelector: (): null => null };
+        try {
+            const result = detached({ selector: '#any', value: ['a', 'b'] });
+            // Reached querySelector (no ReferenceError from cap constant), which
+            // returned null → element-not-found.
+            expect(result.applied).toBe(false);
+            expect(result.reason).toBe('element-not-found');
+        } finally {
+            if(hadDoc) {
+                root.document = prevDoc;
+            } else {
+                delete root.document;
+            }
+        }
+    });
+});

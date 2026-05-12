@@ -57,28 +57,32 @@ export interface InjectedFormInputResult {
     reason?: string
 }
 
-/**
- * Defense-in-depth array length cap (review pass #15 fix #2).
- *
- * The handler at `src/extension/input/handlers.ts` already caps
- * `form_input.value`-as-array at 64 entries at the wire boundary
- * (`MAX_FORM_INPUT_ARRAY_LENGTH`). This page-world cap is a redundant
- * safety net for callers that bypass the handler — direct
- * `executeScript({ func: formInputInjected })` invocations from a future
- * test, the dispatch layer, or any code path that wires up a custom
- * registry without going through `parseFormInputParams`. Without it an
- * unbounded `args.value` array would flow into the matching loop which
- * runs `wantSet.has(...)` per option per request — a 1M-entry array
- * against a 1K-option `<select multiple>` is multi-second wall time.
- *
- * Mirrors the wire-boundary value (64 entries) so the two limits stay in
- * lockstep — if a future change loosens the wire cap, we want the
- * page-world to follow, and vice versa. Pattern mirrors
- * `PAGE_WORLD_QUERY_CAP` in `src/extension/dom/injected-find.ts`.
- */
-const PAGE_WORLD_VALUE_ARRAY_CAP = 64;
-
 export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInputResult {
+    /**
+     * Defense-in-depth array length cap (review pass #15 fix #2).
+     *
+     * The handler at `src/extension/input/handlers.ts` already caps
+     * `form_input.value`-as-array at 64 entries at the wire boundary
+     * (`MAX_FORM_INPUT_ARRAY_LENGTH`). This page-world cap is a redundant
+     * safety net for callers that bypass the handler — direct
+     * `executeScript({ func: formInputInjected })` invocations from a future
+     * test, the dispatch layer, or any code path that wires up a custom
+     * registry without going through `parseFormInputParams`. Without it an
+     * unbounded `args.value` array would flow into the matching loop which
+     * runs `wantSet.has(...)` per option per request — a 1M-entry array
+     * against a 1K-option `<select multiple>` is multi-second wall time.
+     *
+     * Mirrors the wire-boundary value (64 entries) so the two limits stay in
+     * lockstep — if a future change loosens the wire cap, we want the
+     * page-world to follow, and vice versa. Pattern mirrors
+     * `PAGE_WORLD_QUERY_CAP` in `src/extension/dom/injected-find.ts`.
+     *
+     * Kept inside the function body (not module scope) so the entire function
+     * is self-contained under `.toString()` page-world serialization — same
+     * fix class as `javascriptInjected` (commit b1e44e0).
+     */
+    const PAGE_WORLD_VALUE_ARRAY_CAP = 64;
+
     function echoValue(v: string | number | boolean | string[]): string | number | boolean {
         // The result type is a wire-protocol scalar; arrays (only reachable
         // when a future caller passes one through) are flattened to a
