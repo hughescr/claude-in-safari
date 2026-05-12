@@ -40,6 +40,17 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// satisfied (e.g. negative dimensions, empty string where required).
     case invalidInput(String)
 
+    /// The target browser (Safari) is unavailable or does not have an
+    /// active window / tab / page at the time of the call.
+    ///
+    /// Maps to the `browser_unavailable` wire error so the model gets the
+    /// same signal it would from a failed `dispatchMessage` path.
+    case browserUnavailable(String)
+
+    /// An unexpected internal failure in a bridge operation (e.g. a
+    /// CoreGraphics or SafariServices API returning nil when it should not).
+    case internalError(String)
+
     /// Wire-level error code consumed by the dispatcher when building a
     /// `ToolResponseErr` envelope.
     public var errorCode: String {
@@ -47,8 +58,11 @@ public enum BridgeError: Error, Equatable, Sendable {
         case .accessibilityDenied,
              .appleEventsDenied:
             return "permission_denied"
-        case .appleScriptFailed:
+        case .appleScriptFailed,
+             .internalError:
             return "internal_error"
+        case .browserUnavailable:
+            return "browser_unavailable"
         case .unsupportedKey,
              .invalidInput:
             return "invalid_params"
@@ -74,6 +88,10 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "Unsupported key: \(name)"
         case .invalidInput(let detail):
             return "Invalid input: \(detail)"
+        case .browserUnavailable(let detail):
+            return "Browser unavailable: \(detail)"
+        case .internalError(let detail):
+            return "Internal error: \(detail)"
         }
     }
 }

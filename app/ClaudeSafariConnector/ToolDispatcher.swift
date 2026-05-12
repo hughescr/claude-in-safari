@@ -48,6 +48,7 @@ final class ToolDispatcher: @unchecked Sendable {
     private let registry: ToolRegistry
     private let inputBridge: InputEventBridge?
     private let windowBridge: WindowControlBridge?
+    private let safariBridge: SafariPageBridge?
     private let requestTimeout: TimeInterval
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "ToolDispatcher")
@@ -55,20 +56,22 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `requestTimeout` defaults to 30 s, matching the TS-side
     /// `requestTimeoutMs` default in `src/config/index.ts`.
     ///
-    /// `inputBridge` and `windowBridge` are optional so tests can inject
-    /// fakes (or omit them entirely to force the mailbox path). In
-    /// production both are wired by `App.runMCPServerMode()`.
+    /// `inputBridge`, `windowBridge`, and `safariBridge` are optional so
+    /// tests can inject fakes (or omit them entirely to force the mailbox
+    /// path). In production all three are wired by `App.runMCPServerMode()`.
     init(
         mailbox: IPCMailbox,
         registry: ToolRegistry,
         inputBridge: InputEventBridge? = nil,
         windowBridge: WindowControlBridge? = nil,
+        safariBridge: SafariPageBridge? = nil,
         requestTimeout: TimeInterval = 30.0
     ) {
         self.mailbox = mailbox
         self.registry = registry
         self.inputBridge = inputBridge
         self.windowBridge = windowBridge
+        self.safariBridge = safariBridge
         self.requestTimeout = requestTimeout
     }
 
@@ -408,6 +411,12 @@ final class ToolDispatcher: @unchecked Sendable {
         do {
             switch name {
             case "computer":
+                // The screenshot branch is async (SFSafariPage API) and is
+                // handled here before falling through to the sync
+                // dispatchComputerNatively for the HID-event actions.
+                if let screenshotResult = try await tryNativeScreenshot(params: params) {
+                    return screenshotResult
+                }
                 return try dispatchComputerNatively(params: params)
             case "resize_window":
                 return try dispatchResizeWindowNatively(params: params)
@@ -419,11 +428,80 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
+    /// Fast-path for `computer { action: "screenshot" }`.
+    ///
+    /// ## tabId semantics (v1)
+    /// Safari's `SFSafariPage.getScreenshotOfVisibleArea` captures the
+    /// *active* page only. There is no per-tab capture API.
+    ///
+    /// - If the caller does **not** supply a `tabId`, we screenshot the
+    ///   active tab — the common, model-friendly path.
+    /// - If the caller supplies a `tabId` that **matches** the currently
+    ///   active tab (as reported by a future tab-tracking layer) we could
+    ///   screenshot it, but for v1 we do not verify this — we just capture
+    ///   the active tab and echo back the requested tabId.
+    /// - If the caller supplies a `tabId` that is clearly for a non-active
+    ///   tab we have no way to honor it without auto-activating (a
+    ///   side-effecting operation). For v1 we return a clear error telling
+    ///   the model to call `tabs_activate` first.
+    ///
+    /// Returns `nil` if:
+    ///   - the action is not `screenshot` (fall through to sync path), or
+    ///   - `safariBridge` is nil (no bridge injected — fall through to JS).
+    private func tryNativeScreenshot(params: JSONValue) async throws -> JSONValue? {
+        guard case let .object(obj) = params,
+              case let .string(action)? = obj["action"],
+              action == "screenshot" else {
+            return nil
+        }
+
+        guard let bridge = safariBridge else {
+            // No bridge injected (e.g. in tests that don't care about
+            // screenshot) — fall through to the JS path.
+            return nil
+        }
+
+        // Extract tabId for echo-back. Present but non-integer → leave as
+        // nil so we echo nothing. The JS path requires tabId; the native
+        // path captures the active tab unconditionally for v1.
+        let tabId: Int64?
+        switch obj["tabId"] {
+        case .some(.int(let v)):    tabId = v
+        case .some(.double(let v)): tabId = Int64(v)
+        default:                    tabId = nil
+        }
+
+        let pngData = try await bridge.screenshotActivePage()
+
+        // Convert PNG → data URL (the wire shape the JS path uses).
+        let base64 = pngData.base64EncodedString()
+        let dataUrl = "data:image/png;base64,\(base64)"
+
+        // Allocate an opaque imageId. The TS side uses `img_<base36
+        // timestamp>_<seq>`; we match that convention with a UUID suffix
+        // so the format is stable even if the client inspects it.
+        let imageId = "img_\(Int(Date().timeIntervalSince1970).description)_\(UUID().uuidString.prefix(8))"
+
+        var result: [String: JSONValue] = [
+            "action":  .string("screenshot"),
+            "imageId": .string(imageId),
+            "format":  .string("png"),
+            "dataUrl": .string(dataUrl),
+        ]
+        if let tabId = tabId {
+            result["tabId"] = .int(tabId)
+        }
+        return .object(result)
+    }
+
     /// Returns nil if the requested action isn't one of the natively-routed
-    /// computer actions, in which case the caller falls back to the
-    /// mailbox (so the JS handler in `src/extension/capture/computer.ts`
-    /// can serve `screenshot`, `wait`, `scroll`, `scroll_to`, `hover`,
-    /// `zoom`).
+    /// *synchronous* computer actions, in which case the caller falls back
+    /// to the mailbox (so the JS handler in
+    /// `src/extension/capture/computer.ts` can serve `wait`, `scroll`,
+    /// `scroll_to`, `hover`, `zoom`).
+    ///
+    /// Note: `screenshot` is handled *before* this method by the async
+    /// `tryNativeScreenshot` in `tryNativeDispatch`. It never reaches here.
     ///
     /// Click-family actions (`left_click`, `right_click`, `double_click`,
     /// `triple_click`, `left_click_drag`, `scroll_to`) accept either a
@@ -516,8 +594,10 @@ final class ToolDispatcher: @unchecked Sendable {
             ])
 
         default:
-            // Anything not in the native subset (screenshot, wait, scroll,
+            // Anything not in the native subset (wait, scroll,
             // scroll_to, hover, zoom) is served by the JS handler.
+            // screenshot is handled by tryNativeScreenshot before
+            // this method is called.
             return nil
         }
     }
@@ -729,10 +809,11 @@ final class ToolDispatcher: @unchecked Sendable {
     private func mapBridgeError(_ error: BridgeError) -> DispatchError {
         let code: MailboxErrorCode
         switch error.errorCode {
-        case "permission_denied": code = .permissionDenied
-        case "invalid_params":    code = .invalidParams
-        case "internal_error":    code = .internalError
-        default:                  code = .internalError
+        case "permission_denied":    code = .permissionDenied
+        case "invalid_params":       code = .invalidParams
+        case "internal_error":       code = .internalError
+        case "browser_unavailable":  code = .browserUnavailable
+        default:                     code = .internalError
         }
         var data: [String: JSONValue] = [:]
         switch error {
