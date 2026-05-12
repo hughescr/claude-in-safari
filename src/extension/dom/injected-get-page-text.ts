@@ -104,6 +104,52 @@ export function findCleanCutPoint(buf: Uint8Array, cut: number): number {
 }
 
 export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetPageTextResult {
+    // Page-world self-contained copy of `findCleanCutPoint`. Named
+    // `utf8CleanCut` (not `findCleanCutPoint`) to avoid the `no-shadow` rule;
+    // the body is intentionally identical to the module-level export so the
+    // parity test in `tests/unit/shims/find-clean-cut-point-parity.test.ts`
+    // enforces algorithmic parity between the two copies.
+    // The function MUST live inside the function body so `.toString()` captures
+    // it when `executeScript` serializes the function for page-world evaluation.
+    // eslint-disable-next-line sonarjs/no-identical-functions -- intentional duplicate: page-world serialization requires the helper to be inside the function body; the module-level copy exists only for the parity test
+    function utf8CleanCut(buf: Uint8Array, cut: number): number {
+        if(cut <= 0) {
+            return 0;
+        }
+        const upperBound = Math.min(cut, buf.length);
+        let i = upperBound;
+        // eslint-disable-next-line no-bitwise -- standard UTF-8 continuation-byte test
+        while(i > 0 && (buf[i - 1]! & 0xC0) === 0x80) {
+            i -= 1;
+        }
+        if(i === 0) {
+            return 0;
+        }
+        const lead = buf[i - 1]!;
+        // eslint-disable-next-line no-bitwise -- standard UTF-8 ASCII test
+        if((lead & 0x80) === 0) {
+            return i;
+        }
+        let needed: number;
+        // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
+        if((lead & 0xE0) === 0xC0) {
+            needed = 1;
+        // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
+        } else if((lead & 0xF0) === 0xE0) {
+            needed = 2;
+        // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
+        } else if((lead & 0xF8) === 0xF0) {
+            needed = 3;
+        } else {
+            return i - 1;
+        }
+        const haveContinuations = upperBound - i;
+        if(haveContinuations === needed) {
+            return upperBound;
+        }
+        return i - 1;
+    }
+
     const doc = globalThis.document;
     const encoder = new TextEncoder();
     const decoder = new TextDecoder('utf-8', { fatal: false });
@@ -178,11 +224,13 @@ export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetP
                 // Even the JS-sliced encoded buffer overflows (multi-byte
                 // chars push us past the byte budget). Take only the
                 // longest valid prefix that ends on a complete UTF-8
-                // codepoint boundary — `findCleanCutPoint` preserves a
-                // complete trailing character when the cut lands exactly
-                // on a boundary (the prior naive walk-then-drop-lead
-                // pattern lost that character).
-                const cut = findCleanCutPoint(encoded, remaining);
+                // codepoint boundary — `utf8CleanCut` preserves a complete
+                // trailing character when the cut lands exactly on a
+                // boundary (the prior naive walk-then-drop-lead pattern
+                // lost that character). `utf8CleanCut` is the page-world
+                // copy of `findCleanCutPoint` (same algorithm, distinct
+                // name to avoid no-shadow / no-identical-functions).
+                const cut = utf8CleanCut(encoded, remaining);
                 if(cut > 0) {
                     chunks.push(encoded.subarray(0, cut));
                     totalBytes += cut;

@@ -32,29 +32,33 @@ export interface InjectedFindResult {
     total:   number
 }
 
-/**
- * Defense-in-depth query length cap (review pass #14 fix #3).
- *
- * The handler at `src/extension/dom/handlers.ts` already caps `find.query`
- * at 1024 chars at the wire boundary (`MAX_FIND_QUERY_LENGTH`). This
- * page-world cap is a redundant safety net for callers that bypass the
- * handler — direct `executeScript({ func: findInjected })` invocations
- * from a future test, the dispatch layer, or any code path that wires up
- * a custom registry without going through `parseFindParams`. Without it
- * an unbounded `args.query` would flow into `scoreString` which runs
- * once per visible element and computes `.toLowerCase().trim()` (linear
- * in the query length) plus `.startsWith` / `.includes` checks (also
- * linear). On a 10K-element page a 100 MB query is multi-second wall
- * time; the cap bounds peak per-element work to a few microseconds.
- *
- * Mirrors the wire-boundary value (1024 chars) so the two limits stay in
- * lockstep — if a future change loosens the wire cap, we want the
- * page-world to follow, and vice versa. They're documented as twins so
- * a mismatch is an obvious bug.
- */
-const PAGE_WORLD_QUERY_CAP = 1024;
-
 export function findInjected(args: InjectedFindArgs): InjectedFindResult {
+    /**
+     * Defense-in-depth query length cap (review pass #14 fix #3).
+     *
+     * The handler at `src/extension/dom/handlers.ts` already caps `find.query`
+     * at 1024 chars at the wire boundary (`MAX_FIND_QUERY_LENGTH`). This
+     * page-world cap is a redundant safety net for callers that bypass the
+     * handler — direct `executeScript({ func: findInjected })` invocations
+     * from a future test, the dispatch layer, or any code path that wires up
+     * a custom registry without going through `parseFindParams`. Without it
+     * an unbounded `args.query` would flow into `scoreString` which runs
+     * once per visible element and computes `.toLowerCase().trim()` (linear
+     * in the query length) plus `.startsWith` / `.includes` checks (also
+     * linear). On a 10K-element page a 100 MB query is multi-second wall
+     * time; the cap bounds peak per-element work to a few microseconds.
+     *
+     * Mirrors the wire-boundary value (1024 chars) so the two limits stay in
+     * lockstep — if a future change loosens the wire cap, we want the
+     * page-world to follow, and vice versa. They're documented as twins so
+     * a mismatch is an obvious bug.
+     *
+     * Kept inside the function body (not module scope) so the entire function
+     * is self-contained under `.toString()` page-world serialization — same
+     * fix class as `PAGE_WORLD_VALUE_ARRAY_CAP` in `injected-form-input.ts`
+     * (commit 9fb8951) and `javascriptInjected` helpers (commit b1e44e0).
+     */
+    const PAGE_WORLD_QUERY_CAP = 1024;
     // Defense-in-depth: bail before any DOM walk if the query is past the
     // cap. Returning `{ matches: [], total: 0 }` keeps the page DOM
     // pristine (no `data-claude-ref` stamps) — every other reject-early

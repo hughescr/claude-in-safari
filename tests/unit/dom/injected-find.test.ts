@@ -239,3 +239,105 @@ describe('findInjected — data-claude-ref discipline', () => {
         expect(result.total).toBe(0);
     });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Page-world self-containment regression tests
+//
+// `executeScript({ world: 'MAIN' })` serializes the function via `.toString()`
+// and evaluates the source text in the page's main world, which has NO access
+// to the extension's module scope. Any identifier that lives outside the
+// function body — such as a module-scope `const PAGE_WORLD_QUERY_CAP` — becomes
+// a `ReferenceError` at runtime in the page world.
+//
+// Prior to the fix in this commit, `PAGE_WORLD_QUERY_CAP` was declared at
+// module scope and referenced inside `findInjected`. When the function ran in
+// the page world (or in a detached scope via `new Function`), it threw
+// `ReferenceError: PAGE_WORLD_QUERY_CAP is not defined`. That error crossed the
+// structured-clone boundary as a plain object, failed the `instanceof Error`
+// check in `unwrapFrame`, and surfaced to the caller as the confusing
+// "executeScript reported a non-Error error" invariant-violation message.
+//
+// These tests faithfully reproduce that isolation via `new Function(src)()`:
+// the function is evaluated in a fresh top-level scope where module-private
+// identifiers are genuinely unreachable — exactly as Safari's page-world
+// sandbox behaves.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('findInjected page-world self-containment', () => {
+    it('returns cap-rejection (not ReferenceError) for a >1024-char query in isolated scope', () => {
+        // Reproduce executeScript({ world: 'MAIN' }) semantics: serialize to
+        // string, evaluate in a context that has no access to the module's
+        // private identifiers. Pre-fix, PAGE_WORLD_QUERY_CAP at module scope
+        // was unreachable here and caused a ReferenceError.
+        const src = findInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; function source is from our own module
+        const detached = new Function(`return (${src})`)() as typeof findInjected;
+
+        const huge = 'a'.repeat(1025);
+        const result = detached({ query: huge, idPrefix: 'find_test', limit: 20 });
+
+        expect(result.matches).toHaveLength(0);
+        expect(result.total).toBe(0);
+    });
+
+    it('runs a happy-path query without ReferenceError in isolated scope', () => {
+        // Stand up a minimal fake document with one matching element so the
+        // full function body executes (DOM walk, scoring, ref-stamping).
+        const src = findInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
+        const detached = new Function(`return (${src})`)() as typeof findInjected;
+
+        // Minimal fake document: a single <button> whose textContent matches.
+        const dataset: Partial<Record<string, string>> = {};
+        const fakeEl = {
+            tagName:     'BUTTON',
+            dataset,
+            textContent: 'submit form',
+            getAttribute(name: string): string | null {
+                if(name === 'data-claude-ref') {
+                    return dataset.claudeRef ?? null;
+                }
+                return null;
+            },
+            setAttribute(name: string, value: string): void {
+                if(name === 'data-claude-ref') {
+                    dataset.claudeRef = value;
+                }
+            },
+        };
+
+        const root = globalThis as Record<string, unknown>;
+        const hadDoc = Object.hasOwn(root, 'document');
+        const prevDoc = root.document;
+        const hadHtmlEl = Object.hasOwn(root, 'HTMLElement');
+        const prevHtmlEl = root.HTMLElement;
+        // Make HTMLElement point at a class fakeEl inherits from so
+        // `el instanceof HTMLElement` is true and the dataset path executes.
+        class BaseEl {}
+        Object.setPrototypeOf(fakeEl, BaseEl.prototype);
+        root.HTMLElement = BaseEl;
+        root.document = {
+            body: {
+                querySelectorAll(_selector: string): unknown[] {
+                    return [fakeEl];
+                },
+            },
+        };
+        try {
+            const result = detached({ query: 'submit', idPrefix: 'find_pw', limit: 20 });
+            expect(result.matches.length).toBeGreaterThan(0);
+            expect(result.matches[0]?.tagName).toBe('button');
+        } finally {
+            if(hadDoc) {
+                root.document = prevDoc;
+            } else {
+                delete root.document;
+            }
+            if(hadHtmlEl) {
+                root.HTMLElement = prevHtmlEl;
+            } else {
+                delete root.HTMLElement;
+            }
+        }
+    });
+});

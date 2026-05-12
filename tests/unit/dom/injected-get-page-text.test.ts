@@ -270,3 +270,110 @@ describe('getPageTextInjected', () => {
         expect(result.text).toBe('中中');
     });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Page-world self-containment regression tests
+//
+// `executeScript({ world: 'MAIN' })` serializes `getPageTextInjected` via
+// `.toString()` for evaluation in the page's main world, which has NO access
+// to the extension's module scope. `findCleanCutPoint` is a module-scope
+// function called from inside `getPageTextInjected`; prior to the fix it was
+// unreachable in the page world, causing a `ReferenceError` whenever the code
+// hit the UTF-8 truncation path.
+//
+// The fix inlines a copy of `findCleanCutPoint` inside the function body so the
+// serialized source is fully self-contained. The module-level export is kept
+// solely for the parity test in `tests/unit/shims/find-clean-cut-point-parity.test.ts`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('getPageTextInjected page-world self-containment', () => {
+    it('runs without ReferenceError in isolated scope (page-world simulation)', () => {
+        // Reproduce executeScript({ world: 'MAIN' }) semantics: serialize to
+        // string, evaluate in a context with no access to the module scope.
+        // Pre-fix: findCleanCutPoint at module scope was unreachable here,
+        // causing a ReferenceError on the truncation path.
+        const src = getPageTextInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; function source is from our own module
+        const detached = new Function(`return (${src})`)() as typeof getPageTextInjected;
+
+        // Minimal fake document with a short text node and the TreeWalker
+        // factory that the function depends on.
+        const root = globalThis as Record<string, unknown>;
+        const hadDoc = Object.hasOwn(root, 'document');
+        const prevDoc = root.document;
+        root.document = {
+            body:  { textContent: 'hello world' },
+            URL:   'https://example.com/',
+            title: 'Test',
+            createTreeWalker(_root: unknown, _whatToShow: number): unknown {
+                const nodes = ['hello world'];
+                let i = 0;
+                return {
+                    nextNode(): { nodeValue: string } | null {
+                        if(i >= nodes.length) {
+                            return null;
+                        }
+                        return { nodeValue: nodes[i++] ?? '' };
+                    },
+                };
+            },
+        };
+        try {
+            const result = detached({ maxChars: 100 });
+            expect(result.text).toBe('hello world');
+            expect(result.truncated).toBe(false);
+        } finally {
+            if(hadDoc) {
+                root.document = prevDoc;
+            } else {
+                delete root.document;
+            }
+        }
+    });
+
+    it('truncation path (findCleanCutPoint) works in isolated scope without ReferenceError', () => {
+        // This exercises the path that calls findCleanCutPoint — the code
+        // hits it when the encoded bytes exceed the remaining budget. Pre-fix
+        // this was the crashing code path.
+        const src = getPageTextInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
+        const detached = new Function(`return (${src})`)() as typeof getPageTextInjected;
+
+        const root = globalThis as Record<string, unknown>;
+        const hadDoc = Object.hasOwn(root, 'document');
+        const prevDoc = root.document;
+        // Four rocket emoji = 16 UTF-8 bytes. Budget of 8 forces truncation.
+        const nodes = ['🚀🚀🚀🚀'];
+        root.document = {
+            body:  { textContent: nodes.join('') },
+            URL:   'https://example.com/',
+            title: 'Test',
+            createTreeWalker(_root: unknown, _whatToShow: number): unknown {
+                let i = 0;
+                return {
+                    nextNode(): { nodeValue: string } | null {
+                        if(i >= nodes.length) {
+                            return null;
+                        }
+                        return { nodeValue: nodes[i++] ?? '' };
+                    },
+                };
+            },
+        };
+        try {
+            const result = detached({ maxChars: 8 });
+            // Should truncate cleanly at 2 rockets (8 bytes) without ReferenceError.
+            expect(result.truncated).toBe(true);
+            const captureBytes = new TextEncoder().encode(result.text).length;
+            expect(captureBytes).toBeLessThanOrEqual(8);
+            // No partial codepoint / replacement chars.
+            expect(result.text.includes('\u{FFFD}')).toBe(false);
+        } finally {
+            if(hadDoc) {
+                root.document = prevDoc;
+            } else {
+                delete root.document;
+            }
+        }
+    });
+});
