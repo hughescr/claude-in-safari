@@ -98,7 +98,7 @@ public entry-point per module; deeper paths are private.
 
 ## Testing pyramid
 
-1. **TS unit tests** (`bun test`, ~670 tests as of fix-up #9) — per-module behaviour.
+1. **TS unit tests** (`bun test`, ~953 tests as of T12) — per-module behaviour.
 2. **TS contract tests** (`bun run test:contract`) — every tool
    round-trips through `dispatch()` and the parsed envelopes must match
    the fixtures.
@@ -169,6 +169,12 @@ every Safari restart).
 - **Debug the Safari side** — `src/extension/background/index.ts` is
   the service-worker composition root; logs surface in Safari's
   Develop → Web Extension Background Pages inspector.
+- **Storage persistence** — `src/extension/background/storage.ts`
+  (`BackgroundStorage`, `DebouncedFlusher`, key constants) and
+  `src/extension/background/hydrate.ts` (`hydrateBackgroundState`).
+  The flusher uses a 1.5 s debounce window plus immediate-commit triggers
+  on disconnect, tab-close, and `runtime.onSuspend`. See
+  `docs/PROTOCOL.md` Limitations for the known unload-loss surface.
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. Use
   `app/test/smoke-mcp.sh` to drive the binary in MCP mode end-to-end.
