@@ -38,6 +38,7 @@
   ],
   "permissions": [
     "activeTab",
+    "alarms",
     "tabs",
     "scripting",
     "storage",

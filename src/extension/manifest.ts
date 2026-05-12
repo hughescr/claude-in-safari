@@ -144,6 +144,7 @@ export interface ManifestContentScript {
 
 export type ManifestPermission
     = | 'activeTab'
+      | 'alarms'
       | 'tabs'
       | 'scripting'
       | 'storage'
@@ -231,6 +232,13 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         ],
         permissions: [
             'activeTab',
+            // `alarms` lets the background page schedule heartbeat and
+            // reconnect callbacks that survive idle-unload cycles. The
+            // Manifest V3 alarm API (`chrome.alarms`) is the recommended
+            // replacement for `setTimeout` / `setInterval` in non-persistent
+            // background pages because alarms are delivered by the browser
+            // even after the page has been unloaded and reloaded.
+            'alarms',
             // `tabs` covers both the explicit tab APIs we use AND
             // `tabs.onUpdated`, which fires with `changeInfo.url` set on every
             // top-frame URL change. `lifecycle.ts` listens to that event to
