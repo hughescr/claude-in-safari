@@ -105,8 +105,8 @@ public entry-point per module; deeper paths are private.
 3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
    CLI Swift script that decodes/re-encodes the same fixtures via the
    Swift `Envelope` Codable. This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, ~115 tests across ~10 suites as of
-   fix-up #9) — sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
+4. **Swift unit tests** (`xcodebuild test`, 174 tests across 12 suites) —
+   sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
    `app/Tests/ExtensionTests/` suite remains deferred — unit-testing a

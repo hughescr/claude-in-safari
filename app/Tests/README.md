@@ -28,7 +28,7 @@ after adding a file.
 
 ## Coverage
 
-~115 test methods total across the wired suites (as of fix-up #9):
+174 test methods total across 12 wired suites:
 
 - `AppleScriptBridgeTests` — string-escape correctness + error-code mapping
 - `BridgeErrorTests` — wire-code mapping vs. `src/errors/codes.ts`

@@ -328,7 +328,7 @@ with P8 have been replaced; per-phase ownership:
 | Phase | Files | Status |
 | --- | --- | --- |
 | **P8** (skeleton) | `project.yml`, Info.plists, `.entitlements`, `Shared/Constants.swift`, `.gitignore`, format/lint config | done |
-| **P9** (MCP server) | `App.swift`, `MCPServer.swift`, `ToolRegistry.swift`, `ToolDispatcher.swift`, `IPCMailbox.swift`, `BrowserLauncher.swift`, `Shared/MailboxProtocol.swift` | done — `app/test/smoke-mcp.sh` exercises end-to-end |
+| **P9** (MCP server) | `App.swift`, `MCPServer.swift`, `ToolRegistry.swift`, `ToolDispatcher.swift`, `IPCMailbox.swift`, `Shared/MailboxProtocol.swift` | done — `app/test/smoke-mcp.sh` exercises end-to-end |
 | **P10** (extension handler) | `Extension/SafariWebExtensionHandler.swift`, `Extension/MailboxClient.swift` | done |
 | **P11** (native bridges) | `Bridges/CGEventBridge.swift`, `Bridges/AppleScriptBridge.swift`, `Bridges/PermissionsHelper.swift`, `Shared/BridgeError.swift` | done — Accessibility / Apple Events gated |
 | **P12** (UI) | `ClaudeSafariConnector/FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift` | done |
@@ -389,7 +389,7 @@ Two layers of Swift-side gates:
    xctest target itself. Omitting `-destination` lets `xcodebuild`
    pick the host Mac, which is what the CI invocation expects.
 
-   ~115 test methods across 10+ suites (as of fix-up #9) covering bridges,
+   174 test methods across 12 suites covering bridges,
    framing, schema validation, dispatcher routing, IPC FIFO ordering,
    MCP-server JSON-RPC, wire-protocol clarity, and first-launch JSON merge
    / bookmark handling. See `app/Tests/README.md` for the breakdown.
@@ -436,7 +436,6 @@ app/
 │   ├── ToolRegistry.swift               # Snapshot loader (P9)
 │   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
 │   ├── IPCMailbox.swift                 # Unix-socket server (P9)
-│   ├── BrowserLauncher.swift            # Auto-launch Safari (P9)
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
 │   ├── Bridges/
 │   │   ├── CGEventBridge.swift          # Accessibility-gated input (P11)
