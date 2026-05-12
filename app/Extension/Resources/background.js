@@ -18348,24 +18348,155 @@
   }
 
   // src/extension/input/injected-javascript.ts
-  var MAX_RESULT_BYTES = 256 * 1024;
-  function capResult(value) {
-    let serialized;
-    try {
-      serialized = JSON.stringify(value);
-    } catch {
-      return { _truncated: true, reason: "stringify-failed" };
-    }
-    if (typeof serialized !== "string") {
-      return value;
-    }
-    const bytes = new TextEncoder().encode(serialized).length;
-    if (bytes <= MAX_RESULT_BYTES) {
-      return value;
-    }
-    return { _truncated: true, originalSize: bytes };
-  }
   function javascriptInjected(args) {
+    const MAX_RESULT_BYTES = 256 * 1024;
+    const SERIALIZE_MAX_DEPTH = 6;
+    const SERIALIZE_MAX_KEYS = 50;
+    const NOT_PRIMITIVE = Symbol("not-primitive");
+    function classifyValue(v) {
+      try {
+        return {
+          isArray: Array.isArray(v),
+          isDate: v instanceof Date,
+          isRegExp: v instanceof RegExp,
+          isError: v instanceof Error
+        };
+      } catch {
+        return { isArray: false, isDate: false, isRegExp: false, isError: false };
+      }
+    }
+    function convertBranded(v, c) {
+      if (c.isDate) {
+        try {
+          return v.toISOString();
+        } catch {
+          return "[Throwing getter]";
+        }
+      }
+      if (c.isRegExp) {
+        try {
+          return v.toString();
+        } catch {
+          return "[Throwing getter]";
+        }
+      }
+      const e = v;
+      let name;
+      let message;
+      try {
+        name = e.name;
+      } catch {
+        name = "Error";
+      }
+      try {
+        message = e.message;
+      } catch {
+        message = "[Throwing getter]";
+      }
+      return { name, message };
+    }
+    function convertFunction(v) {
+      let name;
+      try {
+        const raw = v.name;
+        name = typeof raw === "string" ? raw : undefined;
+      } catch {
+        name = undefined;
+      }
+      return `[Function: ${name !== undefined && name !== "" ? name : "anonymous"}]`;
+    }
+    function convertPrimitive(v) {
+      if (v === null || v === undefined) {
+        return v;
+      }
+      const t = typeof v;
+      if (t === "string" || t === "number" || t === "boolean") {
+        return v;
+      }
+      if (t === "bigint") {
+        return `${v.toString()}n`;
+      }
+      if (t === "symbol") {
+        return v.toString();
+      }
+      if (t === "function") {
+        return convertFunction(v);
+      }
+      return NOT_PRIMITIVE;
+    }
+    function serializeValue(value) {
+      const seen = new WeakMap;
+      function walkObject(v, depth) {
+        let keys;
+        try {
+          keys = Object.keys(v).slice(0, SERIALIZE_MAX_KEYS);
+        } catch {
+          return "[Throwing getter]";
+        }
+        const out = {};
+        for (const key of keys) {
+          let propValue;
+          try {
+            propValue = v[key];
+          } catch {
+            out[key] = "[Throwing getter]";
+            continue;
+          }
+          out[key] = walk(propValue, depth + 1);
+        }
+        return out;
+      }
+      function walk(v, depth) {
+        try {
+          return walkInner(v, depth);
+        } catch {
+          return "[Serialization failed]";
+        }
+      }
+      function walkInner(v, depth) {
+        const primitive = convertPrimitive(v);
+        if (primitive !== NOT_PRIMITIVE) {
+          return primitive;
+        }
+        if (depth > SERIALIZE_MAX_DEPTH) {
+          return "[Truncated]";
+        }
+        const obj = v;
+        if (seen.has(obj)) {
+          return "[Circular]";
+        }
+        seen.set(obj, true);
+        const c = classifyValue(v);
+        if (c.isArray) {
+          try {
+            return v.slice(0, SERIALIZE_MAX_KEYS).map((item) => walk(item, depth + 1));
+          } catch {
+            return "[Throwing iterator]";
+          }
+        }
+        if (c.isDate || c.isRegExp || c.isError) {
+          return convertBranded(v, c);
+        }
+        return walkObject(obj, depth);
+      }
+      return walk(value, 0);
+    }
+    function capResult(value) {
+      let serialized;
+      try {
+        serialized = JSON.stringify(value);
+      } catch {
+        return { _truncated: true, reason: "stringify-failed" };
+      }
+      if (typeof serialized !== "string") {
+        return value;
+      }
+      const bytes = new TextEncoder().encode(serialized).length;
+      if (bytes <= MAX_RESULT_BYTES) {
+        return value;
+      }
+      return { _truncated: true, originalSize: bytes };
+    }
     try {
       const value = (0, eval)(args.text);
       return { ok: true, result: capResult(serializeValue(value)) };
@@ -18375,137 +18506,6 @@
       }
       return { ok: false, error: { name: "UnknownError", message: String(err) } };
     }
-  }
-  var SERIALIZE_MAX_DEPTH = 6;
-  var SERIALIZE_MAX_KEYS = 50;
-  function classifyValue(v) {
-    try {
-      return {
-        isArray: Array.isArray(v),
-        isDate: v instanceof Date,
-        isRegExp: v instanceof RegExp,
-        isError: v instanceof Error
-      };
-    } catch {
-      return { isArray: false, isDate: false, isRegExp: false, isError: false };
-    }
-  }
-  function convertBranded(v, c) {
-    if (c.isDate) {
-      try {
-        return v.toISOString();
-      } catch {
-        return "[Throwing getter]";
-      }
-    }
-    if (c.isRegExp) {
-      try {
-        return v.toString();
-      } catch {
-        return "[Throwing getter]";
-      }
-    }
-    const e = v;
-    let name;
-    let message;
-    try {
-      name = e.name;
-    } catch {
-      name = "Error";
-    }
-    try {
-      message = e.message;
-    } catch {
-      message = "[Throwing getter]";
-    }
-    return { name, message };
-  }
-  var NOT_PRIMITIVE = Symbol("not-primitive");
-  function convertPrimitive(v) {
-    if (v === null || v === undefined) {
-      return v;
-    }
-    const t = typeof v;
-    if (t === "string" || t === "number" || t === "boolean") {
-      return v;
-    }
-    if (t === "bigint") {
-      return `${v.toString()}n`;
-    }
-    if (t === "symbol") {
-      return v.toString();
-    }
-    if (t === "function") {
-      return convertFunction(v);
-    }
-    return NOT_PRIMITIVE;
-  }
-  function convertFunction(v) {
-    let name;
-    try {
-      const raw = v.name;
-      name = typeof raw === "string" ? raw : undefined;
-    } catch {
-      name = undefined;
-    }
-    return `[Function: ${name !== undefined && name !== "" ? name : "anonymous"}]`;
-  }
-  function serializeValue(value) {
-    const seen = new WeakMap;
-    function walkObject(v, depth) {
-      let keys;
-      try {
-        keys = Object.keys(v).slice(0, SERIALIZE_MAX_KEYS);
-      } catch {
-        return "[Throwing getter]";
-      }
-      const out = {};
-      for (const key of keys) {
-        let propValue;
-        try {
-          propValue = v[key];
-        } catch {
-          out[key] = "[Throwing getter]";
-          continue;
-        }
-        out[key] = walk(propValue, depth + 1);
-      }
-      return out;
-    }
-    function walk(v, depth) {
-      try {
-        return walkInner(v, depth);
-      } catch {
-        return "[Serialization failed]";
-      }
-    }
-    function walkInner(v, depth) {
-      const primitive = convertPrimitive(v);
-      if (primitive !== NOT_PRIMITIVE) {
-        return primitive;
-      }
-      if (depth > SERIALIZE_MAX_DEPTH) {
-        return "[Truncated]";
-      }
-      const obj = v;
-      if (seen.has(obj)) {
-        return "[Circular]";
-      }
-      seen.set(obj, true);
-      const c = classifyValue(v);
-      if (c.isArray) {
-        try {
-          return v.slice(0, SERIALIZE_MAX_KEYS).map((item) => walk(item, depth + 1));
-        } catch {
-          return "[Throwing iterator]";
-        }
-      }
-      if (c.isDate || c.isRegExp || c.isError) {
-        return convertBranded(v, c);
-      }
-      return walkObject(obj, depth);
-    }
-    return walk(value, 0);
   }
 
   // src/extension/input/handlers.ts

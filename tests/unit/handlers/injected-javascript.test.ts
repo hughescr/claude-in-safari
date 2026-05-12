@@ -246,3 +246,53 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         }
     });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Page-world self-containment regression tests
+//
+// `executeScript({ world: 'MAIN' })` serializes the function via `.toString()`
+// and evaluates the source text in the page's main world, which has NO access
+// to the extension's module scope. Any helper that lives outside the function
+// body is a `ReferenceError` at runtime in the page world.
+//
+// These tests faithfully reproduce that isolation via `new Function(src)()`:
+// the function is evaluated in a fresh top-level scope where module-private
+// identifiers (capResult, serializeValue, NOT_PRIMITIVE, etc.) are genuinely
+// unreachable — exactly as Safari's page-world sandbox behaves.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('javascriptInjected page-world self-containment', () => {
+    it('runs without ReferenceError when evaluated in isolated scope (page-world simulation)', () => {
+        // Reproduce executeScript({ world: 'MAIN' }) semantics: serialize to
+        // string, evaluate in a context that has no access to the module's
+        // private helpers.
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; the function source is trusted (built from our own module)
+        const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
+        const result = detached({ text: '1 + 2' });
+        expect(result.ok).toBe(true);
+        expect(result.result).toBe(3);
+    });
+
+    it('captures the user JS return value (regression: capResult ReferenceError)', () => {
+        // This specific test catches the original bug: capResult (and other
+        // helpers) were defined at module scope and became ReferenceErrors
+        // when the function ran in the page world.
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
+        const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
+        const result = detached({ text: '({ a: 1, b: [2, 3] })' });
+        expect(result.ok).toBe(true);
+        expect(result.result).toEqual({ a: 1, b: [2, 3] });
+    });
+
+    it('still captures errors thrown by user JS', () => {
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
+        const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
+        const result = detached({ text: 'throw new Error("boom")' });
+        expect(result.ok).toBe(false);
+        expect(result.error?.name).toBe('Error');
+        expect(result.error?.message).toBe('boom');
+    });
+});
