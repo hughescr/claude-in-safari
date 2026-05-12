@@ -38,7 +38,7 @@ import { loadConfig } from '../../config';
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
-import { type AlarmsLike, installBridgeAlarms } from '../bridge';
+import { type AlarmsLike, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
 import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
@@ -145,13 +145,20 @@ if(onMessage !== undefined) {
 // envelope as `{ name, userInfo }` — unwrapped by `NativePort.handleRawMessage`).
 // Responses are sent back via `bridge.postMessage`, which
 // `SafariWebExtensionHandler.beginRequest` in the .appex forwards to the mailbox.
-//
-// DEFERRED (T11): bridge internals use setTimeout for heartbeat and reconnect
-// scheduling. These timers are lost when the bg page is unloaded. The
-// heartbeat will lapse, but that is acceptable for Phase 1 — the host has
-// its own timeout. Migrate to `browser.alarms` for T11.
 
-const bridge = setupBridge();
+// Resolve the alarms API surface early so we can pass the recover trigger
+// to the bridge before it starts connecting. In the Node/test environment
+// neither `browser` nor `chrome` is available — guard and skip if absent.
+const alarmsCandidate = (globalThis as {
+    browser?: { alarms?: AlarmsLike }
+    chrome?:  { alarms?: AlarmsLike }
+}).browser?.alarms ?? (globalThis as { chrome?: { alarms?: AlarmsLike } }).chrome?.alarms;
+
+const bridge = setupBridge({
+    onLongBackoffNeeded: alarmsCandidate !== undefined
+        ? makeRecoverAlarmTrigger(alarmsCandidate)
+        : undefined,
+});
 
 bridge.onMessage((env) => {
     void dispatch(env, (response) => {
@@ -165,16 +172,9 @@ bridge.onStatus(() => {
 
 bridge.connect();
 
-// Wire alarm-based heartbeat and reconnect scheduling. The `alarms` API
-// survives bg-page idle-unload cycles; `setTimeout`-based scheduling
-// (still present in the bridge for short backoffs) does not.
-// Guard: in the Node/test environment neither `browser` nor `chrome` is
-// present, so `browserApi` is undefined and we skip alarm registration.
-const alarmsCandidate = (globalThis as {
-    browser?: { alarms?: AlarmsLike }
-    chrome?:  { alarms?: AlarmsLike }
-}).browser?.alarms ?? (globalThis as { chrome?: { alarms?: AlarmsLike } }).chrome?.alarms;
-
+// Wire alarm-based heartbeat and recover-alarm scheduling. The `alarms`
+// API survives bg-page idle-unload cycles; the short-backoff `setTimeout`
+// entries in the bridge (indices 0-2) do not need an alarm.
 if(alarmsCandidate !== undefined) {
     installBridgeAlarms({ alarms: alarmsCandidate, bridge });
 }

@@ -125,9 +125,16 @@ export interface SetupBridgeOptions {
      * {@link defaultConnectNative} which uses `chrome.runtime.connectNative`
      * with a correct `this` binding (see that function for rationale).
      */
-    connectNative?:    ConnectNativeFn
-    extensionVersion?: string
-    userAgent?:        string
+    connectNative?:       ConnectNativeFn
+    extensionVersion?:    string
+    userAgent?:           string
+    /**
+     * Forwarded to {@link ReconnectingBridgeOptions.onLongBackoffNeeded}.
+     * Production code passes `makeRecoverAlarmTrigger(alarms)` from
+     * `src/extension/background/index.ts` so the bridge schedules a one-shot
+     * alarm when its backoff enters the long-tail phase.
+     */
+    onLongBackoffNeeded?: () => void
 }
 
 /**
@@ -143,10 +150,11 @@ export function setupBridge(options: SetupBridgeOptions = {}): ReconnectingBridg
     const connectNative = options.connectNative ?? defaultConnectNative;
 
     return new ReconnectingBridgeImpl({
-        hostName:           config.nativeMessagingHostName,
+        hostName:            config.nativeMessagingHostName,
         connectNative,
-        reconnectBackoffMs: config.reconnectBackoffMs,
+        reconnectBackoffMs:  config.reconnectBackoffMs,
         extensionVersion,
         userAgent,
+        onLongBackoffNeeded: options.onLongBackoffNeeded,
     });
 }

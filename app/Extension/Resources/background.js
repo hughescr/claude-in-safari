@@ -17502,6 +17502,11 @@
       alarms.onAlarm.removeListener(onAlarmFired);
     };
   }
+  function makeRecoverAlarmTrigger(alarms, delayInMinutes = 0.5) {
+    return () => {
+      alarms.create(BRIDGE_RECOVER_ALARM, { delayInMinutes });
+    };
+  }
   // src/extension/bridge/native-port.ts
   function isDispatchMessageShape(raw) {
     if (typeof raw !== "object" || raw === null) {
@@ -17699,24 +17704,30 @@
       this.setStatus("disconnected");
       this.scheduleReconnect();
     }
+    static LONG_BACKOFF_THRESHOLD = 3;
     scheduleReconnect() {
       if (this.stopped) {
         return;
       }
       this.clearReconnectTimer();
-      const delay = this.nextBackoffMs();
+      const currentAttempt = this.attempt;
       this.attempt += 1;
+      if (currentAttempt >= ReconnectingBridge.LONG_BACKOFF_THRESHOLD) {
+        this.opts.onLongBackoffNeeded?.();
+        return;
+      }
+      const delay = this.nextBackoffMs(currentAttempt);
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = undefined;
         this.attemptConnect();
       }, delay);
     }
-    nextBackoffMs() {
+    nextBackoffMs(attempt) {
       const schedule = this.opts.reconnectBackoffMs;
       if (schedule.length === 0) {
         return 0;
       }
-      const idx = Math.min(this.attempt, schedule.length - 1);
+      const idx = Math.min(attempt, schedule.length - 1);
       return schedule[idx] ?? 0;
     }
     clearReconnectTimer() {
@@ -17980,7 +17991,8 @@
       connectNative,
       reconnectBackoffMs: config2.reconnectBackoffMs,
       extensionVersion,
-      userAgent
+      userAgent,
+      onLongBackoffNeeded: options.onLongBackoffNeeded
     });
   }
 
@@ -18902,7 +18914,10 @@
   if (onMessage !== undefined) {
     attachShimListener(buffers, onMessage);
   }
-  var bridge = setupBridge();
+  var alarmsCandidate = globalThis.browser?.alarms ?? globalThis.chrome?.alarms;
+  var bridge = setupBridge({
+    onLongBackoffNeeded: alarmsCandidate !== undefined ? makeRecoverAlarmTrigger(alarmsCandidate) : undefined
+  });
   bridge.onMessage((env) => {
     dispatch(env, (response) => {
       bridge.postMessage(response);
@@ -18910,7 +18925,6 @@
   });
   bridge.onStatus(() => {});
   bridge.connect();
-  var alarmsCandidate = globalThis.browser?.alarms ?? globalThis.chrome?.alarms;
   if (alarmsCandidate !== undefined) {
     installBridgeAlarms({ alarms: alarmsCandidate, bridge });
   }

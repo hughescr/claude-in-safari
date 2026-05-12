@@ -18,14 +18,19 @@ import {
 
 const BACKOFF = [100, 250, 500] as const;
 
-function buildBridge(browser: MockBrowser, now: () => number): ReconnectingBridge {
+function buildBridge(
+    browser: MockBrowser,
+    now: () => number,
+    onLongBackoffNeeded?: () => void,
+): ReconnectingBridge {
     return new ReconnectingBridge({
-        hostName:           'com.example.host',
-        connectNative:      browser.connectNative,
-        reconnectBackoffMs: [...BACKOFF],
-        extensionVersion:   '1.2.3',
-        userAgent:          'TestAgent/1.0',
+        hostName:            'com.example.host',
+        connectNative:       browser.connectNative,
+        reconnectBackoffMs:  [...BACKOFF],
+        extensionVersion:    '1.2.3',
+        userAgent:           'TestAgent/1.0',
         now,
+        onLongBackoffNeeded,
     });
 }
 
@@ -88,7 +93,7 @@ describe('ReconnectingBridge', () => {
         bridge.stop();
     });
 
-    it('reconnects after a transport disconnect using the backoff schedule', () => {
+    it('reconnects using setTimeout for the first three backoff indices', () => {
         const bridge = buildBridge(browser, () => now);
         const statuses: string[] = [];
         bridge.onStatus(s => statuses.push(s));
@@ -99,31 +104,66 @@ describe('ReconnectingBridge', () => {
         expect(bridge.getStatus()).toBe('disconnected');
         expect(browser.ports).toHaveLength(1);
 
-        // First backoff: 100ms.
+        // First backoff (attempt index 0): 100ms via setTimeout.
         jest.advanceTimersByTime(BACKOFF[0]);
         expect(browser.ports).toHaveLength(2);
         expect(bridge.getStatus()).toBe('connected');
 
-        // Second drop, second backoff: 250ms.
+        // Second drop (attempt index 1): 250ms via setTimeout.
         browser.latestPort()._emitDisconnect();
         jest.advanceTimersByTime(BACKOFF[1]);
         expect(browser.ports).toHaveLength(3);
 
-        // Third drop, third backoff: 500ms.
+        // Third drop (attempt index 2): 500ms via setTimeout.
         browser.latestPort()._emitDisconnect();
         jest.advanceTimersByTime(BACKOFF[2]);
         expect(browser.ports).toHaveLength(4);
-
-        // Fourth drop sticks at the final backoff value (500ms).
-        browser.latestPort()._emitDisconnect();
-        jest.advanceTimersByTime(BACKOFF[2]);
-        expect(browser.ports).toHaveLength(5);
 
         // Each new connection re-emits Hello.
         for(const port of browser.ports) {
             const firstSent = port.sentMessages[0] as Hello | undefined;
             expect(firstSent?.kind).toBe('hello');
         }
+
+        bridge.stop();
+    });
+
+    it('invokes onLongBackoffNeeded at attempt index 3+ instead of scheduling a setTimeout', () => {
+        const longBackoffCalls: number[] = [];
+        let longBackoffCount = 0;
+        const bridge = buildBridge(browser, () => now, () => {
+            longBackoffCalls.push(longBackoffCount);
+            longBackoffCount += 1;
+        });
+        bridge.connect();
+
+        // Walk through the three short-backoff indices.
+        browser.latestPort()._emitDisconnect();
+        jest.advanceTimersByTime(BACKOFF[0]); // index 0 → port 2
+
+        browser.latestPort()._emitDisconnect();
+        jest.advanceTimersByTime(BACKOFF[1]); // index 1 → port 3
+
+        browser.latestPort()._emitDisconnect();
+        jest.advanceTimersByTime(BACKOFF[2]); // index 2 → port 4
+
+        expect(browser.ports).toHaveLength(4);
+        expect(longBackoffCalls).toHaveLength(0);
+
+        // Fourth disconnect — attempt index 3 ≥ LONG_BACKOFF_THRESHOLD.
+        // Should NOT schedule a new setTimeout; should invoke the callback.
+        browser.latestPort()._emitDisconnect();
+        expect(bridge.getStatus()).toBe('disconnected');
+
+        // Drain all pending timers — no 5th port should appear via setTimeout.
+        jest.advanceTimersByTime(10_000);
+        expect(browser.ports).toHaveLength(4);
+        expect(longBackoffCalls).toHaveLength(1);
+
+        // Simulate the alarm firing: bridge.connect() picks up from alarm.
+        bridge.connect();
+        expect(browser.ports).toHaveLength(5);
+        expect(bridge.getStatus()).toBe('connected');
 
         bridge.stop();
     });

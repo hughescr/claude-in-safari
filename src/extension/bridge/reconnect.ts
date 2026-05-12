@@ -250,25 +250,47 @@ export class ReconnectingBridge {
         this.scheduleReconnect();
     }
 
+    /**
+     * Threshold index at which the reconnect strategy switches from the
+     * short-backoff `setTimeout` path to the alarm-based long-tail path.
+     * Backoff indices 0, 1, 2 (the three fastest values in the schedule)
+     * use `setTimeout`; index 3 and above hand off to the caller via
+     * `onLongBackoffNeeded`. This keeps the in-process rapid-flap
+     * recovery snappy while surviving page unloads for slower backoffs.
+     */
+    private static readonly LONG_BACKOFF_THRESHOLD = 3;
+
     private scheduleReconnect(): void {
         if(this.stopped) {
             return;
         }
         this.clearReconnectTimer();
-        const delay = this.nextBackoffMs();
+        const currentAttempt = this.attempt;
         this.attempt += 1;
+
+        if(currentAttempt >= ReconnectingBridge.LONG_BACKOFF_THRESHOLD) {
+            // Long-tail phase: delegate to the caller (typically the
+            // alarms layer) rather than scheduling a setTimeout that
+            // won't survive a bg-page unload. If `onLongBackoffNeeded`
+            // is not wired, the bridge simply waits for an explicit
+            // `connect()` call.
+            this.opts.onLongBackoffNeeded?.();
+            return;
+        }
+
+        const delay = this.nextBackoffMs(currentAttempt);
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;
             this.attemptConnect();
         }, delay);
     }
 
-    private nextBackoffMs(): number {
+    private nextBackoffMs(attempt: number): number {
         const schedule = this.opts.reconnectBackoffMs;
         if(schedule.length === 0) {
             return 0;
         }
-        const idx = Math.min(this.attempt, schedule.length - 1);
+        const idx = Math.min(attempt, schedule.length - 1);
         // schedule.length > 0 and idx clamped to range — guaranteed defined.
         return schedule[idx] ?? 0;
     }
