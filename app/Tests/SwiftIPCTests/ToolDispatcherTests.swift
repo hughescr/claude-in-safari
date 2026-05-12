@@ -493,4 +493,81 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
+    // MARK: - Cold-launch pre-check condition (regression guard for isBgPageReady gating)
+
+    /// When Safari IS running, the cold-launch pre-check must NOT fire —
+    /// even when `isBgPageReady` is `false` (which it always is after every
+    /// transient .appex disconnect). The pre-check now gates only on
+    /// `!safariRunning`; warm-Safari calls fall straight through to the
+    /// `dispatchMessage` normal path.
+    ///
+    /// Strategy: start a mailbox (so `isListening == true`), verify Safari is
+    /// running, then call a JS-path tool and confirm the error is NOT the
+    /// cold-launch pre-check's distinctive message.
+    ///
+    /// Two error sources are possible when the extension is not installed:
+    ///   A. Pre-check path (OLD BUG): `browserUnavailable("Safari did not
+    ///      become ready within Xs — extension may not be installed…")`
+    ///   B. Retry path (correct new behavior): `browserUnavailable("Safari
+    ///      launched but extension background page did not become ready…")`
+    ///
+    /// We assert we see B (or any non-A error), NOT A. Message A can only
+    /// appear if the pre-check's `waitForBgPageReady` ran, which it must not
+    /// when Safari is already running.
+    ///
+    /// The test is skipped when Safari is not running because in that state
+    /// the pre-check is _expected_ to fire (and does so correctly).
+    func testColdLaunchPreCheck_doesNotFireWhenSafariIsRunning() async throws {
+        let safariRunning = !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.apple.Safari"
+        ).isEmpty
+        try XCTSkipUnless(safariRunning,
+                          "Safari is not running — pre-check test requires Safari to be live")
+
+        // Unix socket paths have a 104-char limit on macOS. Use /tmp with a
+        // short UUID prefix to stay well under the limit.
+        let shortID = UUID().uuidString.prefix(8)
+        let socketURL = URL(fileURLWithPath: "/tmp/csc-pc-\(shortID).sock")
+        let mailbox = IPCMailbox(socketURL: socketURL)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        // Confirm mailbox is listening and bg page is NOT ready (the
+        // condition that used to trigger the spurious pre-check).
+        XCTAssertTrue(mailbox.isListening, "mailbox must be listening for this test to be meaningful")
+        XCTAssertFalse(mailbox.isBgPageReady, "isBgPageReady must be false to exercise the fix")
+
+        let registry = try ToolRegistry(bundle: .main)
+        let dispatcher = ToolDispatcher(
+            mailbox: mailbox,
+            registry: registry,
+            inputBridge: nil,
+            windowBridge: nil,
+            requestTimeout: 30.0
+        )
+
+        do {
+            // `get_page_text` is a JS-path tool (no native fast-path), so
+            // it must go through the pre-check gate and then dispatchMessage.
+            _ = try await dispatcher.call(name: "get_page_text", params: params([
+                "tabId": .int(1)
+            ]))
+            // Success is valid only if the extension IS installed.
+        } catch let err as ToolDispatcher.DispatchError {
+            if case .browserUnavailable(let msg) = err {
+                // The pre-check error is distinctively: "Safari did not become
+                // ready within Xs — extension may not be installed or enabled".
+                // The retry-path error is: "Safari launched but extension
+                // background page did not become ready within 15s".
+                // If we see the pre-check message, the old bug has regressed.
+                XCTAssertFalse(
+                    msg.contains("Safari did not become ready within"),
+                    "cold-launch pre-check fired spuriously when Safari was running (isBgPageReady=false): \(msg)"
+                )
+            }
+            // Any other error variant (mailboxTimeout, toolError, etc.) means
+            // dispatchMessage was invoked — pre-check was not the gate.
+        }
+    }
+
 }

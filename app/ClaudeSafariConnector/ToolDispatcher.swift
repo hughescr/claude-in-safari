@@ -121,7 +121,7 @@ final class ToolDispatcher: @unchecked Sendable {
             return nativeResult
         }
 
-        // Cold-launch pre-check: gate dispatch on bg-page readiness.
+        // Cold-launch pre-check: gate dispatch on Safari being running.
         //
         // The root cause of the cold-launch timeout bug (0/7 first-call
         // success in stress testing): `dispatchMessage`'s completion fires
@@ -131,15 +131,26 @@ final class ToolDispatcher: @unchecked Sendable {
         // the tool_request arrives in JS before the listener is wired and
         // is silently dropped; the mailbox waiter then times out at 30s.
         //
-        // Fix: if Safari isn't running OR the bg page hasn't yet sent its
-        // Hello handshake, pro-actively launch Safari now and wait up to
-        // 25s for the bg page to become ready. 25s gives generous headroom
-        // (empirically Safari + extension + bg page bootstrap in 7-13s
-        // under cold load) while leaving 5s for the actual dispatchMessage
-        // round-trip under the 30s total request timeout.
+        // Fix: if Safari isn't running, pro-actively launch Safari now and
+        // wait up to 25s for the bg page to become ready. 25s gives generous
+        // headroom (empirically Safari + extension + bg page bootstrap in
+        // 7-13s under cold load) while leaving 5s for the actual
+        // dispatchMessage round-trip under the 30s total request timeout.
         //
-        // On warm calls (Safari running, bg page already ready) the
-        // `isBgPageReady` check returns immediately — zero latency overhead.
+        // When Safari IS running we do NOT gate on `isBgPageReady`. The
+        // .appex's `MailboxClient` is transient by design — Safari creates a
+        // new client per `beginRequest`, sends the response frame, then
+        // disconnects. `_closeClientLocked()` fires after every request and
+        // resets `isBgPageReady = false`, so that flag is unreliable for
+        // warm-Safari calls. The normal `dispatchMessage` path handles all
+        // warm cases correctly, including bg-page idle-unload-and-wake
+        // (Safari wakes the bg page before delivering the message).
+        // `launchSafariAndRetryDispatch` — the error-triggered fallback below
+        // — still uses `waitForBgPageReady` for the case where Safari is
+        // running but the extension is explicitly unreachable; that path is
+        // triggered by a dispatchMessage failure and genuinely needs to wait
+        // for a fresh Hello.
+        //
         // The pre-check is only meaningful when the mailbox is actually
         // listening. In unit tests that exercise only the native dispatch
         // fast-path, the mailbox is constructed but never started — the
@@ -148,9 +159,9 @@ final class ToolDispatcher: @unchecked Sendable {
         let safariRunning = !NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.apple.Safari"
         ).isEmpty
-        if mailbox.isListening && (!safariRunning || !mailbox.isBgPageReady) {
+        if mailbox.isListening && !safariRunning {
             logger.info(
-                "Cold-launch pre-check: safariRunning=\(safariRunning, privacy: .public) isBgPageReady=\(self.mailbox.isBgPageReady, privacy: .public) — launching Safari and waiting for bg page"
+                "Cold-launch pre-check: Safari not running (isBgPageReady=\(self.mailbox.isBgPageReady, privacy: .public)) — launching Safari and waiting for bg page"
             )
             // Launch Safari pro-actively. NSWorkspace.openApplication is
             // idempotent when Safari is already running (returns the existing
