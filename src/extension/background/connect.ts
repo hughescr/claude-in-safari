@@ -42,6 +42,7 @@ interface BrowserGlobalShape {
         runtime?: {
             connectNative?: ConnectNativeFn
             id?:            string
+            getManifest?:   () => { version?: string }
         }
     }
     navigator?: {
@@ -106,6 +107,17 @@ function readUserAgent(): string {
     return browserGlobals.navigator?.userAgent ?? 'unknown';
 }
 
+/**
+ * Pull the live extension version out of the manifest so the Hello
+ * envelope reports the actual installed build rather than a stale
+ * hard-coded default. Falls back to `'0.0.0'` only when the runtime
+ * isn't available (e.g. in non-extension hosts during unit tests),
+ * which is a strong signal something is mis-wired.
+ */
+function readExtensionVersion(): string {
+    return browserGlobals.chrome?.runtime?.getManifest?.()?.version ?? '0.0.0';
+}
+
 /** Optional injection points; production code never passes any of these. */
 export interface SetupBridgeOptions {
     /**
@@ -126,7 +138,7 @@ export interface SetupBridgeOptions {
 export function setupBridge(options: SetupBridgeOptions = {}): ReconnectingBridge {
     const config = loadConfig();
     const userAgent = options.userAgent ?? readUserAgent();
-    const extensionVersion = options.extensionVersion ?? '0.1.0';
+    const extensionVersion = options.extensionVersion ?? readExtensionVersion();
 
     const connectNative = options.connectNative ?? defaultConnectNative;
 

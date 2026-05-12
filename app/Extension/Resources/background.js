@@ -17967,10 +17967,13 @@
   function readUserAgent() {
     return browserGlobals.navigator?.userAgent ?? "unknown";
   }
+  function readExtensionVersion() {
+    return browserGlobals.chrome?.runtime?.getManifest?.()?.version ?? "0.0.0";
+  }
   function setupBridge(options = {}) {
     const config2 = loadConfig();
     const userAgent = options.userAgent ?? readUserAgent();
-    const extensionVersion = options.extensionVersion ?? "0.1.0";
+    const extensionVersion = options.extensionVersion ?? readExtensionVersion();
     const connectNative = options.connectNative ?? defaultConnectNative;
     return new ReconnectingBridge({
       hostName: config2.nativeMessagingHostName,

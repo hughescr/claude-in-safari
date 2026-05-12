@@ -14,7 +14,7 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import type { PortLike } from '@/extension/bridge';
-import { defaultConnectNative } from '@/extension/background/connect';
+import { defaultConnectNative, setupBridge } from '@/extension/background/connect';
 
 interface GlobalWithBrowser {
     chrome?: unknown
@@ -79,5 +79,66 @@ describe('defaultConnectNative', () => {
 
     it('throws TypeError when no connectNative implementation is present', () => {
         expect(() => defaultConnectNative('com.example.host')).toThrow(TypeError);
+    });
+});
+
+describe('setupBridge', () => {
+    it('reports the live manifest version in the Hello envelope', () => {
+        // Stub chrome.runtime.getManifest so the production fallback
+        // (readExtensionVersion) picks up a known value. Without this
+        // wiring the Hello envelope previously hard-coded '0.1.0',
+        // which made the field useless for operators tailing the wire.
+        const manifestVersion = '1.2.3-test';
+        globalsTyped.chrome = {
+            runtime: {
+                getManifest: () => ({ version: manifestVersion }),
+            },
+        };
+
+        const postedMessages: unknown[] = [];
+        const port: PortLike = {
+            postMessage:  (msg) => { postedMessages.push(msg); },
+            disconnect:   () => { /* no-op */ },
+            onMessage:    { addListener: () => { /* no-op */ }, removeListener: () => { /* no-op */ } },
+            onDisconnect: { addListener: () => { /* no-op */ }, removeListener: () => { /* no-op */ } },
+        };
+
+        const bridge = setupBridge({
+            connectNative: () => port,
+        });
+        bridge.connect();
+
+        // First message after connect() is always the Hello envelope.
+        const hello = postedMessages.find(
+            (m): m is { kind: string; extensionVersion: string } =>
+                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello',
+        );
+        expect(hello).toBeDefined();
+        expect(hello?.extensionVersion).toBe(manifestVersion);
+
+        bridge.stop();
+    });
+
+    it('falls back to "0.0.0" when no chrome.runtime is available', () => {
+        const postedMessages: unknown[] = [];
+        const port: PortLike = {
+            postMessage:  (msg) => { postedMessages.push(msg); },
+            disconnect:   () => { /* no-op */ },
+            onMessage:    { addListener: () => { /* no-op */ }, removeListener: () => { /* no-op */ } },
+            onDisconnect: { addListener: () => { /* no-op */ }, removeListener: () => { /* no-op */ } },
+        };
+
+        const bridge = setupBridge({
+            connectNative: () => port,
+        });
+        bridge.connect();
+
+        const hello = postedMessages.find(
+            (m): m is { kind: string; extensionVersion: string } =>
+                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello',
+        );
+        expect(hello?.extensionVersion).toBe('0.0.0');
+
+        bridge.stop();
     });
 });
