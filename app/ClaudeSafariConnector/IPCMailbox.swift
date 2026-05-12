@@ -496,9 +496,8 @@ final class IPCMailbox: @unchecked Sendable {
 
     // MARK: - Receive surfaces
 
-    /// Pull the next envelope off the wire, regardless of kind. Used by tests
-    /// and the dispatcher's "wait for hello" handshake. Times out with
-    /// `POSIXError.ETIMEDOUT` after `timeout` seconds.
+    /// Pull the next envelope off the wire, regardless of kind. Used by tests.
+    /// Times out with `POSIXError.ETIMEDOUT` after `timeout` seconds.
     ///
     /// Each call generates a unique `waiterId` so its timeout fires
     /// against its own continuation. With concurrent `receiveAny()` calls

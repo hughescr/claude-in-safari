@@ -141,7 +141,6 @@ struct ClaudeSafariConnectorApp {
 
     private static func runUIMode() {
         // Bring up a vanilla NSApplication hosting the SwiftUI ContentView.
-        // P12 will swap in the real settings/permissions UI.
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
@@ -151,7 +150,7 @@ struct ClaudeSafariConnectorApp {
 }
 
 /// Minimal app delegate: build a single window and host the placeholder
-/// SwiftUI view. P12 replaces this with the real settings UI.
+/// SwiftUI view.
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
 

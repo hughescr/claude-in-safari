@@ -12,8 +12,8 @@
  * is evicted to make room. Drains return a snapshot copy and (optionally)
  * clear the underlying buffer.
  *
- * P6 wires `read_console_messages` and `read_network_requests` to call the
- * `drainConsole` / `drainNetwork` exports here.
+ * The `read_console_messages` and `read_network_requests` tool handlers
+ * call the `drainConsole` / `drainNetwork` exports here.
  *
  * ## Boundary policy
  *

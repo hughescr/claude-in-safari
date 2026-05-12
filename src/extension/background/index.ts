@@ -30,8 +30,8 @@
  * case) is not yet confirmed. If tool calls work when bg is loaded but fail
  * when bg is idle (unloaded), a separate wake strategy will be needed.
  *
- * Per-tool handler wiring is *not* in this file; it belongs to P6's handler
- * module which mutates the dispatch registry at composition time.
+ * Per-tool handlers are wired in `buildProductionRegistry` (see
+ * `dispatch.ts`); this file only composes the registry and bridge.
  */
 
 import { loadConfig } from '../../config';
@@ -159,7 +159,7 @@ bridge.onMessage((env) => {
 });
 
 bridge.onStatus(() => {
-    // P5/P6 will route status changes through the structured logger.
+    // TODO: wire status changes to the structured logger.
 });
 
 bridge.connect();

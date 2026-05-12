@@ -11,8 +11,8 @@
  *     defensive `assertNever` catches future protocol additions at compile
  *     time.
  *
- * P4 ships **stub handlers only**: every entry in the default registry throws
- * `NotSupportedError`. P6 replaces them with real implementations.
+ * The default registry wires each tool to its concrete handler via
+ * {@link buildProductionRegistry}.
  *
  * ## Error handling
  *
@@ -135,8 +135,7 @@ interface ProductionRegistryDeps {
 /**
  * Build the production registry, overlaying real handlers onto the
  * `NotSupportedError` stubs. Tools that haven't been implemented yet keep
- * their stub. The function is a single seam where P6-A and P6-B contributions
- * meet — each agent edits its own entries and leaves the others alone.
+ * their stub.
  *
  * `browser_batch` is wired last and gets a closure over the rest of the
  * registry via {@link BatchHandlerLookup}; the closure resolves at call time
@@ -145,8 +144,8 @@ interface ProductionRegistryDeps {
  */
 export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegistry {
     const stubs = buildDefaultRegistry();
-    // P6-A handlers (navigate, tabs_*, dom, input, resize_window)
     const overlay: Partial<Record<ToolName, ToolHandler>> = {
+        // Browser / DOM / input handlers
         navigate:              buildNavigateHandler(deps.browser),
         tabs_create_mcp:       buildTabsCreateHandler(deps.browser),
         tabs_close_mcp:        buildTabsCloseHandler(deps.browser),
@@ -157,12 +156,12 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         javascript_tool:       buildJavascriptHandler({ browser: deps.browser, refMap: deps.refMap }),
         form_input:            buildFormInputHandler({ browser: deps.browser, refMap: deps.refMap }),
         resize_window:         buildResizeWindowHandler(deps.browser),
-        // P6-B handlers
+        // Capture / drain-backed handlers
         read_console_messages: buildReadConsoleMessagesHandler(deps.drainSource),
         read_network_requests: buildReadNetworkRequestsHandler(deps.drainSource),
         gif_creator:           buildGifCreatorHandler({ browser: deps.browser }),
         computer:              buildComputerHandler({ browser: deps.browser, refMap: deps.refMap }),
-        // Stubs (NotSupportedError; planned: P11 native bridge)
+        // Stubs awaiting a native-bridge implementation
         file_upload:           buildFileUploadHandler(),
         upload_image:          buildUploadImageHandler(),
         switch_browser:        buildSwitchBrowserHandler(),

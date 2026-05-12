@@ -4,16 +4,13 @@
  * Runs at `document_start` on every URL (per `manifest.ts`'s `content_scripts`
  * entry). Two responsibilities:
  *
- *   1. **Install shims** for `console.*` and network APIs (P5 fills these in).
- *      They must run before any page script so we capture a complete log.
+ *   1. **Install shims** for `console.*` and network APIs. They must run
+ *      before any page script so we capture a complete log.
  *   2. **Bridge background → page** via `runtime.onMessage`. The background
- *      service worker forwards page-context tool calls (`read_page`, `find`,
- *      `form_input`, …) into this listener; for P4 the listener responds with
- *      a typed `not_supported` error so the wire-protocol contract is honored
- *      end-to-end even before P6 wires the real tools.
- *
- * P6 will replace the listener body with a small dispatcher mirroring
- * `background/dispatch.ts` but scoped to page-context tools.
+ *      page forwards page-context tool calls (`read_page`, `find`,
+ *      `form_input`, …) into this listener; the listener currently responds
+ *      with a typed `not_supported` error for any tool not yet implemented
+ *      in the content-script tier, preserving the wire-protocol contract.
  */
 
 import { installShims } from '../shims';

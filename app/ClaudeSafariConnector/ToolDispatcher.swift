@@ -35,7 +35,7 @@ protocol WindowControlBridge: AnyObject {
 }
 
 /// Routes MCP `tools/call` invocations to either:
-///   - a native bridge (P11 — CGEvent / AppleScript / etc.), or
+///   - a native bridge (CGEvent / AppleScript), or
 ///   - the Safari extension via `SFSafariApplication.dispatchMessage` (the
 ///     common case). dispatchMessage pushes the tool_request directly to
 ///     the extension's background-script JS, bypassing the .appex
@@ -270,7 +270,8 @@ final class ToolDispatcher: @unchecked Sendable {
                     return
                 }
                 do {
-                    // 10s matches the previous BrowserLauncher poll-loop budget.
+                    // 10s: generous ceiling for Safari's extension background
+                    // to finish loading.
                     try await self.mailbox.waitForFirstConnection(timeout: 10.0)
                 } catch {
                     self.logger.error(

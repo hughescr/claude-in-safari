@@ -1,13 +1,13 @@
 import Foundation
 
-// MARK: - Mailbox protocol shared between the .app (P9) and the .appex (P10).
+// MARK: - Mailbox protocol shared between the .app and the .appex.
 //
 // The TS spec lives in `src/shared/envelope.ts`. This file mirrors that wire
 // shape exactly so the JSON written by the Swift mailbox is byte-compatible
-// with the TS Zod schemas the extension uses today (and the contract tests in
-// P13 exercise both directions).
+// with the TS Zod schemas the extension uses today (and the contract tests
+// exercise both directions).
 //
-// ## Transport (P9 chose Unix domain socket)
+// ## Transport (Unix domain socket)
 //
 // - The .app is the *server*: it `bind(2)`s and `listen(2)`s on a Unix domain
 //   socket placed inside the App Group container so both the .app (sandboxed
