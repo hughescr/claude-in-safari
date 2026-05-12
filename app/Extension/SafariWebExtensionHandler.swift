@@ -150,6 +150,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         // Envelopes arriving here are `hello`, `heartbeat`, and
         // `tool_response`; all are forwarded unchanged and acknowledged
         // with a null-result ok response so the JS port promise resolves.
+        //
+        // A `tool_request` arriving here is a JS-side bug: surface it as
+        // a warning so the regression is visible, but still forward so we
+        // don't lose the message.
+        if case .toolRequest(let req) = envelope {
+            logger.warning(
+                "Unexpected tool_request arrived at .appex; tool_requests should come via dispatchMessage, not port.postMessage. id=\(req.id, privacy: .public)"
+            )
+        }
         do {
             try client.send(envelope)
         } catch {

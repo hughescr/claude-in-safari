@@ -823,7 +823,25 @@ final class IPCMailbox: @unchecked Sendable {
         if let first = nextEnvelopeWaiters.first {
             nextEnvelopeWaiters.removeFirst()
             first.continuation.resume(returning: env)
+            return
         }
+        // 4) Fall-through: no id-keyed waiter, no generic hook, no FIFO
+        //    waiter. The envelope is dropped on the floor. This is a
+        //    real condition under normal operation (e.g. a late
+        //    tool_response arriving after the request timed out), but
+        //    when it happens unexpectedly the silence makes the bug
+        //    very hard to diagnose. Surface a debug-level breadcrumb.
+        let kindStr: String
+        let idStr: String
+        switch env {
+        case .toolRequest(let r):  kindStr = "tool_request";  idStr = r.id
+        case .toolResponse(let r): kindStr = "tool_response"; idStr = r.id
+        case .hello(let r):        kindStr = "hello";         idStr = r.id
+        case .heartbeat(let r):    kindStr = "heartbeat";     idStr = r.id
+        }
+        logger.debug(
+            "Silently dropping unsolicited envelope kind=\(kindStr, privacy: .public) id=\(idStr, privacy: .public)"
+        )
     }
 
     /// Sanity check that `inboundBuffer` hasn't grown beyond what the
