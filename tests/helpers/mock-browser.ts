@@ -257,6 +257,101 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
     };
 }
 
+// ─────────────────────────── Alarms mock ─────────────────────────────────────
+
+/**
+ * Represents a pending alarm entry in the mock.
+ */
+export interface MockAlarmEntry {
+    name:             string
+    /** Absolute fire time (ms) relative to the fake `now` at creation. */
+    scheduledTime:    number
+    /** If set, the alarm repeats every `periodInMinutes` minutes. */
+    periodInMinutes?: number
+}
+
+/**
+ * Minimal `browser.alarms` surface consumed by `installBridgeAlarms`.
+ * Mirrors the real shape closely enough for injection; tests can also
+ * use this interface when providing the alarms API to handlers.
+ */
+export interface AlarmsApi {
+    create(name: string, info: { delayInMinutes?: number, periodInMinutes?: number }): void
+    clear(name: string): Promise<boolean>
+    clearAll(): Promise<boolean>
+    getAll(): Promise<MockAlarmEntry[]>
+    onAlarm: {
+        addListener(callback: (alarm: { name: string }) => void): void
+        removeListener(callback: (alarm: { name: string }) => void): void
+    }
+}
+
+/**
+ * Testable extension of {@link AlarmsApi} with helper methods for
+ * triggering alarms and inspecting the pending queue.
+ */
+export interface MockAlarmsApi extends AlarmsApi {
+    /** Test-only: fire the named alarm immediately (calls all listeners). */
+    _fire(name: string): void
+    /** Test-only: snapshot of all currently pending alarms. */
+    _pending(): readonly MockAlarmEntry[]
+}
+
+export interface CreateMockAlarmsOptions {
+    /** Clock function; defaults to `Date.now`. Tests should pass a deterministic one. */
+    now?: () => number
+}
+
+/**
+ * Build a fresh {@link MockAlarmsApi}. Mirror the `createMockBrowser`
+ * pattern: call once per test so state never bleeds between cases.
+ */
+export function createMockAlarms(options: CreateMockAlarmsOptions = {}): MockAlarmsApi {
+    const now = options.now ?? ((): number => Date.now());
+    const pending = new Map<string, MockAlarmEntry>();
+    const onAlarm = makeListenerSet<(alarm: { name: string }) => void>();
+
+    return {
+        create(name, info) {
+            const delayMs = ((info.delayInMinutes ?? 0) * 60_000);
+            const entry: MockAlarmEntry = {
+                name,
+                scheduledTime:   now() + delayMs,
+                periodInMinutes: info.periodInMinutes,
+            };
+            pending.set(name, entry);
+        },
+        clear(name) {
+            const had = pending.has(name);
+            pending.delete(name);
+            return Promise.resolve(had);
+        },
+        clearAll() {
+            pending.clear();
+            return Promise.resolve(true);
+        },
+        getAll() {
+            return Promise.resolve([...pending.values()]);
+        },
+        onAlarm: {
+            addListener(callback) {
+                onAlarm.addListener(callback);
+            },
+            removeListener(callback) {
+                onAlarm.removeListener(callback);
+            },
+        },
+        _fire(name) {
+            onAlarm._emit({ name });
+        },
+        _pending() {
+            return [...pending.values()];
+        },
+    };
+}
+
+// ─────────────────────────── MockBrowser ─────────────────────────────────────
+
 /**
  * Build a fresh {@link MockBrowser}. Call once per test so state never bleeds.
  */

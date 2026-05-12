@@ -17485,196 +17485,23 @@
   }
   var singleton = new RefMapImpl;
   var refMap = singleton;
-  // src/extension/shims/dispatch.ts
-  function isCapturedPayload(value) {
-    if (typeof value !== "object" || value === null) {
-      return false;
-    }
-    const p = value;
-    if (p.kind !== "captured") {
-      return false;
-    }
-    if (p.channel !== "console" && p.channel !== "network") {
-      return false;
-    }
-    return typeof p.entry === "object" && p.entry !== null;
-  }
-
-  // src/extension/shims/console.ts
-  var MAX_ARG_BYTES = 2 * 1024;
-  var MAX_ENTRY_BYTES = 16 * 1024;
-  var ENTRY_TRUNCATED_MARKER = `[entry truncated: total exceeded ${MAX_ENTRY_BYTES / 1024}KB]`;
-  var utf8Encoder = new TextEncoder;
-  var utf8Decoder = new TextDecoder("utf-8");
-  var INSTALL_MARKER = Symbol.for("csc.shims.console.installed");
-  // src/extension/shims/network.ts
-  var MAX_BODY_BYTES = 64 * 1024;
-  var SENSITIVE_HEADERS = new Set([
-    "authorization",
-    "authentication",
-    "authentication-info",
-    "bearer",
-    "cookie",
-    "set-cookie",
-    "proxy-authorization",
-    "x-api-key",
-    "x-auth-token",
-    "x-session-token",
-    "x-access-token",
-    "x-refresh-token",
-    "x-csrf-token",
-    "x-xsrf-token",
-    "x-amz-security-token",
-    "x-goog-api-key",
-    "anthropic-api-key",
-    "x-anthropic-api-key",
-    "openai-api-key"
-  ]);
-  var PII_HEADERS = new Set([
-    "x-forwarded-for",
-    "x-real-ip"
-  ]);
-  var SENSITIVE_QUERY_PARAMS = new Set([
-    "token",
-    "password",
-    "pwd",
-    "secret",
-    "api_key",
-    "apikey",
-    "access_token",
-    "auth",
-    "auth_token",
-    "id_token",
-    "refresh_token",
-    "client_secret",
-    "code",
-    "nonce",
-    "assertion",
-    "session",
-    "sid",
-    "jsessionid"
-  ]);
-  var INSTALL_MARKER_FETCH = Symbol.for("csc.shims.network.fetch.installed");
-  var INSTALL_MARKER_XHR = Symbol.for("csc.shims.network.xhr.installed");
-  var XHR_STATE = Symbol.for("csc.shims.network.xhr.state");
-  var utf8Encoder2 = new TextEncoder;
-  var utf8Decoder2 = new TextDecoder("utf-8");
-  // src/extension/background/buffers.ts
-  var DEFAULT_CAPACITIES = {
-    console: 1000,
-    network: 500
-  };
-
-  class BufferStore {
-    consoleByTab = new Map;
-    networkByTab = new Map;
-    capacities;
-    constructor(capacities = DEFAULT_CAPACITIES) {
-      this.capacities = {
-        console: clampCap(capacities.console, DEFAULT_CAPACITIES.console),
-        network: clampCap(capacities.network, DEFAULT_CAPACITIES.network)
-      };
-    }
-    push(tabId, payload) {
-      if (!Number.isInteger(tabId) || tabId < 0) {
-        return;
+  // src/extension/bridge/alarms.ts
+  var BRIDGE_HEARTBEAT_ALARM = "bridge-heartbeat";
+  var BRIDGE_RECOVER_ALARM = "bridge-recover";
+  function installBridgeAlarms({ alarms, bridge }) {
+    alarms.create(BRIDGE_HEARTBEAT_ALARM, { periodInMinutes: 1 });
+    const onAlarmFired = (alarm) => {
+      if (alarm.name === BRIDGE_HEARTBEAT_ALARM && bridge.getStatus() === "connected") {
+        bridge.sendHeartbeatTick?.();
+      } else if (alarm.name === BRIDGE_RECOVER_ALARM && bridge.getStatus() !== "connected") {
+        bridge.connect();
       }
-      if (payload.channel === "console") {
-        const entry = payload.entry;
-        if (!isConsoleEntry(entry)) {
-          return;
-        }
-        pushBounded(this.consoleByTab, tabId, entry, this.capacities.console);
-      } else if (payload.channel === "network") {
-        const entry = payload.entry;
-        if (!isNetworkEntry(entry)) {
-          return;
-        }
-        pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
-      }
-    }
-    drainConsole(tabId, options = {}) {
-      return drainBuffer(this.consoleByTab, tabId, options);
-    }
-    drainNetwork(tabId, options = {}) {
-      return drainBuffer(this.networkByTab, tabId, options);
-    }
-    dropTab(tabId) {
-      this.consoleByTab.delete(tabId);
-      this.networkByTab.delete(tabId);
-    }
-    sizes(tabId) {
-      return {
-        console: this.consoleByTab.get(tabId)?.length ?? 0,
-        network: this.networkByTab.get(tabId)?.length ?? 0
-      };
-    }
+    };
+    alarms.onAlarm.addListener(onAlarmFired);
+    return () => {
+      alarms.onAlarm.removeListener(onAlarmFired);
+    };
   }
-  function handleShimMessage(store, message, sender) {
-    if (!isCapturedPayload(message)) {
-      return false;
-    }
-    const tabId = sender.tab?.id;
-    if (typeof tabId !== "number") {
-      return true;
-    }
-    store.push(tabId, message);
-    return true;
-  }
-  function attachShimListener(store, onMessage) {
-    onMessage.addListener((message, sender) => {
-      handleShimMessage(store, message, sender);
-      return false;
-    });
-  }
-  function clampCap(value, fallback) {
-    if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
-      return fallback;
-    }
-    return value;
-  }
-  function pushBounded(map2, tabId, entry, cap) {
-    let buf = map2.get(tabId);
-    if (buf === undefined) {
-      buf = [];
-      map2.set(tabId, buf);
-    }
-    buf.push(entry);
-    while (buf.length > cap) {
-      buf.shift();
-    }
-  }
-  function drainBuffer(map2, tabId, options) {
-    const buf = map2.get(tabId);
-    if (buf === undefined || buf.length === 0) {
-      return [];
-    }
-    const limit = options.limit !== undefined && options.limit > 0 ? options.limit : undefined;
-    const out = limit === undefined ? [...buf] : buf.slice(0, limit);
-    if (options.clear === true) {
-      if (limit !== undefined && limit < buf.length) {
-        buf.splice(0, out.length);
-      } else {
-        map2.delete(tabId);
-      }
-    }
-    return out;
-  }
-  function isConsoleEntry(value) {
-    if (typeof value !== "object" || value === null) {
-      return false;
-    }
-    const e = value;
-    return typeof e.t === "number" && typeof e.level === "string" && Array.isArray(e.args);
-  }
-  function isNetworkEntry(value) {
-    if (typeof value !== "object" || value === null) {
-      return false;
-    }
-    const e = value;
-    return typeof e.t === "number" && typeof e.method === "string" && typeof e.url === "string";
-  }
-
   // src/extension/bridge/native-port.ts
   function isDispatchMessageShape(raw) {
     if (typeof raw !== "object" || raw === null) {
@@ -17950,6 +17777,196 @@
       }
     }
   }
+  // src/extension/shims/dispatch.ts
+  function isCapturedPayload(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const p = value;
+    if (p.kind !== "captured") {
+      return false;
+    }
+    if (p.channel !== "console" && p.channel !== "network") {
+      return false;
+    }
+    return typeof p.entry === "object" && p.entry !== null;
+  }
+
+  // src/extension/shims/console.ts
+  var MAX_ARG_BYTES = 2 * 1024;
+  var MAX_ENTRY_BYTES = 16 * 1024;
+  var ENTRY_TRUNCATED_MARKER = `[entry truncated: total exceeded ${MAX_ENTRY_BYTES / 1024}KB]`;
+  var utf8Encoder = new TextEncoder;
+  var utf8Decoder = new TextDecoder("utf-8");
+  var INSTALL_MARKER = Symbol.for("csc.shims.console.installed");
+  // src/extension/shims/network.ts
+  var MAX_BODY_BYTES = 64 * 1024;
+  var SENSITIVE_HEADERS = new Set([
+    "authorization",
+    "authentication",
+    "authentication-info",
+    "bearer",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "x-auth-token",
+    "x-session-token",
+    "x-access-token",
+    "x-refresh-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-amz-security-token",
+    "x-goog-api-key",
+    "anthropic-api-key",
+    "x-anthropic-api-key",
+    "openai-api-key"
+  ]);
+  var PII_HEADERS = new Set([
+    "x-forwarded-for",
+    "x-real-ip"
+  ]);
+  var SENSITIVE_QUERY_PARAMS = new Set([
+    "token",
+    "password",
+    "pwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth",
+    "auth_token",
+    "id_token",
+    "refresh_token",
+    "client_secret",
+    "code",
+    "nonce",
+    "assertion",
+    "session",
+    "sid",
+    "jsessionid"
+  ]);
+  var INSTALL_MARKER_FETCH = Symbol.for("csc.shims.network.fetch.installed");
+  var INSTALL_MARKER_XHR = Symbol.for("csc.shims.network.xhr.installed");
+  var XHR_STATE = Symbol.for("csc.shims.network.xhr.state");
+  var utf8Encoder2 = new TextEncoder;
+  var utf8Decoder2 = new TextDecoder("utf-8");
+  // src/extension/background/buffers.ts
+  var DEFAULT_CAPACITIES = {
+    console: 1000,
+    network: 500
+  };
+
+  class BufferStore {
+    consoleByTab = new Map;
+    networkByTab = new Map;
+    capacities;
+    constructor(capacities = DEFAULT_CAPACITIES) {
+      this.capacities = {
+        console: clampCap(capacities.console, DEFAULT_CAPACITIES.console),
+        network: clampCap(capacities.network, DEFAULT_CAPACITIES.network)
+      };
+    }
+    push(tabId, payload) {
+      if (!Number.isInteger(tabId) || tabId < 0) {
+        return;
+      }
+      if (payload.channel === "console") {
+        const entry = payload.entry;
+        if (!isConsoleEntry(entry)) {
+          return;
+        }
+        pushBounded(this.consoleByTab, tabId, entry, this.capacities.console);
+      } else if (payload.channel === "network") {
+        const entry = payload.entry;
+        if (!isNetworkEntry(entry)) {
+          return;
+        }
+        pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
+      }
+    }
+    drainConsole(tabId, options = {}) {
+      return drainBuffer(this.consoleByTab, tabId, options);
+    }
+    drainNetwork(tabId, options = {}) {
+      return drainBuffer(this.networkByTab, tabId, options);
+    }
+    dropTab(tabId) {
+      this.consoleByTab.delete(tabId);
+      this.networkByTab.delete(tabId);
+    }
+    sizes(tabId) {
+      return {
+        console: this.consoleByTab.get(tabId)?.length ?? 0,
+        network: this.networkByTab.get(tabId)?.length ?? 0
+      };
+    }
+  }
+  function handleShimMessage(store, message, sender) {
+    if (!isCapturedPayload(message)) {
+      return false;
+    }
+    const tabId = sender.tab?.id;
+    if (typeof tabId !== "number") {
+      return true;
+    }
+    store.push(tabId, message);
+    return true;
+  }
+  function attachShimListener(store, onMessage) {
+    onMessage.addListener((message, sender) => {
+      handleShimMessage(store, message, sender);
+      return false;
+    });
+  }
+  function clampCap(value, fallback) {
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {
+      return fallback;
+    }
+    return value;
+  }
+  function pushBounded(map2, tabId, entry, cap) {
+    let buf = map2.get(tabId);
+    if (buf === undefined) {
+      buf = [];
+      map2.set(tabId, buf);
+    }
+    buf.push(entry);
+    while (buf.length > cap) {
+      buf.shift();
+    }
+  }
+  function drainBuffer(map2, tabId, options) {
+    const buf = map2.get(tabId);
+    if (buf === undefined || buf.length === 0) {
+      return [];
+    }
+    const limit = options.limit !== undefined && options.limit > 0 ? options.limit : undefined;
+    const out = limit === undefined ? [...buf] : buf.slice(0, limit);
+    if (options.clear === true) {
+      if (limit !== undefined && limit < buf.length) {
+        buf.splice(0, out.length);
+      } else {
+        map2.delete(tabId);
+      }
+    }
+    return out;
+  }
+  function isConsoleEntry(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const e = value;
+    return typeof e.t === "number" && typeof e.level === "string" && Array.isArray(e.args);
+  }
+  function isNetworkEntry(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const e = value;
+    return typeof e.t === "number" && typeof e.method === "string" && typeof e.url === "string";
+  }
+
   // src/extension/background/connect.ts
   var browserGlobals = globalThis;
   var defaultConnectNative = (applicationName) => {
@@ -18911,6 +18928,10 @@
   });
   bridge.onStatus(() => {});
   bridge.connect();
+  var alarmsCandidate = globalThis.browser?.alarms ?? globalThis.chrome?.alarms;
+  if (alarmsCandidate !== undefined) {
+    installBridgeAlarms({ alarms: alarmsCandidate, bridge });
+  }
   wireTabLifecycleListeners({
     refMap,
     buffers,

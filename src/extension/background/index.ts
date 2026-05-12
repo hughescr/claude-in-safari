@@ -38,6 +38,7 @@ import { loadConfig } from '../../config';
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
+import { type AlarmsLike, installBridgeAlarms } from '../bridge';
 import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
@@ -163,6 +164,20 @@ bridge.onStatus(() => {
 });
 
 bridge.connect();
+
+// Wire alarm-based heartbeat and reconnect scheduling. The `alarms` API
+// survives bg-page idle-unload cycles; `setTimeout`-based scheduling
+// (still present in the bridge for short backoffs) does not.
+// Guard: in the Node/test environment neither `browser` nor `chrome` is
+// present, so `browserApi` is undefined and we skip alarm registration.
+const alarmsCandidate = (globalThis as {
+    browser?: { alarms?: AlarmsLike }
+    chrome?:  { alarms?: AlarmsLike }
+}).browser?.alarms ?? (globalThis as { chrome?: { alarms?: AlarmsLike } }).chrome?.alarms;
+
+if(alarmsCandidate !== undefined) {
+    installBridgeAlarms({ alarms: alarmsCandidate, bridge });
+}
 
 // ─────────────────────────── tab lifecycle cleanup ────────────────────────────
 // Drop ref-map, capture-buffer, and gif-recorder state on tab close / same-

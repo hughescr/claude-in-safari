@@ -7,6 +7,14 @@
  * to drive specific edge cases.
  */
 
+export {
+    BRIDGE_HEARTBEAT_ALARM,
+    BRIDGE_RECOVER_ALARM,
+    installBridgeAlarms,
+    makeRecoverAlarmTrigger,
+} from './alarms';
+export type { AlarmsLike, BridgeLike, InstallBridgeAlarmsOptions } from './alarms';
+
 export { NativePort } from './native-port';
 export type {
     ConnectNativeFn,
