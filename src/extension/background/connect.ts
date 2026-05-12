@@ -87,15 +87,11 @@ const defaultConnectNative: ConnectNativeFn = (applicationName) => {
     const chromeFn = browserGlobals.chrome?.runtime?.connectNative;
     if(typeof chromeFn === 'function') {
         const bound = chromeFn.bind(browserGlobals.chrome?.runtime);
-        // [DIAG connect] using chrome.runtime.connectNative (bound)
-        console.log('[DIAG connect] defaultConnectNative: using chrome.runtime.connectNative (bound)');
         return bound(applicationName);
     }
     // Fallback: browser.runtime.connectNative (polyfill or native).
     const browserFn = browserGlobals.browser?.runtime?.connectNative;
     if(typeof browserFn === 'function') {
-        // [DIAG connect] using browser.runtime.connectNative
-        console.log('[DIAG connect] defaultConnectNative: using browser.runtime.connectNative (fallback)');
         return browserFn(applicationName);
     }
     // TypeError (not a domain error) is intentional: this path runs only

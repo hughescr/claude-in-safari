@@ -153,11 +153,7 @@ if(onMessage !== undefined) {
 const bridge = setupBridge();
 
 bridge.onMessage((env) => {
-    // [DIAG bg.onMessage] index.ts:155
-    console.log('[DIAG bg.onMessage] received envelope kind:', env.kind, 'id:', env.id);
     void dispatch(env, (response) => {
-        // [DIAG bg.dispatch] index.ts:158
-        console.log('[DIAG bg.dispatch] responding id:', response.id, 'ok:', response.ok);
         bridge.postMessage(response);
     }, registry === undefined ? {} : { registry });
 });

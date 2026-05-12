@@ -139,26 +139,18 @@ export class NativePort {
 
     /** Bound trampoline so `removeListener` finds the same reference. */
     private readonly handleRawMessage = (raw: unknown): void => {
-        // [DIAG NativePort.handleRawMessage] BEGIN — native-port.ts:141
-        console.log('[DIAG NativePort.onMessage] raw:', (JSON.stringify(raw) ?? '(unserializable)').slice(0, 300));
         try {
             // `SFSafariApplication.dispatchMessage` wraps payloads as
             //   { name: <withName>, userInfo: <envelope> }
             // rather than delivering the envelope directly. Unwrap before
             // parsing so both the direct-port and dispatchMessage paths share
             // the same handler.
-            const isDispatch = isDispatchMessageShape(raw);
-            console.log('[DIAG NativePort.onMessage] isDispatchMessageShape:', isDispatch);
-            const payload: unknown = isDispatch ? raw.userInfo : raw;
-            console.log('[DIAG NativePort.onMessage] payload:', (JSON.stringify(payload) ?? '(unserializable)').slice(0, 300));
+            const payload: unknown = isDispatchMessageShape(raw) ? raw.userInfo : raw;
             const env = parseEnvelope(payload);
-            console.log('[DIAG NativePort.onMessage] parsed envelope kind:', env.kind, 'id:', env.id);
             for(const handler of this.messageHandlers) {
-                console.log('[DIAG NativePort.onMessage] invoking handler for kind:', env.kind);
                 handler(env);
             }
         } catch (err) {
-            console.log('[DIAG NativePort.onMessage] threw:', String(err));
             if(err instanceof EnvelopeParseError) {
                 this.onParseError?.(err);
                 return;
@@ -195,8 +187,6 @@ export class NativePort {
             return;
         }
         const port = this.connectNative(this.hostName);
-        // [DIAG NativePort.connect] native-port.ts:196
-        console.log('[DIAG bridge] connectNative returned port at', new Date().toISOString(), 'host:', this.hostName);
         port.onMessage.addListener(this.handleRawMessage);
         port.onDisconnect.addListener(this.handleRawDisconnect);
         this.port = port;

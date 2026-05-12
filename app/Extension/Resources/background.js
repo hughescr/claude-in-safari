@@ -17623,7 +17623,6 @@
   }
   function attachShimListener(store, onMessage) {
     onMessage.addListener((message, sender) => {
-      console.log("[DIAG runtime.onMessage] fired, message:", (JSON.stringify(message) ?? "(unserializable)").slice(0, 200));
       handleShimMessage(store, message, sender);
       return false;
     });
@@ -17703,20 +17702,13 @@
     messageHandlers = new Set;
     disconnectHandlers = new Set;
     handleRawMessage = (raw) => {
-      console.log("[DIAG NativePort.onMessage] raw:", (JSON.stringify(raw) ?? "(unserializable)").slice(0, 300));
       try {
-        const isDispatch = isDispatchMessageShape(raw);
-        console.log("[DIAG NativePort.onMessage] isDispatchMessageShape:", isDispatch);
-        const payload = isDispatch ? raw.userInfo : raw;
-        console.log("[DIAG NativePort.onMessage] payload:", (JSON.stringify(payload) ?? "(unserializable)").slice(0, 300));
+        const payload = isDispatchMessageShape(raw) ? raw.userInfo : raw;
         const env = parseEnvelope(payload);
-        console.log("[DIAG NativePort.onMessage] parsed envelope kind:", env.kind, "id:", env.id);
         for (const handler of this.messageHandlers) {
-          console.log("[DIAG NativePort.onMessage] invoking handler for kind:", env.kind);
           handler(env);
         }
       } catch (err) {
-        console.log("[DIAG NativePort.onMessage] threw:", String(err));
         if (err instanceof EnvelopeParseError) {
           this.onParseError?.(err);
           return;
@@ -17743,7 +17735,6 @@
         return;
       }
       const port = this.connectNative(this.hostName);
-      console.log("[DIAG bridge] connectNative returned port at", new Date().toISOString(), "host:", this.hostName);
       port.onMessage.addListener(this.handleRawMessage);
       port.onDisconnect.addListener(this.handleRawDisconnect);
       this.port = port;
@@ -17965,12 +17956,10 @@
     const chromeFn = browserGlobals.chrome?.runtime?.connectNative;
     if (typeof chromeFn === "function") {
       const bound = chromeFn.bind(browserGlobals.chrome?.runtime);
-      console.log("[DIAG connect] defaultConnectNative: using chrome.runtime.connectNative (bound)");
       return bound(applicationName);
     }
     const browserFn = browserGlobals.browser?.runtime?.connectNative;
     if (typeof browserFn === "function") {
-      console.log("[DIAG connect] defaultConnectNative: using browser.runtime.connectNative (fallback)");
       return browserFn(applicationName);
     }
     throw new TypeError("browser.runtime.connectNative is unavailable; is the polyfill loaded?");
@@ -18913,9 +18902,7 @@
   }
   var bridge = setupBridge();
   bridge.onMessage((env) => {
-    console.log("[DIAG bg.onMessage] received envelope kind:", env.kind, "id:", env.id);
     dispatch(env, (response) => {
-      console.log("[DIAG bg.dispatch] responding id:", response.id, "ok:", response.ok);
       bridge.postMessage(response);
     }, registry2 === undefined ? {} : { registry: registry2 });
   });

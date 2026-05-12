@@ -179,8 +179,6 @@ export interface RuntimeOnMessageLike {
  */
 export function attachShimListener(store: BufferStore, onMessage: RuntimeOnMessageLike): void {
     onMessage.addListener((message, sender) => {
-        // [DIAG runtime.onMessage] buffers.ts:181 — sanity-check: tool_requests must NOT arrive here
-        console.log('[DIAG runtime.onMessage] fired, message:', (JSON.stringify(message) ?? '(unserializable)').slice(0, 200));
         // Always return false (sync handling). The shim payloads are
         // fire-and-forget; we don't reply.
         handleShimMessage(store, message, sender);
