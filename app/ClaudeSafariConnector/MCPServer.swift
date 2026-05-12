@@ -293,14 +293,20 @@ final class MCPServer {
             // MCP `tools/call` result shape: `{ content: [{ type: "text", text: <stringified> }] }`.
             // We pass the raw JSON through as the text payload. Clients that
             // know the schema (which is what `tools/list` returns) parse it.
-            let text = jsonString(from: result)
+            //
+            // Special case: when the result object contains a top-level `dataUrl`
+            // field whose value starts with `data:image/<mediaType>;base64,`, we
+            // split the response into two content blocks:
+            //   1. A text block with the metadata (everything except `dataUrl`).
+            //   2. An image block with `data` = raw base64 and `mimeType` =
+            //      the media type from the prefix.
+            // This allows the MCP client (and the model) to see the actual image
+            // rather than a giant opaque base64 text blob. Non-image results
+            // (or results without a `dataUrl` field) pass through unchanged.
+            let contentBlocks = Self.buildContentBlocks(result: result,
+                                                        jsonString: { self.jsonString(from: $0) })
             let mcpResult: JSONValue = .object([
-                "content": .array([
-                    .object([
-                        "type": .string("text"),
-                        "text": .string(text)
-                    ])
-                ]),
+                "content": .array(contentBlocks),
                 "isError": .bool(false)
             ])
             sendResult(id: req.id, result: mcpResult)
@@ -326,6 +332,62 @@ final class MCPServer {
         } catch {
             sendError(id: req.id, code: -32603, message: "Internal error: \(error)")
         }
+    }
+
+    // MARK: - Image-content detection
+
+    /// Pattern: `data:image/<mediaType>;base64,<data>`
+    /// We capture the media type sub-type (e.g. "png", "gif", "jpeg") and the
+    /// raw base64 payload so we can build an MCP image content block. Only
+    /// `data:image/*` prefixes are recognised; `data:application/...` and
+    /// other non-image data URIs fall through to the plain-text path.
+    private static let dataUrlPattern: NSRegularExpression = {
+        // swiftlint:disable:next force_try
+        try! NSRegularExpression(
+            pattern: #"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$"#,
+            options: [.dotMatchesLineSeparators]
+        )
+    }()
+
+    /// Build the MCP content block array for a successful tool result.
+    ///
+    /// - If `result` is an object with a top-level `dataUrl` field whose value
+    ///   matches `data:image/<type>;base64,<data>`, returns two blocks:
+    ///   1. `{ type: "text", text: <metadata JSON (dataUrl omitted)> }`
+    ///   2. `{ type: "image", data: <raw base64>, mimeType: "image/<type>" }`
+    /// - Otherwise returns a single `{ type: "text", text: <full JSON> }` block.
+    static func buildContentBlocks(
+        result: JSONValue,
+        jsonString: (JSONValue) -> String
+    ) -> [JSONValue] {
+        // Only object results can carry a `dataUrl` field.
+        guard case .object(let fields) = result,
+              case .string(let dataUrl) = fields["dataUrl"] else {
+            return [.object(["type": .string("text"), "text": .string(jsonString(result))])]
+        }
+
+        // Check the data URI prefix.
+        let range = NSRange(dataUrl.startIndex..., in: dataUrl)
+        guard let match = dataUrlPattern.firstMatch(in: dataUrl, options: [], range: range),
+              match.numberOfRanges == 3,
+              let typeRange = Range(match.range(at: 1), in: dataUrl),
+              let dataRange = Range(match.range(at: 2), in: dataUrl) else {
+            // Malformed or non-image data URI — fall through to single text block.
+            return [.object(["type": .string("text"), "text": .string(jsonString(result))])]
+        }
+
+        let mediaType = "image/" + dataUrl[typeRange]
+        let rawBase64  = String(dataUrl[dataRange])
+
+        // Build the metadata object: every field except `dataUrl`.
+        var metaFields = fields
+        metaFields.removeValue(forKey: "dataUrl")
+        let metaText = jsonString(.object(metaFields))
+
+        return [
+            .object(["type": .string("text"),  "text": .string(metaText)]),
+            .object(["type": .string("image"), "data": .string(rawBase64), "mimeType": .string(mediaType)])
+        ]
     }
 
     // MARK: - Output helpers

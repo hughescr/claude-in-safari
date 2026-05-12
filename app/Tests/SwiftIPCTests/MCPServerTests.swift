@@ -129,6 +129,129 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(buffer.count, 0)
     }
 
+    // MARK: - buildContentBlocks (image dataUrl detection)
+
+    // Convenience: JSON-encode a JSONValue to a string, matching the real
+    // MCPServer.jsonString(from:) implementation (no escaped slashes).
+    private func jsonStr(_ value: JSONValue) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(value),
+              let s = String(data: data, encoding: .utf8) else {
+            return "null"
+        }
+        return s
+    }
+
+    /// Happy path: a screenshot result with a `dataUrl: "data:image/png;base64,AAAA"`
+    /// field should produce two content blocks — text (metadata sans dataUrl) then
+    /// image (correct mimeType + raw base64).
+    func testBuildContentBlocks_screenshotProducesTwoBlocks() {
+        let result: JSONValue = .object([
+            "action":  .string("screenshot"),
+            "tabId":   .int(35),
+            "imageId": .string("img_abc"),
+            "format":  .string("png"),
+            "dataUrl": .string("data:image/png;base64,AAAA")
+        ])
+        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        XCTAssertEqual(blocks.count, 2,
+                       "should produce exactly 2 content blocks for an image result")
+
+        // Block 0: text with metadata (no dataUrl).
+        guard case .object(let textBlock) = blocks[0] else {
+            return XCTFail("block[0] must be an object")
+        }
+        XCTAssertEqual(textBlock["type"], .string("text"))
+        guard case .string(let metaText) = textBlock["text"] else {
+            return XCTFail("block[0].text must be a string")
+        }
+        // The metadata JSON must NOT contain "dataUrl".
+        XCTAssertFalse(metaText.contains("dataUrl"), "metadata block must not contain dataUrl")
+        XCTAssertTrue(metaText.contains("screenshot"),  "metadata block should contain action")
+        XCTAssertTrue(metaText.contains("35"),           "metadata block should contain tabId")
+        XCTAssertTrue(metaText.contains("img_abc"),      "metadata block should contain imageId")
+        XCTAssertTrue(metaText.contains("png"),          "metadata block should contain format")
+
+        // Block 1: image block.
+        guard case .object(let imgBlock) = blocks[1] else {
+            return XCTFail("block[1] must be an object")
+        }
+        XCTAssertEqual(imgBlock["type"],     .string("image"))
+        XCTAssertEqual(imgBlock["data"],     .string("AAAA"))
+        XCTAssertEqual(imgBlock["mimeType"], .string("image/png"))
+    }
+
+    /// Non-image result (e.g. tabs_context_mcp shape) with no dataUrl field
+    /// should fall through to a single text block, unchanged.
+    func testBuildContentBlocks_noDataUrlProducesSingleTextBlock() {
+        let result: JSONValue = .object([
+            "tabId": .int(1),
+            "url":   .string("https://example.com"),
+            "title": .string("Example")
+        ])
+        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        XCTAssertEqual(blocks.count, 1)
+        guard case .object(let textBlock) = blocks[0] else {
+            return XCTFail("block[0] must be an object")
+        }
+        XCTAssertEqual(textBlock["type"], .string("text"))
+        if case .string(let text) = textBlock["text"] {
+            XCTAssertTrue(text.contains("example.com"))
+        } else {
+            XCTFail("block[0].text must be a string")
+        }
+    }
+
+    /// GIF dataUrl should produce an image block with `mimeType: "image/gif"`.
+    func testBuildContentBlocks_gifDataUrl() {
+        let result: JSONValue = .object([
+            "action":  .string("gif"),
+            "dataUrl": .string("data:image/gif;base64,R0lGOD")
+        ])
+        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        XCTAssertEqual(blocks.count, 2)
+        guard case .object(let imgBlock) = blocks[1] else {
+            return XCTFail("block[1] must be an object")
+        }
+        XCTAssertEqual(imgBlock["mimeType"], .string("image/gif"))
+        XCTAssertEqual(imgBlock["data"],     .string("R0lGOD"))
+    }
+
+    /// A `dataUrl` value that doesn't match `data:image/...;base64,...` (e.g. plain
+    /// text or a non-image data URI) must fall back gracefully to a single text
+    /// block — no crash, no image block.
+    func testBuildContentBlocks_malformedDataUrlFallsBackToText() {
+        let result: JSONValue = .object([
+            "dataUrl": .string("not-a-data-url")
+        ])
+        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        XCTAssertEqual(blocks.count, 1,
+                       "malformed dataUrl must fall back to single text block")
+        if case .object(let b) = blocks[0] {
+            XCTAssertEqual(b["type"], .string("text"))
+        } else {
+            XCTFail("block[0] must be an object")
+        }
+    }
+
+    /// A non-image data URI like `data:application/pdf;base64,...` must NOT produce
+    /// an image block — only `data:image/*` URIs are promoted.
+    func testBuildContentBlocks_nonImageDataUriFallsBackToText() {
+        let result: JSONValue = .object([
+            "file":    .string("report"),
+            "dataUrl": .string("data:application/pdf;base64,JVBERi0")
+        ])
+        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        XCTAssertEqual(blocks.count, 1,
+                       "non-image data URI must not produce an image content block")
+        if case .object(let b) = blocks[0] {
+            XCTAssertEqual(b["type"], .string("text"))
+        } else {
+            XCTFail("block[0] must be an object")
+        }
+    }
+
     // MARK: - serverInfo.version (Fix-up #12)
 
     /// Fix-up #12: the MCP `initialize` response previously hardcoded
