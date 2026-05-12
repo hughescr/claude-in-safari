@@ -1,5 +1,5 @@
 /**
- * Bridge bootstrap — keeps the service-worker entry-point ({@link ./index})
+ * Bridge bootstrap — keeps the background-page entry-point ({@link ./index})
  * a thin wiring file. Handles the dependency-injection of `connectNative`
  * and `userAgent` so neither the entry-point nor the bridge layer have to
  * touch globals directly.
@@ -7,9 +7,9 @@
  * ## Why a separate module?
  *
  * Two reasons:
- *   1. The entry-point runs at import time inside the service worker; it must
- *      stay tiny and side-effect-light so unit tests can `await import` it
- *      without spinning up the bridge.
+ *   1. The entry-point runs at import time inside the background page; it
+ *      must stay tiny and side-effect-light so unit tests can `await import`
+ *      it without spinning up the bridge.
  *   2. Choosing the `connectNative` implementation here gives us one obvious
  *      place to swap in a different transport (e.g. an integration-test harness)
  *      without rewriting every dependent module.

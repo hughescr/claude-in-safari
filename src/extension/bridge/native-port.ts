@@ -11,7 +11,7 @@
  * Importing `webextension-polyfill` at module load reads `globalThis.browser`
  * eagerly. Under Bun's test runner there's no extension host, so the import
  * blows up. Instead `NativePort` takes a factory function that produces a
- * port-like object. Production wiring (background service worker) imports the
+ * port-like object. Production wiring (background page) imports the
  * polyfill once at the composition root and passes its `runtime.connectNative`
  * binding in; tests pass a {@link MockPort}-style stub.
  *

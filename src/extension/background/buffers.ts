@@ -67,9 +67,9 @@ export interface DrainOptions {
 
 /**
  * Per-tab buffer container. Keep `BufferStore` instances scoped per
- * service-worker instance; the worker may be killed and reloaded by Safari,
+ * background-page instance; the page may be unloaded and reloaded by Safari,
  * which is fine — buffers are inherently best-effort and don't survive
- * worker restarts.
+ * page restarts.
  */
 export class BufferStore {
     private readonly consoleByTab = new Map<number, CapturedConsoleMessage[]>();

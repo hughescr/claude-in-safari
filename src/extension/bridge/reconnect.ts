@@ -11,10 +11,11 @@
  *
  * ## Why is the heartbeat a setTimeout chain rather than setInterval?
  *
- * Service workers can be paused and resumed; `setInterval` drift in that
- * environment is a footgun. We schedule the next tick after each successful
- * post, which gives us natural cancellation on disconnect and avoids the
- * "fire 50 stacked heartbeats when the worker resumes" failure mode.
+ * Non-persistent background pages can be unloaded by the browser between
+ * tool calls; `setInterval` drift in that environment is a footgun. We
+ * schedule the next tick after each successful post, which gives us natural
+ * cancellation on disconnect and avoids the "fire 50 stacked heartbeats
+ * when the page reloads" failure mode.
  *
  * ## Backoff
  *
@@ -54,9 +55,10 @@ export type StatusListener = (status: BridgeStatus) => void;
 export type EnvelopeListener = (env: Envelope) => void;
 
 /**
- * Long-lived bridge object. Construct once at service-worker startup and call
- * {@link connect}. The bridge will keep itself connected for the worker's
- * lifetime; consumers wire `onMessage` to the dispatcher and forget about it.
+ * Long-lived bridge object. Construct once at background-page startup and
+ * call {@link connect}. The bridge will keep itself connected for the
+ * page's lifetime; consumers wire `onMessage` to the dispatcher and forget
+ * about it.
  */
 export class ReconnectingBridge {
     private readonly opts: Required<Omit<ReconnectingBridgeOptions, 'onParseError'>> & {
