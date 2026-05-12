@@ -12,35 +12,29 @@
  * ## Non-persistent background page lifecycle
  *
  * The manifest emits `persistent: false` (explicit). Safari may unload the bg
- * page after idle periods. When the host calls `SFSafariApplication.dispatchMessage`,
- * Safari wakes the bg page and delivers the payload via `browser.runtime.onMessage`.
- * To ensure Safari knows to wake the page for these events, we register a
- * top-level `runtime.onMessage` listener **before** any async work.
+ * page after idle periods.
  *
  * ## Message dispatch paths
  *
- * Two paths deliver envelopes to the bg page:
+ * Tool requests from the host arrive via `port.onMessage` on the
+ * `connectNative` port. Empirical testing confirms that
+ * `SFSafariApplication.dispatchMessage` delivers payloads via `port.onMessage`
+ * on a `chrome.runtime.connectNative` port, wrapped as
+ * `{ name, userInfo }`. `NativePort.handleRawMessage` unwraps this shape
+ * before handing off to `parseEnvelope`. Responses are sent back via
+ * `port.postMessage`, which `SafariWebExtensionHandler.beginRequest` in the
+ * .appex forwards to the mailbox.
  *
- * 1. **`runtime.onMessage` (primary — dispatchMessage path)**:
- *    The host calls `SFSafariApplication.dispatchMessage`, which delivers the
- *    `tool_request` envelope via `browser.runtime.onMessage`. The bg page
- *    dispatches it and responds via `chrome.runtime.sendNativeMessage`, which
- *    triggers `SafariWebExtensionHandler.beginRequest` in the .appex and forwards
- *    the `tool_response` to the mailbox.
- *
- * 2. **`port.onMessage` (secondary — connectNative bridge path)**:
- *    The `ReconnectingBridge` maintains a `connectNative` port for hello/heartbeat
- *    traffic and as a fallback dispatch path. When the port is open, tool_requests
- *    arriving on it are dispatched the same way. This path is less reliable for
- *    non-persistent bg pages (the port tears down on unload), but it provides a
- *    heartbeat mechanism that lets the host detect extension liveness.
+ * NOTE (open question): empirical testing was done with the bg page loaded.
+ * Whether `dispatchMessage` wakes an UNLOADED bg page (the nonpersistent
+ * case) is not yet confirmed. If tool calls work when bg is loaded but fail
+ * when bg is idle (unloaded), a separate wake strategy will be needed.
  *
  * Per-tool handler wiring is *not* in this file; it belongs to P6's handler
  * module which mutates the dispatch registry at composition time.
  */
 
 import { loadConfig } from '../../config';
-import { parseEnvelope, type ToolResponse } from '../../shared';
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
@@ -123,69 +117,14 @@ const registry = browserApi === undefined
     ? undefined
     : buildProductionRegistry({ browser: browserApi, refMap, drainSource });
 
-// ─────────────────────── runtime.onMessage dispatch path ─────────────────────
+// ──────────────────── runtime.onMessage — shim listener only ─────────────────
 //
-// This listener is registered synchronously so Safari knows to wake the bg
-// page when a `dispatchMessage` tool_request arrives from the host app.
-//
-// Delivery model: the host calls
-//   SFSafariApplication.dispatchMessage(withName: "tool_request", userInfo: envelope)
-// Safari delivers the `userInfo` payload as the `message` argument here.
-//
-// Response model: we call `chrome.runtime.sendNativeMessage` with the
-// `tool_response` envelope. That triggers `SafariWebExtensionHandler.beginRequest`
-// in the .appex, which calls `client.send(envelope)`, which the Swift host
-// receives via `mailbox.awaitResponse(id:)`.
-
-/**
- * Shape of the `chrome.runtime.sendNativeMessage` function we depend on.
- * Typed locally to avoid importing heavyweight `@types/chrome` just for this
- * one call site.
- */
-type SendNativeMessageFn = (
-    hostName: string,
-    message:  unknown,
-    callback: (response?: unknown) => void
-) => void;
-
-/**
- * Narrow slice of `globalThis` we read to find `sendNativeMessage`. Both
- * the polyfill path (`browser.runtime`) and the raw path (`chrome.runtime`)
- * are checked.
- */
-interface RuntimeWithSendNative {
-    browser?: { runtime?: { sendNativeMessage?: SendNativeMessageFn } }
-    chrome?:  { runtime?: { sendNativeMessage?: SendNativeMessageFn } }
-}
-
-function resolveSendNativeMessage(): SendNativeMessageFn | undefined {
-    const root = globalThis as RuntimeWithSendNative;
-    return root.browser?.runtime?.sendNativeMessage
-      ?? root.chrome?.runtime?.sendNativeMessage;
-}
-
-/**
- * Build the sendFn for the `runtime.onMessage` dispatch path.
- * Sends the `tool_response` envelope back to the Swift host via
- * `sendNativeMessage`, which delivers it through `SafariWebExtensionHandler`
- * → `MailboxClient.send` → `IPCMailbox.deliver`.
- *
- * Returns `undefined` when `sendNativeMessage` is not available (test
- * environment or misconfigured extension).
- */
-function makeSendNativeMessageSendFn(
-    hostName: string
-): ((env: ToolResponse) => void) | undefined {
-    const sendNativeMessage = resolveSendNativeMessage();
-    if(sendNativeMessage === undefined) {
-        return undefined;
-    }
-    return (env) => {
-        sendNativeMessage(hostName, env, (_response) => {
-            // The .appex returns a null-result ack; we don't need it.
-        });
-    };
-}
+// We register a top-level `runtime.onMessage` listener for content-script
+// capture payloads (console/network shim messages). Tool requests do NOT
+// arrive here: empirical testing confirmed that `SFSafariApplication.dispatchMessage`
+// delivers via `port.onMessage` on the `connectNative` port (wrapped as
+// `{ name, userInfo }`), not via `runtime.onMessage`. The port-based path
+// is the sole dispatch route for tool_requests.
 
 const onMessageHost = globalThis as {
     browser?: { runtime?: { onMessage?: RuntimeOnMessageLike } }
@@ -195,53 +134,16 @@ const onMessage = onMessageHost.browser?.runtime?.onMessage
   ?? onMessageHost.chrome?.runtime?.onMessage;
 
 if(onMessage !== undefined) {
-    // Register the top-level listener BEFORE any async work so Safari knows
-    // to wake this page when a `dispatchMessage` tool_request arrives.
-    //
-    // The listener handles two message categories:
-    //   1. tool_request envelopes from dispatchMessage → dispatch + sendNativeMessage
-    //   2. All other messages → fall through (attachShimListener handles shim payloads)
-    onMessage.addListener((message, _sender) => {
-        // Try to parse the message as a wire envelope. The host encodes the
-        // full tool_request envelope as `userInfo` in dispatchMessage; Safari
-        // delivers that dict here as `message`.
-        let env;
-        try {
-            env = parseEnvelope(message);
-        } catch{
-            // Not an envelope — the shim listener (registered below) handles
-            // content-script capture payloads. No sync response needed.
-            return;
-        }
-
-        // Only handle tool_request here. hello/heartbeat/tool_response on
-        // this path would be unusual; ignore them so the port-based path
-        // handles them cleanly.
-        if(env.kind !== 'tool_request') {
-            return;
-        }
-
-        // Dispatch the tool_request. The response goes back to the Swift
-        // host via sendNativeMessage → SafariWebExtensionHandler → MailboxClient.
-        const sendFn = makeSendNativeMessageSendFn(config.nativeMessagingHostName);
-        if(sendFn !== undefined && registry !== undefined) {
-            void dispatch(env, sendFn, { registry });
-        }
-        // Return undefined (not `true`): we do NOT use the synchronous
-        // sendResponse callback. The response flows back asynchronously via
-        // sendNativeMessage on a separate channel.
-    });
-
     // Shim listener for content-script capture payloads (console/network).
-    // Registered after the tool_request listener; both fire for every inbound
-    // message, so they handle their respective subsets independently.
     attachShimListener(buffers, onMessage);
 }
 
 // ─────────────────────────── connectNative bridge path ───────────────────────
-// The bridge maintains a connectNative port for hello/heartbeat traffic. It
-// also acts as a secondary dispatch path for tool_requests that arrive on
-// the port (rare once the primary runtime.onMessage path is wired).
+// The bridge maintains a connectNative port. Tool requests from the host app
+// arrive here (via `SFSafariApplication.dispatchMessage` which wraps the
+// envelope as `{ name, userInfo }` — unwrapped by `NativePort.handleRawMessage`).
+// Responses are sent back via `bridge.postMessage`, which
+// `SafariWebExtensionHandler.beginRequest` in the .appex forwards to the mailbox.
 //
 // DEFERRED (T11): bridge internals use setTimeout for heartbeat and reconnect
 // scheduling. These timers are lost when the bg page is unloaded. The

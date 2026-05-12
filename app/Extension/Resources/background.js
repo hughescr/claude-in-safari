@@ -17676,6 +17676,23 @@
   }
 
   // src/extension/bridge/native-port.ts
+  function isDispatchMessageShape(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return false;
+    }
+    const obj = raw;
+    if (typeof obj.name !== "string") {
+      return false;
+    }
+    if (!("userInfo" in obj)) {
+      return false;
+    }
+    if ("v" in obj && "kind" in obj) {
+      return false;
+    }
+    return true;
+  }
+
   class NativePort {
     hostName;
     connectNative;
@@ -17686,7 +17703,8 @@
     disconnectHandlers = new Set;
     handleRawMessage = (raw) => {
       try {
-        const env = parseEnvelope(raw);
+        const payload = isDispatchMessageShape(raw) ? raw.userInfo : raw;
+        const env = parseEnvelope(payload);
         for (const handler of this.messageHandlers) {
           handler(env);
         }
@@ -18872,37 +18890,9 @@
   };
   var browserApi = resolveBrowserApi();
   var registry2 = browserApi === undefined ? undefined : buildProductionRegistry({ browser: browserApi, refMap, drainSource });
-  function resolveSendNativeMessage() {
-    const root = globalThis;
-    return root.browser?.runtime?.sendNativeMessage ?? root.chrome?.runtime?.sendNativeMessage;
-  }
-  function makeSendNativeMessageSendFn(hostName) {
-    const sendNativeMessage = resolveSendNativeMessage();
-    if (sendNativeMessage === undefined) {
-      return;
-    }
-    return (env) => {
-      sendNativeMessage(hostName, env, (_response) => {});
-    };
-  }
   var onMessageHost = globalThis;
   var onMessage = onMessageHost.browser?.runtime?.onMessage ?? onMessageHost.chrome?.runtime?.onMessage;
   if (onMessage !== undefined) {
-    onMessage.addListener((message, _sender) => {
-      let env;
-      try {
-        env = parseEnvelope(message);
-      } catch {
-        return;
-      }
-      if (env.kind !== "tool_request") {
-        return;
-      }
-      const sendFn = makeSendNativeMessageSendFn(config2.nativeMessagingHostName);
-      if (sendFn !== undefined && registry2 !== undefined) {
-        dispatch(env, sendFn, { registry: registry2 });
-      }
-    });
     attachShimListener(buffers, onMessage);
   }
   var bridge = setupBridge();
