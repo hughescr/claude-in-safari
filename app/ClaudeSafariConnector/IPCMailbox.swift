@@ -513,6 +513,11 @@ final class IPCMailbox: @unchecked Sendable {
 
     // MARK: - Write helpers
 
+    // Handle EAGAIN by waiting for write readiness; large frames
+    // (e.g. computer.screenshot's ~200 KiB dataUrl) routinely exceed
+    // the kernel send buffer even after setsockopt(SO_SNDBUF). The
+    // poll(POLLOUT) loop makes writeAll correct for any frame size up
+    // to maxFrameBytes (16 MiB).
     private static func writeAll(fd: Int32, data: Data) throws {
         var remaining = data
         while !remaining.isEmpty {
@@ -522,6 +527,27 @@ final class IPCMailbox: @unchecked Sendable {
             }
             if n < 0 {
                 if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    // Kernel send buffer full — wait for write readiness
+                    // with a 5s timeout, then retry. This handles frames
+                    // that exceed the SO_SNDBUF limit (e.g. the 200–500 KiB
+                    // base64 PNG from computer.screenshot) without bailing.
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
+                        Darwin.poll(ptr, 1, 5_000) // 5s timeout in ms
+                    }
+                    if pollResult < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                    }
+                    if pollResult == 0 {
+                        throw POSIXError(.ETIMEDOUT)
+                    }
+                    // Either POLLOUT or an error revent — retry the write;
+                    // the loop will catch a hard error on the next iteration
+                    // if the socket is genuinely broken.
+                    continue
+                }
                 throw POSIXError(.init(rawValue: errno) ?? .EIO)
             }
             if n == 0 {
@@ -747,6 +773,31 @@ final class IPCMailbox: @unchecked Sendable {
                 let waiters = firstConnectionWaiters
                 firstConnectionWaiters.removeAll()
                 for w in waiters { w.continuation.resume() }
+            }
+
+            // Bump the socket send and receive buffers to 1 MiB so that
+            // large frames (e.g. computer.screenshot's 200–500 KiB base64
+            // PNG dataUrl) fit in a single write without hitting EAGAIN.
+            // macOS may cap the requested value; log the actual result for
+            // diagnostics. Non-fatal: writeAll handles EAGAIN via
+            // poll(POLLOUT), so correctness is preserved regardless.
+            var sndBuf: Int32 = 1 * 1024 * 1024
+            if setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+                logger.warning("accept: setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
+            } else {
+                var actual: Int32 = 0
+                var optLen = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &actual, &optLen)
+                logger.debug("accept: SO_SNDBUF set to \(actual, privacy: .public) bytes")
+            }
+            var rcvBuf: Int32 = 1 * 1024 * 1024
+            if setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+                logger.warning("accept: setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
+            } else {
+                var actual: Int32 = 0
+                var optLen = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &actual, &optLen)
+                logger.debug("accept: SO_RCVBUF set to \(actual, privacy: .public) bytes")
             }
 
             var flags = fcntl(cfd, F_GETFL, 0)

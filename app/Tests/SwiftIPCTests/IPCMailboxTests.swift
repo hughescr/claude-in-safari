@@ -831,6 +831,66 @@ final class IPCMailboxTests: XCTestCase {
                           "waitForFirstConnection should return immediately when already connected")
     }
 
+    // MARK: - Large-frame round-trip (EAGAIN / SO_SNDBUF regression guard)
+
+    /// A 500 KiB envelope must round-trip through the mailbox without
+    /// disconnection. Pre-fix, `writeAll` bailed immediately on EAGAIN
+    /// when the kernel's ~8 KiB default AF_UNIX send buffer was exceeded;
+    /// `MailboxClient.send` caught the throw and called `_disconnectLocked`,
+    /// silently dropping the response. With the EAGAIN→poll(POLLOUT) fix
+    /// and the 1 MiB setsockopt, a 500 KiB frame must complete in a
+    /// single-write without polling, and the poll path handles the rest.
+    func testLargeFrameRoundTrip500KiB() async throws {
+        let (mailbox, peer) = try await makeConnectedPair()
+        defer { mailbox.stop(); peer.close() }
+
+        // Build a synthetic tool_response whose `result` string is exactly
+        // 500 KiB of repeated base64 alphabet (ASCII, valid JSON string,
+        // avoids control characters that would need escaping).
+        let targetPayloadBytes = 500 * 1024
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        var payload = ""
+        payload.reserveCapacity(targetPayloadBytes)
+        while payload.utf8.count < targetPayloadBytes {
+            payload += alphabet
+        }
+        // Trim to exactly the target so the total frame is deterministic.
+        let excess = payload.utf8.count - targetPayloadBytes
+        if excess > 0 {
+            payload = String(payload.dropLast(excess))
+        }
+
+        let requestId = "large-frame-\(UUID().uuidString)"
+
+        // Register an awaitResponse waiter BEFORE the peer sends, so the
+        // continuation is in place when the large frame lands.
+        let responseTask = Task { try await mailbox.awaitResponse(id: requestId, timeout: 10.0) }
+        try await Task.sleep(nanoseconds: 50_000_000) // 50ms — registration drain
+
+        // The peer sends a large tool_response. With the pre-fix code,
+        // writeAll on the non-blocking fd would hit EAGAIN mid-write for
+        // any frame > ~8 KiB and throw POSIXError(.EAGAIN) → peer disconnects.
+        let largeResponse = ToolResponse.okResponse(
+            id: requestId,
+            result: .string(payload)
+        )
+        XCTAssertNoThrow(
+            try peer.send(.toolResponse(largeResponse)),
+            "500 KiB frame must write without error"
+        )
+
+        // The mailbox must receive the full frame and deliver it.
+        let received = try await responseTask.value
+        XCTAssertEqual(received.id, requestId,
+                       "received response id must match the request id")
+        XCTAssertTrue(received.ok,
+                      "large-frame response must be ok")
+        XCTAssertEqual(received.result, .string(payload),
+                       "500 KiB payload must round-trip byte-for-byte")
+        XCTAssertTrue(mailbox.isConnected,
+                      "mailbox must still be connected after a 500 KiB frame")
+    }
+
     /// `waitForFirstConnection` with multiple concurrent waiters: all of them
     /// must be resolved when the first connection arrives (not just one).
     func testWaitForFirstConnectionResolvesAllConcurrentWaiters() async throws {

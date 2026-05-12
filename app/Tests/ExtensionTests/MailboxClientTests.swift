@@ -465,6 +465,78 @@ final class MailboxClientTests: XCTestCase {
         }
     }
 
+    // MARK: - Large-frame round-trip (EAGAIN / SO_SNDBUF regression guard)
+
+    /// A 500 KiB envelope sent by `MailboxClient` must round-trip without
+    /// disconnection. Pre-fix, `MailboxClient.writeAll` bailed immediately
+    /// on EAGAIN when the kernel's ~8 KiB default AF_UNIX send buffer was
+    /// exceeded; `send()` caught the throw, called `_disconnectLocked`, and
+    /// the response was silently lost. With the EAGAIN→poll(POLLOUT) fix and
+    /// the 1 MiB setsockopt(SO_SNDBUF), a 500 KiB frame must complete.
+    ///
+    /// NOTE: this test bundle is not yet wired into the XCTest target
+    /// (`project.yml` excludes `ExtensionTests/**`). It will run as soon
+    /// as the .appex test-host plumbing lands.
+    func testClientSendsLargeFrame500KiB() async throws {
+        let server = try FakeMailboxServer()
+        defer { server.stop() }
+
+        let client = MailboxClient(socketURL: server.socketURL)
+        try client.connect()
+        XCTAssertTrue(client.isConnected)
+
+        // Build a 500 KiB payload: repeated base64 alphabet (ASCII, valid
+        // JSON string content, no control characters requiring escaping).
+        let targetPayloadBytes = 500 * 1024
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        var payload = ""
+        payload.reserveCapacity(targetPayloadBytes)
+        while payload.utf8.count < targetPayloadBytes {
+            payload += alphabet
+        }
+        let excess = payload.utf8.count - targetPayloadBytes
+        if excess > 0 { payload = String(payload.dropLast(excess)) }
+
+        let requestId = "large-client-\(UUID().uuidString)"
+
+        // When the server receives the large frame it echoes a small
+        // tool_response so the client can confirm delivery.
+        let expectation = XCTestExpectation(description: "server received 500 KiB frame")
+        expectation.expectedFulfillmentCount = 1
+        server.onEnvelope = { env in
+            guard case .toolRequest(let req) = env else { return }
+            XCTAssertEqual(req.id, requestId)
+            // Echo back a matching response.
+            try? server.send(.toolResponse(.okResponse(id: req.id, result: .string("ack"))))
+            expectation.fulfill()
+        }
+
+        // Send the large tool_request. Pre-fix, this would throw and
+        // disconnect; post-fix it must complete silently.
+        let largeRequest = ToolRequest(
+            id: requestId,
+            tool: "computer",
+            params: .object(["dataUrl": .string(payload)])
+        )
+        XCTAssertNoThrow(
+            try client.send(.toolRequest(largeRequest)),
+            "500 KiB frame must write without error"
+        )
+
+        // Server must receive the frame.
+        await fulfillment(of: [expectation], timeout: 10.0)
+
+        // Client must also receive the echo response.
+        let resp = try await client.awaitResponse(id: requestId, timeout: 5.0)
+        XCTAssertEqual(resp.id, requestId)
+        XCTAssertTrue(resp.ok)
+
+        // Connection must still be live.
+        XCTAssertTrue(client.isConnected,
+                      "client must remain connected after 500 KiB send")
+        client.disconnect()
+    }
+
     func testMultipleSequentialRoundTrips() async throws {
         // Verify the framing layer handles back-to-back envelopes
         // without splicing them together or losing data.

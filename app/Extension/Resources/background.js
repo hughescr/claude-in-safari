@@ -16348,17 +16348,22 @@
     return id;
   }
   async function captureTabScreenshot(browser, tabId) {
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.enter", { tabId });
     let windowId;
     try {
+      console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.before-tabs.get", { tabId });
       const tab = await browser.tabs.get(tabId);
       windowId = tab.windowId;
+      console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.after-tabs.get", { tabId, windowId });
     } catch (err) {
       if (err instanceof Error && /no tab with id/i.test(err.message)) {
         throw new TabNotFoundError(`screenshot: tab ${tabId.toString()} not found`, { tabId });
       }
       throw err;
     }
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.before-captureVisibleTab", { tabId, windowId });
     const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: "png" });
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.after-captureVisibleTab", { tabId, dataUrlLen: dataUrl.length });
     return {
       imageId: allocateImageId(),
       format: "png",
@@ -16490,6 +16495,7 @@
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     return async (rawParams) => {
       const parsed = parseParams(rawParams);
+      console.log("[SCREENSHOT-TRACE]", Date.now(), "computerHandler.enter", { action: parsed.action, tabId: parsed.tabId });
       switch (parsed.action) {
         case "screenshot": {
           return doScreenshot(parsed, deps.browser);
@@ -16528,7 +16534,10 @@
     };
   }
   async function doScreenshot(params, browser) {
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "doScreenshot.enter", { action: params.action, tabId: params.tabId });
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "doScreenshot.before-captureTabScreenshot", { tabId: params.tabId });
     const shot = await captureTabScreenshot(browser, params.tabId);
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "doScreenshot.after-captureTabScreenshot", { imageId: shot.imageId, dataUrlLen: shot.dataUrl.length });
     const out = {
       action: "screenshot",
       tabId: params.tabId,
@@ -17040,8 +17049,8 @@
     };
   }
   // src/extension/dom/injected-find.ts
-  var PAGE_WORLD_QUERY_CAP = 1024;
   function findInjected(args) {
+    const PAGE_WORLD_QUERY_CAP = 1024;
     if (args.query.length > PAGE_WORLD_QUERY_CAP) {
       return { matches: [], total: 0 };
     }
@@ -17173,39 +17182,39 @@
   }
 
   // src/extension/dom/injected-get-page-text.ts
-  function findCleanCutPoint(buf, cut) {
-    if (cut <= 0) {
-      return 0;
-    }
-    const upperBound = Math.min(cut, buf.length);
-    let i = upperBound;
-    while (i > 0 && (buf[i - 1] & 192) === 128) {
-      i -= 1;
-    }
-    if (i === 0) {
-      return 0;
-    }
-    const lead = buf[i - 1];
-    if ((lead & 128) === 0) {
-      return i;
-    }
-    let needed;
-    if ((lead & 224) === 192) {
-      needed = 1;
-    } else if ((lead & 240) === 224) {
-      needed = 2;
-    } else if ((lead & 248) === 240) {
-      needed = 3;
-    } else {
+  function getPageTextInjected(args) {
+    function utf8CleanCut(buf, cut) {
+      if (cut <= 0) {
+        return 0;
+      }
+      const upperBound = Math.min(cut, buf.length);
+      let i = upperBound;
+      while (i > 0 && (buf[i - 1] & 192) === 128) {
+        i -= 1;
+      }
+      if (i === 0) {
+        return 0;
+      }
+      const lead = buf[i - 1];
+      if ((lead & 128) === 0) {
+        return i;
+      }
+      let needed;
+      if ((lead & 224) === 192) {
+        needed = 1;
+      } else if ((lead & 240) === 224) {
+        needed = 2;
+      } else if ((lead & 248) === 240) {
+        needed = 3;
+      } else {
+        return i - 1;
+      }
+      const haveContinuations = upperBound - i;
+      if (haveContinuations === needed) {
+        return upperBound;
+      }
       return i - 1;
     }
-    const haveContinuations = upperBound - i;
-    if (haveContinuations === needed) {
-      return upperBound;
-    }
-    return i - 1;
-  }
-  function getPageTextInjected(args) {
     const doc2 = globalThis.document;
     const encoder = new TextEncoder;
     const decoder = new TextDecoder("utf-8", { fatal: false });
@@ -17242,7 +17251,7 @@
           encoded = encoder.encode(text2);
         }
         if (encoded.length > remaining) {
-          const cut = findCleanCutPoint(encoded, remaining);
+          const cut = utf8CleanCut(encoded, remaining);
           if (cut > 0) {
             chunks.push(encoded.subarray(0, cut));
             totalBytes += cut;
@@ -17567,6 +17576,25 @@
     }
     return out;
   }
+  function rehydrateError(raw) {
+    if (raw instanceof Error) {
+      return raw;
+    }
+    if (typeof raw === "string") {
+      return new Error(raw);
+    }
+    if (typeof raw === "object" && raw !== null) {
+      const obj = raw;
+      if (typeof obj.message === "string") {
+        const e = new Error(obj.message);
+        if (typeof obj.name === "string") {
+          e.name = obj.name;
+        }
+        return e;
+      }
+    }
+    return;
+  }
   function unwrapFrame2(frames, tool, tabId) {
     if (frames.length === 0) {
       throw new InvariantViolationError(tool, "executeScript returned no frame results", { tabId });
@@ -17576,14 +17604,14 @@
       throw new InvariantViolationError(tool, "first frame result undefined", { tabId });
     }
     if (first.error !== undefined) {
-      const err = first.error;
-      if (err instanceof Error && /no tab with id/i.test(err.message)) {
-        throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-      }
-      if (err instanceof Error) {
+      const err = rehydrateError(first.error);
+      if (err !== undefined) {
+        if (/no tab with id/i.test(err.message)) {
+          throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
+        }
         throw err;
       }
-      throw new InvariantViolationError(tool, "executeScript reported a non-Error error", { error: err });
+      throw new InvariantViolationError(tool, "executeScript reported a non-Error error", { error: first.error });
     }
     if (first.result === undefined) {
       throw new InvariantViolationError(tool, "executeScript returned no result", { tabId });
@@ -18270,8 +18298,8 @@
     };
   }
   // src/extension/input/injected-form-input.ts
-  var PAGE_WORLD_VALUE_ARRAY_CAP = 64;
   function formInputInjected(args) {
+    const PAGE_WORLD_VALUE_ARRAY_CAP = 64;
     function echoValue(v) {
       return Array.isArray(v) ? v.join(",") : v;
     }
@@ -18509,6 +18537,25 @@
   }
 
   // src/extension/input/handlers.ts
+  function rehydrateError2(raw) {
+    if (raw instanceof Error) {
+      return raw;
+    }
+    if (typeof raw === "string") {
+      return new Error(raw);
+    }
+    if (typeof raw === "object" && raw !== null) {
+      const obj = raw;
+      if (typeof obj.message === "string") {
+        const e = new Error(obj.message);
+        if (typeof obj.name === "string") {
+          e.name = obj.name;
+        }
+        return e;
+      }
+    }
+    return;
+  }
   function unwrapFrame3(frames, tool, tabId) {
     if (frames.length === 0) {
       throw new InvariantViolationError(tool, "executeScript returned no frame results", { tabId });
@@ -18518,14 +18565,14 @@
       throw new InvariantViolationError(tool, "first frame result undefined", { tabId });
     }
     if (first.error !== undefined) {
-      const err = first.error;
-      if (err instanceof Error && /no tab with id/i.test(err.message)) {
-        throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-      }
-      if (err instanceof Error) {
+      const err = rehydrateError2(first.error);
+      if (err !== undefined) {
+        if (/no tab with id/i.test(err.message)) {
+          throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
+        }
         throw err;
       }
-      throw new InvariantViolationError(tool, "executeScript reported a non-Error error", { error: err });
+      throw new InvariantViolationError(tool, "executeScript reported a non-Error error", { error: first.error });
     }
     if (first.result === undefined) {
       throw new InvariantViolationError(tool, "executeScript returned no result", { tabId });
@@ -18894,6 +18941,7 @@
   }
   async function dispatch(env, send, options = {}) {
     const registry2 = options.registry ?? defaultRegistry;
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "dispatch.enter", { kind: env.kind });
     switch (env.kind) {
       case "tool_request": {
         await handleToolRequest(env, send, registry2);
@@ -18912,12 +18960,15 @@
     }
   }
   async function handleToolRequest(req, send, registry2) {
+    console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.enter", { tool: req.tool, id: req.id });
     try {
       const handler = registry2[req.tool];
       if (handler === undefined) {
         throw new UnknownToolError(`Unknown tool: ${req.tool}`, { tool: req.tool });
       }
+      console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.before-handler", { tool: req.tool });
       const result = await handler(req.params);
+      console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.handler-returned", { tool: req.tool });
       const ok = {
         v: PROTOCOL_VERSION,
         id: req.id,
@@ -18927,6 +18978,7 @@
       };
       send(ok);
     } catch (err) {
+      console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.catch", { tool: req.tool, err: String(err) });
       send(buildErrorResponse(req.id, err));
     }
   }

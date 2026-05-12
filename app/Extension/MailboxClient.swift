@@ -240,10 +240,35 @@ final class MailboxClient: @unchecked Sendable {
             throw MailboxClientError.connectFailed(errno: e)
         }
 
-        // Switch to non-blocking so the read source can drain reliably
-        // and so writes don't park us in the kernel waiting for a peer
-        // that's not draining (we'll return EAGAIN and surface that as
-        // an io error to the caller — a healthy peer drains promptly).
+        // Bump the socket send and receive buffers to 1 MiB so that
+        // large frames (e.g. computer.screenshot's 200–500 KiB base64
+        // PNG dataUrl) fit in a single write without hitting EAGAIN.
+        // macOS may cap the requested value below 1 MiB; we log the
+        // actual result for diagnostics. Non-fatal: writeAll handles
+        // EAGAIN by poll(POLLOUT)-ing with a timeout, so correctness is
+        // preserved even if the setsockopt fails or is capped.
+        var sndBuf: Int32 = 1 * 1024 * 1024
+        if setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+            logger.warning("setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
+        } else {
+            var actual: Int32 = 0
+            var optLen = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(s, SOL_SOCKET, SO_SNDBUF, &actual, &optLen)
+            logger.debug("SO_SNDBUF set to \(actual, privacy: .public) bytes")
+        }
+        var rcvBuf: Int32 = 1 * 1024 * 1024
+        if setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+            logger.warning("setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
+        } else {
+            var actual: Int32 = 0
+            var optLen = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(s, SOL_SOCKET, SO_RCVBUF, &actual, &optLen)
+            logger.debug("SO_RCVBUF set to \(actual, privacy: .public) bytes")
+        }
+
+        // Switch to non-blocking so the read source can drain reliably.
+        // writeAll handles EAGAIN via poll(POLLOUT) rather than bailing,
+        // so non-blocking mode is safe for arbitrarily-large frames.
         var flags = fcntl(s, F_GETFL, 0)
         flags |= O_NONBLOCK
         _ = fcntl(s, F_SETFL, flags)
@@ -321,6 +346,11 @@ final class MailboxClient: @unchecked Sendable {
         }
     }
 
+    // Handle EAGAIN by waiting for write readiness; large frames
+    // (e.g. computer.screenshot's ~200 KiB dataUrl) routinely exceed
+    // the kernel send buffer even after setsockopt(SO_SNDBUF). The
+    // poll(POLLOUT) loop makes writeAll correct for any frame size up
+    // to maxFrameBytes (16 MiB).
     private static func writeAll(fd: Int32, data: Data) throws {
         var remaining = data
         while !remaining.isEmpty {
@@ -331,9 +361,25 @@ final class MailboxClient: @unchecked Sendable {
             if n < 0 {
                 if errno == EINTR { continue }
                 if errno == EAGAIN || errno == EWOULDBLOCK {
-                    // The kernel buffer is full. For our envelope sizes
-                    // (KB) this only happens if the peer is wedged; bail.
-                    throw POSIXError(.EAGAIN)
+                    // Kernel send buffer full — wait for write readiness
+                    // with a 5s timeout, then retry. This handles frames
+                    // that exceed the SO_SNDBUF limit (e.g. the 200–500 KiB
+                    // base64 PNG from computer.screenshot) without bailing.
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
+                        Darwin.poll(ptr, 1, 5_000) // 5s timeout in ms
+                    }
+                    if pollResult < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                    }
+                    if pollResult == 0 {
+                        throw POSIXError(.ETIMEDOUT)
+                    }
+                    // Either POLLOUT or an error revent — retry the write;
+                    // the loop will catch a hard error on the next iteration
+                    // if the socket is genuinely broken.
+                    continue
                 }
                 throw POSIXError(.init(rawValue: errno) ?? .EIO)
             }
