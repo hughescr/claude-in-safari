@@ -82,7 +82,7 @@ const browserGlobals: BrowserGlobalShape = globalThis;
  * Verifies the function exists at runtime so a misconfigured environment fails
  * loudly with a typed error.
  */
-const defaultConnectNative: ConnectNativeFn = (applicationName) => {
+export const defaultConnectNative: ConnectNativeFn = (applicationName) => {
     // Prefer the raw chrome.* path: bind ensures the correct `this` context.
     const chromeFn = browserGlobals.chrome?.runtime?.connectNative;
     if(typeof chromeFn === 'function') {
