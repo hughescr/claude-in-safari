@@ -15,6 +15,15 @@
  *
  * ## v1 limitations (documented inline; not bugs)
  *
+ * - **GIF recordings do not survive a bg-page unload.** The capture interval
+ *   (~200 ms, driven by `setInterval`) and the in-progress `frames` array are
+ *   held in the bg page's memory. If Safari unloads the bg page during an
+ *   active recording (idle-unload cycle), the timer is silently dropped and
+ *   the captured frames are lost. Callers should issue `stop_recording` /
+ *   `export` before expected idle periods. Migrating to a persistent capture
+ *   mechanism (e.g. a native recorder or Service-Worker-level scheduling)
+ *   is deferred to a future phase (T12+).
+ *
  * - **Viewport only**: `captureVisibleTab` cannot scroll-stitch. Long pages
  *   are cropped at the visible region.
  * - **Approximately half resolution** on Retina displays — `captureVisibleTab`

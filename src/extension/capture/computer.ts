@@ -7,7 +7,7 @@
  * | Action            | v1 status   | Why |
  * |-------------------|-------------|-----|
  * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab` |
- * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s |
+ * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s — **not alarm-safe, see note below** |
  * | `scroll`          | implemented (JS, primary) | `executeScript` injects `window.scrollBy` |
  * | `scroll_to`       | implemented (JS, primary) | ref-map → `scrollIntoView` |
  * | `hover`           | partial (JS, primary)     | synthetic `mouseover` (no native CSS hover) |
@@ -45,6 +45,16 @@
  * Swift host process) so the dispatcher's tooling can surface a coherent
  * message if a future code path does route through the .appex (e.g. a
  * non-macOS host).
+ *
+ * ## v1 limitation: `wait` and bg-page unloads
+ *
+ * The `computer.wait` action suspends execution via `setTimeout` for up to
+ * 10 s. If Safari unloads the bg page mid-wait (idle-unload cycle), the
+ * `await` is abandoned — the host's 30 s mailbox timeout will eventually
+ * surface the failure to the model as a timeout error. There is no reliable
+ * workaround within the WebExtensions model for a multi-second synchronous
+ * wait that must survive a page unload. Callers should avoid issuing `wait`
+ * actions during periods when the bg page is likely to be idle.
  */
 
 import {
