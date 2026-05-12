@@ -200,7 +200,7 @@ entry. Tools appear under `mcp__claude-in-safari__*`.
 
 ## 7. `tabs_context_mcp` — Safari should auto-launch [OK]
 
-In a new Claude Code session:
+In a new Claude Code session, with Safari **quit**:
 
 ```text
 Use mcp__claude-in-safari__tabs_context_mcp
@@ -208,9 +208,14 @@ Use mcp__claude-in-safari__tabs_context_mcp
 
 Expected behaviour:
 
-- If Safari isn't running, the .app's `BrowserLauncher` opens it.
-- The tool returns a list of every open tab, each with `url`, `title`,
-  and a tab id.
+- If Safari isn't running, the host pro-actively launches it and waits
+  up to 25 s for the extension's background page to send its Hello
+  handshake (the "bg page is ready" signal).
+- Once the bg page is ready the tool request is dispatched and returns
+  a list of every open tab with `url`, `title`, and a tab id.
+- Cold-launch total round-trip is typically 8–15 s (Safari boot +
+  extension load + bg-page init), well within the 30 s request timeout.
+  The **first** call no longer times out; retry is no longer needed.
 
 This is the win-vs-Chrome moment: the Chrome connector only sees tabs
 it opened itself. We see all of them.
