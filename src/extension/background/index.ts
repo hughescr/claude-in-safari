@@ -42,6 +42,7 @@ import type { DrainSource } from '../drains';
 import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
+import { hydrateBackgroundState } from './hydrate';
 import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
 import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
 
@@ -139,6 +140,21 @@ const refMapFlusher = backgroundStorage === undefined
 if(refMapFlusher !== undefined) {
     refMap.wireOnMutate(() => {
         refMapFlusher.schedule();
+    });
+}
+
+// ─────────────────────────── startup hydration ───────────────────────────────
+// Restore refMap and buffers from the previous session's persisted snapshots.
+// Kicked off as a fire-and-forget promise — bridge.connect() must register its
+// listeners synchronously (Safari's nonpersistent page wakeup requirement), so
+// we do not await hydration before connecting. The first tool call will arrive
+// at most one RTT after the page is loaded; hydration completes within a single
+// storage.get() round-trip, so the overlap window is negligible.
+if(backgroundStorage !== undefined) {
+    void hydrateBackgroundState({
+        storage: backgroundStorage,
+        refMap,
+        buffers,
     });
 }
 

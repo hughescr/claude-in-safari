@@ -17959,6 +17959,20 @@
       }
       return { console: consoleSnap, network: networkSnap };
     }
+    restoreSnapshot(snap) {
+      for (const [rawTabId, entries] of Object.entries(snap.console)) {
+        const tabId = Number(rawTabId);
+        if (Number.isInteger(tabId) && tabId >= 0) {
+          this.consoleByTab.set(tabId, [...entries]);
+        }
+      }
+      for (const [rawTabId, entries] of Object.entries(snap.network)) {
+        const tabId = Number(rawTabId);
+        if (Number.isInteger(tabId) && tabId >= 0) {
+          this.networkByTab.set(tabId, [...entries]);
+        }
+      }
+    }
     sizes(tabId) {
       return {
         console: this.consoleByTab.get(tabId)?.length ?? 0,
@@ -18937,28 +18951,6 @@
     return new InternalError("Unknown error", { value });
   }
 
-  // src/extension/background/lifecycle.ts
-  function wireTabLifecycleListeners(deps) {
-    const { host, refMap: refMap2, buffers, dropGifState } = deps;
-    const onRemoved = host.browser?.tabs?.onRemoved ?? host.chrome?.tabs?.onRemoved ?? host.tabs?.onRemoved;
-    if (onRemoved !== undefined) {
-      onRemoved.addListener((tabId) => {
-        refMap2.clearTab(tabId);
-        buffers.dropTab(tabId);
-        dropGifState?.(tabId);
-      });
-    }
-    const onUpdated = host.browser?.tabs?.onUpdated ?? host.chrome?.tabs?.onUpdated ?? host.tabs?.onUpdated;
-    if (onUpdated !== undefined) {
-      onUpdated.addListener((tabId, changeInfo) => {
-        if (typeof changeInfo.url === "string") {
-          refMap2.clearTab(tabId);
-          dropGifState?.(tabId);
-        }
-      });
-    }
-  }
-
   // src/extension/background/storage.ts
   var STORAGE_KEY_REFMAP = "csc:refmap:v1";
   var STORAGE_KEY_BUFFERS = "csc:buffers:v1";
@@ -19116,6 +19108,160 @@
     }
   }
 
+  // src/extension/background/hydrate.ts
+  function parseRefEntry(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return;
+    }
+    const e = raw;
+    if (typeof e.refId !== "string" || typeof e.selector !== "string" || typeof e.t !== "number") {
+      return;
+    }
+    return { refId: e.refId, selector: e.selector, t: e.t };
+  }
+  function parseTabState(rawState) {
+    if (typeof rawState !== "object" || rawState === null) {
+      return;
+    }
+    const state = rawState;
+    const nextSeq = typeof state.nextSeq === "number" ? state.nextSeq : 1;
+    if (!Array.isArray(state.entries)) {
+      return;
+    }
+    const entries = [];
+    for (const pair of state.entries) {
+      if (!Array.isArray(pair) || pair.length < 2) {
+        continue;
+      }
+      const refId = pair[0];
+      if (typeof refId !== "string") {
+        continue;
+      }
+      const entry = parseRefEntry(pair[1]);
+      if (entry === undefined) {
+        continue;
+      }
+      entries.push([refId, entry]);
+    }
+    return { entries, nextSeq };
+  }
+  function parseRefMapSnapshot(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return;
+    }
+    const snap = raw;
+    if (typeof snap.byTab !== "object" || snap.byTab === null) {
+      return;
+    }
+    const rawByTab = snap.byTab;
+    const byTab = {};
+    for (const [rawTabId, rawState] of Object.entries(rawByTab)) {
+      const tabId = Number(rawTabId);
+      if (!Number.isInteger(tabId) || tabId < 0) {
+        continue;
+      }
+      const tabState = parseTabState(rawState);
+      if (tabState === undefined) {
+        continue;
+      }
+      byTab[tabId] = tabState;
+    }
+    return { byTab };
+  }
+  function isConsoleMessage(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return false;
+    }
+    const e = raw;
+    return typeof e.t === "number" && typeof e.level === "string" && Array.isArray(e.args);
+  }
+  function isNetworkRequest(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return false;
+    }
+    const e = raw;
+    return typeof e.t === "number" && typeof e.method === "string" && typeof e.url === "string";
+  }
+  function parseConsoleByTab(raw) {
+    const result = {};
+    for (const [rawTabId, rawEntries] of Object.entries(raw)) {
+      const tabId = Number(rawTabId);
+      if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(rawEntries)) {
+        continue;
+      }
+      result[tabId] = rawEntries.filter(isConsoleMessage);
+    }
+    return result;
+  }
+  function parseNetworkByTab(raw) {
+    const result = {};
+    for (const [rawTabId, rawEntries] of Object.entries(raw)) {
+      const tabId = Number(rawTabId);
+      if (!Number.isInteger(tabId) || tabId < 0 || !Array.isArray(rawEntries)) {
+        continue;
+      }
+      result[tabId] = rawEntries.filter(isNetworkRequest);
+    }
+    return result;
+  }
+  function parseBufferSnapshot(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return;
+    }
+    const snap = raw;
+    if (typeof snap.console !== "object" || snap.console === null) {
+      return;
+    }
+    if (typeof snap.network !== "object" || snap.network === null) {
+      return;
+    }
+    return {
+      console: parseConsoleByTab(snap.console),
+      network: parseNetworkByTab(snap.network)
+    };
+  }
+  async function hydrateBackgroundState(opts) {
+    const { storage, refMap: refMap2, buffers } = opts;
+    const refMapSnap = await storage.get(STORAGE_KEY_REFMAP, parseRefMapSnapshot);
+    if (refMapSnap !== undefined) {
+      for (const [rawTabId, tabState] of Object.entries(refMapSnap.byTab)) {
+        const tabId = Number(rawTabId);
+        if (!Number.isInteger(tabId) || tabId < 0) {
+          continue;
+        }
+        for (const [refId, entry] of tabState.entries) {
+          refMap2.allocateAt(tabId, refId, entry.selector, entry.t);
+        }
+      }
+    }
+    const bufferSnap = await storage.get(STORAGE_KEY_BUFFERS, parseBufferSnapshot);
+    if (bufferSnap !== undefined) {
+      buffers.restoreSnapshot(bufferSnap);
+    }
+  }
+
+  // src/extension/background/lifecycle.ts
+  function wireTabLifecycleListeners(deps) {
+    const { host, refMap: refMap2, buffers, dropGifState } = deps;
+    const onRemoved = host.browser?.tabs?.onRemoved ?? host.chrome?.tabs?.onRemoved ?? host.tabs?.onRemoved;
+    if (onRemoved !== undefined) {
+      onRemoved.addListener((tabId) => {
+        refMap2.clearTab(tabId);
+        buffers.dropTab(tabId);
+        dropGifState?.(tabId);
+      });
+    }
+    const onUpdated = host.browser?.tabs?.onUpdated ?? host.chrome?.tabs?.onUpdated ?? host.tabs?.onUpdated;
+    if (onUpdated !== undefined) {
+      onUpdated.addListener((tabId, changeInfo) => {
+        if (typeof changeInfo.url === "string") {
+          refMap2.clearTab(tabId);
+          dropGifState?.(tabId);
+        }
+      });
+    }
+  }
+
   // src/extension/background/index.ts
   function resolveBrowserApi() {
     const root = globalThis;
@@ -19143,6 +19289,13 @@
   if (refMapFlusher !== undefined) {
     refMap.wireOnMutate(() => {
       refMapFlusher.schedule();
+    });
+  }
+  if (backgroundStorage !== undefined) {
+    hydrateBackgroundState({
+      storage: backgroundStorage,
+      refMap,
+      buffers
     });
   }
   var drainSource = {

@@ -185,6 +185,35 @@ export class BufferStore {
         return { console: consoleSnap, network: networkSnap };
     }
 
+    /**
+     * Hydration entry point. Bulk-restores a persisted buffer snapshot without
+     * firing `onMutate`, so the flusher's startup restore doesn't trigger an
+     * immediate re-flush of data just read from storage.
+     *
+     * Entries are inserted directly; the per-tab cap is NOT enforced here
+     * because the snapshot was already produced by a capped store. Calling
+     * `restoreSnapshot` replaces any existing buffers for the given tabs.
+     */
+    public restoreSnapshot(snap: {
+        console: Record<number, CapturedConsoleMessage[]>
+        network: Record<number, CapturedNetworkRequest[]>
+    }): void {
+        for(const [rawTabId, entries] of Object.entries(snap.console)) {
+            const tabId = Number(rawTabId);
+            if(Number.isInteger(tabId) && tabId >= 0) {
+                this.consoleByTab.set(tabId, [...entries]);
+            }
+        }
+        for(const [rawTabId, entries] of Object.entries(snap.network)) {
+            const tabId = Number(rawTabId);
+            if(Number.isInteger(tabId) && tabId >= 0) {
+                this.networkByTab.set(tabId, [...entries]);
+            }
+        }
+        // Intentionally does NOT call onMutate — hydration is not a mutation
+        // that should schedule a redundant flush.
+    }
+
     /** Test introspection: number of entries currently buffered for a tab. */
     public sizes(tabId: number): { console: number, network: number } {
         return {
