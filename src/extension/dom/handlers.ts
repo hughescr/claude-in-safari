@@ -246,6 +246,48 @@ function rewriteTree(
     return out;
 }
 
+/**
+ * Attempt to rehydrate a plain-object or primitive error value into a real
+ * `Error` instance so that the existing `instanceof Error` branch checks in
+ * `unwrapFrame` can catch it.
+ *
+ * When an injected page-world function throws, the error crosses the
+ * extension/page structured-clone boundary. The structured-clone algorithm
+ * preserves `Error` objects on Chrome, but Safari (and some Chrome edge
+ * cases) may strip the prototype, delivering the value as a plain object
+ * `{ message, name, stack }`. That object fails `instanceof Error`, falls
+ * through all typed checks, and surfaces to the caller as the meaningless
+ * "executeScript reported a non-Error error" invariant-violation — hiding
+ * the actual error message.
+ *
+ * Rehydration rules:
+ *   - Already an Error → return as-is.
+ *   - String → `new Error(str)`.
+ *   - Plain object with a `message: string` field → `new Error(message)`,
+ *     with `name` copied when present and a string.
+ *   - Anything else → `undefined` (fall through to invariant-violation with
+ *     the raw value included so it's debuggable).
+ */
+function rehydrateError(raw: unknown): Error | undefined {
+    if(raw instanceof Error) {
+        return raw;
+    }
+    if(typeof raw === 'string') {
+        return new Error(raw);
+    }
+    if(typeof raw === 'object' && raw !== null) {
+        const obj = raw as { message?: unknown, name?: unknown };
+        if(typeof obj.message === 'string') {
+            const e = new Error(obj.message);
+            if(typeof obj.name === 'string') {
+                e.name = obj.name;
+            }
+            return e;
+        }
+    }
+    return undefined;
+}
+
 function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tabId: number): T {
     if(frames.length === 0) {
         throw new InvariantViolationError(tool, 'executeScript returned no frame results', { tabId });
@@ -256,14 +298,14 @@ function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tab
         throw new InvariantViolationError(tool, 'first frame result undefined', { tabId });
     }
     if(first.error !== undefined) {
-        const err = first.error;
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-        }
-        if(err instanceof Error) {
+        const err = rehydrateError(first.error);
+        if(err !== undefined) {
+            if(/no tab with id/i.test(err.message)) {
+                throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
+            }
             throw err;
         }
-        throw new InvariantViolationError(tool, 'executeScript reported a non-Error error', { error: err });
+        throw new InvariantViolationError(tool, 'executeScript reported a non-Error error', { error: first.error });
     }
     if(first.result === undefined) {
         throw new InvariantViolationError(tool, 'executeScript returned no result', { tabId });
