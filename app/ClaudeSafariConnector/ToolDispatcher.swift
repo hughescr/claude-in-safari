@@ -139,24 +139,29 @@ final class ToolDispatcher: @unchecked Sendable {
             throw DispatchError.internalError("Envelope encode failed: \(error)")
         }
 
-        // Dispatch to the extension JS BEFORE registering the response
-        // waiter. If we registered first and dispatch then threw, the
-        // `awaitResponse` continuation would linger in `pendingResponses`
-        // until the full `requestTimeout` (30s) fired — a continuation leak
-        // that also burned a slot in the id map.
+        // Register the response waiter BEFORE dispatching — eliminates the
+        // race where a very fast response arrives before we'd registered.
         //
-        // The "register-after-dispatch" ordering is safe because the
-        // response can only arrive after the .appex has received the
-        // dispatchMessage userInfo (i.e. after this completion handler
-        // resumes), then forwarded it to the JS background page, which
-        // then executes the tool and writes the response back through
-        // MailboxClient → our socket. Those hops take many milliseconds;
-        // the in-process gap to `awaitResponse` registration is in
-        // microseconds. No early-arrival race is observable in practice.
+        // The multi-hop response chain (dispatchMessage → Safari routes to
+        // .appex → .appex's SafariWebExtensionHandler calls beginRequest →
+        // MailboxClient connects → writes frame → disconnects) can complete
+        // in under 10ms in practice.  The Swift async runtime's suspension
+        // point between the dispatchMessage continuation resuming and the
+        // subsequent `async let response` registration is NOT microseconds
+        // in production — it is an arbitrary scheduler hop.  Registering
+        // after dispatch is an observable race, not a theoretical one.
+        //
+        // The "continuation leak on failed dispatch" that commit 4b96627
+        // tried to avoid is NOT a real correctness problem: when dispatch
+        // fails the 30s timeout will clean up the orphaned continuation in
+        // pendingResponses[id].  A brief slot occupancy during the timeout
+        // window is acceptable; silently dropping a real response is not.
         //
         // completionHandler runs on an arbitrary thread; errors are
         // surfaced as DispatchError so the MCP layer sees a stable
         // wire-level code.
+        async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
+
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             SFSafariApplication.dispatchMessage(
                 withName: "tool_request",
@@ -186,7 +191,7 @@ final class ToolDispatcher: @unchecked Sendable {
 
         let resp: ToolResponse
         do {
-            resp = try await mailbox.awaitResponse(id: id, timeout: requestTimeout)
+            resp = try await response
         } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
             throw DispatchError.mailboxTimeout(
                 "Tool \(name) did not respond within \(Int(requestTimeout))s"
