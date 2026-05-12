@@ -571,6 +571,13 @@ final class IPCMailbox: @unchecked Sendable {
         }
     }
 
+    /// Count of currently-registered response waiters. Used by tests
+    /// to assert that a failed dispatch path doesn't leak continuations
+    /// into `pendingResponses` for the full request timeout.
+    var pendingResponsesCount: Int {
+        ipcQueue.sync { pendingResponses.count }
+    }
+
     /// Park until the .appex has connected at least once, or the timeout fires.
     ///
     /// Called by `ToolDispatcher.launchSafariAndRetryDispatch` after opening

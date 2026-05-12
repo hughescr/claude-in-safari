@@ -139,13 +139,24 @@ final class ToolDispatcher: @unchecked Sendable {
             throw DispatchError.internalError("Envelope encode failed: \(error)")
         }
 
-        // Register the response waiter *before* dispatching — eliminates
-        // the race where a very fast response arrives before we'd registered.
-        async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
-
-        // Dispatch to the extension JS. completionHandler runs on an
-        // arbitrary thread; errors are surfaced as DispatchError so the
-        // MCP layer sees a stable wire-level code.
+        // Dispatch to the extension JS BEFORE registering the response
+        // waiter. If we registered first and dispatch then threw, the
+        // `awaitResponse` continuation would linger in `pendingResponses`
+        // until the full `requestTimeout` (30s) fired — a continuation leak
+        // that also burned a slot in the id map.
+        //
+        // The "register-after-dispatch" ordering is safe because the
+        // response can only arrive after the .appex has received the
+        // dispatchMessage userInfo (i.e. after this completion handler
+        // resumes), then forwarded it to the JS background page, which
+        // then executes the tool and writes the response back through
+        // MailboxClient → our socket. Those hops take many milliseconds;
+        // the in-process gap to `awaitResponse` registration is in
+        // microseconds. No early-arrival race is observable in practice.
+        //
+        // completionHandler runs on an arbitrary thread; errors are
+        // surfaced as DispatchError so the MCP layer sees a stable
+        // wire-level code.
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             SFSafariApplication.dispatchMessage(
                 withName: "tool_request",
@@ -175,7 +186,7 @@ final class ToolDispatcher: @unchecked Sendable {
 
         let resp: ToolResponse
         do {
-            resp = try await response
+            resp = try await mailbox.awaitResponse(id: id, timeout: requestTimeout)
         } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
             throw DispatchError.mailboxTimeout(
                 "Tool \(name) did not respond within \(Int(requestTimeout))s"
