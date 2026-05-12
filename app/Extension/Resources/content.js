@@ -1025,6 +1025,9 @@ var import_webextension_polyfill = __toESM(require_browser_polyfill(), 1);
 var POSTMESSAGE_MARKER = "__claude-safari-connector__";
 function findRuntime() {
   const root = globalThis;
+  if (typeof root.chrome !== "object" || root.chrome === null) {
+    return;
+  }
   for (const key of ["browser", "chrome"]) {
     const host = root[key];
     if (typeof host !== "object" || host === null) {
@@ -1535,6 +1538,9 @@ function readInjectedBundle() {
   var POSTMESSAGE_MARKER = "__claude-safari-connector__";
   function findRuntime() {
     const root = globalThis;
+    if (typeof root.chrome !== "object" || root.chrome === null) {
+      return;
+    }
     for (const key of ["browser", "chrome"]) {
       const host = root[key];
       if (typeof host !== "object" || host === null) {

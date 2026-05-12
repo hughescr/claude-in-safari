@@ -11,9 +11,20 @@
  * ```
  *
  * `dispatchCaptured` autodetects which world it is in:
- *   - If `chrome.runtime.sendMessage` (or `browser.runtime.sendMessage`) is
- *     available, it forwards directly to the background.
+ *   - If `chrome` is present **and** `chrome.runtime.sendMessage` (or
+ *     `browser.runtime.sendMessage`) is available, it forwards directly to the
+ *     background.
  *   - Otherwise it falls back to `window.postMessage` with the magic marker.
+ *
+ * ## Safari page-world leak
+ *
+ * Safari Web Extensions leak `browser.*` (including `browser.runtime`) into
+ * the page world even though the page world has no extension identity. Chrome
+ * does NOT leak either global into the page world. We use the presence of
+ * `chrome` as the discriminator: it is defined in extension contexts on both
+ * browsers, and absent in the page world on both. When `chrome` is absent we
+ * skip the runtime path entirely and use the postMessage trampoline, regardless
+ * of whether `browser.runtime` appears to be present.
  *
  * `installPostMessageTrampoline` is called by the content script to listen for
  * marker-tagged page-world messages and forward them to the background.
@@ -68,9 +79,31 @@ interface RuntimeHostShape {
  * Find a runtime binding without referencing the typed `chrome` / `browser`
  * globals (they aren't in TS lib for this project). Returns `undefined` when
  * the shim is running in the page world.
+ *
+ * ## Page-world discriminator
+ *
+ * Safari Web Extensions leak `browser.*` into the page world but NOT
+ * `chrome.*`. If `chrome` is absent we are in the page world (on both Safari
+ * and Chrome — neither browser exposes `chrome` to page-world JS), so we
+ * return `undefined` immediately and let the caller fall back to the
+ * `window.postMessage` trampoline. Without this early-out, Safari's leaked
+ * `browser.runtime.sendMessage` would be mistaken for a real extension runtime,
+ * causing the call to be silently rejected (no extension identity in the page
+ * world) or to arrive at the background without `sender.tab.id`, which
+ * `handleShimMessage` drops — producing an always-empty `read_console_messages`
+ * buffer.
  */
 function findRuntime(): RuntimeLike | undefined {
     const root = globalThis as Record<string, unknown>;
+    // Page-world detector: `chrome` is present in extension contexts on both
+    // Chrome and Safari, but absent in the page world on both. Safari leaks
+    // `browser.*` into the page world, so we cannot use `browser` as the
+    // discriminator — we must check `chrome` first. If `chrome` is missing,
+    // treat ourselves as page world and skip the runtime path entirely, forcing
+    // the postMessage trampoline.
+    if(typeof root.chrome !== 'object' || root.chrome === null) {
+        return undefined;
+    }
     for(const key of ['browser', 'chrome'] as const) {
         const host = root[key];
         if(typeof host !== 'object' || host === null) {

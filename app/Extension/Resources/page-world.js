@@ -3,6 +3,9 @@
   var POSTMESSAGE_MARKER = "__claude-safari-connector__";
   function findRuntime() {
     const root = globalThis;
+    if (typeof root.chrome !== "object" || root.chrome === null) {
+      return;
+    }
     for (const key of ["browser", "chrome"]) {
       const host = root[key];
       if (typeof host !== "object" || host === null) {

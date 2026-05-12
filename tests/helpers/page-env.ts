@@ -227,6 +227,15 @@ export interface PageEnv {
 export interface SetupPageEnvOptions {
     /** Install a `chrome.runtime` mock (the trampoline target). Default: false. */
     withRuntime?:     boolean
+    /**
+     * Install a `browser.runtime` mock **without** a `chrome` global,
+     * simulating the Safari page-world leak. Default: false.
+     *
+     * When set, `chrome` is explicitly absent on `globalThis` and
+     * `browser.runtime` carries a `FakeRuntime`. Use this to exercise the
+     * page-world discriminator in `findRuntime()`.
+     */
+    withBrowserOnly?: boolean
     /** Skip installing `document`. Useful for exercising headless code paths. */
     withoutDocument?: boolean
     /** Skip installing `window`. */
@@ -273,6 +282,14 @@ export function setupPageEnv(options: SetupPageEnvOptions = {}): PageEnv {
         remember('chrome');
         fakeRuntime = makeFakeRuntime();
         root.chrome = { runtime: fakeRuntime };
+    } else if(options.withBrowserOnly === true) {
+        // Simulate the Safari page-world leak: `browser.runtime` is present but
+        // `chrome` is absent. `findRuntime()` must treat this as page world.
+        remember('browser');
+        remember('chrome');
+        fakeRuntime = makeFakeRuntime();
+        root.browser = { runtime: fakeRuntime };
+        delete root.chrome;
     }
 
     const restore = (): void => {

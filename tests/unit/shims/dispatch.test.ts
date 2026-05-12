@@ -42,6 +42,27 @@ describe('dispatchCaptured', () => {
         expect(sent.kind).toBe('captured');
         expect(sent.channel).toBe('console');
     });
+
+    it('falls back to window.postMessage when browser.runtime is present but chrome is absent (Safari page-world leak)', () => {
+        // Regression test for the Safari page-world bug: Safari leaks
+        // `browser.runtime.sendMessage` into the page world but NOT `chrome`.
+        // `findRuntime()` must treat `chrome`-absent as page world and force
+        // the postMessage trampoline — even though `browser.runtime` looks like
+        // a valid runtime. Without the chrome-discriminator fix, this test
+        // would see `env.runtime._sent` grow instead of `env.window._posted`.
+        env = setupPageEnv({ withBrowserOnly: true });
+        dispatchCaptured('console', sampleConsole);
+        // Must NOT have gone through browser.runtime.sendMessage.
+        expect(env.runtime?._sent).toHaveLength(0);
+        // Must have fallen back to the postMessage trampoline.
+        expect(env.window._posted).toHaveLength(1);
+        const posted = env.window._posted[0]?.data as Record<string, unknown>;
+        expect(posted[POSTMESSAGE_MARKER]).toBe(true);
+        const payload = posted.payload as CapturedPayload;
+        expect(payload.kind).toBe('captured');
+        expect(payload.channel).toBe('console');
+        expect(payload.entry).toEqual(sampleConsole);
+    });
 });
 
 describe('installPostMessageTrampoline', () => {
