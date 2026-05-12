@@ -203,8 +203,6 @@ export async function dispatch(
     options: DispatchOptions = {}
 ): Promise<void> {
     const registry = options.registry ?? defaultRegistry;
-    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-    console.log('[SCREENSHOT-TRACE]', Date.now(), 'dispatch.enter', { kind: env.kind });
 
     switch(env.kind) {
         case 'tool_request': {
@@ -234,18 +232,12 @@ async function handleToolRequest(
     send: SendFn,
     registry: ToolRegistry
 ): Promise<void> {
-    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-    console.log('[SCREENSHOT-TRACE]', Date.now(), 'handleToolRequest.enter', { tool: req.tool, id: req.id });
     try {
         const handler = (registry as Record<string, ToolHandler | undefined>)[req.tool];
         if(handler === undefined) {
             throw new UnknownToolError(`Unknown tool: ${req.tool}`, { tool: req.tool });
         }
-        // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-        console.log('[SCREENSHOT-TRACE]', Date.now(), 'handleToolRequest.before-handler', { tool: req.tool });
         const result = await handler(req.params);
-        // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-        console.log('[SCREENSHOT-TRACE]', Date.now(), 'handleToolRequest.handler-returned', { tool: req.tool });
         const ok: ToolResponseOk = {
             v:    PROTOCOL_VERSION,
             id:   req.id,
@@ -255,8 +247,6 @@ async function handleToolRequest(
         };
         send(ok);
     } catch (err) {
-        // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-        console.log('[SCREENSHOT-TRACE]', Date.now(), 'handleToolRequest.catch', { tool: req.tool, err: String(err) });
         send(buildErrorResponse(req.id, err));
     }
 }

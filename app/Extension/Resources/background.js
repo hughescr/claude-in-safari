@@ -16348,22 +16348,17 @@
     return id;
   }
   async function captureTabScreenshot(browser, tabId) {
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.enter", { tabId });
     let windowId;
     try {
-      console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.before-tabs.get", { tabId });
       const tab = await browser.tabs.get(tabId);
       windowId = tab.windowId;
-      console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.after-tabs.get", { tabId, windowId });
     } catch (err) {
       if (err instanceof Error && /no tab with id/i.test(err.message)) {
         throw new TabNotFoundError(`screenshot: tab ${tabId.toString()} not found`, { tabId });
       }
       throw err;
     }
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.before-captureVisibleTab", { tabId, windowId });
     const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: "png" });
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "captureTabScreenshot.after-captureVisibleTab", { tabId, dataUrlLen: dataUrl.length });
     return {
       imageId: allocateImageId(),
       format: "png",
@@ -16495,7 +16490,6 @@
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     return async (rawParams) => {
       const parsed = parseParams(rawParams);
-      console.log("[SCREENSHOT-TRACE]", Date.now(), "computerHandler.enter", { action: parsed.action, tabId: parsed.tabId });
       switch (parsed.action) {
         case "screenshot": {
           return doScreenshot(parsed, deps.browser);
@@ -16534,10 +16528,7 @@
     };
   }
   async function doScreenshot(params, browser) {
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "doScreenshot.enter", { action: params.action, tabId: params.tabId });
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "doScreenshot.before-captureTabScreenshot", { tabId: params.tabId });
     const shot = await captureTabScreenshot(browser, params.tabId);
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "doScreenshot.after-captureTabScreenshot", { imageId: shot.imageId, dataUrlLen: shot.dataUrl.length });
     const out = {
       action: "screenshot",
       tabId: params.tabId,
@@ -18941,7 +18932,6 @@
   }
   async function dispatch(env, send, options = {}) {
     const registry2 = options.registry ?? defaultRegistry;
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "dispatch.enter", { kind: env.kind });
     switch (env.kind) {
       case "tool_request": {
         await handleToolRequest(env, send, registry2);
@@ -18960,15 +18950,12 @@
     }
   }
   async function handleToolRequest(req, send, registry2) {
-    console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.enter", { tool: req.tool, id: req.id });
     try {
       const handler = registry2[req.tool];
       if (handler === undefined) {
         throw new UnknownToolError(`Unknown tool: ${req.tool}`, { tool: req.tool });
       }
-      console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.before-handler", { tool: req.tool });
       const result = await handler(req.params);
-      console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.handler-returned", { tool: req.tool });
       const ok = {
         v: PROTOCOL_VERSION,
         id: req.id,
@@ -18978,7 +18965,6 @@
       };
       send(ok);
     } catch (err) {
-      console.log("[SCREENSHOT-TRACE]", Date.now(), "handleToolRequest.catch", { tool: req.tool, err: String(err) });
       send(buildErrorResponse(req.id, err));
     }
   }

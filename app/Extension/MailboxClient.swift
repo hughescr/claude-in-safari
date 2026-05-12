@@ -243,27 +243,16 @@ final class MailboxClient: @unchecked Sendable {
         // Bump the socket send and receive buffers to 1 MiB so that
         // large frames (e.g. computer.screenshot's 200–500 KiB base64
         // PNG dataUrl) fit in a single write without hitting EAGAIN.
-        // macOS may cap the requested value below 1 MiB; we log the
-        // actual result for diagnostics. Non-fatal: writeAll handles
-        // EAGAIN by poll(POLLOUT)-ing with a timeout, so correctness is
-        // preserved even if the setsockopt fails or is capped.
+        // Non-fatal: writeAll handles EAGAIN via poll(POLLOUT), so
+        // correctness is preserved even if the setsockopt fails or is
+        // capped by macOS.
         var sndBuf: Int32 = 1 * 1024 * 1024
         if setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
             logger.warning("setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
-        } else {
-            var actual: Int32 = 0
-            var optLen = socklen_t(MemoryLayout<Int32>.size)
-            getsockopt(s, SOL_SOCKET, SO_SNDBUF, &actual, &optLen)
-            logger.debug("SO_SNDBUF set to \(actual, privacy: .public) bytes")
         }
         var rcvBuf: Int32 = 1 * 1024 * 1024
         if setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
             logger.warning("setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
-        } else {
-            var actual: Int32 = 0
-            var optLen = socklen_t(MemoryLayout<Int32>.size)
-            getsockopt(s, SOL_SOCKET, SO_RCVBUF, &actual, &optLen)
-            logger.debug("SO_RCVBUF set to \(actual, privacy: .public) bytes")
         }
 
         // Switch to non-blocking so the read source can drain reliably.

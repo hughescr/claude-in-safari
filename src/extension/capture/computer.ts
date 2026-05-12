@@ -314,8 +314,6 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     return async (rawParams: unknown): Promise<ComputerResult> => {
         const parsed = parseParams(rawParams);
-        // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-        console.log('[SCREENSHOT-TRACE]', Date.now(), 'computerHandler.enter', { action: parsed.action, tabId: parsed.tabId });
         switch(parsed.action) {
             case 'screenshot': {
                 return doScreenshot(parsed, deps.browser);
@@ -366,13 +364,7 @@ async function doScreenshot(
     params: ComputerParams,
     browser: ComputerBrowserApi
 ): Promise<ComputerResult> {
-    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-    console.log('[SCREENSHOT-TRACE]', Date.now(), 'doScreenshot.enter', { action: params.action, tabId: params.tabId });
-    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-    console.log('[SCREENSHOT-TRACE]', Date.now(), 'doScreenshot.before-captureTabScreenshot', { tabId: params.tabId });
     const shot = await captureTabScreenshot(browser, params.tabId);
-    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
-    console.log('[SCREENSHOT-TRACE]', Date.now(), 'doScreenshot.after-captureTabScreenshot', { imageId: shot.imageId, dataUrlLen: shot.dataUrl.length });
     const out: ComputerResult = {
         action:  'screenshot',
         tabId:   params.tabId,
