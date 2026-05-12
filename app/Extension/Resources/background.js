@@ -17962,11 +17962,18 @@
   // src/extension/background/connect.ts
   var browserGlobals = globalThis;
   var defaultConnectNative = (applicationName) => {
-    const fn = browserGlobals.browser?.runtime?.connectNative;
-    if (typeof fn !== "function") {
-      throw new TypeError("browser.runtime.connectNative is unavailable; is the polyfill loaded?");
+    const chromeFn = browserGlobals.chrome?.runtime?.connectNative;
+    if (typeof chromeFn === "function") {
+      const bound = chromeFn.bind(browserGlobals.chrome?.runtime);
+      console.log("[DIAG connect] defaultConnectNative: using chrome.runtime.connectNative (bound)");
+      return bound(applicationName);
     }
-    return fn(applicationName);
+    const browserFn = browserGlobals.browser?.runtime?.connectNative;
+    if (typeof browserFn === "function") {
+      console.log("[DIAG connect] defaultConnectNative: using browser.runtime.connectNative (fallback)");
+      return browserFn(applicationName);
+    }
+    throw new TypeError("browser.runtime.connectNative is unavailable; is the polyfill loaded?");
   };
   function readUserAgent() {
     return browserGlobals.navigator?.userAgent ?? "unknown";

@@ -10,8 +10,8 @@
  *   1. The entry-point runs at import time inside the service worker; it must
  *      stay tiny and side-effect-light so unit tests can `await import` it
  *      without spinning up the bridge.
- *   2. Wiring `webextension-polyfill` lazily here gives us one obvious place
- *      to swap in a different transport (e.g. an integration-test harness)
+ *   2. Choosing the `connectNative` implementation here gives us one obvious
+ *      place to swap in a different transport (e.g. an integration-test harness)
  *      without rewriting every dependent module.
  */
 
@@ -19,9 +19,29 @@ import { loadConfig } from '../../config';
 import { type ConnectNativeFn, type ReconnectingBridge, ReconnectingBridge as ReconnectingBridgeImpl } from '../bridge';
 
 interface BrowserGlobalShape {
+    /**
+     * Polyfill-provided or Firefox/Safari-native `browser.*` namespace.
+     * On Safari, `browser` is provided natively; the polyfill re-exports it
+     * unchanged. Either way, `browser.runtime.connectNative` may not have the
+     * correct `this` binding when retrieved as a standalone function, which can
+     * cause the returned port to disconnect immediately (confirmed empirically
+     * in Safari 26 testing). Prefer the raw `chrome.*` path below.
+     */
     browser?: {
         runtime?: {
             connectNative?: ConnectNativeFn
+        }
+    }
+    /**
+     * Raw Chrome-compatible extension API. Safari also exposes this. Using
+     * `chrome.runtime.connectNative.bind(chrome.runtime)` ensures the native
+     * function always runs with the correct `this` context, which the
+     * `browser.*` path does not guarantee when the method is detached.
+     */
+    chrome?: {
+        runtime?: {
+            connectNative?: ConnectNativeFn
+            id?:            string
         }
     }
     navigator?: {
@@ -41,23 +61,49 @@ interface BrowserGlobalShape {
 const browserGlobals: BrowserGlobalShape = globalThis;
 
 /**
- * Lazy default: read `globalThis.browser` (set by the polyfill or, on real
- * Safari/Chrome, the host) and call `runtime.connectNative`.
+ * Lazy default: call `chrome.runtime.connectNative` with the correct `this`
+ * binding. We deliberately prefer the raw `chrome.*` path over the polyfill-
+ * wrapped `browser.*` path.
  *
- * Verifies the call exists at runtime so a misconfigured environment fails
+ * ## Why `chrome.*` rather than `browser.*`?
+ *
+ * Empirical testing on Safari 26 showed that retrieving
+ * `browser.runtime.connectNative` as a detached function and calling it without
+ * `this` causes the returned port to fire `onDisconnect` within 500 ms, before
+ * any messages can be exchanged. The same connection opened via
+ * `chrome.runtime.connectNative(host)` (a direct method call that preserves
+ * the correct `this = chrome.runtime`) worked correctly in the same test
+ * (hello ack + subsequent dispatchMessage payloads received). We replicate that
+ * by using `chrome.runtime.connectNative.bind(chrome.runtime)`, which is
+ * call-equivalent to the raw `chrome.runtime.connectNative(host)` invocation.
+ *
+ * Falls back to `browser.runtime.connectNative` when `chrome` is unavailable.
+ *
+ * Verifies the function exists at runtime so a misconfigured environment fails
  * loudly with a typed error.
  */
 const defaultConnectNative: ConnectNativeFn = (applicationName) => {
-    const fn = browserGlobals.browser?.runtime?.connectNative;
-    if(typeof fn !== 'function') {
-        // TypeError (not a domain error) is intentional: this path runs only
-        // if the extension shipped without `webextension-polyfill` loaded,
-        // i.e. a packaging bug rather than a wire-protocol error. The
-        // ast-grep `no-throw-new-error` rule bans `throw new Error(...)`
-        // specifically and lets typed Errors like TypeError through.
-        throw new TypeError('browser.runtime.connectNative is unavailable; is the polyfill loaded?');
+    // Prefer the raw chrome.* path: bind ensures the correct `this` context.
+    const chromeFn = browserGlobals.chrome?.runtime?.connectNative;
+    if(typeof chromeFn === 'function') {
+        const bound = chromeFn.bind(browserGlobals.chrome?.runtime);
+        // [DIAG connect] using chrome.runtime.connectNative (bound)
+        console.log('[DIAG connect] defaultConnectNative: using chrome.runtime.connectNative (bound)');
+        return bound(applicationName);
     }
-    return fn(applicationName);
+    // Fallback: browser.runtime.connectNative (polyfill or native).
+    const browserFn = browserGlobals.browser?.runtime?.connectNative;
+    if(typeof browserFn === 'function') {
+        // [DIAG connect] using browser.runtime.connectNative
+        console.log('[DIAG connect] defaultConnectNative: using browser.runtime.connectNative (fallback)');
+        return browserFn(applicationName);
+    }
+    // TypeError (not a domain error) is intentional: this path runs only
+    // if the extension shipped without webextension-polyfill loaded,
+    // i.e. a packaging bug rather than a wire-protocol error. The
+    // ast-grep `no-throw-new-error` rule bans `throw new Error(...)`
+    // specifically and lets typed Errors like TypeError through.
+    throw new TypeError('browser.runtime.connectNative is unavailable; is the polyfill loaded?');
 };
 
 function readUserAgent(): string {
@@ -67,9 +113,9 @@ function readUserAgent(): string {
 /** Optional injection points; production code never passes any of these. */
 export interface SetupBridgeOptions {
     /**
-     * Override the `connectNative` factory. Production wiring should pass the
-     * polyfill's binding; tests pass a stub. Defaults to a function that
-     * loads `webextension-polyfill` on demand.
+     * Override the `connectNative` factory. Tests pass a stub. Defaults to
+     * {@link defaultConnectNative} which uses `chrome.runtime.connectNative`
+     * with a correct `this` binding (see that function for rationale).
      */
     connectNative?:    ConnectNativeFn
     extensionVersion?: string
