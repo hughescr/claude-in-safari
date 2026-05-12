@@ -116,25 +116,19 @@ struct ClaudeSafariConnectorApp {
         // `resize_window` (Safari's WebExtension `windows.update` doesn't
         // honor size changes from a Web Extension context, so we drive
         // the window from the host app via Apple Events).
-        // LiveSafariPageBridge captures the active Safari page screenshot
-        // for `computer { action: "screenshot" }` via the native
-        // SFSafariPage API, bypassing the JS captureVisibleTab path that
-        // was timing out at 30 s on Safari 26.
         //
-        // All bridges check their respective TCC permissions per call and
-        // throw a `BridgeError` when not granted or when the target is
-        // unavailable; the dispatcher converts those to the appropriate
-        // MCP response codes (`permission_denied`, `browser_unavailable`,
-        // etc.) carrying a hint pointing the user at the remediation.
+        // Both bridges check their respective TCC permissions per call and
+        // throw `BridgeError.{accessibilityDenied,appleEventsDenied}` when
+        // not granted; the dispatcher converts that to a
+        // `permission_denied` MCP response carrying a hint pointing the
+        // user at the relevant System Settings pane.
         let inputBridge: InputEventBridge = CGEventBridge()
         let windowBridge: WindowControlBridge = AppleScriptBridge()
-        let safariBridge: SafariPageBridge = LiveSafariPageBridge()
         let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
             inputBridge: inputBridge,
-            windowBridge: windowBridge,
-            safariBridge: safariBridge
+            windowBridge: windowBridge
         )
 
         let server = MCPServer(registry: registry, dispatcher: dispatcher)
