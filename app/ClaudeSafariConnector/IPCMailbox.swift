@@ -474,40 +474,7 @@ final class IPCMailbox: @unchecked Sendable {
         }
     }
 
-    // MARK: - Send
-
-    /// Synchronously enqueues an envelope for write. Blocks the calling
-    /// thread only briefly while we hop onto the IPC queue and `write(2)` it.
-    /// On a write failure we treat the connection as dead — close the
-    /// client fd, drain pending response/envelope waiters with
-    /// `ENOTCONN`, and re-throw — so subsequent `awaitResponse` /
-    /// `receiveAny` callers fast-fail instead of waiting the full timeout
-    /// against a peer that's already gone. Mirrors `MailboxClient.send`.
-    func send(_ envelope: Envelope) throws {
-        let frame: Data
-        do {
-            frame = try MailboxFraming.encode(envelope)
-        } catch {
-            throw error
-        }
-        try ipcQueue.sync {
-            guard self.clientFd >= 0 else {
-                throw POSIXError(.ENOTCONN)
-            }
-            do {
-                try Self.writeAll(fd: self.clientFd, data: frame)
-            } catch {
-                // A failed write means the peer is gone. Tear down the
-                // client connection and surface the failure as ENOTCONN so
-                // queued waiters fast-fail rather than ticking down their
-                // 30-second timeouts against a dead fd. Symmetric with
-                // `MailboxClient.send` which calls `_disconnectLocked()`
-                // on the same path.
-                self._closeClientLocked()
-                throw POSIXError(.ENOTCONN)
-            }
-        }
-    }
+    // MARK: - Write helpers
 
     private static func writeAll(fd: Int32, data: Data) throws {
         var remaining = data

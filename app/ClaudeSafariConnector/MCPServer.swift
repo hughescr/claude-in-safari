@@ -71,7 +71,6 @@ final class MCPServer {
 
     private let registry: ToolRegistry
     private let dispatcher: ToolDispatcher
-    private let mailbox: IPCMailbox
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "MCPServer")
 
@@ -79,10 +78,9 @@ final class MCPServer {
     /// Sole writer hops onto this queue before emitting.
     private let writeQueue = DispatchQueue(label: "com.rungie.claude-in-safari.mcp.write")
 
-    init(registry: ToolRegistry, dispatcher: ToolDispatcher, mailbox: IPCMailbox) {
+    init(registry: ToolRegistry, dispatcher: ToolDispatcher) {
         self.registry = registry
         self.dispatcher = dispatcher
-        self.mailbox = mailbox
     }
 
     // MARK: - Run loop

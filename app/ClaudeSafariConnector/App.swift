@@ -131,7 +131,7 @@ struct ClaudeSafariConnectorApp {
             windowBridge: windowBridge
         )
 
-        let server = MCPServer(registry: registry, dispatcher: dispatcher, mailbox: mailbox)
+        let server = MCPServer(registry: registry, dispatcher: dispatcher)
         server.run()
         // run() returns on stdin EOF.
         mailbox.stop()
