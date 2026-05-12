@@ -12,4 +12,5 @@ export {
     buildGetPageTextHandler,
     buildReadPageHandler
 } from './handlers';
+export type { ExtendedRefMap } from './ref-map';
 export { MAX_REF_MAP_TABS, refMap, resetRefMapForTesting } from './ref-map';

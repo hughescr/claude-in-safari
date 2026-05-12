@@ -43,20 +43,62 @@ interface TabState {
 }
 
 /**
- * Internal extension of {@link RefMap} with a `clear()` reset hook used by the
- * test helper. Kept inside this file so consumers only see the narrow `RefMap`
- * shape from `shared`.
+ * Serializable per-tab refMap snapshot shape. Used by the storage flusher
+ * and the hydrator.
  */
-interface ResettableRefMap extends RefMap {
+export interface RefMapSnapshot {
+    byTab:   Record<number, { entries: [string, RefEntry][], nextSeq: number }>
+    savedAt: number
+}
+
+/**
+ * Extension of {@link RefMap} with:
+ *   - `snapshot` for storage serialization
+ *   - `allocateAt` for hydration (restore a specific refId + reseed nextSeq)
+ *   - `wireOnMutate` to attach the storage-flush callback after construction
+ *   - `clearAll` for test isolation
+ *
+ * The wider interface is kept inside this file; callers that only need the
+ * standard narrow {@link RefMap} operations don't see these extras.
+ */
+export interface ExtendedRefMap extends RefMap {
+    /**
+     * Serializable snapshot of all tabs' ref entries. Used by the storage
+     * flusher's `getValue` getter. Not live — captures the state at call time.
+     */
+    snapshot(): RefMapSnapshot
+
+    /**
+     * Hydration-only entry point. Inserts a pre-existing `refId` / `selector`
+     * pair for `tabId` without generating a new sequence number. Reseeds
+     * `nextSeq` so future `allocate()` calls produce IDs that don't collide
+     * with the restored ones.
+     *
+     * Callers (the hydrator) must pass the original `t` timestamp preserved
+     * in the snapshot so FIFO eviction ordering is consistent with the
+     * pre-unload state.
+     */
+    allocateAt(tabId: number, refId: string, selector: string, t: number): void
+
+    /**
+     * Wire (or replace) the `onMutate` callback after construction. Used by
+     * `index.ts` to break the circular dependency with the `DebouncedFlusher`.
+     * Calling this replaces any callback from the constructor.
+     */
+    wireOnMutate(cb: () => void): void
+
+    /** Test helper: drops all per-tab state. */
     clearAll(): void
 }
 
-class RefMapImpl implements ResettableRefMap {
+class RefMapImpl implements ExtendedRefMap {
     private readonly byTab = new Map<number, TabState>();
 
     private readonly maxPerTab: number;
 
     private readonly maxTabs: number;
+
+    private onMutate: (() => void) | undefined;
 
     public constructor(
         maxPerTab: number = DEFAULT_MAX_REFS_PER_TAB,
@@ -64,6 +106,10 @@ class RefMapImpl implements ResettableRefMap {
     ) {
         this.maxPerTab = maxPerTab;
         this.maxTabs = maxTabs;
+    }
+
+    public wireOnMutate(cb: () => void): void {
+        this.onMutate = cb;
     }
 
     public allocate(tabId: number, selector: string): RefEntry {
@@ -97,7 +143,30 @@ class RefMapImpl implements ResettableRefMap {
             }
             state.entries.delete(oldestKey);
         }
+        this.onMutate?.();
         return entry;
+    }
+
+    public allocateAt(tabId: number, refId: string, selector: string, t: number): void {
+        let state = this.byTab.get(tabId);
+        if(state === undefined) {
+            state = { entries: new Map(), nextSeq: 1 };
+            this.byTab.set(tabId, state);
+        }
+        const entry: RefEntry = { refId, selector, t };
+        state.entries.set(refId, entry);
+        // Reseed nextSeq so future allocate() calls don't collide with restored IDs.
+        // Extract the numeric suffix from `ref_N` and advance nextSeq past it.
+        const match = /^ref_(\d+)$/.exec(refId);
+        if(match !== null) {
+            const n = Number(match[1]);
+            if(n >= state.nextSeq) {
+                state.nextSeq = n + 1;
+            }
+        }
+        // Note: allocateAt does NOT call onMutate — hydration is a bulk restore
+        // and the flusher's restoreSnapshot path bypasses onMutate to avoid
+        // an immediate re-flush of data just read from storage.
     }
 
     public resolve(tabId: number, refId: string): RefEntry | undefined {
@@ -105,7 +174,22 @@ class RefMapImpl implements ResettableRefMap {
     }
 
     public clearTab(tabId: number): void {
+        const had = this.byTab.has(tabId);
         this.byTab.delete(tabId);
+        if(had) {
+            this.onMutate?.();
+        }
+    }
+
+    public snapshot(): RefMapSnapshot {
+        const byTab: RefMapSnapshot['byTab'] = {};
+        for(const [tabId, state] of this.byTab) {
+            byTab[tabId] = {
+                entries: [...state.entries],
+                nextSeq: state.nextSeq,
+            };
+        }
+        return { byTab, savedAt: Date.now() };
     }
 
     public size(tabId: number): number {
@@ -120,8 +204,11 @@ class RefMapImpl implements ResettableRefMap {
 /** Module-level singleton used by all dom/input handlers. */
 const singleton = new RefMapImpl();
 
-/** Public accessor — typed to the narrow shared interface. */
-export const refMap: RefMap = singleton;
+/**
+ * Public accessor — typed to {@link ExtendedRefMap} so `index.ts` can call
+ * `wireOnMutate` and the hydrator can call `allocateAt`.
+ */
+export const refMap: ExtendedRefMap = singleton;
 
 /**
  * Test helper. Drops every per-tab state so tests can run in isolation.

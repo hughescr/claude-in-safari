@@ -1235,6 +1235,28 @@
     };
   }
 
+  // src/extension/bridge/alarms.ts
+  var BRIDGE_HEARTBEAT_ALARM = "bridge-heartbeat";
+  var BRIDGE_RECOVER_ALARM = "bridge-recover";
+  function installBridgeAlarms({ alarms, bridge }) {
+    alarms.create(BRIDGE_HEARTBEAT_ALARM, { periodInMinutes: 1 });
+    const onAlarmFired = (alarm) => {
+      if (alarm.name === BRIDGE_HEARTBEAT_ALARM && bridge.getStatus() === "connected") {
+        bridge.sendHeartbeatTick?.();
+      } else if (alarm.name === BRIDGE_RECOVER_ALARM && bridge.getStatus() !== "connected") {
+        bridge.connect();
+      }
+    };
+    alarms.onAlarm.addListener(onAlarmFired);
+    return () => {
+      alarms.onAlarm.removeListener(onAlarmFired);
+    };
+  }
+  function makeRecoverAlarmTrigger(alarms, delayInMinutes = 0.5) {
+    return () => {
+      alarms.create(BRIDGE_RECOVER_ALARM, { delayInMinutes });
+    };
+  }
   // node_modules/zod/v4/classic/external.js
   var exports_external = {};
   __export(exports_external, {
@@ -15879,6 +15901,270 @@
       throw new InvalidRefError(`${location}: ref must match ${REF_ID_PATTERN.source}`, { received: value });
     }
   }
+  // src/extension/bridge/native-port.ts
+  function isDispatchMessageShape(raw) {
+    if (typeof raw !== "object" || raw === null) {
+      return false;
+    }
+    const obj = raw;
+    if (typeof obj.name !== "string") {
+      return false;
+    }
+    if (!("userInfo" in obj)) {
+      return false;
+    }
+    if ("v" in obj && "kind" in obj) {
+      return false;
+    }
+    return true;
+  }
+
+  class NativePort {
+    hostName;
+    connectNative;
+    onParseError;
+    port;
+    state = "idle";
+    messageHandlers = new Set;
+    disconnectHandlers = new Set;
+    handleRawMessage = (raw) => {
+      try {
+        const payload = isDispatchMessageShape(raw) ? raw.userInfo : raw;
+        const env = parseEnvelope(payload);
+        for (const handler of this.messageHandlers) {
+          handler(env);
+        }
+      } catch (err) {
+        if (err instanceof EnvelopeParseError) {
+          this.onParseError?.(err);
+          return;
+        }
+        throw err;
+      }
+    };
+    handleRawDisconnect = () => {
+      this.state = "disconnected";
+      for (const handler of this.disconnectHandlers) {
+        handler();
+      }
+    };
+    constructor(options) {
+      this.hostName = options.hostName;
+      this.connectNative = options.connectNative;
+      this.onParseError = options.onParseError;
+    }
+    getState() {
+      return this.state;
+    }
+    connect() {
+      if (this.state === "connected") {
+        return;
+      }
+      const port = this.connectNative(this.hostName);
+      port.onMessage.addListener(this.handleRawMessage);
+      port.onDisconnect.addListener(this.handleRawDisconnect);
+      this.port = port;
+      this.state = "connected";
+    }
+    postMessage(env) {
+      if (this.state !== "connected" || this.port === undefined) {
+        return;
+      }
+      this.port.postMessage(env);
+    }
+    onMessage(handler) {
+      this.messageHandlers.add(handler);
+      return () => this.messageHandlers.delete(handler);
+    }
+    onDisconnect(handler) {
+      this.disconnectHandlers.add(handler);
+      return () => this.disconnectHandlers.delete(handler);
+    }
+    disconnect() {
+      if (this.port === undefined) {
+        this.state = "disconnected";
+        return;
+      }
+      const port = this.port;
+      port.onMessage.removeListener(this.handleRawMessage);
+      port.onDisconnect.removeListener(this.handleRawDisconnect);
+      try {
+        port.disconnect();
+      } finally {
+        this.port = undefined;
+        this.state = "disconnected";
+        for (const handler of this.disconnectHandlers) {
+          handler();
+        }
+      }
+    }
+  }
+  // src/extension/bridge/reconnect.ts
+  class ReconnectingBridge {
+    opts;
+    port;
+    status = "idle";
+    attempt = 0;
+    startedAt;
+    reconnectTimer;
+    stopped = false;
+    statusListeners = new Set;
+    messageListeners = new Set;
+    constructor(options) {
+      this.opts = {
+        hostName: options.hostName,
+        connectNative: options.connectNative,
+        reconnectBackoffMs: options.reconnectBackoffMs,
+        extensionVersion: options.extensionVersion,
+        userAgent: options.userAgent,
+        now: options.now ?? (() => Date.now()),
+        onParseError: options.onParseError,
+        onLongBackoffNeeded: options.onLongBackoffNeeded
+      };
+    }
+    getStatus() {
+      return this.status;
+    }
+    onStatus(listener) {
+      this.statusListeners.add(listener);
+      return () => this.statusListeners.delete(listener);
+    }
+    onMessage(listener) {
+      this.messageListeners.add(listener);
+      return () => this.messageListeners.delete(listener);
+    }
+    connect() {
+      if (this.stopped) {
+        return;
+      }
+      this.clearReconnectTimer();
+      if (this.status === "connecting" || this.status === "connected") {
+        return;
+      }
+      this.attempt = 0;
+      this.attemptConnect();
+    }
+    stop() {
+      this.stopped = true;
+      this.clearReconnectTimer();
+      if (this.port !== undefined) {
+        this.port.disconnect();
+        this.port = undefined;
+      }
+      this.setStatus("disconnected");
+    }
+    postMessage(env) {
+      this.port?.postMessage(env);
+    }
+    attemptConnect() {
+      this.clearReconnectTimer();
+      this.setStatus("connecting");
+      const port = new NativePort({
+        hostName: this.opts.hostName,
+        connectNative: this.opts.connectNative,
+        onParseError: this.opts.onParseError
+      });
+      this.port = port;
+      port.onMessage((env) => {
+        if (this.port !== port) {
+          return;
+        }
+        for (const listener of this.messageListeners) {
+          listener(env);
+        }
+      });
+      port.onDisconnect(() => {
+        this.handleDisconnect(port);
+      });
+      try {
+        port.connect();
+      } catch {
+        this.setStatus("error");
+        this.scheduleReconnect();
+        return;
+      }
+      this.startedAt = this.opts.now();
+      this.setStatus("connected");
+      this.sendHello();
+    }
+    handleDisconnect(disconnectedPort) {
+      if (this.port !== undefined && this.port !== disconnectedPort) {
+        return;
+      }
+      this.port = undefined;
+      if (this.stopped) {
+        return;
+      }
+      this.setStatus("disconnected");
+      this.scheduleReconnect();
+    }
+    static LONG_BACKOFF_THRESHOLD = 3;
+    scheduleReconnect() {
+      if (this.stopped) {
+        return;
+      }
+      this.clearReconnectTimer();
+      const currentAttempt = this.attempt;
+      this.attempt += 1;
+      if (currentAttempt >= ReconnectingBridge.LONG_BACKOFF_THRESHOLD) {
+        this.opts.onLongBackoffNeeded?.();
+        return;
+      }
+      const delay = this.nextBackoffMs(currentAttempt);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = undefined;
+        this.attemptConnect();
+      }, delay);
+    }
+    nextBackoffMs(attempt) {
+      const schedule = this.opts.reconnectBackoffMs;
+      if (schedule.length === 0) {
+        return 0;
+      }
+      const idx = Math.min(attempt, schedule.length - 1);
+      return schedule[idx] ?? 0;
+    }
+    clearReconnectTimer() {
+      if (this.reconnectTimer !== undefined) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
+      }
+    }
+    sendHello() {
+      const hello = {
+        v: PROTOCOL_VERSION,
+        id: newId(),
+        kind: "hello",
+        extensionVersion: this.opts.extensionVersion,
+        userAgent: this.opts.userAgent
+      };
+      this.port?.postMessage(hello);
+    }
+    sendHeartbeatTick() {
+      if (this.status !== "connected" || this.stopped) {
+        return;
+      }
+      const startedAt = this.startedAt ?? this.opts.now();
+      const uptimeMs = Math.max(0, this.opts.now() - startedAt);
+      const heartbeat = {
+        v: PROTOCOL_VERSION,
+        id: newId(),
+        kind: "heartbeat",
+        uptimeMs
+      };
+      this.port?.postMessage(heartbeat);
+      this.attempt = 0;
+    }
+    setStatus(status) {
+      if (this.status === status) {
+        return;
+      }
+      this.status = status;
+      for (const listener of this.statusListeners) {
+        listener(status);
+      }
+    }
+  }
   // src/extension/capture/injected-scroll.ts
   function scrollInjected(args) {
     const win = globalThis;
@@ -17440,9 +17726,13 @@
     byTab = new Map;
     maxPerTab;
     maxTabs;
+    onMutate;
     constructor(maxPerTab = DEFAULT_MAX_REFS_PER_TAB, maxTabs = MAX_REF_MAP_TABS) {
       this.maxPerTab = maxPerTab;
       this.maxTabs = maxTabs;
+    }
+    wireOnMutate(cb) {
+      this.onMutate = cb;
     }
     allocate(tabId, selector) {
       let state = this.byTab.get(tabId);
@@ -17468,13 +17758,44 @@
         }
         state.entries.delete(oldestKey);
       }
+      this.onMutate?.();
       return entry;
+    }
+    allocateAt(tabId, refId, selector, t) {
+      let state = this.byTab.get(tabId);
+      if (state === undefined) {
+        state = { entries: new Map, nextSeq: 1 };
+        this.byTab.set(tabId, state);
+      }
+      const entry = { refId, selector, t };
+      state.entries.set(refId, entry);
+      const match = /^ref_(\d+)$/.exec(refId);
+      if (match !== null) {
+        const n = Number(match[1]);
+        if (n >= state.nextSeq) {
+          state.nextSeq = n + 1;
+        }
+      }
     }
     resolve(tabId, refId) {
       return this.byTab.get(tabId)?.entries.get(refId);
     }
     clearTab(tabId) {
+      const had = this.byTab.has(tabId);
       this.byTab.delete(tabId);
+      if (had) {
+        this.onMutate?.();
+      }
+    }
+    snapshot() {
+      const byTab = {};
+      for (const [tabId, state] of this.byTab) {
+        byTab[tabId] = {
+          entries: [...state.entries],
+          nextSeq: state.nextSeq
+        };
+      }
+      return { byTab, savedAt: Date.now() };
     }
     size(tabId) {
       return this.byTab.get(tabId)?.entries.size ?? 0;
@@ -17485,292 +17806,6 @@
   }
   var singleton = new RefMapImpl;
   var refMap = singleton;
-  // src/extension/bridge/alarms.ts
-  var BRIDGE_HEARTBEAT_ALARM = "bridge-heartbeat";
-  var BRIDGE_RECOVER_ALARM = "bridge-recover";
-  function installBridgeAlarms({ alarms, bridge }) {
-    alarms.create(BRIDGE_HEARTBEAT_ALARM, { periodInMinutes: 1 });
-    const onAlarmFired = (alarm) => {
-      if (alarm.name === BRIDGE_HEARTBEAT_ALARM && bridge.getStatus() === "connected") {
-        bridge.sendHeartbeatTick?.();
-      } else if (alarm.name === BRIDGE_RECOVER_ALARM && bridge.getStatus() !== "connected") {
-        bridge.connect();
-      }
-    };
-    alarms.onAlarm.addListener(onAlarmFired);
-    return () => {
-      alarms.onAlarm.removeListener(onAlarmFired);
-    };
-  }
-  function makeRecoverAlarmTrigger(alarms, delayInMinutes = 0.5) {
-    return () => {
-      alarms.create(BRIDGE_RECOVER_ALARM, { delayInMinutes });
-    };
-  }
-  // src/extension/bridge/native-port.ts
-  function isDispatchMessageShape(raw) {
-    if (typeof raw !== "object" || raw === null) {
-      return false;
-    }
-    const obj = raw;
-    if (typeof obj.name !== "string") {
-      return false;
-    }
-    if (!("userInfo" in obj)) {
-      return false;
-    }
-    if ("v" in obj && "kind" in obj) {
-      return false;
-    }
-    return true;
-  }
-
-  class NativePort {
-    hostName;
-    connectNative;
-    onParseError;
-    port;
-    state = "idle";
-    messageHandlers = new Set;
-    disconnectHandlers = new Set;
-    handleRawMessage = (raw) => {
-      try {
-        const payload = isDispatchMessageShape(raw) ? raw.userInfo : raw;
-        const env = parseEnvelope(payload);
-        for (const handler of this.messageHandlers) {
-          handler(env);
-        }
-      } catch (err) {
-        if (err instanceof EnvelopeParseError) {
-          this.onParseError?.(err);
-          return;
-        }
-        throw err;
-      }
-    };
-    handleRawDisconnect = () => {
-      this.state = "disconnected";
-      for (const handler of this.disconnectHandlers) {
-        handler();
-      }
-    };
-    constructor(options) {
-      this.hostName = options.hostName;
-      this.connectNative = options.connectNative;
-      this.onParseError = options.onParseError;
-    }
-    getState() {
-      return this.state;
-    }
-    connect() {
-      if (this.state === "connected") {
-        return;
-      }
-      const port = this.connectNative(this.hostName);
-      port.onMessage.addListener(this.handleRawMessage);
-      port.onDisconnect.addListener(this.handleRawDisconnect);
-      this.port = port;
-      this.state = "connected";
-    }
-    postMessage(env) {
-      if (this.state !== "connected" || this.port === undefined) {
-        return;
-      }
-      this.port.postMessage(env);
-    }
-    onMessage(handler) {
-      this.messageHandlers.add(handler);
-      return () => this.messageHandlers.delete(handler);
-    }
-    onDisconnect(handler) {
-      this.disconnectHandlers.add(handler);
-      return () => this.disconnectHandlers.delete(handler);
-    }
-    disconnect() {
-      if (this.port === undefined) {
-        this.state = "disconnected";
-        return;
-      }
-      const port = this.port;
-      port.onMessage.removeListener(this.handleRawMessage);
-      port.onDisconnect.removeListener(this.handleRawDisconnect);
-      try {
-        port.disconnect();
-      } finally {
-        this.port = undefined;
-        this.state = "disconnected";
-        for (const handler of this.disconnectHandlers) {
-          handler();
-        }
-      }
-    }
-  }
-  // src/extension/bridge/reconnect.ts
-  class ReconnectingBridge {
-    opts;
-    port;
-    status = "idle";
-    attempt = 0;
-    startedAt;
-    reconnectTimer;
-    stopped = false;
-    statusListeners = new Set;
-    messageListeners = new Set;
-    constructor(options) {
-      this.opts = {
-        hostName: options.hostName,
-        connectNative: options.connectNative,
-        reconnectBackoffMs: options.reconnectBackoffMs,
-        extensionVersion: options.extensionVersion,
-        userAgent: options.userAgent,
-        now: options.now ?? (() => Date.now()),
-        onParseError: options.onParseError,
-        onLongBackoffNeeded: options.onLongBackoffNeeded
-      };
-    }
-    getStatus() {
-      return this.status;
-    }
-    onStatus(listener) {
-      this.statusListeners.add(listener);
-      return () => this.statusListeners.delete(listener);
-    }
-    onMessage(listener) {
-      this.messageListeners.add(listener);
-      return () => this.messageListeners.delete(listener);
-    }
-    connect() {
-      if (this.stopped) {
-        return;
-      }
-      this.clearReconnectTimer();
-      if (this.status === "connecting" || this.status === "connected") {
-        return;
-      }
-      this.attempt = 0;
-      this.attemptConnect();
-    }
-    stop() {
-      this.stopped = true;
-      this.clearReconnectTimer();
-      if (this.port !== undefined) {
-        this.port.disconnect();
-        this.port = undefined;
-      }
-      this.setStatus("disconnected");
-    }
-    postMessage(env) {
-      this.port?.postMessage(env);
-    }
-    attemptConnect() {
-      this.clearReconnectTimer();
-      this.setStatus("connecting");
-      const port = new NativePort({
-        hostName: this.opts.hostName,
-        connectNative: this.opts.connectNative,
-        onParseError: this.opts.onParseError
-      });
-      this.port = port;
-      port.onMessage((env) => {
-        if (this.port !== port) {
-          return;
-        }
-        for (const listener of this.messageListeners) {
-          listener(env);
-        }
-      });
-      port.onDisconnect(() => {
-        this.handleDisconnect(port);
-      });
-      try {
-        port.connect();
-      } catch {
-        this.setStatus("error");
-        this.scheduleReconnect();
-        return;
-      }
-      this.startedAt = this.opts.now();
-      this.setStatus("connected");
-      this.sendHello();
-    }
-    handleDisconnect(disconnectedPort) {
-      if (this.port !== undefined && this.port !== disconnectedPort) {
-        return;
-      }
-      this.port = undefined;
-      if (this.stopped) {
-        return;
-      }
-      this.setStatus("disconnected");
-      this.scheduleReconnect();
-    }
-    static LONG_BACKOFF_THRESHOLD = 3;
-    scheduleReconnect() {
-      if (this.stopped) {
-        return;
-      }
-      this.clearReconnectTimer();
-      const currentAttempt = this.attempt;
-      this.attempt += 1;
-      if (currentAttempt >= ReconnectingBridge.LONG_BACKOFF_THRESHOLD) {
-        this.opts.onLongBackoffNeeded?.();
-        return;
-      }
-      const delay = this.nextBackoffMs(currentAttempt);
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = undefined;
-        this.attemptConnect();
-      }, delay);
-    }
-    nextBackoffMs(attempt) {
-      const schedule = this.opts.reconnectBackoffMs;
-      if (schedule.length === 0) {
-        return 0;
-      }
-      const idx = Math.min(attempt, schedule.length - 1);
-      return schedule[idx] ?? 0;
-    }
-    clearReconnectTimer() {
-      if (this.reconnectTimer !== undefined) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = undefined;
-      }
-    }
-    sendHello() {
-      const hello = {
-        v: PROTOCOL_VERSION,
-        id: newId(),
-        kind: "hello",
-        extensionVersion: this.opts.extensionVersion,
-        userAgent: this.opts.userAgent
-      };
-      this.port?.postMessage(hello);
-    }
-    sendHeartbeatTick() {
-      if (this.status !== "connected" || this.stopped) {
-        return;
-      }
-      const startedAt = this.startedAt ?? this.opts.now();
-      const uptimeMs = Math.max(0, this.opts.now() - startedAt);
-      const heartbeat = {
-        v: PROTOCOL_VERSION,
-        id: newId(),
-        kind: "heartbeat",
-        uptimeMs
-      };
-      this.port?.postMessage(heartbeat);
-      this.attempt = 0;
-    }
-    setStatus(status) {
-      if (this.status === status) {
-        return;
-      }
-      this.status = status;
-      for (const listener of this.statusListeners) {
-        listener(status);
-      }
-    }
-  }
   // src/extension/shims/dispatch.ts
   function isCapturedPayload(value) {
     if (typeof value !== "object" || value === null) {
@@ -17855,39 +17890,74 @@
     consoleByTab = new Map;
     networkByTab = new Map;
     capacities;
-    constructor(capacities = DEFAULT_CAPACITIES) {
+    onMutate;
+    constructor(opts = DEFAULT_CAPACITIES) {
       this.capacities = {
-        console: clampCap(capacities.console, DEFAULT_CAPACITIES.console),
-        network: clampCap(capacities.network, DEFAULT_CAPACITIES.network)
+        console: clampCap(opts.console, DEFAULT_CAPACITIES.console),
+        network: clampCap(opts.network, DEFAULT_CAPACITIES.network)
       };
+      this.onMutate = opts.onMutate;
+    }
+    wireOnMutate(cb) {
+      this.onMutate = cb;
     }
     push(tabId, payload) {
       if (!Number.isInteger(tabId) || tabId < 0) {
         return;
       }
-      if (payload.channel === "console") {
-        const entry = payload.entry;
-        if (!isConsoleEntry(entry)) {
-          return;
-        }
-        pushBounded(this.consoleByTab, tabId, entry, this.capacities.console);
-      } else if (payload.channel === "network") {
-        const entry = payload.entry;
-        if (!isNetworkEntry(entry)) {
-          return;
-        }
-        pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
+      if (!this.pushIntoBuffer(tabId, payload)) {
+        return;
       }
+      this.onMutate?.();
+    }
+    pushIntoBuffer(tabId, payload) {
+      if (payload.channel === "console") {
+        const entry2 = payload.entry;
+        if (!isConsoleEntry(entry2)) {
+          return false;
+        }
+        pushBounded(this.consoleByTab, tabId, entry2, this.capacities.console);
+        return true;
+      }
+      const entry = payload.entry;
+      if (!isNetworkEntry(entry)) {
+        return false;
+      }
+      pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
+      return true;
     }
     drainConsole(tabId, options = {}) {
-      return drainBuffer(this.consoleByTab, tabId, options);
+      const result = drainBuffer(this.consoleByTab, tabId, options);
+      if (options.clear === true && result.length > 0) {
+        this.onMutate?.();
+      }
+      return result;
     }
     drainNetwork(tabId, options = {}) {
-      return drainBuffer(this.networkByTab, tabId, options);
+      const result = drainBuffer(this.networkByTab, tabId, options);
+      if (options.clear === true && result.length > 0) {
+        this.onMutate?.();
+      }
+      return result;
     }
     dropTab(tabId) {
+      const had = this.consoleByTab.has(tabId) || this.networkByTab.has(tabId);
       this.consoleByTab.delete(tabId);
       this.networkByTab.delete(tabId);
+      if (had) {
+        this.onMutate?.();
+      }
+    }
+    snapshot() {
+      const consoleSnap = {};
+      for (const [tabId, entries] of this.consoleByTab) {
+        consoleSnap[tabId] = [...entries];
+      }
+      const networkSnap = {};
+      for (const [tabId, entries] of this.networkByTab) {
+        networkSnap[tabId] = [...entries];
+      }
+      return { console: consoleSnap, network: networkSnap };
     }
     sizes(tabId) {
       return {
@@ -18889,6 +18959,163 @@
     }
   }
 
+  // src/extension/background/storage.ts
+  var STORAGE_KEY_REFMAP = "csc:refmap:v1";
+  var STORAGE_KEY_BUFFERS = "csc:buffers:v1";
+  function isQuotaExceeded(err) {
+    if (!(err instanceof Error)) {
+      return false;
+    }
+    return err.message.includes("QUOTA_BYTES") || err.message.includes("QuotaExceeded");
+  }
+  function makeBackgroundStorage(local) {
+    return {
+      async get(key, schema) {
+        try {
+          const result = await local.get(key);
+          return schema(result[key]);
+        } catch {
+          return;
+        }
+      },
+      async set(key, value) {
+        try {
+          await local.set({ [key]: value });
+        } catch (err) {
+          if (!isQuotaExceeded(err)) {
+            return;
+          }
+          const pruned = prune({ payload: value });
+          try {
+            await local.set({ [key]: pruned });
+          } catch {}
+        }
+      },
+      async remove(key) {
+        try {
+          await local.remove(key);
+        } catch {}
+      }
+    };
+  }
+  var DEFAULT_MAX_BYTES = 4000000;
+  function prune(opts) {
+    const { payload, maxBytes = DEFAULT_MAX_BYTES } = opts;
+    if (!isPrunablePayload(payload)) {
+      return payload;
+    }
+    const byTab = shallowCopyByTab(payload.byTab ?? {});
+    const copy = { ...payload, byTab };
+    while (JSON.stringify(copy).length > maxBytes) {
+      const oldestTabId = findOldestTabId(byTab);
+      if (oldestTabId === undefined) {
+        break;
+      }
+      byTab[oldestTabId].shift();
+      if (byTab[oldestTabId].length === 0) {
+        delete byTab[oldestTabId];
+      }
+    }
+    return copy;
+  }
+  function shallowCopyByTab(source) {
+    const copy = {};
+    for (const [tabId, entries] of Object.entries(source)) {
+      copy[tabId] = [...entries];
+    }
+    return copy;
+  }
+  function findOldestTabId(byTab) {
+    let oldestTabId;
+    let oldestTime = Infinity;
+    for (const [tabId, entries] of Object.entries(byTab)) {
+      if (entries.length === 0) {
+        continue;
+      }
+      const entry = entries[0];
+      const t = entry.t ?? entry.capturedAt ?? 0;
+      const currentOldestLen = oldestTabId === undefined ? 0 : byTab[oldestTabId]?.length ?? 0;
+      if (t < oldestTime || t === oldestTime && currentOldestLen < entries.length) {
+        oldestTime = t;
+        oldestTabId = tabId;
+      }
+    }
+    return oldestTabId;
+  }
+  function isPrunablePayload(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const byTab = value.byTab;
+    return byTab !== undefined && typeof byTab === "object" && byTab !== null;
+  }
+  var DEFAULT_DEBOUNCE_MS = 1500;
+
+  class DebouncedFlusher {
+    key;
+    getValue;
+    debounceMs;
+    storage;
+    timerId;
+    writeChain = Promise.resolve();
+    pendingWrite = false;
+    writing = false;
+    constructor(key, getValue, opts = {}) {
+      this.key = key;
+      this.getValue = getValue;
+      this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+      this.storage = opts.storage;
+    }
+    schedule() {
+      if (this.storage === undefined) {
+        return;
+      }
+      if (this.writing) {
+        this.pendingWrite = true;
+        return;
+      }
+      this.armTimer();
+    }
+    commitNow() {
+      if (this.storage === undefined) {
+        return Promise.resolve();
+      }
+      this.cancelTimer();
+      this.pendingWrite = false;
+      this.writeChain = this.writeChain.then(() => this.doWrite());
+      return this.writeChain;
+    }
+    armTimer() {
+      this.cancelTimer();
+      this.timerId = setTimeout(() => {
+        this.timerId = undefined;
+        this.writeChain = this.writeChain.then(() => this.doWrite());
+      }, this.debounceMs);
+    }
+    cancelTimer() {
+      if (this.timerId !== undefined) {
+        clearTimeout(this.timerId);
+        this.timerId = undefined;
+      }
+    }
+    async doWrite() {
+      if (this.storage === undefined) {
+        return;
+      }
+      this.writing = true;
+      const snapshot = this.getValue();
+      try {
+        await this.storage.set(this.key, snapshot);
+      } finally {
+        this.writing = false;
+        if (this.pendingWrite) {
+          this.pendingWrite = false;
+          this.writeChain = this.writeChain.then(() => this.doWrite());
+        }
+      }
+    }
+  }
+
   // src/extension/background/index.ts
   function resolveBrowserApi() {
     const root = globalThis;
@@ -18899,10 +19126,25 @@
     return candidate;
   }
   var config2 = loadConfig();
+  var storageLocalHost = globalThis;
+  var storageCandidate = storageLocalHost.browser?.storage?.local ?? storageLocalHost.chrome?.storage?.local;
+  var backgroundStorage = storageCandidate === undefined ? undefined : makeBackgroundStorage(storageCandidate);
   var buffers = new BufferStore({
     console: config2.maxConsoleBufferPerTab,
     network: config2.maxNetworkBufferPerTab
   });
+  var bufferFlusher = backgroundStorage === undefined ? undefined : new DebouncedFlusher(STORAGE_KEY_BUFFERS, () => ({ ...buffers.snapshot(), savedAt: Date.now() }), { storage: backgroundStorage });
+  if (bufferFlusher !== undefined) {
+    buffers.wireOnMutate(() => {
+      bufferFlusher.schedule();
+    });
+  }
+  var refMapFlusher = backgroundStorage === undefined ? undefined : new DebouncedFlusher(STORAGE_KEY_REFMAP, () => refMap.snapshot(), { storage: backgroundStorage });
+  if (refMapFlusher !== undefined) {
+    refMap.wireOnMutate(() => {
+      refMapFlusher.schedule();
+    });
+  }
   var drainSource = {
     drainConsole: buffers.drainConsole.bind(buffers),
     drainNetwork: buffers.drainNetwork.bind(buffers)
@@ -18916,7 +19158,7 @@
   }
   var alarmsCandidate = globalThis.browser?.alarms ?? globalThis.chrome?.alarms;
   var bridge = setupBridge({
-    onLongBackoffNeeded: alarmsCandidate !== undefined ? makeRecoverAlarmTrigger(alarmsCandidate) : undefined
+    onLongBackoffNeeded: alarmsCandidate === undefined ? undefined : makeRecoverAlarmTrigger(alarmsCandidate)
   });
   bridge.onMessage((env) => {
     dispatch(env, (response) => {

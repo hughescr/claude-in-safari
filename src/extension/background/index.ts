@@ -43,11 +43,7 @@ import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './bu
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
 import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
-import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, type StorageLocalLike } from './storage';
-
-// DEFERRED (T12 — refMap): refMap is recreated fresh on every bg-page load.
-// Ref IDs allocated in a previous load are lost; the host would need to
-// re-query them. Migrate to Storage API for T12 commit 9.
+import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
 
 // ─────────────────────────── browser API resolution ──────────────────────────
 
@@ -123,6 +119,26 @@ const bufferFlusher = backgroundStorage === undefined
 if(bufferFlusher !== undefined) {
     buffers.wireOnMutate(() => {
         bufferFlusher.schedule();
+    });
+}
+
+/**
+ * Debounced flusher that writes the refMap snapshot to storage when the
+ * refMap is mutated (allocation, clearTab). Only created when storage is
+ * available. `allocateAt` (used only by the hydrator) does NOT trigger
+ * onMutate, so hydration doesn't re-flush data just read from storage.
+ */
+const refMapFlusher = backgroundStorage === undefined
+    ? undefined
+    : new DebouncedFlusher(
+        STORAGE_KEY_REFMAP,
+        () => refMap.snapshot(),
+        { storage: backgroundStorage }
+    );
+
+if(refMapFlusher !== undefined) {
+    refMap.wireOnMutate(() => {
+        refMapFlusher.schedule();
     });
 }
 
