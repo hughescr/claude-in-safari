@@ -61,17 +61,27 @@ export async function captureTabScreenshot(
     browser: CaptureBrowserApi,
     tabId: number
 ): Promise<ScreenshotResult> {
+    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
+    console.log('[SCREENSHOT-TRACE]', Date.now(), 'captureTabScreenshot.enter', { tabId });
     let windowId: number | undefined;
     try {
+        // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
+        console.log('[SCREENSHOT-TRACE]', Date.now(), 'captureTabScreenshot.before-tabs.get', { tabId });
         const tab = await browser.tabs.get(tabId);
         windowId = tab.windowId;
+        // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
+        console.log('[SCREENSHOT-TRACE]', Date.now(), 'captureTabScreenshot.after-tabs.get', { tabId, windowId });
     } catch (err) {
         if(err instanceof Error && /no tab with id/i.test(err.message)) {
             throw new TabNotFoundError(`screenshot: tab ${tabId.toString()} not found`, { tabId });
         }
         throw err;
     }
+    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
+    console.log('[SCREENSHOT-TRACE]', Date.now(), 'captureTabScreenshot.before-captureVisibleTab', { tabId, windowId });
     const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+    // eslint-disable-next-line no-console -- temporary screenshot-hang diagnostic
+    console.log('[SCREENSHOT-TRACE]', Date.now(), 'captureTabScreenshot.after-captureVisibleTab', { tabId, dataUrlLen: dataUrl.length });
     return {
         imageId: allocateImageId(),
         format:  'png',
