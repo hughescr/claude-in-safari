@@ -75,12 +75,24 @@ interface ScopedRefEntry {
 }
 
 /**
+ * Per-MCP scope snapshot for one tab.
+ */
+type SnapshotScopeMap = Record<string /* mcpUuid */, { entries: [string, ScopedRefEntry][], nextSeq: number }>;
+
+/**
  * Serializable refMap snapshot shape. Used by the storage flusher and hydrator.
  *
- * Layout: byTab → byMcp → entries[]
+ * Layout: byTab → ordered array of [tabId, byMcp] pairs → entries[]
+ *
+ * `byTab` is an **array of [tabId, scopes] pairs** (not a plain object) so
+ * that JSON serialization preserves insertion order. Safari tab IDs are
+ * positive integers; plain-object keys with integer-like names are iterated
+ * in ascending numeric order by the JS spec, which would break FIFO pruning.
+ * An array has no such reordering — `JSON.stringify` / `JSON.parse` preserve
+ * element order exactly.
  */
 export interface RefMapSnapshot {
-    byTab:   Record<number, Record<string /* mcpUuid */, { entries: [string, ScopedRefEntry][], nextSeq: number }>>
+    byTab:   [number, SnapshotScopeMap][]
     savedAt: number
 }
 
@@ -377,9 +389,14 @@ class RefMapImpl implements ExtendedRefMap {
     }
 
     public snapshot(): RefMapSnapshot {
-        const byTab: RefMapSnapshot['byTab'] = {};
+        // Produce an array of [tabId, scopes] pairs to preserve insertion order
+        // through the JSON round-trip. Plain objects with integer-like string
+        // keys are iterated in ascending numeric order by the JS spec, so a
+        // Record<number, …> would destroy FIFO insertion order. An array has no
+        // such reordering: element order is preserved by JSON.stringify/parse.
+        const byTab: RefMapSnapshot['byTab'] = [];
         for(const [tabId, byMcp] of this.byTab) {
-            const byMcpSnap: Record<string, { entries: [string, ScopedRefEntry][], nextSeq: number }> = {};
+            const byMcpSnap: SnapshotScopeMap = {};
             for(const [mcpUuid, scope] of byMcp) {
                 byMcpSnap[mcpUuid] = {
                     entries: [...scope.entries].map(([refId, entry]) => [
@@ -389,7 +406,7 @@ class RefMapImpl implements ExtendedRefMap {
                     nextSeq: scope.nextSeq,
                 };
             }
-            byTab[tabId] = byMcpSnap;
+            byTab.push([tabId, byMcpSnap]);
         }
         return { byTab, savedAt: Date.now() };
     }

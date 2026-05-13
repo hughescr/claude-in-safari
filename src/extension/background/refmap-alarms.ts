@@ -49,9 +49,9 @@ export interface RefMapFlusherLike {
 }
 
 export interface InstallRefMapAlarmsOptions {
-    alarms:          RefMapAlarmsLike
-    refMap:          ExtendedRefMap
-    refMapFlusher?:  RefMapFlusherLike
+    alarms:         RefMapAlarmsLike
+    refMap:         ExtendedRefMap
+    refMapFlusher?: RefMapFlusherLike
     /**
      * Optional promise that resolves when the background-page startup
      * hydration is complete. When provided, the TTL-sweep alarm handler
@@ -59,7 +59,7 @@ export interface InstallRefMapAlarmsOptions {
      * entries are not immediately evicted. If absent, the sweep runs
      * immediately (fine for test environments where hydration is synchronous).
      */
-    readyPromise?:   Promise<void>
+    readyPromise?:  Promise<void>
 }
 
 /**
@@ -102,7 +102,7 @@ export function installRefMapAlarms({ alarms, refMap, refMapFlusher, readyPromis
             void (async () => {
                 try {
                     await readyPromise;
-                } catch(err) {
+                } catch (err) {
                     // Hydrate failed. Log and continue — the sweep is still
                     // useful even on partially-restored state.
                     console.error('[refmap-alarms] hydrate gate rejected; sweeping anyway', err);

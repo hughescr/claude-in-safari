@@ -198,7 +198,7 @@ describe('refMap.snapshot', () => {
 
     it('returns empty byTab when no refs allocated', () => {
         const snap = refMap.snapshot();
-        expect(Object.keys(snap.byTab)).toHaveLength(0);
+        expect(snap.byTab).toHaveLength(0);
         expect(snap.savedAt).toBeGreaterThan(0);
     });
 
@@ -207,10 +207,12 @@ describe('refMap.snapshot', () => {
         const e2 = refMap.allocate(1, MCP_A, '#link');
         const e3 = refMap.allocate(2, MCP_B, '#img');
         const snap = refMap.snapshot();
-        expect(Object.keys(snap.byTab)).toHaveLength(2);
+        // byTab is an array of [tabId, scopes] pairs.
+        expect(snap.byTab).toHaveLength(2);
 
-        const tab1 = snap.byTab[1];
-        expect(tab1).toBeDefined();
+        const tab1Entry = snap.byTab.find(([id]) => id === 1);
+        expect(tab1Entry).toBeDefined();
+        const tab1 = tab1Entry![1];
         const scopeA = tab1[MCP_A];
         expect(scopeA).toBeDefined();
         expect(scopeA.entries).toHaveLength(2);
@@ -218,8 +220,9 @@ describe('refMap.snapshot', () => {
         expect(refIds).toContain(e1.refId);
         expect(refIds).toContain(e2.refId);
 
-        const tab2 = snap.byTab[2];
-        expect(tab2).toBeDefined();
+        const tab2Entry = snap.byTab.find(([id]) => id === 2);
+        expect(tab2Entry).toBeDefined();
+        const tab2 = tab2Entry![1];
         const scopeB = tab2[MCP_B];
         expect(scopeB).toBeDefined();
         expect(scopeB.entries).toHaveLength(1);
@@ -230,7 +233,8 @@ describe('refMap.snapshot', () => {
         refMap.allocate(1, MCP_A, '#x');
         const snap = refMap.snapshot();
         // Push a fake entry into the snapshot's entries array.
-        snap.byTab[1]?.[MCP_A]?.entries.push([
+        const tab1Entry = snap.byTab.find(([id]) => id === 1);
+        tab1Entry?.[1][MCP_A]?.entries.push([
             'ref_fake',
             { refId: 'ref_fake', selector: '#fake', allocatedAt: 0 },
         ]);
@@ -242,7 +246,8 @@ describe('refMap.snapshot', () => {
         const t = 12_345;
         refMap.allocateAt(1, MCP_A, 'ref_7', '#form', t);
         const snap = refMap.snapshot();
-        const scopeA = snap.byTab[1]?.[MCP_A];
+        const tab1Entry = snap.byTab.find(([id]) => id === 1);
+        const scopeA = tab1Entry?.[1][MCP_A];
         expect(scopeA).toBeDefined();
         const pair = scopeA?.entries.find(([id]) => id === 'ref_7');
         expect(pair).toBeDefined();
@@ -255,6 +260,19 @@ describe('refMap.snapshot', () => {
         refMap.allocate(1, MCP_A, '#b');
         const snap = refMap.snapshot();
         // After two allocations nextSeq should be 3.
-        expect(snap.byTab[1]?.[MCP_A]?.nextSeq).toBe(3);
+        const tab1Entry = snap.byTab.find(([id]) => id === 1);
+        expect(tab1Entry?.[1][MCP_A]?.nextSeq).toBe(3);
+    });
+
+    it('snapshot preserves insertion order for tabs with non-numeric order', () => {
+        // Insert tabs in non-numeric order: 5 first, then 1, then 10.
+        // The snapshot byTab array must reflect this insertion order, not
+        // numeric order (which would be 1, 5, 10).
+        refMap.allocate(5, MCP_A, '#tab5');
+        refMap.allocate(1, MCP_A, '#tab1');
+        refMap.allocate(10, MCP_A, '#tab10');
+        const snap = refMap.snapshot();
+        const tabIds = snap.byTab.map(([id]) => id);
+        expect(tabIds).toEqual([5, 1, 10]);
     });
 });

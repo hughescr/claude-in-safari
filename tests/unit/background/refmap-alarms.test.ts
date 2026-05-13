@@ -10,15 +10,15 @@ function makeRefMapSpy(): ExtendedRefMap & {
 } {
     const sweepExpiredCalls: number[] = [];
     const stub: ExtendedRefMap = {
-        allocate:        () => ({ refId: 'ref_1', selector: 'a', allocatedAt: 0 }),
-        allocateBatch:   () => [],
-        allocateAt:      () => undefined,
-        resolve:         () => undefined,
-        clearTab:        () => undefined,
-        clearScope:      () => undefined,
-        snapshot:        () => ({ byTab: {}, savedAt: 0 }),
-        wireOnMutate:    () => undefined,
-        sweepExpired:    (now: number) => {
+        allocate:      () => ({ refId: 'ref_1', selector: 'a', allocatedAt: 0 }),
+        allocateBatch: () => [],
+        allocateAt:    () => undefined,
+        resolve:       () => undefined,
+        clearTab:      () => undefined,
+        clearScope:    () => undefined,
+        snapshot:      () => ({ byTab: [], savedAt: 0 }),
+        wireOnMutate:  () => undefined,
+        sweepExpired:  (now: number) => {
             sweepExpiredCalls.push(now);
         },
         sweepClosedTabs: () => undefined,

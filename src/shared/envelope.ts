@@ -32,29 +32,29 @@ export const PROTOCOL_VERSION = 2;
 // ─── Type definitions ────────────────────────────────────────────────────────
 
 export interface ToolRequest {
-    v:        typeof PROTOCOL_VERSION
-    id:       string
-    kind:     'tool_request'
-    mcpUuid:  string
-    tool:     string
-    params:   unknown
+    v:       typeof PROTOCOL_VERSION
+    id:      string
+    kind:    'tool_request'
+    mcpUuid: string
+    tool:    string
+    params:  unknown
 }
 
 export interface ToolResponseOk {
-    v:        typeof PROTOCOL_VERSION
-    id:       string
-    kind:     'tool_response'
-    mcpUuid:  string
-    ok:       true
-    result:   unknown
+    v:       typeof PROTOCOL_VERSION
+    id:      string
+    kind:    'tool_response'
+    mcpUuid: string
+    ok:      true
+    result:  unknown
 }
 
 export interface ToolResponseErr {
-    v:        typeof PROTOCOL_VERSION
-    id:       string
-    kind:     'tool_response'
-    mcpUuid:  string
-    ok:       false
+    v:       typeof PROTOCOL_VERSION
+    id:      string
+    kind:    'tool_response'
+    mcpUuid: string
+    ok:      false
     error: {
         code:    (typeof ErrorCode)[keyof typeof ErrorCode]
         message: string
@@ -111,30 +111,30 @@ const zodErrorCode = z.enum(
 );
 
 export const zodToolRequest = z.object({
-    v:        zodVersion,
-    id:       zodId,
-    kind:     z.literal('tool_request'),
-    mcpUuid:  zodMcpUuid,
-    tool:     z.string().min(1),
-    params:   z.unknown(),
+    v:       zodVersion,
+    id:      zodId,
+    kind:    z.literal('tool_request'),
+    mcpUuid: zodMcpUuid,
+    tool:    z.string().min(1),
+    params:  z.unknown(),
 });
 
 export const zodToolResponseOk = z.object({
-    v:        zodVersion,
-    id:       zodId,
-    kind:     z.literal('tool_response'),
-    mcpUuid:  zodMcpUuid,
-    ok:       z.literal(true),
-    result:   z.unknown(),
+    v:       zodVersion,
+    id:      zodId,
+    kind:    z.literal('tool_response'),
+    mcpUuid: zodMcpUuid,
+    ok:      z.literal(true),
+    result:  z.unknown(),
 });
 
 export const zodToolResponseErr = z.object({
-    v:        zodVersion,
-    id:       zodId,
-    kind:     z.literal('tool_response'),
-    mcpUuid:  zodMcpUuid,
-    ok:       z.literal(false),
-    error: z.object({
+    v:       zodVersion,
+    id:      zodId,
+    kind:    z.literal('tool_response'),
+    mcpUuid: zodMcpUuid,
+    ok:      z.literal(false),
+    error:   z.object({
         code:    zodErrorCode,
         message: z.string(),
         data:    z.unknown().optional(),

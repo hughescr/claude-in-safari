@@ -6,8 +6,9 @@
  * entries without crashing, and that hydration does NOT trigger onMutate on
  * either store.
  *
- * The refMap v2 snapshot format nests entries under (tabId, mcpUuid):
- *   byTab: { '1': { 'mcp-a': { entries: [...], nextSeq: N } } }
+ * The refMap v2 snapshot format nests entries under (tabId, mcpUuid) via an
+ * ordered array of pairs (not a plain object — see ref-map.ts):
+ *   byTab: [[1, { 'mcp-a': { entries: [...], nextSeq: N } }]]
  * The ref-entry timestamp field is `allocatedAt` (renamed from `t` in v1).
  */
 
@@ -37,16 +38,16 @@ describe('hydrateBackgroundState — refMap', () => {
 
     it('restores ref entries from storage and resolves them', async () => {
         const snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [
                             ['ref_3', { refId: 'ref_3', selector: '#btn', allocatedAt: 1000 }],
                         ],
                         nextSeq: 4,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -62,16 +63,16 @@ describe('hydrateBackgroundState — refMap', () => {
 
     it('reseeds nextSeq so allocate() does not collide with restored ids', async () => {
         const snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [
                             ['ref_5', { refId: 'ref_5', selector: '#x', allocatedAt: 1 }],
                         ],
                         nextSeq: 6,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -86,20 +87,20 @@ describe('hydrateBackgroundState — refMap', () => {
 
     it('restores entries for multiple tabs and multiple MCP scopes', async () => {
         const snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-                '2': {
+                }],
+                [2, {
                     [MCP_B]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#b', allocatedAt: 2 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -115,14 +116,14 @@ describe('hydrateBackgroundState — refMap', () => {
 
     it('does NOT fire onMutate during hydration', async () => {
         const snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -140,8 +141,8 @@ describe('hydrateBackgroundState — refMap', () => {
 
     it('skips malformed ref entries and continues with valid ones', async () => {
         const snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [
                             // valid
@@ -155,8 +156,8 @@ describe('hydrateBackgroundState — refMap', () => {
                         ],
                         nextSeq: 5,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -190,16 +191,16 @@ describe('hydrateBackgroundState — refMap', () => {
     });
 
     it('skips entries with non-numeric tabId and does not throw', async () => {
-        // Use a key that parses as NaN when Number() is called on it.
+        // Use a tabId that parses as NaN when Number() is called on it.
         const snap = {
-            byTab: {
-                invalid: {
+            byTab: [
+                ['invalid', {
                     [MCP_A]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -213,20 +214,20 @@ describe('hydrateBackgroundState — refMap', () => {
 
     it('calls sweepClosedTabs when host.tabs is provided', async () => {
         const snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-                '99': {
+                }],
+                [99, {
                     [MCP_A]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#y', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
@@ -243,8 +244,8 @@ describe('hydrateBackgroundState — refMap', () => {
             storage,
             refMap,
             buffers: makeStore(),
-            host: { tabs: fakeTabsQuery },
-            now: () => 0,
+            host:    { tabs: fakeTabsQuery },
+            now:     () => 0,
         });
 
         expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#x');
@@ -254,20 +255,20 @@ describe('hydrateBackgroundState — refMap', () => {
     it('removes the legacy v1 ref-map key and leaves the v2 key untouched', async () => {
         // Pre-populate both keys in storage. Hydrate should remove v1 and leave v2 intact.
         const v2Snap = {
-            byTab: {
-                '1': {
+            byTab: [
+                [1, {
                     [MCP_A]: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         // v1 shape is irrelevant for this test — we just need it present so we can assert deletion.
         const v1Junk = { byTab: { '1': [{ refId: 'ref_1', selector: '#old', t: 1 }] }, savedAt: 1 };
         const local = createMockStorageLocal({
-            [STORAGE_KEY_REFMAP]: v2Snap,
+            [STORAGE_KEY_REFMAP]:    v2Snap,
             [STORAGE_KEY_REFMAP_V1]: v1Junk,
         });
         const storage = makeBackgroundStorage(local);
@@ -284,6 +285,29 @@ describe('hydrateBackgroundState — refMap', () => {
         // v2 key must still be present (we didn't remove it).
         const v2After = await local.get(STORAGE_KEY_REFMAP);
         expect(v2After[STORAGE_KEY_REFMAP]).toBeDefined();
+    });
+
+    it('rejects plain-object byTab (old format) without crashing', async () => {
+        // A snapshot with byTab as a plain Record object (the pre-Phase-3 format)
+        // must be silently rejected — parseRefMapSnapshot expects an array.
+        const oldFormatSnap = {
+            byTab: {
+                '1': {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                },
+            },
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: oldFormatSnap });
+        const storage = makeBackgroundStorage(local);
+
+        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
+
+        // Nothing should be hydrated since the format is invalid.
+        expect(refMap.size(1)).toBe(0);
     });
 });
 
@@ -435,14 +459,14 @@ describe('hydrateBackgroundState — combined', () => {
 
     it('hydrates both refMap and buffers in a single call', async () => {
         const refMapSnap = {
-            byTab: {
-                '3': {
+            byTab: [
+                [3, {
                     [MCP_A]: {
                         entries: [['ref_2', { refId: 'ref_2', selector: '#nav', allocatedAt: 50 }]],
                         nextSeq: 3,
                     },
-                },
-            },
+                }],
+            ],
             savedAt: Date.now(),
         };
         const bufferSnap = {

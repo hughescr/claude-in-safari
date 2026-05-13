@@ -1,4 +1,5 @@
 {
+  "_note": "Lifecycle fixture: hello envelopes are Swift-originated push messages, not responses to a tool_request. Each example carries request:null because there is no client-sent request to pair with. The Swift fixture validator (bun run validate:swift-fixtures) validates these; the TS contract runner skips files prefixed with '_'.",
   "tool": "_hello_directed",
   "examples": [
     {

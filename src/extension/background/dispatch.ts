@@ -213,7 +213,7 @@ export interface GreetedSet {
 }
 
 export interface DispatchOptions {
-    registry?:    ToolRegistry
+    registry?:         ToolRegistry
     /**
      * If provided, `dispatch` will call `sendHello(hello)` the first time it
      * sees a `tool_request` with a new `mcpUuid`, then mark the UUID as greeted
@@ -223,8 +223,8 @@ export interface DispatchOptions {
      * Both `sendHello` and `greetedSet` must be provided together; either alone
      * is a no-op.
      */
-    sendHello?:   SendHelloFn
-    greetedSet?:  GreetedSet
+    sendHello?:        SendHelloFn
+    greetedSet?:       GreetedSet
     /**
      * Extension version and userAgent for the directed hello payload.
      * Defaults to `'0.0.0'` / `'unknown'` when not provided.
@@ -283,8 +283,8 @@ export async function dispatch(
  */
 function maybeGreet(req: ToolRequest, options: DispatchOptions): void {
     const { sendHello, greetedSet } = options;
-    if(sendHello === undefined || greetedSet === undefined) return;
-    if(greetedSet.has(req.mcpUuid)) return;
+    if(sendHello === undefined || greetedSet === undefined) { return; }
+    if(greetedSet.has(req.mcpUuid)) { return; }
 
     const hello: Hello = {
         v:                PROTOCOL_VERSION,
@@ -331,12 +331,12 @@ async function handleToolRequest(
 function buildErrorResponse(id: string, mcpUuid: string, err: unknown): ToolResponseErr {
     const wrapped = wrapError(err);
     return {
-        v:       PROTOCOL_VERSION,
+        v:     PROTOCOL_VERSION,
         id,
-        kind:    'tool_response',
+        kind:  'tool_response',
         mcpUuid,
-        ok:      false,
-        error:   wrapped.toJSON(),
+        ok:    false,
+        error: wrapped.toJSON(),
     };
 }
 

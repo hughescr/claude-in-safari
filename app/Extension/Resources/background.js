@@ -17923,7 +17923,7 @@
       }
     }
     snapshot() {
-      const byTab = {};
+      const byTab = [];
       for (const [tabId, byMcp] of this.byTab) {
         const byMcpSnap = {};
         for (const [mcpUuid, scope] of byMcp) {
@@ -17935,7 +17935,7 @@
             nextSeq: scope.nextSeq
           };
         }
-        byTab[tabId] = byMcpSnap;
+        byTab.push([tabId, byMcpSnap]);
       }
       return { byTab, savedAt: Date.now() };
     }
@@ -19086,10 +19086,12 @@
   }
   function maybeGreet(req, options) {
     const { sendHello, greetedSet } = options;
-    if (sendHello === undefined || greetedSet === undefined)
+    if (sendHello === undefined || greetedSet === undefined) {
       return;
-    if (greetedSet.has(req.mcpUuid))
+    }
+    if (greetedSet.has(req.mcpUuid)) {
       return;
+    }
     const hello = {
       v: PROTOCOL_VERSION,
       id: newId(),
@@ -19215,6 +19217,9 @@
     if (typeof obj.byTab !== "object" || obj.byTab === null) {
       return false;
     }
+    if (Array.isArray(obj.byTab)) {
+      return false;
+    }
     return Object.values(obj.byTab).every((v) => Array.isArray(v));
   }
   function isNestedPrunablePayload(value) {
@@ -19222,10 +19227,10 @@
       return false;
     }
     const obj = value;
-    if (typeof obj.byTab !== "object" || obj.byTab === null) {
+    if (!Array.isArray(obj.byTab)) {
       return false;
     }
-    return Object.values(obj.byTab).every((v) => typeof v === "object" && v !== null && !Array.isArray(v));
+    return obj.byTab.every((pair) => Array.isArray(pair) && pair.length >= 2 && typeof pair[1] === "object" && pair[1] !== null && !Array.isArray(pair[1]));
   }
   function pruneFlatByTab(payload, maxBytes) {
     const byTab = {};
@@ -19266,22 +19271,21 @@
     return oldestTabId;
   }
   function pruneNestedByTab(payload, maxBytes) {
-    const byTab = {};
-    for (const [tabId, byMcp] of Object.entries(payload.byTab)) {
-      byTab[tabId] = { ...byMcp };
-    }
+    const byTab = payload.byTab.map(([tabId, byMcp]) => [tabId, { ...byMcp }]);
     const copy = { ...payload, byTab };
     while (JSON.stringify(copy).length > maxBytes) {
-      const firstTabEntry = Object.entries(byTab)[0];
-      const evictTabId = firstTabEntry?.[0];
-      const firstMcpKey = evictTabId === undefined ? undefined : Object.keys(byTab[evictTabId] ?? {})[0];
-      const evictMcpId = firstMcpKey;
-      if (evictTabId === undefined || evictMcpId === undefined) {
+      const firstPair = byTab[0];
+      if (firstPair === undefined) {
         break;
       }
-      delete byTab[evictTabId]?.[evictMcpId];
-      if (Object.keys(byTab[evictTabId] ?? {}).length === 0) {
-        delete byTab[evictTabId];
+      const evictScopes = firstPair[1];
+      const evictMcpId = Object.keys(evictScopes)[0];
+      if (evictMcpId === undefined) {
+        break;
+      }
+      delete evictScopes[evictMcpId];
+      if (Object.keys(evictScopes).length === 0) {
+        byTab.shift();
       }
     }
     return copy;
@@ -19408,22 +19412,26 @@
       return;
     }
     const snap = raw;
-    if (typeof snap.byTab !== "object" || snap.byTab === null) {
+    if (!Array.isArray(snap.byTab)) {
       return;
     }
-    const rawByTab = snap.byTab;
-    const byTab = {};
-    for (const [rawTabId, rawByMcp] of Object.entries(rawByTab)) {
-      const tabId = Number(rawTabId);
+    const byTab = [];
+    for (const pair of snap.byTab) {
+      if (!Array.isArray(pair) || pair.length < 2) {
+        continue;
+      }
+      const typedPair = pair;
+      const tabId = Number(typedPair[0]);
       if (!Number.isInteger(tabId) || tabId < 0) {
         continue;
       }
+      const rawByMcp = typedPair[1];
       if (typeof rawByMcp !== "object" || rawByMcp === null) {
         continue;
       }
       const byMcp = parseMcpByTab(rawByMcp);
       if (Object.keys(byMcp).length > 0) {
-        byTab[tabId] = byMcp;
+        byTab.push([tabId, byMcp]);
       }
     }
     return { byTab };
@@ -19498,11 +19506,7 @@
     const { storage, refMap: refMap2, buffers, host, refMapFlusher, now = Date.now } = opts;
     const refMapSnap = await storage.get(STORAGE_KEY_REFMAP, parseRefMapSnapshot);
     if (refMapSnap !== undefined) {
-      for (const [rawTabId, byMcp] of Object.entries(refMapSnap.byTab)) {
-        const tabId = Number(rawTabId);
-        if (!Number.isInteger(tabId) || tabId < 0) {
-          continue;
-        }
+      for (const [tabId, byMcp] of refMapSnap.byTab) {
         hydrateTabScopes(refMap2, tabId, byMcp);
       }
     }
@@ -19632,8 +19636,9 @@
         const raw = result[STORAGE_KEY_GREETED_SET];
         if (Array.isArray(raw)) {
           for (const uuid3 of raw) {
-            if (typeof uuid3 === "string")
+            if (typeof uuid3 === "string") {
               mem.add(uuid3);
+            }
           }
         }
       }).catch(() => {});

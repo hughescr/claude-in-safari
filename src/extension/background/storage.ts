@@ -157,10 +157,11 @@ interface FlatPrunablePayload {
 
 /**
  * Per-tab bucket shape for the nested (refMap v2) serialization format.
- * The `byTab` values are `Record<mcpUuid, { entries, nextSeq }>` objects.
+ * `byTab` is an **array of [tabId, scopes] pairs** to preserve insertion order
+ * through the JSON round-trip. See `RefMapSnapshot.byTab` in ref-map.ts.
  */
 interface NestedPrunablePayload {
-    byTab:       Record<string, Record<string, { entries: unknown[], nextSeq: number }>>
+    byTab:       [string | number, Record<string, { entries: unknown[], nextSeq: number }>][]
     [k: string]: unknown
 }
 
@@ -212,7 +213,10 @@ function isFlatPrunablePayload(value: unknown): value is FlatPrunablePayload {
     if(typeof obj.byTab !== 'object' || obj.byTab === null) {
         return false;
     }
-    // Flat shape: every value in byTab is an array.
+    // Flat shape: byTab is a plain object (not an array) whose values are arrays.
+    if(Array.isArray(obj.byTab)) {
+        return false;
+    }
     return Object.values(obj.byTab as Record<string, unknown>).every(v => Array.isArray(v));
 }
 
@@ -221,12 +225,18 @@ function isNestedPrunablePayload(value: unknown): value is NestedPrunablePayload
         return false;
     }
     const obj = value as Record<string, unknown>;
-    if(typeof obj.byTab !== 'object' || obj.byTab === null) {
+    // Nested shape: byTab is an array of [tabId, scopes] pairs where each
+    // second element is a non-null, non-array object (the per-MCP scope map).
+    if(!Array.isArray(obj.byTab)) {
         return false;
     }
-    // Nested shape: every value in byTab is a non-null object (not an array).
-    return Object.values(obj.byTab as Record<string, unknown>).every(
-        v => typeof v === 'object' && v !== null && !Array.isArray(v)
+    return (obj.byTab as unknown[]).every(
+        pair =>
+            Array.isArray(pair)
+            && pair.length >= 2
+            && typeof pair[1] === 'object'
+            && pair[1] !== null
+            && !Array.isArray(pair[1])
     );
 }
 
@@ -276,40 +286,37 @@ function findOldestFlatTabId(byTab: Record<string, PrunableEntry[]>): string | u
 
 function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unknown {
     // Deep-copy the nested structure so we don't mutate the original.
-    const byTab: Record<string, Record<string, { entries: unknown[], nextSeq: number }>> = {};
-    for(const [tabId, byMcp] of Object.entries(payload.byTab)) {
-        byTab[tabId] = { ...byMcp };
-    }
+    // `byTab` is an array of [tabId, scopes] pairs — array order is the
+    // canonical FIFO insertion order, preserved exactly through JSON
+    // round-trips (unlike plain-object keys with integer-like names, which
+    // JS enumerates in ascending numeric order per spec).
+    const byTab: NestedPrunablePayload['byTab'] = payload.byTab.map(
+        ([tabId, byMcp]) => [tabId, { ...byMcp }]
+    );
     const copy: NestedPrunablePayload = { ...payload, byTab };
 
     while(JSON.stringify(copy).length > maxBytes) {
-        // Evict by iteration order (FIFO by Map insertion order).
-        //
-        // JavaScript `Object.entries` iterates string-keyed properties in
-        // insertion order. The first (tabId, mcpId) pair encountered is the
-        // insertion-order-oldest scope — evict it.
+        // Evict by array iteration order — the first element is the
+        // insertion-order-oldest tab. Within that tab, take the first MCP
+        // scope key (per-MCP inner keys are Crockford base32, not integer-like,
+        // so Object.keys preserves insertion order there).
         //
         // Deliberately NOT using allocatedAt timestamps: hydrated entries
         // can have skewed timestamps (e.g. an old persisted entry reloaded
         // after a bg-page restart appears old by clock but is the most-recently
         // inserted). Insertion order is a stable, timestamp-independent FIFO.
-        // Find the insertion-order-oldest (tabId, mcpId) pair by taking the
-        // first key of the first entry. `Object.entries` and `Object.keys` both
-        // iterate in insertion order per the ECMAScript spec for string keys.
-        const firstTabEntry = Object.entries(byTab)[0];
-        const evictTabId: string | undefined = firstTabEntry?.[0];
-        const firstMcpKey = evictTabId === undefined
-            ? undefined
-            : Object.keys(byTab[evictTabId] ?? {})[0];
-        const evictMcpId: string | undefined = firstMcpKey;
-        if(evictTabId === undefined || evictMcpId === undefined) {
+        const firstPair = byTab[0];
+        if(firstPair === undefined) {
             break;
         }
-        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
-        delete byTab[evictTabId]?.[evictMcpId];
-        if(Object.keys(byTab[evictTabId] ?? {}).length === 0) {
-            // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
-            delete byTab[evictTabId];
+        const evictScopes = firstPair[1];
+        const evictMcpId = Object.keys(evictScopes)[0];
+        if(evictMcpId === undefined) {
+            break;
+        }
+        delete evictScopes[evictMcpId];
+        if(Object.keys(evictScopes).length === 0) {
+            byTab.shift();
         }
     }
 

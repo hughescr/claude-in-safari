@@ -276,7 +276,7 @@ const greetedSet: GreetedSet = ((): GreetedSet => {
             const raw = result[STORAGE_KEY_GREETED_SET];
             if(Array.isArray(raw)) {
                 for(const uuid of raw) {
-                    if(typeof uuid === 'string') mem.add(uuid);
+                    if(typeof uuid === 'string') { mem.add(uuid); }
                 }
             }
         }).catch(() => {
@@ -295,7 +295,7 @@ const greetedSet: GreetedSet = ((): GreetedSet => {
             if(storageSession !== undefined) {
                 void storageSession.set({
                     [STORAGE_KEY_GREETED_SET]: [...mem],
-                }).catch(() => {/* best-effort */});
+                }).catch(() => { /* best-effort */ });
             }
         },
     };
@@ -303,7 +303,7 @@ const greetedSet: GreetedSet = ((): GreetedSet => {
 
 // Extension version and userAgent for directed hello payloads.
 const bridgeGlobals = globalThis as {
-    chrome?: { runtime?: { getManifest?: () => { version?: string } } }
+    chrome?:    { runtime?: { getManifest?: () => { version?: string } } }
     navigator?: { userAgent?: string }
 };
 const bgExtensionVersion = bridgeGlobals.chrome?.runtime?.getManifest?.()?.version ?? '0.0.0';
@@ -346,12 +346,12 @@ if(alarmsCandidate !== undefined) {
     // Wire the ref-map TTL sweep alarm (every 10 minutes). The refMapFlusher
     // is optional; if storage is unavailable we still sweep the in-memory store.
     installRefMapAlarms({
-        alarms:         alarmsCandidate as RefMapAlarmsLike,
+        alarms:       alarmsCandidate as RefMapAlarmsLike,
         refMap,
         refMapFlusher,
         // Gate sweep on hydration completion to prevent freshly-restored entries
         // from being immediately evicted (M5).
-        readyPromise:   hydratePromise,
+        readyPromise: hydratePromise,
     });
 }
 

@@ -257,9 +257,10 @@ describe('prune', () => {
     it('nested: evicts the insertion-order-oldest MCP scope first', () => {
         // Two MCP scopes inserted in order: mcpFirst then mcpSecond.
         // Eviction must respect insertion order, not allocatedAt.
+        // byTab is an array of [tabId, scopes] pairs (not a plain object).
         const payload = {
-            byTab: {
-                '1': {
+            byTab: [
+                ['1', {
                     mcpFirst: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '.first', allocatedAt: 100 }]],
                         nextSeq: 2,
@@ -268,17 +269,18 @@ describe('prune', () => {
                         entries: [['ref_1', { refId: 'ref_1', selector: '.second', allocatedAt: 200 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
         };
         const fullSize = JSON.stringify(payload).length;
         const result = prune({ payload, maxBytes: fullSize - 1 }) as {
-            byTab: Record<string, Record<string, unknown>>
+            byTab: [string, Record<string, unknown>][]
         };
+        const tab1Scopes = result.byTab.find(([id]) => id === '1')?.[1];
         // The insertion-order-first scope (mcpFirst) should be evicted.
-        expect(result.byTab['1']?.['mcpFirst']).toBeUndefined();
+        expect(tab1Scopes?.mcpFirst).toBeUndefined();
         // The insertion-order-second scope (mcpSecond) should be preserved.
-        expect(result.byTab['1']?.['mcpSecond']).toBeDefined();
+        expect(tab1Scopes?.mcpSecond).toBeDefined();
     });
 
     it('nested: evicts insertion-order-oldest even when it has a NEWER allocatedAt (skewed timestamps)', () => {
@@ -287,8 +289,8 @@ describe('prune', () => {
         // mcpFresh was inserted second but has a small allocatedAt (e.g. from a
         // test fixture). Insertion order must win over allocatedAt.
         const payload = {
-            byTab: {
-                '1': {
+            byTab: [
+                ['1', {
                     mcpHydrated: {
                         // Inserted first; allocatedAt is large (hydrated old entry).
                         entries: [['ref_1', { refId: 'ref_1', selector: '.hydrated', allocatedAt: 9_999_999 }]],
@@ -299,29 +301,74 @@ describe('prune', () => {
                         entries: [['ref_1', { refId: 'ref_1', selector: '.fresh', allocatedAt: 1 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
         };
         const fullSize = JSON.stringify(payload).length;
         const result = prune({ payload, maxBytes: fullSize - 1 }) as {
-            byTab: Record<string, Record<string, unknown>>
+            byTab: [string, Record<string, unknown>][]
         };
+        const tab1Scopes = result.byTab.find(([id]) => id === '1')?.[1];
         // mcpHydrated was insertion-order-first → must be evicted, regardless of its large allocatedAt.
-        expect(result.byTab['1']?.['mcpHydrated']).toBeUndefined();
+        expect(tab1Scopes?.mcpHydrated).toBeUndefined();
         // mcpFresh (insertion-order-second, smaller allocatedAt) must be preserved.
-        expect(result.byTab['1']?.['mcpFresh']).toBeDefined();
+        expect(tab1Scopes?.mcpFresh).toBeDefined();
+    });
+
+    it('nested: evicts tab 5 before tab 1 when 5 was inserted first (non-numeric insertion order)', () => {
+        // Regression test: plain objects with integer-like keys enumerate in
+        // ascending numeric order (spec behaviour), so a Record<string,…> byTab
+        // would evict tab 1 first even though tab 5 was inserted first.
+        // The array-of-pairs format preserves true insertion order.
+        // Insert tab 5 first, then tab 1, then tab 10.
+        const payload = {
+            byTab: [
+                [5, {
+                    mcp1: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.tab5', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+                [1, {
+                    mcp1: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.tab1', allocatedAt: 2 }]],
+                        nextSeq: 2,
+                    },
+                }],
+                [10, {
+                    mcp1: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.tab10', allocatedAt: 3 }]],
+                        nextSeq: 2,
+                    },
+                }],
+            ],
+        };
+        // Trim to force exactly one tab eviction.
+        const fullSize = JSON.stringify(payload).length;
+        // Evict just enough to drop one whole tab's scopes.
+        // Each tab-scope entry is about 80 bytes; shrink by one entry's worth.
+        const tab5EntrySize = JSON.stringify(payload.byTab[0]).length;
+        const result = prune({ payload, maxBytes: fullSize - tab5EntrySize }) as {
+            byTab: [number, Record<string, unknown>][]
+        };
+        const tabIds = result.byTab.map(([id]) => id);
+        // Tab 5 was insertion-order-oldest → must be evicted first.
+        expect(tabIds).not.toContain(5);
+        // Tab 1 and tab 10 were inserted after tab 5 → must survive.
+        expect(tabIds).toContain(1);
+        expect(tabIds).toContain(10);
     });
 
     it('nested: does not mutate the original payload', () => {
         const payload = {
-            byTab: {
-                '1': {
+            byTab: [
+                ['1', {
                     mcp1: {
                         entries: [['ref_1', { refId: 'ref_1', selector: '.a', allocatedAt: 100 }]],
                         nextSeq: 2,
                     },
-                },
-            },
+                }],
+            ],
         };
         const serialized = JSON.stringify(payload);
         prune({ payload, maxBytes: serialized.length - 1 });

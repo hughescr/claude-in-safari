@@ -41,7 +41,7 @@ const sampleResponseErr: ToolResponseErr = {
     kind:    'tool_response',
     mcpUuid: baseMcpUuid,
     ok:      false,
-    error: {
+    error:   {
         code:    ErrorCode.TabNotFound,
         message: 'no such tab',
         data:    { tabId: 99 },

@@ -105,7 +105,8 @@ function parseScopeState(rawState: unknown): ParsedScopeState | undefined {
 
 /** Parsed shape returned by `parseRefMapSnapshot`. */
 interface ParsedRefMapSnapshot {
-    byTab: Record<number, Record<string /* mcpUuid */, ParsedScopeState>>
+    /** Ordered array of [tabId, scopeMap] pairs — preserves insertion order. */
+    byTab: [number, Record<string /* mcpUuid */, ParsedScopeState>][]
 }
 
 /** Parse the per-MCP record for one tab. Skips unknown mcpUuid keys. */
@@ -127,28 +128,37 @@ function parseMcpByTab(rawByMcp: Record<string, unknown>): Record<string, Parsed
  * Validate and narrow a raw refMap v2 snapshot from storage.
  * Returns `undefined` for any top-level shape mismatch; inner per-tab / per-MCP
  * entries that fail validation are silently skipped (partial-restore tolerance).
+ *
+ * `byTab` must be an **array of [tabId, scopes] pairs** (the v2 format bump
+ * in Phase 3 changed from a plain object to an array to preserve insertion
+ * order through JSON round-trips — plain objects with integer-like keys are
+ * iterated in numeric order by the JS spec, breaking FIFO pruning).
  */
 function parseRefMapSnapshot(raw: unknown): ParsedRefMapSnapshot | undefined {
     if(typeof raw !== 'object' || raw === null) {
         return undefined;
     }
     const snap = raw as Record<string, unknown>;
-    if(typeof snap.byTab !== 'object' || snap.byTab === null) {
+    if(!Array.isArray(snap.byTab)) {
         return undefined;
     }
-    const rawByTab = snap.byTab as Record<string, unknown>;
-    const byTab: Record<number, Record<string, ParsedScopeState>> = {};
-    for(const [rawTabId, rawByMcp] of Object.entries(rawByTab)) {
-        const tabId = Number(rawTabId);
+    const byTab: [number, Record<string, ParsedScopeState>][] = [];
+    for(const pair of snap.byTab as unknown[]) {
+        if(!Array.isArray(pair) || pair.length < 2) {
+            continue;
+        }
+        const typedPair = pair as [unknown, unknown];
+        const tabId = Number(typedPair[0]);
         if(!Number.isInteger(tabId) || tabId < 0) {
             continue;
         }
+        const rawByMcp: unknown = typedPair[1];
         if(typeof rawByMcp !== 'object' || rawByMcp === null) {
             continue;
         }
         const byMcp = parseMcpByTab(rawByMcp as Record<string, unknown>);
         if(Object.keys(byMcp).length > 0) {
-            byTab[tabId] = byMcp;
+            byTab.push([tabId, byMcp]);
         }
     }
     return { byTab };
@@ -297,14 +307,11 @@ export async function hydrateBackgroundState(opts: {
 }): Promise<void> {
     const { storage, refMap, buffers, host, refMapFlusher, now = Date.now } = opts;
 
-    // Hydrate refMap (v2 format).
+    // Hydrate refMap (v2 format). byTab is an ordered array of [tabId, scopes]
+    // pairs; iterating it directly preserves FIFO insertion order.
     const refMapSnap = await storage.get(STORAGE_KEY_REFMAP, parseRefMapSnapshot);
     if(refMapSnap !== undefined) {
-        for(const [rawTabId, byMcp] of Object.entries(refMapSnap.byTab)) {
-            const tabId = Number(rawTabId);
-            if(!Number.isInteger(tabId) || tabId < 0) {
-                continue;
-            }
+        for(const [tabId, byMcp] of refMapSnap.byTab) {
             hydrateTabScopes(refMap, tabId, byMcp);
         }
     }
