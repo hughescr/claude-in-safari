@@ -65,3 +65,5 @@ app/*.xcodeproj/
 # Native Resources directory is populated by build:extension
 # (the JS bundle is checked in so the repo is buildable as-is — it is the only
 # inter-language coupling between the TS side and the Swift Xcode build)
+app/.derivedData
+app/.test-results
