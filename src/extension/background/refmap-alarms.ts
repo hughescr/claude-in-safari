@@ -105,8 +105,11 @@ export function installRefMapAlarms({ alarms, refMap, refMapFlusher, readyPromis
                 } catch{
                     // Hydrate failed — sweep anyway. TTL cleanup is still
                     // useful on partially-restored state. No structured logger
-                    // is wired at this layer (no-raw-console); the rejection
-                    // will have surfaced via the hydratePromise caller.
+                    // is wired at this layer (no-raw-console). The rejection
+                    // is silently swallowed in both this consumer and the
+                    // hydratePromise backstop at index.ts:~191. A failed
+                    // hydrate just means the in-memory refMap is empty until
+                    // next allocation, which is benign (refs are ephemeral).
                 }
                 doSweep();
             })();

@@ -508,8 +508,8 @@ final class ToolDispatcherTests: XCTestCase {
     /// Two error sources are possible when the extension is not installed:
     ///   A. Pre-check path (OLD BUG): `browserUnavailable("Safari did not
     ///      become ready within Xs — extension may not be installed…")`
-    ///   B. Retry path (correct new behavior): `browserUnavailable("Safari
-    ///      launched but extension background page did not become ready…")`
+    ///   B. Retry path (correct behavior): `browserUnavailable("Safari
+    ///      extension is not reachable after launch: …")`
     ///
     /// We assert we see B (or any non-A error), NOT A. Message A can only
     /// appear if the pre-check's `waitForBgPageReady` ran, which it must not
@@ -557,17 +557,96 @@ final class ToolDispatcherTests: XCTestCase {
             if case .browserUnavailable(let msg) = err {
                 // The pre-check error is distinctively: "Safari did not become
                 // ready within Xs — extension may not be installed or enabled".
-                // The retry-path error is: "Safari launched but extension
-                // background page did not become ready within 15s".
-                // If we see the pre-check message, the old bug has regressed.
+                // If we see this message, the old pre-check bug has regressed.
                 XCTAssertFalse(
                     msg.contains("Safari did not become ready within"),
                     "cold-launch pre-check fired spuriously when Safari was running (isBgPageReady=false): \(msg)"
+                )
+                // The old retry-path deadlock produced: "Safari launched but
+                // extension background page did not become ready within 15s".
+                // With the fix, waitForBgPageReady is no longer called in the
+                // retry path, so this message should never appear.
+                XCTAssertFalse(
+                    msg.contains("did not become ready within 15s"),
+                    "retry path still awaiting waitForBgPageReady (deadlock regressed): \(msg)"
                 )
             }
             // Any other error variant (mailboxTimeout, toolError, etc.) means
             // dispatchMessage was invoked — pre-check was not the gate.
         }
+    }
+
+    // MARK: - Retry-path deadlock regression (MAJOR-1 fix)
+
+    /// Regression guard: `launchSafariAndRetryDispatch` must NOT await
+    /// `waitForBgPageReady` before retrying `dispatchMessage`.
+    ///
+    /// With the directed-hello design (Phase 3), `isBgPageReady` is only
+    /// flipped by a hello envelope containing this server's `mcpUuid`, which
+    /// the bg page emits ONLY after it receives a `tool_request`. Waiting for
+    /// readiness before sending the tool_request creates a deadlock: the hello
+    /// never arrives, the 15s window elapses, and the call fails with
+    /// `browserUnavailable`. The fix: call `dispatchMessage` immediately after
+    /// the Safari launch callback returns; rely on the caller's already-
+    /// registered `awaitResponse` for the response wait.
+    ///
+    /// The observable proxy is completion time: with the old (deadlock) code
+    /// the test would take ≥ 15s to return `browserUnavailable`; with the fix
+    /// it completes in under 5s (the time for Safari.app to launch and
+    /// dispatchMessage to run its completion block).
+    ///
+    /// The test is skipped when Safari is already running because in that state
+    /// dispatchMessage is attempted directly (no retry path is reached), so
+    /// the retry-path code is not exercised.
+    ///
+    /// Timeout: 10s — generous enough to let Safari launch but tight enough to
+    /// catch the 15s deadlock regression immediately.
+    func testRetryPath_doesNotDeadlockWaitingForBgPageReady() async throws {
+        let safariRunning = !NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.apple.Safari"
+        ).isEmpty
+        try XCTSkipIf(safariRunning,
+                      "Safari is already running — retry-path test requires Safari to be absent at start")
+
+        let shortID = UUID().uuidString.prefix(8)
+        let socketURL = URL(fileURLWithPath: "/tmp/csc-retry-\(shortID).sock")
+        let mailbox = IPCMailbox(socketURL: socketURL)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        let registry = try ToolRegistry(bundle: .main)
+        // Use a 10s request timeout so the test itself finishes within XCTest's
+        // per-test ceiling while still being faster than the old 15s deadlock.
+        let dispatcher = ToolDispatcher(
+            mailbox: mailbox,
+            registry: registry,
+            inputBridge: nil,
+            windowBridge: nil,
+            requestTimeout: 10.0
+        )
+
+        let start = Date()
+        do {
+            _ = try await dispatcher.call(name: "get_page_text", params: params([
+                "tabId": .int(1)
+            ]))
+            // Success would mean the extension is installed and reachable — fine.
+        } catch let err as ToolDispatcher.DispatchError {
+            if case .browserUnavailable(let msg) = err {
+                // The old deadlock message — if we see this, the bug regressed.
+                XCTAssertFalse(
+                    msg.contains("did not become ready within 15s"),
+                    "retry path is still deadlocking on waitForBgPageReady: \(msg)"
+                )
+            }
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        // With the fix the completion callback fires as soon as Safari's
+        // launch + dispatchMessage round-trip completes — well under 10s even
+        // on a cold Mac. 14s is a strict sentinel: if we ever take that long,
+        // the 15s waitForBgPageReady is back.
+        XCTAssertLessThan(elapsed, 14.0,
+                          "retry path took \(elapsed)s — likely deadlocking on waitForBgPageReady (should complete in < 10s)")
     }
 
 }

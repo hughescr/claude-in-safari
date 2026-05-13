@@ -332,16 +332,21 @@ final class ToolDispatcher: @unchecked Sendable {
     /// One-shot Safari launch + retry of `dispatchMessage`. Called when
     /// the first `dispatchMessage` attempt returns an error (typically
     /// because Safari was not running or the extension wasn't found). We
-    /// open Safari via NSWorkspace, wait for the background page to send
-    /// its Hello handshake (ensuring it is alive and subscribed to
-    /// `port.onMessage`), then retry dispatchMessage once.
+    /// open Safari via NSWorkspace, then retry `dispatchMessage` immediately
+    /// without waiting for the bg-page Hello handshake first.
     /// If the retry also fails we surface `browserUnavailable` — no loop.
     ///
-    /// The wait for bg-page readiness is critical: `dispatchMessage` called
-    /// immediately after Safari launches still sees `SFErrorNoExtensionFound`
-    /// because the extension background hasn't loaded yet. By parking until
-    /// `mailbox.waitForBgPageReady` resolves we guarantee the background
-    /// is live and subscribed before we push the tool_request.
+    /// IMPORTANT — do NOT await `mailbox.waitForBgPageReady` before the retry.
+    /// With the directed-hello design (Phase 3), `isBgPageReady` is only
+    /// flipped by a hello envelope whose `mcpUuid` matches this server, and
+    /// that hello is emitted by `dispatch.ts:maybeGreet` only AFTER a
+    /// `tool_request` reaches the bg page. Waiting for readiness before
+    /// dispatching creates a deadlock: the hello never arrives because no
+    /// tool_request was ever sent. The caller's `awaitResponse(id:timeout:)`
+    /// is already registered and in-flight for the full `requestTimeout`
+    /// duration, so response correlation works correctly — the continuation
+    /// will be resolved when the bg page eventually processes the tool_request
+    /// and writes the response to the IPC socket.
     private func launchSafariAndRetryDispatch(
         userInfo: [String: Any],
         continuation: CheckedContinuation<Void, Error>
@@ -365,50 +370,26 @@ final class ToolDispatcher: @unchecked Sendable {
                 ))
                 return
             }
-            // Safari is launching. Wait for the background page to send its
-            // Hello handshake before retrying dispatchMessage — calling it
-            // too early (before `port.onMessage` is wired in the bg page)
-            // causes the tool_request to be dropped silently on the JS side.
-            Task { [weak self] in
+            // Safari is launching. Retry dispatchMessage immediately — do NOT
+            // await waitForBgPageReady first (see doc comment above for why).
+            SFSafariApplication.dispatchMessage(
+                withName: "tool_request",
+                toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                userInfo: userInfo
+            ) { [weak self] retryError in
                 guard let self else {
                     continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
                     return
                 }
-                do {
-                    // 15s: generous ceiling for Safari's extension background
-                    // page to finish loading after a dispatchMessage failure.
-                    // The normal (pre-check) path uses 25s; the retry path is
-                    // shorter because dispatchMessage already bought us some time.
-                    try await self.mailbox.waitForBgPageReady(timeout: 15.0)
-                } catch {
+                if let retryError {
                     self.logger.error(
-                        "Timed out waiting for bg page Hello after Safari launch: \(String(describing: error), privacy: .public)"
+                        "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
                     )
                     continuation.resume(throwing: DispatchError.browserUnavailable(
-                        "Safari launched but extension background page did not become ready within 15s"
+                        "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
                     ))
-                    return
-                }
-                // Extension background is live. Retry dispatchMessage once.
-                SFSafariApplication.dispatchMessage(
-                    withName: "tool_request",
-                    toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                    userInfo: userInfo
-                ) { [weak self] retryError in
-                    guard let self else {
-                        continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
-                        return
-                    }
-                    if let retryError {
-                        self.logger.error(
-                            "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
-                        )
-                        continuation.resume(throwing: DispatchError.browserUnavailable(
-                            "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
-                        ))
-                    } else {
-                        continuation.resume()
-                    }
+                } else {
+                    continuation.resume()
                 }
             }
         }
