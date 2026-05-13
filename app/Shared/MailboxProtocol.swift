@@ -345,9 +345,9 @@ public enum Envelope: Codable, Sendable, Equatable {
         // Enforce the wire protocol version BEFORE dispatching to the variant
         // decoder. `docs/PROTOCOL.md` mandates `v: 2`; the TS side enforces
         // via `z.literal(PROTOCOL_VERSION)` in `src/shared/envelope.ts`. Without
-        // this guard a drifted peer sending `v: 2` would be silently accepted
-        // and the variant decoder would happily produce a struct with a `v`
-        // field nobody validated. Thrown as a typed `DecodingError` so the
+        // this guard a drifted peer sending a wrong `v` would be silently
+        // accepted and the variant decoder would happily produce a struct with
+        // a `v` field nobody validated. Thrown as a typed `DecodingError` so the
         // framing layer's `decodeWithFrame` recovery path handles it the same
         // way it handles any other malformed body — the connection survives
         // and the dispatcher emits an `envelope_parse_error` keyed to `id`.

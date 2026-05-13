@@ -15537,7 +15537,7 @@
   var PROTOCOL_VERSION = 2;
   var zodVersion = exports_external.literal(PROTOCOL_VERSION);
   var zodId = exports_external.string().min(1);
-  var zodMcpUuid = exports_external.string().regex(/^[0-9A-HJKMNP-TV-Z]{12}$/);
+  var zodMcpUuid = exports_external.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
   var zodErrorCode = exports_external.enum(Object.values(ErrorCode));
   var zodToolRequest = exports_external.object({
     v: zodVersion,

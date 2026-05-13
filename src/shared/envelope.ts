@@ -93,11 +93,16 @@ const zodVersion = z.literal(PROTOCOL_VERSION);
 const zodId = z.string().min(1);
 
 /**
- * Crockford base-32 MCP instance UUID. 12 characters from the alphabet
- * `0-9A-HJKMNPQRSTVWXYZ` (no I, L, O, U). Matches the Swift
+ * Crockford base-32 MCP instance UUID. 12 characters from the explicit
+ * alphabet `0-9A-HJKMNPQRSTVWXYZ` (no I, L, O, U). Matches the Swift
  * `McpInstanceId.generate()` output exactly.
+ *
+ * The character class is written as an explicit listing (not a range like
+ * `N-T`) to avoid accidentally including `O` (which sits between N and T in
+ * ASCII but is excluded by Crockford). Swift's `MailboxLocation.mcpUuidRegex`
+ * uses the same explicit listing; the two must stay in lockstep.
  */
-export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{12}$/);
+export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
 
 /**
  * Reusable error-code schema. Built from the runtime ErrorCode object so that

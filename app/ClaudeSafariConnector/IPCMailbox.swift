@@ -53,11 +53,15 @@ final class IPCMailbox: @unchecked Sendable {
     /// whether the CURRENT Safari session's background script has finished
     /// its startup handshake and is subscribed to `port.onMessage`.
     ///
-    /// On cold launch: dispatchMessage fires → .appex spawns → accepts
-    /// message → completion callback fires (triggering `awaitResponse`
-    /// registration) → bg page hasn't loaded yet → message dropped. The fix
-    /// is to gate dispatch on `isBgPageReady` via `waitForBgPageReady`, which
-    /// parks until the Hello arrives (Hello = "bg page alive and wired").
+    /// ## Production usage note
+    ///
+    /// After the directed-hello design (Phase 3), `ToolDispatcher` does NOT
+    /// gate dispatch on this flag — doing so would deadlock (the hello is only
+    /// emitted AFTER the bg page receives a `tool_request`). This flag and the
+    /// companion `waitForBgPageReady` method are retained as an observable
+    /// test-only API surface (verified by `BgPageReadinessTests`) and reserved
+    /// for any future cold-launch gating that doesn't involve a pre-dispatch
+    /// wait. No production code should call `waitForBgPageReady`.
     private(set) var isBgPageReady: Bool = false
 
     // MARK: - Private state
@@ -86,6 +90,20 @@ final class IPCMailbox: @unchecked Sendable {
 
     private var listenFd: Int32 = -1
     private var clientFd: Int32 = -1
+
+    /// Accepted client fds waiting to be promoted to `clientFd` once the
+    /// current peer disconnects. Under Phase 3 parallel tool calls the .appex
+    /// JS fires multiple `beginRequest` invocations concurrently; each creates
+    /// a fresh `MailboxClient` that connects to this socket to post its
+    /// response. All of them complete the TCP handshake (kernel backlog holds
+    /// them), but the host can only serve one active connection at a time.
+    /// Rather than closing (rejecting) the second-arriving fd we queue it here
+    /// and promote it in `_closeClientLocked` when the first peer disconnects.
+    ///
+    /// FIFO order is preserved: connections are queued and drained in arrival
+    /// order so no sender is indefinitely starved.
+    private var pendingClientFds: [Int32] = []
+
     private var listenSource: DispatchSourceRead?
     private var readSource: DispatchSourceRead?
 
@@ -396,7 +414,16 @@ final class IPCMailbox: @unchecked Sendable {
             // in the unified log without aborting startup.
             logger.error("chmod(0o600) on socket failed: \(errno, privacy: .public) at path \(path, privacy: .public)")
         }
-        guard listen(fd, 1) == 0 else {
+        // Backlog of 8: the kernel queues up to 8 pending connections before
+        // returning ECONNREFUSED to new callers. This matters under Phase 3
+        // parallel tool calls — the .appex JS dispatches multiple
+        // `beginRequest` invocations concurrently, each creating a fresh
+        // `MailboxClient` that connects to post its response. Without a
+        // generous backlog, the second+ concurrent connections would be
+        // refused by the kernel while the host is still reading the first.
+        // Eight is an arbitrary safe bound; typical in-flight tool call
+        // parallelism is 2–4.
+        guard listen(fd, 8) == 0 else {
             let e = errno
             close(fd)
             // We hold the lock and own the bind on `socketURL`; nothing
@@ -521,6 +548,11 @@ final class IPCMailbox: @unchecked Sendable {
     func stop() {
         ipcQueue.sync {
             self._closeClientLocked()
+            // Drain any pending (not-yet-promoted) client fds. These were
+            // accepted but never promoted to the active slot; close them now
+            // so we don't leak fds on shutdown.
+            for fd in self.pendingClientFds { close(fd) }
+            self.pendingClientFds.removeAll()
             self.listenSource?.cancel()
             self.listenSource = nil
             try? FileManager.default.removeItem(at: self.socketURL)
@@ -529,11 +561,24 @@ final class IPCMailbox: @unchecked Sendable {
             // flock) will succeed once we close lockFd, and we want the
             // socket file itself already removed before that happens so
             // the new owner doesn't see a stale artifact. Closing the
-            // lockfile fd triggers the kernel-side flock release; we
-            // intentionally leave the lockfile path on disk because it
-            // is harmless (zero-byte) and recreating it on every start
-            // is cheap. Removing the lockfile here would race with a
-            // concurrent peer about to flock it.
+            // lockfile fd triggers the kernel-side flock release.
+            //
+            // We intentionally leave the lockfile PATH on disk here. A
+            // concurrent peer might be in the window between open()ing
+            // the lockfile and calling flock(); if we unlinked the path
+            // now, that peer would flock an unlinked inode (invisible to
+            // any future starter) and successfully bind on a path it
+            // believes it owns — silent footgun. Leaving the lockfile
+            // means the next starter opens the same inode, contends on
+            // the flock correctly, and wins only after we release it.
+            //
+            // Callers that need to clean up the lockfile path on graceful
+            // exit (when no concurrent peer can race) should call
+            // `MCPServerCleanup.cleanupNow()` AFTER `stop()`. That helper
+            // runs after the lock is already released and uses per-process
+            // UUIDs (60-bit random) so there is no collision risk in
+            // practice. The two-step policy (stop leaves lockfile, cleanup
+            // removes it) is intentional and documented here.
             if self.lockFd >= 0 {
                 close(self.lockFd)
                 self.lockFd = -1
@@ -710,11 +755,14 @@ final class IPCMailbox: @unchecked Sendable {
     /// Hello envelope (meaning it is alive and subscribed to `port.onMessage`),
     /// or until `timeout` seconds elapse.
     ///
-    /// Called by `ToolDispatcher.call(...)` as a pre-dispatch gate on cold
-    /// launch: `dispatchMessage`'s completion fires as soon as the *.appex*
-    /// accepts the message — which is several seconds before the background
-    /// page finishes loading. Without this gate the tool_request is delivered
-    /// to JS before `port.onMessage` is wired up and is silently dropped.
+    /// ## Production usage note (test-only API)
+    ///
+    /// After the directed-hello design (Phase 3), no production code calls this
+    /// method — gating dispatch on `isBgPageReady` would deadlock because the
+    /// hello is emitted only AFTER the bg page receives a `tool_request`. This
+    /// method is retained as a test-only surface (exercised by
+    /// `BgPageReadinessTests`) and reserved for future cold-launch gating
+    /// strategies that don't require a pre-dispatch wait.
     ///
     /// Returns immediately when `isBgPageReady` is already `true`.
     /// Throws `POSIXError(.ETIMEDOUT)` if no Hello arrives within `timeout`.
@@ -783,10 +831,18 @@ final class IPCMailbox: @unchecked Sendable {
                 }
             }
             if isConnected {
-                // Already have a peer. Reject the new one and continue
-                // draining the backlog so a subsequent disconnect can
-                // accept without waiting for another readiness edge.
-                close(cfd)
+                // Already have an active peer. Queue the new fd; it will be
+                // promoted to the active slot by `_closeClientLocked` once
+                // the current peer disconnects. This preserves "one active
+                // connection at a time" while not dropping concurrent senders
+                // — critical for Phase 3 where multiple in-flight tool calls
+                // post responses via separate transient connections.
+                //
+                // The kernel backlog (listen(fd, 8)) ensures connections are
+                // queued at the OS level before they reach accept(). This
+                // queue is an additional application-level safety net for the
+                // window between accept() and promotion.
+                pendingClientFds.append(cfd)
                 continue acceptLoop
             }
             clientFd = cfd
@@ -827,22 +883,23 @@ final class IPCMailbox: @unchecked Sendable {
             rsrc.setEventHandler { [weak self] in
                 self?.handleClientReadable()
             }
-            rsrc.setCancelHandler { [weak self] in
-                // The cancel handler runs after the source has fully stopped;
-                // safe to close the fd here.
-                guard let self else { return }
-                if self.clientFd >= 0 {
-                    close(self.clientFd)
-                    self.clientFd = -1
-                }
+            // IMPORTANT: capture `cfd` by value, NOT `self.clientFd`. The
+            // cancel handler runs asynchronously; by the time it fires,
+            // `_promoteClient` may have already reassigned `self.clientFd`
+            // to a NEW peer's fd. Reading `self.clientFd` here would close
+            // the wrong fd and leave the promoted peer's fd open/leaked.
+            rsrc.setCancelHandler {
+                close(cfd)
             }
             readSource = rsrc
             rsrc.resume()
 
             logger.info("Mailbox client connected")
             onConnect?()
-            // Continue: extra queued connections will be rejected via the
-            // `isConnected` branch above without ever stealing our peer.
+            // Continue draining the accept backlog. Any additional pending
+            // connections will be queued in `pendingClientFds` by the
+            // `isConnected` branch above and promoted when this peer
+            // disconnects.
         }
     }
 
@@ -1040,6 +1097,12 @@ final class IPCMailbox: @unchecked Sendable {
         // Safari session's background page may no longer be alive. The next
         // connection must re-establish readiness by sending a fresh Hello.
         isBgPageReady = false
+        // Reset clientFd NOW, before cancelling the read source. The cancel
+        // handler used to reset clientFd=-1 but was changed to close-by-
+        // captured-value so it doesn't race with _promoteClient. We reset
+        // the field here instead to keep the invariant "clientFd == -1 when
+        // isConnected == false" visible to callers on ipcQueue.
+        clientFd = -1
         readSource?.cancel()
         readSource = nil
         // (cancel handler will close the fd)
@@ -1052,5 +1115,46 @@ final class IPCMailbox: @unchecked Sendable {
         // to fail existing waiters; they will be resolved by the next Hello.
         logger.info("Mailbox client disconnected")
         onDisconnect?()
+
+        // Promote the next queued connection (if any) to the active slot.
+        // Under Phase 3 parallel tool calls, multiple `beginRequest`
+        // invocations may each have accepted their kernel-queued connection
+        // while the previous peer was still being read. We held them in
+        // `pendingClientFds`; now that the slot is free we promote the
+        // oldest one so it can deliver its response without waiting for a
+        // new kernel-readiness edge on the listen socket.
+        guard !pendingClientFds.isEmpty else { return }
+        let nextFd = pendingClientFds.removeFirst()
+        _promoteClient(nextFd)
+    }
+
+    /// Promote an already-accepted fd to the active client slot.
+    /// Mirrors the setup block in `handleAccept` but skips `accept(2)` and
+    /// the first-connection / setsockopt steps — those already ran when the
+    /// fd was originally accepted.
+    private func _promoteClient(_ cfd: Int32) {
+        clientFd = cfd
+        isConnected = true
+        inboundBuffer.removeAll(keepingCapacity: true)
+
+        var flags = fcntl(cfd, F_GETFL, 0)
+        flags |= O_NONBLOCK
+        _ = fcntl(cfd, F_SETFL, flags)
+
+        let rsrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: ipcQueue)
+        rsrc.setEventHandler { [weak self] in
+            self?.handleClientReadable()
+        }
+        // Capture `cfd` by value for the same reason as in `handleAccept`:
+        // self.clientFd may be updated by a subsequent promotion before this
+        // cancel handler fires.
+        rsrc.setCancelHandler {
+            close(cfd)
+        }
+        readSource = rsrc
+        rsrc.resume()
+
+        logger.info("Mailbox promoted queued client")
+        onConnect?()
     }
 }

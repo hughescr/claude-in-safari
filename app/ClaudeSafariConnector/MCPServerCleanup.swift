@@ -112,6 +112,17 @@ enum MCPServerCleanup {
     /// after `mailbox.stop()` so the paths are gone before the process exits).
     /// Idempotent — `unlink` on an already-gone path returns `ENOENT`, which
     /// we ignore.
+    ///
+    /// ## Lockfile cleanup policy
+    ///
+    /// `IPCMailbox.stop()` deliberately leaves the lockfile PATH on disk so
+    /// that a concurrent peer racing through `open(lockfile) → flock()` sees
+    /// the same inode and contends correctly (see `stop()` for the full
+    /// rationale). This call runs AFTER `stop()` has already closed the lock
+    /// fd — releasing the flock — and after the socket file itself is removed.
+    /// At that point no new process can race on this UUID's lockfile (the UUID
+    /// is a 60-bit random value, collision-free in practice), so it is safe to
+    /// unlink both paths here as part of the graceful-exit sweep.
     static func cleanupNow() {
         unlinkBothRaw()
     }

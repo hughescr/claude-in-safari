@@ -228,17 +228,18 @@ final class IPCMailboxTests: XCTestCase {
                                     "awaitResponse returned too quickly — should wait for client")
     }
 
-    /// `handleAccept` drains the backlog on a single readiness edge.
-    /// Pre-fix, the accept loop processed exactly one accept per dispatch
-    /// event despite the comment saying "drain any backlog". With
-    /// multiple connections queued under one readiness edge the second
-    /// connection had to wait for the next edge — wasted opportunity.
+    /// `handleAccept` drains the backlog on a single readiness edge AND the
+    /// `pendingClientFds` queue promotes queued connections when the active
+    /// peer disconnects.
     ///
-    /// We can't observe the inner loop directly, but we can verify the
-    /// observable behaviour: when the active peer disconnects, a queued
-    /// second peer must be accepted promptly. Pre-fix this could stall
-    /// arbitrarily until the kernel produced another readiness edge.
-    func testAcceptDrainsBacklogAndAcceptsAfterDisconnect() async throws {
+    /// Pre-CRITICAL-1 fix: the second connection was rejected (closed) by the
+    /// `isConnected { close(cfd) }` branch. Post-fix: it is queued in
+    /// `pendingClientFds` and promoted when peer1 disconnects.
+    ///
+    /// Observable assertion: after peer1 disconnects, peer2 (which was queued
+    /// while peer1 was still active) is promoted to the active slot. The
+    /// mailbox should STAY connected (peer2 inherits the slot without a gap).
+    func testAcceptDrainsBacklogAndPromotesQueuedPeer() async throws {
         let url = makeSocketURL()
         let mailbox = IPCMailbox(socketURL: url)
         try mailbox.start()
@@ -252,30 +253,27 @@ final class IPCMailboxTests: XCTestCase {
         }
         XCTAssertTrue(mailbox.isConnected, "first peer should accept")
 
-        // Second peer queues. With listen backlog=1 it might block, so
-        // open it without expecting a slot — it'll either rejected
-        // (closed by isConnected branch) or queued behind peer1.
+        // Second peer connects while peer1 is still active. It will be
+        // queued in `pendingClientFds` rather than rejected.
         let peer2 = try FakeMailboxPeer(socketURL: url)
+        defer { peer2.close() }
 
-        // First peer disconnects.
+        // Give the accept loop time to process and queue peer2.
+        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+
+        // First peer disconnects. _closeClientLocked should promote peer2
+        // immediately, so the mailbox stays connected.
         peer1.close()
-        for _ in 0 ..< 100 {
-            if !mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
-        XCTAssertFalse(mailbox.isConnected, "should observe peer1 disconnect")
 
-        // Now connect peer3 — it should be accepted promptly.
-        let peer3 = try FakeMailboxPeer(socketURL: url)
-        defer {
-            peer2.close()
-            peer3.close()
-        }
+        // Poll briefly; the mailbox may cycle through a very short
+        // disconnected window as peer1 EOF is processed → peer2 promoted.
+        // Allow up to 2s for the promotion to be observable.
         for _ in 0 ..< 100 {
             if mailbox.isConnected { break }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertTrue(mailbox.isConnected, "peer3 should be accepted after peer1 disconnect")
+        XCTAssertTrue(mailbox.isConnected,
+                      "mailbox should be connected to peer2 after peer1 disconnects (queue promotion)")
     }
 
     /// Fix-up #12: after `bind(2)` the socket file should be chmod'd to
@@ -915,5 +913,56 @@ final class IPCMailboxTests: XCTestCase {
         _ = try await (w1, w2, w3)
         XCTAssertLessThan(Date().timeIntervalSince(start), 2.0,
                           "all waiters should be resolved once the first connection arrives")
+    }
+
+    // MARK: - Concurrent-connect regression (CRITICAL-1)
+
+    /// Two clients connect concurrently and each send one envelope. Both
+    /// envelopes must be delivered. This is the regression test for the
+    /// "reject second connection" bug: the old `isConnected { close(cfd) }`
+    /// path silently dropped the second client's envelope, causing a
+    /// 30 s timeout for the second parallel tool call under Phase 3.
+    ///
+    /// The fix (backlog=8 + `pendingClientFds` queue) holds the second
+    /// connection and promotes it once the first peer disconnects, so both
+    /// `awaitResponse` continuations complete before the test timeout.
+    func testConcurrentConnectBothEnvelopesDelivered() async throws {
+        let url = makeSocketURL()
+        let mailbox = IPCMailbox(socketURL: url)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        let id1 = "concurrent-1-\(UUID().uuidString)"
+        let id2 = "concurrent-2-\(UUID().uuidString)"
+
+        // Register both awaitResponse waiters before any peer connects.
+        let t1 = Task { try await mailbox.awaitResponse(id: id1, timeout: 10.0) }
+        let t2 = Task { try await mailbox.awaitResponse(id: id2, timeout: 10.0) }
+        // Let both registrations drain onto ipcQueue before connecting.
+        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+
+        // Peer A connects, sends its response, disconnects.
+        let peerA = try FakeMailboxPeer(socketURL: url)
+        // Peer B connects (may land while A is still the active client).
+        let peerB = try FakeMailboxPeer(socketURL: url)
+
+        // Both peers have completed the kernel handshake. Send envelopes.
+        try peerA.send(.toolResponse(.okResponse(id: id1, mcpUuid: "A1B2C3D4E5F6", result: .string("from-A"))))
+        peerA.close()  // disconnect A → mailbox promotes B
+
+        // Give the mailbox time to process A's envelope and promote B.
+        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
+
+        try peerB.send(.toolResponse(.okResponse(id: id2, mcpUuid: "A1B2C3D4E5F6", result: .string("from-B"))))
+        peerB.close()
+
+        // Both awaitResponse calls must complete before the 10s timeout.
+        let r1 = try await t1.value
+        let r2 = try await t2.value
+
+        XCTAssertEqual(r1.id, id1, "first response id mismatch")
+        XCTAssertEqual(r2.id, id2, "second response id mismatch")
+        XCTAssertEqual(r1.result, .string("from-A"), "first response payload mismatch")
+        XCTAssertEqual(r2.result, .string("from-B"), "second response payload mismatch")
     }
 }
