@@ -19501,9 +19501,17 @@
       }
     }
   }
+  var TABS_QUERY_TIMEOUT_MS = 3000;
   async function sweepClosedTabsIfPossible(refMap2, tabs) {
     try {
-      const liveTabs = await tabs.query({});
+      const liveTabs = await Promise.race([
+        tabs.query({}),
+        new Promise((resolve) => {
+          setTimeout(() => {
+            resolve([]);
+          }, TABS_QUERY_TIMEOUT_MS);
+        })
+      ]);
       const liveIds = new Set(liveTabs.map((t) => t.id).filter((id) => typeof id === "number"));
       refMap2.sweepClosedTabs(liveIds);
     } catch {}
@@ -19618,7 +19626,13 @@
     host: hydrateTabsHost,
     refMapFlusher
   });
-  var hydrateReady = hydratePromise.catch(() => {});
+  var HYDRATE_TIMEOUT_MS = 5000;
+  var hydrateReady = Promise.race([
+    hydratePromise.catch(() => {}),
+    new Promise((resolve) => {
+      setTimeout(resolve, HYDRATE_TIMEOUT_MS);
+    })
+  ]);
   var drainSource = {
     drainConsole: buffers.drainConsole.bind(buffers),
     drainNetwork: buffers.drainNetwork.bind(buffers)
@@ -19647,6 +19661,7 @@
             mem.add(uuid3);
           }
         }
+        return;
       }).catch(() => {});
     }
     return {

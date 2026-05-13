@@ -12,7 +12,7 @@
  * The ref-entry timestamp field is `allocatedAt` (renamed from `t` in v1).
  */
 
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { createMockStorageLocal } from '../../helpers/mock-browser';
 import { BufferStore } from '@/extension/background/buffers';
 import { hydrateBackgroundState } from '@/extension/background/hydrate';
@@ -541,5 +541,125 @@ describe('hydrateBackgroundState — combined', () => {
         expect(refMap.resolve(3, MCP_A, 'ref_2')?.selector).toBe('#nav');
         // buffers: one console entry for tab 3.
         expect(buffers.sizes(3).console).toBe(1);
+    });
+});
+
+// ─────────────────────── tabs.query hang timeout guard ───────────────────────
+//
+// Regression guard for the Safari 26 cold-launch bug: if `chrome.tabs.query`
+// never calls its callback (because Safari's MV3 storage is Promise-native and
+// the webextension-polyfill isn't expecting that), `sweepClosedTabsIfPossible`
+// would stall indefinitely, blocking `hydrateBackgroundState` and therefore
+// `hydrateReady`. The 3 s timeout inside `sweepClosedTabsIfPossible` ensures
+// hydration always completes.
+//
+// Uses fake timers so the test doesn't actually wait 3 s.
+
+describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
+    beforeEach(() => {
+        jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+        refMap.wireOnMutate(() => { /* no-op */ });
+        resetRefMapForTesting();
+        jest.useRealTimers();
+    });
+
+    it('resolves even when tabs.query never settles (hung API simulation)', async () => {
+        const local = createMockStorageLocal({});
+        const storage = makeBackgroundStorage(local);
+        const buffers = makeStore();
+
+        // Simulate a `tabs.query` implementation that hangs (returns a promise
+        // that never resolves) — models the Safari 26 polyfill issue where the
+        // native Promise-based API ignores the callback the polyfill passes.
+        const neverResolving = new Promise<{ id?: number }[]>(() => { /* intentionally never resolves */ });
+        const host = {
+            tabs: {
+                query: (_queryInfo: Record<string, unknown>) => neverResolving,
+            },
+        };
+
+        // Start hydration — the tabs.query timeout is 3000 ms.
+        const hydratePromise = hydrateBackgroundState({
+            storage,
+            refMap,
+            buffers,
+            host,
+            now: () => 0,
+        });
+
+        // Track settlement without blocking — the promise is still pending at this
+        // point because the storage.get awaits resolve first, then the hung
+        // tabs.query blocks sweepClosedTabsIfPossible.
+        let settled = false;
+        void hydratePromise.then(() => {
+            settled = true;
+            return undefined;
+        });
+
+        // Flush microtasks so hydrateBackgroundState runs through the storage.get
+        // awaits and reaches the suspended sweepClosedTabsIfPossible await.
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Advance fake time past the tabs.query timeout (3000 ms). The setTimeout
+        // callback inside sweepClosedTabsIfPossible fires synchronously, resolving
+        // the race. Then flush microtasks so the continuation runs.
+        jest.advanceTimersByTime(3001);
+        // One more microtask flush so the Promise.race resolution propagates.
+        await Promise.resolve();
+        await Promise.resolve();
+        await hydratePromise;
+
+        expect(settled).toBe(true);
+    });
+
+    it('hydration completes and buffers are restored even after a hung tabs.query times out', async () => {
+        // Snap contains buffer data. After the hung tabs.query times out (with an
+        // empty live-tab set), sweepClosedTabs removes all tab scopes from refMap,
+        // but buffer hydration (which runs after) still completes correctly.
+        const bufferSnap = {
+            console: { '7': [{ t: 50, level: 'log', args: ['restored'] }] },
+            network: {},
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: bufferSnap });
+        const storage = makeBackgroundStorage(local);
+        const buffers = makeStore();
+
+        const neverResolving = new Promise<{ id?: number }[]>(() => { /* intentionally never resolves */ });
+        const host = {
+            tabs: { query: (_queryInfo: Record<string, unknown>) => neverResolving },
+        };
+
+        const hydratePromise = hydrateBackgroundState({
+            storage,
+            refMap,
+            buffers,
+            host,
+            now: () => 0,
+        });
+
+        // Flush enough microtasks for storage.get to complete and for hydration
+        // to reach the sweepClosedTabsIfPossible await, then advance past the
+        // tabs.query timeout.
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        jest.advanceTimersByTime(3001);
+        await Promise.resolve();
+        await Promise.resolve();
+        await hydratePromise;
+
+        // Buffer hydration (which runs after sweepClosedTabsIfPossible) must have
+        // completed — console entry for tab 7 is restored.
+        expect(buffers.sizes(7).console).toBe(1);
+        const consoleEntries = buffers.drainConsole(7);
+        expect(consoleEntries[0]?.args).toEqual(['restored']);
     });
 });

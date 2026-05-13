@@ -283,13 +283,31 @@ function hydrateTabScopes(
     }
 }
 
+/**
+ * Maximum ms to wait for `tabs.query({})` before skipping the sweep.
+ * Safari 26 may implement `chrome.tabs.query` as a Promise-returning API
+ * whose callback is never invoked when called through the
+ * webextension-polyfill. A bounded wait prevents this from stalling
+ * `hydrateBackgroundState` (and therefore `hydrateReady`).
+ */
+const TABS_QUERY_TIMEOUT_MS = 3000;
+
 /** Sweep closed tabs using the live tabs.query result. */
 async function sweepClosedTabsIfPossible(
     refMap: ExtendedRefMap,
     tabs: TabsQueryLike
 ): Promise<void> {
     try {
-        const liveTabs = await tabs.query({});
+        // Race the query against a timeout so a hung tabs.query doesn't
+        // stall hydrateBackgroundState indefinitely.
+        const liveTabs = await Promise.race([
+            tabs.query({}),
+            new Promise<{ id?: number }[]>((resolve) => {
+                setTimeout(() => {
+                    resolve([]);
+                }, TABS_QUERY_TIMEOUT_MS);
+            }),
+        ]);
         const liveIds = new Set(
             liveTabs.map(t => t.id).filter((id): id is number => typeof id === 'number')
         );

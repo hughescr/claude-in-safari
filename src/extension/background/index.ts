@@ -183,19 +183,37 @@ const hydratePromise: Promise<void> = backgroundStorage === undefined
     });
 
 /**
- * Hydration gate for tool_request handlers. Converting the rejection to a
- * resolution means a storage failure (broken IndexedDB, quota exceeded, etc.)
- * does NOT deadlock the MCP server: handlers run with empty in-memory state,
- * which is identical to the first-run case and safe.
+ * Hydration gate for tool_request handlers.
  *
- * Once the promise resolves, every subsequent `await hydrateReady` in
+ * ## Safety guarantee: bounded wait
+ *
+ * `hydrateReady` resolves as soon as the FIRST of these events occurs:
+ *   1. `hydratePromise` resolves normally (hydration finished).
+ *   2. `hydratePromise` rejects (storage broken; start with empty state).
+ *   3. `HYDRATE_TIMEOUT_MS` elapses (defensive time-box).
+ *
+ * Case 3 guards against Safari-specific hangs in `chrome.storage.local.*`
+ * callbacks or `chrome.tabs.query({})` — both of which Safari 26 may
+ * implement as Promise-returning APIs whose callbacks are never invoked
+ * when called through the webextension-polyfill. If hydration stalls, we
+ * proceed with whatever state was already applied rather than deadlocking
+ * the MCP server for the full 30 s request timeout.
+ *
+ * Once the race resolves, every subsequent `await hydrateReady` in
  * handleToolRequest costs one microtask — essentially free.
  *
  * eslint-disable-next-line unicorn/prefer-top-level-await -- must not block
  * synchronous listener registration below (Safari nonpersistent SW requirement)
  */
-// eslint-disable-next-line unicorn/prefer-top-level-await -- fire-and-forget gate; must not block synchronous listener registration below (Safari nonpersistent SW requirement)
-const hydrateReady: Promise<void> = hydratePromise.catch(() => { /* treat rejection as ready — see JSDoc above */ });
+/** Maximum ms to wait for hydration before unblocking dispatch anyway. */
+const HYDRATE_TIMEOUT_MS = 5000;
+
+const hydrateReady: Promise<void> = Promise.race([
+    hydratePromise.catch(() => { /* treat rejection as ready — see JSDoc above */ }),
+    new Promise<void>((resolve) => {
+        setTimeout(resolve, HYDRATE_TIMEOUT_MS);
+    }),
+]);
 
 // Backstop for the alarms-absent path: if alarmsCandidate is undefined (test
 // env or unsupported Safari version), hydratePromise has no consumer and an
@@ -302,13 +320,14 @@ const greetedSet: GreetedSet = ((): GreetedSet => {
         void storageSession.get(STORAGE_KEY_GREETED_SET).then((result) => {
             const raw = result[STORAGE_KEY_GREETED_SET];
             if(!Array.isArray(raw)) {
-                return;
+                return undefined;
             }
             for(const uuid of raw) {
                 if(typeof uuid === 'string') {
                     mem.add(uuid);
                 }
             }
+            return undefined;
         }).catch(() => {
             // Session storage unavailable or data corrupt — start fresh.
         });
