@@ -156,9 +156,8 @@ if(refMapFlusher !== undefined) {
 // Restore refMap and buffers from the previous session's persisted snapshots.
 // Kicked off as a fire-and-forget promise — bridge.connect() must register its
 // listeners synchronously (Safari's nonpersistent page wakeup requirement), so
-// we do not await hydration before connecting. The first tool call will arrive
-// at most one RTT after the page is loaded; hydration completes within a single
-// storage.get() round-trip, so the overlap window is negligible.
+// we do not await hydration before connecting. Listener *registration* is
+// synchronous; handler *execution* is gated on hydrateReady (see below).
 
 // Resolve the tabs.query surface for the startup sweepClosedTabs sweep.
 const tabsHostCandidate = (globalThis as {
@@ -183,13 +182,27 @@ const hydratePromise: Promise<void> = backgroundStorage === undefined
         refMapFlusher,
     });
 
+/**
+ * Hydration gate for tool_request handlers. Converting the rejection to a
+ * resolution means a storage failure (broken IndexedDB, quota exceeded, etc.)
+ * does NOT deadlock the MCP server: handlers run with empty in-memory state,
+ * which is identical to the first-run case and safe.
+ *
+ * Once the promise resolves, every subsequent `await hydrateReady` in
+ * handleToolRequest costs one microtask — essentially free.
+ *
+ * eslint-disable-next-line unicorn/prefer-top-level-await -- must not block
+ * synchronous listener registration below (Safari nonpersistent SW requirement)
+ */
+// eslint-disable-next-line unicorn/prefer-top-level-await -- fire-and-forget gate; must not block synchronous listener registration below (Safari nonpersistent SW requirement)
+const hydrateReady: Promise<void> = hydratePromise.catch(() => { /* treat rejection as ready — see JSDoc above */ });
+
 // Backstop for the alarms-absent path: if alarmsCandidate is undefined (test
 // env or unsupported Safari version), hydratePromise has no consumer and an
-// unhandled rejection would surface. Attach a silent catch so the runtime does
-// not report an unhandled rejection. The alarm consumer in refmap-alarms.ts
-// has its own try/catch that handles the rejection for the normal path.
-// eslint-disable-next-line unicorn/prefer-top-level-await -- fire-and-forget; must not block synchronous listener registration below (Safari nonpersistent SW requirement)
-void hydratePromise.catch(() => { /* silent backstop — see comment above */ });
+// unhandled rejection would surface. The hydrateReady derivation above already
+// attaches a .catch() — the rejection is consumed. No additional backstop
+// needed; kept as documentation anchor.
+// (Previously: `void hydratePromise.catch(() => {})` — replaced by hydrateReady.)
 
 /**
  * Adapter that lets `ext-drains` consume `BufferStore` without a hard
@@ -341,6 +354,7 @@ bridge.onMessage((env) => {
         greetedSet,
         extensionVersion: bgExtensionVersion,
         userAgent:        bgUserAgent,
+        hydrateReady,
     });
 });
 

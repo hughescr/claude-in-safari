@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, mock } from 'bun:test';
 import {
     ErrorCode,
     NotSupportedError,
@@ -326,5 +326,142 @@ describe('dispatch — directed hello', () => {
         });
 
         expect(greetedSet.has(baseMcpUuid)).toBe(true);
+    });
+});
+
+// ─── Hydration gate tests ──────────────────────────────────────────────────────
+
+describe('dispatch — hydrateReady gate', () => {
+    it('does not invoke the handler until hydrateReady resolves', async () => {
+        // Arrange: a handler that records when it runs.
+        const handlerInvoked = mock(() => Promise.resolve({ gated: true }));
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: handlerInvoked,
+        };
+
+        // A deferred promise we resolve manually to simulate slow hydration.
+        let resolveHydrate!: () => void;
+        const hydrateReady = new Promise<void>((resolve) => {
+            resolveHydrate = resolve;
+        });
+
+        const sink = captureSink();
+
+        // Start dispatch — it should await hydrateReady before calling handler.
+        const dispatchPromise = dispatch(makeRequest('navigate'), sink.send, {
+            registry,
+            hydrateReady,
+        });
+
+        // Handler must NOT have run yet (hydrate is still pending).
+        expect(handlerInvoked).not.toHaveBeenCalled();
+        expect(sink.responses).toHaveLength(0);
+
+        // Resolve hydration — the handler should now run.
+        resolveHydrate();
+        await dispatchPromise;
+
+        expect(handlerInvoked).toHaveBeenCalledTimes(1);
+        expect(sink.responses).toHaveLength(1);
+        const resp = sink.responses[0] as ToolResponseOk;
+        expect(resp.ok).toBe(true);
+        expect(resp.result).toEqual({ gated: true });
+    });
+
+    it('proceeds immediately when hydrateReady is already resolved', async () => {
+        const handlerInvoked = mock(() => Promise.resolve({ fast: true }));
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: handlerInvoked,
+        };
+
+        // Already-resolved promise.
+        const hydrateReady = Promise.resolve();
+        const sink = captureSink();
+
+        await dispatch(makeRequest('navigate'), sink.send, { registry, hydrateReady });
+
+        expect(handlerInvoked).toHaveBeenCalledTimes(1);
+        const resp = sink.responses[0] as ToolResponseOk;
+        expect(resp.ok).toBe(true);
+        expect(resp.result).toEqual({ fast: true });
+    });
+
+    it('proceeds when hydrateReady rejects (storage failure treated as ready)', async () => {
+        const handlerInvoked = mock(() => Promise.resolve({ afterFailure: true }));
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: handlerInvoked,
+        };
+
+        // Rejected promise — should NOT deadlock; handler must still run.
+        const hydrateReady = Promise.reject<void>(new Error('storage failure')).catch(() => {});
+        const sink = captureSink();
+
+        await dispatch(makeRequest('navigate'), sink.send, { registry, hydrateReady });
+
+        expect(handlerInvoked).toHaveBeenCalledTimes(1);
+        const resp = sink.responses[0] as ToolResponseOk;
+        expect(resp.ok).toBe(true);
+        expect(resp.result).toEqual({ afterFailure: true });
+    });
+
+    it('omitting hydrateReady dispatches without gating (backwards-compatible)', async () => {
+        const handlerInvoked = mock(() => Promise.resolve({ ungated: true }));
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: handlerInvoked,
+        };
+
+        const sink = captureSink();
+
+        // No hydrateReady in options — should work exactly as before.
+        await dispatch(makeRequest('navigate'), sink.send, { registry });
+
+        expect(handlerInvoked).toHaveBeenCalledTimes(1);
+        const resp = sink.responses[0] as ToolResponseOk;
+        expect(resp.ok).toBe(true);
+    });
+
+    it('gate applies only to tool_request envelopes, not hello/heartbeat', async () => {
+        // Build a gate that only resolves after we explicitly trigger it.
+        let resolveGate!: () => void;
+        const hydrateReady = new Promise<void>((resolve) => {
+            resolveGate = resolve;
+        });
+
+        const hello: Hello = {
+            v:                PROTOCOL_VERSION,
+            id:               baseId,
+            kind:             'hello',
+            extensionVersion: '1.0.0',
+            userAgent:        'test',
+        };
+
+        const sink = captureSink();
+
+        // Track whether dispatch for hello has settled before the gate resolves.
+        let dispatchSettled = false;
+        const dispatchDone = dispatch(hello, sink.send, { hydrateReady }).then(() => {
+            dispatchSettled = true;
+            return undefined;
+        });
+
+        // Flush microtasks (without resolving the gate). The hello branch does
+        // NOT await hydrateReady, so it should settle on the first microtask tick.
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // If the gate were awaited for hello, dispatchSettled would still be false
+        // here (the gate hasn't resolved yet).
+        expect(dispatchSettled).toBe(true);
+
+        // hello produces no outbound tool_response.
+        expect(sink.responses).toHaveLength(0);
+
+        // Clean up: resolve gate and await to avoid leaked promise.
+        resolveGate();
+        await dispatchDone;
     });
 });

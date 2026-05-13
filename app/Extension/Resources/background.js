@@ -19069,7 +19069,7 @@
     switch (env.kind) {
       case "tool_request": {
         maybeGreet(env, options);
-        await handleToolRequest(env, send, registry2);
+        await handleToolRequest(env, send, registry2, options.hydrateReady);
         return;
       }
       case "hello":
@@ -19103,7 +19103,10 @@
     sendHello(hello);
     greetedSet.add(req.mcpUuid);
   }
-  async function handleToolRequest(req, send, registry2) {
+  async function handleToolRequest(req, send, registry2, hydrateReady) {
+    if (hydrateReady !== undefined) {
+      await hydrateReady;
+    }
     const ctx = {
       mcpUuid: req.mcpUuid
     };
@@ -19615,7 +19618,7 @@
     host: hydrateTabsHost,
     refMapFlusher
   });
-  hydratePromise.catch(() => {});
+  var hydrateReady = hydratePromise.catch(() => {});
   var drainSource = {
     drainConsole: buffers.drainConsole.bind(buffers),
     drainNetwork: buffers.drainNetwork.bind(buffers)
@@ -19676,7 +19679,8 @@
       },
       greetedSet,
       extensionVersion: bgExtensionVersion,
-      userAgent: bgUserAgent
+      userAgent: bgUserAgent,
+      hydrateReady
     });
   });
   bridge.onStatus((status) => {

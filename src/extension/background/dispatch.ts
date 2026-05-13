@@ -231,6 +231,27 @@ export interface DispatchOptions {
      */
     extensionVersion?: string
     userAgent?:        string
+    /**
+     * Gate: tool_request handler execution waits for this promise before
+     * invoking any handler. Listener *registration* remains synchronous
+     * (Safari's nonpersistent SW requirement); only the dispatch *body* awaits
+     * this gate.
+     *
+     * Pass `hydratePromise.catch(() => {})` from the background composition
+     * root so that:
+     *   - A resolved promise (storage unavailable or hydration already done)
+     *     makes the await a microtask — essentially free.
+     *   - A pending promise holds dispatch until hydration completes, preventing
+     *     `refMap.allocate` from writing into an empty map that hydration will
+     *     subsequently blit over with stale allocateAt data.
+     *   - A rejected promise (storage failure) resolves the gate as if hydration
+     *     succeeded — in-memory state stays empty, identical to first-run. This
+     *     avoids deadlocking the MCP server when storage is broken.
+     *
+     * Omitting this field (or passing `undefined`) disables the gate — safe for
+     * tests that construct dispatch options without a hydration context.
+     */
+    hydrateReady?:     Promise<void>
 }
 
 /**
@@ -255,7 +276,7 @@ export async function dispatch(
         case 'tool_request': {
             // Phase 3: directed hello — first contact with a new mcpUuid.
             maybeGreet(env, options);
-            await handleToolRequest(env, send, registry);
+            await handleToolRequest(env, send, registry, options.hydrateReady);
             return;
         }
         case 'hello':
@@ -305,8 +326,22 @@ function maybeGreet(req: ToolRequest, options: DispatchOptions): void {
 async function handleToolRequest(
     req: ToolRequest,
     send: SendFn,
-    registry: ToolRegistry
+    registry: ToolRegistry,
+    hydrateReady?: Promise<void>
 ): Promise<void> {
+    // Gate: wait for hydration to complete before executing any handler.
+    // This prevents refMap.allocate() from writing ref IDs into an empty
+    // in-memory scope that a concurrent hydrateBackgroundState() would then
+    // blit over via allocateAt(), silently replacing the freshly-allocated
+    // ref with stale persisted data.
+    //
+    // Once resolved, awaiting this promise costs one microtask — negligible.
+    // Rejection is swallowed by the .catch(() => {}) at the call site, so a
+    // broken storage path does not deadlock the MCP server.
+    if(hydrateReady !== undefined) {
+        await hydrateReady;
+    }
+
     // Phase 2: `mcpUuid` is required on the envelope (validated by Zod before
     // this function is called). Use it directly from the typed request.
     const ctx: ToolHandlerContext = {
