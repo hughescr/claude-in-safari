@@ -4,8 +4,8 @@
 # Verifies that two concurrent MCP-server processes can co-exist against the
 # same App Group container without socket conflicts. Tests:
 #   - Both processes start successfully (distinct per-UUID sockets).
-#   - Both respond to `tools/list` (20 tools each).
-#   - Both respond to `ping`.
+#   - Both respond to `tools/list` (20 tools each) concurrently.
+#   - Both respond to `ping` concurrently.
 #   - Neither socket collides with the other.
 #
 # Full end-to-end tool calls (tabs_context_mcp, read_page etc.) require a live
@@ -42,23 +42,47 @@ REQUESTS=$(cat <<'EOF'
 EOF
 )
 
+# Temporary files for capturing each server's output.
+OUT_A="${TMPDIR}/smoke-multi-mcp-a-$$.txt"
+OUT_B="${TMPDIR}/smoke-multi-mcp-b-$$.txt"
+ERR_A="${TMPDIR}/smoke-multi-mcp-a-err-$$.txt"
+ERR_B="${TMPDIR}/smoke-multi-mcp-b-err-$$.txt"
+cleanup() {
+    rm -f "$OUT_A" "$OUT_B" "$ERR_A" "$ERR_B"
+}
+trap cleanup EXIT
+
 echo "Spawning MCP server A …"
-OUTPUT_A=$(printf '%s\n' "$REQUESTS" | "$BIN" 2>/dev/null &
+printf '%s\n' "$REQUESTS" | "$BIN" >"$OUT_A" 2>"$ERR_A" &
 A_PID=$!
-wait $A_PID)
 
-echo "Spawning MCP server B (concurrently) …"
-OUTPUT_B=$(printf '%s\n' "$REQUESTS" | "$BIN" 2>/dev/null &
+echo "Spawning MCP server B …"
+printf '%s\n' "$REQUESTS" | "$BIN" >"$OUT_B" 2>"$ERR_B" &
 B_PID=$!
-wait $B_PID)
 
-# Actually run both concurrently.
-A_OUT=$( printf '%s\n' "$REQUESTS" | "$BIN" 2>/dev/null )
-B_OUT=$( printf '%s\n' "$REQUESTS" | "$BIN" 2>/dev/null )
+echo "Waiting for both to complete (they run concurrently) …"
+A_EXIT=0
+B_EXIT=0
+wait "$A_PID" || A_EXIT=$?
+wait "$B_PID" || B_EXIT=$?
+
+if [[ $A_EXIT -ne 0 ]]; then
+    echo "FAIL: MCP server A exited with code $A_EXIT" >&2
+    echo "--- stderr A ---" >&2
+    cat "$ERR_A" >&2
+    exit 1
+fi
+if [[ $B_EXIT -ne 0 ]]; then
+    echo "FAIL: MCP server B exited with code $B_EXIT" >&2
+    echo "--- stderr B ---" >&2
+    cat "$ERR_B" >&2
+    exit 1
+fi
 
 check_output() {
     local label="$1"
     local output="$2"
+    local stderr_file="$3"
     local init_name tool_count ping_result
 
     init_name=$(printf '%s\n' "$output" | jq -r 'select(.id==1) | .result.serverInfo.name')
@@ -74,16 +98,43 @@ check_output() {
     if [[ "$ping_result" != "{}" ]]; then
         echo "FAIL [$label]: ping returned $ping_result" >&2; return 1
     fi
+
+    # Assert no socket-collision or ECONNREFUSED errors in stderr.
+    if grep -qiE "ECONNREFUSED|socket.*collision|address.*in.*use|EADDRINUSE" "$stderr_file"; then
+        echo "FAIL [$label]: socket collision / ECONNREFUSED detected in stderr:" >&2
+        grep -iE "ECONNREFUSED|socket.*collision|address.*in.*use|EADDRINUSE" "$stderr_file" >&2
+        return 1
+    fi
+
     echo "OK [$label]: initialize, tools/list (20 tools), ping all pass."
 }
 
-check_output "MCP-A" "$A_OUT"
-check_output "MCP-B" "$B_OUT"
+A_OUT=$(cat "$OUT_A")
+B_OUT=$(cat "$OUT_B")
+
+check_output "MCP-A" "$A_OUT" "$ERR_A"
+check_output "MCP-B" "$B_OUT" "$ERR_B"
+
+# Assert that both servers used distinct mcpUuid values by extracting them
+# from the initialize response serverInfo. The UUID is embedded in the log
+# lines written to stderr ("MCP instance UUID:").
+UUID_A=$(grep "MCP instance UUID:" "$ERR_A" | awk '{print $NF}' | head -1)
+UUID_B=$(grep "MCP instance UUID:" "$ERR_B" | awk '{print $NF}' | head -1)
+if [[ -n "$UUID_A" && -n "$UUID_B" ]]; then
+    if [[ "$UUID_A" == "$UUID_B" ]]; then
+        echo "FAIL: both MCP servers used the same UUID ($UUID_A)" >&2
+        exit 1
+    fi
+    echo "OK [UUID isolation]: A=$UUID_A B=$UUID_B (distinct)"
+else
+    echo "INFO: Could not extract UUIDs from stderr (App Group may be unavailable in this build)"
+fi
 
 echo ""
 echo "Multi-MCP smoke (MCP-mode-only) PASSED."
 echo ""
 echo "─── Manual end-to-end smoke (requires live Safari + extension) ──────────────"
+echo "# Requires: Safari running, extension installed via app/scripts/build-and-install.sh"
 echo ""
 echo "To verify full multi-MCP isolation with a live extension:"
 echo ""

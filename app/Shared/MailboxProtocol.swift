@@ -339,7 +339,7 @@ public enum Envelope: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: HeaderKey.self)
         // Enforce the wire protocol version BEFORE dispatching to the variant
-        // decoder. `docs/PROTOCOL.md` mandates `v: 1`; the TS side enforces
+        // decoder. `docs/PROTOCOL.md` mandates `v: 2`; the TS side enforces
         // via `z.literal(PROTOCOL_VERSION)` in `src/shared/envelope.ts`. Without
         // this guard a drifted peer sending `v: 2` would be silently accepted
         // and the variant decoder would happily produce a struct with a `v`
@@ -507,18 +507,6 @@ public enum MailboxLocation {
     private static let mcpUuidRegex = try! NSRegularExpression(
         pattern: #"^[0-9A-HJKMNPQRSTVWXYZ]{12}$"#
     )
-
-    /// Resolve the legacy single-client socket URL at `<App Group>/mailbox.sock`.
-    /// Used only for one-shot cleanup of the legacy path on MCP server startup.
-    /// Returns `nil` if the App Group container is unreachable.
-    public static func socketURL(appGroupId: String) -> URL? {
-        guard let containerURL = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
-        else {
-            return nil
-        }
-        return containerURL.appendingPathComponent(socketFileName)
-    }
 
     /// Resolve the directory that holds all per-MCP socket files:
     /// `<App Group>/mailboxes/`. Returns `nil` if the App Group container

@@ -125,17 +125,6 @@ final class MailboxClient: @unchecked Sendable {
 
     // MARK: - Init
 
-    /// Initialize a client targeting the legacy single-client
-    /// `<App Group>/mailbox.sock`. Retained for backward compatibility.
-    /// Throws `MailboxClientError.appGroupUnavailable` if the container
-    /// can't be resolved (missing entitlement or unprovisioned group).
-    init(appGroupId: String) throws {
-        guard let url = MailboxLocation.socketURL(appGroupId: appGroupId) else {
-            throw MailboxClientError.appGroupUnavailable
-        }
-        self.socketURL = url
-    }
-
     /// Initialize a client targeting a per-MCP-server socket at
     /// `<App Group>/mailboxes/<mcpUUID>.sock`.
     ///

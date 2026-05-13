@@ -13,21 +13,24 @@ import Foundation
 ///   processes.
 /// - `atexit` handlers are *not* re-entrant with each other; the handler
 ///   itself is idempotent (double-unlink is benign).
-/// - Signal handlers must use only async-signal-safe functions. We call
-///   `unlink(2)` (signal-safe per POSIX) and avoid Foundation / Swift
-///   runtime calls.
+/// - Signal handlers MUST use only async-signal-safe functions per POSIX.
+///   The `socketCStr` and `lockCStr` globals are plain UnsafeMutablePointer<CChar>
+///   values allocated once and never freed (process-lifetime). The signal
+///   handler reads them with raw pointer arithmetic and calls only
+///   `unlink(2)` + `_exit(3)` — both async-signal-safe per POSIX.
+///   No Swift runtime calls, no ARC operations, no closures with captures.
 enum MCPServerCleanup {
 
     // MARK: - Internal state
 
-    // C strings stored as static storage that outlive the process lifetime.
-    // Signal handlers are not allowed to call malloc or use Swift classes,
-    // so we store the paths in fixed-size C-string buffers.
-    //
-    // Max Unix socket path length on macOS is 104 bytes (sun_path field of
-    // sockaddr_un). We use 256 bytes to give room for the lock suffix.
-    private static var socketPathBuf: [CChar] = .init(repeating: 0, count: 256)
-    private static var lockPathBuf:   [CChar] = .init(repeating: 0, count: 256)
+    // Raw C-string pointers allocated once at `register(...)` time.
+    // These outlive the process. The signal handler reads them without
+    // going through the Swift runtime (no array bridging, no ARC).
+    // `nonisolated(unsafe)` suppresses the Swift 6 concurrency warning
+    // for mutable global state that is intentionally written once
+    // before signal handlers are installed.
+    nonisolated(unsafe) private static var socketCStr: UnsafeMutablePointer<CChar>? = nil
+    nonisolated(unsafe) private static var lockCStr:   UnsafeMutablePointer<CChar>? = nil
 
     // MARK: - Public API
 
@@ -38,34 +41,59 @@ enum MCPServerCleanup {
     ///   - socketPath: Absolute path to `<uuid>.sock`.
     ///   - lockPath:   Absolute path to `<uuid>.sock.lock`.
     static func register(socketPath: String, lockPath: String) {
-        // Copy paths into the static C-string buffers. Truncate silently if
-        // longer than the buffer (the macOS 104-byte limit makes this
-        // practically unreachable for App Group paths).
-        _ = socketPath.withCString { src -> size_t in strlcpy(&socketPathBuf, src, socketPathBuf.count) }
-        _ = lockPath.withCString   { src -> size_t in strlcpy(&lockPathBuf,   src, lockPathBuf.count)   }
+        // Allocate C strings in heap memory that outlives this call frame.
+        // strdup(3) is async-signal-safe only in that the returned pointer
+        // can be passed to unlink(2); we call strdup here, in normal context,
+        // not in the signal handler.
+        socketCStr = Darwin.strdup(socketPath)
+        lockCStr   = Darwin.strdup(lockPath)
 
         // atexit handler — called on normal process exit (return from main,
         // exit(3), or C++ exception unwind). Not called for SIGKILL.
+        // atexit runs in normal (non-signal) context so Swift calls are safe here.
         Darwin.atexit {
-            MCPServerCleanup.unlinkBoth()
+            MCPServerCleanup.unlinkBothRaw()
         }
 
         // SIGTERM — sent by launchd and most graceful-kill facilities.
-        Darwin.signal(SIGTERM, SIG_IGN) // First suppress default action.
-        Darwin.signal(SIGTERM) { _ in
-            MCPServerCleanup.unlinkBoth()
-            // Re-raise so the process still exits with the right status
-            // (callers that `wait4`-based on signal exit code need this).
-            Darwin.signal(SIGTERM, SIG_DFL)
-            Darwin.raise(SIGTERM)
-        }
+        // Use sigaction(2) with a plain C function pointer so the handler is
+        // async-signal-safe: only unlink(2) and _exit(3) are called.
+        // The closure captures nothing (no ARC, no Swift runtime state).
+        //
+        // NOTE: Swift names the sigaction(2) syscall and the sigaction struct
+        // identically in the Darwin module. Writing `Darwin.sigaction(sig, &sa, nil)`
+        // when `sa` is a `sigaction` struct causes the compiler to resolve the call
+        // as the struct's memberwise initializer. Work around the ambiguity by
+        // passing the address via `withUnsafePointer(to:)`.
+        var termAction = sigaction(
+            __sigaction_u: unsafeBitCast(
+                { (_: Int32) in
+                    // async-signal-safe: only raw pointer reads + unlink(2) + _exit(3).
+                    if let s = MCPServerCleanup.socketCStr { Darwin.unlink(s) }
+                    if let l = MCPServerCleanup.lockCStr   { Darwin.unlink(l) }
+                    Darwin._exit(128 + SIGTERM)
+                } as @convention(c) (Int32) -> Void,
+                to: __sigaction_u.self
+            ),
+            sa_mask: 0,
+            sa_flags: 0
+        )
+        _ = withUnsafePointer(to: &termAction) { sigaction(SIGTERM, $0, nil) }
 
         // SIGINT — Ctrl-C in a terminal.
-        Darwin.signal(SIGINT) { _ in
-            MCPServerCleanup.unlinkBoth()
-            Darwin.signal(SIGINT, SIG_DFL)
-            Darwin.raise(SIGINT)
-        }
+        var intAction = sigaction(
+            __sigaction_u: unsafeBitCast(
+                { (_: Int32) in
+                    if let s = MCPServerCleanup.socketCStr { Darwin.unlink(s) }
+                    if let l = MCPServerCleanup.lockCStr   { Darwin.unlink(l) }
+                    Darwin._exit(128 + SIGINT)
+                } as @convention(c) (Int32) -> Void,
+                to: __sigaction_u.self
+            ),
+            sa_mask: 0,
+            sa_flags: 0
+        )
+        _ = withUnsafePointer(to: &intAction) { sigaction(SIGINT, $0, nil) }
     }
 
     /// Imperatively run the cleanup now (called at the end of `runMCPServerMode`
@@ -73,15 +101,15 @@ enum MCPServerCleanup {
     /// Idempotent — `unlink` on an already-gone path returns `ENOENT`, which
     /// we ignore.
     static func cleanupNow() {
-        unlinkBoth()
+        unlinkBothRaw()
     }
 
     // MARK: - Internal
 
-    /// Unlink both the socket and the lock files. Uses only async-signal-safe
-    /// POSIX calls so it is safe to call from a signal handler.
-    private static func unlinkBoth() {
-        _ = Darwin.unlink(socketPathBuf)
-        _ = Darwin.unlink(lockPathBuf)
+    /// Unlink both files using the raw C-string pointers. Uses only
+    /// async-signal-safe POSIX calls so it is safe to call from a signal handler.
+    private static func unlinkBothRaw() {
+        if let s = socketCStr { _ = Darwin.unlink(s) }
+        if let l = lockCStr   { _ = Darwin.unlink(l) }
     }
 }

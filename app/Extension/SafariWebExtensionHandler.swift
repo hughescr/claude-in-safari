@@ -105,17 +105,22 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         }
 
         // Build a per-request MailboxClient targeting <mcpUuid>.sock.
-        // For hello/heartbeat without a valid mcpUuid we fall back to the
-        // legacy single-client path; for tool_response the mcpUuid is
-        // always set by the JS dispatcher (Phase 2 guaranteed field).
+        // Envelopes without a valid mcpUuid (sentinel "000000000000") are
+        // lifecycle envelopes (undirected hello, heartbeat) that arrived
+        // without routing information. The legacy mailbox.sock path no longer
+        // exists (Phase 3 removed it). Log at error level and drop — the
+        // sender has no way to receive a response anyway.
+        if mcpUuid == "000000000000" {
+            logger.error(
+                "Dropping lifecycle envelope without mcpUuid (kind: \(String(describing: envelope), privacy: .public)); legacy socket path is gone"
+            )
+            // Ack the JS side so the port promise resolves cleanly.
+            complete(context: context, response: makeAck(id: envelopeId, mcpUuid: mcpUuid))
+            return
+        }
         let client: MailboxClient
         do {
-            if mcpUuid == "000000000000" {
-                // Undirected lifecycle envelope — use legacy socket path.
-                client = try MailboxClient(appGroupId: AppConstants.appGroupId)
-            } else {
-                client = try MailboxClient(appGroupId: AppConstants.appGroupId, mcpUUID: mcpUuid)
-            }
+            client = try MailboxClient(appGroupId: AppConstants.appGroupId, mcpUUID: mcpUuid)
         } catch {
             logger.error(
                 "Failed to construct MailboxClient for mcpUuid=\(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)"

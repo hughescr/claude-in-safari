@@ -109,7 +109,11 @@ struct ClaudeSafariConnectorApp {
         }
 
         // ── Step 2: One-shot legacy cleanup of mailbox.sock ──────────────────
-        if let legacyURL = MailboxLocation.socketURL(appGroupId: AppConstants.appGroupId) {
+        // Construct the legacy path directly without the removed overload.
+        if let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AppConstants.appGroupId
+        ) {
+            let legacyURL = containerURL.appendingPathComponent(MailboxLocation.socketFileName)
             let legacyPath = legacyURL.path
             let legacyLockPath = legacyPath + ".lock"
             if FileManager.default.fileExists(atPath: legacyPath) {
@@ -211,7 +215,8 @@ struct ClaudeSafariConnectorApp {
     /// - ECONNREFUSED or ENOENT → peer gone; unlink `.sock` and `.sock.lock`.
     /// - Successful connect → peer alive; close immediately, leave alone.
     /// - Other errors → log and leave alone (conservative).
-    private static func reaperSweep(mailboxesDir: URL, logger: Logger) {
+    /// Internal visibility so tests can call this directly via `@testable import`.
+    static func reaperSweep(mailboxesDir: URL, logger: Logger) {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
             at: mailboxesDir,
@@ -260,19 +265,18 @@ struct ClaudeSafariConnectorApp {
                     let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
                         Darwin.poll(ptr, 1, 100) // 100ms
                     }
-                    close(s)
                     if pollResult > 0 {
-                        // Connected (or got an error revent). Check SO_ERROR.
+                        // Connected (or got an error revent). Check SO_ERROR on `s`
+                        // BEFORE closing it — SO_ERROR is a per-socket property and
+                        // must be queried on the socket that attempted the connect.
                         var soError: Int32 = 0
                         var soErrorLen = socklen_t(MemoryLayout<Int32>.size)
-                        let tmpFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-                        if tmpFd >= 0 {
-                            getsockopt(tmpFd, SOL_SOCKET, SO_ERROR, &soError, &soErrorLen)
-                            Darwin.close(tmpFd)
-                        }
+                        getsockopt(s, SOL_SOCKET, SO_ERROR, &soError, &soErrorLen)
+                        close(s)
                         shouldUnlink = soError == ECONNREFUSED
                     } else {
                         // Timeout or poll error — conservative: leave alone.
+                        close(s)
                         shouldUnlink = false
                     }
                 } else if e == ECONNREFUSED || e == ENOENT {
@@ -288,9 +292,42 @@ struct ClaudeSafariConnectorApp {
             }
 
             if shouldUnlink {
+                // Before unlinking, take a non-blocking exclusive flock on
+                // <path>.lock to guard against the race where a peer is
+                // mid-bind. A peer that is alive (even in bind→listen window)
+                // holds LOCK_EX on its own lock file. If we can't acquire
+                // LOCK_EX | LOCK_NB, the peer is alive — leave it alone.
+                //
+                // Swift's name lookup for `flock` resolves to the C struct type
+                // (`struct flock` used by fcntl F_SETLK) rather than the BSD
+                // `flock(2)` function. Disambiguate via dlsym, matching the
+                // same pattern used in IPCMailbox.flockSyscall.
+                let flockFn: @convention(c) (Int32, Int32) -> Int32 = {
+                    let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
+                    return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
+                }()
+                let lockPath = path + ".lock"
+                let lockFd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
+                if lockFd >= 0 {
+                    let flockResult = flockFn(lockFd, LOCK_EX | LOCK_NB)
+                    if flockResult != 0 && errno == EWOULDBLOCK {
+                        // Peer is alive and holds the lock — skip this socket.
+                        Darwin.close(lockFd)
+                        logger.info(
+                            "Reaper: lock held by live peer at \(path, privacy: .public); skipping"
+                        )
+                        continue
+                    }
+                    // Either we acquired the lock or open/flock failed for
+                    // an unexpected reason. In both cases the peer is gone
+                    // (or the lock file doesn't exist) — proceed to unlink.
+                    // Release the lock and close before removing.
+                    _ = flockFn(lockFd, LOCK_UN)
+                    Darwin.close(lockFd)
+                }
                 logger.info("Reaper: unlinking stale socket at \(path, privacy: .public)")
                 try? fm.removeItem(atPath: path)
-                try? fm.removeItem(atPath: path + ".lock")
+                try? fm.removeItem(atPath: lockPath)
             }
         }
     }

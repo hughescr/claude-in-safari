@@ -172,46 +172,38 @@ final class ToolDispatcher: @unchecked Sendable {
         ).isEmpty
         if mailbox.isListening && !safariRunning {
             logger.info(
-                "Cold-launch pre-check: Safari not running (isBgPageReady=\(self.mailbox.isBgPageReady, privacy: .public)) — launching Safari and waiting for bg page"
+                "Cold-launch pre-check: Safari not running — launching Safari proactively"
             )
             // Launch Safari pro-actively. NSWorkspace.openApplication is
             // idempotent when Safari is already running (returns the existing
             // instance). We use `activates: false` so we don't steal focus
             // from whatever the user is doing.
+            //
+            // IMPORTANT: we do NOT await `mailbox.waitForBgPageReady` here.
+            // The directed hello that flips `isBgPageReady` is sent by the
+            // bg page ONLY in response to an inbound tool_request envelope —
+            // so gating dispatch on `isBgPageReady` before sending the
+            // tool_request creates a deadlock. Instead we launch Safari, then
+            // proceed directly to dispatch. The `awaitResponse` below handles
+            // the extended cold-launch wait (up to `requestTimeout`, typically
+            // 30s). The directed hello arrives on the IPC socket before the
+            // tool_response and idempotently flips `isBgPageReady` for
+            // subsequent calls.
             let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
             config.addsToRecentItems = false
-            try await withCheckedThrowingContinuation { (launchCont: CheckedContinuation<Void, Error>) in
-                NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
-                    guard let self else {
-                        launchCont.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
-                        return
-                    }
-                    if let launchError {
-                        self.logger.error(
-                            "Cold-launch pre-check: Safari launch failed: \(String(describing: launchError), privacy: .public)"
-                        )
-                        launchCont.resume(throwing: DispatchError.browserUnavailable(
-                            "Safari is not running and could not be launched: \(launchError.localizedDescription)"
-                        ))
-                    } else {
-                        launchCont.resume()
-                    }
+            // Fire-and-forget: if the launch fails, dispatchMessage will
+            // also fail and the error-triggered fallback handles it. We
+            // don't block here because failing-fast on a launch error would
+            // miss the case where Safari is already starting up (race).
+            NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
+                if let launchError {
+                    self?.logger.warning(
+                        "Cold-launch: Safari launch returned error (may already be starting): \(String(describing: launchError), privacy: .public)"
+                    )
                 }
             }
-            // Wait for the bg page to announce itself via Hello.
-            // Headroom: 25s = generous bootstrap ceiling (empirical 7-13s)
-            // with 5s left for the dispatchMessage round-trip.
-            let bgReadyTimeout = requestTimeout - 5.0
-            do {
-                try await mailbox.waitForBgPageReady(timeout: max(bgReadyTimeout, 5.0))
-            } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
-                throw DispatchError.browserUnavailable(
-                    "Safari did not become ready within \(Int(max(bgReadyTimeout, 5.0)))s — extension may not be installed or enabled"
-                )
-            }
-            logger.info("Cold-launch pre-check complete: bg page is ready, proceeding with dispatch")
         }
 
         // Default path: push the tool_request to the Safari extension's

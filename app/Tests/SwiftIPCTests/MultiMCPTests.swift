@@ -1,5 +1,6 @@
 import XCTest
 import Darwin
+import os.log
 @testable import ClaudeSafariConnector
 
 /// Phase 3 — multi-MCP-server tests.
@@ -71,7 +72,10 @@ final class MultiMCPTests: XCTestCase {
 
     // MARK: - Reaper: stale socket
 
-    /// After creating a socket file with no listener, the reaper should unlink it.
+    /// After creating a socket file with no listener, the production `reaperSweep`
+    /// should unlink it. This test calls `ClaudeSafariConnectorApp.reaperSweep`
+    /// directly (via `@testable import`) rather than a replicated helper, so a
+    /// bug in the production code will be caught here.
     func testReaperUnlinksStaleSocket() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("csc-reaper-\(UUID().uuidString.prefix(8))")
@@ -81,10 +85,8 @@ final class MultiMCPTests: XCTestCase {
         let sockPath = dir.appendingPathComponent("ABCDEF123456.sock").path
         let lockPath = sockPath + ".lock"
 
-        // Create a socket file with no listener (just touch it — no bind/listen).
-        // We can't do `socket() + bind()` here without cleaning up, so instead we
-        // create a socket file, bind it (no listen), then close the fd. This leaves
-        // an `ECONNREFUSED`-producing socket path.
+        // Create a socket file with no listener: bind(2) without listen(2),
+        // then close the fd. Any connect(2) attempt will return ECONNREFUSED.
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(fd, 0)
 
@@ -107,7 +109,7 @@ final class MultiMCPTests: XCTestCase {
             }
         }
         XCTAssertEqual(bindResult, 0, "bind() should succeed on a clean path")
-        Darwin.close(fd)  // Close WITHOUT calling listen() — connect() will get ECONNREFUSED.
+        Darwin.close(fd)  // Close WITHOUT listen() — connect() will get ECONNREFUSED.
 
         // Create the lock file too (reaper should also unlink it).
         FileManager.default.createFile(atPath: lockPath, contents: nil)
@@ -116,19 +118,16 @@ final class MultiMCPTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath), "socket file should exist before reaper")
         XCTAssertTrue(FileManager.default.fileExists(atPath: lockPath), "lock file should exist before reaper")
 
-        // Run the reaper.
-        // We call the internal `reaperSweep` by constructing the expected call chain.
-        // Since `reaperSweep` is a private static func on `ClaudeSafariConnectorApp`,
-        // we test it indirectly: we know any socket with no listener produces
-        // ECONNREFUSED. To keep the test self-contained, we replicate the reaper logic
-        // using the same POSIX calls.
-        reapDirectory(dir: dir)
+        // Call the production reaper directly.
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "ReaperTest")
+        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir, logger: logger)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: sockPath), "Reaper should have unlinked stale socket")
         XCTAssertFalse(FileManager.default.fileExists(atPath: lockPath), "Reaper should have unlinked stale lock")
     }
 
-    /// After starting a live mailbox, the reaper should leave the socket alone.
+    /// After starting a live mailbox, the production `reaperSweep` should leave
+    /// the socket alone (live socket has a listener → connect succeeds).
     func testReaperPreservesLiveSocket() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("csc-reaper-live-\(UUID().uuidString.prefix(8))")
@@ -143,8 +142,9 @@ final class MultiMCPTests: XCTestCase {
         // Verify the socket file exists.
         XCTAssertTrue(FileManager.default.fileExists(atPath: sockURL.path), "live socket should exist")
 
-        // Run the reaper against this directory.
-        reapDirectory(dir: dir)
+        // Call the production reaper directly.
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "ReaperTest")
+        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir, logger: logger)
 
         // The mailbox's socket should still be there (live listener).
         XCTAssertTrue(FileManager.default.fileExists(atPath: sockURL.path), "Reaper should NOT unlink a live socket")
@@ -215,62 +215,4 @@ final class MultiMCPTests: XCTestCase {
         XCTAssertEqual(h.extensionVersion, "2.0.0")
     }
 
-    // MARK: - Helpers
-
-    /// Replicate the reaper logic: probe-connect each .sock in a directory and
-    /// unlink stale ones. Used by `testReaperUnlinksStaleSocket` and
-    /// `testReaperPreservesLiveSocket` since `reaperSweep` is private.
-    private func reapDirectory(dir: URL) {
-        let fm = FileManager.default
-        guard let contents = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
-        let sockFiles = contents.filter { $0.pathExtension == "sock" }
-        for sockURL in sockFiles {
-            let path = sockURL.path
-            let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-            guard s >= 0 else { continue }
-
-            var addr = sockaddr_un()
-            addr.sun_family = sa_family_t(AF_UNIX)
-            guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-                Darwin.close(s); continue
-            }
-            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: path.utf8.count + 1) { cptr in
-                    _ = strcpy(cptr, path)
-                }
-            }
-            let sunLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-            var flags = fcntl(s, F_GETFL, 0)
-            flags |= O_NONBLOCK
-            _ = fcntl(s, F_SETFL, flags)
-
-            let result = withUnsafePointer(to: &addr) { ptr -> Int32 in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.connect(s, saPtr, sunLen)
-                }
-            }
-            if result == 0 {
-                Darwin.close(s)  // live, leave alone
-            } else {
-                let e = errno
-                if e == EINPROGRESS {
-                    var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
-                    let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in Darwin.poll(ptr, 1, 100) }
-                    Darwin.close(s)
-                    if pollResult > 0 {
-                        // EINPROGRESS resolved — check SO_ERROR; if ECONNREFUSED, unlink.
-                        // (In tests we know the bound-but-not-listened socket falls here.)
-                        try? fm.removeItem(atPath: path)
-                        try? fm.removeItem(atPath: path + ".lock")
-                    }
-                } else if e == ECONNREFUSED || e == ENOENT {
-                    Darwin.close(s)
-                    try? fm.removeItem(atPath: path)
-                    try? fm.removeItem(atPath: path + ".lock")
-                } else {
-                    Darwin.close(s)
-                }
-            }
-        }
-    }
 }

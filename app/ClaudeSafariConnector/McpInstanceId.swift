@@ -12,8 +12,8 @@ import Security
 ///
 /// Phase 2 uses this UUID to stamp every `ToolRequest` envelope so the
 /// extension can route responses back to the correct MCP server process.
-/// Phase 3 will reuse the same UUID as a component of the per-server Unix
-/// socket path.
+/// Phase 3 reuses the same UUID as a component of the per-server Unix
+/// socket path (`<App Group>/mailboxes/<mcpUuid>.sock`).
 public enum McpInstanceId {
 
     /// Crockford base-32 alphabet (32 symbols, no I/L/O/U).
@@ -21,17 +21,22 @@ public enum McpInstanceId {
         Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 
     /// Generate a fresh 12-character Crockford base-32 identifier from
-    /// 60 bits of `SecRandomCopyBytes`. Returns a fixed fallback string on
-    /// the (extremely unlikely) event that the OS fails to provide entropy
-    /// — in that case the single-server flow still works but two processes
-    /// might share the same UUID (acceptable for Phase 2's single-server
-    /// scenario; Phase 3 adds uniqueness validation).
+    /// 60 bits of `SecRandomCopyBytes`.
+    ///
+    /// `SecRandomCopyBytes` failing is not recoverable: it would mean the OS
+    /// kernel has lost the ability to produce entropy, which makes any
+    /// per-process uniqueness guarantee impossible. Continuing with a sentinel
+    /// value would silently route multiple concurrent server processes to the
+    /// same socket, causing data corruption. We therefore call `_exit(1)` with
+    /// a stderr diagnostic rather than return a placeholder.
     public static func generate() -> String {
         // We need 60 bits of entropy, packed into 8 bytes (64 bits).
         var bytes = [UInt8](repeating: 0, count: 8)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            // Fallback: a deterministic but obviously-placeholder value.
-            return "000000000000"
+            // SecRandomCopyBytes failed — the OS cannot produce entropy.
+            // Continuing is unsafe (two processes might share a socket path).
+            fputs("ClaudeSafariConnector: SecRandomCopyBytes failed — cannot generate a unique MCP instance ID. Aborting.\n", stderr)
+            Darwin._exit(1)
         }
 
         // Interpret the 8 bytes as a big-endian UInt64, then extract the
