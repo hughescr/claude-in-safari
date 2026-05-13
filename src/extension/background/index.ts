@@ -274,9 +274,12 @@ const greetedSet: GreetedSet = ((): GreetedSet => {
     if(storageSession !== undefined) {
         void storageSession.get(STORAGE_KEY_GREETED_SET).then((result) => {
             const raw = result[STORAGE_KEY_GREETED_SET];
-            if(Array.isArray(raw)) {
-                for(const uuid of raw) {
-                    if(typeof uuid === 'string') { mem.add(uuid); }
+            if(!Array.isArray(raw)) {
+                return;
+            }
+            for(const uuid of raw) {
+                if(typeof uuid === 'string') {
+                    mem.add(uuid);
                 }
             }
         }).catch(() => {

@@ -13,15 +13,19 @@ import Foundation
 //   socket placed inside the App Group container so both the .app (sandboxed
 //   to its own container plus the group container) and the .appex (sandboxed
 //   to *only* the group container) can reach it.
-// - Path: `<appGroupContainer>/mailbox.sock`. Unix-socket paths inside the
-//   shared App Group container are reachable from both processes; this is
-//   the canonical pattern Apple documents for App-Group IPC. We avoid
-//   `/private/tmp` and `~/Library` because the .appex sandbox blocks both.
+// - Paths: `<appGroupContainer>/mailboxes/<uuid>.sock`, one per MCP server
+//   process. Each MCP server generates a 12-char Crockford base-32 UUID at
+//   startup and binds its own socket in the `mailboxes/` subdirectory.
+//   Unix-socket paths inside the shared App Group container are reachable from
+//   both processes; this is the canonical pattern Apple documents for App-Group
+//   IPC. We avoid `/private/tmp` and `~/Library` because the .appex sandbox
+//   blocks both.
 // - Each direction is one Envelope JSON object preceded by a 4-byte big-endian
 //   unsigned-int length prefix. The length covers the JSON bytes only.
-// - The .app accepts at most one client at a time (the .appex's
-//   `SafariWebExtensionHandler` connection). On disconnect, the listener
-//   resumes accepting the next connect.
+// - The .appex's `SafariWebExtensionHandler` resolves the destination socket
+//   from the `mcpUuid` field in the response envelope and routes each response
+//   to the originating MCP server's socket. Multiple concurrent MCP servers
+//   are each served by their own socket.
 //
 // ## Why a Unix socket and not a file queue
 //
@@ -495,8 +499,9 @@ public enum MailboxFraming {
 // MARK: - App-Group socket path
 
 public enum MailboxLocation {
-    /// Socket file name inside the App Group container (legacy single-client path).
-    public static let socketFileName = "mailbox.sock"
+    /// Legacy socket file name used by the pre-multi-MCP single-client build.
+    /// Now only referenced during the one-shot migration cleanup in `App.swift`.
+    public static let legacySocketFileName = "mailbox.sock"
 
     /// Subdirectory name inside the App Group container that holds all
     /// per-MCP-server socket files. Created by the MCP server on startup.

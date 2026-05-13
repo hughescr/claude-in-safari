@@ -113,7 +113,7 @@ struct ClaudeSafariConnectorApp {
         if let containerURL = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: AppConstants.appGroupId
         ) {
-            let legacyURL = containerURL.appendingPathComponent(MailboxLocation.socketFileName)
+            let legacyURL = containerURL.appendingPathComponent(MailboxLocation.legacySocketFileName)
             let legacyPath = legacyURL.path
             let legacyLockPath = legacyPath + ".lock"
             if FileManager.default.fileExists(atPath: legacyPath) {

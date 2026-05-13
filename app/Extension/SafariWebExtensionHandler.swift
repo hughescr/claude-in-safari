@@ -234,7 +234,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             // Last-ditch effort: send a minimal protocol error.
             item.userInfo = [
                 SFExtensionMessageKey: [
-                    "v": AppConstants.protocolVersion,
+                    "v": mailboxProtocolVersion,
                     "id": response.id,
                     "kind": "tool_response",
                     "ok": false,

@@ -19421,12 +19421,15 @@
         continue;
       }
       const typedPair = pair;
-      const tabId = Number(typedPair[0]);
+      if (typeof typedPair[0] !== "number") {
+        continue;
+      }
+      const tabId = typedPair[0];
       if (!Number.isInteger(tabId) || tabId < 0) {
         continue;
       }
       const rawByMcp = typedPair[1];
-      if (typeof rawByMcp !== "object" || rawByMcp === null) {
+      if (typeof rawByMcp !== "object" || rawByMcp === null || Array.isArray(rawByMcp)) {
         continue;
       }
       const byMcp = parseMcpByTab(rawByMcp);
@@ -19634,11 +19637,12 @@
     if (storageSession !== undefined) {
       storageSession.get(STORAGE_KEY_GREETED_SET).then((result) => {
         const raw = result[STORAGE_KEY_GREETED_SET];
-        if (Array.isArray(raw)) {
-          for (const uuid3 of raw) {
-            if (typeof uuid3 === "string") {
-              mem.add(uuid3);
-            }
+        if (!Array.isArray(raw)) {
+          return;
+        }
+        for (const uuid3 of raw) {
+          if (typeof uuid3 === "string") {
+            mem.add(uuid3);
           }
         }
       }).catch(() => {});

@@ -283,8 +283,12 @@ export async function dispatch(
  */
 function maybeGreet(req: ToolRequest, options: DispatchOptions): void {
     const { sendHello, greetedSet } = options;
-    if(sendHello === undefined || greetedSet === undefined) { return; }
-    if(greetedSet.has(req.mcpUuid)) { return; }
+    if(sendHello === undefined || greetedSet === undefined) {
+        return;
+    }
+    if(greetedSet.has(req.mcpUuid)) {
+        return;
+    }
 
     const hello: Hello = {
         v:                PROTOCOL_VERSION,

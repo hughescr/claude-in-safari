@@ -148,12 +148,15 @@ function parseRefMapSnapshot(raw: unknown): ParsedRefMapSnapshot | undefined {
             continue;
         }
         const typedPair = pair as [unknown, unknown];
-        const tabId = Number(typedPair[0]);
+        if(typeof typedPair[0] !== 'number') {
+            continue;
+        }
+        const tabId = typedPair[0];
         if(!Number.isInteger(tabId) || tabId < 0) {
             continue;
         }
         const rawByMcp: unknown = typedPair[1];
-        if(typeof rawByMcp !== 'object' || rawByMcp === null) {
+        if(typeof rawByMcp !== 'object' || rawByMcp === null || Array.isArray(rawByMcp)) {
             continue;
         }
         const byMcp = parseMcpByTab(rawByMcp as Record<string, unknown>);
