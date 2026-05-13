@@ -102,7 +102,16 @@ final class IPCMailbox: @unchecked Sendable {
     ///
     /// FIFO order is preserved: connections are queued and drained in arrival
     /// order so no sender is indefinitely starved.
+    ///
+    /// Capped at `maxPendingClientFds` (16). Realistic steady-state concurrency
+    /// is 2–4 (one parallel-tool-call burst per MCP server). If the queue
+    /// overflows, the incoming fd is closed immediately with a warning log.
+    /// Exceeding 16 pending connections indicates a wedged active peer or a
+    /// pathological client; dropping is preferable to fd exhaustion.
     private var pendingClientFds: [Int32] = []
+    /// Maximum number of accepted-but-not-yet-promoted client fds we hold
+    /// before dropping incoming connections. See `pendingClientFds`.
+    private static let maxPendingClientFds = 16
 
     private var listenSource: DispatchSourceRead?
     private var readSource: DispatchSourceRead?
@@ -547,12 +556,17 @@ final class IPCMailbox: @unchecked Sendable {
     /// remove the socket file. Safe to call multiple times.
     func stop() {
         ipcQueue.sync {
-            self._closeClientLocked()
-            // Drain any pending (not-yet-promoted) client fds. These were
-            // accepted but never promoted to the active slot; close them now
-            // so we don't leak fds on shutdown.
+            // Drain any pending (not-yet-promoted) client fds BEFORE calling
+            // _closeClientLocked. Order matters: _closeClientLocked promotes
+            // the first entry from pendingClientFds to the active slot when it
+            // finds the queue non-empty. If we called _closeClientLocked first,
+            // the promoted peer's fd and read source would leak — they survive
+            // as the new active client but no subsequent stop() code closes
+            // them. By draining pendingClientFds first, _closeClientLocked sees
+            // an empty queue and only tears down the current active client.
             for fd in self.pendingClientFds { close(fd) }
             self.pendingClientFds.removeAll()
+            self._closeClientLocked()
             self.listenSource?.cancel()
             self.listenSource = nil
             try? FileManager.default.removeItem(at: self.socketURL)
@@ -791,6 +805,34 @@ final class IPCMailbox: @unchecked Sendable {
 
     // MARK: - Accept / read loop (runs on ipcQueue)
 
+    /// Apply per-client socket configuration to a freshly accepted or promoted fd.
+    ///
+    /// Called from both `handleAccept` and `_promoteClient` so that every active
+    /// client — whether it was the first accepted connection or a promoted queued
+    /// connection — gets identical socket settings. Before this helper existed,
+    /// `_promoteClient` skipped SO_SNDBUF/SO_RCVBUF, meaning promoted peers
+    /// inherited the kernel default (~8 KiB) while directly-accepted peers got 1 MiB.
+    /// That asymmetry was non-fatal (writeAll uses poll(POLLOUT) to handle EAGAIN)
+    /// but introduced avoidable performance variance on screenshot-sized responses.
+    private func configureClientFd(_ cfd: Int32) {
+        // Bump the socket send and receive buffers to 1 MiB so that
+        // large frames (e.g. computer.screenshot's 200–500 KiB base64
+        // PNG dataUrl) fit in a single write without hitting EAGAIN.
+        // Non-fatal: writeAll handles EAGAIN via poll(POLLOUT), so
+        // correctness is preserved even if the setsockopt is capped.
+        var sndBuf: Int32 = 1 * 1024 * 1024
+        if setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+            logger.warning("configureClientFd: setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
+        }
+        var rcvBuf: Int32 = 1 * 1024 * 1024
+        if setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
+            logger.warning("configureClientFd: setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
+        }
+        var flags = fcntl(cfd, F_GETFL, 0)
+        flags |= O_NONBLOCK
+        _ = fcntl(cfd, F_SETFL, flags)
+    }
+
     private func handleAccept() {
         // We only support one client at a time, but the listen backlog
         // can hold multiple queued connections under a single dispatch
@@ -842,6 +884,17 @@ final class IPCMailbox: @unchecked Sendable {
                 // queued at the OS level before they reach accept(). This
                 // queue is an additional application-level safety net for the
                 // window between accept() and promotion.
+                //
+                // Cap at maxPendingClientFds (16). Above this something is
+                // wrong upstream (wedged active peer or pathological client);
+                // dropping the incoming fd is preferable to fd exhaustion.
+                guard pendingClientFds.count < Self.maxPendingClientFds else {
+                    logger.warning(
+                        "pendingClientFds overflow (count=\(self.pendingClientFds.count, privacy: .public)); closing incoming fd to prevent fd exhaustion"
+                    )
+                    close(cfd)
+                    continue acceptLoop
+                }
                 pendingClientFds.append(cfd)
                 continue acceptLoop
             }
@@ -861,23 +914,7 @@ final class IPCMailbox: @unchecked Sendable {
                 for w in waiters { w.continuation.resume() }
             }
 
-            // Bump the socket send and receive buffers to 1 MiB so that
-            // large frames (e.g. computer.screenshot's 200–500 KiB base64
-            // PNG dataUrl) fit in a single write without hitting EAGAIN.
-            // Non-fatal: writeAll handles EAGAIN via poll(POLLOUT), so
-            // correctness is preserved even if the setsockopt is capped.
-            var sndBuf: Int32 = 1 * 1024 * 1024
-            if setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
-                logger.warning("accept: setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
-            }
-            var rcvBuf: Int32 = 1 * 1024 * 1024
-            if setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
-                logger.warning("accept: setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
-            }
-
-            var flags = fcntl(cfd, F_GETFL, 0)
-            flags |= O_NONBLOCK
-            _ = fcntl(cfd, F_SETFL, flags)
+            configureClientFd(cfd)
 
             let rsrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: ipcQueue)
             rsrc.setEventHandler { [weak self] in
@@ -965,6 +1002,13 @@ final class IPCMailbox: @unchecked Sendable {
                 )
                 inboundBuffer.removeFirst(consumed)
                 if let id = MailboxFraming.extractIdLoosely(fromBody: body) {
+                    // "000000000000" (twelve zeros) is the reserved parse-error
+                    // sentinel mcpUuid. It satisfies the Crockford base-32 regex
+                    // ([0-9A-HJKMNPQRSTVWXYZ], digits are valid) so it passes
+                    // schema validation, but is never legitimately generated by
+                    // any MCP server instance (which uses SecRandomCopyBytes).
+                    // `SafariWebExtensionHandler` recognises this value and drops
+                    // the envelope rather than attempting to route it to a mailbox.
                     let resp = ToolResponse.errResponse(
                         id: id,
                         mcpUuid: "000000000000",
@@ -1130,16 +1174,15 @@ final class IPCMailbox: @unchecked Sendable {
 
     /// Promote an already-accepted fd to the active client slot.
     /// Mirrors the setup block in `handleAccept` but skips `accept(2)` and
-    /// the first-connection / setsockopt steps — those already ran when the
-    /// fd was originally accepted.
+    /// the first-connection handling. Socket configuration (SO_SNDBUF,
+    /// SO_RCVBUF, O_NONBLOCK) is re-applied via `configureClientFd` so that
+    /// promoted peers get the same buffer sizes as freshly accepted ones.
     private func _promoteClient(_ cfd: Int32) {
         clientFd = cfd
         isConnected = true
         inboundBuffer.removeAll(keepingCapacity: true)
 
-        var flags = fcntl(cfd, F_GETFL, 0)
-        flags |= O_NONBLOCK
-        _ = fcntl(cfd, F_SETFL, flags)
+        configureClientFd(cfd)
 
         let rsrc = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: ipcQueue)
         rsrc.setEventHandler { [weak self] in
