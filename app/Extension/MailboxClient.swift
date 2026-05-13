@@ -71,7 +71,8 @@ public enum MailboxClientError: Error, Equatable, Sendable {
 /// Typical use:
 ///
 /// ```swift
-/// let client = try MailboxClient(appGroupId: AppConstants.appGroupId)
+/// let client = try MailboxClient(appGroupId: AppConstants.appGroupId,
+///                                mcpUUID: responseEnvelope.mcpUuid)
 /// try client.connect()
 /// try client.send(envelope)
 /// let resp = try await client.receive(timeout: 5)

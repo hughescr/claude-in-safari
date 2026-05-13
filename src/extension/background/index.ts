@@ -365,6 +365,10 @@ if(alarmsCandidate !== undefined) {
 // keeps a forgotten recording from accreting frames after the tab it targeted
 // went away (its 6000-frame * ~500 KB worst-case buffer would otherwise live
 // until the bg page restarts). See `./lifecycle.ts` for the full reasoning.
+//
+// ORDERING NOTE: the flush listener registered below (after `wireTabLifecycleListeners`)
+// intentionally comes second. MV3 fires `tabs.onRemoved` listeners in FIFO
+// order within the same turn, so lifecycle cleanup runs before the flush.
 wireTabLifecycleListeners({
     refMap,
     buffers,
@@ -401,6 +405,14 @@ if(onSuspend !== undefined) {
 
 // Second tabs.onRemoved listener: flushes storage after the lifecycle listener
 // has already cleared the dropped tab's state from the in-memory stores.
+//
+// ORDERING DEPENDENCY: this listener must be registered AFTER
+// `wireTabLifecycleListeners` above so that, within a single `tabs.onRemoved`
+// event, the lifecycle listener runs first (clearing refMap + buffer state)
+// and this flush listener runs second (persisting the now-smaller snapshot).
+// The MV3 service-worker event model dispatches `onRemoved` to listeners in
+// FIFO registration order within the same event loop turn, so the order of
+// `addListener` calls is load-bearing. Do not reorder these registrations.
 const tabsOnRemovedHost = globalThis as {
     browser?: { tabs?: { onRemoved?: { addListener: (cb: (tabId: number) => void) => void } } }
     chrome?:  { tabs?: { onRemoved?: { addListener: (cb: (tabId: number) => void) => void } } }

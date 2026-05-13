@@ -147,4 +147,45 @@ describe('installRefMapAlarms', () => {
 
         expect(mockAlarms._pending().some(a => a.name === REFMAP_TTL_SWEEP_ALARM)).toBe(false);
     });
+
+    // ─────────────────────────── readyPromise gating ─────────────────────────
+
+    it('does NOT sweep while readyPromise is still pending', async () => {
+        const refMap = makeRefMapSpy();
+        let resolveReady!: () => void;
+        const readyPromise = new Promise<void>((res) => {
+            resolveReady = res;
+        });
+        installRefMapAlarms({ alarms: mockAlarms, refMap, readyPromise });
+
+        mockAlarms._fire(REFMAP_TTL_SWEEP_ALARM);
+
+        // The async gate has not resolved yet — sweep must NOT have run yet.
+        // Drain a microtask tick to let any synchronous code run but not the async chain.
+        await Promise.resolve();
+        expect(refMap.sweepExpiredCalls).toHaveLength(0);
+
+        // Now resolve the gate and let the async chain complete.
+        resolveReady();
+        await Promise.resolve();
+        await Promise.resolve(); // two ticks to drain the async IIFE
+        expect(refMap.sweepExpiredCalls).toHaveLength(1);
+    });
+
+    it('still sweeps after readyPromise rejects (hydrate failure)', async () => {
+        const refMap = makeRefMapSpy();
+        const readyPromise = Promise.reject(new Error('hydrate failed'));
+        installRefMapAlarms({ alarms: mockAlarms, refMap, readyPromise });
+
+        // Prevent unhandled rejection noise from the test runner.
+        readyPromise.catch(() => { /* handled */ });
+
+        mockAlarms._fire(REFMAP_TTL_SWEEP_ALARM);
+
+        // Let the async rejection + continuation settle.
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve(); // drain fully
+        expect(refMap.sweepExpiredCalls).toHaveLength(1);
+    });
 });

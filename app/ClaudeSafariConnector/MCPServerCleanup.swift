@@ -65,6 +65,14 @@ enum MCPServerCleanup {
         // when `sa` is a `sigaction` struct causes the compiler to resolve the call
         // as the struct's memberwise initializer. Work around the ambiguity by
         // passing the address via `withUnsafePointer(to:)`.
+        //
+        // sa_mask: mask SIGINT while the SIGTERM handler is running (and vice versa)
+        // so that a signal arriving mid-handler does not re-enter unlink(2) on the
+        // same C strings. unlink(2) is async-signal-safe and idempotent, so nested
+        // delivery is benign in practice, but belt-and-braces is the App Store bar.
+        var termMask = sigset_t()
+        sigemptyset(&termMask)
+        sigaddset(&termMask, SIGINT)
         var termAction = sigaction(
             __sigaction_u: unsafeBitCast(
                 { (_: Int32) in
@@ -75,12 +83,16 @@ enum MCPServerCleanup {
                 } as @convention(c) (Int32) -> Void,
                 to: __sigaction_u.self
             ),
-            sa_mask: 0,
+            sa_mask: termMask,
             sa_flags: 0
         )
         _ = withUnsafePointer(to: &termAction) { sigaction(SIGTERM, $0, nil) }
 
         // SIGINT — Ctrl-C in a terminal.
+        // Mask SIGTERM while the SIGINT handler runs (symmetric with the above).
+        var intMask = sigset_t()
+        sigemptyset(&intMask)
+        sigaddset(&intMask, SIGTERM)
         var intAction = sigaction(
             __sigaction_u: unsafeBitCast(
                 { (_: Int32) in
@@ -90,7 +102,7 @@ enum MCPServerCleanup {
                 } as @convention(c) (Int32) -> Void,
                 to: __sigaction_u.self
             ),
-            sa_mask: 0,
+            sa_mask: intMask,
             sa_flags: 0
         )
         _ = withUnsafePointer(to: &intAction) { sigaction(SIGINT, $0, nil) }

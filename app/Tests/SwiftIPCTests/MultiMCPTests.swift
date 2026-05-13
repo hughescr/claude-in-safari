@@ -150,6 +150,74 @@ final class MultiMCPTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: sockURL.path), "Reaper should NOT unlink a live socket")
     }
 
+    // MARK: - Reaper: locked socket is skipped
+
+    /// When a `.lock` sidecar file is held by another process (or this
+    /// process, as a proxy), `reaperSweep` must NOT unlink the socket.
+    /// This verifies the M1 fix: only unlink when `flock(LOCK_EX|LOCK_NB)`
+    /// returns 0 (we own the lock); EWOULDBLOCK means a live peer holds it.
+    func testReaperSkipsSocketWithLockedLockFile() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("csc-reaper-locked-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockPath = dir.appendingPathComponent("ABCDEF123456.sock").path
+        let lockPath = sockPath + ".lock"
+
+        // Create a stale-looking socket file (no listener → ECONNREFUSED).
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        guard sockPath.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            Darwin.close(fd); XCTFail("Path too long"); return
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: sockPath.utf8.count + 1) { cptr in
+                _ = strcpy(cptr, sockPath)
+            }
+        }
+        let sunLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, sunLen)
+            }
+        }
+        XCTAssertEqual(bindResult, 0, "bind() should succeed")
+        Darwin.close(fd)  // No listen() — connect() returns ECONNREFUSED.
+
+        // Create the lock file and take an exclusive lock on it IN THIS
+        // PROCESS. To the reaper, this looks like a live peer holding the lock.
+        FileManager.default.createFile(atPath: lockPath, contents: nil)
+        let lockFd = Darwin.open(lockPath, O_RDWR, 0)
+        XCTAssertGreaterThanOrEqual(lockFd, 0, "open(.lock) should succeed")
+        defer { Darwin.close(lockFd) }
+
+        // Acquire LOCK_EX so that the reaper's LOCK_EX|LOCK_NB attempt fails with EWOULDBLOCK.
+        typealias FlockFn = @convention(c) (Int32, Int32) -> Int32
+        let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
+        let flockFn = unsafeBitCast(sym, to: FlockFn.self)
+        let lockResult = flockFn(lockFd, LOCK_EX | LOCK_NB)
+        XCTAssertEqual(lockResult, 0, "Should acquire the lock ourselves")
+
+        // Verify files exist before running the reaper.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath), "socket should exist before reaper")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lockPath), "lock should exist before reaper")
+
+        // Run the reaper. It should see EWOULDBLOCK when trying to acquire the lock
+        // and skip this socket entirely.
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "ReaperTest")
+        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir, logger: logger)
+
+        // Both files must still be present — reaper must not have unlinked them.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath),
+                      "Reaper must NOT unlink socket when lock is held by a live peer")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lockPath),
+                      "Reaper must NOT unlink lock when lock is held by a live peer")
+    }
+
     // MARK: - Per-instance flock
 
     /// Two `IPCMailbox` instances at the same path: the second `start()` should throw.

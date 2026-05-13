@@ -91,10 +91,24 @@ export function installRefMapAlarms({ alarms, refMap, refMapFlusher, readyPromis
         // Gate the sweep on hydration completion so freshly-restored entries
         // are not immediately evicted by a sweep that fires before `allocateAt`
         // has finished restoring them.
+        //
+        // Use a rejection-safe gate: if readyPromise rejects (e.g. the storage
+        // backend threw during hydration), we still run the sweep. A failed
+        // hydrate does not disable TTL cleanup for the remainder of the bg-page
+        // lifetime — that would silently allow unbounded ref-map growth.
         if(readyPromise === undefined) {
             doSweep();
         } else {
-            void readyPromise.then(doSweep);
+            void (async () => {
+                try {
+                    await readyPromise;
+                } catch(err) {
+                    // Hydrate failed. Log and continue — the sweep is still
+                    // useful even on partially-restored state.
+                    console.error('[refmap-alarms] hydrate gate rejected; sweeping anyway', err);
+                }
+                doSweep();
+            })();
         }
     };
 

@@ -254,17 +254,18 @@ describe('prune', () => {
 
     // ─────────────────────────── nested (refMap v2) path ─────────────────────
 
-    it('nested: evicts the oldest MCP scope (smallest allocatedAt) first', () => {
-        // Two MCP scopes: mcpOld was allocated at t=100, mcpNew at t=200.
+    it('nested: evicts the insertion-order-oldest MCP scope first', () => {
+        // Two MCP scopes inserted in order: mcpFirst then mcpSecond.
+        // Eviction must respect insertion order, not allocatedAt.
         const payload = {
             byTab: {
                 '1': {
-                    mcpOld: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.old', allocatedAt: 100 }]],
+                    mcpFirst: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.first', allocatedAt: 100 }]],
                         nextSeq: 2,
                     },
-                    mcpNew: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.new', allocatedAt: 200 }]],
+                    mcpSecond: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.second', allocatedAt: 200 }]],
                         nextSeq: 2,
                     },
                 },
@@ -274,10 +275,41 @@ describe('prune', () => {
         const result = prune({ payload, maxBytes: fullSize - 1 }) as {
             byTab: Record<string, Record<string, unknown>>
         };
-        // The oldest scope (mcpOld, allocatedAt=100) should be evicted.
-        expect(result.byTab['1']?.['mcpOld']).toBeUndefined();
-        // The newer scope (mcpNew) should be preserved.
-        expect(result.byTab['1']?.['mcpNew']).toBeDefined();
+        // The insertion-order-first scope (mcpFirst) should be evicted.
+        expect(result.byTab['1']?.['mcpFirst']).toBeUndefined();
+        // The insertion-order-second scope (mcpSecond) should be preserved.
+        expect(result.byTab['1']?.['mcpSecond']).toBeDefined();
+    });
+
+    it('nested: evicts insertion-order-oldest even when it has a NEWER allocatedAt (skewed timestamps)', () => {
+        // mcpHydrated was inserted first (insertion-order-oldest) but carries a
+        // large allocatedAt because it was restored from a persisted snapshot.
+        // mcpFresh was inserted second but has a small allocatedAt (e.g. from a
+        // test fixture). Insertion order must win over allocatedAt.
+        const payload = {
+            byTab: {
+                '1': {
+                    mcpHydrated: {
+                        // Inserted first; allocatedAt is large (hydrated old entry).
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.hydrated', allocatedAt: 9_999_999 }]],
+                        nextSeq: 2,
+                    },
+                    mcpFresh: {
+                        // Inserted second; allocatedAt is small (fresh allocation in tests).
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.fresh', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                },
+            },
+        };
+        const fullSize = JSON.stringify(payload).length;
+        const result = prune({ payload, maxBytes: fullSize - 1 }) as {
+            byTab: Record<string, Record<string, unknown>>
+        };
+        // mcpHydrated was insertion-order-first → must be evicted, regardless of its large allocatedAt.
+        expect(result.byTab['1']?.['mcpHydrated']).toBeUndefined();
+        // mcpFresh (insertion-order-second, smaller allocatedAt) must be preserved.
+        expect(result.byTab['1']?.['mcpFresh']).toBeDefined();
     });
 
     it('nested: does not mutate the original payload', () => {

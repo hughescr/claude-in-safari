@@ -15,7 +15,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockStorageLocal } from '../../helpers/mock-browser';
 import { BufferStore } from '@/extension/background/buffers';
 import { hydrateBackgroundState } from '@/extension/background/hydrate';
-import { makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP } from '@/extension/background/storage';
+import { makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1 } from '@/extension/background/storage';
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
 
 const MCP_A = 'mcp-a';
@@ -249,6 +249,41 @@ describe('hydrateBackgroundState — refMap', () => {
 
         expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#x');
         expect(refMap.size(99)).toBe(0);
+    });
+
+    it('removes the legacy v1 ref-map key and leaves the v2 key untouched', async () => {
+        // Pre-populate both keys in storage. Hydrate should remove v1 and leave v2 intact.
+        const v2Snap = {
+            byTab: {
+                '1': {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                },
+            },
+            savedAt: Date.now(),
+        };
+        // v1 shape is irrelevant for this test — we just need it present so we can assert deletion.
+        const v1Junk = { byTab: { '1': [{ refId: 'ref_1', selector: '#old', t: 1 }] }, savedAt: 1 };
+        const local = createMockStorageLocal({
+            [STORAGE_KEY_REFMAP]: v2Snap,
+            [STORAGE_KEY_REFMAP_V1]: v1Junk,
+        });
+        const storage = makeBackgroundStorage(local);
+
+        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
+
+        // v2 data should be restored.
+        expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#a');
+
+        // v1 key must be removed.
+        const storeAfter = await local.get(STORAGE_KEY_REFMAP_V1);
+        expect(storeAfter[STORAGE_KEY_REFMAP_V1]).toBeUndefined();
+
+        // v2 key must still be present (we didn't remove it).
+        const v2After = await local.get(STORAGE_KEY_REFMAP);
+        expect(v2After[STORAGE_KEY_REFMAP]).toBeDefined();
     });
 });
 

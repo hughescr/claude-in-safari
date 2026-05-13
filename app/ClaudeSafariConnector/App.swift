@@ -295,8 +295,14 @@ struct ClaudeSafariConnectorApp {
                 // Before unlinking, take a non-blocking exclusive flock on
                 // <path>.lock to guard against the race where a peer is
                 // mid-bind. A peer that is alive (even in bind→listen window)
-                // holds LOCK_EX on its own lock file. If we can't acquire
-                // LOCK_EX | LOCK_NB, the peer is alive — leave it alone.
+                // holds LOCK_EX on its own lock file.
+                //
+                // Strategy:
+                //   flock returns 0  → we own the lock → peer is gone → unlink.
+                //   errno == EWOULDBLOCK → peer is alive → skip.
+                //   any other errno → unknown state → skip and log (do NOT unlink;
+                //     deleting a live peer's socket would be worse than leaking
+                //     a stale one).
                 //
                 // Swift's name lookup for `flock` resolves to the C struct type
                 // (`struct flock` used by fcntl F_SETLK) rather than the BSD
@@ -308,26 +314,38 @@ struct ClaudeSafariConnectorApp {
                 }()
                 let lockPath = path + ".lock"
                 let lockFd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
-                if lockFd >= 0 {
-                    let flockResult = flockFn(lockFd, LOCK_EX | LOCK_NB)
-                    if flockResult != 0 && errno == EWOULDBLOCK {
-                        // Peer is alive and holds the lock — skip this socket.
-                        Darwin.close(lockFd)
-                        logger.info(
-                            "Reaper: lock held by live peer at \(path, privacy: .public); skipping"
-                        )
-                        continue
-                    }
-                    // Either we acquired the lock or open/flock failed for
-                    // an unexpected reason. In both cases the peer is gone
-                    // (or the lock file doesn't exist) — proceed to unlink.
-                    // Release the lock and close before removing.
-                    _ = flockFn(lockFd, LOCK_UN)
-                    Darwin.close(lockFd)
+                guard lockFd >= 0 else {
+                    // open(2) failed — can't determine lock state; leave alone.
+                    let e = errno
+                    logger.warning(
+                        "Reaper: open(.lock) errno=\(e, privacy: .public) for \(path, privacy: .public); skipping"
+                    )
+                    continue
                 }
-                logger.info("Reaper: unlinking stale socket at \(path, privacy: .public)")
-                try? fm.removeItem(atPath: path)
-                try? fm.removeItem(atPath: lockPath)
+                let flockResult = flockFn(lockFd, LOCK_EX | LOCK_NB)
+                if flockResult == 0 {
+                    // We acquired the lock — the previous owner is gone.
+                    // Keep the lock held until AFTER both unlinks so a racing
+                    // peer cannot bind between our unlock and our unlink.
+                    // Closing the fd releases the lock atomically.
+                    logger.info("Reaper: unlinking stale socket at \(path, privacy: .public)")
+                    try? fm.removeItem(atPath: path)
+                    try? fm.removeItem(atPath: lockPath)
+                    Darwin.close(lockFd)
+                } else if errno == EWOULDBLOCK {
+                    // Peer is alive and holds the lock — leave it alone.
+                    Darwin.close(lockFd)
+                    logger.info(
+                        "Reaper: lock held by live peer at \(path, privacy: .public); skipping"
+                    )
+                } else {
+                    // Unexpected flock error — unknown state; do NOT unlink.
+                    let e = errno
+                    Darwin.close(lockFd)
+                    logger.warning(
+                        "Reaper: flock errno=\(e, privacy: .public) for \(path, privacy: .public); skipping (unknown state)"
+                    )
+                }
             }
         }
     }

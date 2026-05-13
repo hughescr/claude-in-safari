@@ -283,34 +283,32 @@ function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unk
     const copy: NestedPrunablePayload = { ...payload, byTab };
 
     while(JSON.stringify(copy).length > maxBytes) {
-        // Find the oldest tab+mcp scope by the allocatedAt timestamp of its
-        // first (oldest) entry and evict it (FIFO insertion-order eviction).
-        // Refs are ephemeral; evicting the oldest scope first limits collateral
-        // damage to the most-recently-used entries.
-        let oldestTime = Infinity;
-        let evictTabId: string | undefined;
-        let evictMcpId: string | undefined;
-        for(const [tabId, byMcp] of Object.entries(byTab)) {
-            for(const [mcpId, scope] of Object.entries(byMcp)) {
-                if(scope.entries.length === 0) {
-                    continue;
-                }
-                // entries[0] is the oldest pair [refId, ScopedRefEntry].
-                const firstEntry = scope.entries[0] as [string, { allocatedAt?: number }] | undefined;
-                const allocatedAt = firstEntry?.[1]?.allocatedAt ?? 0;
-                if(allocatedAt < oldestTime) {
-                    oldestTime = allocatedAt;
-                    evictTabId = tabId;
-                    evictMcpId = mcpId;
-                }
-            }
-        }
+        // Evict by iteration order (FIFO by Map insertion order).
+        //
+        // JavaScript `Object.entries` iterates string-keyed properties in
+        // insertion order. The first (tabId, mcpId) pair encountered is the
+        // insertion-order-oldest scope — evict it.
+        //
+        // Deliberately NOT using allocatedAt timestamps: hydrated entries
+        // can have skewed timestamps (e.g. an old persisted entry reloaded
+        // after a bg-page restart appears old by clock but is the most-recently
+        // inserted). Insertion order is a stable, timestamp-independent FIFO.
+        // Find the insertion-order-oldest (tabId, mcpId) pair by taking the
+        // first key of the first entry. `Object.entries` and `Object.keys` both
+        // iterate in insertion order per the ECMAScript spec for string keys.
+        const firstTabEntry = Object.entries(byTab)[0];
+        const evictTabId: string | undefined = firstTabEntry?.[0];
+        const firstMcpKey = evictTabId === undefined
+            ? undefined
+            : Object.keys(byTab[evictTabId] ?? {})[0];
+        const evictMcpId: string | undefined = firstMcpKey;
         if(evictTabId === undefined || evictMcpId === undefined) {
             break;
         }
         // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
         delete byTab[evictTabId]?.[evictMcpId];
         if(Object.keys(byTab[evictTabId] ?? {}).length === 0) {
+            // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
             delete byTab[evictTabId];
         }
     }

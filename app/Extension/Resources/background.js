@@ -19272,23 +19272,10 @@
     }
     const copy = { ...payload, byTab };
     while (JSON.stringify(copy).length > maxBytes) {
-      let oldestTime = Infinity;
-      let evictTabId;
-      let evictMcpId;
-      for (const [tabId, byMcp] of Object.entries(byTab)) {
-        for (const [mcpId, scope] of Object.entries(byMcp)) {
-          if (scope.entries.length === 0) {
-            continue;
-          }
-          const firstEntry = scope.entries[0];
-          const allocatedAt = firstEntry?.[1]?.allocatedAt ?? 0;
-          if (allocatedAt < oldestTime) {
-            oldestTime = allocatedAt;
-            evictTabId = tabId;
-            evictMcpId = mcpId;
-          }
-        }
-      }
+      const firstTabEntry = Object.entries(byTab)[0];
+      const evictTabId = firstTabEntry?.[0];
+      const firstMcpKey = evictTabId === undefined ? undefined : Object.keys(byTab[evictTabId] ?? {})[0];
+      const evictMcpId = firstMcpKey;
       if (evictTabId === undefined || evictMcpId === undefined) {
         break;
       }
@@ -19568,7 +19555,14 @@
       if (readyPromise === undefined) {
         doSweep();
       } else {
-        readyPromise.then(doSweep);
+        (async () => {
+          try {
+            await readyPromise;
+          } catch (err) {
+            console.error("[refmap-alarms] hydrate gate rejected; sweeping anyway", err);
+          }
+          doSweep();
+        })();
       }
     };
     alarms.onAlarm.addListener(onAlarmFired);
