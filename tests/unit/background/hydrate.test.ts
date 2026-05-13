@@ -309,6 +309,24 @@ describe('hydrateBackgroundState — refMap', () => {
         // Nothing should be hydrated since the format is invalid.
         expect(refMap.size(1)).toBe(0);
     });
+
+    it('skips tab entry where byMcp is an array instead of an object', async () => {
+        // rawByMcp is an array — typeof [] === 'object' so the Array.isArray guard
+        // is the only thing that prevents it from being passed to parseMcpByTab.
+        const snap = {
+            byTab: [
+                [5, [['array', 'instead', 'of', 'object']]],
+            ],
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
+        const storage = makeBackgroundStorage(local);
+
+        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
+
+        // The array entry must be skipped cleanly; nothing should be hydrated.
+        expect(refMap.size(5)).toBe(0);
+    });
 });
 
 // ─────────────────────────── buffer hydration ────────────────────────────────
@@ -445,6 +463,42 @@ describe('hydrateBackgroundState — buffers', () => {
 
         await hydrateBackgroundState({ storage, refMap, buffers });
 
+        expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
+    });
+
+    it('rejects buffer snapshot where console is an array', async () => {
+        // typeof [] === 'object' — the Array.isArray guard prevents an array from
+        // being treated as a valid console record object.
+        const snap = {
+            console: [{ t: 1, level: 'log', args: ['oops'] }],
+            network: {},
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
+        const storage = makeBackgroundStorage(local);
+        const buffers = makeStore();
+
+        await hydrateBackgroundState({ storage, refMap, buffers });
+
+        // Entire snapshot is rejected; nothing should be restored.
+        expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
+    });
+
+    it('rejects buffer snapshot where network is an array', async () => {
+        // typeof [] === 'object' — the Array.isArray guard prevents an array from
+        // being treated as a valid network record object.
+        const snap = {
+            console: {},
+            network: [{ t: 1, method: 'GET', url: 'https://example.com' }],
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
+        const storage = makeBackgroundStorage(local);
+        const buffers = makeStore();
+
+        await hydrateBackgroundState({ storage, refMap, buffers });
+
+        // Entire snapshot is rejected; nothing should be restored.
         expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
     });
 });

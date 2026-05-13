@@ -232,10 +232,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 "Failed to encode response: \(String(describing: error), privacy: .public)"
             )
             // Last-ditch effort: send a minimal protocol error.
+            // Include mcpUuid from the response so the TS-side Zod schema
+            // (v:2, mcpUuid required) accepts the envelope.
             item.userInfo = [
                 SFExtensionMessageKey: [
                     "v": mailboxProtocolVersion,
                     "id": response.id,
+                    "mcpUuid": response.mcpUuid,
                     "kind": "tool_response",
                     "ok": false,
                     "error": [

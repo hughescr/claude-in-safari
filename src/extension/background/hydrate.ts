@@ -232,10 +232,10 @@ function parseBufferSnapshot(raw: unknown): ParsedBufferSnapshot | undefined {
         return undefined;
     }
     const snap = raw as Record<string, unknown>;
-    if(typeof snap.console !== 'object' || snap.console === null) {
+    if(typeof snap.console !== 'object' || snap.console === null || Array.isArray(snap.console)) {
         return undefined;
     }
-    if(typeof snap.network !== 'object' || snap.network === null) {
+    if(typeof snap.network !== 'object' || snap.network === null || Array.isArray(snap.network)) {
         return undefined;
     }
     return {

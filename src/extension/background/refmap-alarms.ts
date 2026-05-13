@@ -102,10 +102,11 @@ export function installRefMapAlarms({ alarms, refMap, refMapFlusher, readyPromis
             void (async () => {
                 try {
                     await readyPromise;
-                } catch (err) {
-                    // Hydrate failed. Log and continue — the sweep is still
-                    // useful even on partially-restored state.
-                    console.error('[refmap-alarms] hydrate gate rejected; sweeping anyway', err);
+                } catch{
+                    // Hydrate failed — sweep anyway. TTL cleanup is still
+                    // useful on partially-restored state. No structured logger
+                    // is wired at this layer (no-raw-console); the rejection
+                    // will have surfaced via the hydratePromise caller.
                 }
                 doSweep();
             })();

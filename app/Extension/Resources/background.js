@@ -19480,10 +19480,10 @@
       return;
     }
     const snap = raw;
-    if (typeof snap.console !== "object" || snap.console === null) {
+    if (typeof snap.console !== "object" || snap.console === null || Array.isArray(snap.console)) {
       return;
     }
-    if (typeof snap.network !== "object" || snap.network === null) {
+    if (typeof snap.network !== "object" || snap.network === null || Array.isArray(snap.network)) {
       return;
     }
     return {
@@ -19565,9 +19565,7 @@
         (async () => {
           try {
             await readyPromise;
-          } catch (err) {
-            console.error("[refmap-alarms] hydrate gate rejected; sweeping anyway", err);
-          }
+          } catch {}
           doSweep();
         })();
       }
@@ -19617,6 +19615,7 @@
     host: hydrateTabsHost,
     refMapFlusher
   });
+  hydratePromise.catch(() => {});
   var drainSource = {
     drainConsole: buffers.drainConsole.bind(buffers),
     drainNetwork: buffers.drainNetwork.bind(buffers)

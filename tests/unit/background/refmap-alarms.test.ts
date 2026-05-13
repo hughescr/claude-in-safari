@@ -174,11 +174,13 @@ describe('installRefMapAlarms', () => {
 
     it('still sweeps after readyPromise rejects (hydrate failure)', async () => {
         const refMap = makeRefMapSpy();
-        const readyPromise = Promise.reject(new Error('hydrate failed'));
+        // Attach .catch on the same statement to avoid a microtask race where
+        // the runtime's unhandled-rejection reporter fires before the catch
+        // is attached on a subsequent statement.
+        const readyPromise = Promise.reject(new Error('hydrate failed')).catch((err: unknown) => {
+            throw err;
+        });
         installRefMapAlarms({ alarms: mockAlarms, refMap, readyPromise });
-
-        // Prevent unhandled rejection noise from the test runner.
-        readyPromise.catch(() => { /* handled */ });
 
         mockAlarms._fire(REFMAP_TTL_SWEEP_ALARM);
 

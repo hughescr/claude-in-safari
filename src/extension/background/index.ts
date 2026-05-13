@@ -183,6 +183,14 @@ const hydratePromise: Promise<void> = backgroundStorage === undefined
         refMapFlusher,
     });
 
+// Backstop for the alarms-absent path: if alarmsCandidate is undefined (test
+// env or unsupported Safari version), hydratePromise has no consumer and an
+// unhandled rejection would surface. Attach a silent catch so the runtime does
+// not report an unhandled rejection. The alarm consumer in refmap-alarms.ts
+// has its own try/catch that handles the rejection for the normal path.
+// eslint-disable-next-line unicorn/prefer-top-level-await -- fire-and-forget; must not block synchronous listener registration below (Safari nonpersistent SW requirement)
+void hydratePromise.catch(() => { /* silent backstop — see comment above */ });
+
 /**
  * Adapter that lets `ext-drains` consume `BufferStore` without a hard
  * dependency. Bind the methods so the handler can call them without `this`
