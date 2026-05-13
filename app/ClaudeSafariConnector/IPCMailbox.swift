@@ -60,15 +60,20 @@ final class IPCMailbox: @unchecked Sendable {
     /// whether the CURRENT Safari session's background script has finished
     /// its startup handshake and is subscribed to `port.onMessage`.
     ///
-    /// ## Production usage note
+    /// ## Readiness signal
     ///
-    /// After the directed-hello design (Phase 3), `ToolDispatcher` does NOT
-    /// gate dispatch on this flag — doing so would deadlock (the hello is only
-    /// emitted AFTER the bg page receives a `tool_request`). This flag and the
-    /// companion `waitForBgPageReady` method are retained as an observable
-    /// test-only API surface (verified by `BgPageReadinessTests`) and reserved
-    /// for any future cold-launch gating that doesn't involve a pre-dispatch
-    /// wait. No production code should call `waitForBgPageReady`.
+    /// The bg page emits a proactive startup hello (mcpUuid: nil) when it
+    /// boots. `SafariWebExtensionHandler` receives this undirected hello and
+    /// broadcasts it to every socket in `<App Group>/mailboxes/`. Each
+    /// `IPCMailbox.deliver()` receives the hello and sets `isBgPageReady = true`,
+    /// waking any `waitForBgPageReady` callers.
+    ///
+    /// `ToolDispatcher` awaits `waitForBgPageReady` on both the primary
+    /// cold-launch path (before the first `dispatchMessage`) and the error-
+    /// triggered retry path (`launchSafariAndRetryDispatch`). The flag resets
+    /// to `false` on .appex disconnect (after every transient response delivery),
+    /// so it is NOT reliable for warm-Safari calls — `ToolDispatcher` only uses
+    /// it during the cold-launch window.
     private(set) var isBgPageReady: Bool = false
 
     // MARK: - Private state
@@ -776,14 +781,20 @@ final class IPCMailbox: @unchecked Sendable {
     /// Hello envelope (meaning it is alive and subscribed to `port.onMessage`),
     /// or until `timeout` seconds elapse.
     ///
-    /// ## Production usage note (test-only API)
+    /// ## Readiness handshake
     ///
-    /// After the directed-hello design (Phase 3), no production code calls this
-    /// method — gating dispatch on `isBgPageReady` would deadlock because the
-    /// hello is emitted only AFTER the bg page receives a `tool_request`. This
-    /// method is retained as a test-only surface (exercised by
-    /// `BgPageReadinessTests`) and reserved for future cold-launch gating
-    /// strategies that don't require a pre-dispatch wait.
+    /// On startup the bg page emits a proactive hello (mcpUuid: nil).
+    /// `SafariWebExtensionHandler.broadcastLifecycleEnvelope` fans this out
+    /// to every socket in `<App Group>/mailboxes/`. `IPCMailbox.deliver()`
+    /// receives the hello, sets `isBgPageReady = true`, and wakes all callers
+    /// parked here. This is the correct pre-dispatch gate for cold-launch:
+    ///
+    /// 1. `ToolDispatcher` detects Safari is not running → launches Safari.
+    /// 2. `ToolDispatcher` calls `waitForBgPageReady(timeout: 25s)`.
+    /// 3. Bg page boots → emits proactive hello (mcpUuid: nil).
+    /// 4. `SafariWebExtensionHandler` broadcasts hello to all mailbox sockets.
+    /// 5. This mailbox's `deliver()` fires → `isBgPageReady = true` → this call returns.
+    /// 6. `ToolDispatcher` calls `dispatchMessage` → bg page processes it.
     ///
     /// Returns immediately when `isBgPageReady` is already `true`.
     /// Throws `POSIXError(.ETIMEDOUT)` if no Hello arrives within `timeout`.

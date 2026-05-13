@@ -118,11 +118,25 @@ The `.appex` extension handler reads `mcpUuid` from incoming response envelopes
 and routes each response back to the originating MCP server's socket. There is
 no coordinator daemon; routing is purely by `mcpUuid` keying.
 
+**Proactive startup hello (undirected):** when the bg page boots it emits a
+`hello` envelope with `mcpUuid: nil` before any tool request arrives. The
+`.appex`'s `SafariWebExtensionHandler` receives this undirected hello and
+broadcasts it to every socket in `<App Group>/mailboxes/` (one connect → send →
+disconnect cycle per `.sock` file). Each MCP server's `IPCMailbox` receives the
+hello and marks itself ready (`isBgPageReady = true`), unblocking the
+`waitForBgPageReady` call in `ToolDispatcher`'s cold-launch path. Sockets that
+are no longer listening (`ECONNREFUSED` / `ENOENT`) are skipped silently.
+
 **Directed hello:** when the `.appex` encounters a `tool_request` carrying a
 `mcpUuid` it has not seen before, it sends a directed `hello` (with `mcpUuid`
 set) on that MCP server's socket before processing the request. The host's
-`IPCMailbox` receives the directed hello and marks that instance as ready,
-eliminating the per-instance cold-launch race.
+`IPCMailbox` receives the directed hello and also marks that instance as ready.
+
+**Routing summary:**
+- Undirected lifecycle envelopes (`hello` with `mcpUuid: nil`, `heartbeat`) →
+  broadcast to every socket in `<App Group>/mailboxes/`.
+- Directed envelopes (`hello` with `mcpUuid` set, `tool_response`) → routed to
+  the specific `<mcpUuid>.sock` identified by the envelope's `mcpUuid` field.
 
 **Stale socket cleanup:** on startup, each MCP server runs a connect-probe
 reaper that scans `<App Group>/mailboxes/*.sock`. For each socket where

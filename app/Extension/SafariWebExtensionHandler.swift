@@ -106,16 +106,16 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
         // Build a per-request MailboxClient targeting <mcpUuid>.sock.
         // Envelopes without a valid mcpUuid (sentinel "000000000000") are
-        // lifecycle envelopes (undirected hello, heartbeat) that arrived
-        // without routing information. The legacy mailbox.sock path no longer
-        // exists (Phase 3 removed it). Log at error level and drop — the
-        // sender has no way to receive a response anyway.
+        // undirected lifecycle envelopes (hello with mcpUuid == nil, heartbeat).
+        // These are proactive startup signals from the bg page — broadcast them
+        // to every listening MCP server so each server's isBgPageReady flips
+        // and its waitForBgPageReady unblocks.
         if mcpUuid == "000000000000" {
-            logger.error(
-                "Dropping lifecycle envelope without mcpUuid (kind: \(String(describing: envelope), privacy: .public)); legacy socket path is gone"
+            broadcastUndirectedLifecycleEnvelope(
+                envelope: envelope,
+                envelopeId: envelopeId,
+                context: context
             )
-            // Ack the JS side so the port promise resolves cleanly.
-            complete(context: context, response: makeAck(id: envelopeId, mcpUuid: mcpUuid))
             return
         }
         let client: MailboxClient
@@ -216,6 +216,123 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             return
         }
         complete(context: context, response: makeAck(id: envelopeId, mcpUuid: mcpUuid))
+    }
+
+    // MARK: - Undirected lifecycle broadcast
+
+    /// Broadcast an undirected lifecycle envelope (hello with nil mcpUuid,
+    /// heartbeat) to every MCP server socket currently in
+    /// `<App Group>/mailboxes/`.
+    ///
+    /// When the bg page boots it emits a proactive `hello` (mcpUuid: nil)
+    /// before any tool_request arrives. The directed-hello design (Phase 3)
+    /// means `isBgPageReady` on each mailbox is only flipped when a hello
+    /// arrives on that mailbox's socket. Dropping undirected hellos (the old
+    /// behavior) prevented this flag from flipping — so `waitForBgPageReady`
+    /// in the cold-launch path would time out even though the bg page was
+    /// genuinely alive.
+    ///
+    /// Fix: scan the mailboxes directory and fan-out the envelope to every
+    /// `.sock` file. Per-socket connect failures (ECONNREFUSED / ENOENT —
+    /// the MCP server exited) are logged at debug level and skipped; they do
+    /// not fail the overall broadcast. An empty mailboxes directory is also a
+    /// debug-level event (normal when no MCP server is running).
+    ///
+    /// This method is `internal` (not `private`) so tests can exercise the
+    /// broadcast logic directly via a factored-out helper.
+    func broadcastUndirectedLifecycleEnvelope(
+        envelope: Envelope,
+        envelopeId: String,
+        context: NSExtensionContext
+    ) {
+        guard let mailboxesDir = MailboxLocation.mailboxesDir(
+            appGroupId: AppConstants.appGroupId
+        ) else {
+            logger.error("broadcastUndirectedLifecycleEnvelope: App Group container unreachable")
+            complete(context: context, response: makeAck(id: envelopeId, mcpUuid: "000000000000"))
+            return
+        }
+        Self.broadcastLifecycleEnvelope(
+            envelope: envelope,
+            mailboxesDir: mailboxesDir,
+            logger: logger
+        )
+        complete(context: context, response: makeAck(id: envelopeId, mcpUuid: "000000000000"))
+    }
+
+    /// Factored-out broadcast logic that takes `mailboxesDir` explicitly.
+    /// Separated from `broadcastUndirectedLifecycleEnvelope` so tests can
+    /// pass an arbitrary temp directory without needing the App Group.
+    ///
+    /// - Parameters:
+    ///   - envelope: The undirected lifecycle envelope to broadcast.
+    ///   - mailboxesDir: The directory that contains `<mcpUuid>.sock` files.
+    ///   - logger: Logger for diagnostics.
+    static func broadcastLifecycleEnvelope(
+        envelope: Envelope,
+        mailboxesDir: URL,
+        logger: Logger
+    ) {
+        let sockFiles: [URL]
+        do {
+            let contents = try FileManager.default.contentsOfDirectory(
+                at: mailboxesDir,
+                includingPropertiesForKeys: nil,
+                options: .skipsHiddenFiles
+            )
+            sockFiles = contents.filter { $0.pathExtension == "sock" }
+        } catch {
+            logger.debug(
+                "broadcastLifecycleEnvelope: could not list mailboxes dir: \(String(describing: error), privacy: .public)"
+            )
+            return
+        }
+
+        if sockFiles.isEmpty {
+            logger.debug("broadcastLifecycleEnvelope: no MCP servers listening — dropping undirected envelope")
+            return
+        }
+
+        logger.debug(
+            "broadcastLifecycleEnvelope: broadcasting undirected lifecycle envelope to \(sockFiles.count, privacy: .public) socket(s)"
+        )
+
+        for sockURL in sockFiles {
+            // Extract the mcpUuid from the filename (`<mcpUuid>.sock`).
+            let mcpUuid = sockURL.deletingPathExtension().lastPathComponent
+            let client = MailboxClient(socketURL: sockURL)
+            do {
+                try client.connect()
+            } catch let err as MailboxClientError {
+                switch err {
+                case .connectFailed(let e) where e == ECONNREFUSED || e == ENOENT:
+                    // Peer is gone — stale socket file. Debug-level; the reaper
+                    // will clean it up on the next MCP server startup.
+                    logger.debug(
+                        "broadcastLifecycleEnvelope: peer gone for \(mcpUuid, privacy: .public) (ECONNREFUSED/ENOENT)"
+                    )
+                    continue
+                default:
+                    logger.debug(
+                        "broadcastLifecycleEnvelope: connect failed for \(mcpUuid, privacy: .public): \(err, privacy: .public)"
+                    )
+                    continue
+                }
+            } catch {
+                logger.debug(
+                    "broadcastLifecycleEnvelope: connect failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)"
+                )
+                continue
+            }
+            do {
+                try client.send(envelope)
+            } catch {
+                logger.debug(
+                    "broadcastLifecycleEnvelope: send failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)"
+                )
+            }
+            client.disconnect()
+        }
     }
 
     // MARK: - Response plumbing

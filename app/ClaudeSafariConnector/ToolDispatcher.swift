@@ -132,7 +132,8 @@ final class ToolDispatcher: @unchecked Sendable {
             return nativeResult
         }
 
-        // Cold-launch pre-check: gate dispatch on Safari being running.
+        // Cold-launch pre-check: gate dispatch on Safari being running AND
+        // the bg page being ready.
         //
         // The root cause of the cold-launch timeout bug (0/7 first-call
         // success in stress testing): `dispatchMessage`'s completion fires
@@ -142,11 +143,17 @@ final class ToolDispatcher: @unchecked Sendable {
         // the tool_request arrives in JS before the listener is wired and
         // is silently dropped; the mailbox waiter then times out at 30s.
         //
-        // Fix: if Safari isn't running, pro-actively launch Safari now and
-        // wait up to 25s for the bg page to become ready. 25s gives generous
-        // headroom (empirically Safari + extension + bg page bootstrap in
-        // 7-13s under cold load) while leaving 5s for the actual
-        // dispatchMessage round-trip under the 30s total request timeout.
+        // Fix: if Safari isn't running, launch Safari proactively and then
+        // wait up to 25s for `isBgPageReady` to flip. The readiness signal
+        // comes from the bg page's proactive startup hello (mcpUuid: nil)
+        // which `SafariWebExtensionHandler` now broadcasts to every socket
+        // in `<App Group>/mailboxes/` instead of dropping. Each MCP server's
+        // `IPCMailbox.deliver` receives the hello, sets `isBgPageReady = true`,
+        // and wakes any `waitForBgPageReady` waiters — which is exactly us.
+        //
+        // 25s gives generous headroom (empirically Safari + extension +
+        // bg page bootstrap in 7-13s under cold load) while leaving 5s for
+        // the actual dispatchMessage round-trip under the 30s total timeout.
         //
         // When Safari IS running we do NOT gate on `isBgPageReady`. The
         // .appex's `MailboxClient` is transient by design — Safari creates a
@@ -156,11 +163,11 @@ final class ToolDispatcher: @unchecked Sendable {
         // warm-Safari calls. The normal `dispatchMessage` path handles all
         // warm cases correctly, including bg-page idle-unload-and-wake
         // (Safari wakes the bg page before delivering the message).
+        //
         // `launchSafariAndRetryDispatch` — the error-triggered fallback below
-        // — still uses `waitForBgPageReady` for the case where Safari is
-        // running but the extension is explicitly unreachable; that path is
-        // triggered by a dispatchMessage failure and genuinely needs to wait
-        // for a fresh Hello.
+        // — also uses `waitForBgPageReady` for the case where dispatchMessage
+        // itself fails: that path genuinely needs to wait for a fresh Hello
+        // from the newly-launched bg page.
         //
         // The pre-check is only meaningful when the mailbox is actually
         // listening. In unit tests that exercise only the native dispatch
@@ -178,31 +185,44 @@ final class ToolDispatcher: @unchecked Sendable {
             // idempotent when Safari is already running (returns the existing
             // instance). We use `activates: false` so we don't steal focus
             // from whatever the user is doing.
-            //
-            // IMPORTANT: we do NOT await `mailbox.waitForBgPageReady` here.
-            // The directed hello that flips `isBgPageReady` is sent by the
-            // bg page ONLY in response to an inbound tool_request envelope —
-            // so gating dispatch on `isBgPageReady` before sending the
-            // tool_request creates a deadlock. Instead we launch Safari, then
-            // proceed directly to dispatch. The `awaitResponse` below handles
-            // the extended cold-launch wait (up to `requestTimeout`, typically
-            // 30s). The directed hello arrives on the IPC socket before the
-            // tool_response and idempotently flips `isBgPageReady` for
-            // subsequent calls.
             let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
             config.addsToRecentItems = false
             // Fire-and-forget: if the launch fails, dispatchMessage will
             // also fail and the error-triggered fallback handles it. We
-            // don't block here because failing-fast on a launch error would
-            // miss the case where Safari is already starting up (race).
+            // don't block the launch call itself because failing-fast on a
+            // launch error would miss the case where Safari is already
+            // starting up (race condition with startup timing).
             NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
                 if let launchError {
                     self?.logger.warning(
                         "Cold-launch: Safari launch returned error (may already be starting): \(String(describing: launchError), privacy: .public)"
                     )
                 }
+            }
+            // Wait for the bg page's proactive startup hello (mcpUuid: nil),
+            // which SafariWebExtensionHandler now broadcasts to every socket
+            // in <App Group>/mailboxes/ instead of dropping. Once broadcast,
+            // IPCMailbox.deliver() receives the hello, sets isBgPageReady = true,
+            // and wakes us here.
+            //
+            // 25s timeout: generous for Safari cold launch (empirically 7-13s)
+            // while keeping 5s headroom for the subsequent dispatchMessage.
+            do {
+                try await mailbox.waitForBgPageReady(timeout: 25.0)
+                logger.info("Cold-launch pre-check: bg page ready — proceeding to dispatchMessage")
+            } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+                logger.warning(
+                    "Cold-launch pre-check: bg page did not become ready within 25s — proceeding anyway"
+                )
+                // Proceed: dispatchMessage may still succeed if the extension
+                // loaded but the hello was missed, or it will fail fast and
+                // the retry path will try again with a fresh waitForBgPageReady.
+            } catch {
+                logger.warning(
+                    "Cold-launch pre-check: waitForBgPageReady error: \(String(describing: error), privacy: .public) — proceeding anyway"
+                )
             }
         }
 
@@ -332,21 +352,22 @@ final class ToolDispatcher: @unchecked Sendable {
     /// One-shot Safari launch + retry of `dispatchMessage`. Called when
     /// the first `dispatchMessage` attempt returns an error (typically
     /// because Safari was not running or the extension wasn't found). We
-    /// open Safari via NSWorkspace, then retry `dispatchMessage` immediately
-    /// without waiting for the bg-page Hello handshake first.
-    /// If the retry also fails we surface `browserUnavailable` — no loop.
+    /// open Safari via NSWorkspace, wait for the bg page's proactive startup
+    /// hello to arrive (which `SafariWebExtensionHandler` now broadcasts to
+    /// every socket in `<App Group>/mailboxes/`), and then retry
+    /// `dispatchMessage` once. If the retry also fails we surface
+    /// `browserUnavailable` — no loop.
     ///
-    /// IMPORTANT — do NOT await `mailbox.waitForBgPageReady` before the retry.
-    /// With the directed-hello design (Phase 3), `isBgPageReady` is only
-    /// flipped by a hello envelope whose `mcpUuid` matches this server, and
-    /// that hello is emitted by `dispatch.ts:maybeGreet` only AFTER a
-    /// `tool_request` reaches the bg page. Waiting for readiness before
-    /// dispatching creates a deadlock: the hello never arrives because no
-    /// tool_request was ever sent. The caller's `awaitResponse(id:timeout:)`
-    /// is already registered and in-flight for the full `requestTimeout`
-    /// duration, so response correlation works correctly — the continuation
-    /// will be resolved when the bg page eventually processes the tool_request
-    /// and writes the response to the IPC socket.
+    /// The bg-page readiness wait (up to 15s) is the same mechanism as the
+    /// cold-launch primary path: `SafariWebExtensionHandler.broadcastLifecycleEnvelope`
+    /// fans out the undirected hello to all listening MCP servers; `IPCMailbox`
+    /// receives it and flips `isBgPageReady = true`, waking `waitForBgPageReady`.
+    ///
+    /// 15s timeout for this retry path (vs. 25s on the primary path): the
+    /// primary path's `awaitResponse` is already in-flight with the full
+    /// `requestTimeout` budget. The retry path contributes to that budget, so
+    /// a shorter wait here leaves more headroom for the subsequent
+    /// `dispatchMessage` round-trip.
     private func launchSafariAndRetryDispatch(
         userInfo: [String: Any],
         continuation: CheckedContinuation<Void, Error>
@@ -370,26 +391,46 @@ final class ToolDispatcher: @unchecked Sendable {
                 ))
                 return
             }
-            // Safari is launching. Retry dispatchMessage immediately — do NOT
-            // await waitForBgPageReady first (see doc comment above for why).
-            SFSafariApplication.dispatchMessage(
-                withName: "tool_request",
-                toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                userInfo: userInfo
-            ) { [weak self] retryError in
+            // Safari is launching. Wait for the bg page's proactive startup
+            // hello before retrying dispatchMessage. The hello arrives via
+            // SafariWebExtensionHandler.broadcastLifecycleEnvelope which fans
+            // the undirected hello out to every socket in <App Group>/mailboxes/.
+            Task { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
                     return
                 }
-                if let retryError {
-                    self.logger.error(
-                        "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
+                do {
+                    try await self.mailbox.waitForBgPageReady(timeout: 15.0)
+                    self.logger.info("launchSafariAndRetryDispatch: bg page ready — retrying dispatchMessage")
+                } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+                    self.logger.warning(
+                        "launchSafariAndRetryDispatch: bg page did not become ready within 15s — retrying dispatchMessage anyway"
                     )
-                    continuation.resume(throwing: DispatchError.browserUnavailable(
-                        "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
-                    ))
-                } else {
-                    continuation.resume()
+                } catch {
+                    self.logger.warning(
+                        "launchSafariAndRetryDispatch: waitForBgPageReady error: \(String(describing: error), privacy: .public) — retrying anyway"
+                    )
+                }
+                SFSafariApplication.dispatchMessage(
+                    withName: "tool_request",
+                    toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                    userInfo: userInfo
+                ) { [weak self] retryError in
+                    guard let self else {
+                        continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+                        return
+                    }
+                    if let retryError {
+                        self.logger.error(
+                            "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
+                        )
+                        continuation.resume(throwing: DispatchError.browserUnavailable(
+                            "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
+                        ))
+                    } else {
+                        continuation.resume()
+                    }
                 }
             }
         }
