@@ -16,7 +16,6 @@ import { type RefMap, validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 import {
     type InjectedFindArgs,
-    type InjectedFindMatch,
     type InjectedFindResult,
     findInjected
 } from './injected-find';
@@ -482,22 +481,6 @@ function parseFindParams(raw: unknown): FindParams {
     return { query, tabId };
 }
 
-function rewriteFindMatch(
-    match: InjectedFindMatch,
-    tabId: number,
-    mcpUuid: string,
-    refs: RefMap
-): FindMatch {
-    const entry = refs.allocate(tabId, mcpUuid, match.selector);
-    return {
-        refId:      entry.refId,
-        tagName:    match.tagName,
-        text:       match.text,
-        role:       match.role,
-        attributes: match.attributes,
-    };
-}
-
 export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<FindResult> {
     return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<FindResult> => {
         const { query, tabId } = parseFindParams(rawParams);
@@ -519,7 +502,23 @@ export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: {
         // Clear the previous scope for this (tab, mcp) pair before allocating
         // new refs, so the counter resets to 1 and stale refs are purged.
         deps.refMap.clearScope(tabId, ctx.mcpUuid);
-        const rewritten = result.matches.map(m => rewriteFindMatch(m, tabId, ctx.mcpUuid, deps.refMap));
+        // Allocate all refs in a single batch call so onMutate fires exactly
+        // once for the entire find result, rather than once per match.
+        const selectors = result.matches.map(m => m.selector);
+        const entries = deps.refMap.allocateBatch(tabId, ctx.mcpUuid, selectors);
+        const rewritten: FindMatch[] = result.matches.map((m, i) => {
+            const entry = entries[i];
+            if(entry === undefined) {
+                throw new InvariantViolationError('find', 'allocateBatch returned fewer entries than matches', { index: i });
+            }
+            return {
+                refId:      entry.refId,
+                tagName:    m.tagName,
+                text:       m.text,
+                role:       m.role,
+                attributes: m.attributes,
+            };
+        });
         // Cap `total` at `FIND_LIMIT + 1` (review pass #12 fix #7).
         //
         // The page-world walker counts every element that scored > 0 against

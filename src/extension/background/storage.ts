@@ -26,6 +26,12 @@
 
 /** Storage key for the ref-map snapshot. v2: hierarchical (tab → mcp → entries), field allocatedAt. */
 export const STORAGE_KEY_REFMAP = 'csc:refmap:v2';
+/**
+ * Legacy ref-map storage key (v1: flat per-tab Map, field `t`).
+ * Removed in the v2 schema bump. Cleaned up at hydration time so stale
+ * storage quota is reclaimed on the first bg-page load after an upgrade.
+ */
+export const STORAGE_KEY_REFMAP_V1 = 'csc:refmap:v1';
 /** Storage key for the capture-buffer snapshot. */
 export const STORAGE_KEY_BUFFERS = 'csc:buffers:v1';
 
@@ -277,14 +283,23 @@ function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unk
     const copy: NestedPrunablePayload = { ...payload, byTab };
 
     while(JSON.stringify(copy).length > maxBytes) {
-        // Find the tab+mcp scope with the most entries and evict its entire scope.
-        let maxCount = 0;
+        // Find the oldest tab+mcp scope by the allocatedAt timestamp of its
+        // first (oldest) entry and evict it (FIFO insertion-order eviction).
+        // Refs are ephemeral; evicting the oldest scope first limits collateral
+        // damage to the most-recently-used entries.
+        let oldestTime = Infinity;
         let evictTabId: string | undefined;
         let evictMcpId: string | undefined;
         for(const [tabId, byMcp] of Object.entries(byTab)) {
             for(const [mcpId, scope] of Object.entries(byMcp)) {
-                if(scope.entries.length > maxCount) {
-                    maxCount = scope.entries.length;
+                if(scope.entries.length === 0) {
+                    continue;
+                }
+                // entries[0] is the oldest pair [refId, ScopedRefEntry].
+                const firstEntry = scope.entries[0] as [string, { allocatedAt?: number }] | undefined;
+                const allocatedAt = firstEntry?.[1]?.allocatedAt ?? 0;
+                if(allocatedAt < oldestTime) {
+                    oldestTime = allocatedAt;
                     evictTabId = tabId;
                     evictMcpId = mcpId;
                 }

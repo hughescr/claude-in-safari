@@ -249,7 +249,32 @@ class RefMapImpl implements ExtendedRefMap {
     }
 
     public allocateBatch(tabId: number, mcpUuid: string, selectors: string[]): RefEntry[] {
-        return selectors.map(selector => this.allocate(tabId, mcpUuid, selector));
+        if(selectors.length === 0) {
+            return [];
+        }
+        // Allocate all entries without triggering onMutate per-element.
+        // onMutate is triggered once after all allocations complete.
+        const scope = this.getOrCreateScope(tabId, mcpUuid);
+        const results: RefEntry[] = [];
+        const now = Date.now();
+        for(const selector of selectors) {
+            const refId = `ref_${scope.nextSeq.toString()}`;
+            scope.nextSeq += 1;
+            const entry: RefEntry = { refId, selector, allocatedAt: now };
+            scope.entries.set(refId, entry);
+            // FIFO eviction within this scope.
+            while(scope.entries.size > this.maxPerScope) {
+                const oldestKey = scope.entries.keys().next().value;
+                if(oldestKey === undefined) {
+                    break;
+                }
+                scope.entries.delete(oldestKey);
+            }
+            results.push(entry);
+        }
+        // One mutation notification for the entire batch.
+        this.onMutate?.();
+        return results;
     }
 
     public allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number): void {

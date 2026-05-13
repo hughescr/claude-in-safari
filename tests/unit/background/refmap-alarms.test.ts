@@ -1,12 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { createMockAlarms, type MockAlarmsApi } from '../../helpers/mock-browser';
 import { REFMAP_TTL_SWEEP_ALARM, installRefMapAlarms } from '@/extension/background/refmap-alarms';
-import type { ExtendedRefMap } from '@/extension/dom/ref-map';
+import type { ExtendedRefMap } from '@/extension/dom';
 
 // ─────────────────────────── helpers ─────────────────────────────────────────
 
 function makeRefMapSpy(): ExtendedRefMap & {
-    readonly sweepExpiredCalls: Array<number>
+    readonly sweepExpiredCalls: number[]
 } {
     const sweepExpiredCalls: number[] = [];
     const stub: ExtendedRefMap = {
@@ -18,12 +18,16 @@ function makeRefMapSpy(): ExtendedRefMap & {
         clearScope:      () => undefined,
         snapshot:        () => ({ byTab: {}, savedAt: 0 }),
         wireOnMutate:    () => undefined,
-        sweepExpired:    (now: number) => { sweepExpiredCalls.push(now); },
+        sweepExpired:    (now: number) => {
+            sweepExpiredCalls.push(now);
+        },
         sweepClosedTabs: () => undefined,
         clearAll:        () => undefined,
         size:            () => 0,
     };
-    return Object.assign(stub, { get sweepExpiredCalls() { return sweepExpiredCalls; } });
+    return Object.assign(stub, {
+        get sweepExpiredCalls() { return sweepExpiredCalls; },
+    });
 }
 
 function makeFlusherSpy(): { schedule(): void, readonly scheduleCalls: number } {

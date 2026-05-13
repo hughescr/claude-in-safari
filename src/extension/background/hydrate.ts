@@ -35,13 +35,14 @@
  *      that no longer exist (Safari may have restarted between bg-page loads).
  *   2. Calls `refMap.sweepExpired(Date.now())` to evict TTL-expired entries.
  *   3. Schedules a flusher write if either sweep mutated state.
+ *   4. Removes the legacy `csc:refmap:v1` storage key (one-shot, best-effort).
  */
 
 import type { RefEntry } from '../../shared';
 import type { ExtendedRefMap } from '../dom';
 import type { CapturedConsoleMessage, CapturedNetworkRequest } from '../shims';
 import type { BufferStore } from './buffers';
-import { STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type BackgroundStorage } from './storage';
+import { STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1, type BackgroundStorage } from './storage';
 
 // ─────────────────────────── refMap schema (v2) ──────────────────────────────
 
@@ -322,4 +323,10 @@ export async function hydrateBackgroundState(opts: {
     if(bufferSnap !== undefined) {
         buffers.restoreSnapshot(bufferSnap);
     }
+
+    // One-shot legacy cleanup: remove the v1 ref-map key (flat per-tab format,
+    // superseded by v2 in the multi-MCP schema bump). Safe to call every time —
+    // `storage.remove` is a no-op when the key is absent, and the v1 format
+    // is never written by any live code path.
+    await storage.remove(STORAGE_KEY_REFMAP_V1);
 }

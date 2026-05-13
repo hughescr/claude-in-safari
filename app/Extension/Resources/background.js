@@ -15537,7 +15537,7 @@
   var PROTOCOL_VERSION = 2;
   var zodVersion = exports_external.literal(PROTOCOL_VERSION);
   var zodId = exports_external.string().min(1);
-  var zodMcpUuid = exports_external.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
+  var zodMcpUuid = exports_external.string().regex(/^[0-9A-HJKMNP-TV-Z]{12}$/);
   var zodErrorCode = exports_external.enum(Object.values(ErrorCode));
   var zodToolRequest = exports_external.object({
     v: zodVersion,
@@ -17706,16 +17706,6 @@
     }
     return { query, tabId };
   }
-  function rewriteFindMatch(match, tabId, mcpUuid, refs) {
-    const entry = refs.allocate(tabId, mcpUuid, match.selector);
-    return {
-      refId: entry.refId,
-      tagName: match.tagName,
-      text: match.text,
-      role: match.role,
-      attributes: match.attributes
-    };
-  }
   function buildFindHandler(deps) {
     return async (rawParams, ctx) => {
       const { query, tabId } = parseFindParams(rawParams);
@@ -17735,7 +17725,21 @@
       }
       const result = unwrapFrame2(frames, "find", tabId);
       deps.refMap.clearScope(tabId, ctx.mcpUuid);
-      const rewritten = result.matches.map((m) => rewriteFindMatch(m, tabId, ctx.mcpUuid, deps.refMap));
+      const selectors = result.matches.map((m) => m.selector);
+      const entries = deps.refMap.allocateBatch(tabId, ctx.mcpUuid, selectors);
+      const rewritten = result.matches.map((m, i) => {
+        const entry = entries[i];
+        if (entry === undefined) {
+          throw new InvariantViolationError("find", "allocateBatch returned fewer entries than matches", { index: i });
+        }
+        return {
+          refId: entry.refId,
+          tagName: m.tagName,
+          text: m.text,
+          role: m.role,
+          attributes: m.attributes
+        };
+      });
       const cappedTotal = result.total > FIND_LIMIT ? FIND_LIMIT + 1 : result.total;
       return {
         matches: rewritten,
@@ -17808,7 +17812,28 @@
       return entry;
     }
     allocateBatch(tabId, mcpUuid, selectors) {
-      return selectors.map((selector) => this.allocate(tabId, mcpUuid, selector));
+      if (selectors.length === 0) {
+        return [];
+      }
+      const scope = this.getOrCreateScope(tabId, mcpUuid);
+      const results = [];
+      const now = Date.now();
+      for (const selector of selectors) {
+        const refId = `ref_${scope.nextSeq.toString()}`;
+        scope.nextSeq += 1;
+        const entry = { refId, selector, allocatedAt: now };
+        scope.entries.set(refId, entry);
+        while (scope.entries.size > this.maxPerScope) {
+          const oldestKey = scope.entries.keys().next().value;
+          if (oldestKey === undefined) {
+            break;
+          }
+          scope.entries.delete(oldestKey);
+        }
+        results.push(entry);
+      }
+      this.onMutate?.();
+      return results;
     }
     allocateAt(tabId, mcpUuid, refId, selector, allocatedAt) {
       let byMcp = this.byTab.get(tabId);
@@ -19123,6 +19148,7 @@
 
   // src/extension/background/storage.ts
   var STORAGE_KEY_REFMAP = "csc:refmap:v2";
+  var STORAGE_KEY_REFMAP_V1 = "csc:refmap:v1";
   var STORAGE_KEY_BUFFERS = "csc:buffers:v1";
   function isQuotaExceeded(err) {
     if (!(err instanceof Error)) {
@@ -19246,13 +19272,18 @@
     }
     const copy = { ...payload, byTab };
     while (JSON.stringify(copy).length > maxBytes) {
-      let maxCount = 0;
+      let oldestTime = Infinity;
       let evictTabId;
       let evictMcpId;
       for (const [tabId, byMcp] of Object.entries(byTab)) {
         for (const [mcpId, scope] of Object.entries(byMcp)) {
-          if (scope.entries.length > maxCount) {
-            maxCount = scope.entries.length;
+          if (scope.entries.length === 0) {
+            continue;
+          }
+          const firstEntry = scope.entries[0];
+          const allocatedAt = firstEntry?.[1]?.allocatedAt ?? 0;
+          if (allocatedAt < oldestTime) {
+            oldestTime = allocatedAt;
             evictTabId = tabId;
             evictMcpId = mcpId;
           }
@@ -19497,6 +19528,7 @@
     if (bufferSnap !== undefined) {
       buffers.restoreSnapshot(bufferSnap);
     }
+    await storage.remove(STORAGE_KEY_REFMAP_V1);
   }
 
   // src/extension/background/lifecycle.ts
@@ -19523,14 +19555,21 @@
 
   // src/extension/background/refmap-alarms.ts
   var REFMAP_TTL_SWEEP_ALARM = "csc:refmap:ttl-sweep";
-  function installRefMapAlarms({ alarms, refMap: refMap2, refMapFlusher }) {
+  function installRefMapAlarms({ alarms, refMap: refMap2, refMapFlusher, readyPromise }) {
     alarms.create(REFMAP_TTL_SWEEP_ALARM, { periodInMinutes: 10 });
+    const doSweep = () => {
+      refMap2.sweepExpired(Date.now());
+      refMapFlusher?.schedule();
+    };
     const onAlarmFired = (alarm) => {
       if (alarm.name !== REFMAP_TTL_SWEEP_ALARM) {
         return;
       }
-      refMap2.sweepExpired(Date.now());
-      refMapFlusher?.schedule();
+      if (readyPromise === undefined) {
+        doSweep();
+      } else {
+        readyPromise.then(doSweep);
+      }
     };
     alarms.onAlarm.addListener(onAlarmFired);
     return () => {
@@ -19570,15 +19609,13 @@
   }
   var tabsHostCandidate = globalThis.browser?.tabs ?? globalThis.chrome?.tabs;
   var hydrateTabsHost = tabsHostCandidate?.query === undefined ? undefined : { tabs: { query: tabsHostCandidate.query.bind(tabsHostCandidate) } };
-  if (backgroundStorage !== undefined) {
-    hydrateBackgroundState({
-      storage: backgroundStorage,
-      refMap,
-      buffers,
-      host: hydrateTabsHost,
-      refMapFlusher
-    });
-  }
+  var hydratePromise = backgroundStorage === undefined ? Promise.resolve() : hydrateBackgroundState({
+    storage: backgroundStorage,
+    refMap,
+    buffers,
+    host: hydrateTabsHost,
+    refMapFlusher
+  });
   var drainSource = {
     drainConsole: buffers.drainConsole.bind(buffers),
     drainNetwork: buffers.drainNetwork.bind(buffers)
@@ -19652,7 +19689,8 @@
     installRefMapAlarms({
       alarms: alarmsCandidate,
       refMap,
-      refMapFlusher
+      refMapFlusher,
+      readyPromise: hydratePromise
     });
   }
   wireTabLifecycleListeners({

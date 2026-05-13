@@ -251,6 +251,50 @@ describe('prune', () => {
         // Original should be unchanged.
         expect(JSON.stringify(payload)).toBe(serialized);
     });
+
+    // ─────────────────────────── nested (refMap v2) path ─────────────────────
+
+    it('nested: evicts the oldest MCP scope (smallest allocatedAt) first', () => {
+        // Two MCP scopes: mcpOld was allocated at t=100, mcpNew at t=200.
+        const payload = {
+            byTab: {
+                '1': {
+                    mcpOld: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.old', allocatedAt: 100 }]],
+                        nextSeq: 2,
+                    },
+                    mcpNew: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.new', allocatedAt: 200 }]],
+                        nextSeq: 2,
+                    },
+                },
+            },
+        };
+        const fullSize = JSON.stringify(payload).length;
+        const result = prune({ payload, maxBytes: fullSize - 1 }) as {
+            byTab: Record<string, Record<string, unknown>>
+        };
+        // The oldest scope (mcpOld, allocatedAt=100) should be evicted.
+        expect(result.byTab['1']?.['mcpOld']).toBeUndefined();
+        // The newer scope (mcpNew) should be preserved.
+        expect(result.byTab['1']?.['mcpNew']).toBeDefined();
+    });
+
+    it('nested: does not mutate the original payload', () => {
+        const payload = {
+            byTab: {
+                '1': {
+                    mcp1: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '.a', allocatedAt: 100 }]],
+                        nextSeq: 2,
+                    },
+                },
+            },
+        };
+        const serialized = JSON.stringify(payload);
+        prune({ payload, maxBytes: serialized.length - 1 });
+        expect(JSON.stringify(payload)).toBe(serialized);
+    });
 });
 
 // ─────────────────────────── DebouncedFlusher ────────────────────────────────

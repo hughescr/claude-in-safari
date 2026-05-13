@@ -22,7 +22,7 @@
  * teardown function is used in tests to clean up between cases.
  */
 
-import type { ExtendedRefMap } from '../dom/ref-map';
+import type { ExtendedRefMap } from '../dom';
 
 /** Alarm name for the periodic ref-map TTL sweep. */
 export const REFMAP_TTL_SWEEP_ALARM = 'csc:refmap:ttl-sweep';
@@ -52,6 +52,14 @@ export interface InstallRefMapAlarmsOptions {
     alarms:          RefMapAlarmsLike
     refMap:          ExtendedRefMap
     refMapFlusher?:  RefMapFlusherLike
+    /**
+     * Optional promise that resolves when the background-page startup
+     * hydration is complete. When provided, the TTL-sweep alarm handler
+     * awaits this promise before sweeping — ensuring freshly-restored old
+     * entries are not immediately evicted. If absent, the sweep runs
+     * immediately (fine for test environments where hydration is synchronous).
+     */
+    readyPromise?:   Promise<void>
 }
 
 /**
@@ -62,18 +70,32 @@ export interface InstallRefMapAlarmsOptions {
  *
  * @returns Teardown function.
  */
-export function installRefMapAlarms({ alarms, refMap, refMapFlusher }: InstallRefMapAlarmsOptions): () => void {
+export function installRefMapAlarms({ alarms, refMap, refMapFlusher, readyPromise }: InstallRefMapAlarmsOptions): () => void {
     // `create` is idempotent by name: if the alarm already exists from a
     // previous bg-page load, Safari replaces it. This is fine — the period
     // is the same.
     alarms.create(REFMAP_TTL_SWEEP_ALARM, { periodInMinutes: 10 });
 
+    // Hoisted to `installRefMapAlarms` scope so `unicorn/consistent-function-scoping`
+    // is satisfied: `doSweep` only closes over variables from this function's
+    // scope (not from the inner alarm handler closure).
+    const doSweep = (): void => {
+        refMap.sweepExpired(Date.now());
+        refMapFlusher?.schedule();
+    };
+
     const onAlarmFired = (alarm: { name: string }): void => {
         if(alarm.name !== REFMAP_TTL_SWEEP_ALARM) {
             return;
         }
-        refMap.sweepExpired(Date.now());
-        refMapFlusher?.schedule();
+        // Gate the sweep on hydration completion so freshly-restored entries
+        // are not immediately evicted by a sweep that fires before `allocateAt`
+        // has finished restoring them.
+        if(readyPromise === undefined) {
+            doSweep();
+        } else {
+            void readyPromise.then(doSweep);
+        }
     };
 
     alarms.onAlarm.addListener(onAlarmFired);

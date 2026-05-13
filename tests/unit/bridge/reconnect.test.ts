@@ -37,9 +37,6 @@ function buildBridge(
 describe('ReconnectingBridge', () => {
     let browser: MockBrowser;
     let now = 0;
-    const advanceClock = (ms: number): void => {
-        now += ms;
-    };
 
     beforeEach(() => {
         jest.useFakeTimers();

@@ -170,15 +170,18 @@ const hydrateTabsHost = tabsHostCandidate?.query === undefined
     ? undefined
     : { tabs: { query: tabsHostCandidate.query.bind(tabsHostCandidate) } };
 
-if(backgroundStorage !== undefined) {
-    void hydrateBackgroundState({
+// Capture the hydration promise so alarm handlers can gate on it. When
+// storage is unavailable, hydration is a no-op — use an immediately-resolved
+// promise so the alarm handler sweeps without waiting.
+const hydratePromise: Promise<void> = backgroundStorage === undefined
+    ? Promise.resolve()
+    : hydrateBackgroundState({
         storage: backgroundStorage,
         refMap,
         buffers,
         host:    hydrateTabsHost,
         refMapFlusher,
     });
-}
 
 /**
  * Adapter that lets `ext-drains` consume `BufferStore` without a hard
@@ -247,13 +250,20 @@ const storageSessionHost = globalThis as {
     chrome?:  { storage?: { session?: StorageSessionLike } }
 };
 const storageSession = storageSessionHost.browser?.storage?.session
-    ?? storageSessionHost.chrome?.storage?.session;
+  ?? storageSessionHost.chrome?.storage?.session;
 
 /**
  * In-memory greeted-set. Hydrated from `chrome.storage.session` at startup
  * (fire-and-forget) and written back on every `add()`. Starts empty; directed
  * hellos are re-sent once after each bg-page reload until hydration completes,
  * which is idempotent (the host just flips `isBgPageReady` again).
+ *
+ * `chrome.storage.session` is available from Safari 17+ (MV3). On older builds
+ * (or in the test/Node environment) `storageSession` is `undefined` and the
+ * greeted-set falls back to purely in-memory state: it is reset on every bg-page
+ * wake, so a redundant directed hello fires once per wake for any MCP server that
+ * was already greeted in a prior session. This is safe because the host handles
+ * directed hellos idempotently (it just re-sets `isBgPageReady`).
  */
 const greetedSet: GreetedSet = ((): GreetedSet => {
     const mem = new Set<string>();
@@ -318,7 +328,6 @@ bridge.onMessage((env) => {
 });
 
 bridge.onStatus((status: BridgeStatus) => {
-    // TODO: wire status changes to the structured logger.
     // Commit-now on disconnect / error — flush before the port closes so the
     // peer's next reconnect starts with up-to-date persisted state.
     if(status === 'disconnected' || status === 'error') {
@@ -340,6 +349,9 @@ if(alarmsCandidate !== undefined) {
         alarms:         alarmsCandidate as RefMapAlarmsLike,
         refMap,
         refMapFlusher,
+        // Gate sweep on hydration completion to prevent freshly-restored entries
+        // from being immediately evicted (M5).
+        readyPromise:   hydratePromise,
     });
 }
 

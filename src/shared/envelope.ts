@@ -97,7 +97,7 @@ const zodId = z.string().min(1);
  * `0-9A-HJKMNPQRSTVWXYZ` (no I, L, O, U). Matches the Swift
  * `McpInstanceId.generate()` output exactly.
  */
-export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
+export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNP-TV-Z]{12}$/);
 
 /**
  * Reusable error-code schema. Built from the runtime ErrorCode object so that
