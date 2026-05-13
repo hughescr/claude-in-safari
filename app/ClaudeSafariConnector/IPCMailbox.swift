@@ -40,6 +40,13 @@ final class IPCMailbox: @unchecked Sendable {
         ipcQueue.sync { listenFd >= 0 }
     }
 
+    /// Test-only: snapshot of `pendingClientFds` count.  Accessed via
+    /// `@testable import` in `IPCMailboxTests` to assert drain-on-stop
+    /// semantics without exposing the mutable array itself.
+    var pendingClientFds: [Int32] {
+        ipcQueue.sync { _pendingClientFds }
+    }
+
     /// True iff a peer is currently connected.
     private(set) var isConnected: Bool = false
 
@@ -108,7 +115,7 @@ final class IPCMailbox: @unchecked Sendable {
     /// overflows, the incoming fd is closed immediately with a warning log.
     /// Exceeding 16 pending connections indicates a wedged active peer or a
     /// pathological client; dropping is preferable to fd exhaustion.
-    private var pendingClientFds: [Int32] = []
+    private var _pendingClientFds: [Int32] = []
     /// Maximum number of accepted-but-not-yet-promoted client fds we hold
     /// before dropping incoming connections. See `pendingClientFds`.
     private static let maxPendingClientFds = 16
@@ -558,14 +565,14 @@ final class IPCMailbox: @unchecked Sendable {
         ipcQueue.sync {
             // Drain any pending (not-yet-promoted) client fds BEFORE calling
             // _closeClientLocked. Order matters: _closeClientLocked promotes
-            // the first entry from pendingClientFds to the active slot when it
+            // the first entry from _pendingClientFds to the active slot when it
             // finds the queue non-empty. If we called _closeClientLocked first,
             // the promoted peer's fd and read source would leak — they survive
             // as the new active client but no subsequent stop() code closes
-            // them. By draining pendingClientFds first, _closeClientLocked sees
+            // them. By draining _pendingClientFds first, _closeClientLocked sees
             // an empty queue and only tears down the current active client.
-            for fd in self.pendingClientFds { close(fd) }
-            self.pendingClientFds.removeAll()
+            for fd in self._pendingClientFds { close(fd) }
+            self._pendingClientFds.removeAll()
             self._closeClientLocked()
             self.listenSource?.cancel()
             self.listenSource = nil
@@ -888,14 +895,14 @@ final class IPCMailbox: @unchecked Sendable {
                 // Cap at maxPendingClientFds (16). Above this something is
                 // wrong upstream (wedged active peer or pathological client);
                 // dropping the incoming fd is preferable to fd exhaustion.
-                guard pendingClientFds.count < Self.maxPendingClientFds else {
+                guard _pendingClientFds.count < Self.maxPendingClientFds else {
                     logger.warning(
-                        "pendingClientFds overflow (count=\(self.pendingClientFds.count, privacy: .public)); closing incoming fd to prevent fd exhaustion"
+                        "pendingClientFds overflow (count=\(self._pendingClientFds.count, privacy: .public)); closing incoming fd to prevent fd exhaustion"
                     )
                     close(cfd)
                     continue acceptLoop
                 }
-                pendingClientFds.append(cfd)
+                _pendingClientFds.append(cfd)
                 continue acceptLoop
             }
             clientFd = cfd
@@ -1164,11 +1171,11 @@ final class IPCMailbox: @unchecked Sendable {
         // Under Phase 3 parallel tool calls, multiple `beginRequest`
         // invocations may each have accepted their kernel-queued connection
         // while the previous peer was still being read. We held them in
-        // `pendingClientFds`; now that the slot is free we promote the
+        // `_pendingClientFds`; now that the slot is free we promote the
         // oldest one so it can deliver its response without waiting for a
         // new kernel-readiness edge on the listen socket.
-        guard !pendingClientFds.isEmpty else { return }
-        let nextFd = pendingClientFds.removeFirst()
+        guard !_pendingClientFds.isEmpty else { return }
+        let nextFd = _pendingClientFds.removeFirst()
         _promoteClient(nextFd)
     }
 

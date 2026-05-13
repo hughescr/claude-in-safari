@@ -54,8 +54,10 @@ const eslintConfig = [
             // the extension bundle (e.g. popup.js). They are not TypeScript
             // sources; linting them produces false positives (no-console, etc.).
             'src/extension/assets/**/*.js',
-            // Xcode build products
+            // Xcode build products and derived data — machine-generated, not source
             'app/build/',
+            'app/.derivedData/**',
+            'app/.test-results/**',
         ]
     },
     {

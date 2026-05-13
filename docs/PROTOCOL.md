@@ -17,27 +17,126 @@ parsers (see [Contract tests](#contract-tests) below).
 
 ## Envelope versioning
 
-Every envelope carries `v: 1`. Bumping the protocol version means a coordinated
+Every envelope carries `v: 2`. Bumping the protocol version means a coordinated
 change to both sides plus a fixture refresh.
 
 ```ts
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 ```
 
 ```swift
-public let mailboxProtocolVersion = 1
+public let mailboxProtocolVersion = 2
 ```
+
+**v=1 → v=2 change summary:**
+- `tool_request` and `tool_response` gained a mandatory `mcpUuid` field
+  (12-character Crockford base32 string) identifying the MCP server instance
+  that originated the request. This is the key that routes responses back to
+  the correct per-instance Unix socket.
+- `hello` gained an optional `mcpUuid` field for "directed hellos" (see
+  [Multi-MCP support](#multi-mcp-support) below).
+- The per-instance socket path changed from a single `mailbox.sock` to
+  `<App Group>/mailboxes/<mcpUuid>.sock`.
 
 ## Discriminator: `kind`
 
 The top-level envelope is a discriminated union on `kind`:
 
-| `kind`            | Direction                | Required fields                           |
-|-------------------|--------------------------|-------------------------------------------|
-| `tool_request`    | dispatcher → extension   | `v`, `id`, `kind`, `tool`, `params`       |
-| `tool_response`   | extension → dispatcher   | `v`, `id`, `kind`, `ok`, `result`/`error` |
-| `hello`           | extension → dispatcher   | `v`, `id`, `kind`, `extensionVersion`, `userAgent` |
-| `heartbeat`       | extension → dispatcher   | `v`, `id`, `kind`, `uptimeMs`             |
+| `kind`            | Direction                | Required fields                                                              |
+|-------------------|--------------------------|------------------------------------------------------------------------------|
+| `tool_request`    | dispatcher → extension   | `v`, `id`, `kind`, `mcpUuid`, `tool`, `params`                               |
+| `tool_response`   | extension → dispatcher   | `v`, `id`, `kind`, `mcpUuid`, `ok`, `result`/`error`                         |
+| `hello`           | extension → dispatcher   | `v`, `id`, `kind`, `extensionVersion`, `userAgent`; optional: `mcpUuid`      |
+| `heartbeat`       | extension → dispatcher   | `v`, `id`, `kind`, `uptimeMs`                                                |
+
+### `mcpUuid` field
+
+`mcpUuid` is a 12-character [Crockford base32](https://www.crockford.com/base32.html)
+string. It identifies the MCP server instance that owns the request/response
+exchange. The alphabet is `0-9A-HJKMNPQRSTVWXYZ` (excludes `I`, `L`, `O`, `U`
+to avoid visual confusion and accidental obscenity). Generated at MCP server
+startup via `SecRandomCopyBytes` (Swift) or `crypto.randomUUID`-derived entropy
+(TypeScript tests).
+
+`mcpUuid` is **required** on `tool_request` and `tool_response`. It is
+**optional** on `hello`: when present, the hello is a "directed hello" — the
+.appex is greeting a specific MCP server for the first time (see
+[Multi-MCP support](#multi-mcp-support) below). It is absent on `heartbeat`.
+
+Example `tool_request` (v=2):
+
+```json
+{
+  "v": 2,
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "kind": "tool_request",
+  "mcpUuid": "A1B2C3D4E5F6",
+  "tool": "tabs_context_mcp",
+  "params": {}
+}
+```
+
+Example `tool_response` (v=2, success):
+
+```json
+{
+  "v": 2,
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "kind": "tool_response",
+  "mcpUuid": "A1B2C3D4E5F6",
+  "ok": true,
+  "result": { "tabs": [] }
+}
+```
+
+Example directed `hello` (v=2):
+
+```json
+{
+  "v": 2,
+  "id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+  "kind": "hello",
+  "extensionVersion": "1.0.0",
+  "userAgent": "Mozilla/5.0 ...",
+  "mcpUuid": "A1B2C3D4E5F6"
+}
+```
+
+## Multi-MCP support
+
+As of v=2, multiple MCP server instances (e.g. Claude Desktop plus one or more
+Claude Code sessions) can connect to the same Safari extension simultaneously.
+Each instance:
+
+1. Generates a fresh `mcpUuid` at startup via `SecRandomCopyBytes` → Crockford
+   base32.
+2. Binds its own Unix socket at `<App Group>/mailboxes/<mcpUuid>.sock`.
+3. Holds an advisory `flock(LOCK_EX)` on `<App Group>/mailboxes/<mcpUuid>.sock.lock`
+   for the lifetime of the process.
+
+The `.appex` extension handler reads `mcpUuid` from incoming response envelopes
+and routes each response back to the originating MCP server's socket. There is
+no coordinator daemon; routing is purely by `mcpUuid` keying.
+
+**Directed hello:** when the `.appex` encounters a `tool_request` carrying a
+`mcpUuid` it has not seen before, it sends a directed `hello` (with `mcpUuid`
+set) on that MCP server's socket before processing the request. The host's
+`IPCMailbox` receives the directed hello and marks that instance as ready,
+eliminating the per-instance cold-launch race.
+
+**Stale socket cleanup:** on startup, each MCP server runs a connect-probe
+reaper that scans `<App Group>/mailboxes/*.sock`. For each socket where
+`connect(2)` returns `ECONNREFUSED` or `ENOENT` AND the sidecar `.lock` file
+can be exclusively locked (indicating the previous owner is gone), the reaper
+unlinks both `.sock` and `.sock.lock`. This is the authoritative cleanup path
+for processes killed with `SIGKILL`.
+
+**Ref-map isolation:** the background ref-map is keyed by `(tabId, mcpUuid)`.
+Two MCP servers operating on the same tab get independent ref namespaces; a
+`find` call from MCP A does not invalidate or collide with refs held by MCP B.
+The ref-map storage key is `csc:refmap:v2` (bumped from v1 on the v=2 protocol
+migration; old v1 data is silently dropped on first hydrate since refs are
+ephemeral).
 
 `tool_response` has an inner discriminator on `ok`:
 
@@ -205,8 +304,9 @@ The two transports use different framing because their carriers differ:
 
 ### Swift app ↔ Swift Safari extension handler
 
-- Carrier: Unix domain socket inside the App Group container
-  (`<groupContainer>/mailbox.sock`).
+- Carrier: Unix domain socket inside the App Group container. Each MCP server
+  instance binds its own socket at
+  `<groupContainer>/mailboxes/<mcpUuid>.sock`.
 - Framing: each frame is `[u32 BE length][UTF-8 JSON bytes]`. Implemented in
   `MailboxFraming.encode` / `MailboxFraming.decodeOne`. Frames are capped at
   16 MiB; oversize frames terminate the connection.
@@ -222,13 +322,13 @@ Every one of the 20 registered tools has at least one fixture under
   "examples": [
     {
       "name": "happy-path",
-      "request": { "v": 1, "id": "...", "kind": "tool_request", "tool": "...", "params": {...} },
-      "responseOk": { "v": 1, "id": "...", "kind": "tool_response", "ok": true, "result": {...} }
+      "request": { "v": 2, "id": "...", "kind": "tool_request", "mcpUuid": "A1B2C3D4E5F6", "tool": "...", "params": {...} },
+      "responseOk": { "v": 2, "id": "...", "kind": "tool_response", "mcpUuid": "A1B2C3D4E5F6", "ok": true, "result": {...} }
     },
     {
       "name": "tab-not-found",
       "request": { ... },
-      "responseErr": { "v": 1, "id": "...", "kind": "tool_response", "ok": false, "error": {...} }
+      "responseErr": { "v": 2, "id": "...", "kind": "tool_response", "mcpUuid": "A1B2C3D4E5F6", "ok": false, "error": {...} }
     }
   ]
 }

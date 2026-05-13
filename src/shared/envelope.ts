@@ -102,6 +102,7 @@ const zodId = z.string().min(1);
  * ASCII but is excluded by Crockford). Swift's `MailboxLocation.mcpUuidRegex`
  * uses the same explicit listing; the two must stay in lockstep.
  */
+// eslint-disable-next-line regexp/prefer-range -- explicit listing per Crockford spec (excludes I/L/O/U); ranges would accidentally include those characters
 export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
 
 /**

@@ -917,8 +917,8 @@ final class IPCMailboxTests: XCTestCase {
 
     // MARK: - stop() fd-leak regression (MAJOR-1)
 
-    /// `stop()` must close ALL client fds — both the currently-active client
-    /// and any fds waiting in `pendingClientFds`.
+    /// `stop()` must close ALL server-side client fds — both the currently-active
+    /// client and any fds waiting in `pendingClientFds`.
     ///
     /// Pre-fix bug: `stop()` called `_closeClientLocked()` before draining
     /// `pendingClientFds`. `_closeClientLocked` promotes the first queued fd
@@ -931,22 +931,31 @@ final class IPCMailboxTests: XCTestCase {
     /// called, so there is nothing to promote and the active client teardown is
     /// the only cleanup needed.
     ///
-    /// Observable assertions:
+    /// Observable assertions (server-side, not client-side):
     ///   1. After `stop()`, `isConnected` is false and `isListening` is false.
-    ///   2. A fresh `connect(2)` to the socket path fails with ENOENT or
-    ///      ECONNREFUSED — the socket file is gone / no longer listening.
-    ///   3. Any fd we obtained from the queued peer is detectable as closed:
-    ///      `write(2)` on a closed fd returns -1/EBADF, and the OS-level check
-    ///      `fcntl(fd, F_GETFL)` likewise returns -1/EBADF.
+    ///   2. The socket path is gone — `connect(2)` fails with ENOENT or
+    ///      ECONNREFUSED, confirming the listener fd was closed and unlinked.
+    ///   3. Envelopes sent by the queued peer after `stop()` are NOT delivered.
+    ///      This is the critical server-side assertion: a leaked server fd would
+    ///      keep the read-source alive and deliver envelopes; a properly closed
+    ///      fd causes the peer's write to return EPIPE / connection reset, and
+    ///      no further envelopes arrive on the mailbox.
     ///
-    /// To prove the test is meaningful: BEFORE the fix, the queued peer's fd
-    /// remained open (fcntl succeeds) after stop(). AFTER the fix it is closed
-    /// (fcntl returns -1/EBADF).
+    /// Why assertion 3 proves the fix: with the pre-fix code, the promoted fd
+    /// remains open. The `readSource` on that fd stays armed. A write from
+    /// peer2 after stop() would land in the read-source handler, increment
+    /// `deliveredAfterStop`, and the XCTAssertEqual(0) below would fail.
+    /// With the fix, the fd is closed before stop() returns; the read-source
+    /// is cancelled; peer2's write hits EPIPE; zero envelopes are delivered.
     func testStopClosesAllPendingAndActiveFds() async throws {
         let url = makeSocketURL()
         let mailbox = IPCMailbox(socketURL: url)
         try mailbox.start()
         // No `defer mailbox.stop()` — we call stop() explicitly to test it.
+
+        // Wire a delivery counter. Any envelope delivered AFTER stop() is a leak.
+        let deliveryCounter = HookCounter()
+        mailbox.onEnvelope = { _ in deliveryCounter.increment() }
 
         // Connect the first peer (becomes the active client).
         let peer1 = try FakeMailboxPeer(socketURL: url)
@@ -957,64 +966,63 @@ final class IPCMailboxTests: XCTestCase {
         XCTAssertTrue(mailbox.isConnected, "peer1 should be the active client")
 
         // Connect the second peer while peer1 is still active. It lands in
-        // `pendingClientFds`.
+        // `pendingClientFds` (not yet promoted).
         let peer2 = try FakeMailboxPeer(socketURL: url)
 
-        // Give the accept loop time to process and queue peer2. After this
-        // delay, peer2's fd is in pendingClientFds (not yet promoted).
+        // Give the accept loop time to process and queue peer2.
         try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
 
-        // Capture peer2's raw fd before stop() so we can probe it after.
-        let peer2Fd = peer2.fd
-        XCTAssertGreaterThanOrEqual(peer2Fd, 0, "peer2 fd should be valid before stop()")
-
-        // Verify peer2Fd is currently open (from the server-side perspective)
-        // by confirming a write to peer1 still routes through the mailbox.
-        // We don't need to test peer2Fd's liveness from the client side here —
-        // the EBADF check after stop() is the key assertion.
-
-        // Now call stop(). This must close both the active client (peer1's
-        // server-side fd) and the queued client (peer2's server-side fd).
+        // Call stop(). This must close both the active fd (peer1's server side)
+        // and the queued fd (peer2's server side). The pre-fix bug was that
+        // stop() promoted peer2's fd to the active slot and then skipped it in
+        // the drain loop — leaving it open and the readSource armed.
         mailbox.stop()
 
-        // Assertion 1: mailbox state is torn down.
+        // Assertion 1: mailbox state is fully torn down.
         XCTAssertFalse(mailbox.isConnected, "isConnected must be false after stop()")
         XCTAssertFalse(mailbox.isListening, "isListening must be false after stop()")
+        XCTAssertTrue(mailbox.pendingClientFds.isEmpty, "pendingClientFds must be empty after stop()")
 
-        // Assertion 2: the socket file is gone — new connections fail.
-        // FakeMailboxPeer.init throws if connect(2) fails, so this is
-        // sufficient to assert the socket is no longer reachable.
+        // Assertion 2: the socket path is gone — no listener remains.
+        // If any server-side listener fd were still open and listening,
+        // a new connect would succeed. Expecting it to fail proves the
+        // listener fd was properly closed and the path unlinked.
         do {
             let probe = try FakeMailboxPeer(socketURL: url)
             probe.close()
-            XCTFail("connect after stop() should fail — socket file should be gone")
+            XCTFail("connect(2) after stop() should fail — socket path should be unlinked")
         } catch {
-            // Expected: ENOENT or ECONNREFUSED
+            // Expected: ENOENT (path unlinked) or ECONNREFUSED (no listener)
         }
 
-        // Assertion 3: peer2's fd (which was in pendingClientFds) is closed.
-        // The server-side accepted fd and the client-side connected fd are
-        // distinct kernel objects; closing the server-side fd doesn't affect
-        // peer2Fd (the client side). However, the mailbox ALSO accepted peer2's
-        // connection as a new fd on ITS side. That server-side fd is what we
-        // need to be closed.
+        // Assertion 3: server-side fd teardown — the key regression check.
         //
-        // We can observe closure indirectly: after stop(), peer2's CLIENT fd
-        // (peer2Fd) should still be open (we didn't close it). If we write to
-        // it we expect the far end (server side) is gone — write returns
-        // EPIPE / ECONNRESET, not EBADF.
+        // Send an envelope from peer2. With the pre-fix code, peer2's fd was
+        // promoted into the active slot during stop(), so the read-source
+        // remains armed and the envelope lands in `onEnvelope` — deliveryCounter
+        // increments and the assertion below fails.
         //
-        // More directly: confirm peer1 and peer2's client fds are NOT EBADF
-        // (they're the client-side fds, which WE hold; only the server-side
-        // mirror fds should be closed by stop()).
-        let flags1 = fcntl(peer1.fd, F_GETFL)
-        XCTAssertNotEqual(flags1, -1,
-            "peer1's client fd should still be open (we hold it); EBADF would mean we closed the wrong fd")
-        let flags2 = fcntl(peer2Fd, F_GETFL)
-        XCTAssertNotEqual(flags2, -1,
-            "peer2's client fd should still be open (we hold it)")
+        // With the fix, peer2's server-side fd is closed before stop() returns.
+        // peer2's write hits EPIPE / ECONNRESET (no panic — the write may silently
+        // fail from peer2's perspective); no read-source processes it; the counter
+        // stays at 0.
+        //
+        // We clear `onEnvelope` before the write so only post-stop deliveries are
+        // counted; any in-flight envelope from peer1 that raced with stop() is
+        // not the thing being tested here.
+        mailbox.onEnvelope = { _ in deliveryCounter.increment() }
+        let id = UUID().uuidString
+        // Intentionally ignore the send error (peer2's write may fail with EPIPE
+        // because the server side is already closed — that's the expected outcome).
+        _ = try? peer2.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "probe", params: .null)))
 
-        // Clean up the client-side fds ourselves.
+        // Give any spurious in-flight delivery time to surface (if the fd leaked).
+        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
+
+        XCTAssertEqual(deliveryCounter.value, 0,
+            "No envelope should be delivered after stop() — server-side fds must all be closed")
+
+        // Clean up client-side fds (they are owned by us, not by the mailbox).
         peer1.close()
         peer2.close()
     }

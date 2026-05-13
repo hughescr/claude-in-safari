@@ -313,7 +313,28 @@ struct ClaudeSafariConnectorApp {
                     return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
                 }()
                 let lockPath = path + ".lock"
-                let lockFd = Darwin.open(lockPath, O_CREAT | O_RDWR, 0o600)
+
+                // lstat type-guard: mirror the check in IPCMailbox.unlinkIfPlausibleStale.
+                // A symlink at the lockfile path is an attack tell — a planted symlink
+                // could redirect our flock to an arbitrary file. Skip rather than follow.
+                var lockSt = stat()
+                if lstat(lockPath, &lockSt) == 0 {
+                    let lockMode = lockSt.st_mode & S_IFMT
+                    if lockMode == S_IFLNK {
+                        logger.warning(
+                            "Reaper: symlink at lockfile path \(lockPath, privacy: .public); skipping (attack tell)"
+                        )
+                        continue
+                    }
+                    // Any other existing type (regular file, socket oddity) is fine —
+                    // the flock probe below will arbitrate ownership correctly.
+                }
+
+                // O_NOFOLLOW | O_CLOEXEC: mirror IPCMailbox's lockfile open hardening.
+                // O_NOFOLLOW: refuse to follow a symlink (ELOOP on Darwin) — defense-
+                //   in-depth even if the lstat check above raced with a symlink plant.
+                // O_CLOEXEC: don't leak the fd into any child processes.
+                let lockFd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
                 guard lockFd >= 0 else {
                     // open(2) failed — can't determine lock state; leave alone.
                     let e = errno
