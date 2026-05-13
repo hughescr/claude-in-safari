@@ -114,7 +114,7 @@ describe('Bridge + dispatch types', () => {
         const send: SendFn = _r => undefined;
         const dispatchOpts: DispatchOptions = {};
         const setupOpts: SetupBridgeOptions = {};
-        send({ v: PROTOCOL_VERSION, id: 'a', kind: 'tool_response', ok: true, result: null });
+        send({ v: PROTOCOL_VERSION, id: 'a', kind: 'tool_response', mcpUuid: 'A1B2C3D4E5F6', ok: true, result: null });
         expect(dispatchOpts).toBeDefined();
         expect(setupOpts).toBeDefined();
         expect(typeof handler).toBe('function');
@@ -149,18 +149,20 @@ describe('ToolResponse type', () => {
 
     it('the type narrows on `ok`', () => {
         const ok: ToolResponse = {
-            v:      PROTOCOL_VERSION,
-            id:     'a',
-            kind:   'tool_response',
-            ok:     true,
-            result: 1,
+            v:       PROTOCOL_VERSION,
+            id:      'a',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  1,
         };
         const err: ToolResponse = {
-            v:     PROTOCOL_VERSION,
-            id:    'a',
-            kind:  'tool_response',
-            ok:    false,
-            error: { code: ErrorCode.InternalError, message: 'x' },
+            v:       PROTOCOL_VERSION,
+            id:      'a',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      false,
+            error:   { code: ErrorCode.InternalError, message: 'x' },
         };
         expect(summarise(ok)).toBe(1);
         expect(summarise(err)).toMatchObject({ code: ErrorCode.InternalError });

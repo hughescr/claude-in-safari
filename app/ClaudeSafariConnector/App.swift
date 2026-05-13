@@ -124,11 +124,16 @@ struct ClaudeSafariConnectorApp {
         // user at the relevant System Settings pane.
         let inputBridge: InputEventBridge = CGEventBridge()
         let windowBridge: WindowControlBridge = AppleScriptBridge()
+        // Generate the per-process MCP UUID once. Phase 3 will reuse this
+        // same value as a component of the per-server Unix socket path.
+        let mcpUuid = McpInstanceId.generate()
+        logger.info("MCP instance UUID: \(mcpUuid, privacy: .public)")
         let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
             inputBridge: inputBridge,
-            windowBridge: windowBridge
+            windowBridge: windowBridge,
+            mcpUuid: mcpUuid
         )
 
         let server = MCPServer(registry: registry, dispatcher: dispatcher)

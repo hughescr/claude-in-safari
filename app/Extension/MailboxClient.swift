@@ -517,6 +517,7 @@ final class MailboxClient: @unchecked Sendable {
                 if let id = MailboxFraming.extractIdLoosely(fromBody: body) {
                     let resp = ToolResponse.errResponse(
                         id: id,
+                        mcpUuid: "000000000000",
                         error: ToolResponseError(
                             code: .envelopeParseError,
                             message: "Failed to decode envelope: \(desc)"

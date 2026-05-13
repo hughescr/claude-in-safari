@@ -29,7 +29,7 @@ import Foundation
 
 // MARK: - Mirror of MailboxProtocol.swift (kept minimal — decode + encode only)
 
-let mailboxProtocolVersion = 1
+let mailboxProtocolVersion = 2
 
 // MARK: - DRIFT-SENSITIVE: keep in sync with `app/Shared/MailboxProtocol.swift`
 //
@@ -104,6 +104,7 @@ struct ToolRequest: Codable, Equatable {
     let v: Int
     let id: String
     let kind: String
+    let mcpUuid: String
     let tool: String
     let params: JSONValue
 }
@@ -118,12 +119,13 @@ struct ToolResponse: Codable, Equatable {
     let v: Int
     let id: String
     let kind: String
+    let mcpUuid: String
     let ok: Bool
     let result: JSONValue?
     let error: ToolResponseError?
 
     enum CodingKeys: String, CodingKey {
-        case v, id, kind, ok, result, error
+        case v, id, kind, mcpUuid, ok, result, error
     }
 
     init(from decoder: Decoder) throws {
@@ -131,6 +133,7 @@ struct ToolResponse: Codable, Equatable {
         v = try c.decode(Int.self, forKey: .v)
         id = try c.decode(String.self, forKey: .id)
         kind = try c.decode(String.self, forKey: .kind)
+        mcpUuid = try c.decode(String.self, forKey: .mcpUuid)
         ok = try c.decode(Bool.self, forKey: .ok)
         if ok {
             result = try c.decode(JSONValue.self, forKey: .result)
@@ -146,6 +149,7 @@ struct ToolResponse: Codable, Equatable {
         try c.encode(v, forKey: .v)
         try c.encode(id, forKey: .id)
         try c.encode(kind, forKey: .kind)
+        try c.encode(mcpUuid, forKey: .mcpUuid)
         try c.encode(ok, forKey: .ok)
         if ok, let r = result {
             try c.encode(r, forKey: .result)

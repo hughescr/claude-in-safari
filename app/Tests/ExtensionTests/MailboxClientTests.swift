@@ -177,11 +177,11 @@ final class MailboxClientTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeRequest(id: String = UUID().uuidString) -> Envelope {
-        .toolRequest(ToolRequest(id: id, tool: "tabs_context_mcp", params: .object([:])))
+        .toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context_mcp", params: .object([:])))
     }
 
     private func makeOkResponse(id: String) -> Envelope {
-        .toolResponse(.okResponse(id: id, result: .object(["tabs": .array([])])))
+        .toolResponse(.okResponse(id: id, mcpUuid: "A1B2C3D4E5F6", result: .object(["tabs": .array([])])))
     }
 
     // MARK: - Tests
@@ -211,10 +211,10 @@ final class MailboxClientTests: XCTestCase {
         // When the server sees a tool_request, echo a matching response.
         server.onEnvelope = { env in
             guard case .toolRequest(let req) = env else { return }
-            try? server.send(.toolResponse(.okResponse(id: req.id, result: .string("pong"))))
+            try? server.send(.toolResponse(.okResponse(id: req.id, mcpUuid: req.mcpUuid, result: .string("pong"))))
         }
 
-        let req = ToolRequest(id: UUID().uuidString, tool: "tabs_context_mcp", params: .object([:]))
+        let req = ToolRequest(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context_mcp", params: .object([:]))
         try client.send(.toolRequest(req))
 
         let resp = try await client.awaitResponse(id: req.id, timeout: 2.0)
@@ -318,7 +318,7 @@ final class MailboxClientTests: XCTestCase {
         // Use a tool_request envelope: it lacks a pendingResponses key,
         // so it will route through the FIFO of generic receive() waiters
         // (deliver() only id-routes tool_responses).
-        try server.send(.toolRequest(ToolRequest(id: UUID().uuidString, tool: "x", params: .null)))
+        try server.send(.toolRequest(ToolRequest(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", tool: "x", params: .null)))
 
         // r1 (first to register) should receive the envelope.
         let env1 = try await r1
@@ -507,7 +507,7 @@ final class MailboxClientTests: XCTestCase {
             guard case .toolRequest(let req) = env else { return }
             XCTAssertEqual(req.id, requestId)
             // Echo back a matching response.
-            try? server.send(.toolResponse(.okResponse(id: req.id, result: .string("ack"))))
+            try? server.send(.toolResponse(.okResponse(id: req.id, mcpUuid: req.mcpUuid, result: .string("ack"))))
             expectation.fulfill()
         }
 
@@ -515,6 +515,7 @@ final class MailboxClientTests: XCTestCase {
         // disconnect; post-fix it must complete silently.
         let largeRequest = ToolRequest(
             id: requestId,
+            mcpUuid: "A1B2C3D4E5F6",
             tool: "computer",
             params: .object(["dataUrl": .string(payload)])
         )
@@ -549,14 +550,14 @@ final class MailboxClientTests: XCTestCase {
         server.onEnvelope = { env in
             if case .toolRequest(let req) = env {
                 try? server.send(
-                    .toolResponse(.okResponse(id: req.id, result: .int(Int64(req.id.count))))
+                    .toolResponse(.okResponse(id: req.id, mcpUuid: req.mcpUuid, result: .int(Int64(req.id.count))))
                 )
             }
         }
 
         for i in 0 ..< 8 {
             let id = "req-\(i)"
-            try client.send(.toolRequest(ToolRequest(id: id, tool: "x", params: .null)))
+            try client.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "x", params: .null)))
             let resp = try await client.awaitResponse(id: id, timeout: 2.0)
             XCTAssertTrue(resp.ok)
             XCTAssertEqual(resp.id, id)

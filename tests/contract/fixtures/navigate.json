@@ -4,77 +4,108 @@
     {
       "name": "happy-path",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000001",
         "kind": "tool_request",
         "tool": "navigate",
-        "params": { "url": "https://example.com", "tabId": 42 }
+        "params": {
+          "url": "https://example.com",
+          "tabId": 42
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000001",
         "kind": "tool_response",
         "ok": true,
-        "result": { "tabId": 42, "url": "https://example.com" }
+        "result": {
+          "tabId": 42,
+          "url": "https://example.com"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "history-back",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000002",
         "kind": "tool_request",
         "tool": "navigate",
-        "params": { "url": "back", "tabId": 42 }
+        "params": {
+          "url": "back",
+          "tabId": 42
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000002",
         "kind": "tool_response",
         "ok": true,
-        "result": { "tabId": 42, "url": "back" }
+        "result": {
+          "tabId": 42,
+          "url": "back"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "tab-not-found",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000003",
         "kind": "tool_request",
         "tool": "navigate",
-        "params": { "url": "https://example.com", "tabId": 999 }
+        "params": {
+          "url": "https://example.com",
+          "tabId": 999
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000003",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "tab_not_found",
           "message": "navigate: tab 999 not found",
-          "data": { "tabId": 999 }
-        }
+          "data": {
+            "tabId": 999
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "browser-unavailable",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000004",
         "kind": "tool_request",
         "tool": "navigate",
-        "params": { "url": "https://example.com", "tabId": 42 }
+        "params": {
+          "url": "https://example.com",
+          "tabId": 42
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000004",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "browser_unavailable",
           "message": "navigate: Safari extension is not connected; native messaging port is closed",
-          "data": { "tabId": 42, "lastSeenMs": 1700000000000 }
-        }
+          "data": {
+            "tabId": 42,
+            "lastSeenMs": 1700000000000
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

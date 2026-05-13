@@ -4,7 +4,7 @@ import { type BatchHandlerLookup, buildBrowserBatchHandler } from '@/extension/b
 
 const TEST_CTX = { mcpUuid: 'test-mcp' };
 
-function makeLookup(handlers: Record<string, (params: unknown, ctx: { mcpUuid?: string }) => Promise<unknown>>): BatchHandlerLookup {
+function makeLookup(handlers: Record<string, (params: unknown, ctx: { mcpUuid: string }) => Promise<unknown>>): BatchHandlerLookup {
     return name => handlers[name];
 }
 
@@ -92,7 +92,7 @@ describe('browser_batch', () => {
     });
 
     it('forwards mcpUuid context to nested handlers', async () => {
-        let capturedCtx: { mcpUuid?: string } | undefined;
+        let capturedCtx: { mcpUuid: string } | undefined;
         const lookup = makeLookup({
             ping: (_input, ctx) => {
                 capturedCtx = ctx;

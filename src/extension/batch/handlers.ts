@@ -31,7 +31,7 @@ import { isObject } from '../../utils';
  * The handler signature carries the per-request context so that nested calls
  * inside a batch propagate `mcpUuid` correctly.
  */
-export type BatchHandlerLookup = (toolName: string) => ((params: unknown, ctx: { mcpUuid?: string }) => Promise<unknown>) | undefined;
+export type BatchHandlerLookup = (toolName: string) => ((params: unknown, ctx: { mcpUuid: string }) => Promise<unknown>) | undefined;
 
 interface BatchAction {
     name:  string
@@ -124,8 +124,8 @@ function shapeError(name: string, err: unknown): BatchErr {
     };
 }
 
-export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: unknown, ctx: { mcpUuid?: string }) => Promise<BatchResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<BatchResult> => {
+export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: unknown, ctx: { mcpUuid: string }) => Promise<BatchResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
         for(const action of actions) {

@@ -90,10 +90,11 @@ describe('navigate', () => {
             const handler = buildNavigateHandler(browser);
             const result = await handler({ url: 'https://example.com', tabId: 1 }, {});
             const wire: ToolResponseOk = {
-                v:    PROTOCOL_VERSION,
-                id:   '00000000-0000-4000-8000-000000000000',
-                kind: 'tool_response',
-                ok:   true,
+                v:       PROTOCOL_VERSION,
+                id:      '00000000-0000-4000-8000-000000000000',
+                kind:    'tool_response',
+                mcpUuid: 'A1B2C3D4E5F6',
+                ok:      true,
                 result,
             };
             const round = parseEnvelope(structuredClone(wire));

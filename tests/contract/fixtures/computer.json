@@ -4,14 +4,18 @@
     {
       "name": "screenshot",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000130",
         "kind": "tool_request",
         "tool": "computer",
-        "params": { "action": "screenshot", "tabId": 1 }
+        "params": {
+          "action": "screenshot",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000130",
         "kind": "tool_response",
         "ok": true,
@@ -21,54 +25,85 @@
           "imageId": "img_xxx_1",
           "format": "png",
           "dataUrl": "data:image/png;base64,AAA"
-        }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "wait",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000131",
         "kind": "tool_request",
         "tool": "computer",
-        "params": { "action": "wait", "tabId": 1, "duration": 0.5 }
+        "params": {
+          "action": "wait",
+          "tabId": 1,
+          "duration": 0.5
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000131",
         "kind": "tool_response",
         "ok": true,
-        "result": { "action": "wait", "tabId": 1, "waitedMs": 500 }
+        "result": {
+          "action": "wait",
+          "tabId": 1,
+          "waitedMs": 500
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "scroll",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000132",
         "kind": "tool_request",
         "tool": "computer",
-        "params": { "action": "scroll", "tabId": 1, "scroll_direction": "down", "scroll_amount": 3 }
+        "params": {
+          "action": "scroll",
+          "tabId": 1,
+          "scroll_direction": "down",
+          "scroll_amount": 3
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000132",
         "kind": "tool_response",
         "ok": true,
-        "result": { "action": "scroll", "tabId": 1, "scrolledX": 0, "scrolledY": 300 }
+        "result": {
+          "action": "scroll",
+          "tabId": 1,
+          "scrolledX": 0,
+          "scrolledY": 300
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "left-click-coordinate-native",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000133",
         "kind": "tool_request",
         "tool": "computer",
-        "params": { "action": "left_click", "tabId": 1, "coordinate": [10, 20] }
+        "params": {
+          "action": "left_click",
+          "tabId": 1,
+          "coordinate": [
+            10,
+            20
+          ]
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000133",
         "kind": "tool_response",
         "ok": true,
@@ -76,21 +111,30 @@
           "ok": true,
           "action": "left_click",
           "tabId": 1,
-          "coordinate": [10, 20]
-        }
+          "coordinate": [
+            10,
+            20
+          ]
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "left-click-by-ref-with-defaults",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000135",
         "kind": "tool_request",
         "tool": "computer",
-        "params": { "action": "left_click", "tabId": 1, "ref": "ref_42" }
+        "params": {
+          "action": "left_click",
+          "tabId": 1,
+          "ref": "ref_42"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000135",
         "kind": "tool_response",
         "ok": true,
@@ -99,7 +143,10 @@
           "tabId": 1,
           "clicked": true,
           "ref": "ref_42",
-          "coordinate": [120, 240],
+          "coordinate": [
+            120,
+            240
+          ],
           "visible": true,
           "defaults": {
             "pointerdown": true,
@@ -108,28 +155,39 @@
             "mouseup": false,
             "click": false
           }
-        }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "left-click-drag-ref-not-supported",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000134",
         "kind": "tool_request",
         "tool": "computer",
-        "params": { "action": "left_click_drag", "tabId": 1, "ref": "ref_1" }
+        "params": {
+          "action": "left_click_drag",
+          "tabId": 1,
+          "ref": "ref_1"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000134",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "invalid_params",
           "message": "computer.left_click_drag: ref-based drag start/end is not yet supported in the JS path; pass both `start_coordinate` and `coordinate` as pixel tuples so the native bridge can synthesize the drag.",
-          "data": { "tool": "computer", "action": "left_click_drag", "requires": "native_bridge" }
-        }
+          "data": {
+            "tool": "computer",
+            "action": "left_click_drag",
+            "requires": "native_bridge"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

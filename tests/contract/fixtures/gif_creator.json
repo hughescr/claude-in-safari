@@ -4,77 +4,117 @@
     {
       "name": "start-recording",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000120",
         "kind": "tool_request",
         "tool": "gif_creator",
-        "params": { "action": "start_recording", "tabId": 1 }
+        "params": {
+          "action": "start_recording",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000120",
         "kind": "tool_response",
         "ok": true,
-        "result": { "tabId": 1, "action": "start_recording", "frameCount": 0, "durationMs": 0 }
+        "result": {
+          "tabId": 1,
+          "action": "start_recording",
+          "frameCount": 0,
+          "durationMs": 0
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "stop-recording",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000121",
         "kind": "tool_request",
         "tool": "gif_creator",
-        "params": { "action": "stop_recording", "tabId": 1 }
+        "params": {
+          "action": "stop_recording",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000121",
         "kind": "tool_response",
         "ok": true,
-        "result": { "tabId": 1, "action": "stop_recording", "frameCount": 5, "durationMs": 1000 }
+        "result": {
+          "tabId": 1,
+          "action": "stop_recording",
+          "frameCount": 5,
+          "durationMs": 1000
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "export-not-supported",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000122",
         "kind": "tool_request",
         "tool": "gif_creator",
-        "params": { "action": "export", "tabId": 1, "download": true }
+        "params": {
+          "action": "export",
+          "tabId": 1,
+          "download": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000122",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "not_supported",
           "message": "gif_creator: export action requires the GIF encoder bundle. Frames captured so far are retained — call action=\"clear\" to drop them.",
-          "data": { "tool": "gif_creator", "requires": "gif_encoder_bundle", "action": "export", "frameCount": 0, "durationMs": 0 }
-        }
+          "data": {
+            "tool": "gif_creator",
+            "requires": "gif_encoder_bundle",
+            "action": "export",
+            "frameCount": 0,
+            "durationMs": 0
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "invalid-state",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000123",
         "kind": "tool_request",
         "tool": "gif_creator",
-        "params": { "action": "start_recording", "tabId": 1 }
+        "params": {
+          "action": "start_recording",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000123",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "invalid_state",
           "message": "gif_creator: start_recording was canceled by a concurrent clear()/start_recording call",
-          "data": { "tabId": 1, "action": "start_recording" }
-        }
+          "data": {
+            "tabId": 1,
+            "action": "start_recording"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

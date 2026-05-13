@@ -16,7 +16,7 @@
  *   - `hello`               — extension → dispatcher; once at startup
  *   - `heartbeat`           — extension → dispatcher; periodic liveness
  *
- * `v` is the protocol-version literal `1`. Bumping it forces a coordinated
+ * `v` is the protocol-version literal `2`. Bumping it forces a coordinated
  * upgrade between the dispatcher and the extension.
  *
  * `id` is a UUID v4. For requests/responses it correlates the pair; for
@@ -27,31 +27,34 @@ import { z } from 'zod';
 import { EnvelopeParseError, ErrorCode } from '../errors';
 
 /** Current protocol version. Bumping forces a coordinated upgrade. */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 // ─── Type definitions ────────────────────────────────────────────────────────
 
 export interface ToolRequest {
-    v:      typeof PROTOCOL_VERSION
-    id:     string
-    kind:   'tool_request'
-    tool:   string
-    params: unknown
+    v:        typeof PROTOCOL_VERSION
+    id:       string
+    kind:     'tool_request'
+    mcpUuid:  string
+    tool:     string
+    params:   unknown
 }
 
 export interface ToolResponseOk {
-    v:      typeof PROTOCOL_VERSION
-    id:     string
-    kind:   'tool_response'
-    ok:     true
-    result: unknown
+    v:        typeof PROTOCOL_VERSION
+    id:       string
+    kind:     'tool_response'
+    mcpUuid:  string
+    ok:       true
+    result:   unknown
 }
 
 export interface ToolResponseErr {
-    v:     typeof PROTOCOL_VERSION
-    id:    string
-    kind:  'tool_response'
-    ok:    false
+    v:        typeof PROTOCOL_VERSION
+    id:       string
+    kind:     'tool_response'
+    mcpUuid:  string
+    ok:       false
     error: {
         code:    (typeof ErrorCode)[keyof typeof ErrorCode]
         message: string
@@ -84,6 +87,13 @@ const zodVersion = z.literal(PROTOCOL_VERSION);
 const zodId = z.string().min(1);
 
 /**
+ * Crockford base-32 MCP instance UUID. 12 characters from the alphabet
+ * `0-9A-HJKMNPQRSTVWXYZ` (no I, L, O, U). Matches the Swift
+ * `McpInstanceId.generate()` output exactly.
+ */
+export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
+
+/**
  * Reusable error-code schema. Built from the runtime ErrorCode object so that
  * adding a new code in `errors/codes.ts` automatically narrows the wire schema.
  */
@@ -95,26 +105,29 @@ const zodErrorCode = z.enum(
 );
 
 export const zodToolRequest = z.object({
-    v:      zodVersion,
-    id:     zodId,
-    kind:   z.literal('tool_request'),
-    tool:   z.string().min(1),
-    params: z.unknown(),
+    v:        zodVersion,
+    id:       zodId,
+    kind:     z.literal('tool_request'),
+    mcpUuid:  zodMcpUuid,
+    tool:     z.string().min(1),
+    params:   z.unknown(),
 });
 
 export const zodToolResponseOk = z.object({
-    v:      zodVersion,
-    id:     zodId,
-    kind:   z.literal('tool_response'),
-    ok:     z.literal(true),
-    result: z.unknown(),
+    v:        zodVersion,
+    id:       zodId,
+    kind:     z.literal('tool_response'),
+    mcpUuid:  zodMcpUuid,
+    ok:       z.literal(true),
+    result:   z.unknown(),
 });
 
 export const zodToolResponseErr = z.object({
-    v:     zodVersion,
-    id:    zodId,
-    kind:  z.literal('tool_response'),
-    ok:    z.literal(false),
+    v:        zodVersion,
+    id:       zodId,
+    kind:     z.literal('tool_response'),
+    mcpUuid:  zodMcpUuid,
+    ok:       z.literal(false),
     error: z.object({
         code:    zodErrorCode,
         message: z.string(),

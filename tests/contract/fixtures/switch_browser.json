@@ -4,22 +4,29 @@
     {
       "name": "not-supported",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000190",
         "kind": "tool_request",
         "tool": "switch_browser",
-        "params": { "browser": "chrome" }
+        "params": {
+          "browser": "chrome"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000190",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "not_supported",
           "message": "Safari does not support multiple browser instances; switch_browser is a no-op.",
-          "data": { "tool": "switch_browser", "requires": "platform_specific_capability" }
-        }
+          "data": {
+            "tool": "switch_browser",
+            "requires": "platform_specific_capability"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

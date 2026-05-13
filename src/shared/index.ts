@@ -11,6 +11,7 @@ export {
     parseEnvelope,
     serializeEnvelope,
     newId,
+    zodMcpUuid,
     zodToolRequest,
     zodToolResponseOk,
     zodToolResponseErr,

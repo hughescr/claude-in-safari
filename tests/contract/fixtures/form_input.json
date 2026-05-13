@@ -4,56 +4,88 @@
     {
       "name": "happy-path",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000080",
         "kind": "tool_request",
         "tool": "form_input",
-        "params": { "ref": "ref_1", "value": "hello", "tabId": 1 }
+        "params": {
+          "ref": "ref_1",
+          "value": "hello",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000080",
         "kind": "tool_response",
         "ok": true,
-        "result": { "ref": "ref_1", "value": "hello", "applied": true }
+        "result": {
+          "ref": "ref_1",
+          "value": "hello",
+          "applied": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "invalid-ref",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000081",
         "kind": "tool_request",
         "tool": "form_input",
-        "params": { "ref": "ref_missing", "value": "x", "tabId": 1 }
+        "params": {
+          "ref": "ref_missing",
+          "value": "x",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000081",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "invalid_ref",
           "message": "form_input: ref \"ref_missing\" not found for tab 1",
-          "data": { "ref": "ref_missing", "tabId": 1 }
-        }
+          "data": {
+            "ref": "ref_missing",
+            "tabId": 1
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "select-multiple-array-value",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000082",
         "kind": "tool_request",
         "tool": "form_input",
-        "params": { "ref": "ref_2", "value": ["a", "c"], "tabId": 1 }
+        "params": {
+          "ref": "ref_2",
+          "value": [
+            "a",
+            "c"
+          ],
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000082",
         "kind": "tool_response",
         "ok": true,
-        "result": { "ref": "ref_2", "value": "a,c", "applied": true }
+        "result": {
+          "ref": "ref_2",
+          "value": "a,c",
+          "applied": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

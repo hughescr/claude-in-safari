@@ -20,6 +20,7 @@ final class MailboxFramingTests: XCTestCase {
     func testRoundTrip() throws {
         let env = Envelope.toolRequest(ToolRequest(
             id: "abc",
+            mcpUuid: "A1B2C3D4E5F6",
             tool: "navigate",
             params: .object(["url": .string("https://example.com")])
         ))
@@ -72,15 +73,15 @@ final class MailboxFramingTests: XCTestCase {
     }
 
     /// Review pass #10 — the Swift `Envelope` decoder must reject any
-    /// envelope whose `v` field doesn't match `mailboxProtocolVersion` (1).
-    /// `docs/PROTOCOL.md` mandates `v: 1` and the TS schema enforces this
+    /// envelope whose `v` field doesn't match `mailboxProtocolVersion` (2).
+    /// `docs/PROTOCOL.md` mandates `v: 2` and the TS schema enforces this
     /// with `z.literal(PROTOCOL_VERSION)`; without the matching Swift
-    /// guard a drifted peer sending `v: 2` would be silently accepted.
+    /// guard a drifted peer sending `v: 3` would be silently accepted.
     /// The error must surface through the `decodeWithFrame` recovery path
     /// so a single malformed envelope doesn't sever the connection.
     func testRejectsUnsupportedProtocolVersion() throws {
-        // Hand-build a tool_request body with v: 2 instead of v: 1.
-        let body = Data(#"{"v":2,"id":"r1","kind":"tool_request","tool":"navigate","params":{}}"#.utf8)
+        // Hand-build a tool_request body with v: 3 instead of v: 2.
+        let body = Data(#"{"v":3,"id":"r1","kind":"tool_request","mcpUuid":"A1B2C3D4E5F6","tool":"navigate","params":{}}"#.utf8)
         var frame = Data()
         var len = UInt32(body.count).bigEndian
         withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
@@ -88,7 +89,7 @@ final class MailboxFramingTests: XCTestCase {
 
         do {
             _ = try MailboxFraming.decodeOne(from: frame)
-            XCTFail("expected throw for v=2")
+            XCTFail("expected throw for v=3")
         } catch let MailboxFraming.FramingError.decodeWithFrame(description, capturedBody, consumed) {
             XCTAssertEqual(consumed, frame.count, "the bad frame still has a defined size")
             XCTAssertEqual(capturedBody, body)
@@ -104,10 +105,10 @@ final class MailboxFramingTests: XCTestCase {
         }
     }
 
-    /// Negative control: v: 1 is accepted (defends against a future change
+    /// Negative control: v: 2 is accepted (defends against a future change
     /// that accidentally tightens the guard to reject the canonical version).
-    func testAcceptsV1Envelope() throws {
-        let body = Data(#"{"v":1,"id":"r1","kind":"tool_request","tool":"navigate","params":{}}"#.utf8)
+    func testAcceptsV2Envelope() throws {
+        let body = Data(#"{"v":2,"id":"r1","kind":"tool_request","mcpUuid":"A1B2C3D4E5F6","tool":"navigate","params":{}}"#.utf8)
         var frame = Data()
         var len = UInt32(body.count).bigEndian
         withUnsafeBytes(of: &len) { frame.append(contentsOf: $0) }
@@ -118,8 +119,9 @@ final class MailboxFramingTests: XCTestCase {
             XCTFail("expected toolRequest, got \(decoded.0)")
             return
         }
-        XCTAssertEqual(req.v, 1)
+        XCTAssertEqual(req.v, 2)
         XCTAssertEqual(req.id, "r1")
+        XCTAssertEqual(req.mcpUuid, "A1B2C3D4E5F6")
     }
 
     /// Regression test for the startIndex-relative index bug:
@@ -137,14 +139,14 @@ final class MailboxFramingTests: XCTestCase {
     /// pre-fix code path is exercised.
     func testDecodeAfterRemoveFirstDoesNotTrap() throws {
         // Frame 1: hello envelope.
-        let body1 = Data(#"{"v":1,"id":"h1","kind":"hello","extensionVersion":"1.0.0","userAgent":"Safari/26.0"}"#.utf8)
+        let body1 = Data(#"{"v":2,"id":"h1","kind":"hello","extensionVersion":"1.0.0","userAgent":"Safari/26.0"}"#.utf8)
         var frame1 = Data()
         var len1 = UInt32(body1.count).bigEndian
         withUnsafeBytes(of: &len1) { frame1.append(contentsOf: $0) }
         frame1.append(body1)
 
         // Frame 2: tool_request envelope.
-        let body2 = Data(#"{"v":1,"id":"r2","kind":"tool_request","tool":"navigate","params":{"url":"https://example.com"}}"#.utf8)
+        let body2 = Data(#"{"v":2,"id":"r2","kind":"tool_request","mcpUuid":"A1B2C3D4E5F6","tool":"navigate","params":{"url":"https://example.com"}}"#.utf8)
         var frame2 = Data()
         var len2 = UInt32(body2.count).bigEndian
         withUnsafeBytes(of: &len2) { frame2.append(contentsOf: $0) }

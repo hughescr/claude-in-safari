@@ -17,9 +17,10 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
     func testDecodeFromDictionary() throws {
         let id = "abcd"
         let dict: [String: Any] = [
-            "v": 1,
+            "v": 2,
             "id": id,
             "kind": "tool_request",
+            "mcpUuid": "A1B2C3D4E5F6",
             "tool": "tabs_context_mcp",
             "params": [:]
         ]
@@ -36,7 +37,7 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
     func testDecodeFromJSONString() throws {
         let id = "json-id-1"
         let json = """
-            {"v":1,"id":"\(id)","kind":"tool_request","tool":"navigate","params":{"url":"about:blank"}}
+            {"v":2,"id":"\(id)","kind":"tool_request","mcpUuid":"A1B2C3D4E5F6","tool":"navigate","params":{"url":"about:blank"}}
             """
         let (env, parsedId) = try SafariWebExtensionHandler.decodeEnvelope(fromUserInfoValue: json)
         XCTAssertEqual(parsedId, id)
@@ -54,7 +55,7 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
 
     func testDecodeUnknownKindThrows() {
         let dict: [String: Any] = [
-            "v": 1,
+            "v": 2,
             "id": "x",
             "kind": "not_a_kind"
         ]
@@ -66,7 +67,7 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
     // MARK: - encodeToolResponseAsAny
 
     func testEncodeOkResponse() throws {
-        let resp = ToolResponse.okResponse(id: "req-1", result: .string("hi"))
+        let resp = ToolResponse.okResponse(id: "req-1", mcpUuid: "A1B2C3D4E5F6", result: .string("hi"))
         let any = try SafariWebExtensionHandler.encodeToolResponseAsAny(resp)
         guard let dict = any as? [String: Any] else {
             XCTFail("expected dictionary, got \(type(of: any))")
@@ -74,14 +75,16 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
         }
         XCTAssertEqual(dict["id"] as? String, "req-1")
         XCTAssertEqual(dict["kind"] as? String, "tool_response")
+        XCTAssertEqual(dict["mcpUuid"] as? String, "A1B2C3D4E5F6")
         XCTAssertEqual(dict["ok"] as? Bool, true)
         XCTAssertEqual(dict["result"] as? String, "hi")
-        XCTAssertEqual(dict["v"] as? Int, 1)
+        XCTAssertEqual(dict["v"] as? Int, 2)
     }
 
     func testEncodeErrResponse() throws {
         let resp = ToolResponse.errResponse(
             id: "req-2",
+            mcpUuid: "A1B2C3D4E5F6",
             error: ToolResponseError(
                 code: .browserUnavailable,
                 message: "Mailbox not running"
@@ -109,6 +112,7 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
         // to confirm the wire is symmetric.
         let original = ToolResponse.okResponse(
             id: "rt-1",
+            mcpUuid: "A1B2C3D4E5F6",
             result: .object([
                 "n": .int(42),
                 "s": .string("hello")

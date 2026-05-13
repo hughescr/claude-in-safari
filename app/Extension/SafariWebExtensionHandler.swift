@@ -67,6 +67,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 context: context,
                 response: makeProtocolErrorResponse(
                     id: "00000000-0000-0000-0000-000000000000",
+                    mcpUuid: "000000000000",
                     code: .envelopeParseError,
                     message: "Native handler did not receive a SFExtensionMessageKey payload."
                 )
@@ -90,6 +91,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 context: context,
                 response: makeProtocolErrorResponse(
                     id: "00000000-0000-0000-0000-000000000000",
+                    mcpUuid: "000000000000",
                     code: .envelopeParseError,
                     message: "Failed to parse envelope: \(error.localizedDescription)"
                 )
@@ -111,11 +113,21 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         envelopeId: String,
         context: NSExtensionContext
     ) {
+        // Extract mcpUuid from the envelope for use in ack/error responses.
+        // The .appex echoes it back so the JS side can correlate acks.
+        let mcpUuid: String
+        switch envelope {
+        case .toolRequest(let r):  mcpUuid = r.mcpUuid
+        case .toolResponse(let r): mcpUuid = r.mcpUuid
+        case .hello, .heartbeat:   mcpUuid = "000000000000"
+        }
+
         guard let client = client else {
             complete(
                 context: context,
                 response: makeProtocolErrorResponse(
                     id: envelopeId,
+                    mcpUuid: mcpUuid,
                     code: .browserUnavailable,
                     message: "App Group container is unreachable; check entitlements."
                 )
@@ -135,6 +147,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     context: context,
                     response: makeProtocolErrorResponse(
                         id: envelopeId,
+                        mcpUuid: mcpUuid,
                         code: .browserUnavailable,
                         message: "ClaudeSafariConnector.app is not running. Start the app or the MCP server, then try again."
                     )
@@ -169,13 +182,14 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 context: context,
                 response: makeProtocolErrorResponse(
                     id: envelopeId,
+                    mcpUuid: mcpUuid,
                     code: .browserUnavailable,
                     message: "Failed to send to mailbox: \(error.localizedDescription)"
                 )
             )
             return
         }
-        complete(context: context, response: makeAck(id: envelopeId))
+        complete(context: context, response: makeAck(id: envelopeId, mcpUuid: mcpUuid))
     }
 
     // MARK: - Response plumbing
@@ -211,11 +225,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     /// Build a synthetic `tool_response` carrying a wire-level error.
     private func makeProtocolErrorResponse(
         id: String,
+        mcpUuid: String,
         code: MailboxErrorCode,
         message: String
     ) -> ToolResponse {
         ToolResponse.errResponse(
             id: id,
+            mcpUuid: mcpUuid,
             error: ToolResponseError(code: code, message: message)
         )
     }
@@ -223,8 +239,8 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     /// Acknowledge a fire-and-forget envelope (hello/heartbeat). We
     /// fabricate an `ok` response with a `null` result so the JS side's
     /// promise resolves cleanly.
-    private func makeAck(id: String) -> ToolResponse {
-        ToolResponse.okResponse(id: id, result: .null)
+    private func makeAck(id: String, mcpUuid: String) -> ToolResponse {
+        ToolResponse.okResponse(id: id, mcpUuid: mcpUuid, result: .null)
     }
 
     // MARK: - Codable plumbing

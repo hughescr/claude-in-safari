@@ -15534,14 +15534,16 @@
   // node_modules/zod/v4/classic/external.js
   config(en_default());
   // src/shared/envelope.ts
-  var PROTOCOL_VERSION = 1;
+  var PROTOCOL_VERSION = 2;
   var zodVersion = exports_external.literal(PROTOCOL_VERSION);
   var zodId = exports_external.string().min(1);
+  var zodMcpUuid = exports_external.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);
   var zodErrorCode = exports_external.enum(Object.values(ErrorCode));
   var zodToolRequest = exports_external.object({
     v: zodVersion,
     id: zodId,
     kind: exports_external.literal("tool_request"),
+    mcpUuid: zodMcpUuid,
     tool: exports_external.string().min(1),
     params: exports_external.unknown()
   });
@@ -15549,6 +15551,7 @@
     v: zodVersion,
     id: zodId,
     kind: exports_external.literal("tool_response"),
+    mcpUuid: zodMcpUuid,
     ok: exports_external.literal(true),
     result: exports_external.unknown()
   });
@@ -15556,6 +15559,7 @@
     v: zodVersion,
     id: zodId,
     kind: exports_external.literal("tool_response"),
+    mcpUuid: zodMcpUuid,
     ok: exports_external.literal(false),
     error: exports_external.object({
       code: zodErrorCode,
@@ -16490,7 +16494,7 @@
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     return async (rawParams, ctx) => {
       const parsed = parseParams(rawParams);
-      const mcpUuid = ctx.mcpUuid ?? "__legacy__";
+      const mcpUuid = ctx.mcpUuid;
       switch (parsed.action) {
         case "screenshot": {
           return doScreenshot(parsed, deps.browser);
@@ -17623,7 +17627,7 @@
       const parsed = parseReadPageParams(rawParams);
       let rootSelector;
       if (parsed.refId !== undefined) {
-        const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid ?? "__legacy__", parsed.refId);
+        const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid, parsed.refId);
         if (entry === undefined) {
           throw new InvalidRefError(`read_page: ref_id "${parsed.refId}" not found for tab ${parsed.tabId.toString()}`, { ref: parsed.refId, tabId: parsed.tabId });
         }
@@ -17650,7 +17654,7 @@
         throw new InvalidRefError(`read_page: ref_id "${parsed.refId ?? "<unknown>"}" resolved but element no longer in DOM — page may have rerendered`, { ref: parsed.refId, tabId: parsed.tabId, reason: "element-not-found" });
       }
       return {
-        root: rewriteTree(result.root, parsed.tabId, ctx.mcpUuid ?? "__legacy__", deps.refMap),
+        root: rewriteTree(result.root, parsed.tabId, ctx.mcpUuid, deps.refMap),
         truncated: result.truncated,
         chars: result.chars,
         url: result.url,
@@ -17729,8 +17733,8 @@
         throw err;
       }
       const result = unwrapFrame2(frames, "find", tabId);
-      deps.refMap.clearScope(tabId, ctx.mcpUuid ?? "__legacy__");
-      const rewritten = result.matches.map((m) => rewriteFindMatch(m, tabId, ctx.mcpUuid ?? "__legacy__", deps.refMap));
+      deps.refMap.clearScope(tabId, ctx.mcpUuid);
+      const rewritten = result.matches.map((m) => rewriteFindMatch(m, tabId, ctx.mcpUuid, deps.refMap));
       const cappedTotal = result.total > FIND_LIMIT ? FIND_LIMIT + 1 : result.total;
       return {
         matches: rewritten,
@@ -18749,7 +18753,7 @@
   function buildFormInputHandler(deps) {
     return async (rawParams, ctx) => {
       const { ref, value, tabId } = parseFormInputParams(rawParams);
-      const entry = deps.refMap.resolve(tabId, ctx.mcpUuid ?? "__legacy__", ref);
+      const entry = deps.refMap.resolve(tabId, ctx.mcpUuid, ref);
       if (entry === undefined) {
         throw new InvalidRefError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
       }
@@ -18998,7 +19002,6 @@
     };
   }
   // src/extension/background/dispatch.ts
-  var LEGACY_MCP_UUID = "__legacy__";
   function buildDefaultRegistry() {
     const entries = TOOL_NAMES.map((name) => [
       name,
@@ -19055,9 +19058,8 @@
     }
   }
   async function handleToolRequest(req, send, registry2) {
-    const mcpUuid = req.mcpUuid;
     const ctx = {
-      mcpUuid: typeof mcpUuid === "string" && mcpUuid.length > 0 ? mcpUuid : LEGACY_MCP_UUID
+      mcpUuid: req.mcpUuid
     };
     try {
       const handler = registry2[req.tool];
@@ -19069,20 +19071,22 @@
         v: PROTOCOL_VERSION,
         id: req.id,
         kind: "tool_response",
+        mcpUuid: req.mcpUuid,
         ok: true,
         result
       };
       send(ok);
     } catch (err) {
-      send(buildErrorResponse(req.id, err));
+      send(buildErrorResponse(req.id, req.mcpUuid, err));
     }
   }
-  function buildErrorResponse(id, err) {
+  function buildErrorResponse(id, mcpUuid, err) {
     const wrapped = wrapError(err);
     return {
       v: PROTOCOL_VERSION,
       id,
       kind: "tool_response",
+      mcpUuid,
       ok: false,
       error: wrapped.toJSON()
     };

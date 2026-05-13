@@ -25,12 +25,14 @@ import {
 } from '@/shared';
 
 const baseId = '00000000-0000-4000-8000-000000000000';
+const baseMcpUuid = 'A1B2C3D4E5F6';
 
 function makeRequest(tool: string, params: unknown = {}): ToolRequest {
     return {
-        v:    PROTOCOL_VERSION,
-        id:   baseId,
-        kind: 'tool_request',
+        v:       PROTOCOL_VERSION,
+        id:      baseId,
+        kind:    'tool_request',
+        mcpUuid: baseMcpUuid,
         tool,
         params,
     };
@@ -56,7 +58,7 @@ describe('buildDefaultRegistry', () => {
 
     it('every default handler rejects with NotSupportedError', async () => {
         const reg = buildDefaultRegistry();
-        const ctx = { mcpUuid: '__test__' };
+        const ctx = { mcpUuid: 'A1B2C3D4E5F6' };
         // Run all handlers concurrently and assert each rejection's class.
         const errors = await Promise.all(
             TOOL_NAMES.map(async (name) => {
@@ -78,7 +80,7 @@ describe('dispatch', () => {
     it('routes a tool_request to the matching handler and sends a tool_response_ok', async () => {
         const registry = {
             ...defaultRegistry,
-            navigate: (params: unknown, _ctx: { mcpUuid?: string }): Promise<unknown> =>
+            navigate: (params: unknown, _ctx: { mcpUuid: string }): Promise<unknown> =>
                 Promise.resolve({ ok: true, params }),
         } satisfies Partial<Record<ToolName, ToolHandler>> as ToolRegistry;
 
@@ -176,11 +178,12 @@ describe('dispatch', () => {
 
     it('is a no-op for tool_response envelopes (native should not send these)', async () => {
         const resp: Envelope = {
-            v:      PROTOCOL_VERSION,
-            id:     baseId,
-            kind:   'tool_response',
-            ok:     true,
-            result: null,
+            v:       PROTOCOL_VERSION,
+            id:      baseId,
+            kind:    'tool_response',
+            mcpUuid: baseMcpUuid,
+            ok:      true,
+            result:  null,
         };
         const sink = captureSink();
         await dispatch(resp, sink.send);

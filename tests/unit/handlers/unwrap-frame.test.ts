@@ -24,12 +24,14 @@ import { InvariantViolationError, TabNotFoundError } from '@/errors';
 import { refMap, resetRefMapForTesting, buildFindHandler, buildGetPageTextHandler } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
 
+const TEST_CTX = { mcpUuid: 'A1B2C3D4E5F6' };
+
 describe('unwrapFrame error rehydration — input handlers (form_input)', () => {
     it('plain-object error with message+name is rethrown as an Error with correct message and name', async () => {
         // Simulate Safari structured-clone stripping the Error prototype.
         // The page-world ReferenceError becomes { message, name } plain object.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '__legacy__', '[data-claude-ref="x"]');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="x"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'boom', name: 'ReferenceError' } }],
         });
@@ -37,7 +39,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
         let thrown: unknown;
         try {
-            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, {});
+            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX);
         } catch (e) {
             thrown = e;
         }
@@ -52,19 +54,19 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
         // failed instanceof Error → InvariantViolationError instead of
         // TabNotFoundError.
         resetRefMapForTesting();
-        const entry = refMap.allocate(99, '__legacy__', '[data-claude-ref="x"]');
+        const entry = refMap.allocate(99, 'A1B2C3D4E5F6', '[data-claude-ref="x"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'No tab with id: 99', name: 'Error' } }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
 
-        await expect(handler({ ref: entry.refId, value: 'x', tabId: 99 }, {}))
+        await expect(handler({ ref: entry.refId, value: 'x', tabId: 99 }, TEST_CTX))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
     it('plain-object error with only message (no name) is rethrown as an Error with the message', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '__legacy__', '[data-claude-ref="y"]');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="y"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'unexpected null' } }],
         });
@@ -72,7 +74,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
         let thrown: unknown;
         try {
-            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, {});
+            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX);
         } catch (e) {
             thrown = e;
         }
@@ -84,7 +86,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
     it('string error is rehydrated into an Error with that string as message', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '__legacy__', '[data-claude-ref="z"]');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="z"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: 'page is broken' }],
         });
@@ -92,7 +94,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
         let thrown: unknown;
         try {
-            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, {});
+            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX);
         } catch (e) {
             thrown = e;
         }
@@ -105,19 +107,19 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
         // `42`), rehydrateError returns undefined and we fall through to the
         // invariant-violation branch with the raw value included.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '__legacy__', '[data-claude-ref="prim"]');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="prim"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: 42 }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
 
-        await expect(handler({ ref: entry.refId, value: 'x', tabId: 1 }, {}))
+        await expect(handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvariantViolationError);
     });
 
     it('real Error instance is rethrown unchanged (regression: rehydration must not break the happy path)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '__legacy__', '[data-claude-ref="real"]');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="real"]');
         const realErr = new TypeError('real type error');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: realErr }],
@@ -126,7 +128,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
         let thrown: unknown;
         try {
-            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, {});
+            await handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX);
         } catch (e) {
             thrown = e;
         }
@@ -144,7 +146,7 @@ describe('unwrapFrame error rehydration — dom handlers (find)', () => {
 
         let thrown: unknown;
         try {
-            await handler({ query: 'test', tabId: 1 }, {});
+            await handler({ query: 'test', tabId: 1 }, TEST_CTX);
         } catch (e) {
             thrown = e;
         }
@@ -160,7 +162,7 @@ describe('unwrapFrame error rehydration — dom handlers (find)', () => {
         });
         const handler = buildFindHandler({ browser, refMap });
 
-        await expect(handler({ query: 'test', tabId: 5 }, {}))
+        await expect(handler({ query: 'test', tabId: 5 }, TEST_CTX))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
@@ -171,7 +173,7 @@ describe('unwrapFrame error rehydration — dom handlers (find)', () => {
         });
         const handler = buildFindHandler({ browser, refMap });
 
-        await expect(handler({ query: 'test', tabId: 1 }, {}))
+        await expect(handler({ query: 'test', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvariantViolationError);
     });
 });
@@ -186,7 +188,7 @@ describe('unwrapFrame error rehydration — dom handlers (get_page_text)', () =>
 
         let thrown: unknown;
         try {
-            await handler({ tabId: 1 }, {});
+            await handler({ tabId: 1 }, TEST_CTX);
         } catch (e) {
             thrown = e;
         }

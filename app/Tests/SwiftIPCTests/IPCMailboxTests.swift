@@ -157,7 +157,7 @@ final class IPCMailboxTests: XCTestCase {
         // Give r2 time to register too. Total pre-send delay ~250ms.
         try await Task.sleep(nanoseconds: 200_000_000)
 
-        try peer.send(.toolRequest(ToolRequest(id: UUID().uuidString, tool: "x", params: .null)))
+        try peer.send(.toolRequest(ToolRequest(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", tool: "x", params: .null)))
 
         let env1 = try await t1.value
         switch env1 {
@@ -384,7 +384,7 @@ final class IPCMailboxTests: XCTestCase {
         // not on this waiter.
         let receiveTask = Task { try await mailbox.receiveAny(timeout: 0.6) }
         try await Task.sleep(nanoseconds: 100_000_000)  // give the waiter time to register
-        try peer.send(.heartbeat(Heartbeat(v: 1, id: UUID().uuidString, kind: "heartbeat", uptimeMs: 0)))
+        try peer.send(.heartbeat(Heartbeat(v: mailboxProtocolVersion, id: UUID().uuidString, kind: "heartbeat", uptimeMs: 0)))
 
         // The receiveAny waiter should time out; the hook should have fired.
         do {
@@ -430,7 +430,7 @@ final class IPCMailboxTests: XCTestCase {
         let id = UUID().uuidString
         async let received: Envelope = mailbox.receiveAny(timeout: 2.0)
         try await Task.sleep(nanoseconds: 50_000_000)
-        try peer.send(.toolRequest(ToolRequest(id: id, tool: "x", params: .null)))
+        try peer.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "x", params: .null)))
         let env = try await received
         guard case .toolRequest(let req) = env else {
             XCTFail("expected toolRequest, got \(env)")
@@ -467,7 +467,7 @@ final class IPCMailboxTests: XCTestCase {
         let hookCounter = HookCounter()
         mailbox.onEnvelope = { _ in hookCounter.increment() }
         let orphanId = "orphan-\(UUID().uuidString)"
-        try peer.send(.toolResponse(.okResponse(id: orphanId, result: .null)))
+        try peer.send(.toolResponse(.okResponse(id: orphanId, mcpUuid: "A1B2C3D4E5F6", result: .null)))
         // Wait briefly for the read source + deliver() to run on ipcQueue.
         for _ in 0 ..< 50 {
             if hookCounter.value >= 1 { break }
@@ -499,7 +499,7 @@ final class IPCMailboxTests: XCTestCase {
         // before we send the matching response.
         let respTask = Task { try await mailbox.awaitResponse(id: pendingId, timeout: 2.0) }
         try await Task.sleep(nanoseconds: 100_000_000)  // 100ms — registration drain
-        try peer.send(.toolResponse(.okResponse(id: pendingId, result: .null)))
+        try peer.send(.toolResponse(.okResponse(id: pendingId, mcpUuid: "A1B2C3D4E5F6", result: .null)))
         let received = try await respTask.value
         XCTAssertEqual(received.id, pendingId,
                        "matching tool_response should wake the pending awaiter")
@@ -528,7 +528,7 @@ final class IPCMailboxTests: XCTestCase {
         // Brief pause so the receiver is registered before we push.
         try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
 
-        try peer.send(.toolRequest(ToolRequest(id: id, tool: "tabs_context_mcp", params: .object([:]))))
+        try peer.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context_mcp", params: .object([:]))))
 
         let env = try await received
         guard case .toolRequest(let req) = env else {
@@ -872,6 +872,7 @@ final class IPCMailboxTests: XCTestCase {
         // any frame > ~8 KiB and throw POSIXError(.EAGAIN) → peer disconnects.
         let largeResponse = ToolResponse.okResponse(
             id: requestId,
+            mcpUuid: "A1B2C3D4E5F6",
             result: .string(payload)
         )
         XCTAssertNoThrow(

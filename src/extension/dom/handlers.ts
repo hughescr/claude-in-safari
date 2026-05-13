@@ -328,8 +328,8 @@ function callExecuteScript<T, A extends unknown[]>(
     });
 }
 
-export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<ReadPageResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<ReadPageResult> => {
+export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ReadPageResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<ReadPageResult> => {
         const parsed = parseReadPageParams(rawParams);
         // The wire-level `ref_<digits>` namespace and the page-world
         // `data-claude-ref="inj_<random>_<N>"` namespace are intentionally
@@ -341,7 +341,7 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
         // the page-side `querySelector` would always miss.
         let rootSelector: string | undefined;
         if(parsed.refId !== undefined) {
-            const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid ?? '__legacy__', parsed.refId);
+            const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid, parsed.refId);
             if(entry === undefined) {
                 throw new InvalidRefError(
                     `read_page: ref_id "${parsed.refId}" not found for tab ${parsed.tabId.toString()}`,
@@ -381,7 +381,7 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
             );
         }
         return {
-            root:      rewriteTree(result.root, parsed.tabId, ctx.mcpUuid ?? '__legacy__', deps.refMap),
+            root:      rewriteTree(result.root, parsed.tabId, ctx.mcpUuid, deps.refMap),
             truncated: result.truncated,
             chars:     result.chars,
             url:       result.url,
@@ -412,8 +412,8 @@ function parseGetPageTextParams(raw: unknown): GetPageTextParams {
     return { tabId };
 }
 
-export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<GetPageTextResult> {
-    return async (rawParams: unknown, _ctx: { mcpUuid?: string }): Promise<GetPageTextResult> => {
+export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<GetPageTextResult> {
+    return async (rawParams: unknown, _ctx: { mcpUuid: string }): Promise<GetPageTextResult> => {
         const { tabId } = parseGetPageTextParams(rawParams);
         const args: InjectedGetPageTextArgs = { maxChars: GET_PAGE_TEXT_MAX };
         let frames: ExecuteScriptFrameResult<InjectedGetPageTextResult>[];
@@ -498,8 +498,8 @@ function rewriteFindMatch(
     };
 }
 
-export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<FindResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<FindResult> => {
+export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<FindResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<FindResult> => {
         const { query, tabId } = parseFindParams(rawParams);
         const args: InjectedFindArgs = {
             query,
@@ -518,8 +518,8 @@ export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: {
         const result = unwrapFrame(frames, 'find', tabId);
         // Clear the previous scope for this (tab, mcp) pair before allocating
         // new refs, so the counter resets to 1 and stale refs are purged.
-        deps.refMap.clearScope(tabId, ctx.mcpUuid ?? '__legacy__');
-        const rewritten = result.matches.map(m => rewriteFindMatch(m, tabId, ctx.mcpUuid ?? '__legacy__', deps.refMap));
+        deps.refMap.clearScope(tabId, ctx.mcpUuid);
+        const rewritten = result.matches.map(m => rewriteFindMatch(m, tabId, ctx.mcpUuid, deps.refMap));
         // Cap `total` at `FIND_LIMIT + 1` (review pass #12 fix #7).
         //
         // The page-world walker counts every element that scored > 0 against

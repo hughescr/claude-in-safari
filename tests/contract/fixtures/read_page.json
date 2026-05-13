@@ -4,14 +4,20 @@
     {
       "name": "happy-path",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000040",
         "kind": "tool_request",
         "tool": "read_page",
-        "params": { "tabId": 1, "depth": 5, "filter": "all", "max_chars": 5000 }
+        "params": {
+          "tabId": 1,
+          "depth": 5,
+          "filter": "all",
+          "max_chars": 5000
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000040",
         "kind": "tool_response",
         "ok": true,
@@ -28,49 +34,65 @@
           "chars": 100,
           "url": "https://example.com",
           "title": "Example"
-        }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "invalid-params",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000041",
         "kind": "tool_request",
         "tool": "read_page",
-        "params": { "tabId": "not-a-number" }
+        "params": {
+          "tabId": "not-a-number"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000041",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "invalid_params",
           "message": "read_page: tabId must be an integer",
-          "data": { "received": "not-a-number" }
-        }
+          "data": {
+            "received": "not-a-number"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "invariant-violation",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000042",
         "kind": "tool_request",
         "tool": "read_page",
-        "params": { "tabId": 1, "depth": 5, "max_chars": 5000 }
+        "params": {
+          "tabId": 1,
+          "depth": 5,
+          "max_chars": 5000
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000042",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "invariant_violation",
           "message": "read_page: page-world helper returned undefined for executeScript first frame; expected ReadPageResult",
-          "data": { "tabId": 1, "frameCount": 0 }
-        }
+          "data": {
+            "tabId": 1,
+            "frameCount": 0
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

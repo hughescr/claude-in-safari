@@ -11,11 +11,12 @@ import {
 const baseId = '00000000-0000-4000-8000-000000000000';
 
 const sampleRequest: ToolRequest = {
-    v:      PROTOCOL_VERSION,
-    id:     baseId,
-    kind:   'tool_request',
-    tool:   'navigate',
-    params: { url: 'https://example.com', tabId: 1 },
+    v:       PROTOCOL_VERSION,
+    id:      baseId,
+    kind:    'tool_request',
+    mcpUuid: 'A1B2C3D4E5F6',
+    tool:    'navigate',
+    params:  { url: 'https://example.com', tabId: 1 },
 };
 
 describe('NativePort', () => {

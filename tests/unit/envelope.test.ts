@@ -15,27 +15,32 @@ import {
 
 const baseId = '00000000-0000-4000-8000-000000000000';
 
+const baseMcpUuid = 'A1B2C3D4E5F6';
+
 const sampleRequest: ToolRequest = {
-    v:      PROTOCOL_VERSION,
-    id:     baseId,
-    kind:   'tool_request',
-    tool:   'navigate',
-    params: { url: 'https://example.com', tabId: 1 },
+    v:       PROTOCOL_VERSION,
+    id:      baseId,
+    kind:    'tool_request',
+    mcpUuid: baseMcpUuid,
+    tool:    'navigate',
+    params:  { url: 'https://example.com', tabId: 1 },
 };
 
 const sampleResponseOk: ToolResponseOk = {
-    v:      PROTOCOL_VERSION,
-    id:     baseId,
-    kind:   'tool_response',
-    ok:     true,
-    result: { ok: true, navigated: true },
+    v:       PROTOCOL_VERSION,
+    id:      baseId,
+    kind:    'tool_response',
+    mcpUuid: baseMcpUuid,
+    ok:      true,
+    result:  { ok: true, navigated: true },
 };
 
 const sampleResponseErr: ToolResponseErr = {
-    v:     PROTOCOL_VERSION,
-    id:    baseId,
-    kind:  'tool_response',
-    ok:    false,
+    v:       PROTOCOL_VERSION,
+    id:      baseId,
+    kind:    'tool_response',
+    mcpUuid: baseMcpUuid,
+    ok:      false,
     error: {
         code:    ErrorCode.TabNotFound,
         message: 'no such tab',

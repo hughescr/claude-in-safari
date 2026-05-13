@@ -49,6 +49,11 @@ final class ToolDispatcher: @unchecked Sendable {
     private let inputBridge: InputEventBridge?
     private let windowBridge: WindowControlBridge?
     private let requestTimeout: TimeInterval
+    /// Per-process MCP instance identifier. Stamped onto every outbound
+    /// `ToolRequest` envelope so the extension can route responses back to
+    /// this specific server instance. Generated once at MCP-server startup
+    /// via `McpInstanceId.generate()`.
+    let mcpUuid: String
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "ToolDispatcher")
 
@@ -58,18 +63,24 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `inputBridge` and `windowBridge` are optional so tests can inject
     /// fakes (or omit them entirely to force the mailbox path). In
     /// production both are wired by `App.runMCPServerMode()`.
+    ///
+    /// `mcpUuid` defaults to a freshly generated Crockford base-32 identifier
+    /// so tests that don't exercise multi-server routing don't need to supply
+    /// one explicitly.
     init(
         mailbox: IPCMailbox,
         registry: ToolRegistry,
         inputBridge: InputEventBridge? = nil,
         windowBridge: WindowControlBridge? = nil,
-        requestTimeout: TimeInterval = 30.0
+        requestTimeout: TimeInterval = 30.0,
+        mcpUuid: String = McpInstanceId.generate()
     ) {
         self.mailbox = mailbox
         self.registry = registry
         self.inputBridge = inputBridge
         self.windowBridge = windowBridge
         self.requestTimeout = requestTimeout
+        self.mcpUuid = mcpUuid
     }
 
     /// Errors thrown by `call(...)`. Mapped to MCP wire errors by the caller.
@@ -207,7 +218,7 @@ final class ToolDispatcher: @unchecked Sendable {
         // background JS via SFSafariApplication.dispatchMessage.
         // The API launches Safari if it isn't already running.
         let id = UUID().uuidString
-        let request = ToolRequest(id: id, tool: name, params: params)
+        let request = ToolRequest(id: id, mcpUuid: mcpUuid, tool: name, params: params)
 
         // Encode the envelope as a JSON-compatible [String: Any] dict.
         // dispatchMessage's userInfo must be JSON-serialisable (Foundation
@@ -280,6 +291,20 @@ final class ToolDispatcher: @unchecked Sendable {
             )
         } catch {
             throw DispatchError.browserUnavailable("Mailbox receive failed: \(error)")
+        }
+
+        // Defense-in-depth: verify the response carries our mcpUuid.
+        // In Phase 2 there is still only one server process, so a mismatch
+        // would indicate a serious protocol bug rather than a routing
+        // ambiguity. Log and surface as an internal error rather than
+        // silently trusting the response.
+        if resp.mcpUuid != mcpUuid {
+            logger.error(
+                "awaitResponse: mcpUuid mismatch (expected=\(self.mcpUuid, privacy: .public) got=\(resp.mcpUuid, privacy: .public)) for id=\(id, privacy: .public)"
+            )
+            throw DispatchError.internalError(
+                "mcpUuid mismatch: expected \(mcpUuid), got \(resp.mcpUuid)"
+            )
         }
 
         if resp.ok, let result = resp.result {

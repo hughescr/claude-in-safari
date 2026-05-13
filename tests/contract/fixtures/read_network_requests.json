@@ -4,43 +4,60 @@
     {
       "name": "happy-path",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000110",
         "kind": "tool_request",
         "tool": "read_network_requests",
-        "params": { "tabId": 1 }
+        "params": {
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000110",
         "kind": "tool_response",
         "ok": true,
         "result": {
           "requests": [
-            { "t": 1700000000000, "type": "fetch", "method": "GET", "url": "https://api.example.com/v1/things", "status": 200 }
+            {
+              "t": 1700000000000,
+              "type": "fetch",
+              "method": "GET",
+              "url": "https://api.example.com/v1/things",
+              "status": 200
+            }
           ],
           "cleared": false
-        }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "filtered-and-cleared",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000111",
         "kind": "tool_request",
         "tool": "read_network_requests",
-        "params": { "tabId": 1, "urlPattern": "api.example.com", "limit": 25, "clear": true }
+        "params": {
+          "tabId": 1,
+          "urlPattern": "api.example.com",
+          "limit": 25,
+          "clear": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000111",
         "kind": "tool_response",
         "ok": true,
         "result": {
           "requests": [],
           "cleared": true
-        }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

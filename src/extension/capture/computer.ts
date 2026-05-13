@@ -310,11 +310,11 @@ interface ComputerResult {
     defaults?:            InjectedClickDefaults
 }
 
-export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<ComputerResult> {
+export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ComputerResult> {
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
-    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<ComputerResult> => {
+    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<ComputerResult> => {
         const parsed = parseParams(rawParams);
-        const mcpUuid = ctx.mcpUuid ?? '__legacy__';
+        const mcpUuid = ctx.mcpUuid;
         switch(parsed.action) {
             case 'screenshot': {
                 return doScreenshot(parsed, deps.browser);

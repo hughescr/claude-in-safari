@@ -4,14 +4,17 @@
     {
       "name": "happy-path",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000050",
         "kind": "tool_request",
         "tool": "get_page_text",
-        "params": { "tabId": 1 }
+        "params": {
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000050",
         "kind": "tool_response",
         "ok": true,
@@ -20,7 +23,8 @@
           "url": "https://example.com",
           "title": "Example",
           "truncated": false
-        }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

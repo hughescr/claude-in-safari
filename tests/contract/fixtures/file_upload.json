@@ -4,22 +4,33 @@
     {
       "name": "not-supported",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000090",
         "kind": "tool_request",
         "tool": "file_upload",
-        "params": { "paths": ["/tmp/x.txt"], "ref": "ref_1", "tabId": 1 }
+        "params": {
+          "paths": [
+            "/tmp/x.txt"
+          ],
+          "ref": "ref_1",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000090",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "not_supported",
           "message": "file_upload requires the native bridge to read host filesystem paths. For now, please use Safari's standard file picker UI.",
-          "data": { "tool": "file_upload", "requires": "native_bridge" }
-        }
+          "data": {
+            "tool": "file_upload",
+            "requires": "native_bridge"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

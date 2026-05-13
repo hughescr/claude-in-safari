@@ -268,12 +268,16 @@ function makeDrainSource(seed: ContractDrainSeed = {}): DrainSource {
 
 const SEED_TIMESTAMP = 1_700_000_000_000;
 
+/** MCP UUID used for all contract test requests. */
+const CONTRACT_MCP_UUID = 'A1B2C3D4E5F6';
+
 function buildContractRegistry(): { registry: ToolRegistry } {
     resetRefMapForTesting();
 
     // Seed the ref-map for handlers that use it (form_input, computer.scroll_to).
-    // Contract tests send requests without mcpUuid, so dispatch uses LEGACY_MCP_UUID.
-    refMap.allocate(1, '__legacy__', '[data-claude-ref="el-1"]');
+    // Contract tests always send CONTRACT_MCP_UUID in the request, so the
+    // ref-map bucket must match.
+    refMap.allocate(1, CONTRACT_MCP_UUID, '[data-claude-ref="el-1"]');
 
     const consoleByTab = new Map<number, DrainConsoleEntry[]>([
         [1, [
@@ -708,11 +712,12 @@ describe('wire-protocol contract', () => {
                     const { registry } = buildContractRegistry();
                     const id = `req-${contract.tool}-${c.name}`;
                     const rawRequest: ToolRequest = {
-                        v:      PROTOCOL_VERSION,
+                        v:       PROTOCOL_VERSION,
                         id,
-                        kind:   'tool_request',
-                        tool:   c.request.tool,
-                        params: c.request.params,
+                        kind:    'tool_request',
+                        mcpUuid: CONTRACT_MCP_UUID,
+                        tool:    c.request.tool,
+                        params:  c.request.params,
                     };
                     // 1. Round-trip the request through parseEnvelope (validates outbound shape).
                     const reqEnv = parseEnvelope(structuredClone(rawRequest));
@@ -732,6 +737,8 @@ describe('wire-protocol contract', () => {
                     expect(reparsed.kind).toBe('tool_response');
                     expect(reparsed.id).toBe(id);
                     expect(reparsed.v).toBe(PROTOCOL_VERSION);
+                    // mcpUuid must echo back from the request.
+                    expect((reparsed as ToolResponseOk | ToolResponseErr).mcpUuid).toBe(CONTRACT_MCP_UUID);
 
                     if(c.expect.ok) {
                         expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
@@ -787,11 +794,12 @@ describe('wire-protocol contract', () => {
 
         const id = 'req-gif_creator-invalid-state';
         const rawRequest: ToolRequest = {
-            v:      PROTOCOL_VERSION,
+            v:       PROTOCOL_VERSION,
             id,
-            kind:   'tool_request',
-            tool:   'gif_creator',
-            params: { action: 'start_recording', tabId: 1 },
+            kind:    'tool_request',
+            mcpUuid: CONTRACT_MCP_UUID,
+            tool:    'gif_creator',
+            params:  { action: 'start_recording', tabId: 1 },
         };
         const reqEnv = parseEnvelope(structuredClone(rawRequest));
         expect(reqEnv.kind).toBe('tool_request');

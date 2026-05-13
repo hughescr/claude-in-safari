@@ -4,56 +4,84 @@
     {
       "name": "happy-path",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000070",
         "kind": "tool_request",
         "tool": "javascript_tool",
-        "params": { "action": "javascript_exec", "text": "1 + 1", "tabId": 1 }
+        "params": {
+          "action": "javascript_exec",
+          "text": "1 + 1",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000070",
         "kind": "tool_response",
         "ok": true,
-        "result": { "result": 2 }
+        "result": {
+          "result": 2
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "page-error",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000071",
         "kind": "tool_request",
         "tool": "javascript_tool",
-        "params": { "action": "javascript_exec", "text": "throw new Error('boom')", "tabId": 1 }
+        "params": {
+          "action": "javascript_exec",
+          "text": "throw new Error('boom')",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseOk": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000071",
         "kind": "tool_response",
         "ok": true,
-        "result": { "error": { "name": "Error", "message": "boom" } }
+        "result": {
+          "error": {
+            "name": "Error",
+            "message": "boom"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     },
     {
       "name": "internal-error",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000072",
         "kind": "tool_request",
         "tool": "javascript_tool",
-        "params": { "action": "javascript_exec", "text": "1 + 1", "tabId": 1 }
+        "params": {
+          "action": "javascript_exec",
+          "text": "1 + 1",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000072",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "internal_error",
           "message": "javascript_tool: unexpected exception thrown by handler",
-          "data": { "tool": "javascript_tool", "stage": "executeScript" }
-        }
+          "data": {
+            "tool": "javascript_tool",
+            "stage": "executeScript"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

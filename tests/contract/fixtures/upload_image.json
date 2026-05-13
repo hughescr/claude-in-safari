@@ -4,22 +4,31 @@
     {
       "name": "not-supported",
       "request": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000180",
         "kind": "tool_request",
         "tool": "upload_image",
-        "params": { "imageId": "img_xxx_1", "ref": "ref_1", "tabId": 1 }
+        "params": {
+          "imageId": "img_xxx_1",
+          "ref": "ref_1",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       },
       "responseErr": {
-        "v": 1,
+        "v": 2,
         "id": "00000000-0000-4000-8000-000000000180",
         "kind": "tool_response",
         "ok": false,
         "error": {
           "code": "not_supported",
           "message": "upload_image requires the native bridge to synthesize a DataTransfer with file bytes.",
-          "data": { "tool": "upload_image", "requires": "native_bridge" }
-        }
+          "data": {
+            "tool": "upload_image",
+            "requires": "native_bridge"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
       }
     }
   ]

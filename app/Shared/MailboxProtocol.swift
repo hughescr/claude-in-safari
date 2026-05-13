@@ -36,7 +36,7 @@ import Foundation
 /// Wire protocol version. Mirrors `PROTOCOL_VERSION` in
 /// `src/shared/envelope.ts`. Bumping here requires bumping the TS side and
 /// re-running the contract tests.
-public let mailboxProtocolVersion = 1
+public let mailboxProtocolVersion = 2
 
 // MARK: - Error codes (mirror src/errors/codes.ts)
 
@@ -169,13 +169,15 @@ public struct ToolRequest: Codable, Sendable, Equatable {
     public let v: Int
     public let id: String
     public let kind: String  // always "tool_request"
+    public let mcpUuid: String
     public let tool: String
     public let params: JSONValue
 
-    public init(id: String, tool: String, params: JSONValue) {
+    public init(id: String, mcpUuid: String, tool: String, params: JSONValue) {
         self.v = mailboxProtocolVersion
         self.id = id
         self.kind = "tool_request"
+        self.mcpUuid = mcpUuid
         self.tool = tool
         self.params = params
     }
@@ -200,26 +202,29 @@ public struct ToolResponse: Codable, Sendable, Equatable {
     public let v: Int
     public let id: String
     public let kind: String  // always "tool_response"
+    public let mcpUuid: String
     public let ok: Bool
     public let result: JSONValue?
     public let error: ToolResponseError?
 
-    public static func okResponse(id: String, result: JSONValue) -> ToolResponse {
+    public static func okResponse(id: String, mcpUuid: String, result: JSONValue) -> ToolResponse {
         ToolResponse(
             v: mailboxProtocolVersion,
             id: id,
             kind: "tool_response",
+            mcpUuid: mcpUuid,
             ok: true,
             result: result,
             error: nil
         )
     }
 
-    public static func errResponse(id: String, error: ToolResponseError) -> ToolResponse {
+    public static func errResponse(id: String, mcpUuid: String, error: ToolResponseError) -> ToolResponse {
         ToolResponse(
             v: mailboxProtocolVersion,
             id: id,
             kind: "tool_response",
+            mcpUuid: mcpUuid,
             ok: false,
             result: nil,
             error: error
@@ -227,13 +232,14 @@ public struct ToolResponse: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case v, id, kind, ok, result, error
+        case v, id, kind, mcpUuid, ok, result, error
     }
 
     public init(
         v: Int,
         id: String,
         kind: String,
+        mcpUuid: String,
         ok: Bool,
         result: JSONValue?,
         error: ToolResponseError?
@@ -241,6 +247,7 @@ public struct ToolResponse: Codable, Sendable, Equatable {
         self.v = v
         self.id = id
         self.kind = kind
+        self.mcpUuid = mcpUuid
         self.ok = ok
         self.result = result
         self.error = error
@@ -251,6 +258,7 @@ public struct ToolResponse: Codable, Sendable, Equatable {
         v = try c.decode(Int.self, forKey: .v)
         id = try c.decode(String.self, forKey: .id)
         kind = try c.decode(String.self, forKey: .kind)
+        mcpUuid = try c.decode(String.self, forKey: .mcpUuid)
         ok = try c.decode(Bool.self, forKey: .ok)
         if ok {
             result = try c.decode(JSONValue.self, forKey: .result)
@@ -266,6 +274,7 @@ public struct ToolResponse: Codable, Sendable, Equatable {
         try c.encode(v, forKey: .v)
         try c.encode(id, forKey: .id)
         try c.encode(kind, forKey: .kind)
+        try c.encode(mcpUuid, forKey: .mcpUuid)
         try c.encode(ok, forKey: .ok)
         if ok, let r = result {
             try c.encode(r, forKey: .result)

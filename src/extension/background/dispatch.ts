@@ -87,20 +87,13 @@ import {
 /**
  * Per-request context passed to every tool handler.
  *
- * `mcpUuid` identifies which MCP server instance sent this request. In Phase 1
- * it is optional on the wire (set to `'__legacy__'` when absent). Phase 2 will
- * make it required and remove the sentinel.
+ * `mcpUuid` identifies which MCP server instance sent this request. Required
+ * as of Phase 2 (wire protocol v=2): the field is now mandatory on every
+ * `tool_request` envelope and validated by the Zod schema before dispatch.
  */
 export interface ToolHandlerContext {
-    /** Optional in Phase 1 (set to `LEGACY_MCP_UUID` by the dispatcher when absent). */
-    mcpUuid?: string
+    mcpUuid: string
 }
-
-/**
- * The sentinel MCP UUID used when the request envelope does not carry a
- * `mcpUuid` field (Phase 1 compatibility; removed in Phase 2).
- */
-export const LEGACY_MCP_UUID = '__legacy__';
 
 /** A tool handler resolves with the `result` field of `ToolResponseOk`. */
 export type ToolHandler = (params: unknown, ctx: ToolHandlerContext) => Promise<unknown>;
@@ -250,11 +243,10 @@ async function handleToolRequest(
     send: SendFn,
     registry: ToolRegistry
 ): Promise<void> {
-    // Phase 1: `mcpUuid` is optional on the envelope (Phase 2 will require it).
-    // Fall back to the sentinel so all ref-map operations have a stable bucket.
-    const mcpUuid = (req as { mcpUuid?: unknown }).mcpUuid;
+    // Phase 2: `mcpUuid` is required on the envelope (validated by Zod before
+    // this function is called). Use it directly from the typed request.
     const ctx: ToolHandlerContext = {
-        mcpUuid: typeof mcpUuid === 'string' && mcpUuid.length > 0 ? mcpUuid : LEGACY_MCP_UUID,
+        mcpUuid: req.mcpUuid,
     };
     try {
         const handler = (registry as Record<string, ToolHandler | undefined>)[req.tool];
@@ -263,26 +255,28 @@ async function handleToolRequest(
         }
         const result = await handler(req.params, ctx);
         const ok: ToolResponseOk = {
-            v:    PROTOCOL_VERSION,
-            id:   req.id,
-            kind: 'tool_response',
-            ok:   true,
+            v:       PROTOCOL_VERSION,
+            id:      req.id,
+            kind:    'tool_response',
+            mcpUuid: req.mcpUuid,
+            ok:      true,
             result,
         };
         send(ok);
     } catch (err) {
-        send(buildErrorResponse(req.id, err));
+        send(buildErrorResponse(req.id, req.mcpUuid, err));
     }
 }
 
-function buildErrorResponse(id: string, err: unknown): ToolResponseErr {
+function buildErrorResponse(id: string, mcpUuid: string, err: unknown): ToolResponseErr {
     const wrapped = wrapError(err);
     return {
-        v:     PROTOCOL_VERSION,
+        v:       PROTOCOL_VERSION,
         id,
-        kind:  'tool_response',
-        ok:    false,
-        error: wrapped.toJSON(),
+        kind:    'tool_response',
+        mcpUuid,
+        ok:      false,
+        error:   wrapped.toJSON(),
     };
 }
 
