@@ -3,6 +3,9 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { InvalidParamsError, InvalidRefError, TabNotFoundError } from '@/errors';
 import { buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
 
+const MCP_A   = 'test-mcp-a';
+const TEST_CTX = { mcpUuid: MCP_A };
+
 describe('read_page', () => {
     function makeFakeInjectedResult(): unknown {
         return [{
@@ -40,7 +43,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 });
+        const result = await handler({ tabId: 1 }, TEST_CTX);
         expect(result.root).not.toBeNull();
         expect(result.root?.refId).toMatch(/^ref_\d+$/);
         expect(result.root?.children[0]?.refId).toMatch(/^ref_\d+$/);
@@ -49,17 +52,17 @@ describe('read_page', () => {
         expect(result.title).toBe('Example');
     });
 
-    it('records refs in the per-tab ref-map', async () => {
+    it('records refs in the per-tab ref-map under the caller MCP scope', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 42 });
-        // Two nodes → two refs in the map for tab 42.
-        expect(refMap.size(42)).toBe(2);
+        const result = await handler({ tabId: 42 }, TEST_CTX);
+        // Two nodes → two refs in the map for tab 42 / MCP_A.
+        expect(refMap.size(42, MCP_A)).toBe(2);
         const buttonRef = result.root?.children[0]?.refId ?? '';
-        const resolved = refMap.resolve(42, buttonRef);
+        const resolved = refMap.resolve(42, MCP_A, buttonRef);
         expect(resolved?.selector).toBe('[data-claude-ref="inj_1_1"]');
     });
 
@@ -69,7 +72,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 5, filter: 'interactive', max_chars: 1000 });
+        await handler({ tabId: 1, depth: 5, filter: 'interactive', max_chars: 1000 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         expect(call?.args[0]).toMatchObject({
             depth:        5,
@@ -85,12 +88,12 @@ describe('read_page', () => {
         // forward the *stored* selector (`[data-claude-ref="inj_..."]`) to
         // the injected function — never the raw ref string.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="inj_abc_3"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_abc_3"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, ref_id: entry.refId });
+        await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         expect(call?.args[0]).toMatchObject({
             rootSelector: '[data-claude-ref="inj_abc_3"]',
@@ -103,7 +106,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, ref_id: 'ref_999' }))
+        await expect(handler({ tabId: 1, ref_id: 'ref_999' }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
         // Injection MUST NOT happen when the ref doesn't resolve.
         expect(browser.calls.executeScript).toHaveLength(0);
@@ -115,7 +118,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1 });
+        await handler({ tabId: 1 }, TEST_CTX);
         expect(browser.calls.executeScript[0]?.world).toBe('MAIN');
     });
 
@@ -125,21 +128,21 @@ describe('read_page', () => {
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
+        await expect(handler({ tabId: 99 }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({}, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidRefError for non-string ref_id', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, ref_id: 7 })).rejects.toBeInstanceOf(InvalidRefError);
+        await expect(handler({ tabId: 1, ref_id: 7 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
     });
 
     it('rejects ref_id that does not match the allowlist (selector-injection guard)', async () => {
@@ -149,15 +152,15 @@ describe('read_page', () => {
         // Classic CSS-selector-injection payload: would close the attribute
         // selector and re-root the walk at any element on the page.
         await expect(
-            handler({ tabId: 1, ref_id: 'x"],*[id="' })
+            handler({ tabId: 1, ref_id: 'x"],*[id="' }, TEST_CTX)
         ).rejects.toBeInstanceOf(InvalidRefError);
         // Also rejects merely lookalike formats — anything that isn't
         // `ref_<digits>`.
         await expect(
-            handler({ tabId: 1, ref_id: 'ref_abc' })
+            handler({ tabId: 1, ref_id: 'ref_abc' }, TEST_CTX)
         ).rejects.toBeInstanceOf(InvalidRefError);
         await expect(
-            handler({ tabId: 1, ref_id: '' })
+            handler({ tabId: 1, ref_id: '' }, TEST_CTX)
         ).rejects.toBeInstanceOf(InvalidRefError);
     });
 
@@ -181,31 +184,33 @@ describe('read_page', () => {
         resetRefMapForTesting();
         let resolveCalls = 0;
         const countingRefMap = {
-            allocate: refMap.allocate.bind(refMap),
-            resolve(tabId: number, refId: string) {
+            allocate:      refMap.allocate.bind(refMap),
+            allocateBatch: refMap.allocateBatch.bind(refMap),
+            resolve(tabId: number, mcpUuid: string, refId: string) {
                 resolveCalls++;
-                return refMap.resolve(tabId, refId);
+                return refMap.resolve(tabId, mcpUuid, refId);
             },
-            clearTab: refMap.clearTab.bind(refMap),
-            size:     refMap.size.bind(refMap),
+            clearTab:   refMap.clearTab.bind(refMap),
+            clearScope: refMap.clearScope.bind(refMap),
+            size:       refMap.size.bind(refMap),
         };
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap: countingRefMap });
         // (a) Selector-injection shape — would close the attribute selector
         //     and re-root the walk at any element on the page.
         await expect(
-            handler({ tabId: 1, ref_id: 'x"],*[id="' })
+            handler({ tabId: 1, ref_id: 'x"],*[id="' }, TEST_CTX)
         ).rejects.toBeInstanceOf(InvalidRefError);
         expect(resolveCalls).toBe(0);
         // (b) Alphabetic suffix — `ref_<non-digits>`.
         await expect(
-            handler({ tabId: 1, ref_id: 'ref_abc' })
+            handler({ tabId: 1, ref_id: 'ref_abc' }, TEST_CTX)
         ).rejects.toBeInstanceOf(InvalidRefError);
         expect(resolveCalls).toBe(0);
         // (c) Trailing-underscore-only — `ref_` with no number at all. This
         //     is the missing variant the older test didn't cover.
         await expect(
-            handler({ tabId: 1, ref_id: 'ref_' })
+            handler({ tabId: 1, ref_id: 'ref_' }, TEST_CTX)
         ).rejects.toBeInstanceOf(InvalidRefError);
         expect(resolveCalls).toBe(0);
         // Injection MUST NOT have happened on any of the rejected paths —
@@ -228,7 +233,7 @@ describe('read_page', () => {
         const handler = buildReadPageHandler({ browser, refMap });
         // ref_42 is well-formed by validateRefId but not in the (just-reset)
         // map. The handler must fail at refMap.resolve, not earlier.
-        await expect(handler({ tabId: 1, ref_id: 'ref_42' }))
+        await expect(handler({ tabId: 1, ref_id: 'ref_42' }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
         // Same proof point: executeScript still doesn't run when the ref
         // doesn't resolve — but the failure path is refMap.resolve, not
@@ -242,13 +247,13 @@ describe('read_page', () => {
         // well-formed ref that isn't in the map is now an InvalidRefError
         // (see the ref-not-in-map case above) — the format check alone is
         // not sufficient post-Option-B.
-        const entry = refMap.allocate(1, '[data-claude-ref="inj_seed_0"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_seed_0"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
         // No throw expected; assertion doubles as the jest/expect-expect anchor.
-        const result = await handler({ tabId: 1, ref_id: entry.refId });
+        const result = await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
         expect(result.root).not.toBeNull();
     });
 
@@ -258,7 +263,7 @@ describe('read_page', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({}, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('flags truncation in the result envelope', async () => {
@@ -275,7 +280,7 @@ describe('read_page', () => {
             }],
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 });
+        const result = await handler({ tabId: 1 }, TEST_CTX);
         expect(result.truncated).toBe(true);
         expect(result.root).toBeNull();
     });
@@ -297,7 +302,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1 });
+        await handler({ tabId: 1 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         // boundary cast: executeScript args are stored as `unknown[]` in the
         // mock recorder; we know the first arg is the InjectedReadPageArgs.
@@ -319,7 +324,7 @@ describe('read_page', () => {
         // far below any practical probability bound.
         const prefixes = new Set<string>();
         for(let i = 0; i < 50; i++) {
-            await handler({ tabId: 1 });
+            await handler({ tabId: 1 }, TEST_CTX);
             const args = browser.calls.executeScript[i]?.args[0] as { idPrefix: string };
             prefixes.add(args.idPrefix);
         }
@@ -338,7 +343,7 @@ describe('read_page', () => {
 
     it('throws InvalidRefError when ref_id resolves but element is gone (R6 fix)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="inj_abc_3"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_abc_3"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{
                 result: {
@@ -352,7 +357,7 @@ describe('read_page', () => {
             }],
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, ref_id: entry.refId }))
+        await expect(handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
     });
 
@@ -360,12 +365,12 @@ describe('read_page', () => {
         // Positive control for the fix: when the page-world doesn't surface
         // `error`, the handler returns the walked tree as before.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="inj_abc_3"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_abc_3"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1, ref_id: entry.refId });
+        const result = await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
         expect(result.root).not.toBeNull();
         expect(result.root?.children).toHaveLength(1);
     });
@@ -389,7 +394,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 99_999 });
+        await handler({ tabId: 1, depth: 99_999 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { depth: number };
         // Accept the value the boundary actually clamps to (100). Pinned
@@ -404,7 +409,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 50 });
+        await handler({ tabId: 1, depth: 50 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { depth: number };
         expect(args.depth).toBe(50);
@@ -416,7 +421,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 100 });
+        await handler({ tabId: 1, depth: 100 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { depth: number };
         expect(args.depth).toBe(100);
@@ -435,7 +440,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 5.7 });
+        await handler({ tabId: 1, depth: 5.7 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { depth: number };
         expect(args.depth).toBe(5);
@@ -447,7 +452,7 @@ describe('read_page', () => {
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 0.99 });
+        await handler({ tabId: 1, depth: 0.99 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { depth: number };
         expect(args.depth).toBe(0);
@@ -469,7 +474,7 @@ describe('read_page', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, max_chars: 5_000_001 }))
+        await expect(handler({ tabId: 1, max_chars: 5_000_001 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidParamsError);
         // Critical: the rejection must happen at the boundary, BEFORE any
         // executeScript invocation. Pre-cap the walk would have started.
@@ -484,7 +489,7 @@ describe('read_page', () => {
         const handler = buildReadPageHandler({ browser, refMap });
         // Right at the cap — passes through verbatim. The comparison is
         // `> MAX_READ_PAGE_CHARS`, so 5_000_000 is allowed.
-        await handler({ tabId: 1, max_chars: 5_000_000 });
+        await handler({ tabId: 1, max_chars: 5_000_000 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { maxChars: number };
         expect(args.maxChars).toBe(5_000_000);
@@ -496,7 +501,7 @@ describe('read_page', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, max_chars: 100_000_000 }))
+        await expect(handler({ tabId: 1, max_chars: 100_000_000 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 });

@@ -1,5 +1,5 @@
 /**
- * Per-tab ref-map singleton.
+ * Per-tab, per-MCP-session ref-map singleton.
  *
  * `read_page` and `find` allocate `ref_id` strings (e.g. `ref_1`, `ref_2`) and
  * pair them with a CSS selector that can re-locate the element on the page's
@@ -11,23 +11,31 @@
  * reloaded by Safari, which naturally clears all refs — that's acceptable
  * because every tool sequence starts with a fresh `read_page` anyway.
  *
- * ## Eviction policy (P6 + Fix-up #12)
+ * ## Multi-MCP scoping (Phase 1)
  *
- * - **Per-tab cap** (default 4096) with FIFO eviction. The per-tab cap is
- *   generous because a single `read_page` on a complex page can produce ~1k
- *   refs and we want a couple of subsequent re-reads to coexist. When an
- *   allocation pushes over the cap, the oldest ref for that tab is evicted.
- * - **Outer-tab cap** (default 64) with FIFO tab eviction. Without this
- *   bound a model bug looping `tabId++` against synthetic / closed tab IDs
- *   could create unbounded `TabState` entries. 64 is generous: typical
- *   sessions touch a handful of tabs, and Safari recycles tab IDs anyway,
- *   so capping the working set has zero practical downside. When the outer
- *   cap is reached the oldest tab's state (insertion order) is dropped.
+ * Refs are now keyed by `(tabId, mcpUuid)` to prevent cross-MCP collisions.
+ * Each MCP server gets its own independent `McpScopeState` per tab. A
+ * `find` call from MCP A does not affect refs visible to MCP B on the same tab.
+ *
+ * ## Eviction policy
+ *
+ * - **Per-tab outer cap** (default 64 tabs, `MAX_REF_MAP_TABS`). When a new
+ *   tab would exceed the outer cap, the oldest tab's entire state (all MCP
+ *   scopes) is FIFO-evicted.
+ * - **Per-MCP cap per tab** (default 16 MCP scopes, `MAX_REF_MAP_MCPS_PER_TAB`).
+ *   When a new MCP scope would exceed the per-tab MCP cap, the oldest scope
+ *   (insertion order) is FIFO-evicted.
+ * - **Per-scope ref cap** (default 4096). When an allocation would push a
+ *   scope over the per-scope cap, the oldest ref for that scope is evicted.
+ * - **TTL eviction** (`sweepExpired`): refs older than `REFMAP_TTL_MS` are
+ *   dropped. Intended to be called from an alarm every 10 minutes.
+ * - **Startup sweep** (`sweepClosedTabs`): drops scopes for tabs that no
+ *   longer exist (Safari may have been restarted between bg-page loads).
  */
 
 import type { RefEntry, RefMap } from '../../shared';
 
-const DEFAULT_MAX_REFS_PER_TAB = 4096;
+const DEFAULT_MAX_REFS_PER_SCOPE = 4096;
 
 /**
  * Hard cap on the number of distinct tabs that may have ref-map state
@@ -35,19 +43,44 @@ const DEFAULT_MAX_REFS_PER_TAB = 4096;
  */
 export const MAX_REF_MAP_TABS = 64;
 
-interface TabState {
+/**
+ * Hard cap on the number of distinct MCP scopes per tab. When this is
+ * exceeded the oldest scope (insertion order) is FIFO-evicted.
+ */
+export const MAX_REF_MAP_MCPS_PER_TAB = 16;
+
+/**
+ * TTL for ref entries. Refs older than this (in ms) are swept by
+ * `sweepExpired`. Default: 1 hour.
+ */
+export const REFMAP_TTL_MS = 3_600_000;
+
+/**
+ * State for a single (tabId, mcpUuid) scope.
+ */
+interface McpScopeState {
     /** Insertion-ordered ref entries; allows FIFO eviction via Map iteration. */
     entries: Map<string, RefEntry>
-    /** Monotonically increasing counter for `ref_N` allocations. */
+    /** Monotonically increasing counter for `ref_N` allocations within this scope. */
     nextSeq: number
 }
 
 /**
- * Serializable per-tab refMap snapshot shape. Used by the storage flusher
- * and the hydrator.
+ * Serializable per-scope snapshot shape (used for storage serialization).
+ */
+interface ScopedRefEntry {
+    refId:       string
+    selector:    string
+    allocatedAt: number
+}
+
+/**
+ * Serializable refMap snapshot shape. Used by the storage flusher and hydrator.
+ *
+ * Layout: byTab → byMcp → entries[]
  */
 export interface RefMapSnapshot {
-    byTab:   Record<number, { entries: [string, RefEntry][], nextSeq: number }>
+    byTab:   Record<number, Record<string /* mcpUuid */, { entries: [string, ScopedRefEntry][], nextSeq: number }>>
     savedAt: number
 }
 
@@ -57,11 +90,44 @@ export interface RefMapSnapshot {
  *   - `allocateAt` for hydration (restore a specific refId + reseed nextSeq)
  *   - `wireOnMutate` to attach the storage-flush callback after construction
  *   - `clearAll` for test isolation
+ *   - `clearScope` for (tabId, mcpUuid) scoped invalidation
+ *   - `sweepExpired` for TTL-based eviction
+ *   - `sweepClosedTabs` for startup cleanup
  *
  * The wider interface is kept inside this file; callers that only need the
  * standard narrow {@link RefMap} operations don't see these extras.
  */
 export interface ExtendedRefMap extends RefMap {
+    /**
+     * Allocate the next `ref_N` id for this (tabId, mcpUuid) scope.
+     * Overrides the narrow {@link RefMap#allocate} signature; the extra
+     * parameter is required in the multi-MCP world.
+     */
+    allocate(tabId: number, mcpUuid: string, selector: string): RefEntry
+
+    /**
+     * Allocate multiple refs for a (tabId, mcpUuid) scope in one call.
+     * Equivalent to calling `allocate` for each selector.
+     */
+    allocateBatch(tabId: number, mcpUuid: string, selectors: string[]): RefEntry[]
+
+    /**
+     * Resolve a ref_id for a specific (tabId, mcpUuid) scope.
+     * Overrides the narrow {@link RefMap#resolve} signature.
+     */
+    resolve(tabId: number, mcpUuid: string, refId: string): RefEntry | undefined
+
+    /**
+     * Drop all MCP scopes for a tab (e.g. on navigation, tabs.onRemoved).
+     */
+    clearTab(tabId: number): void
+
+    /**
+     * Drop one MCP's scope for a tab. Called by `find` before a fresh batch
+     * allocation so the counter resets to 1 and stale refs are purged.
+     */
+    clearScope(tabId: number, mcpUuid: string): void
+
     /**
      * Serializable snapshot of all tabs' ref entries. Used by the storage
      * flusher's `getValue` getter. Not live — captures the state at call time.
@@ -70,15 +136,15 @@ export interface ExtendedRefMap extends RefMap {
 
     /**
      * Hydration-only entry point. Inserts a pre-existing `refId` / `selector`
-     * pair for `tabId` without generating a new sequence number. Reseeds
-     * `nextSeq` so future `allocate()` calls produce IDs that don't collide
-     * with the restored ones.
+     * pair for `(tabId, mcpUuid)` without generating a new sequence number.
+     * Reseeds `nextSeq` so future `allocate()` calls produce IDs that don't
+     * collide with the restored ones.
      *
-     * Callers (the hydrator) must pass the original `t` timestamp preserved
-     * in the snapshot so FIFO eviction ordering is consistent with the
-     * pre-unload state.
+     * Callers (the hydrator) must pass the original `allocatedAt` timestamp
+     * preserved in the snapshot so FIFO eviction ordering is consistent with
+     * the pre-unload state.
      */
-    allocateAt(tabId: number, refId: string, selector: string, t: number): void
+    allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number): void
 
     /**
      * Wire (or replace) the `onMutate` callback after construction. Used by
@@ -87,40 +153,56 @@ export interface ExtendedRefMap extends RefMap {
      */
     wireOnMutate(cb: () => void): void
 
+    /**
+     * TTL sweep: removes all ref entries whose `allocatedAt` is older than
+     * `now - REFMAP_TTL_MS`. Called by the refmap-alarms module every 10
+     * minutes.
+     */
+    sweepExpired(now: number): void
+
+    /**
+     * Startup sweep: removes all tab state for tabs that are no longer live.
+     * Called once during `hydrateBackgroundState` after restoring persisted state.
+     */
+    sweepClosedTabs(liveTabIds: ReadonlySet<number>): void
+
     /** Test helper: drops all per-tab state. */
     clearAll(): void
+
+    /** Test introspection: number of refs allocated for a (tabId, mcpUuid) scope. */
+    size(tabId: number, mcpUuid?: string): number
 }
 
 class RefMapImpl implements ExtendedRefMap {
-    private readonly byTab = new Map<number, TabState>();
+    private readonly byTab = new Map<number, Map<string, McpScopeState>>();
 
-    private readonly maxPerTab: number;
+    private readonly maxPerScope: number;
 
     private readonly maxTabs: number;
+
+    private readonly maxMcpsPerTab: number;
 
     private onMutate: (() => void) | undefined;
 
     public constructor(
-        maxPerTab: number = DEFAULT_MAX_REFS_PER_TAB,
-        maxTabs: number = MAX_REF_MAP_TABS
+        maxPerScope: number = DEFAULT_MAX_REFS_PER_SCOPE,
+        maxTabs: number = MAX_REF_MAP_TABS,
+        maxMcpsPerTab: number = MAX_REF_MAP_MCPS_PER_TAB
     ) {
-        this.maxPerTab = maxPerTab;
+        this.maxPerScope = maxPerScope;
         this.maxTabs = maxTabs;
+        this.maxMcpsPerTab = maxMcpsPerTab;
     }
 
     public wireOnMutate(cb: () => void): void {
         this.onMutate = cb;
     }
 
-    public allocate(tabId: number, selector: string): RefEntry {
-        let state = this.byTab.get(tabId);
-        if(state === undefined) {
+    private getOrCreateScope(tabId: number, mcpUuid: string): McpScopeState {
+        let byMcp = this.byTab.get(tabId);
+        if(byMcp === undefined) {
             // Outer-tab FIFO eviction: when adding a new tab would exceed
-            // the outer cap, drop the oldest tab's state. Map iteration is
-            // insertion-ordered, so `keys().next().value` IS the oldest.
-            // We don't try to be clever about "active" vs. "idle" tabs —
-            // there's no per-tab usage signal in this layer, and the cap
-            // is high enough that legitimate workflows won't hit it.
+            // the outer cap, drop the oldest tab's state.
             while(this.byTab.size >= this.maxTabs) {
                 const oldest = this.byTab.keys().next().value;
                 if(oldest === undefined) {
@@ -128,40 +210,67 @@ class RefMapImpl implements ExtendedRefMap {
                 }
                 this.byTab.delete(oldest);
             }
-            state = { entries: new Map(), nextSeq: 1 };
-            this.byTab.set(tabId, state);
+            byMcp = new Map();
+            this.byTab.set(tabId, byMcp);
         }
-        const refId = `ref_${state.nextSeq.toString()}`;
-        state.nextSeq += 1;
-        const entry: RefEntry = { refId, selector, t: Date.now() };
-        state.entries.set(refId, entry);
-        // FIFO eviction.
-        while(state.entries.size > this.maxPerTab) {
-            const oldestKey = state.entries.keys().next().value;
+        let scope = byMcp.get(mcpUuid);
+        if(scope === undefined) {
+            // Per-tab MCP FIFO eviction: when adding a new MCP scope would
+            // exceed the per-tab cap, drop the oldest scope.
+            while(byMcp.size >= this.maxMcpsPerTab) {
+                const oldestMcp = byMcp.keys().next().value;
+                if(oldestMcp === undefined) {
+                    break;
+                }
+                byMcp.delete(oldestMcp);
+            }
+            scope = { entries: new Map(), nextSeq: 1 };
+            byMcp.set(mcpUuid, scope);
+        }
+        return scope;
+    }
+
+    public allocate(tabId: number, mcpUuid: string, selector: string): RefEntry {
+        const scope = this.getOrCreateScope(tabId, mcpUuid);
+        const refId = `ref_${scope.nextSeq.toString()}`;
+        scope.nextSeq += 1;
+        const entry: RefEntry = { refId, selector, allocatedAt: Date.now() };
+        scope.entries.set(refId, entry);
+        // FIFO eviction within this scope.
+        while(scope.entries.size > this.maxPerScope) {
+            const oldestKey = scope.entries.keys().next().value;
             if(oldestKey === undefined) {
                 break;
             }
-            state.entries.delete(oldestKey);
+            scope.entries.delete(oldestKey);
         }
         this.onMutate?.();
         return entry;
     }
 
-    public allocateAt(tabId: number, refId: string, selector: string, t: number): void {
-        let state = this.byTab.get(tabId);
-        if(state === undefined) {
-            state = { entries: new Map(), nextSeq: 1 };
-            this.byTab.set(tabId, state);
+    public allocateBatch(tabId: number, mcpUuid: string, selectors: string[]): RefEntry[] {
+        return selectors.map(selector => this.allocate(tabId, mcpUuid, selector));
+    }
+
+    public allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number): void {
+        let byMcp = this.byTab.get(tabId);
+        if(byMcp === undefined) {
+            byMcp = new Map();
+            this.byTab.set(tabId, byMcp);
         }
-        const entry: RefEntry = { refId, selector, t };
-        state.entries.set(refId, entry);
+        let scope = byMcp.get(mcpUuid);
+        if(scope === undefined) {
+            scope = { entries: new Map(), nextSeq: 1 };
+            byMcp.set(mcpUuid, scope);
+        }
+        const entry: RefEntry = { refId, selector, allocatedAt };
+        scope.entries.set(refId, entry);
         // Reseed nextSeq so future allocate() calls don't collide with restored IDs.
-        // Extract the numeric suffix from `ref_N` and advance nextSeq past it.
         const match = /^ref_(\d+)$/.exec(refId);
         if(match !== null) {
             const n = Number(match[1]);
-            if(n >= state.nextSeq) {
-                state.nextSeq = n + 1;
+            if(n >= scope.nextSeq) {
+                scope.nextSeq = n + 1;
             }
         }
         // Note: allocateAt does NOT call onMutate — hydration is a bulk restore
@@ -169,8 +278,8 @@ class RefMapImpl implements ExtendedRefMap {
         // an immediate re-flush of data just read from storage.
     }
 
-    public resolve(tabId: number, refId: string): RefEntry | undefined {
-        return this.byTab.get(tabId)?.entries.get(refId);
+    public resolve(tabId: number, mcpUuid: string, refId: string): RefEntry | undefined {
+        return this.byTab.get(tabId)?.get(mcpUuid)?.entries.get(refId);
     }
 
     public clearTab(tabId: number): void {
@@ -181,19 +290,99 @@ class RefMapImpl implements ExtendedRefMap {
         }
     }
 
+    public clearScope(tabId: number, mcpUuid: string): void {
+        const byMcp = this.byTab.get(tabId);
+        if(byMcp === undefined) {
+            return;
+        }
+        const had = byMcp.has(mcpUuid);
+        byMcp.delete(mcpUuid);
+        if(byMcp.size === 0) {
+            this.byTab.delete(tabId);
+        }
+        if(had) {
+            this.onMutate?.();
+        }
+    }
+
+    /** Sweep expired entries from one MCP scope. Returns true if any were removed. */
+    private sweepScopeExpired(scope: McpScopeState, cutoff: number): boolean {
+        let removed = false;
+        for(const [refId, entry] of scope.entries) {
+            if(entry.allocatedAt < cutoff) {
+                scope.entries.delete(refId);
+                removed = true;
+            }
+        }
+        return removed;
+    }
+
+    public sweepExpired(now: number): void {
+        const cutoff = now - REFMAP_TTL_MS;
+        let mutated = false;
+        for(const [tabId, byMcp] of this.byTab) {
+            for(const [mcpUuid, scope] of byMcp) {
+                if(this.sweepScopeExpired(scope, cutoff)) {
+                    mutated = true;
+                }
+                if(scope.entries.size === 0) {
+                    byMcp.delete(mcpUuid);
+                }
+            }
+            if(byMcp.size === 0) {
+                this.byTab.delete(tabId);
+            }
+        }
+        if(mutated) {
+            this.onMutate?.();
+        }
+    }
+
+    public sweepClosedTabs(liveTabIds: ReadonlySet<number>): void {
+        let mutated = false;
+        for(const tabId of this.byTab.keys()) {
+            if(!liveTabIds.has(tabId)) {
+                this.byTab.delete(tabId);
+                mutated = true;
+            }
+        }
+        if(mutated) {
+            this.onMutate?.();
+        }
+    }
+
     public snapshot(): RefMapSnapshot {
         const byTab: RefMapSnapshot['byTab'] = {};
-        for(const [tabId, state] of this.byTab) {
-            byTab[tabId] = {
-                entries: [...state.entries],
-                nextSeq: state.nextSeq,
-            };
+        for(const [tabId, byMcp] of this.byTab) {
+            const byMcpSnap: Record<string, { entries: [string, ScopedRefEntry][], nextSeq: number }> = {};
+            for(const [mcpUuid, scope] of byMcp) {
+                byMcpSnap[mcpUuid] = {
+                    entries: [...scope.entries].map(([refId, entry]) => [
+                        refId,
+                        { refId: entry.refId, selector: entry.selector, allocatedAt: entry.allocatedAt },
+                    ]),
+                    nextSeq: scope.nextSeq,
+                };
+            }
+            byTab[tabId] = byMcpSnap;
         }
         return { byTab, savedAt: Date.now() };
     }
 
-    public size(tabId: number): number {
-        return this.byTab.get(tabId)?.entries.size ?? 0;
+    public size(tabId: number, mcpUuid?: string): number {
+        const byMcp = this.byTab.get(tabId);
+        if(byMcp === undefined) {
+            return 0;
+        }
+        if(mcpUuid !== undefined) {
+            return byMcp.get(mcpUuid)?.entries.size ?? 0;
+        }
+        // Sum across all MCP scopes for this tab.
+        let total = 0;
+        for(const scope of byMcp.values()) {
+            total += scope.entries.size;
+        }
+        return total;
     }
 
     public clearAll(): void {

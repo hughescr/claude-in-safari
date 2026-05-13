@@ -35,7 +35,7 @@ describe('read_network_requests', () => {
             '10': [req('https://a.com/'), req('https://b.com/')],
         });
         const handler = buildReadNetworkRequestsHandler(store.source);
-        const result = await handler({ tabId: 10 });
+        const result = await handler({ tabId: 10 }, {});
         expect(result.requests).toHaveLength(2);
         expect(result.cleared).toBe(false);
     });
@@ -45,10 +45,10 @@ describe('read_network_requests', () => {
             '1': [req('https://api.example.com/users'), req('https://cdn.example.com/img.png'), req('https://api.example.com/posts')],
         });
         const handler = buildReadNetworkRequestsHandler(store.source);
-        const result = await handler({ tabId: 1, urlPattern: '/api/' });
+        const result = await handler({ tabId: 1, urlPattern: '/api/' }, {});
         // Note: substring match — the actual paths use "api.example.com" not "/api/".
         expect(result.requests).toHaveLength(0);
-        const broader = await handler({ tabId: 1, urlPattern: 'api.' });
+        const broader = await handler({ tabId: 1, urlPattern: 'api.' }, {});
         expect(broader.requests).toHaveLength(2);
     });
 
@@ -56,16 +56,16 @@ describe('read_network_requests', () => {
         const list = Array.from({ length: 150 }, (_, i) => req(`https://x.com/${i.toString()}`));
         const store = makeStore({ '2': list });
         const handler = buildReadNetworkRequestsHandler(store.source);
-        const defaulted = await handler({ tabId: 2 });
+        const defaulted = await handler({ tabId: 2 }, {});
         expect(defaulted.requests).toHaveLength(100);
-        const small = await handler({ tabId: 2, limit: 3 });
+        const small = await handler({ tabId: 2, limit: 3 }, {});
         expect(small.requests).toHaveLength(3);
     });
 
     it('clears the buffer when clear=true', async () => {
         const store = makeStore({ '3': [req('https://x.com/')] });
         const handler = buildReadNetworkRequestsHandler(store.source);
-        const result = await handler({ tabId: 3, clear: true });
+        const result = await handler({ tabId: 3, clear: true }, {});
         expect(result.cleared).toBe(true);
         expect(store.entries.has(3)).toBe(false);
     });
@@ -73,20 +73,20 @@ describe('read_network_requests', () => {
     it('returns empty array for an unknown tab', async () => {
         const store = makeStore();
         const handler = buildReadNetworkRequestsHandler(store.source);
-        const result = await handler({ tabId: 99 });
+        const result = await handler({ tabId: 99 }, {});
         expect(result.requests).toEqual([]);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         const store = makeStore();
         const handler = buildReadNetworkRequestsHandler(store.source);
-        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({}, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for non-string urlPattern', async () => {
         const store = makeStore();
         const handler = buildReadNetworkRequestsHandler(store.source);
-        await expect(handler({ tabId: 1, urlPattern: 123 }))
+        await expect(handler({ tabId: 1, urlPattern: 123 }, {}))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 });

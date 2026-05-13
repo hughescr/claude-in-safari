@@ -11,7 +11,7 @@ describe('get_page_text', () => {
             }],
         });
         const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 });
+        const result = await handler({ tabId: 1 }, {});
         expect(result).toEqual({ text: 'hello', url: 'https://x.com', title: 'X', truncated: false });
     });
 
@@ -22,7 +22,7 @@ describe('get_page_text', () => {
             }],
         });
         const handler = buildGetPageTextHandler({ browser, refMap });
-        await handler({ tabId: 1 });
+        await handler({ tabId: 1 }, {});
         const args = browser.calls.executeScript[0]?.args[0] as { maxChars: number } | undefined;
         expect(args?.maxChars).toBe(100_000);
     });
@@ -32,13 +32,13 @@ describe('get_page_text', () => {
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
         const handler = buildGetPageTextHandler({ browser, refMap });
-        await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
+        await expect(handler({ tabId: 99 }, {})).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         const browser = createMockBrowserApi();
         const handler = buildGetPageTextHandler({ browser, refMap });
-        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({}, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('flags truncation when the page exceeds the cap', async () => {
@@ -48,7 +48,7 @@ describe('get_page_text', () => {
             }],
         });
         const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 });
+        const result = await handler({ tabId: 1 }, {});
         expect(result.truncated).toBe(true);
     });
 });

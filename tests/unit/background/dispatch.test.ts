@@ -8,6 +8,7 @@ import {
     buildDefaultRegistry,
     defaultRegistry,
     dispatch,
+    type ToolHandler,
     type ToolRegistry
 } from '@/extension/background/dispatch';
 import {
@@ -55,11 +56,12 @@ describe('buildDefaultRegistry', () => {
 
     it('every default handler rejects with NotSupportedError', async () => {
         const reg = buildDefaultRegistry();
+        const ctx = { mcpUuid: '__test__' };
         // Run all handlers concurrently and assert each rejection's class.
         const errors = await Promise.all(
             TOOL_NAMES.map(async (name) => {
                 try {
-                    await reg[name]({});
+                    await reg[name]({}, ctx);
                     return undefined;
                 } catch (err) {
                     return err;
@@ -76,9 +78,9 @@ describe('dispatch', () => {
     it('routes a tool_request to the matching handler and sends a tool_response_ok', async () => {
         const registry = {
             ...defaultRegistry,
-            navigate: (params: unknown): Promise<unknown> =>
+            navigate: (params: unknown, _ctx: { mcpUuid?: string }): Promise<unknown> =>
                 Promise.resolve({ ok: true, params }),
-        } satisfies Partial<Record<ToolName, (p: unknown) => Promise<unknown>>> as ToolRegistry;
+        } satisfies Partial<Record<ToolName, ToolHandler>> as ToolRegistry;
 
         const sink = captureSink();
         await dispatch(makeRequest('navigate', { url: 'https://example.com' }), sink.send, { registry });

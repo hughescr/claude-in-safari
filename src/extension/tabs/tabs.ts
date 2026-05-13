@@ -42,8 +42,8 @@ interface TabsCreateResult {
     url:      string
 }
 
-export function buildTabsCreateHandler(browser: TabsBrowserApi): () => Promise<TabsCreateResult> {
-    return async (): Promise<TabsCreateResult> => {
+export function buildTabsCreateHandler(browser: TabsBrowserApi): (_params: unknown, _ctx: unknown) => Promise<TabsCreateResult> {
+    return async (_params: unknown, _ctx: unknown): Promise<TabsCreateResult> => {
         const tab = await browser.tabs.create({});
         return shapeCreateResult(tab);
     };
@@ -74,8 +74,8 @@ function parseCloseParams(params: unknown): TabsCloseParams {
     return { tabId };
 }
 
-export function buildTabsCloseHandler(browser: TabsBrowserApi): (params: unknown) => Promise<TabsCloseResult> {
-    return async (rawParams: unknown): Promise<TabsCloseResult> => {
+export function buildTabsCloseHandler(browser: TabsBrowserApi): (params: unknown, ctx: unknown) => Promise<TabsCloseResult> {
+    return async (rawParams: unknown, _ctx: unknown): Promise<TabsCloseResult> => {
         const { tabId } = parseCloseParams(rawParams);
         try {
             await browser.tabs.remove(tabId);
@@ -140,8 +140,8 @@ function shapeContextEntry(tab: BrowserTabSnapshot): TabsContextEntry | null {
     };
 }
 
-export function buildTabsContextHandler(browser: TabsBrowserApi): (params: unknown) => Promise<TabsContextResult> {
-    return async (rawParams: unknown): Promise<TabsContextResult> => {
+export function buildTabsContextHandler(browser: TabsBrowserApi): (params: unknown, ctx: unknown) => Promise<TabsContextResult> {
+    return async (rawParams: unknown, _ctx: unknown): Promise<TabsContextResult> => {
         const { createIfEmpty } = parseContextParams(rawParams);
         let tabs = await browser.tabs.query({});
         if(tabs.length === 0 && createIfEmpty === true) {

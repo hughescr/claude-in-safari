@@ -10,7 +10,7 @@ describe('javascript_tool', () => {
             executeScriptStub: () => [{ result: { ok: true, result: 42 } }],
         });
         const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '1 + 41', tabId: 1 });
+        const result = await handler({ action: 'javascript_exec', text: '1 + 41', tabId: 1 }, {});
         expect(result).toEqual({ result: 42 });
     });
 
@@ -19,7 +19,7 @@ describe('javascript_tool', () => {
             executeScriptStub: () => [{ result: { ok: false, error: { name: 'ReferenceError', message: 'x is not defined' } } }],
         });
         const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 });
+        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 }, {});
         expect(result).toEqual({ error: { name: 'ReferenceError', message: 'x is not defined' } });
     });
 
@@ -28,26 +28,26 @@ describe('javascript_tool', () => {
             executeScriptStub: () => [{ result: { ok: true, result: undefined } }],
         });
         const handler = buildJavascriptHandler({ browser, refMap });
-        await handler({ action: 'javascript_exec', text: 'true', tabId: 1 });
+        await handler({ action: 'javascript_exec', text: 'true', tabId: 1 }, {});
         expect(browser.calls.executeScript[0]?.world).toBe('MAIN');
     });
 
     it('throws InvalidParamsError for unsupported action', async () => {
         const browser = createMockBrowserApi();
         const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'eval', text: '1', tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ action: 'eval', text: '1', tabId: 1 }, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for missing text', async () => {
         const browser = createMockBrowserApi();
         const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'javascript_exec', tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ action: 'javascript_exec', tabId: 1 }, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         const browser = createMockBrowserApi();
         const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'javascript_exec', text: '1' })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ action: 'javascript_exec', text: '1' }, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
@@ -55,7 +55,7 @@ describe('javascript_tool', () => {
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
         const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'javascript_exec', text: '1', tabId: 99 }))
+        await expect(handler({ action: 'javascript_exec', text: '1', tabId: 99 }, {}))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
@@ -70,7 +70,7 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi();
         const handler = buildJavascriptHandler({ browser, refMap });
         const huge = 'x'.repeat(1_000_001); // one byte over the cap
-        await expect(handler({ action: 'javascript_exec', text: huge, tabId: 1 }))
+        await expect(handler({ action: 'javascript_exec', text: huge, tabId: 1 }, {}))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -80,7 +80,7 @@ describe('javascript_tool', () => {
         });
         const handler = buildJavascriptHandler({ browser, refMap });
         const exact = 'x'.repeat(1_000_000); // exactly the cap
-        const result = await handler({ action: 'javascript_exec', text: exact, tabId: 1 });
+        const result = await handler({ action: 'javascript_exec', text: exact, tabId: 1 }, {});
         expect(result).toEqual({ result: 1 });
     });
 });

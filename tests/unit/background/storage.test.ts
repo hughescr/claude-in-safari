@@ -18,7 +18,7 @@ import {
 
 describe('storage key constants', () => {
     it('STORAGE_KEY_REFMAP is versioned', () => {
-        expect(STORAGE_KEY_REFMAP).toBe('csc:refmap:v1');
+        expect(STORAGE_KEY_REFMAP).toBe('csc:refmap:v2');
     });
 
     it('STORAGE_KEY_BUFFERS is versioned', () => {

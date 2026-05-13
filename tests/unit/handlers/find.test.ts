@@ -3,6 +3,11 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
 
+// MCP UUID for this test suite — must match what's passed to handler ctx so
+// refMap.resolve() finds entries allocated by refMap.allocate(tabId, MCP_A, ...).
+const MCP_A   = 'test-mcp-a';
+const TEST_CTX = { mcpUuid: MCP_A };
+
 describe('find', () => {
     function makeMatchesResult(count: number, total: number = count): unknown {
         const matches = Array.from({ length: count }, (_, i) => ({
@@ -23,7 +28,7 @@ describe('find', () => {
             executeScriptStub: () => makeMatchesResult(3),
         });
         const handler = buildFindHandler({ browser, refMap });
-        const result = await handler({ query: 'click', tabId: 1 });
+        const result = await handler({ query: 'click', tabId: 1 }, TEST_CTX);
         expect(result.matches).toHaveLength(3);
         expect(result.total).toBe(3);
         expect(result.returned).toBe(3);
@@ -43,7 +48,7 @@ describe('find', () => {
             executeScriptStub: () => makeMatchesResult(20, 47),
         });
         const handler = buildFindHandler({ browser, refMap });
-        const result = await handler({ query: 'item', tabId: 1 });
+        const result = await handler({ query: 'item', tabId: 1 }, TEST_CTX);
         expect(result.returned).toBe(20);
         // FIND_LIMIT = 20, so capped total = 21 (the "boolean-ish > 20" signal).
         expect(result.total).toBe(21);
@@ -55,7 +60,7 @@ describe('find', () => {
             executeScriptStub: () => makeMatchesResult(3, 3),
         });
         const handler = buildFindHandler({ browser, refMap });
-        const result = await handler({ query: 'q', tabId: 1 });
+        const result = await handler({ query: 'q', tabId: 1 }, TEST_CTX);
         expect(result.total).toBe(3);
     });
 
@@ -65,34 +70,34 @@ describe('find', () => {
             executeScriptStub: () => makeMatchesResult(20, 9999),
         });
         const handler = buildFindHandler({ browser, refMap });
-        const result = await handler({ query: 'q', tabId: 1 });
+        const result = await handler({ query: 'q', tabId: 1 }, TEST_CTX);
         expect(result.total).toBe(21);
     });
 
-    it('records refs in the per-tab ref-map', async () => {
+    it('records refs in the per-tab ref-map under the caller MCP scope', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeMatchesResult(2),
         });
         const handler = buildFindHandler({ browser, refMap });
-        const result = await handler({ query: 'click', tabId: 5 });
-        expect(refMap.size(5)).toBe(2);
+        const result = await handler({ query: 'click', tabId: 5 }, TEST_CTX);
+        expect(refMap.size(5, MCP_A)).toBe(2);
         const first = result.matches[0];
         expect(first).toBeDefined();
-        const resolved = refMap.resolve(5, first?.refId ?? '');
+        const resolved = refMap.resolve(5, MCP_A, first?.refId ?? '');
         expect(resolved?.selector).toBe('[data-claude-ref="find_0"]');
     });
 
     it('throws InvalidParamsError for missing query', async () => {
         const browser = createMockBrowserApi();
         const handler = buildFindHandler({ browser, refMap });
-        await expect(handler({ tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for empty query', async () => {
         const browser = createMockBrowserApi();
         const handler = buildFindHandler({ browser, refMap });
-        await expect(handler({ query: '', tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ query: '', tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     // ─── query length cap (review pass #12 fix #5) ───────────────────────
@@ -105,7 +110,7 @@ describe('find', () => {
         const browser = createMockBrowserApi();
         const handler = buildFindHandler({ browser, refMap });
         const huge = 'x'.repeat(1025); // one over the cap
-        await expect(handler({ query: huge, tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ query: huge, tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('accepts query exactly at the 1024 char cap (boundary, fix #5)', async () => {
@@ -115,7 +120,7 @@ describe('find', () => {
         });
         const handler = buildFindHandler({ browser, refMap });
         const exact = 'x'.repeat(1024);
-        const result = await handler({ query: exact, tabId: 1 });
+        const result = await handler({ query: exact, tabId: 1 }, TEST_CTX);
         expect(result.returned).toBe(0);
     });
 
@@ -124,7 +129,7 @@ describe('find', () => {
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
         const handler = buildFindHandler({ browser, refMap });
-        await expect(handler({ query: 'x', tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
+        await expect(handler({ query: 'x', tabId: 99 }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
     // ─── idPrefix: cryptographic randomness (R6 fix) ────────────────────
@@ -141,7 +146,7 @@ describe('find', () => {
             executeScriptStub: () => makeMatchesResult(0),
         });
         const handler = buildFindHandler({ browser, refMap });
-        await handler({ query: 'q', tabId: 1 });
+        await handler({ query: 'q', tabId: 1 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { idPrefix: string };
         expect(args.idPrefix).toMatch(/^find_[a-f0-9]{16}$/);
@@ -155,7 +160,7 @@ describe('find', () => {
         const handler = buildFindHandler({ browser, refMap });
         const prefixes = new Set<string>();
         for(let i = 0; i < 50; i++) {
-            await handler({ query: 'q', tabId: 1 });
+            await handler({ query: 'q', tabId: 1 }, TEST_CTX);
             const args = browser.calls.executeScript[i]?.args[0] as { idPrefix: string };
             prefixes.add(args.idPrefix);
             // No collision with the `inj_` namespace — different kind tag.

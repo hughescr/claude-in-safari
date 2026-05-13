@@ -357,9 +357,9 @@ interface GifCreatorDeps {
     timerApi?: GifTimerApi
 }
 
-export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) => Promise<GifCreatorResult> {
+export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown, ctx: unknown) => Promise<GifCreatorResult> {
     const timerApi = deps.timerApi ?? defaultGifTimerApi;
-    return async (rawParams: unknown): Promise<GifCreatorResult> => {
+    return async (rawParams: unknown, _ctx: unknown): Promise<GifCreatorResult> => {
         const parsed = parseParams(rawParams);
         switch(parsed.action) {
             case 'start_recording': {

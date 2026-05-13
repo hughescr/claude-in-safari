@@ -16488,8 +16488,9 @@
   }
   function buildComputerHandler(deps) {
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
-    return async (rawParams) => {
+    return async (rawParams, ctx) => {
       const parsed = parseParams(rawParams);
+      const mcpUuid = ctx.mcpUuid ?? "__legacy__";
       switch (parsed.action) {
         case "screenshot": {
           return doScreenshot(parsed, deps.browser);
@@ -16501,10 +16502,10 @@
           return doScroll(parsed, deps);
         }
         case "scroll_to": {
-          return doScrollTo(parsed, deps);
+          return doScrollTo(parsed, deps, mcpUuid);
         }
         case "hover": {
-          return doHover(parsed, deps);
+          return doHover(parsed, deps, mcpUuid);
         }
         case "type": {
           return doType(parsed, deps);
@@ -16516,7 +16517,7 @@
         case "right_click":
         case "double_click":
         case "triple_click": {
-          return doRefClick(parsed.action, parsed, deps);
+          return doRefClick(parsed.action, parsed, deps, mcpUuid);
         }
         case "left_click_drag": {
           return doRefDrag(parsed);
@@ -16583,11 +16584,11 @@
       scrolledY: result.scrolledY
     };
   }
-  async function doScrollTo(params, deps) {
+  async function doScrollTo(params, deps, mcpUuid) {
     if (params.ref === undefined) {
       throw new InvalidParamsError("computer.scroll_to: ref is required");
     }
-    const entry = deps.refMap.resolve(params.tabId, params.ref);
+    const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if (entry === undefined) {
       throw new InvalidRefError(`computer.scroll_to: ref "${params.ref}" not found for tab ${params.tabId.toString()}`, { ref: params.ref, tabId: params.tabId });
     }
@@ -16615,12 +16616,12 @@
     }
     return out;
   }
-  async function doHover(params, deps) {
+  async function doHover(params, deps, mcpUuid) {
     const args = {};
     const ref = params.ref;
     const usingRef = typeof ref === "string";
     if (usingRef) {
-      const entry = deps.refMap.resolve(params.tabId, ref);
+      const entry = deps.refMap.resolve(params.tabId, mcpUuid, ref);
       if (entry === undefined) {
         throw new InvalidRefError(`computer.hover: ref "${ref}" not found for tab ${params.tabId.toString()}`, { ref, tabId: params.tabId });
       }
@@ -16688,11 +16689,11 @@
     double_click: "double",
     triple_click: "triple"
   };
-  async function doRefClick(action, params, deps) {
+  async function doRefClick(action, params, deps, mcpUuid) {
     if (typeof params.ref !== "string") {
       throw new InvalidParamsError(`computer.${action}: ref or coordinate is required`, { tool: "computer", action });
     }
-    const entry = deps.refMap.resolve(params.tabId, params.ref);
+    const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if (entry === undefined) {
       throw new InvalidRefError(`computer.${action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`, { ref: params.ref, tabId: params.tabId });
     }
@@ -16829,7 +16830,7 @@
   }
   function buildGifCreatorHandler(deps) {
     const timerApi = deps.timerApi ?? defaultGifTimerApi;
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const parsed = parseParams2(rawParams);
       switch (parsed.action) {
         case "start_recording": {
@@ -17549,18 +17550,18 @@
     }
     return out;
   }
-  function rewriteTree(node, tabId, refs) {
+  function rewriteTree(node, tabId, mcpUuid, refs) {
     if (node === null) {
       return null;
     }
-    const entry = refs.allocate(tabId, node.selector);
+    const entry = refs.allocate(tabId, mcpUuid, node.selector);
     const out = {
       refId: entry.refId,
       tagName: node.tagName,
       role: node.role,
       name: node.name,
       attributes: node.attributes,
-      children: node.children.map((c) => rewriteTree(c, tabId, refs)).filter((c) => c !== null)
+      children: node.children.map((c) => rewriteTree(c, tabId, mcpUuid, refs)).filter((c) => c !== null)
     };
     if (node.value !== undefined) {
       out.value = node.value;
@@ -17618,11 +17619,11 @@
     });
   }
   function buildReadPageHandler(deps) {
-    return async (rawParams) => {
+    return async (rawParams, ctx) => {
       const parsed = parseReadPageParams(rawParams);
       let rootSelector;
       if (parsed.refId !== undefined) {
-        const entry = deps.refMap.resolve(parsed.tabId, parsed.refId);
+        const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid ?? "__legacy__", parsed.refId);
         if (entry === undefined) {
           throw new InvalidRefError(`read_page: ref_id "${parsed.refId}" not found for tab ${parsed.tabId.toString()}`, { ref: parsed.refId, tabId: parsed.tabId });
         }
@@ -17649,7 +17650,7 @@
         throw new InvalidRefError(`read_page: ref_id "${parsed.refId ?? "<unknown>"}" resolved but element no longer in DOM — page may have rerendered`, { ref: parsed.refId, tabId: parsed.tabId, reason: "element-not-found" });
       }
       return {
-        root: rewriteTree(result.root, parsed.tabId, deps.refMap),
+        root: rewriteTree(result.root, parsed.tabId, ctx.mcpUuid ?? "__legacy__", deps.refMap),
         truncated: result.truncated,
         chars: result.chars,
         url: result.url,
@@ -17668,7 +17669,7 @@
     return { tabId };
   }
   function buildGetPageTextHandler(deps) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const { tabId } = parseGetPageTextParams(rawParams);
       const args = { maxChars: GET_PAGE_TEXT_MAX };
       let frames;
@@ -17700,8 +17701,8 @@
     }
     return { query, tabId };
   }
-  function rewriteFindMatch(match, tabId, refs) {
-    const entry = refs.allocate(tabId, match.selector);
+  function rewriteFindMatch(match, tabId, mcpUuid, refs) {
+    const entry = refs.allocate(tabId, mcpUuid, match.selector);
     return {
       refId: entry.refId,
       tagName: match.tagName,
@@ -17711,7 +17712,7 @@
     };
   }
   function buildFindHandler(deps) {
-    return async (rawParams) => {
+    return async (rawParams, ctx) => {
       const { query, tabId } = parseFindParams(rawParams);
       const args = {
         query,
@@ -17728,7 +17729,8 @@
         throw err;
       }
       const result = unwrapFrame2(frames, "find", tabId);
-      const rewritten = result.matches.map((m) => rewriteFindMatch(m, tabId, deps.refMap));
+      deps.refMap.clearScope(tabId, ctx.mcpUuid ?? "__legacy__");
+      const rewritten = result.matches.map((m) => rewriteFindMatch(m, tabId, ctx.mcpUuid ?? "__legacy__", deps.refMap));
       const cappedTotal = result.total > FIND_LIMIT ? FIND_LIMIT + 1 : result.total;
       return {
         matches: rewritten,
@@ -17738,24 +17740,28 @@
     };
   }
   // src/extension/dom/ref-map.ts
-  var DEFAULT_MAX_REFS_PER_TAB = 4096;
+  var DEFAULT_MAX_REFS_PER_SCOPE = 4096;
   var MAX_REF_MAP_TABS = 64;
+  var MAX_REF_MAP_MCPS_PER_TAB = 16;
+  var REFMAP_TTL_MS = 3600000;
 
   class RefMapImpl {
     byTab = new Map;
-    maxPerTab;
+    maxPerScope;
     maxTabs;
+    maxMcpsPerTab;
     onMutate;
-    constructor(maxPerTab = DEFAULT_MAX_REFS_PER_TAB, maxTabs = MAX_REF_MAP_TABS) {
-      this.maxPerTab = maxPerTab;
+    constructor(maxPerScope = DEFAULT_MAX_REFS_PER_SCOPE, maxTabs = MAX_REF_MAP_TABS, maxMcpsPerTab = MAX_REF_MAP_MCPS_PER_TAB) {
+      this.maxPerScope = maxPerScope;
       this.maxTabs = maxTabs;
+      this.maxMcpsPerTab = maxMcpsPerTab;
     }
     wireOnMutate(cb) {
       this.onMutate = cb;
     }
-    allocate(tabId, selector) {
-      let state = this.byTab.get(tabId);
-      if (state === undefined) {
+    getOrCreateScope(tabId, mcpUuid) {
+      let byMcp = this.byTab.get(tabId);
+      if (byMcp === undefined) {
         while (this.byTab.size >= this.maxTabs) {
           const oldest = this.byTab.keys().next().value;
           if (oldest === undefined) {
@@ -17763,41 +17769,65 @@
           }
           this.byTab.delete(oldest);
         }
-        state = { entries: new Map, nextSeq: 1 };
-        this.byTab.set(tabId, state);
+        byMcp = new Map;
+        this.byTab.set(tabId, byMcp);
       }
-      const refId = `ref_${state.nextSeq.toString()}`;
-      state.nextSeq += 1;
-      const entry = { refId, selector, t: Date.now() };
-      state.entries.set(refId, entry);
-      while (state.entries.size > this.maxPerTab) {
-        const oldestKey = state.entries.keys().next().value;
+      let scope = byMcp.get(mcpUuid);
+      if (scope === undefined) {
+        while (byMcp.size >= this.maxMcpsPerTab) {
+          const oldestMcp = byMcp.keys().next().value;
+          if (oldestMcp === undefined) {
+            break;
+          }
+          byMcp.delete(oldestMcp);
+        }
+        scope = { entries: new Map, nextSeq: 1 };
+        byMcp.set(mcpUuid, scope);
+      }
+      return scope;
+    }
+    allocate(tabId, mcpUuid, selector) {
+      const scope = this.getOrCreateScope(tabId, mcpUuid);
+      const refId = `ref_${scope.nextSeq.toString()}`;
+      scope.nextSeq += 1;
+      const entry = { refId, selector, allocatedAt: Date.now() };
+      scope.entries.set(refId, entry);
+      while (scope.entries.size > this.maxPerScope) {
+        const oldestKey = scope.entries.keys().next().value;
         if (oldestKey === undefined) {
           break;
         }
-        state.entries.delete(oldestKey);
+        scope.entries.delete(oldestKey);
       }
       this.onMutate?.();
       return entry;
     }
-    allocateAt(tabId, refId, selector, t) {
-      let state = this.byTab.get(tabId);
-      if (state === undefined) {
-        state = { entries: new Map, nextSeq: 1 };
-        this.byTab.set(tabId, state);
+    allocateBatch(tabId, mcpUuid, selectors) {
+      return selectors.map((selector) => this.allocate(tabId, mcpUuid, selector));
+    }
+    allocateAt(tabId, mcpUuid, refId, selector, allocatedAt) {
+      let byMcp = this.byTab.get(tabId);
+      if (byMcp === undefined) {
+        byMcp = new Map;
+        this.byTab.set(tabId, byMcp);
       }
-      const entry = { refId, selector, t };
-      state.entries.set(refId, entry);
+      let scope = byMcp.get(mcpUuid);
+      if (scope === undefined) {
+        scope = { entries: new Map, nextSeq: 1 };
+        byMcp.set(mcpUuid, scope);
+      }
+      const entry = { refId, selector, allocatedAt };
+      scope.entries.set(refId, entry);
       const match = /^ref_(\d+)$/.exec(refId);
       if (match !== null) {
         const n = Number(match[1]);
-        if (n >= state.nextSeq) {
-          state.nextSeq = n + 1;
+        if (n >= scope.nextSeq) {
+          scope.nextSeq = n + 1;
         }
       }
     }
-    resolve(tabId, refId) {
-      return this.byTab.get(tabId)?.entries.get(refId);
+    resolve(tabId, mcpUuid, refId) {
+      return this.byTab.get(tabId)?.get(mcpUuid)?.entries.get(refId);
     }
     clearTab(tabId) {
       const had = this.byTab.has(tabId);
@@ -17806,18 +17836,92 @@
         this.onMutate?.();
       }
     }
+    clearScope(tabId, mcpUuid) {
+      const byMcp = this.byTab.get(tabId);
+      if (byMcp === undefined) {
+        return;
+      }
+      const had = byMcp.has(mcpUuid);
+      byMcp.delete(mcpUuid);
+      if (byMcp.size === 0) {
+        this.byTab.delete(tabId);
+      }
+      if (had) {
+        this.onMutate?.();
+      }
+    }
+    sweepScopeExpired(scope, cutoff) {
+      let removed = false;
+      for (const [refId, entry] of scope.entries) {
+        if (entry.allocatedAt < cutoff) {
+          scope.entries.delete(refId);
+          removed = true;
+        }
+      }
+      return removed;
+    }
+    sweepExpired(now) {
+      const cutoff = now - REFMAP_TTL_MS;
+      let mutated = false;
+      for (const [tabId, byMcp] of this.byTab) {
+        for (const [mcpUuid, scope] of byMcp) {
+          if (this.sweepScopeExpired(scope, cutoff)) {
+            mutated = true;
+          }
+          if (scope.entries.size === 0) {
+            byMcp.delete(mcpUuid);
+          }
+        }
+        if (byMcp.size === 0) {
+          this.byTab.delete(tabId);
+        }
+      }
+      if (mutated) {
+        this.onMutate?.();
+      }
+    }
+    sweepClosedTabs(liveTabIds) {
+      let mutated = false;
+      for (const tabId of this.byTab.keys()) {
+        if (!liveTabIds.has(tabId)) {
+          this.byTab.delete(tabId);
+          mutated = true;
+        }
+      }
+      if (mutated) {
+        this.onMutate?.();
+      }
+    }
     snapshot() {
       const byTab = {};
-      for (const [tabId, state] of this.byTab) {
-        byTab[tabId] = {
-          entries: [...state.entries],
-          nextSeq: state.nextSeq
-        };
+      for (const [tabId, byMcp] of this.byTab) {
+        const byMcpSnap = {};
+        for (const [mcpUuid, scope] of byMcp) {
+          byMcpSnap[mcpUuid] = {
+            entries: [...scope.entries].map(([refId, entry]) => [
+              refId,
+              { refId: entry.refId, selector: entry.selector, allocatedAt: entry.allocatedAt }
+            ]),
+            nextSeq: scope.nextSeq
+          };
+        }
+        byTab[tabId] = byMcpSnap;
       }
       return { byTab, savedAt: Date.now() };
     }
-    size(tabId) {
-      return this.byTab.get(tabId)?.entries.size ?? 0;
+    size(tabId, mcpUuid) {
+      const byMcp = this.byTab.get(tabId);
+      if (byMcp === undefined) {
+        return 0;
+      }
+      if (mcpUuid !== undefined) {
+        return byMcp.get(mcpUuid)?.entries.size ?? 0;
+      }
+      let total = 0;
+      for (const scope of byMcp.values()) {
+        total += scope.entries.size;
+      }
+      return total;
     }
     clearAll() {
       this.byTab.clear();
@@ -18149,7 +18253,7 @@
     };
   }
   function buildBrowserBatchHandler(lookup) {
-    return async (rawParams) => {
+    return async (rawParams, ctx) => {
       const { actions } = parseParams3(rawParams);
       const results = [];
       for (const action of actions) {
@@ -18163,7 +18267,7 @@
           break;
         }
         try {
-          const result = await handler(action.input);
+          const result = await handler(action.input, ctx);
           results.push({ ok: true, name: action.name, result });
         } catch (err) {
           results.push(shapeError(action.name, err));
@@ -18223,7 +18327,7 @@
     }
   }
   function buildReadConsoleMessagesHandler(source) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const parsed = parseReadConsoleParams(rawParams);
       const re = compilePattern(parsed.pattern);
       const all = source.drainConsole(parsed.tabId, {});
@@ -18271,7 +18375,7 @@
     return out;
   }
   function buildReadNetworkRequestsHandler(source) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const parsed = parseReadNetworkParams(rawParams);
       const all = source.drainNetwork(parsed.tabId, {});
       let filtered = all;
@@ -18602,7 +18706,7 @@
     return { action, text, tabId };
   }
   function buildJavascriptHandler(deps) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const { text, tabId } = parseJavascriptParams(rawParams);
       const args = { text };
       let frames;
@@ -18643,9 +18747,9 @@
     return { ref, value, tabId };
   }
   function buildFormInputHandler(deps) {
-    return async (rawParams) => {
+    return async (rawParams, ctx) => {
       const { ref, value, tabId } = parseFormInputParams(rawParams);
-      const entry = deps.refMap.resolve(tabId, ref);
+      const entry = deps.refMap.resolve(tabId, ctx.mcpUuid ?? "__legacy__", ref);
       if (entry === undefined) {
         throw new InvalidRefError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
       }
@@ -18673,11 +18777,11 @@
   }
   // src/extension/stubs/handlers.ts
   function buildNotSupportedHandler(message, data) {
-    return () => Promise.reject(new NotSupportedError(message, data));
+    return (_params, _ctx) => Promise.reject(new NotSupportedError(message, data));
   }
   function buildRefAwareNotSupportedHandler(tool, refRequired, message, data) {
     const inner = buildNotSupportedHandler(message, data);
-    return (params) => {
+    return (params, ctx) => {
       try {
         if (isObject(params)) {
           const ref = params.ref;
@@ -18688,7 +18792,7 @@
       } catch (err) {
         return Promise.reject(err instanceof Error ? err : new Error(String(err)));
       }
-      return inner(params);
+      return inner(params, ctx);
     };
   }
   function buildFileUploadHandler() {
@@ -18741,7 +18845,7 @@
     throw err;
   }
   function buildNavigateHandler(browser) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const { url: url2, tabId } = parseParams4(rawParams);
       if (url2 === "forward") {
         try {
@@ -18770,7 +18874,7 @@
   }
   // src/extension/tabs/tabs.ts
   function buildTabsCreateHandler(browser) {
-    return async () => {
+    return async (_params, _ctx) => {
       const tab = await browser.tabs.create({});
       return shapeCreateResult(tab);
     };
@@ -18794,7 +18898,7 @@
     return { tabId };
   }
   function buildTabsCloseHandler(browser) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const { tabId } = parseCloseParams(rawParams);
       try {
         await browser.tabs.remove(tabId);
@@ -18834,7 +18938,7 @@
     };
   }
   function buildTabsContextHandler(browser) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const { createIfEmpty } = parseContextParams(rawParams);
       let tabs = await browser.tabs.query({});
       if (tabs.length === 0 && createIfEmpty === true) {
@@ -18870,7 +18974,7 @@
     return { width, height, tabId };
   }
   function buildResizeWindowHandler(browser) {
-    return async (rawParams) => {
+    return async (rawParams, _ctx) => {
       const { width, height, tabId } = parseParams5(rawParams);
       let tab;
       try {
@@ -18894,10 +18998,11 @@
     };
   }
   // src/extension/background/dispatch.ts
+  var LEGACY_MCP_UUID = "__legacy__";
   function buildDefaultRegistry() {
     const entries = TOOL_NAMES.map((name) => [
       name,
-      () => Promise.reject(new NotSupportedError(`Tool '${name}' is not yet implemented`, { tool: name }))
+      (_params, _ctx) => Promise.reject(new NotSupportedError(`Tool '${name}' is not yet implemented`, { tool: name }))
     ]);
     return Object.fromEntries(entries);
   }
@@ -18950,12 +19055,16 @@
     }
   }
   async function handleToolRequest(req, send, registry2) {
+    const mcpUuid = req.mcpUuid;
+    const ctx = {
+      mcpUuid: typeof mcpUuid === "string" && mcpUuid.length > 0 ? mcpUuid : LEGACY_MCP_UUID
+    };
     try {
       const handler = registry2[req.tool];
       if (handler === undefined) {
         throw new UnknownToolError(`Unknown tool: ${req.tool}`, { tool: req.tool });
       }
-      const result = await handler(req.params);
+      const result = await handler(req.params, ctx);
       const ok = {
         v: PROTOCOL_VERSION,
         id: req.id,
@@ -18990,7 +19099,7 @@
   }
 
   // src/extension/background/storage.ts
-  var STORAGE_KEY_REFMAP = "csc:refmap:v1";
+  var STORAGE_KEY_REFMAP = "csc:refmap:v2";
   var STORAGE_KEY_BUFFERS = "csc:buffers:v1";
   function isQuotaExceeded(err) {
     if (!(err instanceof Error)) {
@@ -19031,31 +19140,63 @@
   var DEFAULT_MAX_BYTES = 4000000;
   function prune(opts) {
     const { payload, maxBytes = DEFAULT_MAX_BYTES } = opts;
-    if (!isPrunablePayload(payload)) {
+    if (!hasByTab(payload)) {
       return payload;
     }
-    const byTab = shallowCopyByTab(payload.byTab ?? {});
+    if (isFlatPrunablePayload(payload)) {
+      return pruneFlatByTab(payload, maxBytes);
+    }
+    if (isNestedPrunablePayload(payload)) {
+      return pruneNestedByTab(payload, maxBytes);
+    }
+    return payload;
+  }
+  function hasByTab(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const byTab = value.byTab;
+    return byTab !== undefined && typeof byTab === "object" && byTab !== null;
+  }
+  function isFlatPrunablePayload(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const obj = value;
+    if (typeof obj.byTab !== "object" || obj.byTab === null) {
+      return false;
+    }
+    return Object.values(obj.byTab).every((v) => Array.isArray(v));
+  }
+  function isNestedPrunablePayload(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const obj = value;
+    if (typeof obj.byTab !== "object" || obj.byTab === null) {
+      return false;
+    }
+    return Object.values(obj.byTab).every((v) => typeof v === "object" && v !== null && !Array.isArray(v));
+  }
+  function pruneFlatByTab(payload, maxBytes) {
+    const byTab = {};
+    for (const [tabId, entries] of Object.entries(payload.byTab)) {
+      byTab[tabId] = [...entries];
+    }
     const copy = { ...payload, byTab };
     while (JSON.stringify(copy).length > maxBytes) {
-      const oldestTabId = findOldestTabId(byTab);
+      const oldestTabId = findOldestFlatTabId(byTab);
       if (oldestTabId === undefined) {
         break;
       }
-      byTab[oldestTabId].shift();
-      if (byTab[oldestTabId].length === 0) {
+      byTab[oldestTabId]?.shift();
+      if ((byTab[oldestTabId]?.length ?? 0) === 0) {
         delete byTab[oldestTabId];
       }
     }
     return copy;
   }
-  function shallowCopyByTab(source) {
-    const copy = {};
-    for (const [tabId, entries] of Object.entries(source)) {
-      copy[tabId] = [...entries];
-    }
-    return copy;
-  }
-  function findOldestTabId(byTab) {
+  function findOldestFlatTabId(byTab) {
     let oldestTabId;
     let oldestTime = Infinity;
     for (const [tabId, entries] of Object.entries(byTab)) {
@@ -19063,6 +19204,9 @@
         continue;
       }
       const entry = entries[0];
+      if (entry === undefined) {
+        continue;
+      }
       const t = entry.t ?? entry.capturedAt ?? 0;
       const currentOldestLen = oldestTabId === undefined ? 0 : byTab[oldestTabId]?.length ?? 0;
       if (t < oldestTime || t === oldestTime && currentOldestLen < entries.length) {
@@ -19072,12 +19216,34 @@
     }
     return oldestTabId;
   }
-  function isPrunablePayload(value) {
-    if (typeof value !== "object" || value === null) {
-      return false;
+  function pruneNestedByTab(payload, maxBytes) {
+    const byTab = {};
+    for (const [tabId, byMcp] of Object.entries(payload.byTab)) {
+      byTab[tabId] = { ...byMcp };
     }
-    const byTab = value.byTab;
-    return byTab !== undefined && typeof byTab === "object" && byTab !== null;
+    const copy = { ...payload, byTab };
+    while (JSON.stringify(copy).length > maxBytes) {
+      let maxCount = 0;
+      let evictTabId;
+      let evictMcpId;
+      for (const [tabId, byMcp] of Object.entries(byTab)) {
+        for (const [mcpId, scope] of Object.entries(byMcp)) {
+          if (scope.entries.length > maxCount) {
+            maxCount = scope.entries.length;
+            evictTabId = tabId;
+            evictMcpId = mcpId;
+          }
+        }
+      }
+      if (evictTabId === undefined || evictMcpId === undefined) {
+        break;
+      }
+      delete byTab[evictTabId]?.[evictMcpId];
+      if (Object.keys(byTab[evictTabId] ?? {}).length === 0) {
+        delete byTab[evictTabId];
+      }
+    }
+    return copy;
   }
   var DEFAULT_DEBOUNCE_MS = 1500;
 
@@ -19152,12 +19318,12 @@
       return;
     }
     const e = raw;
-    if (typeof e.refId !== "string" || typeof e.selector !== "string" || typeof e.t !== "number") {
+    if (typeof e.refId !== "string" || typeof e.selector !== "string" || typeof e.allocatedAt !== "number") {
       return;
     }
-    return { refId: e.refId, selector: e.selector, t: e.t };
+    return { refId: e.refId, selector: e.selector, allocatedAt: e.allocatedAt };
   }
-  function parseTabState(rawState) {
+  function parseScopeState(rawState) {
     if (typeof rawState !== "object" || rawState === null) {
       return;
     }
@@ -19183,6 +19349,19 @@
     }
     return { entries, nextSeq };
   }
+  function parseMcpByTab(rawByMcp) {
+    const byMcp = {};
+    for (const [mcpUuid, rawScope] of Object.entries(rawByMcp)) {
+      if (mcpUuid === "") {
+        continue;
+      }
+      const scopeState = parseScopeState(rawScope);
+      if (scopeState !== undefined) {
+        byMcp[mcpUuid] = scopeState;
+      }
+    }
+    return byMcp;
+  }
   function parseRefMapSnapshot(raw) {
     if (typeof raw !== "object" || raw === null) {
       return;
@@ -19193,16 +19372,18 @@
     }
     const rawByTab = snap.byTab;
     const byTab = {};
-    for (const [rawTabId, rawState] of Object.entries(rawByTab)) {
+    for (const [rawTabId, rawByMcp] of Object.entries(rawByTab)) {
       const tabId = Number(rawTabId);
       if (!Number.isInteger(tabId) || tabId < 0) {
         continue;
       }
-      const tabState = parseTabState(rawState);
-      if (tabState === undefined) {
+      if (typeof rawByMcp !== "object" || rawByMcp === null) {
         continue;
       }
-      byTab[tabId] = tabState;
+      const byMcp = parseMcpByTab(rawByMcp);
+      if (Object.keys(byMcp).length > 0) {
+        byTab[tabId] = byMcp;
+      }
     }
     return { byTab };
   }
@@ -19258,20 +19439,37 @@
       network: parseNetworkByTab(snap.network)
     };
   }
+  function hydrateTabScopes(refMap2, tabId, byMcp) {
+    for (const [mcpUuid, scopeState] of Object.entries(byMcp)) {
+      for (const [refId, entry] of scopeState.entries) {
+        refMap2.allocateAt(tabId, mcpUuid, refId, entry.selector, entry.allocatedAt);
+      }
+    }
+  }
+  async function sweepClosedTabsIfPossible(refMap2, tabs) {
+    try {
+      const liveTabs = await tabs.query({});
+      const liveIds = new Set(liveTabs.map((t) => t.id).filter((id) => typeof id === "number"));
+      refMap2.sweepClosedTabs(liveIds);
+    } catch {}
+  }
   async function hydrateBackgroundState(opts) {
-    const { storage, refMap: refMap2, buffers } = opts;
+    const { storage, refMap: refMap2, buffers, host, refMapFlusher, now = Date.now } = opts;
     const refMapSnap = await storage.get(STORAGE_KEY_REFMAP, parseRefMapSnapshot);
     if (refMapSnap !== undefined) {
-      for (const [rawTabId, tabState] of Object.entries(refMapSnap.byTab)) {
+      for (const [rawTabId, byMcp] of Object.entries(refMapSnap.byTab)) {
         const tabId = Number(rawTabId);
         if (!Number.isInteger(tabId) || tabId < 0) {
           continue;
         }
-        for (const [refId, entry] of tabState.entries) {
-          refMap2.allocateAt(tabId, refId, entry.selector, entry.t);
-        }
+        hydrateTabScopes(refMap2, tabId, byMcp);
       }
     }
+    if (host?.tabs !== undefined) {
+      await sweepClosedTabsIfPossible(refMap2, host.tabs);
+    }
+    refMap2.sweepExpired(now());
+    refMapFlusher?.schedule();
     const bufferSnap = await storage.get(STORAGE_KEY_BUFFERS, parseBufferSnapshot);
     if (bufferSnap !== undefined) {
       buffers.restoreSnapshot(bufferSnap);
@@ -19298,6 +19496,24 @@
         }
       });
     }
+  }
+
+  // src/extension/background/refmap-alarms.ts
+  var REFMAP_TTL_SWEEP_ALARM = "csc:refmap:ttl-sweep";
+  function installRefMapAlarms({ alarms, refMap: refMap2, refMapFlusher }) {
+    alarms.create(REFMAP_TTL_SWEEP_ALARM, { periodInMinutes: 10 });
+    const onAlarmFired = (alarm) => {
+      if (alarm.name !== REFMAP_TTL_SWEEP_ALARM) {
+        return;
+      }
+      refMap2.sweepExpired(Date.now());
+      refMapFlusher?.schedule();
+    };
+    alarms.onAlarm.addListener(onAlarmFired);
+    return () => {
+      alarms.onAlarm.removeListener(onAlarmFired);
+      alarms.clear(REFMAP_TTL_SWEEP_ALARM);
+    };
   }
 
   // src/extension/background/index.ts
@@ -19329,11 +19545,15 @@
       refMapFlusher.schedule();
     });
   }
+  var tabsHostCandidate = globalThis.browser?.tabs ?? globalThis.chrome?.tabs;
+  var hydrateTabsHost = tabsHostCandidate?.query === undefined ? undefined : { tabs: { query: tabsHostCandidate.query.bind(tabsHostCandidate) } };
   if (backgroundStorage !== undefined) {
     hydrateBackgroundState({
       storage: backgroundStorage,
       refMap,
-      buffers
+      buffers,
+      host: hydrateTabsHost,
+      refMapFlusher
     });
   }
   var drainSource = {
@@ -19365,6 +19585,11 @@
   bridge.connect();
   if (alarmsCandidate !== undefined) {
     installBridgeAlarms({ alarms: alarmsCandidate, bridge });
+    installRefMapAlarms({
+      alarms: alarmsCandidate,
+      refMap,
+      refMapFlusher
+    });
   }
   wireTabLifecycleListeners({
     refMap,

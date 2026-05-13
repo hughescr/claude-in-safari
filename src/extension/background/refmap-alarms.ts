@@ -1,0 +1,85 @@
+/**
+ * Alarm-based TTL sweep scheduling for the ref-map.
+ *
+ * The ref-map accumulates element references (`ref_id` → CSS selector) that
+ * are allocated by `read_page` / `find` and consumed by downstream tools. In
+ * the worst case a long-lived background page could accumulate entries for tabs
+ * that no longer exist or refs that were allocated hours ago and will never be
+ * used again. A periodic TTL sweep (every 10 minutes via the alarms API)
+ * prevents unbounded growth.
+ *
+ * ## Why alarms instead of setTimeout?
+ *
+ * Non-persistent MV3 background pages can be unloaded by Safari between tool
+ * calls. Any `setTimeout` callback scheduled before an unload is silently
+ * dropped. The `alarms` API is persisted by the browser and fires even after
+ * a bg-page reload; Safari wakes the page to deliver the alarm.
+ *
+ * ## Integration
+ *
+ * Call `installRefMapAlarms` once at background-page startup, after the
+ * `refMap` singleton and `refMapFlusher` are initialized. The returned
+ * teardown function is used in tests to clean up between cases.
+ */
+
+import type { ExtendedRefMap } from '../dom/ref-map';
+
+/** Alarm name for the periodic ref-map TTL sweep. */
+export const REFMAP_TTL_SWEEP_ALARM = 'csc:refmap:ttl-sweep';
+
+/**
+ * Minimal slice of `browser.alarms` needed by this module.
+ * Includes `clear` for teardown so the alarm does not persist after the
+ * background page is shut down in tests.
+ */
+export interface RefMapAlarmsLike {
+    create(name: string, info: { delayInMinutes?: number, periodInMinutes?: number }): void
+    clear(name: string): void | Promise<boolean>
+    onAlarm: {
+        addListener(callback: (alarm: { name: string }) => void): void
+        removeListener(callback: (alarm: { name: string }) => void): void
+    }
+}
+
+/**
+ * Minimal flusher surface consumed by this module.
+ */
+export interface RefMapFlusherLike {
+    schedule(): void
+}
+
+export interface InstallRefMapAlarmsOptions {
+    alarms:          RefMapAlarmsLike
+    refMap:          ExtendedRefMap
+    refMapFlusher?:  RefMapFlusherLike
+}
+
+/**
+ * Register the ref-map TTL sweep alarm and wire the `onAlarm` listener.
+ *
+ * Call once at background-page startup. The returned function removes the
+ * listener and clears the alarm; call it in tests to clean up between cases.
+ *
+ * @returns Teardown function.
+ */
+export function installRefMapAlarms({ alarms, refMap, refMapFlusher }: InstallRefMapAlarmsOptions): () => void {
+    // `create` is idempotent by name: if the alarm already exists from a
+    // previous bg-page load, Safari replaces it. This is fine — the period
+    // is the same.
+    alarms.create(REFMAP_TTL_SWEEP_ALARM, { periodInMinutes: 10 });
+
+    const onAlarmFired = (alarm: { name: string }): void => {
+        if(alarm.name !== REFMAP_TTL_SWEEP_ALARM) {
+            return;
+        }
+        refMap.sweepExpired(Date.now());
+        refMapFlusher?.schedule();
+    };
+
+    alarms.onAlarm.addListener(onAlarmFired);
+
+    return (): void => {
+        alarms.onAlarm.removeListener(onAlarmFired);
+        void alarms.clear(REFMAP_TTL_SWEEP_ALARM);
+    };
+}

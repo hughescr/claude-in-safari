@@ -184,8 +184,8 @@ function parseJavascriptParams(raw: unknown): JavascriptToolParams {
     return { action, text, tabId };
 }
 
-export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown) => Promise<JavascriptToolResult> {
-    return async (rawParams: unknown): Promise<JavascriptToolResult> => {
+export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<JavascriptToolResult> {
+    return async (rawParams: unknown, _ctx: { mcpUuid?: string }): Promise<JavascriptToolResult> => {
         const { text, tabId } = parseJavascriptParams(rawParams);
         const args: InjectedJavascriptArgs = { text };
         let frames: ExecuteScriptFrameResult<InjectedJavascriptResult>[];
@@ -310,10 +310,10 @@ function parseFormInputParams(raw: unknown): FormInputParams {
     return { ref, value, tabId };
 }
 
-export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown) => Promise<FormInputResult> {
-    return async (rawParams: unknown): Promise<FormInputResult> => {
+export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<FormInputResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<FormInputResult> => {
         const { ref, value, tabId } = parseFormInputParams(rawParams);
-        const entry = deps.refMap.resolve(tabId, ref);
+        const entry = deps.refMap.resolve(tabId, ctx.mcpUuid ?? '__legacy__', ref);
         if(entry === undefined) {
             throw new InvalidRefError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
         }

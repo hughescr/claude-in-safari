@@ -18,22 +18,36 @@
  * Both paths intentionally bypass `onMutate` so the debounced flusher is not
  * immediately scheduled after reading data we just loaded from storage.
  *
- * ## Schema validation
+ * ## Schema version
  *
- * The snapshot schema is validated leniently — unknown or malformed entries are
- * skipped. A partial restore is always better than no restore.
+ * The ref-map snapshot was bumped from v1 to v2 (`csc:refmap:v2`). The v2
+ * format is hierarchical: `byTab → Record<mcpUuid, { entries, nextSeq }>`.
+ * The entry timestamp field was renamed from `t` to `allocatedAt`.
+ *
+ * If v1 data is ever present at the v2 key (impossible by design since the key
+ * itself changed), the parser will reject it as malformed and start fresh —
+ * refs are ephemeral so no migration is needed.
+ *
+ * ## Startup cleanup
+ *
+ * After hydrating, the function optionally:
+ *   1. Calls `refMap.sweepClosedTabs(liveIds)` to drop scopes for tabs
+ *      that no longer exist (Safari may have restarted between bg-page loads).
+ *   2. Calls `refMap.sweepExpired(Date.now())` to evict TTL-expired entries.
+ *   3. Schedules a flusher write if either sweep mutated state.
  */
 
 import type { RefEntry } from '../../shared';
 import type { ExtendedRefMap } from '../dom';
 import type { CapturedConsoleMessage, CapturedNetworkRequest } from '../shims';
 import type { BufferStore } from './buffers';
-import { STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type BackgroundStorage  } from './storage';
+import { STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type BackgroundStorage } from './storage';
 
-// ─────────────────────────── refMap schema ───────────────────────────────────
+// ─────────────────────────── refMap schema (v2) ──────────────────────────────
 
 /**
- * Validate and narrow a raw `RefEntry` deserialized from storage.
+ * Validate and narrow a raw `RefEntry` deserialized from storage (v2 shape).
+ * The field is `allocatedAt` (renamed from `t` in v1).
  * Returns `undefined` for any entry that doesn't match the expected shape.
  */
 function parseRefEntry(raw: unknown): RefEntry | undefined {
@@ -44,24 +58,24 @@ function parseRefEntry(raw: unknown): RefEntry | undefined {
     if(
         typeof e.refId !== 'string'
         || typeof e.selector !== 'string'
-        || typeof e.t !== 'number'
+        || typeof e.allocatedAt !== 'number'
     ) {
         return undefined;
     }
-    return { refId: e.refId, selector: e.selector, t: e.t };
+    return { refId: e.refId, selector: e.selector, allocatedAt: e.allocatedAt };
 }
 
-/** Parsed shape for a single tab's ref entries within a snapshot. */
-interface ParsedTabState {
+/** Parsed shape for a single MCP scope's ref entries within a snapshot. */
+interface ParsedScopeState {
     entries: [string, RefEntry][]
     nextSeq: number
 }
 
 /**
- * Attempt to parse one tab-state entry from the raw `byTab` record.
+ * Attempt to parse one scope-state entry from a raw per-MCP record.
  * Returns `undefined` if the shape is invalid.
  */
-function parseTabState(rawState: unknown): ParsedTabState | undefined {
+function parseScopeState(rawState: unknown): ParsedScopeState | undefined {
     if(typeof rawState !== 'object' || rawState === null) {
         return undefined;
     }
@@ -90,13 +104,28 @@ function parseTabState(rawState: unknown): ParsedTabState | undefined {
 
 /** Parsed shape returned by `parseRefMapSnapshot`. */
 interface ParsedRefMapSnapshot {
-    byTab: Record<number, ParsedTabState>
+    byTab: Record<number, Record<string /* mcpUuid */, ParsedScopeState>>
+}
+
+/** Parse the per-MCP record for one tab. Skips unknown mcpUuid keys. */
+function parseMcpByTab(rawByMcp: Record<string, unknown>): Record<string, ParsedScopeState> {
+    const byMcp: Record<string, ParsedScopeState> = {};
+    for(const [mcpUuid, rawScope] of Object.entries(rawByMcp)) {
+        if(mcpUuid === '') {
+            continue;
+        }
+        const scopeState = parseScopeState(rawScope);
+        if(scopeState !== undefined) {
+            byMcp[mcpUuid] = scopeState;
+        }
+    }
+    return byMcp;
 }
 
 /**
- * Validate and narrow a raw refMap snapshot from storage.
- * Returns `undefined` for any top-level shape mismatch; inner per-tab entries
- * that fail validation are silently skipped (partial-restore tolerance).
+ * Validate and narrow a raw refMap v2 snapshot from storage.
+ * Returns `undefined` for any top-level shape mismatch; inner per-tab / per-MCP
+ * entries that fail validation are silently skipped (partial-restore tolerance).
  */
 function parseRefMapSnapshot(raw: unknown): ParsedRefMapSnapshot | undefined {
     if(typeof raw !== 'object' || raw === null) {
@@ -107,17 +136,19 @@ function parseRefMapSnapshot(raw: unknown): ParsedRefMapSnapshot | undefined {
         return undefined;
     }
     const rawByTab = snap.byTab as Record<string, unknown>;
-    const byTab: Record<number, ParsedTabState> = {};
-    for(const [rawTabId, rawState] of Object.entries(rawByTab)) {
+    const byTab: Record<number, Record<string, ParsedScopeState>> = {};
+    for(const [rawTabId, rawByMcp] of Object.entries(rawByTab)) {
         const tabId = Number(rawTabId);
         if(!Number.isInteger(tabId) || tabId < 0) {
             continue;
         }
-        const tabState = parseTabState(rawState);
-        if(tabState === undefined) {
+        if(typeof rawByMcp !== 'object' || rawByMcp === null) {
             continue;
         }
-        byTab[tabId] = tabState;
+        const byMcp = parseMcpByTab(rawByMcp as Record<string, unknown>);
+        if(Object.keys(byMcp).length > 0) {
+            byTab[tabId] = byMcp;
+        }
     }
     return { byTab };
 }
@@ -199,6 +230,16 @@ function parseBufferSnapshot(raw: unknown): ParsedBufferSnapshot | undefined {
     };
 }
 
+// ─────────────────────────── host type for tabs.query ────────────────────────
+
+/**
+ * Minimal slice of the tabs.query API used for startup sweepClosedTabs.
+ * Injected via the `host` parameter so callers (tests) can stub it.
+ */
+export interface TabsQueryLike {
+    query(queryInfo: Record<string, unknown>): Promise<{ id?: number }[]>
+}
+
 // ─────────────────────────── public hydration entry point ────────────────────
 
 /**
@@ -210,27 +251,71 @@ function parseBufferSnapshot(raw: unknown): ParsedBufferSnapshot | undefined {
  *
  * Hydration does NOT trigger `onMutate` on either store so the debounced
  * flushers are not immediately scheduled after loading data from storage.
+ *
+ * After hydration the function optionally sweeps closed tabs (if `host.tabs`
+ * is provided) and expired TTL entries. If either sweep produces mutations, the
+ * `refMapFlusher?.schedule()` call ensures the cleaned state is persisted.
  */
-export async function hydrateBackgroundState(opts: {
-    storage: BackgroundStorage
-    refMap:  ExtendedRefMap
-    buffers: BufferStore
-}): Promise<void> {
-    const { storage, refMap, buffers } = opts;
+/** Restore one tab's scoped refs from the parsed snapshot. */
+function hydrateTabScopes(
+    refMap: ExtendedRefMap,
+    tabId: number,
+    byMcp: Record<string, ParsedScopeState>
+): void {
+    for(const [mcpUuid, scopeState] of Object.entries(byMcp)) {
+        for(const [refId, entry] of scopeState.entries) {
+            refMap.allocateAt(tabId, mcpUuid, refId, entry.selector, entry.allocatedAt);
+        }
+    }
+}
 
-    // Hydrate refMap.
+/** Sweep closed tabs using the live tabs.query result. */
+async function sweepClosedTabsIfPossible(
+    refMap: ExtendedRefMap,
+    tabs: TabsQueryLike
+): Promise<void> {
+    try {
+        const liveTabs = await tabs.query({});
+        const liveIds = new Set(
+            liveTabs.map(t => t.id).filter((id): id is number => typeof id === 'number')
+        );
+        refMap.sweepClosedTabs(liveIds);
+    } catch{
+        // Best-effort: if tabs.query fails, skip the sweep.
+    }
+}
+
+export async function hydrateBackgroundState(opts: {
+    storage:        BackgroundStorage
+    refMap:         ExtendedRefMap
+    buffers:        BufferStore
+    host?:          { tabs?: TabsQueryLike }
+    refMapFlusher?: { schedule(): void }
+    /** Override `Date.now()` for test isolation. Default: `Date.now`. */
+    now?:           () => number
+}): Promise<void> {
+    const { storage, refMap, buffers, host, refMapFlusher, now = Date.now } = opts;
+
+    // Hydrate refMap (v2 format).
     const refMapSnap = await storage.get(STORAGE_KEY_REFMAP, parseRefMapSnapshot);
     if(refMapSnap !== undefined) {
-        for(const [rawTabId, tabState] of Object.entries(refMapSnap.byTab)) {
+        for(const [rawTabId, byMcp] of Object.entries(refMapSnap.byTab)) {
             const tabId = Number(rawTabId);
             if(!Number.isInteger(tabId) || tabId < 0) {
                 continue;
             }
-            for(const [refId, entry] of tabState.entries) {
-                refMap.allocateAt(tabId, refId, entry.selector, entry.t);
-            }
+            hydrateTabScopes(refMap, tabId, byMcp);
         }
     }
+
+    // Startup cleanup: sweep closed tabs (if tabs API available) and expired entries.
+    if(host?.tabs !== undefined) {
+        await sweepClosedTabsIfPossible(refMap, host.tabs);
+    }
+    refMap.sweepExpired(now());
+
+    // Schedule a flush to persist any sweep mutations.
+    refMapFlusher?.schedule();
 
     // Hydrate buffers.
     const bufferSnap = await storage.get(STORAGE_KEY_BUFFERS, parseBufferSnapshot);

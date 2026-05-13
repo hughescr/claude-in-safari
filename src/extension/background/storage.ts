@@ -24,8 +24,8 @@
  * extension data at uninstall time) and the new key starts fresh.
  */
 
-/** Storage key for the ref-map snapshot. */
-export const STORAGE_KEY_REFMAP = 'csc:refmap:v1';
+/** Storage key for the ref-map snapshot. v2: hierarchical (tab → mcp → entries), field allocatedAt. */
+export const STORAGE_KEY_REFMAP = 'csc:refmap:v2';
 /** Storage key for the capture-buffer snapshot. */
 export const STORAGE_KEY_BUFFERS = 'csc:buffers:v1';
 
@@ -130,9 +130,9 @@ export function makeBackgroundStorage(local: StorageLocalLike): BackgroundStorag
 export const DEFAULT_MAX_BYTES = 4_000_000;
 
 /**
- * Per-tab entry shape required by `prune`. We only need the `capturedAt`
- * timestamp (or `t` as used by the actual entry shapes) for ordering; the rest
- * is passed through opaquely.
+ * Per-tab entry shape required by `prune` (flat-shape buffers).
+ * We only need the `capturedAt` timestamp (or `t` as used by the actual entry
+ * shapes) for ordering; the rest is passed through opaquely.
  */
 interface PrunableEntry {
     t?:          number
@@ -141,40 +141,103 @@ interface PrunableEntry {
 }
 
 /**
- * Per-tab bucket shape. Both refMap and BufferStore serializations expose a
- * `byTab` property keyed by tab id string.
+ * Per-tab bucket shape for the flat (buffers) serialization format.
+ * The `byTab` values are arrays of entries with timestamp fields.
  */
-interface PrunablePayload {
-    byTab?:      Record<string, PrunableEntry[]>
+interface FlatPrunablePayload {
+    byTab:       Record<string, PrunableEntry[]>
+    [k: string]: unknown
+}
+
+/**
+ * Per-tab bucket shape for the nested (refMap v2) serialization format.
+ * The `byTab` values are `Record<mcpUuid, { entries, nextSeq }>` objects.
+ */
+interface NestedPrunablePayload {
+    byTab:       Record<string, Record<string, { entries: unknown[], nextSeq: number }>>
     [k: string]: unknown
 }
 
 /**
  * Prune oldest entries from a `byTab`-shaped payload until it fits within
- * `maxBytes` (JSON-encoded size). Evicts across tabs: first the oldest entry
- * globally (oldest `t` / `capturedAt` timestamp), and if two entries tie,
- * prefers to evict from the tab with the most entries.
+ * `maxBytes` (JSON-encoded size).
+ *
+ * Handles two shapes:
+ *   - **Flat** (buffers): `byTab → string → PrunableEntry[]`. Evicts the
+ *     oldest entry globally (oldest `t` / `capturedAt` timestamp).
+ *   - **Nested** (refMap v2): `byTab → string → Record<mcpUuid, { entries, nextSeq }>`.
+ *     Evicts entire MCP scopes (the smallest granularity available) from the
+ *     tab with the most total entries until the payload fits.
  *
  * Returns the (potentially modified) payload. If the payload doesn't have
- * the `byTab` shape, returns it unchanged.
+ * a recognizable `byTab` shape, returns it unchanged.
  */
 export function prune(opts: { payload: unknown, maxBytes?: number }): unknown {
     const { payload, maxBytes = DEFAULT_MAX_BYTES } = opts;
 
-    if(!isPrunablePayload(payload)) {
+    if(!hasByTab(payload)) {
         return payload;
     }
 
-    const byTab = shallowCopyByTab(payload.byTab ?? {});
-    const copy: PrunablePayload = { ...payload, byTab };
+    if(isFlatPrunablePayload(payload)) {
+        return pruneFlatByTab(payload, maxBytes);
+    }
+
+    if(isNestedPrunablePayload(payload)) {
+        return pruneNestedByTab(payload, maxBytes);
+    }
+
+    return payload;
+}
+
+function hasByTab(value: unknown): boolean {
+    if(typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const byTab = (value as { byTab?: unknown }).byTab;
+    return byTab !== undefined && typeof byTab === 'object' && byTab !== null;
+}
+
+function isFlatPrunablePayload(value: unknown): value is FlatPrunablePayload {
+    if(typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if(typeof obj.byTab !== 'object' || obj.byTab === null) {
+        return false;
+    }
+    // Flat shape: every value in byTab is an array.
+    return Object.values(obj.byTab as Record<string, unknown>).every(v => Array.isArray(v));
+}
+
+function isNestedPrunablePayload(value: unknown): value is NestedPrunablePayload {
+    if(typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const obj = value as Record<string, unknown>;
+    if(typeof obj.byTab !== 'object' || obj.byTab === null) {
+        return false;
+    }
+    // Nested shape: every value in byTab is a non-null object (not an array).
+    return Object.values(obj.byTab as Record<string, unknown>).every(
+        v => typeof v === 'object' && v !== null && !Array.isArray(v)
+    );
+}
+
+function pruneFlatByTab(payload: FlatPrunablePayload, maxBytes: number): unknown {
+    const byTab: Record<string, PrunableEntry[]> = {};
+    for(const [tabId, entries] of Object.entries(payload.byTab)) {
+        byTab[tabId] = [...entries];
+    }
+    const copy: FlatPrunablePayload = { ...payload, byTab };
 
     while(JSON.stringify(copy).length > maxBytes) {
-        const oldestTabId = findOldestTabId(byTab);
+        const oldestTabId = findOldestFlatTabId(byTab);
         if(oldestTabId === undefined) {
-            break; // Nothing left to prune.
+            break;
         }
-        byTab[oldestTabId].shift();
-        if(byTab[oldestTabId].length === 0) {
+        byTab[oldestTabId]?.shift();
+        if((byTab[oldestTabId]?.length ?? 0) === 0) {
             delete byTab[oldestTabId];
         }
     }
@@ -182,17 +245,7 @@ export function prune(opts: { payload: unknown, maxBytes?: number }): unknown {
     return copy;
 }
 
-function shallowCopyByTab(
-    source: Record<string, PrunableEntry[]>
-): Record<string, PrunableEntry[]> {
-    const copy: Record<string, PrunableEntry[]> = {};
-    for(const [tabId, entries] of Object.entries(source)) {
-        copy[tabId] = [...entries];
-    }
-    return copy;
-}
-
-function findOldestTabId(byTab: Record<string, PrunableEntry[]>): string | undefined {
+function findOldestFlatTabId(byTab: Record<string, PrunableEntry[]>): string | undefined {
     let oldestTabId: string | undefined;
     let oldestTime = Infinity;
 
@@ -201,6 +254,9 @@ function findOldestTabId(byTab: Record<string, PrunableEntry[]>): string | undef
             continue;
         }
         const entry = entries[0];
+        if(entry === undefined) {
+            continue;
+        }
         const t = entry.t ?? entry.capturedAt ?? 0;
         const currentOldestLen = oldestTabId === undefined ? 0 : (byTab[oldestTabId]?.length ?? 0);
         if(t < oldestTime || (t === oldestTime && currentOldestLen < entries.length)) {
@@ -212,13 +268,39 @@ function findOldestTabId(byTab: Record<string, PrunableEntry[]>): string | undef
     return oldestTabId;
 }
 
-function isPrunablePayload(value: unknown): value is PrunablePayload {
-    if(typeof value !== 'object' || value === null) {
-        return false;
+function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unknown {
+    // Deep-copy the nested structure so we don't mutate the original.
+    const byTab: Record<string, Record<string, { entries: unknown[], nextSeq: number }>> = {};
+    for(const [tabId, byMcp] of Object.entries(payload.byTab)) {
+        byTab[tabId] = { ...byMcp };
     }
-    const byTab = (value as { byTab?: unknown }).byTab;
-    // `byTab` must exist and be a non-null object.
-    return byTab !== undefined && typeof byTab === 'object' && byTab !== null;
+    const copy: NestedPrunablePayload = { ...payload, byTab };
+
+    while(JSON.stringify(copy).length > maxBytes) {
+        // Find the tab+mcp scope with the most entries and evict its entire scope.
+        let maxCount = 0;
+        let evictTabId: string | undefined;
+        let evictMcpId: string | undefined;
+        for(const [tabId, byMcp] of Object.entries(byTab)) {
+            for(const [mcpId, scope] of Object.entries(byMcp)) {
+                if(scope.entries.length > maxCount) {
+                    maxCount = scope.entries.length;
+                    evictTabId = tabId;
+                    evictMcpId = mcpId;
+                }
+            }
+        }
+        if(evictTabId === undefined || evictMcpId === undefined) {
+            break;
+        }
+        // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
+        delete byTab[evictTabId]?.[evictMcpId];
+        if(Object.keys(byTab[evictTabId] ?? {}).length === 0) {
+            delete byTab[evictTabId];
+        }
+    }
+
+    return copy;
 }
 
 // ─────────────────────────── DebouncedFlusher ─────────────────────────────────

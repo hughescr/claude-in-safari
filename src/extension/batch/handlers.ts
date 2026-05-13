@@ -27,8 +27,11 @@ import { isObject } from '../../utils';
  * Adapter the composition root passes in. Returns the handler for a tool name
  * (or `undefined` if unknown). Decoupled from `ext-bg`'s `ToolRegistry` shape
  * so this module stays at a low level in the dependency graph.
+ *
+ * The handler signature carries the per-request context so that nested calls
+ * inside a batch propagate `mcpUuid` correctly.
  */
-export type BatchHandlerLookup = (toolName: string) => ((params: unknown) => Promise<unknown>) | undefined;
+export type BatchHandlerLookup = (toolName: string) => ((params: unknown, ctx: { mcpUuid?: string }) => Promise<unknown>) | undefined;
 
 interface BatchAction {
     name:  string
@@ -121,8 +124,8 @@ function shapeError(name: string, err: unknown): BatchErr {
     };
 }
 
-export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: unknown) => Promise<BatchResult> {
-    return async (rawParams: unknown): Promise<BatchResult> => {
+export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: unknown, ctx: { mcpUuid?: string }) => Promise<BatchResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
         for(const action of actions) {
@@ -137,7 +140,7 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: u
             }
             try {
                 // eslint-disable-next-line no-await-in-loop -- intentional: actions execute sequentially per the schema description; parallelizing would violate the documented contract.
-                const result = await handler(action.input);
+                const result = await handler(action.input, ctx);
                 results.push({ ok: true, name: action.name, result });
             } catch (err) {
                 results.push(shapeError(action.name, err));

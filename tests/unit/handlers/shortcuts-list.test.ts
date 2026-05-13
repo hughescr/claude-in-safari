@@ -5,9 +5,9 @@ import { buildShortcutsListHandler } from '@/extension/stubs';
 describe('shortcuts_list', () => {
     it('rejects with NotSupportedError citing macOS Shortcuts.app integration', async () => {
         const handler = buildShortcutsListHandler();
-        await expect(handler({ tabId: 1 })).rejects.toBeInstanceOf(NotSupportedError);
+        await expect(handler({ tabId: 1 }, {})).rejects.toBeInstanceOf(NotSupportedError);
         try {
-            await handler({ tabId: 1 });
+            await handler({ tabId: 1 }, {});
         } catch (err) {
             expect(err).toBeInstanceOf(NotSupportedError);
             const e = err as NotSupportedError;

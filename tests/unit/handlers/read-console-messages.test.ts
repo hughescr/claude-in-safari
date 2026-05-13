@@ -40,7 +40,7 @@ describe('read_console_messages', () => {
             '7': [entry('log', 'a'), entry('warn', 'b')],
         });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 7 });
+        const result = await handler({ tabId: 7 }, {});
         expect(result.messages).toHaveLength(2);
         expect(result.cleared).toBe(false);
     });
@@ -50,7 +50,7 @@ describe('read_console_messages', () => {
             '1': [entry('log', 'l'), entry('error', 'boom'), entry('warn', 'w')],
         });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 1, onlyErrors: true });
+        const result = await handler({ tabId: 1, onlyErrors: true }, {});
         expect(result.messages).toHaveLength(1);
         expect(result.messages[0]?.level).toBe('error');
     });
@@ -60,7 +60,7 @@ describe('read_console_messages', () => {
             '2': [entry('log', 'hello world'), entry('log', 'goodbye world'), entry('log', 'just hello')],
         });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 2, pattern: '^hello' });
+        const result = await handler({ tabId: 2, pattern: '^hello' }, {});
         expect(result.messages).toHaveLength(1);
     });
 
@@ -68,16 +68,16 @@ describe('read_console_messages', () => {
         const list = Array.from({ length: 150 }, (_, i) => entry('log', `m${i.toString()}`));
         const store = makeFakeStore({ '3': list });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const defaulted = await handler({ tabId: 3 });
+        const defaulted = await handler({ tabId: 3 }, {});
         expect(defaulted.messages).toHaveLength(100);
-        const custom = await handler({ tabId: 3, limit: 5 });
+        const custom = await handler({ tabId: 3, limit: 5 }, {});
         expect(custom.messages).toHaveLength(5);
     });
 
     it('clears the buffer when clear=true', async () => {
         const store = makeFakeStore({ '4': [entry('log', 'x')] });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 4, clear: true });
+        const result = await handler({ tabId: 4, clear: true }, {});
         expect(result.cleared).toBe(true);
         expect(store.entries.has(4)).toBe(false);
     });
@@ -85,7 +85,7 @@ describe('read_console_messages', () => {
     it('returns empty array for an unknown tab', async () => {
         const store = makeFakeStore();
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 99 });
+        const result = await handler({ tabId: 99 }, {});
         expect(result.messages).toEqual([]);
         expect(result.cleared).toBe(false);
     });
@@ -93,13 +93,13 @@ describe('read_console_messages', () => {
     it('throws InvalidParamsError for missing tabId', async () => {
         const store = makeFakeStore();
         const handler = buildReadConsoleMessagesHandler(store.source);
-        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({}, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for an invalid regex pattern', async () => {
         const store = makeFakeStore({ '5': [entry('log', 'x')] });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        await expect(handler({ tabId: 5, pattern: '[' }))
+        await expect(handler({ tabId: 5, pattern: '[' }, {}))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -113,7 +113,7 @@ describe('read_console_messages', () => {
         const store = makeFakeStore({ '6': [entry('log', 'x')] });
         const handler = buildReadConsoleMessagesHandler(store.source);
         const tooLong = `^${'a'.repeat(250)}$`;
-        await expect(handler({ tabId: 6, pattern: tooLong }))
+        await expect(handler({ tabId: 6, pattern: tooLong }, {}))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -122,7 +122,7 @@ describe('read_console_messages', () => {
         const handler = buildReadConsoleMessagesHandler(store.source);
         // 200 chars: exactly at the cap, allowed.
         const exact = 'a'.repeat(200);
-        const result = await handler({ tabId: 7, pattern: exact });
+        const result = await handler({ tabId: 7, pattern: exact }, {});
         expect(result.messages).toHaveLength(1);
     });
 });

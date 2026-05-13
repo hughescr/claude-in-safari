@@ -310,10 +310,11 @@ interface ComputerResult {
     defaults?:            InjectedClickDefaults
 }
 
-export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown) => Promise<ComputerResult> {
+export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<ComputerResult> {
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
-    return async (rawParams: unknown): Promise<ComputerResult> => {
+    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<ComputerResult> => {
         const parsed = parseParams(rawParams);
+        const mcpUuid = ctx.mcpUuid ?? '__legacy__';
         switch(parsed.action) {
             case 'screenshot': {
                 return doScreenshot(parsed, deps.browser);
@@ -325,10 +326,10 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
                 return doScroll(parsed, deps);
             }
             case 'scroll_to': {
-                return doScrollTo(parsed, deps);
+                return doScrollTo(parsed, deps, mcpUuid);
             }
             case 'hover': {
-                return doHover(parsed, deps);
+                return doHover(parsed, deps, mcpUuid);
             }
             case 'type': {
                 return doType(parsed, deps);
@@ -344,7 +345,7 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
             case 'right_click':
             case 'double_click':
             case 'triple_click': {
-                return doRefClick(parsed.action, parsed, deps);
+                return doRefClick(parsed.action, parsed, deps, mcpUuid);
             }
             case 'left_click_drag': {
                 return doRefDrag(parsed);
@@ -432,12 +433,13 @@ async function doScroll(
 
 async function doScrollTo(
     params: ComputerParams,
-    deps: ComputerHandlerDeps
+    deps: ComputerHandlerDeps,
+    mcpUuid: string
 ): Promise<ComputerResult> {
     if(params.ref === undefined) {
         throw new InvalidParamsError('computer.scroll_to: ref is required');
     }
-    const entry = deps.refMap.resolve(params.tabId, params.ref);
+    const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if(entry === undefined) {
         // Distinct from `InvalidParamsError`: the ref is well-formed (it
         // passed `validateRefId` at parse time) but no longer present in the
@@ -485,13 +487,14 @@ async function doScrollTo(
 
 async function doHover(
     params: ComputerParams,
-    deps: ComputerHandlerDeps
+    deps: ComputerHandlerDeps,
+    mcpUuid: string
 ): Promise<ComputerResult> {
     const args: InjectedHoverArgs = {};
     const ref = params.ref;
     const usingRef = typeof ref === 'string';
     if(usingRef) {
-        const entry = deps.refMap.resolve(params.tabId, ref);
+        const entry = deps.refMap.resolve(params.tabId, mcpUuid, ref);
         if(entry === undefined) {
             // See doScrollTo / doRefClick: ref well-formed but absent from
             // the per-tab map — escalate to `InvalidRefError` so the model
@@ -605,7 +608,8 @@ const CLICK_KIND_BY_ACTION: Readonly<Record<ClickAction, InjectedClickArgs['kind
 async function doRefClick(
     action: ClickAction,
     params: ComputerParams,
-    deps: ComputerHandlerDeps
+    deps: ComputerHandlerDeps,
+    mcpUuid: string
 ): Promise<ComputerResult> {
     if(typeof params.ref !== 'string') {
         throw new InvalidParamsError(
@@ -613,7 +617,7 @@ async function doRefClick(
             { tool: 'computer', action }
         );
     }
-    const entry = deps.refMap.resolve(params.tabId, params.ref);
+    const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if(entry === undefined) {
         throw new InvalidRefError(
             `computer.${action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,

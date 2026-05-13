@@ -5,10 +5,10 @@ import { buildUploadImageHandler } from '@/extension/stubs';
 describe('upload_image', () => {
     it('rejects with NotSupportedError citing the native bridge requirement', async () => {
         const handler = buildUploadImageHandler();
-        await expect(handler({ imageId: 'img_1', tabId: 1 }))
+        await expect(handler({ imageId: 'img_1', tabId: 1 }, {}))
             .rejects.toBeInstanceOf(NotSupportedError);
         try {
-            await handler({ imageId: 'img_1', tabId: 1 });
+            await handler({ imageId: 'img_1', tabId: 1 }, {});
         } catch (err) {
             expect(err).toBeInstanceOf(NotSupportedError);
             const e = err as NotSupportedError;
@@ -24,7 +24,7 @@ describe('upload_image', () => {
         // allowlist passes and the handler falls through to the
         // NotSupportedError path.
         const handler = buildUploadImageHandler();
-        await expect(handler({ imageId: 'img_1', ref: 'ref_1', tabId: 1 }))
+        await expect(handler({ imageId: 'img_1', ref: 'ref_1', tabId: 1 }, {}))
             .rejects.toBeInstanceOf(NotSupportedError);
     });
 
@@ -33,11 +33,11 @@ describe('upload_image', () => {
         // when the implementation is a stub, so a future implementation
         // that resolves through refMap can never accidentally bypass it.
         const handler = buildUploadImageHandler();
-        await expect(handler({ imageId: 'img_1', ref: 'x"],*[id="', tabId: 1 }))
+        await expect(handler({ imageId: 'img_1', ref: 'x"],*[id="', tabId: 1 }, {}))
             .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ imageId: 'img_1', ref: 'ref_abc', tabId: 1 }))
+        await expect(handler({ imageId: 'img_1', ref: 'ref_abc', tabId: 1 }, {}))
             .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ imageId: 'img_1', ref: '', tabId: 1 }))
+        await expect(handler({ imageId: 'img_1', ref: '', tabId: 1 }, {}))
             .rejects.toBeInstanceOf(InvalidRefError);
     });
 });

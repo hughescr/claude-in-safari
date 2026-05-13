@@ -272,7 +272,8 @@ function buildContractRegistry(): { registry: ToolRegistry } {
     resetRefMapForTesting();
 
     // Seed the ref-map for handlers that use it (form_input, computer.scroll_to).
-    refMap.allocate(1, '[data-claude-ref="el-1"]');
+    // Contract tests send requests without mcpUuid, so dispatch uses LEGACY_MCP_UUID.
+    refMap.allocate(1, '__legacy__', '[data-claude-ref="el-1"]');
 
     const consoleByTab = new Map<number, DrainConsoleEntry[]>([
         [1, [

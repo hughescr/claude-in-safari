@@ -64,24 +64,28 @@ export function validateRefId(
  */
 export interface RefEntry {
     /** Stable id, e.g. `ref_1`. */
-    refId:    string
+    refId:       string
     /** CSS selector that locates this element on the current DOM. */
-    selector: string
-    /** Allocation timestamp (Date.now()). Used for eviction policies. */
-    t:        number
+    selector:    string
+    /** Allocation timestamp (Date.now()). Used for eviction and TTL policies. */
+    allocatedAt: number
 }
 
 /**
- * Tab-scoped ref-map API. Implementations live in
+ * Per-(tab, mcpUuid) ref-map API. Implementations live in
  * `src/extension/dom/ref-map.ts` and bind to a module-level singleton.
  */
 export interface RefMap {
-    /** Allocate the next `ref_N` id for this tab. */
-    allocate(tabId: number, selector: string): RefEntry
-    /** Resolve a ref_id to its selector for a given tab; returns undefined if unknown. */
-    resolve(tabId: number, refId: string): RefEntry | undefined
+    /** Allocate the next `ref_N` id for this (tab, mcpUuid). */
+    allocate(tabId: number, mcpUuid: string, selector: string): RefEntry
+    /** Allocate multiple refs for a (tabId, mcpUuid) scope in one call. */
+    allocateBatch(tabId: number, mcpUuid: string, selectors: string[]): RefEntry[]
+    /** Resolve a ref_id to its selector for a given (tab, mcpUuid); returns undefined if unknown. */
+    resolve(tabId: number, mcpUuid: string, refId: string): RefEntry | undefined
     /** Drop all refs for a tab (e.g. on navigation, tabs.onRemoved). */
     clearTab(tabId: number): void
-    /** Test introspection: number of refs allocated for a tab. */
-    size(tabId: number): number
+    /** Drop all refs for a specific (tab, mcpUuid) scope (e.g. on new find from same MCP). */
+    clearScope(tabId: number, mcpUuid: string): void
+    /** Test introspection: number of refs allocated for a tab (optionally scoped to one mcpUuid). */
+    size(tabId: number, mcpUuid?: string): number
 }

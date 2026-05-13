@@ -226,19 +226,20 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
 function rewriteTree(
     node: InjectedReadPageNode | null,
     tabId: number,
+    mcpUuid: string,
     refs: RefMap
 ): ReadPageNode | null {
     if(node === null) {
         return null;
     }
-    const entry = refs.allocate(tabId, node.selector);
+    const entry = refs.allocate(tabId, mcpUuid, node.selector);
     const out: ReadPageNode = {
         refId:      entry.refId,
         tagName:    node.tagName,
         role:       node.role,
         name:       node.name,
         attributes: node.attributes,
-        children:   node.children.map(c => rewriteTree(c, tabId, refs)).filter((c): c is ReadPageNode => c !== null),
+        children:   node.children.map(c => rewriteTree(c, tabId, mcpUuid, refs)).filter((c): c is ReadPageNode => c !== null),
     };
     if(node.value !== undefined) {
         out.value = node.value;
@@ -327,8 +328,8 @@ function callExecuteScript<T, A extends unknown[]>(
     });
 }
 
-export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown) => Promise<ReadPageResult> {
-    return async (rawParams: unknown): Promise<ReadPageResult> => {
+export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<ReadPageResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<ReadPageResult> => {
         const parsed = parseReadPageParams(rawParams);
         // The wire-level `ref_<digits>` namespace and the page-world
         // `data-claude-ref="inj_<random>_<N>"` namespace are intentionally
@@ -340,7 +341,7 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown) =>
         // the page-side `querySelector` would always miss.
         let rootSelector: string | undefined;
         if(parsed.refId !== undefined) {
-            const entry = deps.refMap.resolve(parsed.tabId, parsed.refId);
+            const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid ?? '__legacy__', parsed.refId);
             if(entry === undefined) {
                 throw new InvalidRefError(
                     `read_page: ref_id "${parsed.refId}" not found for tab ${parsed.tabId.toString()}`,
@@ -380,7 +381,7 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown) =>
             );
         }
         return {
-            root:      rewriteTree(result.root, parsed.tabId, deps.refMap),
+            root:      rewriteTree(result.root, parsed.tabId, ctx.mcpUuid ?? '__legacy__', deps.refMap),
             truncated: result.truncated,
             chars:     result.chars,
             url:       result.url,
@@ -411,8 +412,8 @@ function parseGetPageTextParams(raw: unknown): GetPageTextParams {
     return { tabId };
 }
 
-export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown) => Promise<GetPageTextResult> {
-    return async (rawParams: unknown): Promise<GetPageTextResult> => {
+export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<GetPageTextResult> {
+    return async (rawParams: unknown, _ctx: { mcpUuid?: string }): Promise<GetPageTextResult> => {
         const { tabId } = parseGetPageTextParams(rawParams);
         const args: InjectedGetPageTextArgs = { maxChars: GET_PAGE_TEXT_MAX };
         let frames: ExecuteScriptFrameResult<InjectedGetPageTextResult>[];
@@ -484,9 +485,10 @@ function parseFindParams(raw: unknown): FindParams {
 function rewriteFindMatch(
     match: InjectedFindMatch,
     tabId: number,
+    mcpUuid: string,
     refs: RefMap
 ): FindMatch {
-    const entry = refs.allocate(tabId, match.selector);
+    const entry = refs.allocate(tabId, mcpUuid, match.selector);
     return {
         refId:      entry.refId,
         tagName:    match.tagName,
@@ -496,8 +498,8 @@ function rewriteFindMatch(
     };
 }
 
-export function buildFindHandler(deps: DomHandlerDeps): (params: unknown) => Promise<FindResult> {
-    return async (rawParams: unknown): Promise<FindResult> => {
+export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid?: string }) => Promise<FindResult> {
+    return async (rawParams: unknown, ctx: { mcpUuid?: string }): Promise<FindResult> => {
         const { query, tabId } = parseFindParams(rawParams);
         const args: InjectedFindArgs = {
             query,
@@ -514,7 +516,10 @@ export function buildFindHandler(deps: DomHandlerDeps): (params: unknown) => Pro
             throw err;
         }
         const result = unwrapFrame(frames, 'find', tabId);
-        const rewritten = result.matches.map(m => rewriteFindMatch(m, tabId, deps.refMap));
+        // Clear the previous scope for this (tab, mcp) pair before allocating
+        // new refs, so the counter resets to 1 and stale refs are purged.
+        deps.refMap.clearScope(tabId, ctx.mcpUuid ?? '__legacy__');
+        const rewritten = result.matches.map(m => rewriteFindMatch(m, tabId, ctx.mcpUuid ?? '__legacy__', deps.refMap));
         // Cap `total` at `FIND_LIMIT + 1` (review pass #12 fix #7).
         //
         // The page-world walker counts every element that scored > 0 against

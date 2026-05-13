@@ -17,7 +17,7 @@ import { NotSupportedError } from '../../errors';
 import { validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 
-type StubHandler = (params: unknown) => Promise<never>;
+type StubHandler = (params: unknown, ctx: unknown) => Promise<never>;
 
 /**
  * Build a handler that rejects with `NotSupportedError(message, data)`. Hoisted
@@ -26,7 +26,7 @@ type StubHandler = (params: unknown) => Promise<never>;
  * rule forbids that pattern when the inner arrow has no per-builder captures).
  */
 function buildNotSupportedHandler(message: string, data: Record<string, unknown>): StubHandler {
-    return () => Promise.reject(new NotSupportedError(message, data));
+    return (_params, _ctx) => Promise.reject(new NotSupportedError(message, data));
 }
 
 /**
@@ -52,7 +52,7 @@ function buildRefAwareNotSupportedHandler(
     data: Record<string, unknown>
 ): StubHandler {
     const inner = buildNotSupportedHandler(message, data);
-    return (params) => {
+    return (params, ctx) => {
         // Run the validator inside the returned Promise so a thrown
         // InvalidRefError surfaces as a rejected Promise (matching the
         // async contract every handler honors); otherwise tests asserting
@@ -73,7 +73,7 @@ function buildRefAwareNotSupportedHandler(
         } catch (err) {
             return Promise.reject(err instanceof Error ? err : new Error(String(err)));
         }
-        return inner(params);
+        return inner(params, ctx);
     };
 }
 

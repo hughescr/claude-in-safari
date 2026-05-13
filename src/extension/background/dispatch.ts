@@ -84,8 +84,26 @@ import {
     type TabsBrowserApi
 } from '../tabs';
 
+/**
+ * Per-request context passed to every tool handler.
+ *
+ * `mcpUuid` identifies which MCP server instance sent this request. In Phase 1
+ * it is optional on the wire (set to `'__legacy__'` when absent). Phase 2 will
+ * make it required and remove the sentinel.
+ */
+export interface ToolHandlerContext {
+    /** Optional in Phase 1 (set to `LEGACY_MCP_UUID` by the dispatcher when absent). */
+    mcpUuid?: string
+}
+
+/**
+ * The sentinel MCP UUID used when the request envelope does not carry a
+ * `mcpUuid` field (Phase 1 compatibility; removed in Phase 2).
+ */
+export const LEGACY_MCP_UUID = '__legacy__';
+
 /** A tool handler resolves with the `result` field of `ToolResponseOk`. */
-export type ToolHandler = (params: unknown) => Promise<unknown>;
+export type ToolHandler = (params: unknown, ctx: ToolHandlerContext) => Promise<unknown>;
 
 /** Map of tool name → handler. */
 export type ToolRegistry = Readonly<Record<ToolName, ToolHandler>>;
@@ -98,7 +116,7 @@ export type ToolRegistry = Readonly<Record<ToolName, ToolHandler>>;
 export function buildDefaultRegistry(): ToolRegistry {
     const entries = TOOL_NAMES.map((name): readonly [ToolName, ToolHandler] => [
         name,
-        () => Promise.reject(
+        (_params, _ctx) => Promise.reject(
             new NotSupportedError(
                 `Tool '${name}' is not yet implemented`,
                 { tool: name }
@@ -232,12 +250,18 @@ async function handleToolRequest(
     send: SendFn,
     registry: ToolRegistry
 ): Promise<void> {
+    // Phase 1: `mcpUuid` is optional on the envelope (Phase 2 will require it).
+    // Fall back to the sentinel so all ref-map operations have a stable bucket.
+    const mcpUuid = (req as { mcpUuid?: unknown }).mcpUuid;
+    const ctx: ToolHandlerContext = {
+        mcpUuid: typeof mcpUuid === 'string' && mcpUuid.length > 0 ? mcpUuid : LEGACY_MCP_UUID,
+    };
     try {
         const handler = (registry as Record<string, ToolHandler | undefined>)[req.tool];
         if(handler === undefined) {
             throw new UnknownToolError(`Unknown tool: ${req.tool}`, { tool: req.tool });
         }
-        const result = await handler(req.params);
+        const result = await handler(req.params, ctx);
         const ok: ToolResponseOk = {
             v:    PROTOCOL_VERSION,
             id:   req.id,

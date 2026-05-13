@@ -44,6 +44,7 @@ import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
 import { hydrateBackgroundState } from './hydrate';
 import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
+import { installRefMapAlarms, type RefMapAlarmsLike } from './refmap-alarms';
 import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
 
 // ─────────────────────────── browser API resolution ──────────────────────────
@@ -150,11 +151,24 @@ if(refMapFlusher !== undefined) {
 // we do not await hydration before connecting. The first tool call will arrive
 // at most one RTT after the page is loaded; hydration completes within a single
 // storage.get() round-trip, so the overlap window is negligible.
+
+// Resolve the tabs.query surface for the startup sweepClosedTabs sweep.
+const tabsHostCandidate = (globalThis as {
+    browser?: { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } }
+    chrome?:  { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } }
+}).browser?.tabs ?? (globalThis as { chrome?: { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } } }).chrome?.tabs;
+
+const hydrateTabsHost = tabsHostCandidate?.query === undefined
+    ? undefined
+    : { tabs: { query: tabsHostCandidate.query.bind(tabsHostCandidate) } };
+
 if(backgroundStorage !== undefined) {
     void hydrateBackgroundState({
         storage: backgroundStorage,
         refMap,
         buffers,
+        host:    hydrateTabsHost,
+        refMapFlusher,
     });
 }
 
@@ -239,6 +253,13 @@ bridge.connect();
 // entries in the bridge (indices 0-2) do not need an alarm.
 if(alarmsCandidate !== undefined) {
     installBridgeAlarms({ alarms: alarmsCandidate, bridge });
+    // Wire the ref-map TTL sweep alarm (every 10 minutes). The refMapFlusher
+    // is optional; if storage is unavailable we still sweep the in-memory store.
+    installRefMapAlarms({
+        alarms:         alarmsCandidate as RefMapAlarmsLike,
+        refMap,
+        refMapFlusher,
+    });
 }
 
 // ─────────────────────────── tab lifecycle cleanup ────────────────────────────

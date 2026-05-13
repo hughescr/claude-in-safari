@@ -4,15 +4,18 @@ import { InvalidParamsError, InvalidRefError, TabNotFoundError } from '@/errors'
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
 
+const MCP_A   = 'test-mcp-a';
+const TEST_CTX = { mcpUuid: MCP_A };
+
 describe('form_input', () => {
     it('resolves the ref via the ref-map and applies the value', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="x_0"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="x_0"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: 'hello' } }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: 'hello', tabId: 1 });
+        const result = await handler({ ref: entry.refId, value: 'hello', tabId: 1 }, TEST_CTX);
         expect(result.applied).toBe(true);
         expect(result.ref).toBe(entry.refId);
         expect(result.value).toBe('hello');
@@ -22,12 +25,12 @@ describe('form_input', () => {
 
     it('handles boolean values for checkboxes', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="cb"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="cb"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: true } }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: true, tabId: 1 });
+        const result = await handler({ ref: entry.refId, value: true, tabId: 1 }, TEST_CTX);
         expect(result.value).toBe(true);
     });
 
@@ -35,7 +38,7 @@ describe('form_input', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_999', value: 'x', tabId: 1 }))
+        await expect(handler({ ref: 'ref_999', value: 'x', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
     });
 
@@ -47,11 +50,11 @@ describe('form_input', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'x"],*[id="', value: 'x', tabId: 1 }))
+        await expect(handler({ ref: 'x"],*[id="', value: 'x', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ ref: 'ref_abc', value: 'x', tabId: 1 }))
+        await expect(handler({ ref: 'ref_abc', value: 'x', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ ref: '', value: 'x', tabId: 1 }))
+        await expect(handler({ ref: '', value: 'x', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidRefError);
     });
 
@@ -61,21 +64,21 @@ describe('form_input', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ value: 'x', tabId: 1 })).rejects.toBeInstanceOf(InvalidRefError);
+        await expect(handler({ value: 'x', tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: 'x' })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ ref: 'ref_1', value: 'x' }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for invalid value type (object)', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: {}, tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ ref: 'ref_1', value: {}, tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     // ─── string[] value (review pass #14 fix #2) ─────────────────────────
@@ -90,12 +93,12 @@ describe('form_input', () => {
 
     it('accepts string[] for <select multiple> REPLACE semantics (fix-up #14 fix #2)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="multi"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: 'a,c' } }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: ['a', 'c'], tabId: 1 });
+        const result = await handler({ ref: entry.refId, value: ['a', 'c'], tabId: 1 }, TEST_CTX);
         expect(result.applied).toBe(true);
         // Round-trip: page returns comma-joined selectedValues; handler
         // forwards verbatim.
@@ -114,7 +117,7 @@ describe('form_input', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: ['a', 1], tabId: 1 }))
+        await expect(handler({ ref: 'ref_1', value: ['a', 1], tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -122,7 +125,7 @@ describe('form_input', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: [1, 2], tabId: 1 }))
+        await expect(handler({ ref: 'ref_1', value: [1, 2], tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -133,12 +136,12 @@ describe('form_input', () => {
         // 'no-matching-option'`. This pins that the boundary doesn't
         // reject empty arrays — the page-world helper handles them.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="multi"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option' } }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: [], tabId: 1 });
+        const result = await handler({ ref: entry.refId, value: [], tabId: 1 }, TEST_CTX);
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('no-matching-option');
     });
@@ -150,11 +153,11 @@ describe('form_input', () => {
         // cap rejects anything above 64 with a clear InvalidParamsError so
         // the caller can fall back to per-option calls.
         resetRefMapForTesting();
-        refMap.allocate(1, '[data-claude-ref="multi"]');
+        refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
         const oversized = Array.from({ length: 65 }, (_, i) => `opt-${i.toString()}`);
-        await expect(handler({ ref: 'ref_1', value: oversized, tabId: 1 }))
+        await expect(handler({ ref: 'ref_1', value: oversized, tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidParamsError);
         // Cap boundary: exactly 64 must pass through (we'd accept it
         // even if no options match — the page-world helper handles the
@@ -165,30 +168,30 @@ describe('form_input', () => {
         });
         const handlerAtLimit = buildFormInputHandler({ browser: browserAtLimit, refMap });
         const atLimit = Array.from({ length: 64 }, (_, i) => `opt-${i.toString()}`);
-        const result = await handlerAtLimit({ ref: 'ref_1', value: atLimit, tabId: 1 });
+        const result = await handlerAtLimit({ ref: 'ref_1', value: atLimit, tabId: 1 }, TEST_CTX);
         expect(result.applied).toBe(false);
     });
 
     it('reports applied=false when the page reports no-matching-option', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, '[data-claude-ref="sel"]');
+        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="sel"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'no-matching-option' } }],
         });
         const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: 'x', tabId: 1 });
+        const result = await handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX);
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('no-matching-option');
     });
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(99, '[data-claude-ref="x"]');
+        const entry = refMap.allocate(99, MCP_A, '[data-claude-ref="x"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
         const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: entry.refId, value: 'x', tabId: 99 }))
+        await expect(handler({ ref: entry.refId, value: 'x', tabId: 99 }, TEST_CTX))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 });

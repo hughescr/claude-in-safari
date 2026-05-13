@@ -60,8 +60,8 @@ function parseParams(raw: unknown): ResizeWindowParams {
     return { width, height, tabId };
 }
 
-export function buildResizeWindowHandler(browser: ResizeBrowserApi): (params: unknown) => Promise<ResizeWindowResult> {
-    return async (rawParams: unknown): Promise<ResizeWindowResult> => {
+export function buildResizeWindowHandler(browser: ResizeBrowserApi): (params: unknown, ctx: unknown) => Promise<ResizeWindowResult> {
+    return async (rawParams: unknown, _ctx: unknown): Promise<ResizeWindowResult> => {
         const { width, height, tabId } = parseParams(rawParams);
         let tab: { windowId?: number };
         try {

@@ -181,8 +181,8 @@ function compilePattern(pattern: string | undefined): RegExp | undefined {
 
 export function buildReadConsoleMessagesHandler(
     source: DrainSource
-): (params: unknown) => Promise<ReadConsoleResult> {
-    return async (rawParams: unknown): Promise<ReadConsoleResult> => {
+): (params: unknown, ctx: unknown) => Promise<ReadConsoleResult> {
+    return async (rawParams: unknown, _ctx: unknown): Promise<ReadConsoleResult> => {
         const parsed = parseReadConsoleParams(rawParams);
         const re = compilePattern(parsed.pattern);
         // Always drain a non-clearing snapshot first so we can apply filters in
@@ -254,8 +254,8 @@ function parseReadNetworkParams(raw: unknown): ReadNetworkParams {
 
 export function buildReadNetworkRequestsHandler(
     source: DrainSource
-): (params: unknown) => Promise<ReadNetworkResult> {
-    return async (rawParams: unknown): Promise<ReadNetworkResult> => {
+): (params: unknown, ctx: unknown) => Promise<ReadNetworkResult> {
+    return async (rawParams: unknown, _ctx: unknown): Promise<ReadNetworkResult> => {
         const parsed = parseReadNetworkParams(rawParams);
         const all = source.drainNetwork(parsed.tabId, {});
         let filtered = all;

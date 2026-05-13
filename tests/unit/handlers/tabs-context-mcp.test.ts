@@ -12,7 +12,7 @@ describe('tabs_context_mcp', () => {
             ],
         });
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({});
+        const result = await handler({}, {});
         expect(result.tabs).toHaveLength(2);
         expect(result.tabs[0]).toEqual({
             tabId: 1, windowId: 1, index: 0, url: 'https://a.com', title: 'A', active: true,
@@ -22,14 +22,14 @@ describe('tabs_context_mcp', () => {
     it('accepts no params at all', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        const result = await handler(undefined);
+        const result = await handler(undefined, {});
         expect(result.tabs).toHaveLength(0);
     });
 
     it('createIfEmpty=true creates a tab when none exist', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({ createIfEmpty: true });
+        const result = await handler({ createIfEmpty: true }, {});
         expect(result.tabs).toHaveLength(1);
         expect(browser.calls.create).toHaveLength(1);
     });
@@ -39,7 +39,7 @@ describe('tabs_context_mcp', () => {
             tabs: [{ id: 1, windowId: 1, index: 0, url: 'https://x.com', title: 'X', active: true }],
         });
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({ createIfEmpty: true });
+        const result = await handler({ createIfEmpty: true }, {});
         expect(result.tabs).toHaveLength(1);
         expect(browser.calls.create).toHaveLength(0);
     });
@@ -47,6 +47,6 @@ describe('tabs_context_mcp', () => {
     it('throws InvalidParamsError for non-boolean createIfEmpty', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        await expect(handler({ createIfEmpty: 'yes' })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ createIfEmpty: 'yes' }, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 });
