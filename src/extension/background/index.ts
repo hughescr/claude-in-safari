@@ -251,6 +251,12 @@ const alarmsCandidate = (globalThis as {
 // on Safari restart, which is the correct lifecycle — any new MCP server
 // processes started after a Safari restart will have fresh UUIDs anyway).
 
+// Storage schema version for the greeted-set blob.  v1 is intentionally
+// independent of PROTOCOL_VERSION (currently 2) and STORAGE_KEY_REFMAP
+// (csc:refmap:v2): the greeted-set schema has never changed, so its key
+// carries v1.  Do not silently bump this without a migration strategy —
+// clearing the stored set causes one redundant directed-hello per MCP server
+// on the next bg-page wake (harmless, but noisy).
 const STORAGE_KEY_GREETED_SET = 'csc:greeted:v1';
 
 const storageSessionHost = globalThis as {

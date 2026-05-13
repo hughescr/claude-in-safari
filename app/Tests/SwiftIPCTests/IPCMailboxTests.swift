@@ -969,8 +969,17 @@ final class IPCMailboxTests: XCTestCase {
         // `pendingClientFds` (not yet promoted).
         let peer2 = try FakeMailboxPeer(socketURL: url)
 
-        // Give the accept loop time to process and queue peer2.
-        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
+        // Poll until peer2 appears in pendingClientFds — up to 50 × 20ms = 1s.
+        // This is a PRECONDITION for the test: we are specifically exercising the
+        // pendingClientFds drain path inside stop(). If peer2 was never queued
+        // (e.g. the accept loop hasn't run yet on a slow CI machine), stop() has
+        // nothing to drain and the regression would go undetected.
+        for _ in 0 ..< 50 {
+            if mailbox.pendingClientFds.count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(mailbox.pendingClientFds.count, 1,
+            "peer2 must be queued in pendingClientFds (not yet promoted) before stop() — precondition for testing the drain path")
 
         // Call stop(). This must close both the active fd (peer1's server side)
         // and the queued fd (peer2's server side). The pre-fix bug was that
@@ -1007,10 +1016,9 @@ final class IPCMailboxTests: XCTestCase {
         // fail from peer2's perspective); no read-source processes it; the counter
         // stays at 0.
         //
-        // We clear `onEnvelope` before the write so only post-stop deliveries are
-        // counted; any in-flight envelope from peer1 that raced with stop() is
-        // not the thing being tested here.
-        mailbox.onEnvelope = { _ in deliveryCounter.increment() }
+        // The delivery counter was wired before stop() (above). Any in-flight
+        // envelope from peer1 that raced with stop() would already have been
+        // delivered or dropped; we are only interested in post-stop deliveries.
         let id = UUID().uuidString
         // Intentionally ignore the send error (peer2's write may fail with EPIPE
         // because the server side is already closed — that's the expected outcome).
