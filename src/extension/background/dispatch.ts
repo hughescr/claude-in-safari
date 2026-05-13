@@ -31,6 +31,8 @@ import {
 } from '../../errors';
 import {
     type Envelope,
+    type Hello,
+    newId,
     PROTOCOL_VERSION,
     type RefMap,
     TOOL_NAMES,
@@ -193,8 +195,42 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
  */
 export type SendFn = (response: ToolResponse) => void;
 
+/**
+ * Outbound sink for lifecycle envelopes (hello, heartbeat).
+ * The background entry-point passes `bridge.postMessage.bind(bridge)` here;
+ * tests pass a spy.
+ */
+export type SendHelloFn = (hello: Hello) => void;
+
+/**
+ * Greeted-set interface. Tracks which `mcpUuid`s have already received a
+ * directed hello. Implementations may be backed by `chrome.storage.session`
+ * (production) or a plain in-memory `Set` (tests).
+ */
+export interface GreetedSet {
+    has(mcpUuid: string): boolean
+    add(mcpUuid: string): void
+}
+
 export interface DispatchOptions {
-    registry?: ToolRegistry
+    registry?:    ToolRegistry
+    /**
+     * If provided, `dispatch` will call `sendHello(hello)` the first time it
+     * sees a `tool_request` with a new `mcpUuid`, then mark the UUID as greeted
+     * in `greetedSet`. If `greetedSet` already contains the UUID the hello is
+     * skipped.
+     *
+     * Both `sendHello` and `greetedSet` must be provided together; either alone
+     * is a no-op.
+     */
+    sendHello?:   SendHelloFn
+    greetedSet?:  GreetedSet
+    /**
+     * Extension version and userAgent for the directed hello payload.
+     * Defaults to `'0.0.0'` / `'unknown'` when not provided.
+     */
+    extensionVersion?: string
+    userAgent?:        string
 }
 
 /**
@@ -217,6 +253,8 @@ export async function dispatch(
 
     switch(env.kind) {
         case 'tool_request': {
+            // Phase 3: directed hello — first contact with a new mcpUuid.
+            maybeGreet(env, options);
             await handleToolRequest(env, send, registry);
             return;
         }
@@ -236,6 +274,28 @@ export async function dispatch(
             assertNever(env);
         }
     }
+}
+
+/**
+ * If `options.sendHello` and `options.greetedSet` are both provided and the
+ * request's `mcpUuid` hasn't been greeted yet, send a directed hello and
+ * add the UUID to the greeted set.
+ */
+function maybeGreet(req: ToolRequest, options: DispatchOptions): void {
+    const { sendHello, greetedSet } = options;
+    if(sendHello === undefined || greetedSet === undefined) return;
+    if(greetedSet.has(req.mcpUuid)) return;
+
+    const hello: Hello = {
+        v:                PROTOCOL_VERSION,
+        id:               newId(),
+        kind:             'hello',
+        extensionVersion: options.extensionVersion ?? '0.0.0',
+        userAgent:        options.userAgent ?? 'unknown',
+        mcpUuid:          req.mcpUuid,
+    };
+    sendHello(hello);
+    greetedSet.add(req.mcpUuid);
 }
 
 async function handleToolRequest(

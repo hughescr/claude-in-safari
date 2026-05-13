@@ -70,6 +70,12 @@ export interface Hello {
     kind:             'hello'
     extensionVersion: string
     userAgent:        string
+    /**
+     * Optional: set to the destination MCP server's UUID when the .appex
+     * sends a "directed hello" on first contact with a new MCP server instance.
+     * Absent on legacy / undirected hellos.
+     */
+    mcpUuid?:         string
 }
 
 export interface Heartbeat {
@@ -146,6 +152,8 @@ export const zodHello = z.object({
     kind:             z.literal('hello'),
     extensionVersion: z.string().min(1),
     userAgent:        z.string().min(1),
+    /** Optional directed-hello field: set to the destination MCP server's UUID. */
+    mcpUuid:          zodMcpUuid.optional(),
 });
 
 export const zodHeartbeat = z.object({

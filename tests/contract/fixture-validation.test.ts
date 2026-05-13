@@ -11,6 +11,11 @@
  *
  * If a tool is missing a fixture, the test fails — the exhaustiveness check
  * keeps the corpus complete as `TOOL_NAMES` grows.
+ *
+ * Lifecycle fixtures (tool names prefixed with `_`) contain non-tool-request
+ * envelopes (e.g. hello, heartbeat). They are validated by the Swift fixture
+ * validator (`bun run validate:swift-fixtures`) but skipped by the TS
+ * exhaustiveness check and per-example assertions below.
  */
 
 import { describe, expect, it } from 'bun:test';
@@ -42,9 +47,15 @@ function loadFixture(filename: string): FixtureFile {
 }
 
 // eslint-disable-next-line n/no-sync -- test-time fixture loading
-const FIXTURE_FILES = readdirSync(FIXTURES_DIR)
+const ALL_FIXTURE_FILES = readdirSync(FIXTURES_DIR)
     .filter(f => f.endsWith('.json'))
     .toSorted((a, b) => a.localeCompare(b));
+
+/**
+ * Lifecycle fixtures (tool name prefixed `_`) contain non-tool-request
+ * envelopes. They are validated by the Swift fixture validator only.
+ */
+const FIXTURE_FILES = ALL_FIXTURE_FILES.filter(f => !f.startsWith('_'));
 
 describe('fixture corpus', () => {
     it('includes a fixture file for every tool', () => {

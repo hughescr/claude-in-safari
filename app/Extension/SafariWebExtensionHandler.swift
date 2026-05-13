@@ -12,20 +12,19 @@ import os.log
 // `port.postMessage` calls) eventually drop down to a `beginRequest`
 // invocation per JS → native message.
 //
-// We code defensively for both lifecycles by keeping the mailbox
-// connection lazy: the first request to arrive opens the socket; later
-// requests reuse it; if the socket is dropped (e.g. the .app quits)
-// we surface a `browser_unavailable` envelope to the JS side and let
-// the JS-side reconnect logic (`ReconnectingBridge`) try again on the
-// next message.
+// Phase 3 multi-client routing: each `tool_response` envelope carries a
+// `mcpUuid` field identifying which MCP server process sent the original
+// request. `beginRequest` constructs a fresh `MailboxClient` targeting
+// `<App Group>/mailboxes/<mcpUuid>.sock` and sends the envelope there.
+// No eager connection is held — each invocation is a single connect → send
+// → disconnect cycle.
 //
 // ## What we do NOT do
 //
 // - Launch the .app. The .appex sandbox doesn't allow it. The MCP
 //   client running the .app in stdio mode is responsible for staying
-//   alive; if it isn't there we tell the JS side and let it retry.
-// - Persist any state across handler instances except via the mailbox
-//   itself. macOS owns the lifecycle.
+//   alive; if it isn't there we log at error level and drop the message.
+// - Persist any state across handler instances. macOS owns the lifecycle.
 
 final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
@@ -33,25 +32,6 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         subsystem: "com.rungie.claude-in-safari.Extension",
         category: "SafariWebExtensionHandler"
     )
-
-    /// The mailbox client. Lazily connected on first request; may be
-    /// `nil` if the App Group container is unreachable (entitlement bug)
-    /// or `disconnected` if the .app has gone away.
-    private var client: MailboxClient?
-
-    override init() {
-        super.init()
-        // Try to build the client eagerly so we surface entitlement
-        // problems in a log line before the first request arrives.
-        do {
-            self.client = try MailboxClient(appGroupId: AppConstants.appGroupId)
-        } catch {
-            logger.error(
-                "Failed to construct MailboxClient: \(String(describing: error), privacy: .public)"
-            )
-            self.client = nil
-        }
-    }
 
     // MARK: - NSExtensionRequestHandling
 
@@ -113,16 +93,33 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         envelopeId: String,
         context: NSExtensionContext
     ) {
-        // Extract mcpUuid from the envelope for use in ack/error responses.
-        // The .appex echoes it back so the JS side can correlate acks.
+        // Extract mcpUuid from the envelope for use in routing and ack responses.
+        // Phase 3: tool_response and hello envelopes carry mcpUuid to identify
+        // which MCP server's socket to route the message to.
         let mcpUuid: String
         switch envelope {
         case .toolRequest(let r):  mcpUuid = r.mcpUuid
         case .toolResponse(let r): mcpUuid = r.mcpUuid
-        case .hello, .heartbeat:   mcpUuid = "000000000000"
+        case .hello(let h):        mcpUuid = h.mcpUuid ?? "000000000000"
+        case .heartbeat:           mcpUuid = "000000000000"
         }
 
-        guard let client = client else {
+        // Build a per-request MailboxClient targeting <mcpUuid>.sock.
+        // For hello/heartbeat without a valid mcpUuid we fall back to the
+        // legacy single-client path; for tool_response the mcpUuid is
+        // always set by the JS dispatcher (Phase 2 guaranteed field).
+        let client: MailboxClient
+        do {
+            if mcpUuid == "000000000000" {
+                // Undirected lifecycle envelope — use legacy socket path.
+                client = try MailboxClient(appGroupId: AppConstants.appGroupId)
+            } else {
+                client = try MailboxClient(appGroupId: AppConstants.appGroupId, mcpUUID: mcpUuid)
+            }
+        } catch {
+            logger.error(
+                "Failed to construct MailboxClient for mcpUuid=\(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)"
+            )
             complete(
                 context: context,
                 response: makeProtocolErrorResponse(
@@ -135,13 +132,23 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             return
         }
 
-        // Lazily (re)connect if needed.
-        if !client.isConnected {
-            do {
-                try client.connect()
-            } catch {
-                logger.info(
-                    "Mailbox not reachable: \(String(describing: error), privacy: .public)"
+        // Connect to the target socket.
+        do {
+            try client.connect()
+        } catch let err as MailboxClientError {
+            switch err {
+            case .connectFailed(let e) where e == ECONNREFUSED || e == ENOENT:
+                // The MCP server process is gone. Log and drop — no JS-visible
+                // error because the server won't be waiting for a response.
+                logger.error(
+                    "Mailbox not reachable for mcpUuid=\(mcpUuid, privacy: .public) (peer gone): \(err, privacy: .public)"
+                )
+                // Acknowledge the JS side anyway so the port promise resolves.
+                complete(context: context, response: makeAck(id: envelopeId, mcpUuid: mcpUuid))
+                return
+            default:
+                logger.error(
+                    "Mailbox connect failed for mcpUuid=\(mcpUuid, privacy: .public): \(String(describing: err), privacy: .public)"
                 )
                 complete(
                     context: context,
@@ -154,6 +161,20 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 )
                 return
             }
+        } catch {
+            logger.error(
+                "Mailbox connect failed for mcpUuid=\(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)"
+            )
+            complete(
+                context: context,
+                response: makeProtocolErrorResponse(
+                    id: envelopeId,
+                    mcpUuid: mcpUuid,
+                    code: .browserUnavailable,
+                    message: "ClaudeSafariConnector.app is not running. Start the app or the MCP server, then try again."
+                )
+            )
+            return
         }
 
         // Forward the envelope to the host mailbox and acknowledge.
@@ -176,7 +197,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             try client.send(envelope)
         } catch {
             logger.error(
-                "Mailbox send failed: \(String(describing: error), privacy: .public)"
+                "Mailbox send failed for mcpUuid=\(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)"
             )
             complete(
                 context: context,

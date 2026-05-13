@@ -15576,7 +15576,8 @@
     id: zodId,
     kind: exports_external.literal("hello"),
     extensionVersion: exports_external.string().min(1),
-    userAgent: exports_external.string().min(1)
+    userAgent: exports_external.string().min(1),
+    mcpUuid: zodMcpUuid.optional()
   });
   var zodHeartbeat = exports_external.object({
     v: zodVersion,
@@ -19042,6 +19043,7 @@
     const registry2 = options.registry ?? defaultRegistry;
     switch (env.kind) {
       case "tool_request": {
+        maybeGreet(env, options);
         await handleToolRequest(env, send, registry2);
         return;
       }
@@ -19056,6 +19058,23 @@
         assertNever(env);
       }
     }
+  }
+  function maybeGreet(req, options) {
+    const { sendHello, greetedSet } = options;
+    if (sendHello === undefined || greetedSet === undefined)
+      return;
+    if (greetedSet.has(req.mcpUuid))
+      return;
+    const hello = {
+      v: PROTOCOL_VERSION,
+      id: newId(),
+      kind: "hello",
+      extensionVersion: options.extensionVersion ?? "0.0.0",
+      userAgent: options.userAgent ?? "unknown",
+      mcpUuid: req.mcpUuid
+    };
+    sendHello(hello);
+    greetedSet.add(req.mcpUuid);
   }
   async function handleToolRequest(req, send, registry2) {
     const ctx = {
@@ -19572,13 +19591,54 @@
     attachShimListener(buffers, onMessage);
   }
   var alarmsCandidate = globalThis.browser?.alarms ?? globalThis.chrome?.alarms;
+  var STORAGE_KEY_GREETED_SET = "csc:greeted:v1";
+  var storageSessionHost = globalThis;
+  var storageSession = storageSessionHost.browser?.storage?.session ?? storageSessionHost.chrome?.storage?.session;
+  var greetedSet = (() => {
+    const mem = new Set;
+    if (storageSession !== undefined) {
+      storageSession.get(STORAGE_KEY_GREETED_SET).then((result) => {
+        const raw = result[STORAGE_KEY_GREETED_SET];
+        if (Array.isArray(raw)) {
+          for (const uuid3 of raw) {
+            if (typeof uuid3 === "string")
+              mem.add(uuid3);
+          }
+        }
+      }).catch(() => {});
+    }
+    return {
+      has(mcpUuid) {
+        return mem.has(mcpUuid);
+      },
+      add(mcpUuid) {
+        mem.add(mcpUuid);
+        if (storageSession !== undefined) {
+          storageSession.set({
+            [STORAGE_KEY_GREETED_SET]: [...mem]
+          }).catch(() => {});
+        }
+      }
+    };
+  })();
+  var bridgeGlobals = globalThis;
+  var bgExtensionVersion = bridgeGlobals.chrome?.runtime?.getManifest?.()?.version ?? "0.0.0";
+  var bgUserAgent = bridgeGlobals.navigator?.userAgent ?? "unknown";
   var bridge = setupBridge({
     onLongBackoffNeeded: alarmsCandidate === undefined ? undefined : makeRecoverAlarmTrigger(alarmsCandidate)
   });
   bridge.onMessage((env) => {
     dispatch(env, (response) => {
       bridge.postMessage(response);
-    }, registry2 === undefined ? {} : { registry: registry2 });
+    }, {
+      ...registry2 === undefined ? {} : { registry: registry2 },
+      sendHello: (hello) => {
+        bridge.postMessage(hello);
+      },
+      greetedSet,
+      extensionVersion: bgExtensionVersion,
+      userAgent: bgUserAgent
+    });
   });
   bridge.onStatus((status) => {
     if (status === "disconnected" || status === "error") {

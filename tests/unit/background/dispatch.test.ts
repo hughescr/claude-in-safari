@@ -8,6 +8,7 @@ import {
     buildDefaultRegistry,
     defaultRegistry,
     dispatch,
+    type GreetedSet,
     type ToolHandler,
     type ToolRegistry
 } from '@/extension/background/dispatch';
@@ -188,5 +189,142 @@ describe('dispatch', () => {
         const sink = captureSink();
         await dispatch(resp, sink.send);
         expect(sink.responses).toHaveLength(0);
+    });
+});
+
+// ─── Directed-hello tests ─────────────────────────────────────────────────────
+
+function makeGreetedSet(): GreetedSet {
+    const mem = new Set<string>();
+    return {
+        has(id: string) { return mem.has(id); },
+        add(id: string) { mem.add(id); },
+    };
+}
+
+function makeHelloSink(): { hellos: Hello[], send: (h: Hello) => void } {
+    const hellos: Hello[] = [];
+    return {
+        hellos,
+        send: (h: Hello): void => { hellos.push(h); },
+    };
+}
+
+describe('dispatch — directed hello', () => {
+    it('sends a directed hello on first tool_request for a new mcpUuid', async () => {
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: () => Promise.resolve({ ok: true }),
+        };
+        const greetedSet = makeGreetedSet();
+        const helloSink = makeHelloSink();
+        const responseSink = captureSink();
+
+        await dispatch(makeRequest('navigate'), responseSink.send, {
+            registry,
+            sendHello:        helloSink.send,
+            greetedSet,
+            extensionVersion: '1.2.3',
+            userAgent:        'TestAgent',
+        });
+
+        expect(helloSink.hellos).toHaveLength(1);
+        expect(helloSink.hellos[0]?.kind).toBe('hello');
+        expect(helloSink.hellos[0]?.mcpUuid).toBe(baseMcpUuid);
+        expect(helloSink.hellos[0]?.extensionVersion).toBe('1.2.3');
+        expect(helloSink.hellos[0]?.userAgent).toBe('TestAgent');
+        expect(helloSink.hellos[0]?.v).toBe(PROTOCOL_VERSION);
+        // Should also still produce the tool response.
+        expect(responseSink.responses).toHaveLength(1);
+    });
+
+    it('does NOT send a directed hello on subsequent requests for the same mcpUuid', async () => {
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: () => Promise.resolve({ ok: true }),
+        };
+        const greetedSet = makeGreetedSet();
+        const helloSink = makeHelloSink();
+        const responseSink = captureSink();
+
+        const opts = {
+            registry,
+            sendHello:        helloSink.send,
+            greetedSet,
+            extensionVersion: '1.0.0',
+            userAgent:        'UA',
+        };
+
+        // First request — should greet.
+        await dispatch(makeRequest('navigate'), responseSink.send, opts);
+        expect(helloSink.hellos).toHaveLength(1);
+
+        // Second request with the same UUID — no additional hello.
+        await dispatch(makeRequest('navigate'), responseSink.send, opts);
+        expect(helloSink.hellos).toHaveLength(1);
+
+        expect(responseSink.responses).toHaveLength(2);
+    });
+
+    it('sends a directed hello for each distinct mcpUuid', async () => {
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: () => Promise.resolve({ ok: true }),
+        };
+        const greetedSet = makeGreetedSet();
+        const helloSink = makeHelloSink();
+        const responseSink = captureSink();
+
+        const uuidA = 'A1B2C3D4E5F6';
+        const uuidB = 'B1C2D3E4F5G6';  // Note: G is valid Crockford
+
+        const reqA: ToolRequest = { ...makeRequest('navigate'), mcpUuid: uuidA };
+        const reqB: ToolRequest = { ...makeRequest('navigate'), mcpUuid: uuidB };
+
+        await dispatch(reqA, responseSink.send, {
+            registry, sendHello: helloSink.send, greetedSet,
+        });
+        await dispatch(reqB, responseSink.send, {
+            registry, sendHello: helloSink.send, greetedSet,
+        });
+
+        expect(helloSink.hellos).toHaveLength(2);
+        expect(helloSink.hellos[0]?.mcpUuid).toBe(uuidA);
+        expect(helloSink.hellos[1]?.mcpUuid).toBe(uuidB);
+    });
+
+    it('does not send hello when sendHello is not provided', async () => {
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: () => Promise.resolve({ ok: true }),
+        };
+        const greetedSet = makeGreetedSet();
+        const responseSink = captureSink();
+
+        // No sendHello in options.
+        await dispatch(makeRequest('navigate'), responseSink.send, {
+            registry,
+            greetedSet,
+        });
+
+        // Should not throw, just process normally.
+        expect(responseSink.responses).toHaveLength(1);
+    });
+
+    it('marks mcpUuid in greetedSet after first request', async () => {
+        const registry: ToolRegistry = {
+            ...defaultRegistry,
+            navigate: () => Promise.resolve({ ok: true }),
+        };
+        const greetedSet = makeGreetedSet();
+        const helloSink = makeHelloSink();
+
+        expect(greetedSet.has(baseMcpUuid)).toBe(false);
+
+        await dispatch(makeRequest('navigate'), captureSink().send, {
+            registry, sendHello: helloSink.send, greetedSet,
+        });
+
+        expect(greetedSet.has(baseMcpUuid)).toBe(true);
     });
 });

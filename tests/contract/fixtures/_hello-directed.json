@@ -1,0 +1,28 @@
+{
+  "tool": "_hello_directed",
+  "examples": [
+    {
+      "name": "directed-hello-with-uuid",
+      "request": null,
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000099",
+        "kind": "hello",
+        "extensionVersion": "1.0.0",
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "undirected-hello-no-uuid",
+      "request": null,
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000098",
+        "kind": "hello",
+        "extensionVersion": "1.0.0",
+        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"
+      }
+    }
+  ]
+}

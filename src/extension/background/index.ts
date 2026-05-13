@@ -41,11 +41,19 @@ import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
 import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
-import { buildProductionRegistry, dispatch, type ProductionBrowserApi } from './dispatch';
+import { buildProductionRegistry, dispatch, type GreetedSet, type ProductionBrowserApi } from './dispatch';
 import { hydrateBackgroundState } from './hydrate';
 import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
 import { installRefMapAlarms, type RefMapAlarmsLike } from './refmap-alarms';
 import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
+
+// ─────────────────────────── storage.session type ────────────────────────────
+
+/** Minimal slice of `chrome.storage.session` that the greeted-set uses. */
+interface StorageSessionLike {
+    get(keys: string | string[]): Promise<Record<string, unknown>>
+    set(items: Record<string, unknown>): Promise<void>
+}
 
 // ─────────────────────────── browser API resolution ──────────────────────────
 
@@ -224,6 +232,73 @@ const alarmsCandidate = (globalThis as {
     chrome?:  { alarms?: AlarmsLike }
 }).browser?.alarms ?? (globalThis as { chrome?: { alarms?: AlarmsLike } }).chrome?.alarms;
 
+// ─────────────────────────── greeted-set (directed hello) ────────────────────
+//
+// Tracks which MCP server UUIDs have already received a directed hello from
+// this bg-page instance. Backed by chrome.storage.session so the set survives
+// bg-page idle-unload cycles within a Safari session (session storage resets
+// on Safari restart, which is the correct lifecycle — any new MCP server
+// processes started after a Safari restart will have fresh UUIDs anyway).
+
+const STORAGE_KEY_GREETED_SET = 'csc:greeted:v1';
+
+const storageSessionHost = globalThis as {
+    browser?: { storage?: { session?: StorageSessionLike } }
+    chrome?:  { storage?: { session?: StorageSessionLike } }
+};
+const storageSession = storageSessionHost.browser?.storage?.session
+    ?? storageSessionHost.chrome?.storage?.session;
+
+/**
+ * In-memory greeted-set. Hydrated from `chrome.storage.session` at startup
+ * (fire-and-forget) and written back on every `add()`. Starts empty; directed
+ * hellos are re-sent once after each bg-page reload until hydration completes,
+ * which is idempotent (the host just flips `isBgPageReady` again).
+ */
+const greetedSet: GreetedSet = ((): GreetedSet => {
+    const mem = new Set<string>();
+
+    // Hydrate from session storage. Fire-and-forget; first tool requests
+    // may arrive before hydration completes — those will get a (redundant
+    // but harmless) directed hello, which the host handles idempotently.
+    if(storageSession !== undefined) {
+        void storageSession.get(STORAGE_KEY_GREETED_SET).then((result) => {
+            const raw = result[STORAGE_KEY_GREETED_SET];
+            if(Array.isArray(raw)) {
+                for(const uuid of raw) {
+                    if(typeof uuid === 'string') mem.add(uuid);
+                }
+            }
+        }).catch(() => {
+            // Session storage unavailable or data corrupt — start fresh.
+        });
+    }
+
+    return {
+        has(mcpUuid: string): boolean {
+            return mem.has(mcpUuid);
+        },
+        add(mcpUuid: string): void {
+            mem.add(mcpUuid);
+            // Persist asynchronously. Fire-and-forget — a failed write only
+            // means a redundant directed hello on the next bg-page reload.
+            if(storageSession !== undefined) {
+                void storageSession.set({
+                    [STORAGE_KEY_GREETED_SET]: [...mem],
+                }).catch(() => {/* best-effort */});
+            }
+        },
+    };
+})();
+
+// Extension version and userAgent for directed hello payloads.
+const bridgeGlobals = globalThis as {
+    chrome?: { runtime?: { getManifest?: () => { version?: string } } }
+    navigator?: { userAgent?: string }
+};
+const bgExtensionVersion = bridgeGlobals.chrome?.runtime?.getManifest?.()?.version ?? '0.0.0';
+const bgUserAgent = bridgeGlobals.navigator?.userAgent ?? 'unknown';
+
 const bridge = setupBridge({
     onLongBackoffNeeded: alarmsCandidate === undefined
         ? undefined
@@ -233,7 +308,13 @@ const bridge = setupBridge({
 bridge.onMessage((env) => {
     void dispatch(env, (response) => {
         bridge.postMessage(response);
-    }, registry === undefined ? {} : { registry });
+    }, {
+        ...(registry === undefined ? {} : { registry }),
+        sendHello:        (hello) => { bridge.postMessage(hello); },
+        greetedSet,
+        extensionVersion: bgExtensionVersion,
+        userAgent:        bgUserAgent,
+    });
 });
 
 bridge.onStatus((status: BridgeStatus) => {

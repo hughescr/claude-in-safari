@@ -6,8 +6,10 @@ import os.log
 ///
 /// Owns a Unix domain socket inside the App Group container. The .app
 /// (this side) `bind`/`listen`s; the .appex's `MailboxClient` (P10) connects.
-/// At most one client at a time — which matches our model: there is exactly
-/// one Safari running (and one extension instance).
+/// At most one client at a time per mailbox — which is the correct model:
+/// the .appex opens one transient connection per dispatchMessage response.
+/// Multiple MCP server processes each own their own `IPCMailbox` instance,
+/// bound at distinct per-UUID paths under `<App Group>/mailboxes/`.
 ///
 /// Threading model:
 ///  - All socket I/O runs on a dedicated `DispatchQueue` (`ipcQueue`).
@@ -72,6 +74,12 @@ final class IPCMailbox: @unchecked Sendable {
     private var hasEverBeenConnected: Bool = false
 
     private let socketURL: URL
+
+    /// The file-system path of the socket this mailbox owns.
+    /// Exposed so `App.swift` can register the path with the atexit/signal
+    /// cleanup handler after `start()` succeeds.
+    var socketPath: String { socketURL.path }
+
     private let ipcQueue = DispatchQueue(label: "com.rungie.claude-in-safari.ipc")
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "IPCMailbox")
@@ -138,8 +146,30 @@ final class IPCMailbox: @unchecked Sendable {
 
     // MARK: - Init / start
 
+    /// Initialize a mailbox targeting a specific socket URL.
+    /// The lock file will be at `<socketURL.path>.lock`.
+    ///
+    /// This is the primary test seam — production code uses
+    /// `init(appGroupId:mcpUUID:)`.
     init(socketURL: URL) {
         self.socketURL = socketURL
+    }
+
+    /// Initialize a mailbox for a specific MCP server instance.
+    ///
+    /// Resolves the socket path via `MailboxLocation.socketURL(appGroupId:mcpUUID:)`.
+    /// Throws `POSIXError(.EINVAL)` if `mcpUUID` doesn't match the expected
+    /// Crockford base-32 format, or `POSIXError(.ENOENT)` if the App Group
+    /// container is unavailable.
+    convenience init(appGroupId: String, mcpUUID: String) throws {
+        guard let url = MailboxLocation.socketURL(appGroupId: appGroupId, mcpUUID: mcpUUID) else {
+            // Could be a bad UUID or an unavailable App Group container.
+            if MailboxLocation.mailboxesDir(appGroupId: appGroupId) == nil {
+                throw POSIXError(.ENOENT)
+            }
+            throw POSIXError(.EINVAL)
+        }
+        self.init(socketURL: url)
     }
 
     /// Start listening. Idempotent: a second call after `stop()` re-binds.

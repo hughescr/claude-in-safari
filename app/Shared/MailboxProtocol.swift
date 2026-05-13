@@ -290,6 +290,27 @@ public struct Hello: Codable, Sendable, Equatable {
     public let kind: String  // always "hello"
     public let extensionVersion: String
     public let userAgent: String
+    /// Optional on the wire. Set to the destination MCP server's UUID when the
+    /// .appex sends a "directed hello" on first contact with a new MCP server
+    /// instance. `nil` when omitted (legacy hellos from pre-Phase-3 builds).
+    public let mcpUuid: String?
+
+    /// Memberwise init. `mcpUuid` defaults to `nil` (undirected / legacy).
+    public init(
+        v: Int,
+        id: String,
+        kind: String,
+        extensionVersion: String,
+        userAgent: String,
+        mcpUuid: String? = nil
+    ) {
+        self.v = v
+        self.id = id
+        self.kind = kind
+        self.extensionVersion = extensionVersion
+        self.userAgent = userAgent
+        self.mcpUuid = mcpUuid
+    }
 }
 
 public struct Heartbeat: Codable, Sendable, Equatable {
@@ -474,13 +495,22 @@ public enum MailboxFraming {
 // MARK: - App-Group socket path
 
 public enum MailboxLocation {
-    /// Socket file name inside the App Group container.
+    /// Socket file name inside the App Group container (legacy single-client path).
     public static let socketFileName = "mailbox.sock"
 
-    /// Resolve the absolute path to the IPC socket inside the App Group
-    /// container. Returns `nil` if the container isn't reachable (which on
-    /// macOS means the entitlement is missing or the OS hasn't provisioned
-    /// the group yet).
+    /// Subdirectory name inside the App Group container that holds all
+    /// per-MCP-server socket files. Created by the MCP server on startup.
+    public static let mailboxesSubdir = "mailboxes"
+
+    /// Crockford base-32 regex used to validate MCP UUIDs.
+    /// Matches `McpInstanceId.generate()` output: 12 chars from `0-9A-HJKMNPQRSTVWXYZ`.
+    private static let mcpUuidRegex = try! NSRegularExpression(
+        pattern: #"^[0-9A-HJKMNPQRSTVWXYZ]{12}$"#
+    )
+
+    /// Resolve the legacy single-client socket URL at `<App Group>/mailbox.sock`.
+    /// Used only for one-shot cleanup of the legacy path on MCP server startup.
+    /// Returns `nil` if the App Group container is unreachable.
     public static func socketURL(appGroupId: String) -> URL? {
         guard let containerURL = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
@@ -488,5 +518,36 @@ public enum MailboxLocation {
             return nil
         }
         return containerURL.appendingPathComponent(socketFileName)
+    }
+
+    /// Resolve the directory that holds all per-MCP socket files:
+    /// `<App Group>/mailboxes/`. Returns `nil` if the App Group container
+    /// is unreachable.
+    public static func mailboxesDir(appGroupId: String) -> URL? {
+        guard let containerURL = FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
+        else {
+            return nil
+        }
+        return containerURL.appendingPathComponent(mailboxesSubdir, isDirectory: true)
+    }
+
+    /// Resolve the per-MCP-server socket path:
+    /// `<App Group>/mailboxes/<mcpUUID>.sock`.
+    ///
+    /// Returns `nil` if:
+    ///   - the App Group container is unreachable, or
+    ///   - `mcpUUID` does not match the Crockford base-32 pattern
+    ///     `^[0-9A-HJKMNPQRSTVWXYZ]{12}$`.
+    public static func socketURL(appGroupId: String, mcpUUID: String) -> URL? {
+        // Validate UUID format before using it in a file path.
+        let range = NSRange(mcpUUID.startIndex..., in: mcpUUID)
+        guard mcpUuidRegex.firstMatch(in: mcpUUID, range: range) != nil else {
+            return nil
+        }
+        guard let dir = mailboxesDir(appGroupId: appGroupId) else {
+            return nil
+        }
+        return dir.appendingPathComponent("\(mcpUUID).sock")
     }
 }

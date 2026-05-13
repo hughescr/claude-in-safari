@@ -165,6 +165,8 @@ struct Hello: Codable, Equatable {
     let kind: String
     let extensionVersion: String
     let userAgent: String
+    /// Optional directed-hello field (Phase 3). Absent on legacy hellos.
+    let mcpUuid: String?
 }
 
 struct Heartbeat: Codable, Equatable {
@@ -255,7 +257,8 @@ enum Envelope: Codable, Equatable {
 
 struct FixtureExample: Decodable {
     let name: String
-    let request: JSONValue
+    /// `null` (JSON null) for lifecycle-envelope-only fixtures (e.g. `_hello-directed`).
+    let request: JSONValue?
     let responseOk: JSONValue?
     let responseErr: JSONValue?
 }
@@ -286,8 +289,38 @@ func validate(file: String) throws -> Int {
     let fixture = try decoder.decode(FixtureFile.self, from: data)
     var checked = 0
     for example in fixture.examples {
-        // Decode request
-        let reqEnv = try decodeEnvelope(from: example.request)
+        // Lifecycle-envelope-only fixtures (e.g. _hello-directed) have a null
+        // request. Validate only the response envelope in that case.
+        if case .none = example.request {
+            // No request to validate; decode whatever response is present.
+            let respValue: JSONValue
+            if let r = example.responseOk { respValue = r }
+            else if let r = example.responseErr { respValue = r }
+            else { continue }
+            let respEnv = try decodeEnvelope(from: respValue)
+            _ = try roundTrip(respEnv)
+            checked += 1
+            continue
+        }
+        if case .some(let requestValue) = example.request {
+            if case .null = requestValue {
+                // JSON null — same treatment as absent.
+                let respValue: JSONValue
+                if let r = example.responseOk { respValue = r }
+                else if let r = example.responseErr { respValue = r }
+                else { continue }
+                let respEnv = try decodeEnvelope(from: respValue)
+                _ = try roundTrip(respEnv)
+                checked += 1
+                continue
+            }
+        }
+
+        // Standard tool_request fixture.
+        let reqValue: JSONValue
+        if case .some(let rv) = example.request { reqValue = rv }
+        else { continue }
+        let reqEnv = try decodeEnvelope(from: reqValue)
         guard case .toolRequest(let req) = reqEnv else {
             throw NSError(
                 domain: "validate-fixtures",

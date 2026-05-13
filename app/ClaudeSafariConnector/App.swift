@@ -85,30 +85,90 @@ struct ClaudeSafariConnectorApp {
             exit(1)
         }
 
-        // Resolve the App-Group socket path. If unavailable we still start
-        // the MCP server (so `tools/list` works) but every `tools/call`
-        // will fail with `browser_unavailable` — which is the right
-        // behavior for a misconfigured group (e.g. a dev build without
-        // proper signing). Fall back to a TMPDIR socket path that nothing
-        // else will connect to; the existing `mailbox.start()` failure
-        // path is already non-fatal.
-        let socketURL: URL
-        if let resolved = MailboxLocation.socketURL(appGroupId: AppConstants.appGroupId) {
-            socketURL = resolved
+        // ── Step 1: Ensure <App Group>/mailboxes/ exists ──────────────────────
+        let mailboxesDir: URL?
+        if let dir = MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: dir,
+                    withIntermediateDirectories: true,
+                    attributes: nil
+                )
+                mailboxesDir = dir
+            } catch {
+                logger.error(
+                    "Failed to create mailboxes dir at \(dir.path, privacy: .public): \(String(describing: error), privacy: .public)"
+                )
+                mailboxesDir = nil
+            }
         } else {
             FileHandle.standardError.write(
                 Data("Warning: App Group container unavailable; mailbox will be inert (tools/call will return browser_unavailable)\n".utf8)
             )
-            socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("claude-safari-connector-\(UUID().uuidString).sock")
+            mailboxesDir = nil
         }
-        let mailbox = IPCMailbox(socketURL: socketURL)
+
+        // ── Step 2: One-shot legacy cleanup of mailbox.sock ──────────────────
+        if let legacyURL = MailboxLocation.socketURL(appGroupId: AppConstants.appGroupId) {
+            let legacyPath = legacyURL.path
+            let legacyLockPath = legacyPath + ".lock"
+            if FileManager.default.fileExists(atPath: legacyPath) {
+                do {
+                    try FileManager.default.removeItem(atPath: legacyPath)
+                    logger.info("Removed legacy mailbox socket at \(legacyPath, privacy: .public)")
+                } catch {
+                    logger.warning(
+                        "Could not remove legacy socket at \(legacyPath, privacy: .public): \(String(describing: error), privacy: .public)"
+                    )
+                }
+            }
+            if FileManager.default.fileExists(atPath: legacyLockPath) {
+                do {
+                    try FileManager.default.removeItem(atPath: legacyLockPath)
+                    logger.info("Removed legacy mailbox lock at \(legacyLockPath, privacy: .public)")
+                } catch {
+                    logger.warning(
+                        "Could not remove legacy lock at \(legacyLockPath, privacy: .public): \(String(describing: error), privacy: .public)"
+                    )
+                }
+            }
+        }
+
+        // ── Step 3: Reaper — unlink stale sockets from dead peers ────────────
+        if let dir = mailboxesDir {
+            reaperSweep(mailboxesDir: dir, logger: logger)
+        }
+
+        // ── Step 4: Generate per-process MCP UUID ────────────────────────────
+        let mcpUuid = McpInstanceId.generate()
+        logger.info("MCP instance UUID: \(mcpUuid, privacy: .public)")
+
+        // ── Step 5: Construct IPCMailbox at <mailboxes>/<mcpUuid>.sock ────────
+        let mailbox: IPCMailbox
+        if let dir = mailboxesDir {
+            let socketURL = dir.appendingPathComponent("\(mcpUuid).sock")
+            mailbox = IPCMailbox(socketURL: socketURL)
+        } else {
+            // App Group unavailable — use an inert temp path.
+            let socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("claude-safari-connector-\(mcpUuid).sock")
+            mailbox = IPCMailbox(socketURL: socketURL)
+        }
         do {
             try mailbox.start()
         } catch {
             logger.error("Mailbox failed to start: \(String(describing: error), privacy: .public)")
             // Non-fatal: tools/list can still work.
         }
+
+        // ── Step 6: Register atexit / SIGTERM / SIGINT cleanup ───────────────
+        // Best-effort: unlink our socket on graceful exit. SIGKILL bypasses
+        // these; the startup reaper handles stragglers from killed processes.
+        let socketPath = mailbox.socketPath
+        let lockPath = socketPath + ".lock"
+        // Store paths in a C-compatible form for the signal handler.
+        // We use a global pair because C signal handlers can't capture closures.
+        MCPServerCleanup.register(socketPath: socketPath, lockPath: lockPath)
 
         // Wire the native bridges. CGEventBridge synthesizes mouse/keyboard
         // events for the `computer` tool's click / drag / type / key
@@ -124,10 +184,8 @@ struct ClaudeSafariConnectorApp {
         // user at the relevant System Settings pane.
         let inputBridge: InputEventBridge = CGEventBridge()
         let windowBridge: WindowControlBridge = AppleScriptBridge()
-        // Generate the per-process MCP UUID once. Phase 3 will reuse this
-        // same value as a component of the per-server Unix socket path.
-        let mcpUuid = McpInstanceId.generate()
-        logger.info("MCP instance UUID: \(mcpUuid, privacy: .public)")
+
+        // ── Step 7: Construct ToolDispatcher + MCPServer ──────────────────────
         let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
@@ -140,6 +198,101 @@ struct ClaudeSafariConnectorApp {
         server.run()
         // run() returns on stdin EOF.
         mailbox.stop()
+        // Best-effort own-socket cleanup (also handled by atexit).
+        MCPServerCleanup.cleanupNow()
+    }
+
+    // MARK: - Startup reaper
+
+    /// Connect-probe reaper: scans `<mailboxesDir>/*.sock` and unlinks any
+    /// socket whose peer is no longer accepting connections. This is the
+    /// authoritative cleanup path for processes killed with SIGKILL.
+    ///
+    /// - ECONNREFUSED or ENOENT → peer gone; unlink `.sock` and `.sock.lock`.
+    /// - Successful connect → peer alive; close immediately, leave alone.
+    /// - Other errors → log and leave alone (conservative).
+    private static func reaperSweep(mailboxesDir: URL, logger: Logger) {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(
+            at: mailboxesDir,
+            includingPropertiesForKeys: nil
+        ) else { return }
+
+        let sockFiles = contents.filter { $0.pathExtension == "sock" }
+        for sockURL in sockFiles {
+            let path = sockURL.path
+            let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            guard s >= 0 else { continue }
+
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+                close(s); continue
+            }
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: path.utf8.count + 1) { cptr in
+                    _ = strcpy(cptr, path)
+                }
+            }
+
+            // Use a 100ms connect timeout via non-blocking connect + poll.
+            var flags = fcntl(s, F_GETFL, 0)
+            flags |= O_NONBLOCK
+            _ = fcntl(s, F_SETFL, flags)
+
+            let sunLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let result = withUnsafePointer(to: &addr) { ptr -> Int32 in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.connect(s, saPtr, sunLen)
+                }
+            }
+
+            let shouldUnlink: Bool
+            if result == 0 {
+                // Immediate connect — peer is alive. Leave it alone.
+                close(s)
+                shouldUnlink = false
+            } else {
+                let e = errno
+                if e == EINPROGRESS {
+                    // Non-blocking connect in progress — poll 100ms.
+                    var pfd = pollfd(fd: s, events: Int16(POLLOUT), revents: 0)
+                    let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
+                        Darwin.poll(ptr, 1, 100) // 100ms
+                    }
+                    close(s)
+                    if pollResult > 0 {
+                        // Connected (or got an error revent). Check SO_ERROR.
+                        var soError: Int32 = 0
+                        var soErrorLen = socklen_t(MemoryLayout<Int32>.size)
+                        let tmpFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+                        if tmpFd >= 0 {
+                            getsockopt(tmpFd, SOL_SOCKET, SO_ERROR, &soError, &soErrorLen)
+                            Darwin.close(tmpFd)
+                        }
+                        shouldUnlink = soError == ECONNREFUSED
+                    } else {
+                        // Timeout or poll error — conservative: leave alone.
+                        shouldUnlink = false
+                    }
+                } else if e == ECONNREFUSED || e == ENOENT {
+                    close(s)
+                    shouldUnlink = true
+                } else {
+                    close(s)
+                    logger.warning(
+                        "Reaper: unexpected error \(e, privacy: .public) for \(path, privacy: .public); leaving alone"
+                    )
+                    shouldUnlink = false
+                }
+            }
+
+            if shouldUnlink {
+                logger.info("Reaper: unlinking stale socket at \(path, privacy: .public)")
+                try? fm.removeItem(atPath: path)
+                try? fm.removeItem(atPath: path + ".lock")
+            }
+        }
     }
 
     // MARK: - UI mode
