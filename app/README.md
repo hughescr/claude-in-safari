@@ -305,8 +305,7 @@ because the App Group sandbox model demands it.
 | `com.apple.security.app-sandbox` | App Store requirement. |
 | `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
 | `com.apple.security.network.client` | Local mailbox + future telemetry. |
-| `com.apple.security.automation.apple-events` | Drive Safari & System Settings via AppleScript (`AppleScriptBridge`). |
-| `com.apple.security.temporary-exception.apple-events` (Safari + System Preferences) | Whitelist the specific Apple-Events targets we send to. |
+| `com.apple.security.automation.apple-events` | Drive Safari via AppleScript (`AppleScriptBridge`). Sufficient on macOS 10.15+; runtime consent is gated by TCC on first use. |
 | `com.apple.security.files.user-selected.read-write` | Security-scoped bookmark for `~/.claude.json` / `claude_desktop_config.json` (first-launch onboarding). |
 
 ### Extension — `Extension.entitlements`
