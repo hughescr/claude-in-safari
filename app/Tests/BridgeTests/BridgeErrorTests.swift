@@ -28,6 +28,10 @@ final class BridgeErrorTests: XCTestCase {
         XCTAssertEqual(BridgeError.invalidInput("negative size").errorCode, "invalid_params")
     }
 
+    func testSafariNotRunningMapsToBrowserUnavailable() {
+        XCTAssertEqual(BridgeError.safariNotRunning.errorCode, "browser_unavailable")
+    }
+
     func testDescriptionsAreNonEmpty() {
         let cases: [BridgeError] = [
             .accessibilityDenied,
@@ -35,6 +39,7 @@ final class BridgeErrorTests: XCTestCase {
             .appleScriptFailed(message: "boom", code: 42),
             .unsupportedKey("zz"),
             .invalidInput("nope"),
+            .safariNotRunning,
         ]
         for err in cases {
             XCTAssertFalse(err.description.isEmpty, "\(err) has empty description")

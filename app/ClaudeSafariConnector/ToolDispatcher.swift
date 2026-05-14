@@ -768,10 +768,11 @@ final class ToolDispatcher: @unchecked Sendable {
     private func mapBridgeError(_ error: BridgeError) -> DispatchError {
         let code: MailboxErrorCode
         switch error.errorCode {
-        case "permission_denied": code = .permissionDenied
-        case "invalid_params":    code = .invalidParams
-        case "internal_error":    code = .internalError
-        default:                  code = .internalError
+        case "permission_denied":   code = .permissionDenied
+        case "invalid_params":      code = .invalidParams
+        case "internal_error":      code = .internalError
+        case "browser_unavailable": code = .browserUnavailable
+        default:                    code = .internalError
         }
         var data: [String: JSONValue] = [:]
         switch error {

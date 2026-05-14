@@ -40,6 +40,15 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// satisfied (e.g. negative dimensions, empty string where required).
     case invalidInput(String)
 
+    /// Safari is not currently running, but the requested operation
+    /// (CGEvent.postToPid input synthesis or a Safari-WebArea geometry
+    /// query) requires it. Distinct from `accessibilityDenied` (which is
+    /// about a TCC grant) and `appleEventsDenied` (Apple Events / Automation
+    /// grant): this is purely a presence-of-process problem, recoverable by
+    /// launching Safari. Mapped to `browser_unavailable` on the wire so the
+    /// caller can distinguish from a permission denial.
+    case safariNotRunning
+
     /// Wire-level error code consumed by the dispatcher when building a
     /// `ToolResponseErr` envelope.
     public var errorCode: String {
@@ -52,6 +61,8 @@ public enum BridgeError: Error, Equatable, Sendable {
         case .unsupportedKey,
              .invalidInput:
             return "invalid_params"
+        case .safariNotRunning:
+            return "browser_unavailable"
         }
     }
 
@@ -74,6 +85,8 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "Unsupported key: \(name)"
         case .invalidInput(let detail):
             return "Invalid input: \(detail)"
+        case .safariNotRunning:
+            return "Safari is not running. Launch Safari and try again."
         }
     }
 }
