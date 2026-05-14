@@ -29,14 +29,19 @@ public enum SafariUIQueries {
 
     // MARK: - PID resolution
 
-    /// Test seam controlling `safariPid()`. Three states:
+    /// Test seam controlling `safariPid()`. The double-optional encodes
+    /// a three-state semantics that a single optional cannot — we need
+    /// "use the real answer" distinct from "force nil":
     ///
-    /// - `nil` (default): query `NSWorkspace` for real (production behavior).
-    /// - `.some(.some(pid))`: return `pid` unconditionally.
-    /// - `.some(.none)`: simulate "Safari not running" — return nil
-    ///   regardless of the actual workspace state. Needed because some
-    ///   tests need to exercise the safariNotRunning path on a developer
-    ///   machine where Safari is running for other reasons.
+    /// - `.none` (the outer optional is nil; the default): no override
+    ///   set, fall through and query `NSWorkspace` (production path).
+    /// - `.some(.some(pid))`: force the override to `pid`, regardless of
+    ///   whether Safari is actually running.
+    /// - `.some(.none)`: force the override to "Safari not running" —
+    ///   `safariPid()` returns nil even if Safari is currently up. This
+    ///   is the only way a test can exercise the safari-not-running code
+    ///   path on a developer machine where Safari is running for other
+    ///   reasons (e.g. the developer's actual browser session).
     public static var safariPidOverride: pid_t??
 
     /// Returns Safari's PID if it's running, or nil if Safari is not
@@ -152,6 +157,123 @@ public enum SafariUIQueries {
             x: webAreaFrame.origin.x + viewport.x,
             y: webAreaFrame.origin.y + viewport.y
         )
+    }
+
+    // MARK: - Window enumeration
+
+    /// Returns `true` if Safari has at least one AX window. Used by
+    /// the dispatcher's error-classification path to distinguish
+    /// "Safari running with no windows" from "Safari running, has
+    /// windows, but no AXWebArea". Returns false on any AX failure
+    /// — callers should treat that as the more-restrictive answer.
+    public static func safariHasAnyWindow(pid: pid_t) -> Bool {
+        if let override = webAreaFrameOverride {
+            // If a frame is forced, treat that as "has window"; if
+            // forced to nil, treat as "no window". Keeps the
+            // requireWebAreaFrame test logic deterministic without
+            // adding a second override.
+            return override != nil
+        }
+        let app = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRef)
+        guard err == .success, let windows = windowsRef as? [AXUIElement] else { return false }
+        return !windows.isEmpty
+    }
+
+    // MARK: - Window focus (for tab-correct keystroke routing)
+
+    /// Test seam for `setMainSafariWindow(pid:matchingScreenRect:)`. When
+    /// non-nil, the override records the requested rect instead of touching
+    /// AX. `(rect, success)` is stored in `setMainWindowCalls` so tests can
+    /// assert the dispatcher routed keystrokes to the right window without
+    /// needing Safari running.
+    public static var setMainWindowOverride: ((CGRect) -> Bool)?
+    public static var setMainWindowCalls: [CGRect] = []
+
+    /// Set `kAXMainAttribute = true` (and best-effort `kAXFocusedAttribute`)
+    /// on Safari's AX window whose frame best matches `matchingScreenRect`.
+    /// Returns `true` if a matching window was found and the attribute was
+    /// set; `false` otherwise (no match, or AX call failed).
+    ///
+    /// "Best match" is the window whose frame has the largest overlap with
+    /// `matchingScreenRect` (computed from the JS-side `window.screenX/Y`
+    /// of the target tab's window). Falling back to "first window" if no
+    /// frame overlaps is intentionally NOT done — a guess-the-wrong-window
+    /// failure would silently route keystrokes to the wrong tab.
+    ///
+    /// Critically, setting `kAXMainAttribute` makes Safari treat the
+    /// matched window as its KEY window WITHOUT bringing Safari to the
+    /// foreground. This is the documented macOS behavior for AX-driven
+    /// window focus changes within an app: the running app's key-window
+    /// identity is decoupled from the system-wide active-app identity.
+    /// The user's terminal/editor retains foreground focus.
+    @discardableResult
+    public static func setMainSafariWindow(pid: pid_t, matchingScreenRect rect: CGRect) -> Bool {
+        if let override = setMainWindowOverride {
+            setMainWindowCalls.append(rect)
+            return override(rect)
+        }
+
+        let app = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRef)
+        guard err == .success,
+              let windows = windowsRef as? [AXUIElement],
+              !windows.isEmpty else {
+            return false
+        }
+
+        var bestWindow: AXUIElement?
+        var bestOverlap: CGFloat = 0
+        for window in windows {
+            guard let frame = windowFrame(of: window) else { continue }
+            let overlap = frame.intersection(rect)
+            // Reject non-overlapping windows entirely. A window that
+            // doesn't intersect the target rect is, by definition, not
+            // the right window to focus.
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestOverlap {
+                bestOverlap = area
+                bestWindow = window
+            }
+        }
+        guard let target = bestWindow else { return false }
+
+        var trueVal: CFBoolean = kCFBooleanTrue
+        let setErr = withUnsafePointer(to: &trueVal) { ptr -> AXError in
+            AXUIElementSetAttributeValue(target, kAXMainAttribute as CFString, ptr.pointee)
+        }
+        // Best-effort: also set focused. Some AX clients gate keystroke
+        // routing on the focused attribute rather than main. If this
+        // fails we still return true for the main-attribute success.
+        _ = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        return setErr == .success
+    }
+
+    /// Read an AX window's screen-coordinate frame. Returns nil on any
+    /// AX-call failure or attribute mismatch.
+    private static func windowFrame(of window: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        let posErr = AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef)
+        let sizeErr = AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef)
+        guard posErr == .success, sizeErr == .success,
+              let posVal = posRef, let sizeVal = sizeRef else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        // swiftlint:disable force_cast
+        let posValue = posVal as! AXValue
+        let sizeValue = sizeVal as! AXValue
+        // swiftlint:enable force_cast
+        guard AXValueGetValue(posValue, .cgPoint, &origin),
+              AXValueGetValue(sizeValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: origin, size: size)
     }
 
     // MARK: - Internals

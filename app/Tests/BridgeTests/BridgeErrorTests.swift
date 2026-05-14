@@ -32,6 +32,21 @@ final class BridgeErrorTests: XCTestCase {
         XCTAssertEqual(BridgeError.safariNotRunning.errorCode, "browser_unavailable")
     }
 
+    /// `noActiveWindow` and `webAreaNotFound` were split out from the
+    /// catch-all `safariNotRunning` to distinguish "Safari running, no
+    /// windows" and "Safari running, no WebArea" from "Safari not
+    /// running at all" — the user-facing remediation differs and
+    /// callers benefit from distinct wire codes.
+    func testNoActiveWindowMapsToBrowserUnavailable() {
+        XCTAssertEqual(BridgeError.noActiveWindow.errorCode, "browser_unavailable")
+        XCTAssertTrue(BridgeError.noActiveWindow.description.contains("no open windows"))
+    }
+
+    func testWebAreaNotFoundMapsToInvariantViolation() {
+        XCTAssertEqual(BridgeError.webAreaNotFound.errorCode, "invariant_violation")
+        XCTAssertTrue(BridgeError.webAreaNotFound.description.contains("web area"))
+    }
+
     func testDescriptionsAreNonEmpty() {
         let cases: [BridgeError] = [
             .accessibilityDenied,
@@ -40,6 +55,8 @@ final class BridgeErrorTests: XCTestCase {
             .unsupportedKey("zz"),
             .invalidInput("nope"),
             .safariNotRunning,
+            .noActiveWindow,
+            .webAreaNotFound,
         ]
         for err in cases {
             XCTAssertFalse(err.description.isEmpty, "\(err) has empty description")

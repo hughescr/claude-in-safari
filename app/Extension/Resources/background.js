@@ -16372,6 +16372,13 @@
   }
 
   // src/extension/capture/computer.ts
+  function findTabsUpdate(browser) {
+    const t = browser.tabs;
+    if (t && typeof t.update === "function") {
+      return t.update;
+    }
+    return;
+  }
   var ALL_ACTIONS = new Set([
     "screenshot",
     "wait",
@@ -16403,7 +16410,7 @@
       action,
       tabId
     };
-    const { duration: duration3, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk } = raw;
+    const { duration: duration3, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly } = raw;
     if (duration3 !== undefined) {
       if (typeof duration3 !== "number" || !Number.isFinite(duration3) || duration3 < 0) {
         throw new InvalidParamsError("computer: duration must be a non-negative number", { received: duration3 });
@@ -16446,6 +16453,12 @@
         throw new InvalidParamsError("computer: save_to_disk must be a boolean", { received: saveToDisk });
       }
       out.saveToDisk = saveToDisk;
+    }
+    if (resolveOnly !== undefined) {
+      if (typeof resolveOnly !== "boolean") {
+        throw new InvalidParamsError("computer: _resolveOnly must be a boolean", { received: resolveOnly });
+      }
+      out.resolveOnly = resolveOnly;
     }
     return out;
   }
@@ -16496,6 +16509,9 @@
     return async (rawParams, ctx) => {
       const parsed = parseParams(rawParams);
       const mcpUuid = ctx.mcpUuid;
+      if (parsed.resolveOnly === true) {
+        return doResolveOnly(parsed, deps, mcpUuid);
+      }
       switch (parsed.action) {
         case "screenshot": {
           return doScreenshot(parsed, deps.browser);
@@ -16735,6 +16751,113 @@
       out.defaults = result.defaults;
     }
     return out;
+  }
+  async function doResolveOnly(params, deps, mcpUuid) {
+    try {
+      const tabsUpdate = findTabsUpdate(deps.browser);
+      if (tabsUpdate !== undefined) {
+        await tabsUpdate(params.tabId, { active: true });
+      }
+    } catch (err) {
+      if (err instanceof Error && /no tab with id/i.test(err.message)) {
+        throw new TabNotFoundError(`computer.${params.action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+      }
+    }
+    if (typeof params.ref === "string") {
+      const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
+      if (entry === undefined) {
+        throw new InvalidRefError(`computer.${params.action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`, { ref: params.ref, tabId: params.tabId });
+      }
+      const action = params.action;
+      return resolveRefCoordinate(action, entry.selector, params, deps);
+    }
+    let frames;
+    try {
+      frames = await callExecuteScript(deps, params.tabId, viewportRectInjected, []);
+    } catch (err) {
+      if (err instanceof Error && /no tab with id/i.test(err.message)) {
+        throw new TabNotFoundError(`computer.${params.action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+      }
+      throw err;
+    }
+    const result = unwrapFrame(frames, params.action, params.tabId);
+    const out = {
+      action: params.action,
+      tabId: params.tabId,
+      clicked: true
+    };
+    if (result.viewportScreenRect !== undefined) {
+      out.viewportScreenRect = result.viewportScreenRect;
+    }
+    return out;
+  }
+  function viewportRectInjected() {
+    const w = globalThis.window;
+    if (typeof w.screenX !== "number" || typeof w.screenY !== "number") {
+      return { found: true };
+    }
+    const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
+    const chromeWidth = Math.max(0, w.outerWidth - w.innerWidth);
+    return {
+      found: true,
+      viewportScreenRect: {
+        x: w.screenX + Math.floor(chromeWidth / 2),
+        y: w.screenY + chromeHeight,
+        width: w.innerWidth,
+        height: w.innerHeight
+      }
+    };
+  }
+  async function resolveRefCoordinate(action, selector, params, deps) {
+    let frames;
+    try {
+      frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ selector }]);
+    } catch (err) {
+      if (err instanceof Error && /no tab with id/i.test(err.message)) {
+        throw new TabNotFoundError(`computer.${action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+      }
+      throw err;
+    }
+    const result = unwrapFrame(frames, action, params.tabId);
+    if (!result.found || result.x === undefined || result.y === undefined) {
+      throw new InvalidRefError(`computer.${action}: ref "${params.ref ?? ""}" did not resolve to an element on the live page`, { ref: params.ref, tabId: params.tabId, reason: result.reason });
+    }
+    const out = {
+      action,
+      tabId: params.tabId,
+      clicked: true,
+      ref: params.ref,
+      coordinate: [result.x, result.y],
+      visible: result.visible ?? true
+    };
+    if (result.viewportScreenRect !== undefined) {
+      out.viewportScreenRect = result.viewportScreenRect;
+    }
+    return out;
+  }
+  function refCoordinateInjected(args) {
+    const w = globalThis.window;
+    let viewportScreenRect;
+    if (typeof w.screenX === "number" && typeof w.screenY === "number") {
+      const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
+      const chromeWidth = Math.max(0, w.outerWidth - w.innerWidth);
+      viewportScreenRect = {
+        x: w.screenX + Math.floor(chromeWidth / 2),
+        y: w.screenY + chromeHeight,
+        width: w.innerWidth,
+        height: w.innerHeight
+      };
+    }
+    const el = globalThis.document.querySelector(args.selector);
+    if (el === null) {
+      return { found: false, reason: "element-not-found", viewportScreenRect };
+    }
+    el.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
+    const rect = el.getBoundingClientRect();
+    const visible = rect.width > 0 && rect.height > 0;
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    return { found: true, x, y, visible, viewportScreenRect };
   }
   function doRefDrag(_params) {
     return Promise.reject(new InvalidParamsError("computer.left_click_drag: ref-based drag start/end is not yet supported " + "in the JS path; pass both `start_coordinate` and `coordinate` as pixel " + "tuples so the native bridge can synthesize the drag.", { tool: "computer", action: "left_click_drag", requires: "native_bridge" }));

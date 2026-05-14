@@ -29,12 +29,17 @@ final class WireProtocolClarityTests: XCTestCase {
         PermissionsHelper.accessibilityOverride = true
         SafariUIQueries.safariPidOverride = 12345
         SafariUIQueries.webAreaFrameOverride = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        // No-op setMainWindow so the AX call doesn't touch the real
+        // hierarchy. Same rationale as ToolDispatcherTests.
+        SafariUIQueries.setMainWindowOverride = { _ in true }
     }
 
     override func tearDown() {
         PermissionsHelper.accessibilityOverride = nil
         SafariUIQueries.safariPidOverride = nil
         SafariUIQueries.webAreaFrameOverride = nil
+        SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
     }
 
@@ -574,6 +579,14 @@ final class WireProtocolClarityTests: XCTestCase {
     }
 
     /// Build a dispatcher with the supplied bridges.
+    ///
+    /// The native input fast-path now ALWAYS performs a JS
+    /// `_resolveOnly` hop to fetch the target tab's viewport screen
+    /// rect (tab-window affinity fix). For tests that don't supply a
+    /// real Safari, we install a default `dispatchViaSafariOverride`
+    /// that returns the stub frame — otherwise the resolve hop tries
+    /// real IPC and the test times out at ~30s before reaching the
+    /// bridge.
     private func makeDispatcher(
         input: InputEventBridge? = nil,
         window: WindowControlBridge? = nil
@@ -582,12 +595,27 @@ final class WireProtocolClarityTests: XCTestCase {
         let socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("WireProtocolClarityTests-\(UUID().uuidString).sock")
         let mailbox = IPCMailbox(socketURL: socketURL)
-        return ToolDispatcher(
+        let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
             inputBridge: input,
             windowBridge: window
         )
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            let f: CGRect = SafariUIQueries.webAreaFrameOverride.flatMap { $0 }
+                ?? CGRect(x: 0, y: 0, width: 1280, height: 720)
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "viewportScreenRect": .object([
+                    "x":      .double(f.origin.x),
+                    "y":      .double(f.origin.y),
+                    "width":  .double(f.size.width),
+                    "height": .double(f.size.height)
+                ])
+            ])
+        }
+        return dispatcher
     }
 
     /// Accessibility denial via the `computer` tool (left_click) must

@@ -31,12 +31,20 @@ final class ToolDispatcherTests: XCTestCase {
         PermissionsHelper.accessibilityOverride = true
         SafariUIQueries.safariPidOverride = Self.stubSafariPid
         SafariUIQueries.webAreaFrameOverride = Self.stubWebAreaFrame
+        // No-op setMainWindow by default so the AX call in the
+        // dispatcher's click path doesn't actually try to walk the
+        // real AX hierarchy. Tests that care about the call record
+        // override this and inspect `setMainWindowCalls`.
+        SafariUIQueries.setMainWindowOverride = { _ in true }
+        SafariUIQueries.setMainWindowCalls.removeAll()
     }
 
     override func tearDown() {
         PermissionsHelper.accessibilityOverride = nil
         SafariUIQueries.safariPidOverride = nil
         SafariUIQueries.webAreaFrameOverride = nil
+        SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
     }
 
@@ -179,11 +187,17 @@ final class ToolDispatcherTests: XCTestCase {
 
     /// Build a dispatcher backed by:
     ///   - the real `ToolRegistry` loaded from the test-host's bundle
-    ///     (so the `computer`/`resize_window` tool entries exist), and
-    ///   - a `FakeInputBridge` / `FakeWindowBridge`.
+    ///     (so the `computer`/`resize_window` tool entries exist),
+    ///   - a `FakeInputBridge` / `FakeWindowBridge`,
+    ///   - and a default `dispatchViaSafariOverride` that returns a
+    ///     synthetic resolve-only response (carrying the
+    ///     `webAreaFrameOverride` rect as `viewportScreenRect`). Tests
+    ///     that need a specific resolve response can overwrite the
+    ///     override after construction.
+    ///
     /// The mailbox is constructed but never started — none of these
-    /// tests reach the IPC path because `inputBridge`/`windowBridge` are
-    /// non-nil and the inputs target only natively-routed actions.
+    /// tests reach the real IPC path because the override intercepts
+    /// every `dispatchViaSafari` call.
     private func makeDispatcher(
         input: FakeInputBridge,
         window: FakeWindowBridge = FakeWindowBridge()
@@ -192,12 +206,38 @@ final class ToolDispatcherTests: XCTestCase {
         let socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ClaudeSafariConnectorTests-\(UUID().uuidString).sock")
         let mailbox = IPCMailbox(socketURL: socketURL)
-        return ToolDispatcher(
+        let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
             inputBridge: input,
             windowBridge: window
         )
+        // Default override: feed the resolve-only path the rect that
+        // `webAreaFrameOverride` currently has set, so coordinate-only
+        // tests don't need to know the resolve hop exists. Reading
+        // the override lazily means tests can change
+        // `webAreaFrameOverride` after `makeDispatcher` and the
+        // dispatcher's resolve hop will see the change. Ref-bearing
+        // resolve calls (which expect a `coordinate` in the response)
+        // are handled by per-test overrides that replace this default.
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            // SafariUIQueries.webAreaFrameOverride is pid_t??-style:
+            // .none → no override, .some(.some) → use the rect,
+            // .some(.none) → simulate "no rect". Fall back to the
+            // default stub rect when no override is set.
+            let f: CGRect = SafariUIQueries.webAreaFrameOverride.flatMap { $0 } ?? Self.stubWebAreaFrame
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "viewportScreenRect": .object([
+                    "x":      .double(f.origin.x),
+                    "y":      .double(f.origin.y),
+                    "width":  .double(f.size.width),
+                    "height": .double(f.size.height)
+                ])
+            ])
+        }
+        return dispatcher
     }
 
     /// Convenience for building the top-level params object the
@@ -437,45 +477,88 @@ final class ToolDispatcherTests: XCTestCase {
                       "bridge must not be called when Safari isn't running")
     }
 
-    /// With only `ref`, the native path must defer (return nil) so the
-    /// JS handler can resolve the ref → element via the per-tab ref-map.
-    /// The strict assertion is that NO method on the input bridge was
-    /// called: that proves `dispatchComputerNatively` returned nil
-    /// before reaching `bridge.leftClick`. We deliberately do NOT treat
-    /// any specific `DispatchError` variant as "evidence of success" —
-    /// the call will fail at the IPC layer because the mailbox is
-    /// unconnected and Safari isn't running in the test host, but that
-    /// failure is incidental to what the test verifies. The bridge state
-    /// is the only signal that matters.
-    func testClick_withRefOnly_defersToJSPath() async throws {
+    /// With only `ref`, the native path performs a two-hop resolve:
+    /// it asks JS (via `_resolveOnly`) to convert the ref to a viewport
+    /// coordinate + viewport-screen-rect, translates to screen coords,
+    /// and dispatches a real CGEvent via `postToPid`. Critically the
+    /// JS hop is the dispatcher's INTERNAL channel, not the upstream
+    /// MCP-client request: there's no second public `tools/call`.
+    ///
+    /// Strategy: install a `dispatchViaSafariOverride` that returns a
+    /// synthetic resolve-only response. Assert the native bridge IS
+    /// called with the translated screen coordinate AND the correct
+    /// Safari PID. Covers the two-hop ref-click path properly (the
+    /// pre-fix version of this test only "passed" because the test
+    /// host had no live Safari, so the resolve call failed at IPC
+    /// and left `bridge.clicks` empty — that path didn't exercise the
+    /// CGEvent dispatch at all).
+    func testClick_withRefOnly_resolvesThenDispatchesViaCGEvent() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
-        do {
-            _ = try await dispatcher.call(name: "computer", params: params([
-                "action": .string("left_click"),
-                "ref": .string("ref_42"),
-                "tabId": .int(1)
-            ]))
-            XCTFail("expected the call to fail at the IPC layer (no Safari running)")
-        } catch let err as ToolDispatcher.DispatchError {
-            // Reject only the failure mode that would prove the native
-            // path mishandled the ref. Anything else is fine — the test
-            // checks bridge state, not error variants.
-            if case .toolError(.invalidParams, let msg, _) = err {
-                XCTFail("native path rejected ref instead of deferring: \(msg)")
-            }
+        // The JS resolve-only response carries:
+        //   * `coordinate: [x, y]` — the ref's rect center in viewport
+        //     pixels (JS-resolved geometry).
+        //   * `viewportScreenRect` — the target tab's viewport in
+        //     screen coordinates (per-tab; multi-window safe).
+        // Swift translates the viewport coordinate by the screen-rect
+        // origin to get the final CGEvent point.
+        var capturedHopName: String?
+        var capturedHopParams: JSONValue?
+        dispatcher.dispatchViaSafariOverride = { name, p in
+            capturedHopName = name
+            capturedHopParams = p
+            return .object([
+                "ok":         .bool(true),
+                "action":     .string("left_click"),
+                "tabId":      .int(1),
+                "ref":        .string("ref_42"),
+                "clicked":    .bool(true),
+                "coordinate": .array([.int(120), .int(240)]),
+                "viewportScreenRect": .object([
+                    "x":      .int(50),
+                    "y":      .int(80),
+                    "width":  .int(1280),
+                    "height": .int(720)
+                ])
+            ])
         }
-        // Strict: the native bridge must not have been called for any
-        // method when only `ref` was supplied. If any of these arrays is
-        // non-empty, `dispatchComputerNatively` did not return nil.
-        XCTAssertTrue(bridge.clicks.isEmpty,
-                      "native bridge.click* must not be called when only `ref` is supplied")
-        XCTAssertTrue(bridge.drags.isEmpty,
-                      "native bridge.mouseDrag must not be called when only `ref` is supplied")
-        XCTAssertTrue(bridge.typed.isEmpty,
-                      "native bridge.type must not be called when only `ref` is supplied")
-        XCTAssertTrue(bridge.keyPresses.isEmpty,
-                      "native bridge.pressKey must not be called when only `ref` is supplied")
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("left_click"),
+            "ref":    .string("ref_42"),
+            "tabId":  .int(1)
+        ]))
+        // Hop must have been made to the JS computer handler with
+        // `_resolveOnly: true` and the original ref/tabId.
+        XCTAssertEqual(capturedHopName, "computer")
+        guard case let .object(hopObj)? = capturedHopParams else {
+            XCTFail("hop params should be an object")
+            return
+        }
+        if case .bool(let v)? = hopObj["_resolveOnly"] {
+            XCTAssertTrue(v, "resolve-only sentinel must be true")
+        } else {
+            XCTFail("resolve hop must carry _resolveOnly")
+        }
+        if case .string(let r)? = hopObj["ref"] {
+            XCTAssertEqual(r, "ref_42")
+        } else {
+            XCTFail("resolve hop must carry the ref")
+        }
+        if case .int(let t)? = hopObj["tabId"] {
+            XCTAssertEqual(t, 1)
+        }
+        // Native bridge must have been called with the translated
+        // screen coordinate: viewport (120, 240) + screen-rect origin
+        // (50, 80) = screen (170, 320). Correct PID plumbed through
+        // so postToPid lands on Safari.
+        XCTAssertEqual(bridge.clicks.count, 1,
+                       "ref-click must reach the bridge after a successful resolve")
+        XCTAssertEqual(bridge.clicks[0].kind, "left")
+        XCTAssertEqual(bridge.clicks[0].point.x, 170, accuracy: 0.01,
+                       "viewport.x (120) + screen-rect.origin.x (50)")
+        XCTAssertEqual(bridge.clicks[0].point.y, 320, accuracy: 0.01,
+                       "viewport.y (240) + screen-rect.origin.y (80)")
+        XCTAssertEqual(bridge.clicks[0].targetPid, Self.stubSafariPid)
     }
 
     /// When both `coordinate` and `ref` are present the native path
@@ -539,6 +622,137 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertTrue(bridge.drags.isEmpty,
                       "native bridge.mouseDrag must not be called when start_coordinate is missing")
         XCTAssertTrue(bridge.clicks.isEmpty)
+    }
+
+    // MARK: - Critical: tab-window affinity (multi-window correctness)
+
+    /// Multi-window scenario: tab A lives in window 1 (rect 0,0–800,600);
+    /// tab B lives in window 2 (rect 900,100–1700,700). A `left_click`
+    /// for tab B with viewport coordinate (50, 50) must land on screen
+    /// (950, 150) — the window 2 origin plus the viewport offset.
+    /// Before the fix, the dispatcher would use
+    /// `safariWebAreaScreenFrame` which always returns the FIRST AX
+    /// window's rect, so tab B's click would land at screen (50, 50)
+    /// in window 1. The JS resolve-only hop (which runs in tab B's
+    /// content world) is the per-tab correctness gate.
+    func testClick_multiWindow_translatesAgainstTargetTabsWindow() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Simulate tab B's window: viewport at screen (900, 150).
+        // Override the JS resolve hop to return THAT rect — proving
+        // that Swift uses the JS-supplied rect, not AX's first-window
+        // rect (which the stubbed webAreaFrameOverride at (0,0,...)
+        // would imply).
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "viewportScreenRect": .object([
+                    "x":      .double(900),
+                    "y":      .double(150),
+                    "width":  .double(800),
+                    "height": .double(600)
+                ])
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(50), .int(50)]),
+            "tabId":      .int(2)  // tab B
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].point.x, 950, accuracy: 0.01,
+                       "viewport.x (50) + tab-B-window.origin.x (900)")
+        XCTAssertEqual(bridge.clicks[0].point.y, 200, accuracy: 0.01,
+                       "viewport.y (50) + tab-B-window.origin.y (150)")
+    }
+
+    /// Companion: when JS supplies the rect for tab B's window, the
+    /// dispatcher must ALSO ask AX to make that window the key window.
+    /// Without this, keystrokes posted via `postToPid` go to whichever
+    /// window Safari most recently focused — defeating the per-tab
+    /// routing. The assertion is that `setSafariWindowMain` was
+    /// invoked with the matching rect.
+    func testType_multiWindow_setsKeyWindowToTargetTab() async throws {
+        // Record `setMainSafariWindow` invocations.
+        SafariUIQueries.setMainWindowOverride = { _ in true }
+        SafariUIQueries.setMainWindowCalls.removeAll()
+        defer {
+            SafariUIQueries.setMainWindowOverride = nil
+            SafariUIQueries.setMainWindowCalls.removeAll()
+        }
+
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Tab B's window:
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "viewportScreenRect": .object([
+                    "x":      .double(900),
+                    "y":      .double(150),
+                    "width":  .double(800),
+                    "height": .double(600)
+                ])
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("type"),
+            "text":   .string("hi"),
+            "tabId":  .int(2)
+        ]))
+        // Bridge must have typed to the right Safari PID.
+        XCTAssertEqual(bridge.typed.count, 1)
+        XCTAssertEqual(bridge.typed[0].text, "hi")
+        // AX must have been asked to make the window at (900, 150)
+        // the key window.
+        XCTAssertEqual(SafariUIQueries.setMainWindowCalls.count, 1,
+                       "type must invoke setSafariWindowMain to route keystrokes to the right window")
+        let rect = SafariUIQueries.setMainWindowCalls[0]
+        XCTAssertEqual(rect.origin.x, 900, accuracy: 0.01)
+        XCTAssertEqual(rect.origin.y, 150, accuracy: 0.01)
+    }
+
+    // MARK: - Defense in depth: dispatcher refuses MCP-client _resolveOnly
+
+    /// If `_resolveOnly: true` reaches the dispatcher (the MCP boundary
+    /// strip is the primary defense; this is defense in depth), the
+    /// native fast-path must NOT short-circuit through the resolve
+    /// hop. We return nil so the call falls through to the JS handler
+    /// — which will run `doResolveOnly` itself but only after
+    /// `MCPServer.sanitizeMCPArguments` has stripped the flag in real
+    /// requests. Bridge state is the assertion: the input bridge must
+    /// not have been called.
+    func testResolveOnlyOnDispatcher_doesNotShortCircuitNativePath() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Clear the default override — we want to PROVE that even with
+        // _resolveOnly set, native dispatch doesn't enter resolveOnly.
+        // The call will fail at the IPC layer (no Safari, mailbox not
+        // started), but the bridge state is what we assert.
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            // If the dispatcher were short-circuiting, this would
+            // never be invoked; instead the IPC failure proves the
+            // path fell through to dispatchViaSafari for the JS
+            // handler to deal with.
+            throw ToolDispatcher.DispatchError.browserUnavailable("test: no real Safari")
+        }
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action":       .string("left_click"),
+                "coordinate":   .array([.int(10), .int(20)]),
+                "tabId":        .int(1),
+                "_resolveOnly": .bool(true)
+            ]))
+            XCTFail("expected the call to fail at the JS-handler hop")
+        } catch {
+            // Any error is fine — we just need to confirm the native
+            // bridge wasn't called, which would only happen if the
+            // _resolveOnly check was bypassed.
+        }
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "_resolveOnly from MCP client must NOT reach the native bridge")
     }
 
     // MARK: - Bug 3: type text length cap

@@ -102,6 +102,32 @@ export interface ComputerBrowserApi extends CaptureBrowserApi {
     }
 }
 
+/**
+ * Optional `tabs.update` shape used by the `_resolveOnly` path to
+ * activate the target tab in its window. Kept SEPARATE from
+ * `ComputerBrowserApi` because different consumers (the production
+ * polyfill, the contract-test browser, the unit-test fake) supply
+ * subtly different `tabs.update` signatures — typing it directly on
+ * `ComputerBrowserApi` would force them all to widen to a shared
+ * superset.
+ *
+ * We probe at runtime via `findTabsUpdate(deps.browser)` instead and
+ * accept whichever signature happens to be present. The only
+ * properties we ever set on the second arg are `active: true`;
+ * never `focused: true` (that would bring Safari to the foreground).
+ */
+interface TabsUpdateLike {
+    update: (tabId: number, properties: { active?: boolean }) => Promise<unknown>
+}
+
+function findTabsUpdate(browser: ComputerBrowserApi): TabsUpdateLike['update'] | undefined {
+    const t = (browser as unknown as { tabs?: { update?: unknown } }).tabs;
+    if(t && typeof t.update === 'function') {
+        return t.update as TabsUpdateLike['update'];
+    }
+    return undefined;
+}
+
 /** Action subset implemented client-side. */
 type ComputerAction
     = | 'screenshot'
@@ -219,6 +245,14 @@ function parseParams(raw: unknown): ComputerParams {
         out.saveToDisk = saveToDisk;
     }
     if(resolveOnly !== undefined) {
+        // Parsed for ANY action even though only click-family,
+        // `left_click_drag`, `type`, and `key` actually consume it.
+        // The Swift dispatcher is the only legitimate caller (the MCP
+        // server strips underscore-prefixed args at the boundary —
+        // see `MCPServer.sanitizeMCPArguments`), so we trust it
+        // enough to validate type only and pass through. Harmless on
+        // other actions: `doResolveOnly` runs the JS short-circuit
+        // and returns whatever rect data the page world exposes.
         if(typeof resolveOnly !== 'boolean') {
             throw new InvalidParamsError('computer: _resolveOnly must be a boolean', { received: resolveOnly });
         }
@@ -328,6 +362,17 @@ interface ComputerResult {
      * that actively reject the click. See {@link InjectedClickDefaults}.
      */
     defaults?:            InjectedClickDefaults
+    /**
+     * Present on `_resolveOnly` responses: the target tab's viewport
+     * rectangle in global screen coordinates (top-left origin, matching
+     * CGEvent's coordinate space). The Swift dispatcher uses this rect
+     * to translate viewport pixel coordinates to screen pixel
+     * coordinates for `CGEvent.postToPid` — per-tab, so multi-window
+     * Safari sessions route input to the correct window. Never set by
+     * MCP clients; it's a dispatcher-internal protocol field tied to
+     * `_resolveOnly`.
+     */
+    viewportScreenRect?:  { x: number, y: number, width: number, height: number }
 }
 
 export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ComputerResult> {
@@ -335,6 +380,18 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
     return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<ComputerResult> => {
         const parsed = parseParams(rawParams);
         const mcpUuid = ctx.mcpUuid;
+        // Dispatcher-internal "resolve only" short-circuit. The Swift
+        // dispatcher invokes this to (a) resolve a `ref` to its rect
+        // center, AND/OR (b) fetch the target tab's viewport screen
+        // rect so it can translate viewport coords to screen coords
+        // for the CORRECT tab's window — even when Safari has multiple
+        // windows. Returns without dispatching synthetic events.
+        // Accepted on any click-family action (and on `type`/`key`
+        // with no coordinate, where Swift only needs the rect to
+        // identify the AX window).
+        if(parsed.resolveOnly === true) {
+            return doResolveOnly(parsed, deps, mcpUuid);
+        }
         switch(parsed.action) {
             case 'screenshot': {
                 return doScreenshot(parsed, deps.browser);
@@ -644,17 +701,6 @@ async function doRefClick(
             { ref: params.ref, tabId: params.tabId }
         );
     }
-    if(params.resolveOnly === true) {
-        // Dispatcher-internal mode: resolve the ref to a viewport center
-        // coordinate WITHOUT dispatching synthetic events. The Swift
-        // dispatcher will use the returned coordinate to synthesize a
-        // real CGEvent click via `CGEvent.postToPid`, which produces a
-        // trusted (`isTrusted: true`) event that sites gating on
-        // `event.isTrusted` accept. We skip the synthetic dispatch
-        // entirely here so we don't double-fire (one synthetic + one
-        // CGEvent) on the same element.
-        return resolveRefCoordinate(action, entry.selector, params, deps);
-    }
     const args: InjectedClickArgs = {
         kind:     CLICK_KIND_BY_ACTION[action],
         selector: entry.selector,
@@ -711,13 +757,130 @@ async function doRefClick(
  *   - `TabNotFoundError` if the tab vanished between the parse and the
  *     `executeScript` call.
  */
+/**
+ * Centralised `_resolveOnly` dispatch. Returns viewport screen-rect
+ * information for the target tab (and, when `params.ref` is set, the
+ * ref's resolved rect-center coordinate). The Swift dispatcher uses
+ * the returned rect to translate viewport coords to screen coords
+ * for `CGEvent.postToPid` correctly per-tab — multi-window Safari
+ * sessions route input to the right window.
+ *
+ * Important: the resolve hop also activates the target tab in its
+ * window via `chrome.tabs.update({active: true})`. This is the
+ * mechanism that, combined with Swift setting `kAXMainAttribute` on
+ * the matching AX window, ensures `CGEvent.postToPid` keystrokes
+ * land in the requested tab rather than whatever was previously
+ * focused in Safari.
+ */
+async function doResolveOnly(
+    params: ComputerParams,
+    deps: ComputerHandlerDeps,
+    mcpUuid: string
+): Promise<ComputerResult> {
+    // Activate the requested tab in its window FIRST so the JS that
+    // computes window.screenX/Y reflects the (now-active) target tab.
+    // Some Safari multi-window setups can have stale chrome geometry
+    // for backgrounded tabs; activating before geometry resolution
+    // eliminates that race.
+    //
+    // The activation is a no-op when the tab is already active, and
+    // does NOT bring Safari to the foreground (only `windows.update`
+    // with `focused: true` would do that, which we never call).
+    try {
+        const tabsUpdate = findTabsUpdate(deps.browser);
+        if(tabsUpdate !== undefined) {
+            await tabsUpdate(params.tabId, { active: true });
+        }
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer.${params.action}: tab ${params.tabId.toString()} not found`,
+                { tabId: params.tabId }
+            );
+        }
+        // Other failures are non-fatal — Swift can still post events
+        // to Safari's PID; only the window-focus invariant is weaker.
+    }
+
+    if(typeof params.ref === 'string') {
+        // Ref-bearing resolve: look up the selector, then ask the
+        // page world for both the rect center AND the viewport screen
+        // rect in a single injected hop.
+        const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
+        if(entry === undefined) {
+            throw new InvalidRefError(
+                `computer.${params.action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
+                { ref: params.ref, tabId: params.tabId }
+            );
+        }
+        const action = params.action as ClickAction;
+        return resolveRefCoordinate(action, entry.selector, params, deps);
+    }
+    // Coordinate-only / focus-only resolve: just fetch the viewport
+    // screen rect. Used by Swift for coordinate clicks (to translate
+    // the user-supplied viewport coordinate) and for type/key without
+    // coordinate (to find the matching AX window for focus).
+    let frames: ExecuteScriptFrameResult<RefCoordinateResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, viewportRectInjected, []);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer.${params.action}: tab ${params.tabId.toString()} not found`,
+                { tabId: params.tabId }
+            );
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, params.action, params.tabId);
+    // `clicked: true` doubles as the resolve-only success sentinel.
+    // The Swift dispatcher only inspects `viewportScreenRect` (and
+    // `coordinate` for ref-bearing resolves) from this payload; the
+    // bool tells it the JS hop completed without throwing.
+    const out: ComputerResult = {
+        action:  params.action,
+        tabId:   params.tabId,
+        clicked: true,
+    };
+    if(result.viewportScreenRect !== undefined) {
+        out.viewportScreenRect = result.viewportScreenRect;
+    }
+    return out;
+}
+
+/**
+ * Inject-into-page-world: return just the viewport's screen-coordinate
+ * rect. Used by the resolve-only path when no ref is supplied (i.e.
+ * coordinate-only clicks and type/key focus-fetch). Geometry logic is
+ * inlined because `executeScript` serializes the function and runs it
+ * in the page world — captured closures like `computeViewportScreenRect`
+ * are NOT available across that boundary.
+ */
+function viewportRectInjected(): RefCoordinateResult {
+    const w = globalThis.window;
+    if(typeof w.screenX !== 'number' || typeof w.screenY !== 'number') {
+        return { found: true };
+    }
+    const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
+    const chromeWidth  = Math.max(0, w.outerWidth - w.innerWidth);
+    return {
+        found:              true,
+        viewportScreenRect: {
+            x:      w.screenX + Math.floor(chromeWidth / 2),
+            y:      w.screenY + chromeHeight,
+            width:  w.innerWidth,
+            height: w.innerHeight,
+        },
+    };
+}
+
 async function resolveRefCoordinate(
     action: ClickAction,
     selector: string,
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<ComputerResult> {
-    let frames: ExecuteScriptFrameResult<{ found: boolean, x?: number, y?: number, visible?: boolean, reason?: string }>[];
+    let frames: ExecuteScriptFrameResult<RefCoordinateResult>[];
     try {
         frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ selector }]);
     } catch (err) {
@@ -736,7 +899,7 @@ async function resolveRefCoordinate(
             { ref: params.ref, tabId: params.tabId, reason: result.reason }
         );
     }
-    return {
+    const out: ComputerResult = {
         action,
         tabId:      params.tabId,
         clicked:    true,
@@ -744,26 +907,87 @@ async function resolveRefCoordinate(
         coordinate: [result.x, result.y] as readonly [number, number],
         visible:    result.visible ?? true,
     };
+    if(result.viewportScreenRect !== undefined) {
+        out.viewportScreenRect = result.viewportScreenRect;
+    }
+    return out;
+}
+
+/**
+ * Shape returned by {@link refCoordinateInjected}. Carries the resolved
+ * viewport coordinate plus the viewport's position in screen coordinates
+ * so the Swift dispatcher can translate the click point per-tab WITHOUT
+ * relying on AX `safariWebAreaScreenFrame` (which only sees the first AX
+ * window and breaks in multi-window setups).
+ */
+interface RefCoordinateResult {
+    found:               boolean
+    x?:                  number
+    y?:                  number
+    visible?:            boolean
+    reason?:             string
+    /**
+     * The target tab's viewport position in global screen coordinates
+     * (top-left origin, points). Computed from `window.screenX`,
+     * `window.screenY`, and the visualViewport offset within the window.
+     * Used by Swift to translate viewport pixel coords → screen pixel
+     * coords for `CGEvent.postToPid`. Absent only if the page world is
+     * cross-origin-locked down enough that `screenX` is unavailable; in
+     * that case Swift falls back to `safariWebAreaScreenFrame`.
+     */
+    viewportScreenRect?: { x: number, y: number, width: number, height: number }
 }
 
 /**
  * Inject-into-page-world function: resolve `selector` to its first match,
  * scroll it into view, and return its bounding-rect center in viewport
- * CSS pixels. No event dispatch. Mirrors the geometry computation in
- * {@link clickInjected} so the resolved coordinate matches what a
- * synthetic-event path would have used.
+ * CSS pixels PLUS the viewport's screen-coordinate rect. The screen rect
+ * lets the Swift dispatcher translate viewport coords to screen coords
+ * for `CGEvent.postToPid` correctly per-tab — critical when Safari has
+ * multiple windows open (where AX-based `safariWebAreaScreenFrame`
+ * would return the first window's rect, not necessarily the target
+ * tab's window).
+ *
+ * `window.screenX`/`screenY` give the *window's* top-left corner in
+ * screen coords (origin: top-left of the primary display, matching
+ * CGEvent's coordinate space). The viewport sits inside the window
+ * below the chrome (URL bar, tab bar) — the chrome's height is
+ * `window.outerHeight - window.innerHeight`. Mirrors the geometry
+ * computation in {@link clickInjected} so the resolved coordinate
+ * matches what a synthetic-event path would have used.
  */
-function refCoordinateInjected(args: { selector: string }): { found: boolean, x?: number, y?: number, visible?: boolean, reason?: string } {
+function refCoordinateInjected(args: { selector: string }): RefCoordinateResult {
+    // Geometry computation is inlined (rather than calling a helper)
+    // because this function is serialized and executed in the page
+    // world via `executeScript({ world: 'MAIN' })`; closures referenced
+    // here would NOT be available across that boundary.
+    const w = globalThis.window;
+    let viewportScreenRect: { x: number, y: number, width: number, height: number } | undefined;
+    if(typeof w.screenX === 'number' && typeof w.screenY === 'number') {
+        // `outerHeight - innerHeight` gives the height of the window
+        // chrome (URL bar, tab bar, bookmarks). The viewport's top
+        // edge in screen coords is `screenY + chromeHeight`. The
+        // `outerWidth - innerWidth` delta is typically 0 on macOS
+        // (no left/right chrome) but we account for it symmetrically.
+        const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
+        const chromeWidth  = Math.max(0, w.outerWidth - w.innerWidth);
+        viewportScreenRect = {
+            x:      w.screenX + Math.floor(chromeWidth / 2),
+            y:      w.screenY + chromeHeight,
+            width:  w.innerWidth,
+            height: w.innerHeight,
+        };
+    }
     const el = globalThis.document.querySelector(args.selector);
     if(el === null) {
-        return { found: false, reason: 'element-not-found' };
+        return { found: false, reason: 'element-not-found', viewportScreenRect };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
     const visible = rect.width > 0 && rect.height > 0;
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    return { found: true, x, y, visible };
+    return { found: true, x, y, visible, viewportScreenRect };
 }
 
 /**

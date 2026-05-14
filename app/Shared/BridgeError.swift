@@ -49,6 +49,28 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// caller can distinguish from a permission denial.
     case safariNotRunning
 
+    /// Safari IS running but has no windows visible to the AX API
+    /// (typically all windows minimized to the dock, or AX has not yet
+    /// indexed the newly-launched app). Distinct from `safariNotRunning`
+    /// so user-facing remediation guidance can be specific: "open or
+    /// restore a Safari window" rather than "launch Safari". Mapped to
+    /// `browser_unavailable` on the wire so client retry semantics
+    /// match (both are transient, recoverable-by-action states).
+    case noActiveWindow
+
+    /// Safari is running with windows present, but the AX hierarchy
+    /// does not expose a `AXWebArea` element for input geometry
+    /// resolution. Likely causes: window in the middle of a route
+    /// transition; a non-content view (preferences) is frontmost; AX
+    /// has not yet indexed the window's view tree after a recent
+    /// resize. Distinct from `safariNotRunning`/`noActiveWindow` so
+    /// remediation can be specific ("try resizing the window or
+    /// switching tabs"). Mapped to `invariant_violation` on the wire
+    /// — this is a structural mismatch between the requested
+    /// operation and the live AX tree, not a permission or
+    /// availability problem.
+    case webAreaNotFound
+
     /// Wire-level error code consumed by the dispatcher when building a
     /// `ToolResponseErr` envelope.
     public var errorCode: String {
@@ -61,8 +83,11 @@ public enum BridgeError: Error, Equatable, Sendable {
         case .unsupportedKey,
              .invalidInput:
             return "invalid_params"
-        case .safariNotRunning:
+        case .safariNotRunning,
+             .noActiveWindow:
             return "browser_unavailable"
+        case .webAreaNotFound:
+            return "invariant_violation"
         }
     }
 
@@ -87,6 +112,12 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "Invalid input: \(detail)"
         case .safariNotRunning:
             return "Safari is not running. Launch Safari and try again."
+        case .noActiveWindow:
+            return "Safari is running but has no open windows. " +
+                "Open a Safari window (Cmd-N) or restore a minimized one and try again."
+        case .webAreaNotFound:
+            return "Could not find an active web area in Safari. " +
+                "Try resizing the window or switching tabs, then retry."
         }
     }
 }
