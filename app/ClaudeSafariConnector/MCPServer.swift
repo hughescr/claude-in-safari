@@ -343,23 +343,35 @@ final class MCPServer {
 
     // MARK: - Argument sanitization
 
-    /// Strip underscore-prefixed keys from a `tools/call` arguments
-    /// object so MCP clients cannot reach dispatcher-internal sentinels
-    /// (notably `_resolveOnly`). Non-object values pass through
-    /// unchanged. This is a shallow strip — we only sanitize the
-    /// top-level keys because every dispatcher-internal sentinel
-    /// today is a top-level field.
+    /// Strip underscore-prefixed keys recursively from a `tools/call`
+    /// arguments value so MCP clients cannot reach dispatcher-internal
+    /// sentinels (notably `_resolveOnly`). Descends into nested
+    /// objects and arrays so a future tool that nests parameters can't
+    /// smuggle a sentinel one level deep.
+    ///
+    /// The `_` prefix is the reserved namespace for dispatcher-internal
+    /// sentinels — documented in `docs/PROTOCOL.md`. Recursive
+    /// sanitization is defense in depth: today no nested sentinel
+    /// exists, but a future contributor adding a tool with nested
+    /// object params + an internal sentinel would otherwise create a
+    /// privilege-escalation path silently.
     ///
     /// The static helper exists separately from `handleToolsCall` so
     /// it can be unit-tested without driving the full MCP run loop.
     static func sanitizeMCPArguments(_ value: JSONValue) -> JSONValue {
-        guard case .object(let dict) = value else { return value }
-        var sanitized: [String: JSONValue] = [:]
-        sanitized.reserveCapacity(dict.count)
-        for (k, v) in dict where !k.hasPrefix("_") {
-            sanitized[k] = v
+        switch value {
+        case .object(let dict):
+            var sanitized: [String: JSONValue] = [:]
+            sanitized.reserveCapacity(dict.count)
+            for (k, v) in dict where !k.hasPrefix("_") {
+                sanitized[k] = sanitizeMCPArguments(v)
+            }
+            return .object(sanitized)
+        case .array(let arr):
+            return .array(arr.map(sanitizeMCPArguments))
+        default:
+            return value
         }
-        return .object(sanitized)
     }
 
     // MARK: - Image-content detection

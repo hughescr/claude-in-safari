@@ -307,16 +307,90 @@ final class MCPServerTests: XCTestCase {
     }
 
     func testSanitizeMCPArguments_passesThroughNonObjects() {
-        // Strings, numbers, arrays, null all pass through unchanged.
+        // Strings, numbers, null all pass through unchanged.
         XCTAssertEqual(MCPServer.sanitizeMCPArguments(.string("x")), .string("x"))
         XCTAssertEqual(MCPServer.sanitizeMCPArguments(.int(42)), .int(42))
         XCTAssertEqual(MCPServer.sanitizeMCPArguments(.null), .null)
+        // Arrays of scalars pass through (no underscore keys to strip).
         XCTAssertEqual(MCPServer.sanitizeMCPArguments(.array([.int(1), .int(2)])),
                        .array([.int(1), .int(2)]))
     }
 
     func testSanitizeMCPArguments_emptyObjectStaysEmpty() {
         XCTAssertEqual(MCPServer.sanitizeMCPArguments(.object([:])), .object([:]))
+    }
+
+    /// Recursive descent: a sentinel one level deep MUST be stripped.
+    /// Today no nested sentinel exists, but defense in depth protects
+    /// against a future contributor adding a tool with nested object
+    /// params + an internal sentinel.
+    func testSanitizeMCPArguments_recursesIntoNestedObjects() {
+        let dirty: JSONValue = .object([
+            "action": .string("complex_tool"),
+            "options": .object([
+                "scope":         .string("page"),
+                "_resolveOnly":  .bool(true),       // nested sentinel
+                "_secret":       .string("nope"),
+                "nested":        .object([
+                    "deep":          .int(1),
+                    "_evenDeeper":   .string("strip me too")
+                ])
+            ])
+        ])
+        let cleaned = MCPServer.sanitizeMCPArguments(dirty)
+        guard case .object(let out) = cleaned,
+              case .object(let options)? = out["options"] else {
+            XCTFail("expected nested object structure to survive sanitization")
+            return
+        }
+        XCTAssertNil(options["_resolveOnly"], "nested _resolveOnly must be stripped")
+        XCTAssertNil(options["_secret"], "nested _secret must be stripped")
+        XCTAssertNotNil(options["scope"], "public nested fields must survive")
+        // Deeper level too.
+        guard case .object(let deeper)? = options["nested"] else {
+            XCTFail("doubly-nested object missing")
+            return
+        }
+        XCTAssertNotNil(deeper["deep"])
+        XCTAssertNil(deeper["_evenDeeper"], "doubly-nested sentinel must be stripped")
+    }
+
+    /// Sentinels nested inside arrays-of-objects must also be stripped.
+    /// MCP allows tools to accept arrays of records (e.g. `batch`,
+    /// `form_input`); a sentinel inside one of those records would
+    /// otherwise slip through.
+    func testSanitizeMCPArguments_recursesIntoArraysOfObjects() {
+        let dirty: JSONValue = .object([
+            "fields": .array([
+                .object([
+                    "name":         .string("email"),
+                    "value":        .string("user@example.com"),
+                    "_resolveOnly": .bool(true)  // sentinel inside array element
+                ]),
+                .object([
+                    "name":   .string("password"),
+                    "value":  .string("secret"),
+                    "_skip":  .bool(false)
+                ])
+            ])
+        ])
+        let cleaned = MCPServer.sanitizeMCPArguments(dirty)
+        guard case .object(let out) = cleaned,
+              case .array(let arr)? = out["fields"],
+              arr.count == 2 else {
+            XCTFail("expected the fields array to survive with both elements")
+            return
+        }
+        for (i, element) in arr.enumerated() {
+            guard case .object(let dict) = element else {
+                XCTFail("array element \(i) lost object identity")
+                return
+            }
+            XCTAssertNil(dict["_resolveOnly"], "array element \(i) must have sentinels stripped")
+            XCTAssertNil(dict["_skip"], "array element \(i) must have sentinels stripped")
+            XCTAssertNotNil(dict["name"], "public fields must survive")
+            XCTAssertNotNil(dict["value"], "public fields must survive")
+        }
     }
 
     func testServerInfoVersionFromBundle() {
