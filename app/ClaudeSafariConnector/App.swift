@@ -78,6 +78,16 @@ struct ClaudeSafariConnectorApp {
         // This must run BEFORE any IPC setup or TCC-relevant call.
         DisclaimRelaunch.disclaimAndRelaunchIfNeeded()
 
+        // Prevent the MCP-server process from ever appearing in the Dock or
+        // app-switcher. Apple Event calls (e.g. resize_window via
+        // AppleScriptBridge) cause AppKit to promote a process to a regular
+        // app if no activation policy is set first; setting .prohibited here —
+        // before any AppKit or Apple Events activity — suppresses that
+        // promotion for the lifetime of this process. The UI-mode path
+        // (runUIMode) sets .regular via NSApplication.shared; neither path
+        // interferes with the other.
+        NSApplication.shared.setActivationPolicy(.prohibited)
+
         let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Main")
         logger.info("Starting in MCP-server mode")
 
