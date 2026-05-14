@@ -180,6 +180,8 @@ Defined values for `requires`:
 | `"gif_encoder_bundle"`           | The tool needs the bundled gif.js encoder, which is not yet wired into the v1 build. Frame collection works; export does not.                                                                                                                       |
 | `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by mouse/keyboard actions in the `computer` tool whose native CGEvent path was rejected by `AXIsProcessTrusted`. The accompanying `hint` field carries a one-line user-facing instruction. |
 | `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation), and may additionally require Safari's "Develop > Allow JavaScript from Apple Events" toggle. Used by the AppleScript bridge for `resize_window`'s native fallback and for the `do JavaScript` escape hatch. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
+| `"unminimize_target_window"`     | The Safari window that owns the target tab is minimized. macOS silently ignores `AXUIElementSetAttributeValue(kAXMainAttribute)` on minimized windows, so keyboard and mouse actions cannot be routed there. Remediation: unminimize the window (click it in the Dock, or press Cmd-M while it is frontmost) and retry. |
+| `"switch_to_target_window_space"` | The Safari window for the target tab exists but cannot be made the key window — most likely because it is fullscreen in a different Mission Control Space. The dispatcher detects this by re-reading `kAXMainAttribute` after writing it; if the write did not take effect, this value is emitted. Remediation: switch to the Mission Control Space containing that Safari window and retry. |
 
 Stub and partial handlers that emit `requires` today:
 
@@ -195,6 +197,8 @@ Stub and partial handlers that emit `requires` today:
 | `computer` (action: `type`, fallback failure)               | `native_bridge`                 |
 | `computer` (action: `left_click_drag` with `ref` endpoint)  | `native_bridge`                 |
 | `computer` (any natively-routed action, Accessibility denied) | `accessibility_grant`         |
+| `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `type`, `key` — target window is minimized) | `unminimize_target_window` |
+| `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `type`, `key` — target window is on another Mission Control Space) | `switch_to_target_window_space` |
 | `resize_window` (AppleScript fallback, Automation denied)   | `apple_events_grant`            |
 
 OS-permission-denial paths emit through the dispatcher's `mapBridgeError`
