@@ -15906,11 +15906,6 @@
       throw new InvalidRefError(`${location}: ref must match ${REF_ID_PATTERN.source}`, { received: value });
     }
   }
-  // src/extension/bridge/diag.ts
-  var diag = (...args) => {
-    globalThis.console?.warn?.(...args);
-  };
-
   // src/extension/bridge/native-port.ts
   function isDispatchMessageShape(raw) {
     if (typeof raw !== "object" || raw === null) {
@@ -15938,17 +15933,14 @@
     messageHandlers = new Set;
     disconnectHandlers = new Set;
     handleRawMessage = (raw) => {
-      diag("[csc-diag/native-port] raw inbound:", typeof raw === "object" && raw !== null ? Object.keys(raw).slice(0, 8) : typeof raw);
       try {
         const payload = isDispatchMessageShape(raw) ? raw.userInfo : raw;
         const env = parseEnvelope(payload);
-        diag(`[csc-diag/native-port] parsed envelope kind=${env.kind} id=${"id" in env ? env.id : "n/a"}`);
         for (const handler of this.messageHandlers) {
           handler(env);
         }
       } catch (err) {
         if (err instanceof EnvelopeParseError) {
-          diag("[csc-diag/native-port] parse error:", err.message);
           this.onParseError?.(err);
           return;
         }
