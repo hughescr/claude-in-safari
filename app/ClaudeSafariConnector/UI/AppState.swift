@@ -113,7 +113,13 @@ final class AppState: ObservableObject {
 
     func refreshPermissions() {
         accessibilityGranted = PermissionsHelper.isAccessibilityGranted()
-        appleEventsStatus = PermissionsHelper.isAppleEventsGrantedFor(bundleId: "com.apple.Safari")
+        // Intentionally NOT auto-probing Apple Events status on refresh.
+        // The natural-trigger probe (`executeProbeScript`) runs an
+        // AppleScript against Safari, which on a fresh install would
+        // launch Safari and pop the consent dialog every time the UI
+        // refreshes (init, view-appear, etc.). The user's explicit
+        // gesture (`requestAppleEventsAccess`) is the only path that
+        // touches `appleEventsStatus`. See `docs/ENTITLEMENTS.md`.
     }
 
     func refreshInstalls() async {
@@ -275,23 +281,36 @@ final class AppState: ObservableObject {
         LogStore.shared.info("Requested Accessibility access", category: "Permissions")
     }
 
-    /// Trigger the macOS Apple Events prompt for Safari. Wraps the async
-    /// `requestAppleEventsFor` and refreshes the displayed status when
-    /// the user has dismissed the dialog.
+    /// Trigger the macOS Apple Events consent prompt for Safari.
+    ///
+    /// Uses the natural-trigger pattern via
+    /// `PermissionsHelper.triggerAppleEventsPrompt`: a minimal AppleScript
+    /// runs against Safari, which prompts the user on first call and
+    /// returns the persisted decision on subsequent calls.
+    ///
+    /// If the probe returns `.denied` or `.notDetermined`, we open
+    /// System Settings → Privacy & Security → Automation as a fallback
+    /// so the user always has a visible next step (mirrors the
+    /// Accessibility button's fallback). On macOS the system prompt
+    /// only ever appears once per (app, target) pair; for anything
+    /// beyond that, the Settings pane is the only path. See
+    /// `docs/ENTITLEMENTS.md`.
     func requestAppleEventsAccess() {
         Task { [weak self] in
-            let status = await PermissionsHelper.requestAppleEventsFor(
+            let status = await PermissionsHelper.triggerAppleEventsPrompt(
                 bundleId: "com.apple.Safari",
                 promptUser: true
             )
             await MainActor.run {
                 guard let self else { return }
                 self.appleEventsStatus = status
-                self.refreshPermissions()
                 LogStore.shared.info(
                     "Requested Apple Events access for Safari (status: \(status))",
                     category: "Permissions"
                 )
+                if status != .granted {
+                    _ = PermissionsHelper.openAppleEventsSettings()
+                }
             }
         }
     }

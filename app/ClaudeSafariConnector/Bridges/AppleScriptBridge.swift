@@ -6,11 +6,17 @@ import Foundation
 /// window, fetching window bounds, and (as a fallback) running JavaScript
 /// in the active tab.
 ///
-/// All public methods first check `PermissionsHelper.isAppleEventsGrantedFor`
-/// and throw `BridgeError.appleEventsDenied` if the user hasn't granted
-/// Automation access for the target. This avoids the macOS "would like
-/// to control X" prompt firing during a tool call (the dispatcher is
-/// expected to drive prompts from the UI, not in-band).
+/// All public methods execute the AppleScript directly and let TCC's
+/// natural-trigger pattern surface the consent dialog on first use. The
+/// returned error number is inspected via `mapAppleScriptErrorCode`: the
+/// canonical Automation-denial codes (`-1743` and `-10005`) are converted
+/// to `BridgeError.appleEventsDenied` so the dispatcher emits the
+/// documented `requires: "apple_events_grant"` payload (see
+/// `docs/PROTOCOL.md`). We deliberately do NOT pre-check permission via
+/// `PermissionsHelper.isAppleEventsGrantedFor` here: in a sandboxed app
+/// any such pre-check runs an AppleScript of its own, which doubles
+/// every tool call and forces a redundant consent prompt on first use.
+/// See `docs/ENTITLEMENTS.md`.
 ///
 /// ### Apple-Events permission denial codes
 ///
@@ -111,10 +117,11 @@ public final class AppleScriptBridge: WindowControlBridge {
         target: String = AppleScriptBridge.safariBundleId,
         isJavaScriptCall: Bool = false
     ) throws -> NSAppleEventDescriptor {
-        let status = PermissionsHelper.isAppleEventsGrantedFor(bundleId: target)
-        if status == .denied {
-            throw BridgeError.appleEventsDenied(bundleId: target)
-        }
+        // No pre-flight permission gate: the natural-trigger pattern lets
+        // TCC surface its consent prompt on the first real execution.
+        // `mapAppleScriptErrorCode` translates `-1743` / `-10005` (and the
+        // narrowed `1002` for `do JavaScript`) into
+        // `BridgeError.appleEventsDenied` after the fact.
         guard let script = NSAppleScript(source: source) else {
             throw BridgeError.appleScriptFailed(message: "Failed to compile AppleScript", code: 0)
         }

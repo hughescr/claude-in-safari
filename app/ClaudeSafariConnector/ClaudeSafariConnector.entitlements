@@ -11,16 +11,49 @@
     <key>com.apple.security.network.client</key>
     <true/>
     <!--
-        Apple Events / Automation. The modern (post-Mojave TCC) entitlement
-        for sending Apple Events from a sandboxed app. This is sufficient on
-        macOS 10.15+ (the project minimum is 13.0). Per-target user consent
-        is handled at runtime via the Automation TCC pane; we never send Apple
-        Events without first calling AEDeterminePermissionToAutomateTarget
-        (see PermissionsHelper.isAppleEventsGrantedFor). The only
-        AppleScript target in the codebase is "Safari" (AppleScriptBridge.swift).
+        Apple Events / Automation — boolean entitlement.
+
+        Unlocks the TCC consent path for Apple Events from a sandboxed
+        app post-Mojave. It is NECESSARY but NOT SUFFICIENT on its own:
+        the sandbox enforces a separate bundle-id resolution gate that
+        only opens for IDs explicitly listed in
+        com.apple.security.temporary-exception.apple-events below.
+
+        Without the array entitlement, Apple-Events calls against
+        Safari return procNotFound (-600) BEFORE tccd is consulted —
+        the user never sees a consent prompt. Empirically confirmed via
+        [CSC-AE-DIAG] logging (commit 94abe81); see docs/ENTITLEMENTS.md
+        for the full analysis of the two-layer sandbox + TCC model.
+
+        The only AppleScript target in this codebase is Safari
+        (see AppleScriptBridge.swift). Adding a new target requires
+        editing both this file and PermissionsHelper.executeProbeScript.
     -->
     <key>com.apple.security.automation.apple-events</key>
     <true/>
+    <!--
+        Per-target Apple-Events whitelist — REQUIRED in addition to the
+        boolean entitlement above for sandboxed Apple Events to work
+        against Safari. The boolean entitlement gates TCC; this array
+        gates the sandbox's bundle-id resolution. They protect different
+        layers and are NOT redundant.
+
+        Despite the "temporary-exception" naming (historical, dating to
+        the early sandbox era), this entitlement is NOT deprecated. It
+        remains the documented path for sandboxed apps whose targets
+        publish no com.apple.security.scripting-targets access group —
+        Safari is one such target. App Store Review accepts this
+        entitlement when the per-target need is justified (which we
+        have: Safari is the only AppleScript target, used for the
+        resize_window tool and AppleScript-backed fallbacks).
+
+        See docs/ENTITLEMENTS.md for the full rationale, sources, and
+        a step-by-step guide for adding new targets.
+    -->
+    <key>com.apple.security.temporary-exception.apple-events</key>
+    <array>
+        <string>com.apple.Safari</string>
+    </array>
     <key>com.apple.security.files.user-selected.read-write</key>
     <true/>
 </dict>

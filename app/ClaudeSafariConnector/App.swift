@@ -3,7 +3,6 @@ import Darwin
 import os.log
 import AppKit
 import SwiftUI
-import Carbon
 
 /// Process entry point.
 ///
@@ -95,20 +94,13 @@ struct ClaudeSafariConnectorApp {
         let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Main")
         logger.info("Starting in MCP-server mode")
 
-        // Prime the Apple Events / Automation TCC entry so tccd can show the
-        // consent prompt before the first real Apple Event fires.
-        //
-        // The MCP dispatch loop (MCPServer.run) blocks on raw stdin reads and
-        // never calls NSApp.run(), so the AppKit run loop is not running in
-        // MCP mode. tccd needs the process to be able to display UI (satisfied
-        // by .accessory above) AND needs to execute this call with
-        // askUserIfNeeded:true so it can post the system dialog.
-        //
-        // We run this on a background thread so the main thread stays free for
-        // any AppKit machinery tccd may drive. The semaphore blocks here until
-        // the permission check (and any user interaction) completes before we
-        // start the IPC infrastructure.
-        primeTCCAppleEvents(logger: logger)
+        // No explicit TCC priming. The natural-trigger pattern means tccd
+        // will display its consent prompt the first time a tool actually
+        // sends an Apple Event to Safari (e.g. `resize_window`). Earlier
+        // versions called `AEDeterminePermissionToAutomateTarget` here as
+        // a priming step, but that API has unresolved hang bugs and
+        // returned `procNotFound` (-600) before tccd was ever consulted
+        // in the sandboxed configuration. See `docs/ENTITLEMENTS.md`.
 
         let registry: ToolRegistry
         do {
@@ -240,66 +232,6 @@ struct ClaudeSafariConnectorApp {
         mailbox.stop()
         // Best-effort own-socket cleanup (also handled by atexit).
         MCPServerCleanup.cleanupNow()
-    }
-
-    // MARK: - TCC prime
-
-    /// Forces the Apple Events / Automation TCC consent prompt to appear
-    /// (if not already determined) before the first real Apple Event fires.
-    ///
-    /// The MCP dispatch loop never calls `NSApp.run()`, so the AppKit event
-    /// loop is not running. We must call `AEDeterminePermissionToAutomateTarget`
-    /// with `askUserIfNeeded: true` explicitly at startup; otherwise tccd
-    /// silently denies the first in-band AE request (error -600) because
-    /// there is no pending prompt it could have shown.
-    ///
-    /// The call runs on a `DispatchQueue.global` thread so any AppKit machinery
-    /// tccd uses to host the dialog can execute freely. A `DispatchSemaphore`
-    /// blocks here until the result is known.
-    private static func primeTCCAppleEvents(logger: Logger) {
-        let safariBundleId = "com.apple.Safari"
-        guard let idData = safariBundleId.data(using: .utf8) else { return }
-
-        let sema = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            var targetDesc = AEAddressDesc()
-            let createStatus: OSStatus = idData.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return OSStatus(errAEDescNotFound) }
-                return OSStatus(
-                    AECreateDesc(
-                        DescType(typeApplicationBundleID),
-                        base,
-                        idData.count,
-                        &targetDesc
-                    )
-                )
-            }
-            guard createStatus == noErr else {
-                logger.warning("primeTCCAppleEvents: AECreateDesc failed (\(createStatus, privacy: .public)); skipping")
-                sema.signal()
-                return
-            }
-            defer { AEDisposeDesc(&targetDesc) }
-
-            let status = AEDeterminePermissionToAutomateTarget(
-                &targetDesc,
-                DescType(typeWildCard),
-                DescType(typeWildCard),
-                true  // askUserIfNeeded — show the consent dialog if not yet determined
-            )
-            switch status {
-            case noErr:
-                logger.info("primeTCCAppleEvents: Apple Events permission granted for \(safariBundleId, privacy: .public)")
-            case OSStatus(errAEEventNotPermitted):
-                logger.warning("primeTCCAppleEvents: Apple Events denied for \(safariBundleId, privacy: .public)")
-            case OSStatus(procNotFound):
-                logger.info("primeTCCAppleEvents: Safari not running; permission will be determined on first use")
-            default:
-                logger.info("primeTCCAppleEvents: status=\(status, privacy: .public) for \(safariBundleId, privacy: .public)")
-            }
-            sema.signal()
-        }
-        sema.wait()
     }
 
     // MARK: - Startup reaper

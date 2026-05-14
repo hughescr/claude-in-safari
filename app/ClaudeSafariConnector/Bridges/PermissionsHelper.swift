@@ -1,9 +1,8 @@
 import AppKit
 import ApplicationServices
 import Foundation
-import os.log
 
-/// Tri-state result of `AEDeterminePermissionToAutomateTarget`.
+/// Tri-state result of an Apple-Events permission probe.
 public enum AppleEventsAuthStatus: Equatable, Sendable {
     /// The user has explicitly granted automation for the target.
     case granted
@@ -22,16 +21,27 @@ public enum AppleEventsAuthStatus: Equatable, Sendable {
 /// the relevant System Settings pane when the user must grant access by
 /// hand (e.g. after a previous deny).
 ///
+/// ### Apple Events probe strategy
+///
+/// We do NOT use `AEDeterminePermissionToAutomateTarget` to query or to
+/// prompt. That API has unresolved hang bugs (Apple Feedback IDs FB8919870,
+/// FB9030678, FB9126429, FB5345023 — all open since 2018) and, in a
+/// sandboxed app, returns `procNotFound` (-600) for unknown-to-sandbox
+/// bundle IDs before tccd is consulted at all — so even when the user
+/// would grant access, no prompt ever appears. See `docs/ENTITLEMENTS.md`
+/// for the full empirical analysis.
+///
+/// Instead, we adopt the practitioner-recommended "natural-trigger"
+/// pattern: execute a minimal, side-effect-free AppleScript against the
+/// target via `NSAppleScript.executeAndReturnError`. On first invocation,
+/// TCC displays the system consent dialog. On subsequent invocations, the
+/// stored decision is returned immediately. `executeProbeScript` inspects
+/// the error number returned by AppleScript to translate the result into
+/// `AppleEventsAuthStatus`.
+///
 /// Test seam: a static `accessibilityOverride` lets unit tests force a
 /// known result without granting real Accessibility access to xctest.
 public enum PermissionsHelper {
-
-    // MARK: - Diagnostics
-
-    private static let logger = Logger(
-        subsystem: "com.rungie.claude-in-safari",
-        category: "PermissionsHelper"
-    )
 
     // MARK: - Test seam
 
@@ -77,36 +87,55 @@ public enum PermissionsHelper {
 
     // MARK: - Apple Events (NSAppleScript)
 
-    /// Determines whether this process can send Apple Events to `bundleId`.
+    /// Probes Apple Events permission to `bundleId` by executing a minimal,
+    /// side-effect-free AppleScript. macOS displays the system consent
+    /// prompt on first call (granted/denied is persisted by TCC). On
+    /// subsequent calls, the same script returns immediately with the
+    /// stored decision.
     ///
-    /// Wraps `AEDeterminePermissionToAutomateTarget` with `askUserIfNeeded`
-    /// false so this is a pure query. Use `requestAppleEventsFor` to
-    /// actively prompt.
-    public static func isAppleEventsGrantedFor(bundleId: String) -> AppleEventsAuthStatus {
-        return determine(bundleId: bundleId, askUserIfNeeded: false)
-    }
-
-    /// Asks the system to determine (and optionally prompt) for permission
-    /// to automate `bundleId`.
+    /// This is the practitioner-recommended path for sandboxed apps
+    /// post-Mojave; see `docs/ENTITLEMENTS.md` for the analysis of why
+    /// `AEDeterminePermissionToAutomateTarget` is NOT a viable
+    /// alternative (Apple Feedback IDs FB8919870, FB9030678, FB9126429,
+    /// FB5345023).
     ///
-    /// `AEDeterminePermissionToAutomateTarget` is synchronous and may
-    /// block on a UI prompt; we run it on a background queue so callers
-    /// can `await` without blocking the main actor.
+    /// `promptUser` is honored implicitly: if no TCC entry exists yet,
+    /// macOS shows the prompt regardless of any flag we could pass. The
+    /// parameter is preserved so UI code can document its intent and so
+    /// callers can short-circuit to a non-prompting path in the future
+    /// without touching call sites.
     ///
-    /// Defaults to `promptUser: false` so accidental calls from tool paths
-    /// never fire the system dialog mid-tool-call. UI flows that want to
-    /// surface the prompt (e.g. the "Request Apple Events access" button
-    /// in `PermissionsView`) pass `promptUser: true` explicitly.
-    public static func requestAppleEventsFor(
+    /// Runs on a background queue because `NSAppleScript.executeAndReturnError`
+    /// is synchronous and may block on the consent dialog.
+    public static func triggerAppleEventsPrompt(
         bundleId: String,
-        promptUser: Bool = false
+        promptUser: Bool = true
     ) async -> AppleEventsAuthStatus {
-        await withCheckedContinuation { continuation in
+        _ = promptUser  // see doc comment: prompting is implicit on first call.
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let status = determine(bundleId: bundleId, askUserIfNeeded: promptUser)
-                continuation.resume(returning: status)
+                let result = executeProbeScript(bundleId: bundleId)
+                continuation.resume(returning: result)
             }
         }
+    }
+
+    /// Synchronous status check via the same probe script.
+    ///
+    /// On a fresh install with no TCC decision recorded yet, this WILL
+    /// trigger the consent prompt — the operating system's TCC layer
+    /// makes no distinction between a "query" and a "use" once the
+    /// AppleScript actually runs against the target. UI code that wants
+    /// to query without potentially prompting should call
+    /// `triggerAppleEventsPrompt` from an explicit user gesture instead.
+    ///
+    /// Returns:
+    /// - `.granted` if the script executes successfully.
+    /// - `.denied` if AppleScript reports `errAEEventNotPermitted` (-1743).
+    /// - `.notDetermined` for any other error (target not running,
+    ///   pending consent decision, etc.).
+    public static func isAppleEventsGrantedFor(bundleId: String) -> AppleEventsAuthStatus {
+        return executeProbeScript(bundleId: bundleId)
     }
 
     /// Opens System Settings on the Privacy & Security > Automation pane.
@@ -120,56 +149,53 @@ public enum PermissionsHelper {
 
     // MARK: - Internals
 
-    private static func determine(bundleId: String, askUserIfNeeded: Bool) -> AppleEventsAuthStatus {
-        // Build an AEAddressDesc targeting the bundle id by application.
-        var targetDesc = AEAddressDesc()
-        let cfBundleIdData = bundleId.data(using: .utf8) ?? Data()
-        let createStatus: OSStatus = cfBundleIdData.withUnsafeBytes { raw in
-            guard let baseAddress = raw.baseAddress else { return OSStatus(errAEDescNotFound) }
-            return OSStatus(
-                AECreateDesc(
-                    DescType(typeApplicationBundleID),
-                    baseAddress,
-                    cfBundleIdData.count,
-                    &targetDesc
-                )
-            )
-        }
-        logger.info("[CSC-AE-DIAG] AECreateDesc(bundleId=\(bundleId, privacy: .public)) returned createStatus=\(createStatus, privacy: .public)")
-        LogStore.shared.info(
-            "[CSC-AE-DIAG] AECreateDesc(bundleId=\(bundleId)) returned createStatus=\(createStatus)",
-            category: "PermissionsHelper"
-        )
-        guard createStatus == noErr else {
-            return .notDetermined
-        }
-        defer { AEDisposeDesc(&targetDesc) }
-
-        let status = AEDeterminePermissionToAutomateTarget(
-            &targetDesc,
-            DescType(typeWildCard),
-            DescType(typeWildCard),
-            askUserIfNeeded
-        )
-        logger.info("[CSC-AE-DIAG] AEDeterminePermissionToAutomateTarget(bundleId=\(bundleId, privacy: .public), askUserIfNeeded=\(askUserIfNeeded, privacy: .public)) returned status=\(status, privacy: .public)")
-        LogStore.shared.info(
-            "[CSC-AE-DIAG] AEDeterminePermissionToAutomateTarget(bundleId=\(bundleId), askUserIfNeeded=\(askUserIfNeeded)) returned status=\(status)",
-            category: "PermissionsHelper"
-        )
-
-        switch status {
-        case noErr:
-            return .granted
-        case OSStatus(errAEEventNotPermitted):
-            return .denied
-        case OSStatus(procNotFound):
-            // Target app isn't running — TCC can't decide yet.
-            return .notDetermined
-        case -1_744:
-            // errAEEventWouldRequireUserConsent — user has not yet decided.
-            return .notDetermined
+    /// Executes the minimal probe AppleScript against `bundleId` and maps
+    /// the result/error to an `AppleEventsAuthStatus`.
+    ///
+    /// The script uses the target's localized application name — NOT its
+    /// bundle identifier — because AppleScript's `tell application` block
+    /// resolves by name. For our use case (Safari only) the mapping is
+    /// hard-coded. When adding a new Apple-Events target, extend the
+    /// switch below AND add the bundle ID to
+    /// `com.apple.security.temporary-exception.apple-events` in the
+    /// entitlements file (see `docs/ENTITLEMENTS.md`).
+    ///
+    /// Script body: `tell application "Safari" to return its name`.
+    /// This is side-effect-free and works on any running scriptable app.
+    /// AppleScript launches the target if it's not running, which is
+    /// acceptable for our use (the alternative — checking via
+    /// `running` — wouldn't trigger TCC).
+    static func executeProbeScript(bundleId: String) -> AppleEventsAuthStatus {
+        let appName: String
+        switch bundleId {
+        case "com.apple.Safari":
+            appName = "Safari"
         default:
-            return .denied
+            // Unknown target: refuse to construct an AppleScript with an
+            // untrusted name. Callers should add a case here AND list the
+            // bundle id in the temporary-exception.apple-events array.
+            return .notDetermined
         }
+        let source = "tell application \"\(appName)\" to return its name"
+
+        var errorInfo: NSDictionary?
+        let script = NSAppleScript(source: source)
+        let result = script?.executeAndReturnError(&errorInfo)
+
+        if let error = errorInfo {
+            let code = (error[NSAppleScript.errorNumber] as? Int) ?? 0
+            if code == -1_743 || code == Int(errAEEventNotPermitted) {
+                return .denied
+            }
+            // Other error codes (procNotFound when target not running and
+            // the launch failed, -1744 pending-consent, syntax errors, …)
+            // are reported as "not yet decided" rather than denied so the
+            // UI flow can offer a retry.
+            return .notDetermined
+        }
+        if result != nil {
+            return .granted
+        }
+        return .notDetermined
     }
 }
