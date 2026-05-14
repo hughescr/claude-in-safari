@@ -21,7 +21,7 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
             "id": id,
             "kind": "tool_request",
             "mcpUuid": "A1B2C3D4E5F6",
-            "tool": "tabs_context_mcp",
+            "tool": "tabs_context",
             "params": [:]
         ]
         let (env, parsedId) = try SafariWebExtensionHandler.decodeEnvelope(fromUserInfoValue: dict)
@@ -31,7 +31,7 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
             return
         }
         XCTAssertEqual(req.id, id)
-        XCTAssertEqual(req.tool, "tabs_context_mcp")
+        XCTAssertEqual(req.tool, "tabs_context")
     }
 
     func testDecodeFromJSONString() throws {

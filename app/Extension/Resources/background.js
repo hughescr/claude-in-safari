@@ -15610,10 +15610,10 @@
     tools: [
       {
         name: "navigate",
-        description: "Navigate to a URL, or go forward/back in browser history. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Navigate to a URL, or go forward/back in browser history. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
-            tabId: { description: "Tab ID to navigate. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" },
+            tabId: { description: "Tab ID to navigate. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" },
             url: { description: 'The URL to navigate to. Can be provided with or without protocol (defaults to https://). Use "forward" to go forward in history or "back" to go back in history.', type: "string" }
           },
           required: ["url", "tabId"],
@@ -15621,8 +15621,8 @@
         }
       },
       {
-        name: "tabs_create_mcp",
-        description: "Creates a new empty tab in the MCP tab group. CRITICAL: You must get the context using tabs_context_mcp at least once before using other browser automation tools so you know what tabs exist.",
+        name: "tabs_create",
+        description: "Creates a new empty tab in the MCP tab group. CRITICAL: You must get the context using tabs_context at least once before using other browser automation tools so you know what tabs exist.",
         inputSchema: {
           properties: {},
           required: [],
@@ -15630,19 +15630,19 @@
         }
       },
       {
-        name: "tabs_close_mcp",
-        description: "Close a tab in the MCP tab group by its ID. Use to clean up tabs you're done with. Only tabs in this session's group are closable; call tabs_context_mcp first to get valid IDs. If you close the group's last tab, Chrome auto-removes the group — the next tabs_context_mcp with createIfEmpty starts fresh.",
+        name: "tabs_close",
+        description: "Close a tab in the MCP tab group by its ID. Use to clean up tabs you're done with. Only tabs in this session's group are closable; call tabs_context first to get valid IDs. If you close the group's last tab, Chrome auto-removes the group — the next tabs_context with createIfEmpty starts fresh.",
         inputSchema: {
           properties: {
-            tabId: { description: "The ID of the tab to close. Must be in this session's tab group. Get valid IDs from tabs_context_mcp.", type: "integer" }
+            tabId: { description: "The ID of the tab to close. Must be in this session's tab group. Get valid IDs from tabs_context.", type: "integer" }
           },
           required: ["tabId"],
           type: "object"
         }
       },
       {
-        name: "tabs_context_mcp",
-        description: "Get context information about the current MCP tab group. Returns all tab IDs inside the group if it exists. CRITICAL: You must get the context at least once before using other browser automation tools so you know what tabs exist. Each new conversation should create its own new tab (using tabs_create_mcp) rather than reusing existing tabs, unless the user explicitly asks to use an existing tab.",
+        name: "tabs_context",
+        description: "Get context information about the current MCP tab group. Returns all tab IDs inside the group if it exists. CRITICAL: You must get the context at least once before using other browser automation tools so you know what tabs exist. Each new conversation should create its own new tab (using tabs_create) rather than reusing existing tabs, unless the user explicitly asks to use an existing tab.",
         inputSchema: {
           properties: {
             createIfEmpty: { description: "Creates a new MCP tab group if none exists, creates a new Window with a new tab group containing an empty tab (which can be used for this conversation). If a MCP tab group already exists, this parameter has no effect.", type: "boolean" }
@@ -15653,14 +15653,14 @@
       },
       {
         name: "read_page",
-        description: "Get an accessibility tree representation of elements on the page. By default returns all elements including non-visible ones. Output is limited to 50000 characters by default. If the output exceeds this limit, you will receive an error asking you to specify a smaller depth or focus on a specific element using ref_id. Optionally filter for only interactive elements. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Get an accessibility tree representation of elements on the page. By default returns all elements including non-visible ones. Output is limited to 50000 characters by default. If the output exceeds this limit, you will receive an error asking you to specify a smaller depth or focus on a specific element using ref_id. Optionally filter for only interactive elements. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
             depth: { description: "Maximum depth of the tree to traverse (default: 15). Use a smaller depth if output is too large.", type: "number" },
             filter: { description: 'Filter elements: "interactive" for buttons/links/inputs only, "all" for all elements including non-visible ones (default: all elements)', enum: ["interactive", "all"], type: "string" },
             max_chars: { description: "Maximum characters for output (default: 50000). Set to a higher value if your client can handle large outputs.", type: "number" },
             ref_id: { description: "Reference ID of a parent element to read. Will return the specified element and all its children. Use this to focus on a specific part of the page when output is too large.", type: "string" },
-            tabId: { description: "Tab ID to read from. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID to read from. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["tabId"],
           type: "object"
@@ -15668,10 +15668,10 @@
       },
       {
         name: "get_page_text",
-        description: "Extract raw text content from the page, prioritizing article content. Ideal for reading articles, blog posts, or other text-heavy pages. Returns plain text without HTML formatting. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Extract raw text content from the page, prioritizing article content. Ideal for reading articles, blog posts, or other text-heavy pages. Returns plain text without HTML formatting. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
-            tabId: { description: "Tab ID to extract text from. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID to extract text from. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["tabId"],
           type: "object"
@@ -15679,11 +15679,11 @@
       },
       {
         name: "find",
-        description: `Find elements on the page using natural language. Can search for elements by their purpose (e.g., "search bar", "login button") or by text content (e.g., "organic mango product"). Returns up to 20 matching elements with references that can be used with other tools. If more than 20 matches exist, you'll be notified to use a more specific query. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.`,
+        description: `Find elements on the page using natural language. Can search for elements by their purpose (e.g., "search bar", "login button") or by text content (e.g., "organic mango product"). Returns up to 20 matching elements with references that can be used with other tools. If more than 20 matches exist, you'll be notified to use a more specific query. If you don't have a valid tab ID, use tabs_context first to get available tabs.`,
         inputSchema: {
           properties: {
             query: { description: 'Natural language description of what to find (e.g., "search bar", "add to cart button", "product title containing organic")', type: "string" },
-            tabId: { description: "Tab ID to search in. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID to search in. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["query", "tabId"],
           type: "object"
@@ -15691,11 +15691,11 @@
       },
       {
         name: "javascript_tool",
-        description: "Execute JavaScript code in the context of the current page. The code runs in the page's context and can interact with the DOM, window object, and page variables. Returns the result of the last expression or any thrown errors. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Execute JavaScript code in the context of the current page. The code runs in the page's context and can interact with the DOM, window object, and page variables. Returns the result of the last expression or any thrown errors. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
             action: { description: "Must be set to 'javascript_exec'", type: "string" },
-            tabId: { description: "Tab ID to execute the code in. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" },
+            tabId: { description: "Tab ID to execute the code in. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" },
             text: { description: "The JavaScript code to execute. The code will be evaluated in the page context. The result of the last expression will be returned automatically. Do NOT use 'return' statements - just write the expression you want to evaluate (e.g., 'window.myData.value' not 'return window.myData.value'). You can access and modify the DOM, call page functions, and interact with page variables.", type: "string" }
           },
           required: ["action", "text", "tabId"],
@@ -15704,11 +15704,11 @@
       },
       {
         name: "form_input",
-        description: "Set values in form elements using element reference ID from the read_page tool. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Set values in form elements using element reference ID from the read_page tool. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
             ref: { description: 'Element reference ID from the read_page tool (e.g., "ref_1", "ref_2")', type: "string" },
-            tabId: { description: "Tab ID to set form value in. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" },
+            tabId: { description: "Tab ID to set form value in. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" },
             value: { description: "The value to set. For checkboxes use boolean, for selects use option value or text, for other inputs use appropriate string/number.", oneOf: [{ type: "string" }, { type: "boolean" }, { type: "number" }] }
           },
           required: ["ref", "value", "tabId"],
@@ -15722,7 +15722,7 @@
           properties: {
             paths: { description: "The absolute paths to the files to upload. Can be a single file or multiple files.", items: { type: "string" }, type: "array" },
             ref: { description: 'Element reference ID of the file input from read_page or find tools (e.g., "ref_1", "ref_2").', type: "string" },
-            tabId: { description: "Tab ID where the file input is located. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID where the file input is located. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["paths", "ref", "tabId"],
           type: "object"
@@ -15730,14 +15730,14 @@
       },
       {
         name: "read_console_messages",
-        description: "Read browser console messages (console.log, console.error, console.warn, etc.) from a specific tab. Useful for debugging JavaScript errors, viewing application logs, or understanding what's happening in the browser console. Returns console messages from the current domain only. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs. IMPORTANT: Always provide a pattern to filter messages - without a pattern, you may get too many irrelevant messages.",
+        description: "Read browser console messages (console.log, console.error, console.warn, etc.) from a specific tab. Useful for debugging JavaScript errors, viewing application logs, or understanding what's happening in the browser console. Returns console messages from the current domain only. If you don't have a valid tab ID, use tabs_context first to get available tabs. IMPORTANT: Always provide a pattern to filter messages - without a pattern, you may get too many irrelevant messages.",
         inputSchema: {
           properties: {
             clear: { description: "If true, clear the console messages after reading to avoid duplicates on subsequent calls. Default is false.", type: "boolean" },
             limit: { description: "Maximum number of messages to return. Defaults to 100. Increase only if you need more results.", type: "number" },
             onlyErrors: { description: "If true, only return error and exception messages. Default is false (return all message types).", type: "boolean" },
             pattern: { description: "Regex pattern to filter console messages. Only messages matching this pattern will be returned (e.g., 'error|warning' to find errors and warnings, 'MyApp' to filter app-specific logs). You should always provide a pattern to avoid getting too many irrelevant messages.", type: "string" },
-            tabId: { description: "Tab ID to read console messages from. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID to read console messages from. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["tabId"],
           type: "object"
@@ -15745,12 +15745,12 @@
       },
       {
         name: "read_network_requests",
-        description: "Read HTTP network requests (XHR, Fetch, documents, images, etc.) from a specific tab. Useful for debugging API calls, monitoring network activity, or understanding what requests a page is making. Returns all network requests made by the current page, including cross-origin requests. Requests are automatically cleared when the page navigates to a different domain. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Read HTTP network requests (XHR, Fetch, documents, images, etc.) from a specific tab. Useful for debugging API calls, monitoring network activity, or understanding what requests a page is making. Returns all network requests made by the current page, including cross-origin requests. Requests are automatically cleared when the page navigates to a different domain. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
             clear: { description: "If true, clear the network requests after reading to avoid duplicates on subsequent calls. Default is false.", type: "boolean" },
             limit: { description: "Maximum number of requests to return. Defaults to 100. Increase only if you need more results.", type: "number" },
-            tabId: { description: "Tab ID to read network requests from. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" },
+            tabId: { description: "Tab ID to read network requests from. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" },
             urlPattern: { description: "Optional URL pattern to filter requests. Only requests whose URL contains this string will be returned (e.g., '/api/' to filter API calls, 'example.com' to filter by domain).", type: "string" }
           },
           required: ["tabId"],
@@ -15774,7 +15774,7 @@
       },
       {
         name: "computer",
-        description: `Use a mouse and keyboard to interact with a web browser, and take screenshots. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.
+        description: `Use a mouse and keyboard to interact with a web browser, and take screenshots. If you don't have a valid tab ID, use tabs_context first to get available tabs.
 * Whenever you intend to click on an element like an icon, you should consult a screenshot to determine the coordinates of the element before moving the cursor.
 * If you tried clicking on a program or link but it failed to load, even after waiting, try adjusting your click location so that the tip of the cursor visually falls on the element that you want to click.
 * Make sure to click any buttons, links, icons, etc with the cursor tip in the center of the element. Don't click boxes on their edges unless asked.`,
@@ -15791,7 +15791,7 @@
             scroll_amount: { description: "The number of scroll wheel ticks. Optional for `scroll`, defaults to 3.", maximum: 10, minimum: 1, type: "number" },
             scroll_direction: { description: "The direction to scroll. Required for `scroll`.", enum: ["up", "down", "left", "right"], type: "string" },
             start_coordinate: { description: "(x, y): The starting coordinates for `left_click_drag`.", items: { type: "number" }, maxItems: 2, minItems: 2, type: "array" },
-            tabId: { description: "Tab ID to execute the action on. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" },
+            tabId: { description: "Tab ID to execute the action on. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" },
             text: { description: 'The text to type (for `type` action) or the key(s) to press (for `key` action). For `key` action: Provide space-separated keys (e.g., "Backspace Backspace Delete"). Supports keyboard shortcuts using the platform\'s modifier key (use "cmd" on Mac, "ctrl" on Windows/Linux, e.g., "cmd+a" or "ctrl+a" for select all).', type: "string" }
           },
           required: ["action", "tabId"],
@@ -15800,11 +15800,11 @@
       },
       {
         name: "resize_window",
-        description: "Resize the current browser window to specified dimensions. Useful for testing responsive designs or setting up specific screen sizes. If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs.",
+        description: "Resize the current browser window to specified dimensions. Useful for testing responsive designs or setting up specific screen sizes. If you don't have a valid tab ID, use tabs_context first to get available tabs.",
         inputSchema: {
           properties: {
             height: { description: "Target window height in pixels", type: "number" },
-            tabId: { description: "Tab ID to get the window for. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" },
+            tabId: { description: "Tab ID to get the window for. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" },
             width: { description: "Target window width in pixels", type: "number" }
           },
           required: ["width", "height", "tabId"],
@@ -15818,7 +15818,7 @@
           properties: {
             command: { description: "The command name of the shortcut to execute (e.g., 'debug', 'summarize'). Do not include the leading slash.", type: "string" },
             shortcutId: { description: "The ID of the shortcut to execute", type: "string" },
-            tabId: { description: "Tab ID to execute the shortcut on. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID to execute the shortcut on. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["tabId"],
           type: "object"
@@ -15829,7 +15829,7 @@
         description: "List all available shortcuts and workflows (shortcuts and workflows are interchangeable). Returns shortcuts with their commands, descriptions, and whether they are workflows. Use shortcuts_execute to run a shortcut or workflow.",
         inputSchema: {
           properties: {
-            tabId: { description: "Tab ID to list shortcuts from. Must be a tab in the current group. Use tabs_context_mcp first if you don't have a valid tab ID.", type: "number" }
+            tabId: { description: "Tab ID to list shortcuts from. Must be a tab in the current group. Use tabs_context first if you don't have a valid tab ID.", type: "number" }
           },
           required: ["tabId"],
           type: "object"
@@ -15840,7 +15840,7 @@
         description: "Execute a sequence of browser tool calls in ONE round trip. Each item is {name, input} where input is exactly what you'd pass to that tool standalone. Actions execute SEQUENTIALLY (not in parallel) and stop on the first error. Use this tool extensively to quickly execute work whenever you can predict two or more steps ahead — e.g. navigate, click a field, type, press Return, screenshot. Each tool's own permission check runs per item — if an action navigates to a domain without permission, the next item's check fails and the batch stops. Screenshots and other images are returned interleaved with outputs; coordinates you write in THIS batch refer to the screenshot taken BEFORE this call. browser_batch cannot be nested.",
         inputSchema: {
           properties: {
-            actions: { description: 'List of tool calls to execute sequentially. Example: [{"name":"computer","input":{"action":"left_click","coordinate":[100,200],"tabId":123}},{"name":"computer","input":{"action":"type","text":"hello","tabId":123}},{"name":"navigate","input":{"url":"https://example.com","tabId":123}}]', items: { properties: { input: { description: "That tool's input — same shape you'd pass when calling it directly.", type: "object" }, name: { description: "Tool name (e.g. computer, navigate, find, tabs_create_mcp). browser_batch cannot be nested.", type: "string" } }, required: ["name", "input"], type: "object" }, minItems: 1, type: "array" }
+            actions: { description: 'List of tool calls to execute sequentially. Example: [{"name":"computer","input":{"action":"left_click","coordinate":[100,200],"tabId":123}},{"name":"computer","input":{"action":"type","text":"hello","tabId":123}},{"name":"navigate","input":{"url":"https://example.com","tabId":123}}]', items: { properties: { input: { description: "That tool's input — same shape you'd pass when calling it directly.", type: "object" }, name: { description: "Tool name (e.g. computer, navigate, find, tabs_create). browser_batch cannot be nested.", type: "string" } }, required: ["name", "input"], type: "object" }, minItems: 1, type: "array" }
           },
           required: ["actions"],
           type: "object"
@@ -15877,9 +15877,9 @@
   var typedSnapshot = tool_schemas_snapshot_default;
   var TOOL_NAMES = [
     "navigate",
-    "tabs_create_mcp",
-    "tabs_close_mcp",
-    "tabs_context_mcp",
+    "tabs_create",
+    "tabs_close",
+    "tabs_context",
     "read_page",
     "get_page_text",
     "find",
@@ -18919,11 +18919,11 @@
   }
   function parseCloseParams(params) {
     if (!isObject(params)) {
-      throw new InvalidParamsError("tabs_close_mcp: params must be an object");
+      throw new InvalidParamsError("tabs_close: params must be an object");
     }
     const { tabId } = params;
     if (typeof tabId !== "number" || !Number.isInteger(tabId)) {
-      throw new InvalidParamsError("tabs_close_mcp: tabId must be an integer", { received: tabId });
+      throw new InvalidParamsError("tabs_close: tabId must be an integer", { received: tabId });
     }
     return { tabId };
   }
@@ -18934,7 +18934,7 @@
         await browser.tabs.remove(tabId);
       } catch (err) {
         if (err instanceof Error && /no tab with id/i.test(err.message)) {
-          throw new TabNotFoundError(`tabs_close_mcp: tab ${tabId.toString()} not found`, { tabId });
+          throw new TabNotFoundError(`tabs_close: tab ${tabId.toString()} not found`, { tabId });
         }
         throw err;
       }
@@ -18946,11 +18946,11 @@
       return {};
     }
     if (!isObject(params)) {
-      throw new InvalidParamsError("tabs_context_mcp: params must be an object");
+      throw new InvalidParamsError("tabs_context: params must be an object");
     }
     const { createIfEmpty } = params;
     if (createIfEmpty !== undefined && typeof createIfEmpty !== "boolean") {
-      throw new InvalidParamsError("tabs_context_mcp: createIfEmpty must be boolean", { received: createIfEmpty });
+      throw new InvalidParamsError("tabs_context: createIfEmpty must be boolean", { received: createIfEmpty });
     }
     return { createIfEmpty };
   }
@@ -19040,9 +19040,9 @@
     const stubs = buildDefaultRegistry();
     const overlay = {
       navigate: buildNavigateHandler(deps.browser),
-      tabs_create_mcp: buildTabsCreateHandler(deps.browser),
-      tabs_close_mcp: buildTabsCloseHandler(deps.browser),
-      tabs_context_mcp: buildTabsContextHandler(deps.browser),
+      tabs_create: buildTabsCreateHandler(deps.browser),
+      tabs_close: buildTabsCloseHandler(deps.browser),
+      tabs_context: buildTabsContextHandler(deps.browser),
       read_page: buildReadPageHandler({ browser: deps.browser, refMap: deps.refMap }),
       get_page_text: buildGetPageTextHandler({ browser: deps.browser, refMap: deps.refMap }),
       find: buildFindHandler({ browser: deps.browser, refMap: deps.refMap }),

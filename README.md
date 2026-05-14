@@ -119,9 +119,9 @@ tools appear under the `mcp__claude-in-safari__*` prefix.
 | Tool | Category | Status | Notes |
 | --- | --- | --- | --- |
 | `navigate` | Navigation | implemented | |
-| `tabs_create_mcp` | Tabs | implemented | |
-| `tabs_close_mcp` | Tabs | implemented | |
-| `tabs_context_mcp` | Tabs | implemented | Lists all open tabs, not just connector-opened ones. |
+| `tabs_create` | Tabs | implemented | |
+| `tabs_close` | Tabs | implemented | |
+| `tabs_context` | Tabs | implemented | Lists all open tabs, not just connector-opened ones. |
 | `read_page` | DOM | implemented | |
 | `get_page_text` | DOM | implemented | |
 | `find` | DOM | implemented | |
@@ -141,8 +141,8 @@ tools appear under the `mcp__claude-in-safari__*` prefix.
 
 Categories at a glance:
 
-- **Tabs / navigation** — `navigate`, `tabs_create_mcp`, `tabs_close_mcp`,
-  `tabs_context_mcp`.
+- **Tabs / navigation** — `navigate`, `tabs_create`, `tabs_close`,
+  `tabs_context`.
 - **DOM** — `read_page`, `get_page_text`, `find`, `javascript_tool`.
 - **Input** — `form_input` (DOM), `computer` (native CGEvent).
 - **Capture** — `gif_creator`.

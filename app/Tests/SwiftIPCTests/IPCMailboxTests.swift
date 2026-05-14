@@ -535,7 +535,7 @@ final class IPCMailboxTests: XCTestCase {
         // Brief pause so the receiver is registered before we push.
         try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
 
-        try peer.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context_mcp", params: .object([:]))))
+        try peer.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context", params: .object([:]))))
 
         let env = try await received
         guard case .toolRequest(let req) = env else {
@@ -543,7 +543,7 @@ final class IPCMailboxTests: XCTestCase {
             return
         }
         XCTAssertEqual(req.id, id)
-        XCTAssertEqual(req.tool, "tabs_context_mcp")
+        XCTAssertEqual(req.tool, "tabs_context")
     }
 
     // MARK: - Fix-up #15 — flock-mediated bind / stale-socket recovery

@@ -11,7 +11,7 @@
         "params": {
           "actions": [
             {
-              "name": "tabs_context_mcp",
+              "name": "tabs_context",
               "input": {}
             },
             {
@@ -34,7 +34,7 @@
           "results": [
             {
               "ok": true,
-              "name": "tabs_context_mcp",
+              "name": "tabs_context",
               "result": {
                 "tabs": []
               }

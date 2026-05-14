@@ -3,7 +3,7 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildTabsCloseHandler } from '@/extension/tabs';
 
-describe('tabs_close_mcp', () => {
+describe('tabs_close', () => {
     it('closes a tab and returns { tabId, closed: true }', async () => {
         const browser = createMockBrowserApi({
             tabs: [{ id: 7, windowId: 1, index: 0, url: 'about:blank', title: '', active: true }],

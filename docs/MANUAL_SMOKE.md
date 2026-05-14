@@ -198,12 +198,12 @@ so `command` points at the new binary.
 Quit and re-open Claude Code so it picks up the new `mcpServers`
 entry. Tools appear under `mcp__claude-in-safari__*`.
 
-## 7. `tabs_context_mcp` — Safari should auto-launch [OK]
+## 7. `tabs_context` — Safari should auto-launch [OK]
 
 In a new Claude Code session, with Safari **quit**:
 
 ```text
-Use mcp__claude-in-safari__tabs_context_mcp
+Use mcp__claude-in-safari__tabs_context
 ```
 
 Expected behaviour:

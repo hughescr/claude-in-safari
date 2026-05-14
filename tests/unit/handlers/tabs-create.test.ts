@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { buildTabsCreateHandler } from '@/extension/tabs';
 
-describe('tabs_create_mcp', () => {
+describe('tabs_create', () => {
     it('creates a new tab and returns its identifying fields', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsCreateHandler(browser);

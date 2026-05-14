@@ -231,7 +231,7 @@ final class MCPServer {
         // each tool. Two layers of overlay run here:
         //
         //   * `applyAddendum` appends per-tool prose addenda to the
-        //     description (e.g. `tabs_context_mcp` returning all profile
+        //     description (e.g. `tabs_context` returning all profile
         //     tabs, `switch_browser` being unsupported single-instance).
         //   * `applyOverlay` rewrites targeted slots in the inputSchema
         //     (today: `form_input.value` accepts `string[]` to reach the

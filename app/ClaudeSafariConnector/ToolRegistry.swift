@@ -59,7 +59,7 @@ final class ToolRegistry {
 
     /// Per-tool description addenda appended to the upstream Chrome
     /// description when the tool is served on Safari. Keyed by the bare
-    /// tool name (e.g. `"tabs_context_mcp"`).
+    /// tool name (e.g. `"tabs_context"`).
     ///
     /// Why a serving-layer override instead of editing the snapshot? The
     /// snapshot is the upstream-pin source of truth (verified by
@@ -72,7 +72,7 @@ final class ToolRegistry {
     /// upstream description with a leading newline so the original sentence
     /// remains the lede.
     static let safariDescriptionAddenda: [String: String] = [
-        "tabs_context_mcp": "**Safari note**: this connector returns ALL open tabs in your Safari profile (not just MCP-managed ones — Safari has no equivalent of Chrome's tab-group concept). This is a deliberate enhancement over the Chrome connector for better cross-session discovery.",
+        "tabs_context": "**Safari note**: this connector returns ALL open tabs in your Safari profile (not just MCP-managed ones — Safari has no equivalent of Chrome's tab-group concept). This is a deliberate enhancement over the Chrome connector for better cross-session discovery.",
         "switch_browser": "**Safari note**: not supported on Safari (single-instance). This tool always returns NotSupportedError on Safari."
     ]
 

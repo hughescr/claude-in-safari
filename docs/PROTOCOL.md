@@ -71,7 +71,7 @@ Example `tool_request` (v=2):
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "kind": "tool_request",
   "mcpUuid": "A1B2C3D4E5F6",
-  "tool": "tabs_context_mcp",
+  "tool": "tabs_context",
   "params": {}
 }
 ```
@@ -310,7 +310,7 @@ so they are not mistaken for accidental:
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches.                                                    | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. |
 | `read_page` / `find` `data-claude-ref` markers | The connector adds `data-claude-ref` attributes to elements it has handed out as refs; pages that mutation-observe their own DOM can see this. | Low | Marker is namespaced and cleared on top-frame URL navigation only — SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so refs (and the underlying attributes on any nodes that survive the route) persist past a SPA route change; refs from before `pushState` may resolve to stale elements and surface as `InvalidRefError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts`. |
-| `tabs_context_mcp` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context_mcp` row) so callers know to expect cross-tab visibility. |
+| `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
 If a future surface adds a higher-severity leak (e.g. cross-origin DOM
 exfiltration, credential surfacing) it must be added here and reviewed
@@ -394,7 +394,7 @@ Every one of the 20 registered tools has at least one fixture under
 The 20 tools (matching `TOOL_NAMES` in `src/shared/protocol.ts`):
 
 ```
-navigate, tabs_create_mcp, tabs_close_mcp, tabs_context_mcp,
+navigate, tabs_create, tabs_close, tabs_context,
 read_page, get_page_text, find, javascript_tool, form_input,
 file_upload, read_console_messages, read_network_requests,
 gif_creator, computer, resize_window, shortcuts_execute,
@@ -403,10 +403,23 @@ shortcuts_list, browser_batch, upload_image, switch_browser
 
 ## Safari-specific schema differences
 
+### Intentional divergence: tool naming
+
+The three tab-management tools drop the vestigial `_mcp` suffix that the
+upstream Chrome connector uses. The Safari connector exposes them as
+`tabs_create`, `tabs_close`, and `tabs_context` (not `tabs_create_mcp`,
+`tabs_close_mcp`, `tabs_context_mcp`). The snapshot and all fixture files
+reflect this renamed set. The `upstream-pin.test.ts` gate likewise tests
+against the Safari names. This is a deliberate ergonomic improvement; the
+`_mcp` suffix was an implementation artifact that added noise to prompts
+without conveying new information.
+
+### Runtime overlays
+
 The schema snapshot at `tests/fixtures/tool-schemas.snapshot.json` is the
-**upstream-pin source of truth** and stays character-for-character
-verbatim from upstream `mcp__claude-in-chrome__*`. Safari-specific
-divergences are applied at runtime by two parallel overlays in
+**upstream-pin source of truth** for the remaining 17 tools; it reflects
+the renamed tabs tools described above. Safari-specific runtime divergences
+beyond tool naming are applied at runtime by two parallel overlays in
 `app/ClaudeSafariConnector/ToolRegistry.swift`, NOT by mutating the
 snapshot file. The overlays run on **both** code paths that touch the
 schema:
@@ -432,7 +445,7 @@ validation to the Swift side it must teach `SchemaValidator` about
 - **`safariDescriptionAddenda`** — per-tool prose appended to the
   upstream tool description (separated by a blank line). Used when
   Safari behavior diverges from the description's wording (e.g.
-  `tabs_context_mcp` returns all profile tabs, `switch_browser` is
+  `tabs_context` returns all profile tabs, `switch_browser` is
   unsupported single-instance).
 
 - **`safariSchemaOverlays`** — per-tool `inputSchema` deltas applied

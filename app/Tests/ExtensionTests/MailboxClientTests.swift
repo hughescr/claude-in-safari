@@ -177,7 +177,7 @@ final class MailboxClientTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeRequest(id: String = UUID().uuidString) -> Envelope {
-        .toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context_mcp", params: .object([:])))
+        .toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context", params: .object([:])))
     }
 
     private func makeOkResponse(id: String) -> Envelope {
@@ -214,7 +214,7 @@ final class MailboxClientTests: XCTestCase {
             try? server.send(.toolResponse(.okResponse(id: req.id, mcpUuid: req.mcpUuid, result: .string("pong"))))
         }
 
-        let req = ToolRequest(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context_mcp", params: .object([:]))
+        let req = ToolRequest(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context", params: .object([:]))
         try client.send(.toolRequest(req))
 
         let resp = try await client.awaitResponse(id: req.id, timeout: 2.0)

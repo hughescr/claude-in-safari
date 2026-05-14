@@ -160,9 +160,9 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
     const overlay: Partial<Record<ToolName, ToolHandler>> = {
         // Browser / DOM / input handlers
         navigate:              buildNavigateHandler(deps.browser),
-        tabs_create_mcp:       buildTabsCreateHandler(deps.browser),
-        tabs_close_mcp:        buildTabsCloseHandler(deps.browser),
-        tabs_context_mcp:      buildTabsContextHandler(deps.browser),
+        tabs_create:           buildTabsCreateHandler(deps.browser),
+        tabs_close:            buildTabsCloseHandler(deps.browser),
+        tabs_context:          buildTabsContextHandler(deps.browser),
         read_page:             buildReadPageHandler({ browser: deps.browser, refMap: deps.refMap }),
         get_page_text:         buildGetPageTextHandler({ browser: deps.browser, refMap: deps.refMap }),
         find:                  buildFindHandler({ browser: deps.browser, refMap: deps.refMap }),

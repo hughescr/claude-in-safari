@@ -3,7 +3,7 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { InvalidParamsError } from '@/errors';
 import { buildTabsContextHandler } from '@/extension/tabs';
 
-describe('tabs_context_mcp', () => {
+describe('tabs_context', () => {
     it('returns all open tabs as a tab list', async () => {
         const browser = createMockBrowserApi({
             tabs: [

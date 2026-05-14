@@ -1,5 +1,5 @@
 /**
- * `tabs_create_mcp`, `tabs_close_mcp`, `tabs_context_mcp` handlers.
+ * `tabs_create`, `tabs_close`, `tabs_context` handlers.
  *
  * Chrome's connector implements an "MCP tab group" — a managed set of tabs
  * scoped to the conversation. Safari's WebExtensions API has no tab-group
@@ -33,7 +33,7 @@ export interface TabsBrowserApi {
     }
 }
 
-// ──────────────── tabs_create_mcp ────────────────
+// ──────────────── tabs_create ────────────────
 
 interface TabsCreateResult {
     tabId:    number
@@ -58,18 +58,18 @@ function shapeCreateResult(tab: BrowserTabSnapshot): TabsCreateResult {
     };
 }
 
-// ──────────────── tabs_close_mcp ────────────────
+// ──────────────── tabs_close ────────────────
 
 interface TabsCloseParams { tabId: number }
 interface TabsCloseResult { tabId: number, closed: true }
 
 function parseCloseParams(params: unknown): TabsCloseParams {
     if(!isObject(params)) {
-        throw new InvalidParamsError('tabs_close_mcp: params must be an object');
+        throw new InvalidParamsError('tabs_close: params must be an object');
     }
     const { tabId } = params;
     if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
-        throw new InvalidParamsError('tabs_close_mcp: tabId must be an integer', { received: tabId });
+        throw new InvalidParamsError('tabs_close: tabId must be an integer', { received: tabId });
     }
     return { tabId };
 }
@@ -81,7 +81,7 @@ export function buildTabsCloseHandler(browser: TabsBrowserApi): (params: unknown
             await browser.tabs.remove(tabId);
         } catch (err) {
             if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`tabs_close_mcp: tab ${tabId.toString()} not found`, { tabId });
+                throw new TabNotFoundError(`tabs_close: tab ${tabId.toString()} not found`, { tabId });
             }
             throw err;
         }
@@ -89,7 +89,7 @@ export function buildTabsCloseHandler(browser: TabsBrowserApi): (params: unknown
     };
 }
 
-// ──────────────── tabs_context_mcp ────────────────
+// ──────────────── tabs_context ────────────────
 
 interface TabsContextParams { createIfEmpty?: boolean }
 interface TabsContextEntry {
@@ -109,11 +109,11 @@ function parseContextParams(params: unknown): TabsContextParams {
         return {};
     }
     if(!isObject(params)) {
-        throw new InvalidParamsError('tabs_context_mcp: params must be an object');
+        throw new InvalidParamsError('tabs_context: params must be an object');
     }
     const { createIfEmpty } = params;
     if(createIfEmpty !== undefined && typeof createIfEmpty !== 'boolean') {
-        throw new InvalidParamsError('tabs_context_mcp: createIfEmpty must be boolean', { received: createIfEmpty });
+        throw new InvalidParamsError('tabs_context: createIfEmpty must be boolean', { received: createIfEmpty });
     }
     return { createIfEmpty };
 }
@@ -153,7 +153,7 @@ export function buildTabsContextHandler(browser: TabsBrowserApi): (params: unkno
         // `id` to be undefined (e.g. tabs not yet committed), but we'd
         // rather drop them than confuse downstream tools that key on
         // tabId. We do NOT throw — a single half-realized tab shouldn't
-        // kill the whole `tabs_context_mcp` call.
+        // kill the whole `tabs_context` call.
         //
         // No structured logger is wired at this layer (planned: P5/P6);
         // raw `console.*` is banned by the project's ast-grep rule.

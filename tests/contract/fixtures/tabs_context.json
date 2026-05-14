@@ -1,5 +1,5 @@
 {
-  "tool": "tabs_context_mcp",
+  "tool": "tabs_context",
   "examples": [
     {
       "name": "happy-path",
@@ -7,7 +7,7 @@
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000030",
         "kind": "tool_request",
-        "tool": "tabs_context_mcp",
+        "tool": "tabs_context",
         "params": {},
         "mcpUuid": "A1B2C3D4E5F6"
       },
@@ -37,7 +37,7 @@
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000031",
         "kind": "tool_request",
-        "tool": "tabs_context_mcp",
+        "tool": "tabs_context",
         "params": {
           "createIfEmpty": true
         },
@@ -69,7 +69,7 @@
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000032",
         "kind": "tool_request",
-        "tool": "tabs_context_mcp",
+        "tool": "tabs_context",
         "params": {},
         "mcpUuid": "A1B2C3D4E5F6"
       },
@@ -80,10 +80,10 @@
         "ok": false,
         "error": {
           "code": "mailbox_timeout",
-          "message": "tabs_context_mcp: extension did not respond within 5000ms",
+          "message": "tabs_context: extension did not respond within 5000ms",
           "data": {
             "timeoutMs": 5000,
-            "tool": "tabs_context_mcp"
+            "tool": "tabs_context"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"

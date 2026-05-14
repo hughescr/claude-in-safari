@@ -19,19 +19,19 @@ final class WireProtocolClarityTests: XCTestCase {
 
     // MARK: - Fix 1: description addendum
 
-    /// The `tabs_context_mcp` upstream description claims tab-group-scoped
+    /// The `tabs_context` upstream description claims tab-group-scoped
     /// behavior ("Returns all tab IDs inside the group"); Safari's
     /// implementation returns ALL tabs in the profile (intentional UX
     /// win — see `docs/PROTOCOL.md` "Known information leaks"). The
     /// addendum must be appended so the model has the right mental model.
-    func testTabsContextMcpAddendumIsAppended() throws {
+    func testTabsContextAddendumIsAppended() throws {
         let registry = try ToolRegistry(bundle: .main)
-        guard let resolved = registry.displayDescription(for: "tabs_context_mcp") else {
-            XCTFail("tabs_context_mcp not found in registry")
+        guard let resolved = registry.displayDescription(for: "tabs_context") else {
+            XCTFail("tabs_context not found in registry")
             return
         }
-        guard let original = registry.getTool(name: "tabs_context_mcp")?.description else {
-            XCTFail("tabs_context_mcp definition missing")
+        guard let original = registry.getTool(name: "tabs_context")?.description else {
+            XCTFail("tabs_context definition missing")
             return
         }
         // The original (upstream) description must remain the prefix —
@@ -101,12 +101,12 @@ final class WireProtocolClarityTests: XCTestCase {
         let unknown = ToolRegistry.applyAddendum(name: "imaginary_tool", base: base)
         XCTAssertEqual(unknown, base)
 
-        let mapped = ToolRegistry.applyAddendum(name: "tabs_context_mcp", base: base)
+        let mapped = ToolRegistry.applyAddendum(name: "tabs_context", base: base)
         XCTAssertTrue(mapped.hasPrefix(base))
         XCTAssertTrue(mapped.contains("Safari note"))
         // Idempotent under same inputs.
         XCTAssertEqual(
-            ToolRegistry.applyAddendum(name: "tabs_context_mcp", base: base),
+            ToolRegistry.applyAddendum(name: "tabs_context", base: base),
             mapped
         )
     }

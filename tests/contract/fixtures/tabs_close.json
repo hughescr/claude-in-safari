@@ -1,5 +1,5 @@
 {
-  "tool": "tabs_close_mcp",
+  "tool": "tabs_close",
   "examples": [
     {
       "name": "happy-path",
@@ -7,7 +7,7 @@
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000020",
         "kind": "tool_request",
-        "tool": "tabs_close_mcp",
+        "tool": "tabs_close",
         "params": {
           "tabId": 7
         },
@@ -31,7 +31,7 @@
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000021",
         "kind": "tool_request",
-        "tool": "tabs_close_mcp",
+        "tool": "tabs_close",
         "params": {
           "tabId": 999
         },
@@ -44,7 +44,7 @@
         "ok": false,
         "error": {
           "code": "tab_not_found",
-          "message": "tabs_close_mcp: tab 999 not found",
+          "message": "tabs_close: tab 999 not found",
           "data": {
             "tabId": 999
           }

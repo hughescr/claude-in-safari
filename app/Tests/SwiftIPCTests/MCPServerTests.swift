@@ -182,7 +182,7 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(imgBlock["mimeType"], .string("image/png"))
     }
 
-    /// Non-image result (e.g. tabs_context_mcp shape) with no dataUrl field
+    /// Non-image result (e.g. tabs_context shape) with no dataUrl field
     /// should fall through to a single text block, unchanged.
     func testBuildContentBlocks_noDataUrlProducesSingleTextBlock() {
         let result: JSONValue = .object([

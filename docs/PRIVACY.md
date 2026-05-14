@@ -69,7 +69,7 @@ nothing is collected proactively.
 
 | Surface | What is accessed | When |
 | --- | --- | --- |
-| **Open tabs** | URL, title, and tab id of every tab in the current Safari profile. | On `tabs_context_mcp` calls. |
+| **Open tabs** | URL, title, and tab id of every tab in the current Safari profile. | On `tabs_context` calls. |
 | **Page DOM** | Rendered HTML of the active document, including text content, attribute values, and any `data-*` attributes. | On `read_page`, `get_page_text`, `find`, and `javascript_tool` calls. |
 | **Page console output** | `console.log` / `info` / `warn` / `error` / `debug` from the active page after the content script attaches. Stored per-tab in a bounded ring buffer in the extension's service worker. Cleared on tab close. | On `read_console_messages` calls. |
 | **Network activity (in-page)** | Page-initiated `fetch` and `XMLHttpRequest` calls — URL, method, status, and a truncated body. **Not** intercepted: navigation, image / CSS / font loads, `WebSocket`, `EventSource`, `navigator.sendBeacon`. Same per-tab ring-buffer pattern as console messages. | On `read_network_requests` calls. |
@@ -137,7 +137,7 @@ below.
 
 The user retains direct, immediate control at every level:
 
-- **Close sensitive tabs** before invoking the connector. `tabs_context_mcp`
+- **Close sensitive tabs** before invoking the connector. `tabs_context`
   returns every open tab in the current profile, including tabs the model
   did not open.
 - **Decline Accessibility permission** to disable input synthesis. The

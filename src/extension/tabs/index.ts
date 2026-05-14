@@ -1,8 +1,8 @@
 /**
  * Public barrel for the `ext-tabs` module.
  *
- * Exposes the tool handlers for `navigate`, `tabs_create_mcp`,
- * `tabs_close_mcp`, `tabs_context_mcp`, and `resize_window`. The internal
+ * Exposes the tool handlers for `navigate`, `tabs_create`,
+ * `tabs_close`, `tabs_context`, and `resize_window`. The internal
  * Params/Result interfaces stay private to the handler files; the wire shape
  * is established by the handlers' return values, not by an exported type.
  */

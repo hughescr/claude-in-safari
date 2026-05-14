@@ -9,9 +9,9 @@ import {
 
 const EXPECTED_NAMES = [
     'navigate',
-    'tabs_create_mcp',
-    'tabs_close_mcp',
-    'tabs_context_mcp',
+    'tabs_create',
+    'tabs_close',
+    'tabs_context',
     'read_page',
     'get_page_text',
     'find',

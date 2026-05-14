@@ -361,9 +361,9 @@ function buildContractRegistry(): { registry: ToolRegistry } {
 
     const overlay: Partial<Record<ToolName, ToolHandler>> = {
         navigate:              buildNavigateHandler(browser),
-        tabs_create_mcp:       buildTabsCreateHandler(browser),
-        tabs_close_mcp:        buildTabsCloseHandler(browser),
-        tabs_context_mcp:      buildTabsContextHandler(browser),
+        tabs_create:       buildTabsCreateHandler(browser),
+        tabs_close:        buildTabsCloseHandler(browser),
+        tabs_context:      buildTabsContextHandler(browser),
         read_page:             buildReadPageHandler({ browser, refMap }),
         get_page_text:         buildGetPageTextHandler({ browser, refMap }),
         find:                  buildFindHandler({ browser, refMap }),
@@ -405,33 +405,33 @@ const CONTRACTS: ToolContract[] = [
         ],
     },
     {
-        tool:  'tabs_create_mcp',
+        tool:  'tabs_create',
         cases: [{
             name:    'happy',
-            request: { tool: 'tabs_create_mcp', params: {} },
+            request: { tool: 'tabs_create', params: {} },
             expect:  { ok: true },
         }],
     },
     {
-        tool:  'tabs_close_mcp',
+        tool:  'tabs_close',
         cases: [
             {
                 name:    'happy',
-                request: { tool: 'tabs_close_mcp', params: { tabId: 1 } },
+                request: { tool: 'tabs_close', params: { tabId: 1 } },
                 expect:  { ok: true },
             },
             {
                 name:    'tab-not-found',
-                request: { tool: 'tabs_close_mcp', params: { tabId: 999 } },
+                request: { tool: 'tabs_close', params: { tabId: 999 } },
                 expect:  { ok: false, errorCode: ErrorCode.TabNotFound },
             },
         ],
     },
     {
-        tool:  'tabs_context_mcp',
+        tool:  'tabs_context',
         cases: [{
             name:    'happy',
-            request: { tool: 'tabs_context_mcp', params: {} },
+            request: { tool: 'tabs_context', params: {} },
             expect:  { ok: true },
         }],
     },
@@ -665,7 +665,7 @@ const CONTRACTS: ToolContract[] = [
         tool:  'browser_batch',
         cases: [{
             name:    'happy',
-            request: { tool: 'browser_batch', params: { actions: [{ name: 'tabs_context_mcp', input: {} }] } },
+            request: { tool: 'browser_batch', params: { actions: [{ name: 'tabs_context', input: {} }] } },
             expect:  { ok: true },
         }],
     },
