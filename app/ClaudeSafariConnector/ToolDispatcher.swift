@@ -132,6 +132,15 @@ final class ToolDispatcher: @unchecked Sendable {
             return nativeResult
         }
 
+        return try await dispatchViaSafari(name: name, params: params)
+    }
+
+    /// Send a tool_request to the Safari extension's background JS and
+    /// await the response. This is the "default path" of `call()` factored
+    /// out so the native fast-path (e.g. ref-based clicks that need to
+    /// resolve a DOM element rect before synthesizing a CGEvent) can
+    /// re-enter the JS path without recursing into `tryNativeDispatch`.
+    private func dispatchViaSafari(name: String, params: JSONValue) async throws -> JSONValue {
         // Cold-launch pre-check: gate dispatch on Safari being running AND
         // the bg page being ready.
         //
@@ -447,7 +456,7 @@ final class ToolDispatcher: @unchecked Sendable {
         do {
             switch name {
             case "computer":
-                return try dispatchComputerNatively(params: params)
+                return try await dispatchComputerNatively(params: params)
             case "resize_window":
                 return try dispatchResizeWindowNatively(params: params)
             default:
@@ -472,20 +481,41 @@ final class ToolDispatcher: @unchecked Sendable {
     /// the JS extension). When `coordinate` is absent we therefore return
     /// nil so the call falls through to the mailbox/JS path, which knows
     /// how to look up a ref → element → bounding rect.
-    private func dispatchComputerNatively(params: JSONValue) throws -> JSONValue? {
+    private func dispatchComputerNatively(params: JSONValue) async throws -> JSONValue? {
         guard let bridge = inputBridge else { return nil }
         guard case let .object(obj) = params else { return nil }
         guard case let .string(action)? = obj["action"] else { return nil }
 
         switch action {
         case "left_click", "right_click", "double_click", "triple_click":
-            // If only `ref` is supplied (or neither), defer to the JS path
-            // which owns the ref-map. If both are supplied we prefer
-            // `coordinate` (the schema doesn't formally define
-            // precedence; coordinate is the more direct input and the JS
-            // path makes the same choice).
-            guard obj["coordinate"] != nil, !isJSONNull(obj["coordinate"]) else { return nil }
-            let viewportPoint = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+            // Two cases, both routed through CGEvent:
+            //   1. `coordinate` present → use it directly (model already
+            //      knows the viewport coordinate it wants to click).
+            //   2. `coordinate` absent + `ref` present → ask JS to resolve
+            //      the ref's element rect, take its center as the viewport
+            //      coordinate, then synthesize CGEvent at that point.
+            //
+            // Neither present (or both absent of meaningful values) → defer
+            // to the JS handler, which will return InvalidParamsError with
+            // a helpful message.
+            let hasCoordinate = obj["coordinate"] != nil && !isJSONNull(obj["coordinate"])
+            let hasRef = obj["ref"] != nil && !isJSONNull(obj["ref"])
+            let viewportPoint: CGPoint
+            if hasCoordinate {
+                viewportPoint = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+            } else if hasRef {
+                // Resolve the ref via the JS handler running in the
+                // extension's background page. The JS side has access to
+                // the per-tab ref-map and can call `getBoundingClientRect`
+                // on the live element. The `_resolveOnly` internal flag
+                // tells the JS handler to skip its synthetic-event
+                // dispatch and return only the resolved coordinate.
+                viewportPoint = try await resolveRefToViewportCoordinate(action: action, originalObj: obj)
+            } else {
+                // No coordinate, no ref — let the JS handler emit its
+                // standard "coordinate or ref required" error.
+                return nil
+            }
             let modifiers = try parseModifiers(obj["modifiers"])
             // Resolve Safari PID + WebArea frame, then translate the
             // viewport coordinate (CSS pixels from the WebArea origin)
@@ -501,13 +531,18 @@ final class ToolDispatcher: @unchecked Sendable {
             case "triple_click":  try bridge.tripleClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
             default: break
             }
-            // Echo back the viewport coordinate the caller asked for, not
-            // the translated screen point — the model thinks in viewport
+            // Echo back the viewport coordinate the caller asked for (or
+            // resolved from the ref). The model thinks in viewport
             // coordinates, and surfacing the internal screen-point math
             // would just be noise.
-            return successPayload(obj: obj, action: action, extra: [
+            var extra: [String: JSONValue] = [
                 "coordinate": jsonCoordinate(viewportPoint)
-            ])
+            ]
+            if hasRef, case let .string(ref)? = obj["ref"] {
+                extra["ref"] = .string(ref)
+                extra["clicked"] = .bool(true)
+            }
+            return successPayload(obj: obj, action: action, extra: extra)
 
         case "left_click_drag":
             // Drags need both endpoints as pixel coordinates. If either
@@ -579,6 +614,52 @@ final class ToolDispatcher: @unchecked Sendable {
             // scroll_to, hover, zoom) is served by the JS handler.
             return nil
         }
+    }
+
+    /// Ask the JS-side `computer` handler to resolve `params.ref` to the
+    /// center of its `getBoundingClientRect()`, expressed in viewport CSS
+    /// pixels. Used by the click-family native dispatch when `ref` is
+    /// supplied without a `coordinate` — the JS side owns the per-tab
+    /// ref-map and can read the live element's geometry; Swift then takes
+    /// that coordinate, converts viewport → screen via the WebArea frame,
+    /// and synthesizes a CGEvent click.
+    ///
+    /// The `_resolveOnly` internal flag instructs the JS handler to SKIP
+    /// dispatching synthetic DOM events (which would otherwise double-fire
+    /// alongside the CGEvent click) and just return the resolved
+    /// coordinate. The flag is invisible to MCP clients: it's added by the
+    /// dispatcher, consumed by the JS handler, and never appears in
+    /// upstream-schema-compatible requests.
+    private func resolveRefToViewportCoordinate(
+        action: String,
+        originalObj: [String: JSONValue]
+    ) async throws -> CGPoint {
+        // Build a minimal params object: action, tabId, ref, plus the
+        // internal `_resolveOnly: true` sentinel. We deliberately omit
+        // modifiers / start_coordinate / etc — the JS resolve-only path
+        // only needs the ref.
+        var resolveObj: [String: JSONValue] = [
+            "action":       .string(action),
+            "_resolveOnly": .bool(true)
+        ]
+        if let tabId = originalObj["tabId"] {
+            resolveObj["tabId"] = tabId
+        }
+        if let ref = originalObj["ref"] {
+            resolveObj["ref"] = ref
+        }
+        let result = try await dispatchViaSafari(name: "computer", params: .object(resolveObj))
+        // The JS resolve-only path returns `{ coordinate: [x, y], ref, ... }`.
+        guard case let .object(resp) = result,
+              case let .array(arr)? = resp["coordinate"],
+              arr.count == 2 else {
+            throw DispatchError.internalError(
+                "ref-resolve: JS returned malformed coordinate for action \(action)"
+            )
+        }
+        let x = try numericDouble(arr[0], context: "ref-resolve coordinate[0]")
+        let y = try numericDouble(arr[1], context: "ref-resolve coordinate[1]")
+        return CGPoint(x: x, y: y)
     }
 
     /// Look up Safari's PID; throw `BridgeError.safariNotRunning` if

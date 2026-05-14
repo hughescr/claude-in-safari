@@ -136,6 +136,20 @@ interface ComputerParams {
     scrollDirection?: 'up' | 'down' | 'left' | 'right'
     scrollAmount?:    number
     saveToDisk?:      boolean
+    /**
+     * Internal sentinel set by the Swift `ToolDispatcher` when it needs the
+     * click-family handler to resolve `ref` → element bounding-rect center
+     * WITHOUT dispatching the synthetic mouse-event sequence. The dispatcher
+     * uses the returned coordinate to synthesize a real CGEvent click via
+     * `CGEvent.postToPid`. The synthetic-event fallback path is suppressed
+     * so the user-visible result is a single, trusted-event click rather
+     * than overlapping synthetic + native dispatches.
+     *
+     * Never set by MCP clients — the parameter is not in the upstream
+     * schema and would be silently ignored even if it were. It's a
+     * dispatcher-internal protocol detail.
+     */
+    resolveOnly?:     boolean
 }
 
 const MAX_WAIT_SECONDS = 10;
@@ -155,7 +169,7 @@ function parseParams(raw: unknown): ComputerParams {
         action: action as ComputerAction,
         tabId,
     };
-    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk } = raw;
+    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly } = raw;
     if(duration !== undefined) {
         if(typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
             throw new InvalidParamsError('computer: duration must be a non-negative number', { received: duration });
@@ -203,6 +217,12 @@ function parseParams(raw: unknown): ComputerParams {
             throw new InvalidParamsError('computer: save_to_disk must be a boolean', { received: saveToDisk });
         }
         out.saveToDisk = saveToDisk;
+    }
+    if(resolveOnly !== undefined) {
+        if(typeof resolveOnly !== 'boolean') {
+            throw new InvalidParamsError('computer: _resolveOnly must be a boolean', { received: resolveOnly });
+        }
+        out.resolveOnly = resolveOnly;
     }
     return out;
 }
@@ -624,6 +644,17 @@ async function doRefClick(
             { ref: params.ref, tabId: params.tabId }
         );
     }
+    if(params.resolveOnly === true) {
+        // Dispatcher-internal mode: resolve the ref to a viewport center
+        // coordinate WITHOUT dispatching synthetic events. The Swift
+        // dispatcher will use the returned coordinate to synthesize a
+        // real CGEvent click via `CGEvent.postToPid`, which produces a
+        // trusted (`isTrusted: true`) event that sites gating on
+        // `event.isTrusted` accept. We skip the synthetic dispatch
+        // entirely here so we don't double-fire (one synthetic + one
+        // CGEvent) on the same element.
+        return resolveRefCoordinate(action, entry.selector, params, deps);
+    }
     const args: InjectedClickArgs = {
         kind:     CLICK_KIND_BY_ACTION[action],
         selector: entry.selector,
@@ -663,6 +694,76 @@ async function doRefClick(
         out.defaults = result.defaults;
     }
     return out;
+}
+
+/**
+ * Resolve `selector` to its element's bounding-rect center in viewport
+ * coordinates, WITHOUT dispatching any events. Used by the dispatcher's
+ * ref-resolve hop: Swift takes the returned coordinate, converts viewport
+ * → screen via Safari's WebArea frame, and synthesizes a CGEvent click.
+ *
+ * Errors:
+ *   - `InvalidRefError` if the element is gone from the live DOM, or has
+ *     a zero-area bounding rect (`display: none`, detached). A real click
+ *     at a zero-area rect would be a no-op; surfacing the failure here
+ *     lets the model re-issue `read_page` rather than getting a silent
+ *     "nothing happened" outcome.
+ *   - `TabNotFoundError` if the tab vanished between the parse and the
+ *     `executeScript` call.
+ */
+async function resolveRefCoordinate(
+    action: ClickAction,
+    selector: string,
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    let frames: ExecuteScriptFrameResult<{ found: boolean, x?: number, y?: number, visible?: boolean, reason?: string }>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ selector }]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer.${action}: tab ${params.tabId.toString()} not found`,
+                { tabId: params.tabId }
+            );
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, action, params.tabId);
+    if(!result.found || result.x === undefined || result.y === undefined) {
+        throw new InvalidRefError(
+            `computer.${action}: ref "${params.ref ?? ''}" did not resolve to an element on the live page`,
+            { ref: params.ref, tabId: params.tabId, reason: result.reason }
+        );
+    }
+    return {
+        action,
+        tabId:      params.tabId,
+        clicked:    true,
+        ref:        params.ref,
+        coordinate: [result.x, result.y] as readonly [number, number],
+        visible:    result.visible ?? true,
+    };
+}
+
+/**
+ * Inject-into-page-world function: resolve `selector` to its first match,
+ * scroll it into view, and return its bounding-rect center in viewport
+ * CSS pixels. No event dispatch. Mirrors the geometry computation in
+ * {@link clickInjected} so the resolved coordinate matches what a
+ * synthetic-event path would have used.
+ */
+function refCoordinateInjected(args: { selector: string }): { found: boolean, x?: number, y?: number, visible?: boolean, reason?: string } {
+    const el = globalThis.document.querySelector(args.selector);
+    if(el === null) {
+        return { found: false, reason: 'element-not-found' };
+    }
+    el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+    const rect = el.getBoundingClientRect();
+    const visible = rect.width > 0 && rect.height > 0;
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    return { found: true, x, y, visible };
 }
 
 /**

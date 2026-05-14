@@ -347,6 +347,75 @@ describe('computer', () => {
             expect(browser.executeCalls).toHaveLength(0);
         });
 
+        describe('_resolveOnly (dispatcher-internal ref resolution)', () => {
+            // When the Swift dispatcher needs to click a ref-based target
+            // via CGEvent, it issues an internal `_resolveOnly: true` flag
+            // so the JS handler returns the rect-center coordinate WITHOUT
+            // dispatching synthetic events. Swift then converts the
+            // viewport coordinate to a screen point and synthesizes a real
+            // CGEvent click via `CGEvent.postToPid` — no double-fire.
+
+            it('returns rect-center coordinate without dispatching synthetic events', async () => {
+                resetRefMapForTesting();
+                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-resolve"]');
+                let injectedName = '';
+                const browser = makeBrowser({
+                    executeScriptStub: (call) => {
+                        injectedName = call.fnName;
+                        // Resolve-only injection returns the geometry, not
+                        // a synthetic-click outcome. Mirror what
+                        // `refCoordinateInjected` produces in production.
+                        return { found: true, x: 42, y: 99, visible: true };
+                    },
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                const result = await handler({
+                    action:        'left_click',
+                    tabId:         1,
+                    ref:           entry.refId,
+                    _resolveOnly:  true,
+                }, TEST_CTX);
+                expect(result.clicked).toBe(true);
+                expect(result.coordinate).toEqual([42, 99]);
+                expect(result.ref).toBe(entry.refId);
+                // Critical: the resolve-only path must call
+                // refCoordinateInjected, NOT clickInjected — clickInjected
+                // would dispatch synthetic events that we don't want to
+                // overlap with the upcoming CGEvent click.
+                expect(injectedName).toContain('refCoordinate');
+            });
+
+            it('throws InvalidRefError when resolve-only returns found:false', async () => {
+                resetRefMapForTesting();
+                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+                const browser = makeBrowser({
+                    executeScriptStub: () => ({ found: false, reason: 'element-not-found' }),
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                await expect(handler({
+                    action:        'left_click',
+                    tabId:         1,
+                    ref:           entry.refId,
+                    _resolveOnly:  true,
+                }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
+            });
+
+            it('throws InvalidRefError when resolve-only ref is missing from the map', async () => {
+                resetRefMapForTesting();
+                const browser = makeBrowser();
+                const handler = buildComputerHandler({ browser, refMap });
+                await expect(handler({
+                    action:        'left_click',
+                    tabId:         1,
+                    ref:           'ref_404',
+                    _resolveOnly:  true,
+                }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
+                // No script call should have happened — we fail at
+                // ref-map resolution before injection.
+                expect(browser.executeCalls).toHaveLength(0);
+            });
+        });
+
         it('throws InvalidRefError when the page reports element-not-found', async () => {
             resetRefMapForTesting();
             const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
