@@ -261,7 +261,14 @@ final class MCPServer {
             sendError(id: req.id, code: -32602, message: "Invalid params: missing 'name'")
             return
         }
-        let arguments = params["arguments"] ?? .object([:])
+        // Strip ANY underscore-prefixed dispatcher-internal sentinels
+        // from MCP-client-supplied arguments before they flow to the
+        // dispatcher. Today the only such sentinel is `_resolveOnly`
+        // (the click-family ref-resolve short-circuit), but the prefix
+        // convention is reserved for future internal flags. Defense in
+        // depth: the dispatcher also refuses to recurse into the
+        // resolve path if `_resolveOnly` slipped through.
+        let arguments = Self.sanitizeMCPArguments(params["arguments"] ?? .object([:]))
 
         // Defense in depth: validate `arguments` against the tool's
         // declared `inputSchema` *before* we burn an IPC round-trip.
@@ -332,6 +339,27 @@ final class MCPServer {
         } catch {
             sendError(id: req.id, code: -32603, message: "Internal error: \(error)")
         }
+    }
+
+    // MARK: - Argument sanitization
+
+    /// Strip underscore-prefixed keys from a `tools/call` arguments
+    /// object so MCP clients cannot reach dispatcher-internal sentinels
+    /// (notably `_resolveOnly`). Non-object values pass through
+    /// unchanged. This is a shallow strip — we only sanitize the
+    /// top-level keys because every dispatcher-internal sentinel
+    /// today is a top-level field.
+    ///
+    /// The static helper exists separately from `handleToolsCall` so
+    /// it can be unit-tested without driving the full MCP run loop.
+    static func sanitizeMCPArguments(_ value: JSONValue) -> JSONValue {
+        guard case .object(let dict) = value else { return value }
+        var sanitized: [String: JSONValue] = [:]
+        sanitized.reserveCapacity(dict.count)
+        for (k, v) in dict where !k.hasPrefix("_") {
+            sanitized[k] = v
+        }
+        return .object(sanitized)
     }
 
     // MARK: - Image-content detection

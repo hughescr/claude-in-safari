@@ -272,6 +272,53 @@ final class MCPServerTests: XCTestCase {
     /// against accidentally stripping the lookup back to a hardcoded
     /// string. The exact value isn't pinned because the version is
     /// intentionally dynamic now.
+    // MARK: - MCP-client argument sanitization
+
+    /// MCP `tools/call` arguments must not be able to set
+    /// dispatcher-internal sentinel keys like `_resolveOnly`. These
+    /// flags are reserved for Swift-originated `dispatchViaSafari`
+    /// calls; if an MCP client could set them they could short-circuit
+    /// click-family actions to read-only ref resolution (bounded
+    /// damage, but the commit message that introduced the sentinel
+    /// promised MCP clients couldn't reach it). Defense at the MCP
+    /// boundary keeps the contract honest.
+    func testSanitizeMCPArguments_stripsUnderscorePrefixedKeys() {
+        let dirty: JSONValue = .object([
+            "action":       .string("left_click"),
+            "tabId":        .int(1),
+            "coordinate":   .array([.int(10), .int(20)]),
+            "_resolveOnly": .bool(true),
+            "_secret":      .string("nope"),
+            "_internal":    .object(["x": .int(1)])
+        ])
+        let cleaned = MCPServer.sanitizeMCPArguments(dirty)
+        guard case .object(let out) = cleaned else {
+            XCTFail("expected an object")
+            return
+        }
+        // Underscore-prefixed keys must be gone.
+        XCTAssertNil(out["_resolveOnly"], "_resolveOnly must be stripped")
+        XCTAssertNil(out["_secret"],      "_secret must be stripped")
+        XCTAssertNil(out["_internal"],    "_internal must be stripped")
+        // Public fields must survive.
+        XCTAssertNotNil(out["action"])
+        XCTAssertNotNil(out["tabId"])
+        XCTAssertNotNil(out["coordinate"])
+    }
+
+    func testSanitizeMCPArguments_passesThroughNonObjects() {
+        // Strings, numbers, arrays, null all pass through unchanged.
+        XCTAssertEqual(MCPServer.sanitizeMCPArguments(.string("x")), .string("x"))
+        XCTAssertEqual(MCPServer.sanitizeMCPArguments(.int(42)), .int(42))
+        XCTAssertEqual(MCPServer.sanitizeMCPArguments(.null), .null)
+        XCTAssertEqual(MCPServer.sanitizeMCPArguments(.array([.int(1), .int(2)])),
+                       .array([.int(1), .int(2)]))
+    }
+
+    func testSanitizeMCPArguments_emptyObjectStaysEmpty() {
+        XCTAssertEqual(MCPServer.sanitizeMCPArguments(.object([:])), .object([:]))
+    }
+
     func testServerInfoVersionFromBundle() {
         let v = MCPServer.serverInfoVersion
         XCTAssertFalse(v.isEmpty,
