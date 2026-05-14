@@ -30,6 +30,15 @@ final class SafariUIQueriesTests: XCTestCase {
         XCTAssertEqual(SafariUIQueries.safariPid(), 12345)
     }
 
+    func testSafariPidOverrideCanForceNil() {
+        // Three-state override: `.some(nil)` simulates "Safari not running"
+        // even when Safari is actually launched on the developer machine,
+        // which is what some dispatcher tests need to exercise the
+        // safariNotRunning branch deterministically.
+        SafariUIQueries.safariPidOverride = .some(nil)
+        XCTAssertNil(SafariUIQueries.safariPid())
+    }
+
     func testSafariPidNilOverrideQueriesWorkspace() {
         SafariUIQueries.safariPidOverride = nil
         // Result may be nil (Safari not running) or a real PID. Either way

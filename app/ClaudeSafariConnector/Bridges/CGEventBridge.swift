@@ -1,20 +1,40 @@
 import CoreGraphics
 import Foundation
 
-/// Synthesizes mouse and keyboard events at the HID-event-tap layer so the
-/// `computer` tool can drive Safari (or any focused application) the way a
-/// human would. The Safari Web Extension API surface is too narrow for
-/// this — it cannot synthesize OS-level input — so we route through
-/// CoreGraphics' `CGEvent`.
+/// Synthesizes mouse and keyboard events so the `computer` tool can drive
+/// Safari without bringing it to the foreground. The Safari Web Extension
+/// API surface is too narrow for this — it cannot synthesize OS-level
+/// input — so we route through CoreGraphics' `CGEvent`.
+///
+/// ### Why `postToPid` and not `post(tap: .cghidEventTap)`?
+///
+/// `post(tap:)` delivers the event into the HID event tap and the OS routes
+/// it to whatever app currently owns keyboard focus. When the user is
+/// reading the terminal, that's the terminal — so `computer.type "hello"`
+/// would type into the user's terminal instead of Safari. Today's manual
+/// smoke run reproduced exactly this bug.
+///
+/// `CGEvent.postToPid(_:)` addresses a specific process directly: Safari
+/// receives the events regardless of which app has foreground focus, and
+/// the user's terminal never sees them. `isTrusted: true` semantics are
+/// preserved — sites can't distinguish these from real user input. This
+/// is the documented approach for browser-automation tools that don't want
+/// to disturb the user's workflow.
+///
+/// ### Coordinate space
+///
+/// `point` values are global screen points (top-left origin), which is
+/// what `CGEvent` consumes natively. The `ToolDispatcher` is responsible
+/// for translating from MCP-level viewport CSS pixels to screen points
+/// using `SafariUIQueries.viewportToScreen`. This bridge knows nothing
+/// about Safari's window geometry; it just posts events to the named PID.
+///
+/// ### Permission gating
 ///
 /// Every public method first checks `PermissionsHelper.isAccessibilityGranted()`
 /// and throws `BridgeError.accessibilityDenied` if not. Posting events
 /// without Accessibility access silently no-ops on macOS, which would
 /// translate into mysterious tool failures upstream.
-///
-/// Coordinates are global flipped (origin top-left, y down), which is
-/// what `CGEvent` expects. Callers translating from a Safari/window
-/// coordinate space must do the conversion before calling.
 public final class CGEventBridge: InputEventBridge {
     /// Optional event source. Pass nil for `CGEventSource(stateID: .hidSystemState)`,
     /// which is the right default for synthesizing user-like input.
@@ -26,23 +46,23 @@ public final class CGEventBridge: InputEventBridge {
 
     // MARK: - Mouse
 
-    public func leftClick(at point: CGPoint, modifiers: CGEventFlags = []) throws {
-        try clickInternal(at: point, button: .left, clickCount: 1, modifiers: modifiers)
+    public func leftClick(at point: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
+        try clickInternal(at: point, button: .left, clickCount: 1, modifiers: modifiers, targetPid: targetPid)
     }
 
-    public func rightClick(at point: CGPoint, modifiers: CGEventFlags = []) throws {
-        try clickInternal(at: point, button: .right, clickCount: 1, modifiers: modifiers)
+    public func rightClick(at point: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
+        try clickInternal(at: point, button: .right, clickCount: 1, modifiers: modifiers, targetPid: targetPid)
     }
 
-    public func doubleClick(at point: CGPoint, modifiers: CGEventFlags = []) throws {
-        try clickInternal(at: point, button: .left, clickCount: 2, modifiers: modifiers)
+    public func doubleClick(at point: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
+        try clickInternal(at: point, button: .left, clickCount: 2, modifiers: modifiers, targetPid: targetPid)
     }
 
-    public func tripleClick(at point: CGPoint, modifiers: CGEventFlags = []) throws {
-        try clickInternal(at: point, button: .left, clickCount: 3, modifiers: modifiers)
+    public func tripleClick(at point: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
+        try clickInternal(at: point, button: .left, clickCount: 3, modifiers: modifiers, targetPid: targetPid)
     }
 
-    public func mouseMove(to point: CGPoint) throws {
+    public func mouseMove(to point: CGPoint, targetPid: pid_t) throws {
         try requirePermission()
         guard let event = CGEvent(
             mouseEventSource: source,
@@ -52,11 +72,18 @@ public final class CGEventBridge: InputEventBridge {
         ) else {
             throw BridgeError.invalidInput("Failed to construct mouseMoved event")
         }
-        event.post(tap: .cghidEventTap)
+        event.postToPid(targetPid)
     }
 
-    public func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags = []) throws {
+    public func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
         try requirePermission()
+        // A real OS drag is mouseDown → one or more mouseDragged → mouseUp.
+        // We synthesize a single mouseDragged at the endpoint to keep the
+        // surface area minimal and predictable for tests; sites that gate
+        // drag-start on a minimum pointer-move distance still see the
+        // delta because start ≠ end is the common case for tool-driven
+        // drags (the model picks start_coordinate and coordinate
+        // separately).
         let mkEvent: (CGEventType, CGPoint) throws -> CGEvent = { [source] type, point in
             guard let event = CGEvent(
                 mouseEventSource: source,
@@ -71,17 +98,17 @@ public final class CGEventBridge: InputEventBridge {
             }
             return event
         }
-        try mkEvent(.leftMouseDown, start).post(tap: .cghidEventTap)
-        try mkEvent(.leftMouseDragged, end).post(tap: .cghidEventTap)
-        try mkEvent(.leftMouseUp, end).post(tap: .cghidEventTap)
+        try mkEvent(.leftMouseDown, start).postToPid(targetPid)
+        try mkEvent(.leftMouseDragged, end).postToPid(targetPid)
+        try mkEvent(.leftMouseUp, end).postToPid(targetPid)
     }
 
-    public func scroll(at point: CGPoint, deltaX: Int = 0, deltaY: Int = 0) throws {
+    public func scroll(at point: CGPoint, deltaX: Int = 0, deltaY: Int = 0, targetPid: pid_t) throws {
         try requirePermission()
         // Move the cursor to the scroll origin first so the scroll lands
         // over the right element (CGEvent scroll events don't carry a
         // location of their own).
-        try mouseMove(to: point)
+        try mouseMove(to: point, targetPid: targetPid)
         guard let event = CGEvent(
             scrollWheelEvent2Source: source,
             units: .pixel,
@@ -92,7 +119,7 @@ public final class CGEventBridge: InputEventBridge {
         ) else {
             throw BridgeError.invalidInput("Failed to construct scroll event")
         }
-        event.post(tap: .cghidEventTap)
+        event.postToPid(targetPid)
     }
 
     // MARK: - Keyboard
@@ -106,7 +133,7 @@ public final class CGEventBridge: InputEventBridge {
     /// in Safari and most Cocoa/AppKit apps, but does *not* synthesize
     /// keyboard shortcuts (Cmd+A, Tab, Escape) — use `pressKey` for
     /// those.
-    public func type(text: String) throws {
+    public func type(text: String, targetPid: pid_t) throws {
         try requirePermission()
         guard !text.isEmpty else { return }
 
@@ -114,15 +141,15 @@ public final class CGEventBridge: InputEventBridge {
         // composed of multiple scalars gets posted as one keystroke pair.
         for character in text {
             let utf16 = Array(character.utf16)
-            try postUnicode(utf16: utf16, keyDown: true)
-            try postUnicode(utf16: utf16, keyDown: false)
+            try postUnicode(utf16: utf16, keyDown: true, targetPid: targetPid)
+            try postUnicode(utf16: utf16, keyDown: false, targetPid: targetPid)
         }
     }
 
     /// Synthesizes the named key `times` times, optionally with modifiers.
     /// Use this for non-character keys (arrows, escape, return) or for
     /// keyboard shortcuts (Cmd+A).
-    public func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags = [], times: Int = 1) throws {
+    public func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags = [], times: Int = 1, targetPid: pid_t) throws {
         try requirePermission()
         guard times > 0 else {
             throw BridgeError.invalidInput("times must be > 0, got \(times)")
@@ -138,8 +165,8 @@ public final class CGEventBridge: InputEventBridge {
                 down.flags = modifiers
                 up.flags = modifiers
             }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            down.postToPid(targetPid)
+            up.postToPid(targetPid)
         }
     }
 
@@ -164,7 +191,8 @@ public final class CGEventBridge: InputEventBridge {
         at point: CGPoint,
         button: CGMouseButton,
         clickCount: Int,
-        modifiers: CGEventFlags
+        modifiers: CGEventFlags,
+        targetPid: pid_t
     ) throws {
         try requirePermission()
         let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
@@ -196,12 +224,12 @@ public final class CGEventBridge: InputEventBridge {
                 down.flags = modifiers
                 up.flags = modifiers
             }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            down.postToPid(targetPid)
+            up.postToPid(targetPid)
         }
     }
 
-    private func postUnicode(utf16: [UInt16], keyDown: Bool) throws {
+    private func postUnicode(utf16: [UInt16], keyDown: Bool, targetPid: pid_t) throws {
         // virtualKey 0 is a placeholder; the unicode string overrides it.
         guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else {
             throw BridgeError.invalidInput("Failed to construct unicode keyboard event")
@@ -211,7 +239,7 @@ public final class CGEventBridge: InputEventBridge {
                 event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
             }
         }
-        event.post(tap: .cghidEventTap)
+        event.postToPid(targetPid)
     }
 
     // MARK: - Key code map

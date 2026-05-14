@@ -29,14 +29,20 @@ public enum SafariUIQueries {
 
     // MARK: - PID resolution
 
-    /// Test seam: when non-nil, `safariPid()` returns this value instead of
-    /// querying `NSWorkspace`. Lets unit tests drive the dispatcher's
-    /// PID-resolution branch without a running Safari instance.
-    public static var safariPidOverride: pid_t?
+    /// Test seam controlling `safariPid()`. Three states:
+    ///
+    /// - `nil` (default): query `NSWorkspace` for real (production behavior).
+    /// - `.some(.some(pid))`: return `pid` unconditionally.
+    /// - `.some(.none)`: simulate "Safari not running" — return nil
+    ///   regardless of the actual workspace state. Needed because some
+    ///   tests need to exercise the safariNotRunning path on a developer
+    ///   machine where Safari is running for other reasons.
+    public static var safariPidOverride: pid_t??
 
     /// Returns Safari's PID if it's running, or nil if Safari is not
-    /// running. Cached after first resolution; call `invalidateSafariPid()`
-    /// when a `postToPid` failure suggests Safari was restarted.
+    /// running. Re-queries NSWorkspace on every call (O(running-procs) —
+    /// cheap); a stale cached value after a Safari restart is exactly
+    /// the bug we're trying to avoid.
     ///
     /// We deliberately do NOT launch Safari from here — that's the
     /// dispatcher's job, gated on `mailbox.isListening` and the cold-launch
@@ -45,10 +51,6 @@ public enum SafariUIQueries {
     public static func safariPid() -> pid_t? {
         if let override = safariPidOverride { return override }
 
-        // Re-query NSWorkspace every time rather than caching. PID lookup is
-        // O(running-processes) — cheap — and a stale cached value after a
-        // Safari restart is exactly the bug we're trying to avoid (events
-        // would be delivered to a dead PID and silently dropped).
         let apps = NSWorkspace.shared.runningApplications.filter {
             $0.bundleIdentifier == "com.apple.Safari"
         }
@@ -57,10 +59,13 @@ public enum SafariUIQueries {
 
     // MARK: - WebArea frame
 
-    /// Test seam: when non-nil, `safariWebAreaScreenFrame(pid:)` returns
-    /// this rect instead of querying AX. Lets unit tests drive the
-    /// dispatcher's viewport→screen conversion deterministically.
-    public static var webAreaFrameOverride: CGRect?
+    /// Test seam controlling `safariWebAreaScreenFrame(pid:)`. Three states:
+    ///
+    /// - `nil` (default): query AX for real (production behavior).
+    /// - `.some(.some(rect))`: return `rect` unconditionally.
+    /// - `.some(.none)`: simulate "no WebArea available" — return nil
+    ///   regardless of the actual AX state.
+    public static var webAreaFrameOverride: CGRect??
 
     /// Returns the screen-coordinate rectangle of Safari's front-window
     /// `AXWebArea` — i.e. the exact pixel region that holds the web content

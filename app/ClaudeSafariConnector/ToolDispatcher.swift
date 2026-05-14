@@ -13,13 +13,13 @@ import SafariServices
 /// Conformance is provided by `CGEventBridge`. Concrete impls live in
 /// `app/ClaudeSafariConnector/Bridges/*.swift`.
 protocol InputEventBridge: AnyObject {
-    func leftClick(at point: CGPoint, modifiers: CGEventFlags) throws
-    func rightClick(at point: CGPoint, modifiers: CGEventFlags) throws
-    func doubleClick(at point: CGPoint, modifiers: CGEventFlags) throws
-    func tripleClick(at point: CGPoint, modifiers: CGEventFlags) throws
-    func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags) throws
-    func type(text: String) throws
-    func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int) throws
+    func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
+    func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
+    func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
+    func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
+    func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
+    func type(text: String, targetPid: pid_t) throws
+    func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws
     func keyCode(forName name: String) throws -> CGKeyCode
 }
 
@@ -485,17 +485,28 @@ final class ToolDispatcher: @unchecked Sendable {
             // precedence; coordinate is the more direct input and the JS
             // path makes the same choice).
             guard obj["coordinate"] != nil, !isJSONNull(obj["coordinate"]) else { return nil }
-            let point = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+            let viewportPoint = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
             let modifiers = try parseModifiers(obj["modifiers"])
+            // Resolve Safari PID + WebArea frame, then translate the
+            // viewport coordinate (CSS pixels from the WebArea origin)
+            // into a global screen point so CGEvent.postToPid lands on
+            // the right pixel of Safari's content area.
+            let pid = try requireSafariPid()
+            let frame = try requireWebAreaFrame(pid: pid, action: action)
+            let screenPoint = SafariUIQueries.viewportToScreen(viewportPoint, webAreaFrame: frame)
             switch action {
-            case "left_click":    try bridge.leftClick(at: point, modifiers: modifiers)
-            case "right_click":   try bridge.rightClick(at: point, modifiers: modifiers)
-            case "double_click":  try bridge.doubleClick(at: point, modifiers: modifiers)
-            case "triple_click":  try bridge.tripleClick(at: point, modifiers: modifiers)
+            case "left_click":    try bridge.leftClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
+            case "right_click":   try bridge.rightClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
+            case "double_click":  try bridge.doubleClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
+            case "triple_click":  try bridge.tripleClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
             default: break
             }
+            // Echo back the viewport coordinate the caller asked for, not
+            // the translated screen point — the model thinks in viewport
+            // coordinates, and surfacing the internal screen-point math
+            // would just be noise.
             return successPayload(obj: obj, action: action, extra: [
-                "coordinate": jsonCoordinate(point)
+                "coordinate": jsonCoordinate(viewportPoint)
             ])
 
         case "left_click_drag":
@@ -505,13 +516,17 @@ final class ToolDispatcher: @unchecked Sendable {
                   obj["start_coordinate"] != nil, !isJSONNull(obj["start_coordinate"]) else {
                 return nil
             }
-            let start = try requireCoordinate(obj["start_coordinate"], field: "start_coordinate", action: action)
-            let end = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+            let viewportStart = try requireCoordinate(obj["start_coordinate"], field: "start_coordinate", action: action)
+            let viewportEnd = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
             let modifiers = try parseModifiers(obj["modifiers"])
-            try bridge.mouseDrag(from: start, to: end, modifiers: modifiers)
+            let pid = try requireSafariPid()
+            let frame = try requireWebAreaFrame(pid: pid, action: action)
+            let screenStart = SafariUIQueries.viewportToScreen(viewportStart, webAreaFrame: frame)
+            let screenEnd = SafariUIQueries.viewportToScreen(viewportEnd, webAreaFrame: frame)
+            try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
-                "start_coordinate": jsonCoordinate(start),
-                "coordinate":       jsonCoordinate(end)
+                "start_coordinate": jsonCoordinate(viewportStart),
+                "coordinate":       jsonCoordinate(viewportEnd)
             ])
 
         case "type":
@@ -527,7 +542,11 @@ final class ToolDispatcher: @unchecked Sendable {
                     "computer.type: text length \(text.count) exceeds maximum of \(Self.maxTypeLength) characters"
                 )
             }
-            try bridge.type(text: text)
+            // Keystroke synthesis doesn't need WebArea geometry — only the
+            // PID, so events route to Safari instead of the user's
+            // foreground app (terminal, editor, etc).
+            let pid = try requireSafariPid()
+            try bridge.type(text: text, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
                 "typed":  .bool(true),
                 "method": .string("native")
@@ -544,9 +563,10 @@ final class ToolDispatcher: @unchecked Sendable {
             // sequence as a unit (so "Tab Enter" with repeat=3 presses
             // Tab,Enter,Tab,Enter,Tab,Enter).
             let tokens = try parseKeySequence(text, bridge: bridge)
+            let pid = try requireSafariPid()
             for _ in 0..<times {
                 for (keyCode, modifiers) in tokens {
-                    try bridge.pressKey(keyCode, modifiers: modifiers, times: 1)
+                    try bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
                 }
             }
             return successPayload(obj: obj, action: action, extra: [
@@ -559,6 +579,47 @@ final class ToolDispatcher: @unchecked Sendable {
             // scroll_to, hover, zoom) is served by the JS handler.
             return nil
         }
+    }
+
+    /// Look up Safari's PID; throw `BridgeError.safariNotRunning` if
+    /// Safari isn't currently running. The dispatcher's cold-launch
+    /// pre-check normally takes care of launching Safari before we reach
+    /// the native fast-path, but tool calls that go directly to native
+    /// dispatch (e.g. unit tests, or warm-Safari paths after a recent
+    /// quit) can still hit this — surface a clean
+    /// `browser_unavailable` rather than letting `postToPid(0)` silently
+    /// fail.
+    private func requireSafariPid() throws -> pid_t {
+        guard let pid = SafariUIQueries.safariPid() else {
+            throw BridgeError.safariNotRunning
+        }
+        return pid
+    }
+
+    /// Look up Safari's front-window WebArea screen frame; throw a
+    /// descriptive `invalidInput` (mapped to `invalid_params` on the
+    /// wire) if AX can't resolve it. The likely causes are:
+    ///
+    ///   - Safari has no open windows (rare — `dispatchMessage` would
+    ///     have created one). Mapped to `safariNotRunning` since
+    ///     "no Safari window" is operationally the same as "no Safari"
+    ///     for input synthesis.
+    ///   - Accessibility permission denied — the bridge's permission
+    ///     check would normally catch this, but the AX read happens
+    ///     here first, before the bridge call. Surface as
+    ///     `accessibilityDenied` so the caller gets the same
+    ///     `requires: accessibility_grant` taxonomy entry.
+    private func requireWebAreaFrame(pid: pid_t, action: String) throws -> CGRect {
+        // The AX read silently returns nil for either "permission denied"
+        // or "no windows". Distinguish via a permission probe: if AX
+        // says Trusted, the failure was structural.
+        guard PermissionsHelper.isAccessibilityGranted() else {
+            throw BridgeError.accessibilityDenied
+        }
+        guard let frame = SafariUIQueries.safariWebAreaScreenFrame(pid: pid) else {
+            throw BridgeError.safariNotRunning
+        }
+        return frame
     }
 
     /// Maximum characters accepted by `computer.type` in a single tool

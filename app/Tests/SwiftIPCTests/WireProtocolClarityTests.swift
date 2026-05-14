@@ -17,6 +17,27 @@ import CoreGraphics
 ///    See `app/ClaudeSafariConnector/ToolDispatcher.swift`.
 final class WireProtocolClarityTests: XCTestCase {
 
+    override func setUp() {
+        super.setUp()
+        // Stub Safari PID + WebArea frame so the dispatcher's native path
+        // doesn't need a real Safari process. The denial tests use a
+        // `DenyingInputBridge` that throws before any PID/frame is read,
+        // but the dispatcher's `requireSafariPid` / `requireWebAreaFrame`
+        // run BEFORE the bridge call — they'd surface a misleading
+        // `safariNotRunning` error if Safari weren't found, masking the
+        // permission-denial path we're trying to test.
+        PermissionsHelper.accessibilityOverride = true
+        SafariUIQueries.safariPidOverride = 12345
+        SafariUIQueries.webAreaFrameOverride = CGRect(x: 0, y: 0, width: 1280, height: 720)
+    }
+
+    override func tearDown() {
+        PermissionsHelper.accessibilityOverride = nil
+        SafariUIQueries.safariPidOverride = nil
+        SafariUIQueries.webAreaFrameOverride = nil
+        super.tearDown()
+    }
+
     // MARK: - Fix 1: description addendum
 
     /// The `tabs_context` upstream description claims tab-group-scoped
@@ -470,13 +491,13 @@ final class WireProtocolClarityTests: XCTestCase {
     final class DenyingInputBridge: InputEventBridge {
         let error: BridgeError
         init(error: BridgeError) { self.error = error }
-        func leftClick(at point: CGPoint, modifiers: CGEventFlags) throws { throw error }
-        func rightClick(at point: CGPoint, modifiers: CGEventFlags) throws { throw error }
-        func doubleClick(at point: CGPoint, modifiers: CGEventFlags) throws { throw error }
-        func tripleClick(at point: CGPoint, modifiers: CGEventFlags) throws { throw error }
-        func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags) throws { throw error }
-        func type(text: String) throws { throw error }
-        func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int) throws { throw error }
+        func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
+        func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
+        func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
+        func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
+        func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
+        func type(text: String, targetPid: pid_t) throws { throw error }
+        func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws { throw error }
         func keyCode(forName name: String) throws -> CGKeyCode {
             // Only thrown on the *call* path; key-name lookup uses a
             // canonical small map so tests can drive any modifier+key

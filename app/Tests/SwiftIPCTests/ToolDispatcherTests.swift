@@ -19,6 +19,27 @@ import Darwin
 /// real CGEvents or runs AppleScript.
 final class ToolDispatcherTests: XCTestCase {
 
+    /// Stub PID + WebArea frame so the native dispatch path doesn't need
+    /// a real Safari process. Coordinate-based clicks translate the
+    /// viewport input through this frame; key/type/repeat tests don't
+    /// touch the frame but still need a PID.
+    static let stubSafariPid: pid_t = 12345
+    static let stubWebAreaFrame = CGRect(x: 0, y: 0, width: 1280, height: 720)
+
+    override func setUp() {
+        super.setUp()
+        PermissionsHelper.accessibilityOverride = true
+        SafariUIQueries.safariPidOverride = Self.stubSafariPid
+        SafariUIQueries.webAreaFrameOverride = Self.stubWebAreaFrame
+    }
+
+    override func tearDown() {
+        PermissionsHelper.accessibilityOverride = nil
+        SafariUIQueries.safariPidOverride = nil
+        SafariUIQueries.webAreaFrameOverride = nil
+        super.tearDown()
+    }
+
     // MARK: - Fakes
 
     /// Records every bridge call so tests can assert ordering and
@@ -28,21 +49,28 @@ final class ToolDispatcherTests: XCTestCase {
             let kind: String  // "left", "right", "double", "triple"
             let point: CGPoint
             let modifiers: CGEventFlags.RawValue
+            let targetPid: pid_t
         }
         struct DragCall: Equatable {
             let start: CGPoint
             let end: CGPoint
             let modifiers: CGEventFlags.RawValue
+            let targetPid: pid_t
         }
         struct KeyPressCall: Equatable {
             let keyCode: CGKeyCode
             let modifiers: CGEventFlags.RawValue
             let times: Int
+            let targetPid: pid_t
+        }
+        struct TypeCall: Equatable {
+            let text: String
+            let targetPid: pid_t
         }
 
         var clicks: [ClickCall] = []
         var drags: [DragCall] = []
-        var typed: [String] = []
+        var typed: [TypeCall] = []
         var keyPresses: [KeyPressCall] = []
 
         /// If non-nil, `keyCode(forName:)` looks the name up here first
@@ -56,26 +84,26 @@ final class ToolDispatcherTests: XCTestCase {
             "a": 0x00, "b": 0x0B, "c": 0x08, "v": 0x09, "z": 0x06
         ]
 
-        func leftClick(at point: CGPoint, modifiers: CGEventFlags) throws {
-            clicks.append(ClickCall(kind: "left", point: point, modifiers: modifiers.rawValue))
+        func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
+            clicks.append(ClickCall(kind: "left", point: point, modifiers: modifiers.rawValue, targetPid: targetPid))
         }
-        func rightClick(at point: CGPoint, modifiers: CGEventFlags) throws {
-            clicks.append(ClickCall(kind: "right", point: point, modifiers: modifiers.rawValue))
+        func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
+            clicks.append(ClickCall(kind: "right", point: point, modifiers: modifiers.rawValue, targetPid: targetPid))
         }
-        func doubleClick(at point: CGPoint, modifiers: CGEventFlags) throws {
-            clicks.append(ClickCall(kind: "double", point: point, modifiers: modifiers.rawValue))
+        func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
+            clicks.append(ClickCall(kind: "double", point: point, modifiers: modifiers.rawValue, targetPid: targetPid))
         }
-        func tripleClick(at point: CGPoint, modifiers: CGEventFlags) throws {
-            clicks.append(ClickCall(kind: "triple", point: point, modifiers: modifiers.rawValue))
+        func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
+            clicks.append(ClickCall(kind: "triple", point: point, modifiers: modifiers.rawValue, targetPid: targetPid))
         }
-        func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags) throws {
-            drags.append(DragCall(start: start, end: end, modifiers: modifiers.rawValue))
+        func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
+            drags.append(DragCall(start: start, end: end, modifiers: modifiers.rawValue, targetPid: targetPid))
         }
-        func type(text: String) throws {
-            typed.append(text)
+        func type(text: String, targetPid: pid_t) throws {
+            typed.append(TypeCall(text: text, targetPid: targetPid))
         }
-        func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int) throws {
-            keyPresses.append(KeyPressCall(keyCode: keyCode, modifiers: modifiers.rawValue, times: times))
+        func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws {
+            keyPresses.append(KeyPressCall(keyCode: keyCode, modifiers: modifiers.rawValue, times: times, targetPid: targetPid))
         }
         func keyCode(forName name: String) throws -> CGKeyCode {
             if let v = keyMap[name.lowercased()] { return v }
@@ -302,8 +330,111 @@ final class ToolDispatcherTests: XCTestCase {
         ]))
         XCTAssertEqual(bridge.clicks.count, 1)
         XCTAssertEqual(bridge.clicks[0].kind, "left")
+        // The stub WebArea frame has origin (0, 0), so viewport == screen.
         XCTAssertEqual(bridge.clicks[0].point.x, 100)
         XCTAssertEqual(bridge.clicks[0].point.y, 200)
+        // The PID must be plumbed through: this is what makes
+        // CGEvent.postToPid land on Safari instead of foreground app.
+        XCTAssertEqual(bridge.clicks[0].targetPid, Self.stubSafariPid)
+    }
+
+    /// Viewport coordinates must be translated to screen by adding the
+    /// WebArea origin — the WebArea is where the content area starts,
+    /// below Safari's chrome (URL bar, tab bar, bookmarks). Without this
+    /// translation, `coordinate: [100, 200]` would click 100px from the
+    /// screen's top-left rather than 100px from the viewport's top-left.
+    func testClick_withCoordinate_translatesViewportToScreen() async throws {
+        // Override the WebArea frame so viewport (0, 0) lands at
+        // screen (50, 80). A click at viewport (100, 200) must hit
+        // screen (150, 280).
+        SafariUIQueries.webAreaFrameOverride = CGRect(x: 50, y: 80, width: 1280, height: 720)
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "tabId": .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].point.x, 150, "x must be webArea.origin.x + viewport.x")
+        XCTAssertEqual(bridge.clicks[0].point.y, 280, "y must be webArea.origin.y + viewport.y")
+    }
+
+    /// `left_click_drag` must translate BOTH endpoints through the
+    /// viewport-to-screen conversion. A drag from viewport (10, 20) to
+    /// (110, 220) with the WebArea at screen (50, 80) lands at screen
+    /// (60, 100) → (160, 300).
+    func testDrag_withBothCoordinates_translatesBothEndpoints() async throws {
+        SafariUIQueries.webAreaFrameOverride = CGRect(x: 50, y: 80, width: 1280, height: 720)
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("left_click_drag"),
+            "start_coordinate": .array([.int(10), .int(20)]),
+            "coordinate": .array([.int(110), .int(220)]),
+            "tabId": .int(1)
+        ]))
+        XCTAssertEqual(bridge.drags.count, 1)
+        XCTAssertEqual(bridge.drags[0].start, CGPoint(x: 60, y: 100))
+        XCTAssertEqual(bridge.drags[0].end, CGPoint(x: 160, y: 300))
+        XCTAssertEqual(bridge.drags[0].targetPid, Self.stubSafariPid)
+    }
+
+    /// `type` and `key` actions don't need a WebArea frame (no
+    /// coordinate), but they DO need a PID — events must go to Safari,
+    /// not the foreground app.
+    func testType_plumbsSafariPid() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("type"),
+            "text": .string("hello"),
+            "tabId": .int(1)
+        ]))
+        XCTAssertEqual(bridge.typed.count, 1)
+        XCTAssertEqual(bridge.typed[0].text, "hello")
+        XCTAssertEqual(bridge.typed[0].targetPid, Self.stubSafariPid)
+    }
+
+    func testKey_plumbsSafariPid() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text": .string("Return"),
+            "tabId": .int(1)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].targetPid, Self.stubSafariPid)
+    }
+
+    /// Safari not running → the native dispatcher surfaces a
+    /// `browser_unavailable` rather than calling the bridge with PID 0.
+    /// This is the user-facing failure mode when the cold-launch
+    /// pre-check is bypassed (e.g. unit tests, native-only dispatch).
+    func testClick_safariNotRunning_throwsBrowserUnavailable() async throws {
+        // Force the "Safari not running" state regardless of whether
+        // Safari is actually running on this developer machine. Using
+        // `nil` here would clear the override and fall through to the
+        // real NSWorkspace query, making the test non-deterministic.
+        SafariUIQueries.safariPidOverride = .some(nil)
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("left_click"),
+                "coordinate": .array([.int(100), .int(200)]),
+                "tabId": .int(1)
+            ]))
+            XCTFail("expected browserUnavailable when Safari is not running")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .toolError(.browserUnavailable, _, _) = err else {
+                XCTFail("expected browserUnavailable, got \(err)")
+                return
+            }
+        }
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "bridge must not be called when Safari isn't running")
     }
 
     /// With only `ref`, the native path must defer (return nil) so the
@@ -422,7 +553,7 @@ final class ToolDispatcherTests: XCTestCase {
             "tabId": .int(1)
         ]))
         XCTAssertEqual(bridge.typed.count, 1)
-        XCTAssertEqual(bridge.typed[0].count, ToolDispatcher.maxTypeLength)
+        XCTAssertEqual(bridge.typed[0].text.count, ToolDispatcher.maxTypeLength)
     }
 
     func testType_rejectsOverLengthString() async throws {

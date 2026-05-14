@@ -59,11 +59,18 @@ final class CGEventBridgeTests: XCTestCase {
     }
 
     // MARK: - Permission gating
+    //
+    // The bridge now requires a target PID for every input call (so it can
+    // route events to Safari via `CGEvent.postToPid` instead of stealing
+    // foreground focus). The permission check runs BEFORE any PID-using
+    // code, so these tests pass an arbitrary placeholder PID — the bridge
+    // never reaches the post call when permission is denied.
+    private let placeholderPid: pid_t = 99999
 
     func testLeftClickThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
         let bridge = CGEventBridge()
-        XCTAssertThrowsError(try bridge.leftClick(at: .zero)) { error in
+        XCTAssertThrowsError(try bridge.leftClick(at: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
     }
@@ -71,7 +78,7 @@ final class CGEventBridgeTests: XCTestCase {
     func testTypeTextThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
         let bridge = CGEventBridge()
-        XCTAssertThrowsError(try bridge.type(text: "hello")) { error in
+        XCTAssertThrowsError(try bridge.type(text: "hello", targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
     }
@@ -79,7 +86,39 @@ final class CGEventBridgeTests: XCTestCase {
     func testPressKeyThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
         let bridge = CGEventBridge()
-        XCTAssertThrowsError(try bridge.pressKey(0x24)) { error in
+        XCTAssertThrowsError(try bridge.pressKey(0x24, targetPid: placeholderPid)) { error in
+            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
+        }
+    }
+
+    func testMouseDragThrowsWhenAccessibilityDenied() {
+        PermissionsHelper.accessibilityOverride = false
+        let bridge = CGEventBridge()
+        XCTAssertThrowsError(try bridge.mouseDrag(from: .zero, to: .zero, targetPid: placeholderPid)) { error in
+            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
+        }
+    }
+
+    func testRightClickThrowsWhenAccessibilityDenied() {
+        PermissionsHelper.accessibilityOverride = false
+        let bridge = CGEventBridge()
+        XCTAssertThrowsError(try bridge.rightClick(at: .zero, targetPid: placeholderPid)) { error in
+            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
+        }
+    }
+
+    func testDoubleClickThrowsWhenAccessibilityDenied() {
+        PermissionsHelper.accessibilityOverride = false
+        let bridge = CGEventBridge()
+        XCTAssertThrowsError(try bridge.doubleClick(at: .zero, targetPid: placeholderPid)) { error in
+            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
+        }
+    }
+
+    func testTripleClickThrowsWhenAccessibilityDenied() {
+        PermissionsHelper.accessibilityOverride = false
+        let bridge = CGEventBridge()
+        XCTAssertThrowsError(try bridge.tripleClick(at: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
     }
@@ -87,7 +126,7 @@ final class CGEventBridgeTests: XCTestCase {
     func testPressKeyRejectsZeroTimes() {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge()
-        XCTAssertThrowsError(try bridge.pressKey(0x24, times: 0)) { error in
+        XCTAssertThrowsError(try bridge.pressKey(0x24, times: 0, targetPid: placeholderPid)) { error in
             guard case .invalidInput = error as? BridgeError else {
                 XCTFail("expected invalidInput, got \(error)")
                 return
