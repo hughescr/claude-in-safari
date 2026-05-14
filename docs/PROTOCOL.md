@@ -212,6 +212,40 @@ Callers that know about `requires` can present a clearer message to the user
 from "this concept doesn't exist on Safari, ever") instead of treating every
 `not_supported` the same way.
 
+## TCC attribution: Automation permission prompt
+
+When `ClaudeSafariConnector` is launched as an MCP server (a stdio child of
+Claude Code or a terminal), macOS must decide which app is "responsible" for
+TCC permission requests — specifically the Apple Events / Automation permission
+required by tools like `resize_window` that drive Safari via AppleScript.
+
+Without intervention, macOS walks the parent process chain and attributes Apple
+Event requests to the upstream terminal (e.g. iTerm, Claude Code's Node.js host).
+The user then sees "iTerm would like to control Safari" rather than
+"ClaudeSafariConnector would like to control Safari", and the app never appears
+in System Settings → Privacy & Security → Automation.
+
+**The fix — disclaim relaunch:** At MCP-mode startup, the app checks for a
+`CSC_DISCLAIMED=1` environment variable. If absent, it re-execs itself using
+`responsibility_spawnattrs_setdisclaim` (from `libSystem`) so the new process
+becomes its own responsible process. The disclaimed child inherits stdin/stdout/
+stderr (preserving the JSON-RPC pipe to Claude Code) and the parent exits.
+`CSC_DISCLAIMED=1` is set in the child's env to prevent re-exec loops.
+See `app/ClaudeSafariConnector/DisclaimRelaunch.swift`.
+
+**User-facing experience on first use:**
+
+1. Fire any tool that drives Safari (e.g. `resize_window`).
+2. macOS shows a dialog: "ClaudeSafariConnector would like to control Safari."
+   Click **Allow**.
+3. `ClaudeSafariConnector` now appears in System Settings → Privacy & Security →
+   Automation → ClaudeSafariConnector with a **Safari** toggle.
+
+**If permission was previously denied:**
+
+Open System Settings → Privacy & Security → Automation →
+ClaudeSafariConnector and toggle **Safari** on.
+
 ## Result data: the `defaults` field on `computer` clicks
 
 `tool_response.result` for the click-family `computer` actions

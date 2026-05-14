@@ -71,6 +71,13 @@ struct ClaudeSafariConnectorApp {
     // MARK: - MCP-server mode
 
     private static func runMCPServerMode() {
+        // Re-exec ourselves with the responsibility_spawnattrs_setdisclaim
+        // spawn attribute so that TCC attributes Apple Event requests to our
+        // bundle (com.rungie.claude-in-safari) rather than to the upstream
+        // terminal that launched us (iTerm, Claude Code's Node host, etc.).
+        // This must run BEFORE any IPC setup or TCC-relevant call.
+        DisclaimRelaunch.disclaimAndRelaunchIfNeeded()
+
         let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Main")
         logger.info("Starting in MCP-server mode")
 

@@ -20,6 +20,27 @@ The two communicate over an **App Group** container
 `Shared/` is consumed by both targets — currently just `Constants.swift`
 (bundle IDs, App Group ID, MCP server name).
 
+### MCP-server startup: disclaim relaunch
+
+When `ClaudeSafariConnector` runs as an MCP server (stdin is a pipe or socket),
+`runMCPServerMode()` immediately calls `DisclaimRelaunch.disclaimAndRelaunchIfNeeded()`
+before any IPC setup. This function checks for a `CSC_DISCLAIMED=1` environment
+variable. If absent, it re-execs the binary using `posix_spawn` with the
+`responsibility_spawnattrs_setdisclaim` spawn attribute set, then exits the
+parent. The disclaimed child inherits stdin/stdout/stderr intact (the JSON-RPC
+pipe to Claude Code is preserved) and becomes its own TCC-responsible process.
+
+**Why this matters:** Without disclaiming, macOS attributes Apple Event (TCC
+Automation) permission requests to the upstream terminal app (iTerm, Claude
+Code's Node.js host, etc.) rather than to `ClaudeSafariConnector`. The user
+never sees a permission prompt for our app, and we never appear in System
+Settings → Privacy & Security → Automation. The disclaim relaunch fixes the
+attribution so the user is prompted for `ClaudeSafariConnector` and we enter
+the Automation list correctly.
+
+The sentinel `CSC_DISCLAIMED=1` prevents infinite re-exec loops. See
+`ClaudeSafariConnector/DisclaimRelaunch.swift` for the implementation.
+
 ### Why XcodeGen
 
 We treat `project.yml` as the source of truth and **do not** check in the
