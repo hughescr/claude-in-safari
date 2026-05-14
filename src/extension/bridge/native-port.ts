@@ -26,6 +26,7 @@
 
 import { EnvelopeParseError } from '../../errors';
 import { type Envelope, parseEnvelope } from '../../shared';
+import { diag } from './diag';
 
 /**
  * Shape delivered by `SFSafariApplication.dispatchMessage` on the JS side.
@@ -139,6 +140,7 @@ export class NativePort {
 
     /** Bound trampoline so `removeListener` finds the same reference. */
     private readonly handleRawMessage = (raw: unknown): void => {
+        diag('[csc-diag/native-port] raw inbound:', typeof raw === 'object' && raw !== null ? Object.keys(raw).slice(0, 8) : typeof raw);
         try {
             // `SFSafariApplication.dispatchMessage` wraps payloads as
             //   { name: <withName>, userInfo: <envelope> }
@@ -147,11 +149,13 @@ export class NativePort {
             // the same handler.
             const payload: unknown = isDispatchMessageShape(raw) ? raw.userInfo : raw;
             const env = parseEnvelope(payload);
+            diag(`[csc-diag/native-port] parsed envelope kind=${env.kind} id=${'id' in env ? env.id : 'n/a'}`);
             for(const handler of this.messageHandlers) {
                 handler(env);
             }
         } catch (err) {
             if(err instanceof EnvelopeParseError) {
+                diag('[csc-diag/native-port] parse error:', (err as Error).message);
                 this.onParseError?.(err);
                 return;
             }
