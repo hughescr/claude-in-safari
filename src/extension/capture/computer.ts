@@ -870,9 +870,14 @@ async function doResolveOnly(
  * sidebar. The window-rect-plus-AX-WebArea path bypasses this
  * assumption entirely.
  *
- * Returns `{ found: true }` with no rect when `screenX`/`screenY` are
- * unavailable (cross-origin-locked-down page world). Swift falls back
- * to AX-only translation in that case.
+ * Return shape: the Swift dispatcher only inspects `windowScreenRect`
+ * from this payload — the rect is absent (undefined) when
+ * `screenX`/`screenY` are unavailable (cross-origin-locked-down page
+ * world); in that case Swift falls back to AX-only translation. The
+ * `found` field is fixed to `true` here purely so the shared
+ * `RefCoordinateResult` type still typechecks; it carries no
+ * semantic meaning on the geometry-only path (the element-resolution
+ * meaning belongs to `refCoordinateInjected`).
  *
  * Geometry logic is inlined because `executeScript` serializes the
  * function and runs it in the page world — captured closures are
@@ -881,6 +886,10 @@ async function doResolveOnly(
 function viewportRectInjected(): RefCoordinateResult {
     const w = globalThis.window;
     if(typeof w.screenX !== 'number' || typeof w.screenY !== 'number') {
+        // No screenX/Y available: omit `windowScreenRect` so the
+        // dispatcher's `if (windowScreenRect !== undefined)` branch
+        // routes to the AX-only fallback. `found: true` is a no-op
+        // here — see the JSDoc on this function.
         return { found: true };
     }
     return {
@@ -934,12 +943,28 @@ async function resolveRefCoordinate(
 }
 
 /**
- * Shape returned by {@link refCoordinateInjected}. Carries the resolved
- * viewport coordinate plus the target tab's OUTER WINDOW rect in screen
- * coordinates. Swift uses the window rect to identify the matching AX
- * window in multi-window Safari sessions, then descends to find the
- * AXWebArea inside that window — which is the precise viewport origin
- * for coordinate translation.
+ * Shape returned by {@link refCoordinateInjected} (ref-bearing resolve)
+ * AND {@link viewportRectInjected} (geometry-only resolve). Carries the
+ * resolved viewport coordinate plus the target tab's OUTER WINDOW rect
+ * in screen coordinates. Swift uses the window rect to identify the
+ * matching AX window in multi-window Safari sessions, then descends to
+ * find the AXWebArea inside that window — which is the precise viewport
+ * origin for coordinate translation.
+ *
+ * NOTE on `found`: this field is **overloaded** across the two
+ * functions that return this shape:
+ *
+ * - `refCoordinateInjected` (selector-based): `found` is the element-
+ *   resolution result — `true` means the selector matched, `false`
+ *   plus `reason` means it didn't.
+ * - `viewportRectInjected` (geometry-only): `found` is fixed to `true`
+ *   regardless of whether `windowScreenRect` is present. The caller
+ *   distinguishes "rect available" from "rect unavailable" by checking
+ *   `windowScreenRect !== undefined`, NOT `found`.
+ *
+ * Splitting the type would be cleaner, but the two functions share the
+ * `unwrapFrame` plumbing — keeping a single shape avoids duplicating
+ * the executeScript wrapper for each variant.
  */
 interface RefCoordinateResult {
     found:             boolean

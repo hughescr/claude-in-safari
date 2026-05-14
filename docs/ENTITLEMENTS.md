@@ -406,17 +406,42 @@ which app has foreground focus. Same `isTrusted: true` semantics
 
 1. Looks up Safari's PID via `NSWorkspace.runningApplications` (see
    `SafariUIQueries.safariPid()`).
-2. Reads Safari's front-window `AXWebArea` screen rect via AX
-   (`SafariUIQueries.safariWebAreaScreenFrame(pid:)`) so it can
-   translate viewport CSS pixels to global screen points.
-3. Synthesizes the CGEvent with the resolved screen point and routes
+2. Runs a JS `_resolveOnly` hop in the target tab's content world via
+   `SFSafariApplication.dispatchMessage`, which returns the tab's
+   outer window rect (`window.screenX/Y/outerWidth/outerHeight`).
+3. Uses that rect to find the matching Safari AX window (largest
+   overlap) and descends into its hierarchy to read the `AXWebArea`
+   position+size — the precise viewport origin in screen coordinates.
+   See `SafariUIQueries.safariWebAreaScreenFrame(forWindowOf:matchingScreenRect:)`.
+   No chrome-symmetry math is needed; the AX hierarchy gives the
+   exact WebArea bounds even when Safari has a vertical tab sidebar
+   that shifts the content area right.
+4. Writes `kAXMainAttribute = true` on the matched window
+   (`SafariUIQueries.setMainSafariWindow`) so keystrokes route to the
+   right tab WITHOUT bringing Safari to the foreground — AX-level
+   main-window changes are decoupled from system-wide app focus.
+5. Synthesizes the CGEvent with the resolved screen point and routes
    it via `postToPid`.
 
 Safari stays in the background; the user's terminal never receives
-the input. This is also why the AX read-only queries (position/size
-of the WebArea) require the Accessibility grant — it's the same
-entitlement that gates CGEvent posting, so there's no incremental
-permission cost.
+the input. The AX read+write operations share the Accessibility grant
+that gates CGEvent posting — no incremental permission cost.
+
+**Limitations of AX-driven window focus.** macOS silently ignores
+`AXUIElementSetAttributeValue(kAXMainAttribute)` writes in two cases
+we surface as actionable errors rather than typing into the wrong
+window:
+
+- **Minimized window.** Pre-check via `kAXMinimizedAttribute`.
+  Dispatch throws `BridgeError.targetWindowMinimized`, mapped to
+  `browser_unavailable` on the wire with `requires =
+  unminimize_target_window`.
+- **Off-Space / fullscreen-in-another-Space.** Post-set re-read of
+  `kAXMainAttribute` to verify the write took effect. If not, throws
+  `BridgeError.targetWindowNotReachable` (`requires =
+  switch_to_target_window_space`). Sandboxed code cannot reliably
+  detect Mission Control Space membership in advance, so the post-set
+  verify is the cheapest available signal.
 
 Practical notes:
 

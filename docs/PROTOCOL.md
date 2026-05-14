@@ -337,6 +337,9 @@ graceful failures or partial results rather than wire-level errors.
 | **Stub tools require native bridge**                | `file_upload`, `upload_image`, `shortcuts_*`            | Documented via the `requires` field on the error response. |
 | **Bg-page unload — brief ref-ID staleness window**  | All `ref`-based tools (`computer`, `form_input`, `find`) | Safari may unload the nonpersistent background page during idle periods. The bg page persists refMap and buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`). A narrow window exists where mutations written after the last flush but before unload are lost — this is a best-effort persistence model. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the 5 MB `chrome.storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
 | **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, the Swift host launches it pro-actively and waits up to 25 s for the extension's background page to send its Hello handshake before dispatching the tool request. This ensures the `port.onMessage` listener is wired before the payload arrives (fixing the prior behavior where the first call always timed out and only the retry succeeded). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. If the extension is not installed or not enabled, the 25 s wait will time out and the tool returns `browser_unavailable`. |
+| **Viewport coordinates assume page zoom = 100%**    | `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | The viewport pixel coordinates the model supplies (and the ones it reads back from `read_page` / `find` element rects) are CSS pixels at the page's native zoom level. When the user has zoomed the page via `View ▸ Zoom In/Out` (Cmd-=/Cmd--), Safari's `AXWebArea` and `getBoundingClientRect()` report DIFFERENT effective scales — AX gives the physical-pixel rect, while `clientX`/`clientY` are in CSS pixels at the zoomed scale. The dispatcher uses the AX WebArea origin without a zoom-correction factor; clicks land in the wrong place at zoom levels other than 100%. There is no plan to fix this in v1: detecting the zoom factor from the AX side requires private API, and surfacing it through the JS hop would still leave us guessing for cross-frame elements. Workaround: keep the affected tab at 100% zoom (Cmd-0) when using `computer` clicks. |
+| **Multi-window AX fallback can mis-route**           | `computer` clicks/drag when the JS resolve hop fails    | If the page world hides `window.screenX/Y` (cross-origin iframe lockdown), the dispatcher falls back to AX front-window `AXWebArea` for coordinate translation. In multi-window Safari sessions the front window may not be the target tab's window — the click can land in the wrong window. Practical impact is small because the JS resolve hop only fails on heavily-locked-down page worlds, and in the common case (top-level frame, normal site) the hop returns the per-tab window rect and Swift uses AX to find the precise WebArea inside that window. |
+| **AX-driven main-window write silently ignored on off-Space windows** | `computer` (`type`, `key`, click/drag) | macOS ignores `AXUIElementSetAttributeValue(kAXMainAttribute)` writes on minimized or fullscreen-in-another-Space windows. The dispatcher pre-checks `kAXMinimizedAttribute` and post-verifies the `kAXMainAttribute` write; failures surface as `browser_unavailable` with `requires = unminimize_target_window` or `switch_to_target_window_space`. Detecting Mission Control Space membership in advance is not reliably possible from sandboxed code; the post-set verify is the cheapest signal we have. |
 
 When adding a new tool, document any new limitation here so callers can
 plan around it.
@@ -571,6 +574,16 @@ should follow them so callers see consistent shapes.
   `ok`. Never carry both `result` and `error` on one response.
 - **`tabId` echo** — actions taking a `tabId` echo it on the result so
   the caller can correlate.
+- **`_`-prefix is the reserved namespace for dispatcher-internal
+  sentinels.** Any top-level or nested key in `tools/call`
+  `arguments` that starts with `_` is stripped by
+  `MCPServer.sanitizeMCPArguments` before the dispatcher sees it.
+  The strip is recursive (descends into nested objects and arrays).
+  Use this convention when adding a Swift-internal flag like
+  `_resolveOnly`: MCP clients cannot reach it, but dispatcher-internal
+  re-entrant calls (e.g. `dispatchViaSafari` from inside
+  `ToolDispatcher`) can. Do not invent public field names with this
+  prefix.
 
 ### Documenting limitations and leaks
 
