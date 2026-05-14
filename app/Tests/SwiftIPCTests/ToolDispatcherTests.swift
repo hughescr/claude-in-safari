@@ -788,6 +788,149 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(rect.origin.y, 150, accuracy: 0.01)
     }
 
+    // MARK: - Major #4: multi-window tests for key/drag + foreground guard
+
+    /// Mirror of `testType_multiWindow_setsKeyWindowToTargetTab` for
+    /// `key`. The dispatcher must route key events to the AX window
+    /// matching tab B's JS-supplied window rect, NOT whatever window
+    /// Safari most recently focused.
+    func testKey_multiWindow_setsKeyWindowToTargetTab() async throws {
+        SafariUIQueries.setMainWindowCalls.removeAll()
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Tab B's window:
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "windowScreenRect": .object([
+                    "x":      .double(900),
+                    "y":      .double(150),
+                    "width":  .double(800),
+                    "height": .double(600)
+                ])
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("Return"),
+            "tabId":  .int(2)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(SafariUIQueries.setMainWindowCalls.count, 1,
+                       "key must invoke setMainSafariWindow for the target tab's window")
+        let rect = SafariUIQueries.setMainWindowCalls[0]
+        XCTAssertEqual(rect.origin.x, 900, accuracy: 0.01)
+        XCTAssertEqual(rect.origin.y, 150, accuracy: 0.01)
+    }
+
+    /// Mirror of `testClick_multiWindow_translatesAgainstTargetTabsWindow`
+    /// for `left_click_drag`. Both endpoints must translate against the
+    /// target tab's window rect — not a stale front-window WebArea.
+    func testDrag_multiWindow_translatesAgainstTargetTabsWindow() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Tab B's window:
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "windowScreenRect": .object([
+                    "x":      .double(900),
+                    "y":      .double(150),
+                    "width":  .double(800),
+                    "height": .double(600)
+                ])
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("left_click_drag"),
+            "start_coordinate": .array([.int(10), .int(20)]),
+            "coordinate":       .array([.int(50), .int(60)]),
+            "tabId":            .int(2)
+        ]))
+        XCTAssertEqual(bridge.drags.count, 1)
+        XCTAssertEqual(bridge.drags[0].start, CGPoint(x: 910, y: 170),
+                       "start: viewport (10, 20) + window.origin (900, 150)")
+        XCTAssertEqual(bridge.drags[0].end, CGPoint(x: 950, y: 210),
+                       "end: viewport (50, 60) + window.origin (900, 150)")
+        // The drag must also have requested key-window focus for the
+        // target tab's window.
+        XCTAssertEqual(SafariUIQueries.setMainWindowCalls.count, 1)
+        XCTAssertEqual(SafariUIQueries.setMainWindowCalls[0].origin.x, 900, accuracy: 0.01)
+    }
+
+    /// Foreground guard: the dispatcher must NEVER bring Safari to the
+    /// macOS foreground. The two canonical ways to do that are
+    /// `NSRunningApplication.activate(options:)` and
+    /// `NSWorkspace.shared.activateApplication(at:)`. Setting
+    /// `kAXFocusedWindowAttribute` ON THE APP ELEMENT (as opposed to
+    /// on a specific window) can also cause Safari to come forward.
+    /// `NSWorkspace.openApplication` with `activates: true` would
+    /// also activate.
+    ///
+    /// This is a source-level guard rather than a runtime intercept —
+    /// the dispatcher has no DI for `NSRunningApplication` and adding
+    /// one would inflate the surface area. Grepping `ToolDispatcher.swift`
+    /// and the `Bridges/` directory catches a regression that adds the
+    /// forbidden call. We deliberately scope to those two surfaces
+    /// (and exclude `App.swift`, which legitimately activates our OWN
+    /// app for onboarding UI).
+    func testNativeDispatch_doesNotActivateSafari() throws {
+        // Derive the repo's source tree from `#filePath` (the path of
+        // THIS test file at compile time). This file lives at
+        // `app/Tests/SwiftIPCTests/ToolDispatcherTests.swift`; the
+        // dispatcher sources live at `app/ClaudeSafariConnector/`.
+        // Walking three levels up from this file's directory lands at
+        // `app/`, which contains `ClaudeSafariConnector/`.
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let root = thisFile
+            .deletingLastPathComponent()      // SwiftIPCTests/
+            .deletingLastPathComponent()      // Tests/
+            .deletingLastPathComponent()      // app/
+            .appendingPathComponent("ClaudeSafariConnector")
+            .path
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        try XCTSkipUnless(
+            fm.fileExists(atPath: root, isDirectory: &isDir) && isDir.boolValue,
+            "could not locate ClaudeSafariConnector sources at \(root)"
+        )
+
+        // Files in scope for the foreground guard. App.swift owns
+        // onboarding-UI activation of OUR app, which is fine and not
+        // covered by this guard.
+        let scopedFiles = [
+            "ToolDispatcher.swift",
+            "Bridges/SafariUIQueries.swift",
+            "Bridges/AppleScriptBridge.swift",
+            "Bridges/CGEventBridge.swift",
+        ]
+
+        // Forbidden tokens: any of these in the dispatcher / bridge
+        // sources is a regression. Match conservatively — `.activate(`
+        // alone would false-positive on `config.activates = false`.
+        // The patterns below target the actual side-effecting APIs.
+        let forbidden = [
+            ".activate(ignoringOtherApps:",
+            ".activate(options:",
+            "NSRunningApplication.activate",
+            ".activateApplication(at:",
+            "config.activates = true",
+            "kAXFocusedWindowAttribute",
+        ]
+        var offenders: [(file: String, token: String)] = []
+        for file in scopedFiles {
+            let path = root + "/" + file
+            guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+            for token in forbidden where contents.contains(token) {
+                offenders.append((file: file, token: token))
+            }
+        }
+        XCTAssertTrue(offenders.isEmpty,
+                      "Forbidden foreground-activation tokens found: \(offenders). Safari must never be brought to the foreground by the dispatcher; AX-driven main-window changes are the only sanctioned mechanism.")
+    }
+
     // MARK: - Major #3: resolve-hop throw fallback
 
     /// When `dispatchViaSafariOverride` throws on a COORDINATE-based
