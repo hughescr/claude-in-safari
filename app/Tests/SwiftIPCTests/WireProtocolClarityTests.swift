@@ -199,6 +199,59 @@ final class WireProtocolClarityTests: XCTestCase {
                       "overlay description must flag the Safari-only extension; got: \(overlaidDesc)")
     }
 
+    /// The `computer.coordinate` and `computer.start_coordinate` overlay
+    /// revises the upstream description prose to make the viewport
+    /// coordinate system explicit. The upstream wording ("pixels from the
+    /// left edge") is ambiguous — it could mean screen, window, or
+    /// viewport. The Safari native bridge translates viewport coordinates
+    /// through the WebArea screen rect, so callers must use viewport
+    /// (NOT screen/window) semantics. The overlay nails that down without
+    /// touching the upstream-pinned snapshot.
+    func testComputerCoordinateOverlayClarifiesViewportSemantics() throws {
+        let registry = try ToolRegistry(bundle: .main)
+
+        // Upstream pin: the snapshot description must remain the verbatim
+        // Chrome-connector text, unchanged by the overlay.
+        guard let original = registry.getTool(name: "computer")?.inputSchema,
+              case let .object(origSchema) = original,
+              case let .object(origProps)? = origSchema["properties"],
+              case let .object(origCoord)? = origProps["coordinate"],
+              case let .string(origDesc)? = origCoord["description"]
+        else {
+            XCTFail("upstream computer.coordinate missing or malformed")
+            return
+        }
+        XCTAssertFalse(origDesc.contains("viewport"),
+                       "upstream pin must NOT mention viewport (that's the overlay's job)")
+
+        // Overlaid: the displayed description must mention viewport AND
+        // event.clientX so the model has a concrete coordinate-system
+        // reference.
+        guard let overlaid = registry.displayInputSchema(for: "computer"),
+              case let .object(overlaidSchema) = overlaid,
+              case let .object(overlaidProps)? = overlaidSchema["properties"],
+              case let .object(overlaidCoord)? = overlaidProps["coordinate"],
+              case let .string(overlaidDesc)? = overlaidCoord["description"]
+        else {
+            XCTFail("overlaid computer.coordinate missing or malformed")
+            return
+        }
+        XCTAssertTrue(overlaidDesc.contains("viewport"),
+                      "overlay must mention viewport; got: \(overlaidDesc)")
+        XCTAssertTrue(overlaidDesc.contains("event.clientX"),
+                      "overlay must reference event.clientX for coordinate-system clarity; got: \(overlaidDesc)")
+
+        // start_coordinate carries the same clarification.
+        guard case let .object(overlaidStart)? = overlaidProps["start_coordinate"],
+              case let .string(startDesc)? = overlaidStart["description"]
+        else {
+            XCTFail("overlaid computer.start_coordinate missing or malformed")
+            return
+        }
+        XCTAssertTrue(startDesc.contains("viewport"),
+                      "start_coordinate overlay must also mention viewport; got: \(startDesc)")
+    }
+
     /// The snapshot-on-disk MUST stay upstream-pinned: applying the
     /// overlay does not mutate the stored definition. This guards
     /// against an accidental in-place mutation slipping in.

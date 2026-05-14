@@ -166,6 +166,22 @@ final class ToolRegistry {
                 ],
                 description: "The value to set. For checkboxes use boolean, for selects use option value or text, for other inputs use appropriate string/number. For <select multiple>, may be an array of strings to select multiple options under REPLACE semantics (every listed option selected, every other option deselected; this is a Safari-only extension over the Chrome connector)."
             )
+        ]),
+        "computer": SchemaOverlay(propertyOverlays: [
+            // Clarify the coordinate system. The upstream description
+            // ("pixels from the left/top edge") is ambiguous about which
+            // edge — screen, window, or viewport. The Safari native
+            // bridge synthesizes CGEvents at viewport coordinates
+            // translated via the WebArea screen rect, so any coordinate
+            // outside the viewport (e.g. into Safari's URL bar) maps
+            // to a meaningless screen point. Make the viewport semantics
+            // explicit so the model doesn't ask for clicks above y=0.
+            "coordinate": PropertyOverlay(
+                description: "(x, y): The x (pixels from the left edge) and y (pixels from the top edge) of the browser viewport — the same coordinate system as JavaScript's `event.clientX` and `event.clientY`. (0, 0) is the top-left of the page content area; coordinates above the viewport (e.g., into Safari's URL bar or tab bar) are NOT supported. Required for `left_click`, `right_click`, `double_click`, `triple_click`, and `scroll`. For `left_click_drag`, this is the end position."
+            ),
+            "start_coordinate": PropertyOverlay(
+                description: "(x, y): The starting coordinates for `left_click_drag`, in the same viewport coordinate system as `coordinate` — pixels from the top-left of the page content area, matching JavaScript's `event.clientX`/`event.clientY`."
+            )
         ])
     ]
 
