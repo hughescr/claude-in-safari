@@ -240,6 +240,31 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     ///
     /// This method is `internal` (not `private`) so tests can exercise the
     /// broadcast logic directly via a factored-out helper.
+    ///
+    /// ## Cold-launch port-lifetime fix
+    ///
+    /// `SFSafariApplication.dispatchMessage` delivers tool_requests to the bg
+    /// page via `port.onMessage` on the active `connectNative` port. That port
+    /// is held open by the .appex for the lifetime of the current
+    /// `NSExtensionRequestHandling` request — i.e. until `completeRequest` is
+    /// called here.
+    ///
+    /// The cold-launch bug: after Swift's `waitForBgPageReady` wakes (because
+    /// the hello was forwarded to the mailbox), Swift proceeds to call
+    /// `dispatchMessage`. But the Swift async continuation resumes on a thread
+    /// pool, and by the time `dispatchMessage` fires the .appex may have already
+    /// called `completeRequest` (closing the port). With no active port, Safari
+    /// silently drops the `dispatchMessage` payload and the mailbox waiter times
+    /// out at 30 s.
+    ///
+    /// Fix: delay calling `completeRequest` for undirected lifecycle envelopes
+    /// by `lifecycleAckDelayMs` milliseconds. This keeps the `connectNative`
+    /// port alive long enough for Swift to call `dispatchMessage` on it.
+    /// The delay is deliberately short (300 ms): generous for the Swift
+    /// async/thread-pool overhead, negligible relative to the 7–15 s cold-launch
+    /// startup cost, and well within Safari's native-messaging request timeout.
+    static let lifecycleAckDelayMs: Int = 300
+
     func broadcastUndirectedLifecycleEnvelope(
         envelope: Envelope,
         envelopeId: String,
@@ -257,7 +282,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             mailboxesDir: mailboxesDir,
             logger: logger
         )
-        complete(context: context, response: makeAck(id: envelopeId, mcpUuid: "000000000000"))
+        // Delay completeRequest so the connectNative port stays open for the
+        // cold-launch dispatchMessage window. See the class-level doc above.
+        let ack = makeAck(id: envelopeId, mcpUuid: "000000000000")
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + .milliseconds(Self.lifecycleAckDelayMs)
+        ) { [weak self] in
+            guard let self else { return }
+            self.complete(context: context, response: ack)
+        }
     }
 
     /// Factored-out broadcast logic that takes `mailboxesDir` explicitly.
