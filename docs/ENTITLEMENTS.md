@@ -382,6 +382,42 @@ no entitlement for Accessibility access; it is granted by the user
 via System Settings → Privacy & Security → Accessibility and queried
 at runtime via `AXIsProcessTrusted()`.
 
+**Accessibility is hard-required** for the `computer` tool: there is
+no fallback path. CGEvent input synthesis won't fire without it, and
+the read-only AX queries that resolve Safari's WebArea screen rect
+also fail closed. Without the grant the `computer` tool surfaces a
+`permission_denied` response with `data.requires:
+"accessibility_grant"`.
+
+### Why `CGEvent.postToPid` instead of the foreground HID tap
+
+Earlier versions called `event.post(tap: .cghidEventTap)` which routes
+synthesized events to whatever app currently owns keyboard focus. When
+the user is reading their terminal or editor while the tool issues a
+`computer.type "hello"`, those keystrokes land in the user's
+foreground app — NOT Safari. Today's smoke testing reproduced exactly
+that bug.
+
+The current implementation calls `event.postToPid(safariPid)` instead,
+which delivers events directly to the Safari process regardless of
+which app has foreground focus. Same `isTrusted: true` semantics
+(sites can't distinguish from real input); same Accessibility gate
+(macOS still requires the grant before posting). The dispatcher:
+
+1. Looks up Safari's PID via `NSWorkspace.runningApplications` (see
+   `SafariUIQueries.safariPid()`).
+2. Reads Safari's front-window `AXWebArea` screen rect via AX
+   (`SafariUIQueries.safariWebAreaScreenFrame(pid:)`) so it can
+   translate viewport CSS pixels to global screen points.
+3. Synthesizes the CGEvent with the resolved screen point and routes
+   it via `postToPid`.
+
+Safari stays in the background; the user's terminal never receives
+the input. This is also why the AX read-only queries (position/size
+of the WebArea) require the Accessibility grant — it's the same
+entitlement that gates CGEvent posting, so there's no incremental
+permission cost.
+
 Practical notes:
 
 - `AXIsProcessTrustedWithOptions(prompt: true)` only fires its system
@@ -397,3 +433,9 @@ Practical notes:
 - `PermissionsHelper.openAccessibilitySettings` uses the
   `x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`
   URL scheme. The Automation pane uses `?Privacy_Automation`.
+- `SafariUIQueries.safariPidOverride` and `webAreaFrameOverride` are
+  test seams that let unit tests stub PID + frame without a running
+  Safari. The override is a `pid_t??` / `CGRect??` so tests can
+  distinguish "fall through to real query" (`nil`) from "force a nil
+  result" (`.some(nil)`) — the latter is what `ToolDispatcherTests`
+  uses to exercise the `safariNotRunning` branch.

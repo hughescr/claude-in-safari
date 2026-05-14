@@ -445,13 +445,16 @@ a permission that macOS gates separately:
 
 | Bridge | Permission | What it does |
 | --- | --- | --- |
-| `CGEventBridge` | **Accessibility** (`AXIsProcessTrusted`) | Synthesizes mouse / keyboard events. Drives the `computer` tool. |
+| `CGEventBridge` | **Accessibility** (`AXIsProcessTrusted`) | Synthesizes mouse / keyboard events for the `computer` tool. Routes via `CGEvent.postToPid(safariPid)` so events land on Safari directly without bringing it to the foreground — the user's terminal/editor never receives the input. |
+| `SafariUIQueries` | **Accessibility** (read-only AX) | Looks up Safari's PID via `NSWorkspace` and the front-window `AXWebArea` screen rect via AX, so `CGEventBridge` can translate viewport CSS pixels to global screen points. The AX reads share the Accessibility grant that `CGEventBridge` already requires — no additional permission. |
 | `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Runs `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
-| `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and `AEDeterminePermissionToAutomateTarget`; deep-links into the relevant System Settings panes. |
+| `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and the NSAppleScript probe pattern (see `docs/ENTITLEMENTS.md`); deep-links into the relevant System Settings panes. |
 
 The .app's Permissions pane (`UI/PermissionsView.swift`) drives both
 prompts so users don't hit a `permission_denied` error inside a tool
-call before they've granted access.
+call before they've granted access. **Accessibility is hard-required**
+for the `computer` tool — there is no fallback path. See
+`docs/ENTITLEMENTS.md §8` for the full rationale.
 
 ## Layout
 
@@ -476,7 +479,8 @@ app/
 │   ├── IPCMailbox.swift                 # Unix-socket server (P9)
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
 │   ├── Bridges/
-│   │   ├── CGEventBridge.swift          # Accessibility-gated input (P11)
+│   │   ├── CGEventBridge.swift          # Accessibility-gated input via CGEvent.postToPid (P11)
+│   │   ├── SafariUIQueries.swift        # Safari PID + WebArea screen-frame lookup (P11)
 │   │   ├── AppleScriptBridge.swift      # Apple Events / NSAppleScript (P11)
 │   │   └── PermissionsHelper.swift      # Permissions façade (P11)
 │   └── UI/
