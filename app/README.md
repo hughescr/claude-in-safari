@@ -199,7 +199,18 @@ signature, notarizes via `xcrun notarytool` (keychain profile
 `/Applications`. After it completes, Safari loads the embedded
 extension **without** the "Allow Unsigned Extensions" toggle.
 
-See `docs/MANUAL_SMOKE.md` "Quick install (notarized)" for details.
+The script also automatically cleans stale LaunchServices registrations
+of `com.rungie.claude-in-safari` from all known dev build paths before
+building, so TCC consent is always attributed to the canonical
+`/Applications` copy. Optional flags:
+
+```bash
+app/scripts/build-and-install.sh --skip-clean   # skip LS cleanup (CI)
+app/scripts/build-and-install.sh --reset-tcc    # also reset TCC consent
+```
+
+See `docs/ENTITLEMENTS.md` §7 and `docs/MANUAL_SMOKE.md` "Quick install
+(notarized)" for details.
 
 ### Notarization setup (one-time prerequisites)
 

@@ -12,15 +12,45 @@
 
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "${SCRIPT_DIR}/.."
 
 # Build (incremental) if the app hasn't been built yet.
 # Use ${TMPDIR} so the output lands outside project directories that macOS
 # LaunchServices auto-indexes — a ./build path would register a phantom
 # copy of the .appex alongside any /Applications install.
-BUILD_DIR="${TMPDIR}/claude-safari-build"
+BUILD_DIR="${TMPDIR%/}/claude-safari-build"
 APP="${BUILD_DIR}/Build/Products/Debug/ClaudeSafariConnector.app"
+APPEX="${APP}/Contents/PlugIns/Extension.appex"
 BIN="$APP/Contents/MacOS/ClaudeSafariConnector"
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+
+# ---------------------------------------------------------------------------
+# EXIT trap: clean up the TMPDIR build artifact from LaunchServices.
+# Spotlight excludes /private/var/folders/ from indexing, so lsregister -u
+# does not work there (returns -10814). The correct pattern is rm -rf + gc.
+#
+# We delete the .app bundle (which contains the binary) so that LS has no
+# anchor for the stale registration; lsregister -gc then sweeps the record.
+# The next run of this script will rebuild from the cached derived data
+# (xcodebuild incremental build) — the build is fast because object files
+# and the xcarchive under ${BUILD_DIR} survive the .app deletion.
+# ---------------------------------------------------------------------------
+cleanup_ls() {
+    echo "smoke-mcp: cleaning LaunchServices entries for build artifact..." >&2
+    if [[ -d "${APPEX}" ]]; then
+        rm -rf "${APPEX}" 2>/dev/null || true
+    fi
+    if [[ -d "${APP}" ]]; then
+        rm -rf "${APP}" 2>/dev/null || true
+    fi
+    if [[ -x "${LSREGISTER}" ]]; then
+        "${LSREGISTER}" -gc 2>/dev/null || true
+    fi
+}
+trap cleanup_ls EXIT
+
 if [[ ! -x "$BIN" ]]; then
     mkdir -p "${BUILD_DIR}"
     xcodegen generate >/dev/null

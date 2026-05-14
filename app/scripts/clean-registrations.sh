@@ -18,6 +18,16 @@
 #     the extension is installed and enabled in Safari → Settings → Extensions
 #
 # Idempotent and safe to run repeatedly.
+#
+# IMPORTANT — Spotlight / TMPDIR gotcha:
+#   Spotlight excludes /private/var/folders/ (the real path of $TMPDIR) from
+#   indexing. For bundles under TMPDIR, `lsregister -u <path>` fails with
+#   -10814 because LS cannot resolve the path via the index. The correct
+#   pattern for TMPDIR entries is:
+#     1. rm -rf <path>           ← delete the file so LS has no anchor
+#     2. lsregister -gc          ← garbage-collect pathless entries
+#   For non-TMPDIR paths (DerivedData, app/build/), lsregister -u <path>
+#   works directly.
 
 set -euo pipefail
 
@@ -29,56 +39,156 @@ if [[ ! -x "$LSREGISTER" ]]; then
     exit 1
 fi
 
-# Locations where stray builds typically end up. /Applications is
-# intentionally NOT scanned — that's the install location and we don't
-# want to unregister the production copy.
-SEARCH_PATHS=(
-    # Old project-relative build dir (legacy; fixed by switching to
-    # ${TMPDIR}/claude-safari-build but old copies may persist).
-    "$(cd "$(dirname "$0")/.." && pwd)/build"
-    # Default xcodebuild output if no -derivedDataPath was given.
-    "${HOME}/Library/Developer/Xcode/DerivedData"
-)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# Resolve TMPDIR to its canonical /private/... path so comparisons work.
+TMPDIR_REAL="${TMPDIR%/}"
+TMPDIR_REAL="$(cd "$TMPDIR_REAL" 2>/dev/null && pwd -P || echo "$TMPDIR_REAL")"
+
+# ---------------------------------------------------------------------------
+# Classify a path as "under TMPDIR" or not.  TMPDIR on macOS typically
+# resolves to /private/var/folders/..., which Spotlight excludes from
+# indexing — lsregister -u fails with -10814 there.
+# ---------------------------------------------------------------------------
+is_tmpdir_path() {
+    local p="$1"
+    # Resolve symlinks in the given path for a reliable prefix check.
+    local real_p
+    real_p="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P || echo "$p")"
+    [[ "$real_p" == "${TMPDIR_REAL}"* ]] \
+        || [[ "$real_p" == "/private/var/folders/"* ]] \
+        || [[ "$p" == "/private/var/folders/"* ]] \
+        || [[ "$p" == "/tmp/claude"* ]] \
+        || [[ "$p" == "/private/tmp/claude"* ]]
+}
+
+# Track state for the gc pass and summary.
 found_any=0
+need_gc=0
 
-# Collect all found .app paths here, then unregister.
-unregister_app() {
-    echo "unregistering: $1"
-    "$LSREGISTER" -u "$1" || true
+# ---------------------------------------------------------------------------
+# Unregister a .app or .appex via the correct mechanism for its location.
+# Usage: unregister_bundle <path>
+# ---------------------------------------------------------------------------
+unregister_bundle() {
+    local path="$1"
+    if is_tmpdir_path "$path"; then
+        if [[ -d "$path" ]]; then
+            echo "  rm -rf (TMPDIR path, lsregister -u not supported): $path"
+            rm -rf "$path" 2>/dev/null || echo "  warning: rm -rf failed for $path" >&2
+        else
+            echo "  already removed (will gc): $path"
+        fi
+        need_gc=1
+    else
+        echo "  lsregister -u: $path"
+        "$LSREGISTER" -u "$path" 2>/dev/null || true
+    fi
     found_any=1
 }
 
-# Scan fixed SEARCH_PATHS first.
-for base in "${SEARCH_PATHS[@]}"; do
-    [[ -d "$base" ]] || continue
-    # Find every ClaudeSafariConnector.app under this base. -prune so we
-    # don't descend into the .app bundle itself.
+# ---------------------------------------------------------------------------
+# Scan a directory for ClaudeSafariConnector.app bundles and unregister each.
+# Usage: scan_dir <base_dir>
+# ---------------------------------------------------------------------------
+scan_dir() {
+    local base="$1"
+    [[ -d "$base" ]] || return 0
     while IFS= read -r app; do
-        unregister_app "$app"
+        # Explicitly handle both the .app and its embedded .appex so that
+        # unregistering the parent doesn't leave the .appex orphaned in LS.
+        local appex="${app}/Contents/PlugIns/Extension.appex"
+        if [[ -d "$appex" ]]; then
+            unregister_bundle "$appex"
+        fi
+        unregister_bundle "$app"
     done < <(find "$base" -name "ClaudeSafariConnector.app" -type d -prune 2>/dev/null)
-done
+}
 
-# Scan all claude-safari-build* variants in TMPDIR.  The canonical name is
-# `claude-safari-build` but ad-hoc variants (e.g. `claude-safari-build-nosign`,
-# `claude-safari-build-prestest`) end up registered by LaunchServices and cause
-# Safari to see multiple copies of the extension with the same bundle id.  We
-# also cover /tmp/claude (the Claude Code sandbox TMPDIR) which is a second
-# write-able temp location that can accumulate stale builds.
-TMPDIR_REAL="${TMPDIR%/}"
-TMPDIR_REAL="$(cd "$TMPDIR_REAL" 2>/dev/null && pwd -P || echo "$TMPDIR_REAL")"
+# ---------------------------------------------------------------------------
+# Scan LS dump for registered paths we might have missed via filesystem scan.
+# This catches entries where the bundle was moved or deleted but LS still has
+# a record — particularly important for TMPDIR entries whose directories were
+# removed by a previous run.
+# ---------------------------------------------------------------------------
+scan_ls_dump() {
+    echo "Scanning LaunchServices database for stale registrations..."
+    local bundle_path=""
+    while IFS= read -r line; do
+        # lsregister -dump uses "path:" lines to indicate a registered path.
+        if [[ "$line" =~ ^[[:space:]]*path:[[:space:]]*(.*) ]]; then
+            bundle_path="${BASH_REMATCH[1]}"
+            bundle_path="${bundle_path%"${bundle_path##*[![:space:]]}"}"  # rtrim
+            # Skip the canonical /Applications install.
+            if [[ "$bundle_path" == "/Applications/ClaudeSafariConnector.app" \
+               || "$bundle_path" == "/Applications/ClaudeSafariConnector.app/Contents/PlugIns/Extension.appex" ]]; then
+                continue
+            fi
+            # Only act on paths that are related to our bundle IDs and are
+            # NOT under /Applications.
+            if [[ "$bundle_path" != /* ]]; then
+                continue
+            fi
+        fi
+        # Look for identifier lines that match our bundle IDs.
+        if [[ "$line" =~ identifier:[[:space:]]*com\.rungie\.claude-in-safari ]]; then
+            if [[ -n "$bundle_path" \
+               && "$bundle_path" != "/Applications/ClaudeSafariConnector.app" \
+               && "$bundle_path" != "/Applications/ClaudeSafariConnector.app/Contents/PlugIns/Extension.appex" ]]; then
+                echo "  Found stale LS entry: $bundle_path"
+                unregister_bundle "$bundle_path"
+                bundle_path=""
+            fi
+        fi
+    done < <("$LSREGISTER" -dump 2>/dev/null | grep -A2 "com\.rungie\.claude-in-safari" || true)
+}
+
+# ---------------------------------------------------------------------------
+# Known dev build locations (non-TMPDIR).
+# ---------------------------------------------------------------------------
+
+echo "Scanning known build directories..."
+
+# Old project-relative build dir (legacy; fixed by switching to
+# ${TMPDIR}/claude-safari-build but old copies may persist).
+scan_dir "${PROJECT_DIR}/build"
+
+# Default xcodebuild output if no -derivedDataPath was given.
+scan_dir "${HOME}/Library/Developer/Xcode/DerivedData"
+
+# ---------------------------------------------------------------------------
+# TMPDIR-based build paths. These need rm -rf + lsregister -gc (not -u).
+# ---------------------------------------------------------------------------
+
+echo "Scanning TMPDIR build directories..."
 
 for scan_root in "$TMPDIR_REAL" "/tmp/claude" "/private/tmp/claude"; do
     [[ -d "$scan_root" ]] || continue
     while IFS= read -r dir; do
-        while IFS= read -r app; do
-            unregister_app "$app"
-        done < <(find "$dir" -name "ClaudeSafariConnector.app" -type d -prune 2>/dev/null)
-    done < <(find "$scan_root" -maxdepth 1 -name "claude-safari-build*" -type d 2>/dev/null)
+        scan_dir "$dir"
+    done < <(find "$scan_root" -maxdepth 1 \( \
+        -name "claude-safari-build*" \
+        -o -name "csc-build*" \
+    \) -type d 2>/dev/null)
 done
 
+# ---------------------------------------------------------------------------
+# Sweep LS dump for any remaining stale entries not caught by filesystem scan.
+# ---------------------------------------------------------------------------
+scan_ls_dump
+
+# ---------------------------------------------------------------------------
+# Run lsregister -gc once to sweep orphaned entries (path-less records left
+# behind by rm -rf of TMPDIR bundles, or stale entries from the dump scan).
+# ---------------------------------------------------------------------------
+if [[ "$need_gc" -eq 1 ]] || [[ "$found_any" -eq 0 ]]; then
+    echo "Running lsregister -gc to sweep orphaned entries..."
+    "$LSREGISTER" -gc 2>/dev/null || true
+fi
+
 if [[ "$found_any" -eq 0 ]]; then
-    echo "no stray ClaudeSafariConnector.app registrations found"
+    echo "No stray ClaudeSafariConnector.app registrations found."
 fi
 
 # Verify what's left registered (informational).

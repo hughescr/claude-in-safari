@@ -15,7 +15,14 @@
 #   3. bun on PATH (https://bun.sh).
 #
 # Usage (from any directory):
-#   app/scripts/build-and-install.sh
+#   app/scripts/build-and-install.sh [--skip-clean] [--reset-tcc]
+#
+# Flags:
+#   --skip-clean   Skip the pre-build LaunchServices stale-registration
+#                  cleanup (useful for CI or a known-clean machine).
+#   --reset-tcc    Also reset TCC consent for AppleEvents + Accessibility
+#                  after install (use when consent was attributed to a stale
+#                  build artifact; the app will re-prompt on next tool call).
 
 set -euo pipefail
 
@@ -27,12 +34,79 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 # ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+SKIP_CLEAN=0
+RESET_TCC=0
+
+usage() {
+    cat <<'USAGE'
+Usage: app/scripts/build-and-install.sh [OPTIONS]
+
+Options:
+  --skip-clean   Skip the pre-build LaunchServices stale-registration cleanup.
+                 Useful in CI environments or when you know your machine is clean.
+  --reset-tcc    (OPTIONAL — off by default) After installing, reset TCC consent
+                 decisions for the Apple Events and Accessibility permissions.
+                 Use this if the System Settings → Privacy prompt attributed consent
+                 to a stale build copy.
+                   tccutil reset AppleEvents com.rungie.claude-in-safari
+                   tccutil reset Accessibility com.rungie.claude-in-safari
+                 After resetting, the app will re-request consent on the next tool
+                 call that exercises AppleEvents or Accessibility (resize_window,
+                 computer, etc.).
+  --help, -h     Show this help message and exit.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-clean)  SKIP_CLEAN=1; shift ;;
+        --reset-tcc)   RESET_TCC=1;  shift ;;
+        --help|-h)     usage; exit 0 ;;
+        *)             echo "error: unknown flag: $1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+# ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 
 step() { echo; echo "==> $*"; }
 die()  { echo "error: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# clean_stale_registrations — remove all LaunchServices entries for the
+# bundle IDs com.rungie.claude-in-safari and
+# com.rungie.claude-in-safari.Extension except the canonical
+# /Applications/ClaudeSafariConnector.app install.
+#
+# Two mechanisms are needed (see docs/ENTITLEMENTS.md §7):
+#   - Non-TMPDIR paths (DerivedData, app/build/): lsregister -u <path>
+#   - TMPDIR paths (/private/var/folders/...): rm -rf <path> + lsregister -gc
+#
+# Spotlight excludes /private/var/folders/ from indexing, so
+# `lsregister -u` returns -10814 for TMPDIR bundles.  Deleting the
+# bundle first removes the LS anchor; -gc then sweeps the orphaned record.
+# ---------------------------------------------------------------------------
+clean_stale_registrations() {
+    step "Cleaning stale LaunchServices registrations (pre-build)"
+    bash "${SCRIPT_DIR}/clean-registrations.sh" || true
+    echo "Stale registration cleanup complete."
+}
+
+# ---------------------------------------------------------------------------
+# 0. Pre-build: clean stale LaunchServices registrations so that only the
+#    canonical /Applications copy claims our bundle IDs after install.
+#    This prevents TCC from attributing consent to a stale build artifact
+#    (the bug that caused the 3-hour debugging session on 2026-05-14).
+# ---------------------------------------------------------------------------
+if [[ "$SKIP_CLEAN" -eq 0 ]]; then
+    clean_stale_registrations
+else
+    echo "(--skip-clean: skipping pre-build LaunchServices cleanup)"
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Refresh the TypeScript extension bundle.
@@ -211,22 +285,20 @@ xcrun stapler validate "${APP_PATH}" \
 echo "Staple: valid"
 
 # ---------------------------------------------------------------------------
-# 10. Pre-install: unregister stale build artifacts from LaunchServices.
-#     Source clean-registrations.sh (same repo) to share the logic.
+# 10. Pre-install: unregister the build artifact we just created.
+#     The TMPDIR build artifact (${APP_PATH}) cannot be unregistered with
+#     `lsregister -u` — Spotlight excludes /private/var/folders/ from indexing
+#     so LS returns -10814. The correct pattern is rm -rf + lsregister -gc,
+#     but here we don't remove the artifact yet (we still need it to install).
+#     Instead, we rely on the --skip-clean=0 pre-build sweep (step 0) having
+#     already pruned prior TMPDIR artifacts, and we note that the TMPDIR build
+#     is about to be superseded by the /Applications install below.
+#     The post-install lsregister -f in step 13 ensures the canonical copy
+#     wins in the LS database. No further action needed here.
 # ---------------------------------------------------------------------------
-step "Unregistering stale build artifacts from LaunchServices"
-# clean-registrations.sh uses set -euo pipefail and is safe to source.
-# Temporarily allow it to find its own dirname correctly by calling it
-# as a subprocess rather than sourcing (sourcing would change $0).
-bash "${SCRIPT_DIR}/clean-registrations.sh" || true
-
-# Also explicitly unregister the TMPDIR build location, which
-# clean-registrations.sh already covers, but be explicit about it since
-# macOS LaunchServices DOES auto-index ${TMPDIR}.
-if [[ -x "${LSREGISTER}" ]] && [[ -d "${APP_PATH}" ]]; then
-    echo "Unregistering build artifact: ${APP_PATH}"
-    "${LSREGISTER}" -u "${APP_PATH}" 2>/dev/null || true
-fi
+step "Noting build artifact location (will be superseded by /Applications install)"
+echo "Build artifact: ${APP_PATH}"
+echo "(TMPDIR-based; LS registration will be superseded by /Applications install below)"
 
 # ---------------------------------------------------------------------------
 # 11. Check whether the app is currently running; bail if so.
@@ -265,13 +337,37 @@ echo "Installed."
 
 # ---------------------------------------------------------------------------
 # 13. Force LaunchServices to re-register the /Applications copy.
+#     Register the parent .app explicitly; also register the embedded .appex
+#     directly because unregistering the parent doesn't always cascade.
 # ---------------------------------------------------------------------------
+INSTALL_APPEX_PATH="${INSTALL_PATH}/Contents/PlugIns/Extension.appex"
 step "Refreshing LaunchServices registration for ${INSTALL_PATH}"
 if [[ -x "${LSREGISTER}" ]]; then
     "${LSREGISTER}" -f "${INSTALL_PATH}" 2>/dev/null || true
-    echo "LaunchServices registration refreshed."
+    if [[ -d "${INSTALL_APPEX_PATH}" ]]; then
+        "${LSREGISTER}" -f "${INSTALL_APPEX_PATH}" 2>/dev/null || true
+    fi
+    echo "LaunchServices registration refreshed (app + embedded appex)."
 else
     echo "warning: lsregister not found at expected path — skipping registration refresh" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# 13a. Optional: reset TCC consent for Apple Events and Accessibility.
+#      Use --reset-tcc if consent was attributed to a stale build artifact
+#      (detectable when System Settings → Privacy → Automation shows an entry
+#      pointing at a path other than /Applications/ClaudeSafariConnector.app).
+# ---------------------------------------------------------------------------
+if [[ "${RESET_TCC}" -eq 1 ]]; then
+    step "Resetting TCC consent for Apple Events and Accessibility (--reset-tcc)"
+    echo "Resetting: tccutil reset AppleEvents com.rungie.claude-in-safari"
+    tccutil reset AppleEvents com.rungie.claude-in-safari 2>/dev/null || \
+        echo "warning: tccutil reset AppleEvents failed (may require sudo on some systems)" >&2
+    echo "Resetting: tccutil reset Accessibility com.rungie.claude-in-safari"
+    tccutil reset Accessibility com.rungie.claude-in-safari 2>/dev/null || \
+        echo "warning: tccutil reset Accessibility failed (may require sudo on some systems)" >&2
+    echo "TCC consent reset. The app will re-prompt for Apple Events and Accessibility"
+    echo "permissions on the next tool call that requires them (resize_window, computer, etc.)."
 fi
 
 # ---------------------------------------------------------------------------

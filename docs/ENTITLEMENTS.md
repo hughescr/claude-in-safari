@@ -265,20 +265,114 @@ Reference sources:
 
 ## 7. TCC and LaunchServices hygiene
 
+### The problem
+
 A subtle gotcha we hit while debugging Apple-Events on a development
-machine: when multiple copies of the same bundle id are registered
+machine: when multiple copies of the same bundle ID are registered
 with LaunchServices at different paths (typical when you have a
 `/Applications/...` install and one or more
 `${TMPDIR}/.../DerivedData/...` debug builds), tccd attributes Apple
 Events to whichever instance LS chose at consent-prompt time. The
 result is a System-Settings → Privacy → Automation entry that points
 at a stale build and silently denies events from the current build.
+This triggered a 3-hour debugging session on 2026-05-14 where 4 stale
+registrations across different build paths caused TCC attribution to
+silently fail.
+
+### Automated cleanup (build-and-install.sh)
+
+`app/scripts/build-and-install.sh` now runs a pre-build stale
+registration cleanup automatically (step 0) before any `xcodebuild`
+invocation. It delegates to `app/scripts/clean-registrations.sh` which
+scans all known dev build paths and removes every non-`/Applications`
+registration of `com.rungie.claude-in-safari` and
+`com.rungie.claude-in-safari.Extension`.
+
+If you only want the cleanup without a full build, run:
+
+```bash
+app/scripts/clean-registrations.sh
+```
+
+To skip the cleanup (e.g. in CI where you know the machine is clean):
+
+```bash
+app/scripts/build-and-install.sh --skip-clean
+```
+
+### Resetting TCC consent
 
 If you see "User denied" behavior that doesn't match any prompt you
-remember dismissing, run `app/scripts/clean-registrations.sh` (or
-just `build-and-install.sh`, which performs a clean reinstall via
-`/Applications` + `lsregister`). Task #71 tracks automating this
-cleanup as part of the test teardown.
+remember dismissing — meaning TCC recorded consent against a stale
+build path — you can reset the decision:
+
+```bash
+app/scripts/build-and-install.sh --reset-tcc
+```
+
+This runs:
+
+```bash
+tccutil reset AppleEvents com.rungie.claude-in-safari
+tccutil reset Accessibility com.rungie.claude-in-safari
+```
+
+After the reset, the next tool call that exercises Apple Events
+(e.g. `resize_window`) or Accessibility (e.g. `computer`) will
+re-trigger the system consent prompt, this time attributed to the
+canonical `/Applications/ClaudeSafariConnector.app`.
+
+You can also run `tccutil reset ...` directly without rebuilding.
+No `sudo` is required on standard macOS developer machines; the command
+modifies only the current user's TCC database.
+
+### IMPORTANT — Spotlight / TMPDIR gotcha
+
+**`lsregister -u` does not work for bundles under `$TMPDIR`
+(`/private/var/folders/...`).**
+
+Spotlight excludes `/private/var/folders/` from its index. When LS
+tries to unregister via `-u <path>`, it cannot resolve the path
+through the Spotlight index and returns error `-10814`. The operation
+silently fails.
+
+The correct pattern for TMPDIR-based bundles is:
+
+```bash
+# 1. Delete the bundle so LS has no anchor.
+rm -rf /path/to/TMPDIR/Build/Products/Debug/ClaudeSafariConnector.app
+
+# 2. Garbage-collect the now-pathless LS record.
+lsregister -gc
+```
+
+For bundles **outside** TMPDIR (DerivedData, `app/build/`), the
+standard `lsregister -u <path>` works fine.
+
+`clean-registrations.sh` handles both cases automatically: it calls
+`rm -rf` for TMPDIR paths and `lsregister -u` for all others, then
+runs `lsregister -gc` at the end.
+
+### Extension.appex must be handled separately
+
+Unregistering a parent `.app` does not always cascade to its embedded
+`.appex`. Both are registered independently in the LS database, and
+both can independently anchor a stale TCC attribution. The cleanup
+scripts explicitly unregister both:
+
+```
+com.rungie.claude-in-safari          (ClaudeSafariConnector.app)
+com.rungie.claude-in-safari.Extension  (Extension.appex)
+```
+
+### If you see "User denied" after a clean install
+
+1. Run `app/scripts/clean-registrations.sh` to verify only
+   `/Applications/ClaudeSafariConnector.app` is registered.
+2. Check `pluginkit -mAvvv -p com.apple.Safari.web-extension` —
+   output should show exactly one entry with path under `/Applications`.
+3. Run `app/scripts/build-and-install.sh --reset-tcc` to reset TCC
+   and re-prompt with the canonical app path.
 
 ## 8. Accessibility (CGEvent)
 
