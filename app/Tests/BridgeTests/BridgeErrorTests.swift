@@ -47,6 +47,19 @@ final class BridgeErrorTests: XCTestCase {
         XCTAssertTrue(BridgeError.webAreaNotFound.description.contains("web area"))
     }
 
+    /// Minimized / not-reachable map to `browser_unavailable` so client
+    /// retry semantics match the soft transient cases — the user can
+    /// unminimize or switch Spaces and retry.
+    func testTargetWindowMinimizedMapsToBrowserUnavailable() {
+        XCTAssertEqual(BridgeError.targetWindowMinimized.errorCode, "browser_unavailable")
+        XCTAssertTrue(BridgeError.targetWindowMinimized.description.localizedCaseInsensitiveContains("minimized"))
+    }
+
+    func testTargetWindowNotReachableMapsToBrowserUnavailable() {
+        XCTAssertEqual(BridgeError.targetWindowNotReachable.errorCode, "browser_unavailable")
+        XCTAssertTrue(BridgeError.targetWindowNotReachable.description.localizedCaseInsensitiveContains("space"))
+    }
+
     func testDescriptionsAreNonEmpty() {
         let cases: [BridgeError] = [
             .accessibilityDenied,
@@ -57,6 +70,8 @@ final class BridgeErrorTests: XCTestCase {
             .safariNotRunning,
             .noActiveWindow,
             .webAreaNotFound,
+            .targetWindowMinimized,
+            .targetWindowNotReachable,
         ]
         for err in cases {
             XCTAssertFalse(err.description.isEmpty, "\(err) has empty description")

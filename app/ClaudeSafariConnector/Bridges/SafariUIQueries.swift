@@ -268,36 +268,71 @@ public enum SafariUIQueries {
 
     // MARK: - Window focus (for tab-correct keystroke routing)
 
+    /// Outcome of `setMainSafariWindow`. The dispatcher uses this to
+    /// distinguish:
+    ///   - `.set` — the matching AX window was found and made main.
+    ///   - `.noMatch` — no AX window overlapped the requested rect.
+    ///     The dispatcher treats this as a soft failure (events still
+    ///     reach Safari via postToPid, just possibly to the wrong
+    ///     window).
+    ///   - `.minimized` — the matched window is minimized to the dock.
+    ///     macOS silently ignores `kAXMainAttribute` writes on
+    ///     minimized windows; the dispatcher surfaces
+    ///     `BridgeError.targetWindowMinimized`.
+    ///   - `.notReachable` — `kAXMainAttribute` was written but a
+    ///     re-read showed the value didn't take effect (window is
+    ///     fullscreen in another Space, etc.). Dispatcher surfaces
+    ///     `BridgeError.targetWindowNotReachable`.
+    public enum SetMainWindowOutcome: Equatable {
+        case set
+        case noMatch
+        case minimized
+        case notReachable
+    }
+
     /// Test seam for `setMainSafariWindow(pid:matchingScreenRect:)`. When
-    /// non-nil, the override records the requested rect instead of touching
-    /// AX. `(rect, success)` is stored in `setMainWindowCalls` so tests can
-    /// assert the dispatcher routed keystrokes to the right window without
-    /// needing Safari running.
+    /// non-nil, the override records the requested rect and returns the
+    /// outcome the test wants to simulate (set/noMatch/minimized/
+    /// notReachable). Each rect is appended to `setMainWindowCalls` so
+    /// tests can assert the dispatcher invoked the function for the right
+    /// window.
+    public static var setMainWindowOutcomeOverride: ((CGRect) -> SetMainWindowOutcome)?
+
+    /// Legacy boolean override for `setMainSafariWindow`. Kept for
+    /// backward compatibility with tests written before the
+    /// `SetMainWindowOutcome` API existed. When set, returning `true`
+    /// maps to `.set`, `false` to `.noMatch` (matching the pre-existing
+    /// semantics: a `false` return signaled no overlap).
     public static var setMainWindowOverride: ((CGRect) -> Bool)?
     public static var setMainWindowCalls: [CGRect] = []
 
-    /// Set `kAXMainAttribute = true` (and best-effort `kAXFocusedAttribute`)
-    /// on Safari's AX window whose frame best matches `matchingScreenRect`.
-    /// Returns `true` if a matching window was found and the attribute was
-    /// set; `false` otherwise (no match, or AX call failed).
+    /// Make the Safari AX window whose frame best matches
+    /// `matchingScreenRect` the application's main window (and
+    /// best-effort focused), WITHOUT bringing Safari to the foreground.
+    /// Setting `kAXMainAttribute` is the documented macOS hook for
+    /// AX-driven window focus changes within an app: the running app's
+    /// key-window identity is decoupled from the system-wide active-app
+    /// identity, so the user's terminal/editor retains foreground focus.
     ///
-    /// "Best match" is the window whose frame has the largest overlap with
-    /// `matchingScreenRect` (computed from the JS-side `window.screenX/Y`
-    /// of the target tab's window). Falling back to "first window" if no
-    /// frame overlaps is intentionally NOT done — a guess-the-wrong-window
-    /// failure would silently route keystrokes to the wrong tab.
+    /// "Best match" is the window whose frame has the largest overlap
+    /// with `matchingScreenRect`. Non-overlapping windows are rejected
+    /// entirely — falling back to "first window" would silently route
+    /// keystrokes to the wrong tab.
     ///
-    /// Critically, setting `kAXMainAttribute` makes Safari treat the
-    /// matched window as its KEY window WITHOUT bringing Safari to the
-    /// foreground. This is the documented macOS behavior for AX-driven
-    /// window focus changes within an app: the running app's key-window
-    /// identity is decoupled from the system-wide active-app identity.
-    /// The user's terminal/editor retains foreground focus.
+    /// Returns a `SetMainWindowOutcome` rather than a bool so the
+    /// dispatcher can distinguish the three failure modes (no match,
+    /// minimized, not reachable) and surface user-actionable errors
+    /// rather than silently typing into the wrong window. See the
+    /// enum for the semantics.
     @discardableResult
-    public static func setMainSafariWindow(pid: pid_t, matchingScreenRect rect: CGRect) -> Bool {
-        if let override = setMainWindowOverride {
+    public static func setMainSafariWindow(pid: pid_t, matchingScreenRect rect: CGRect) -> SetMainWindowOutcome {
+        if let override = setMainWindowOutcomeOverride {
             setMainWindowCalls.append(rect)
             return override(rect)
+        }
+        if let override = setMainWindowOverride {
+            setMainWindowCalls.append(rect)
+            return override(rect) ? .set : .noMatch
         }
 
         let app = AXUIElementCreateApplication(pid)
@@ -306,7 +341,7 @@ public enum SafariUIQueries {
         guard err == .success,
               let windows = windowsRef as? [AXUIElement],
               !windows.isEmpty else {
-            return false
+            return .noMatch
         }
 
         var bestWindow: AXUIElement?
@@ -324,7 +359,16 @@ public enum SafariUIQueries {
                 bestWindow = window
             }
         }
-        guard let target = bestWindow else { return false }
+        guard let target = bestWindow else { return .noMatch }
+
+        // Pre-check: a minimized window silently rejects
+        // `kAXMainAttribute` writes (macOS routes input to whatever
+        // window was previously focused). Detect and surface up front
+        // so the dispatcher can throw `targetWindowMinimized` rather
+        // than typing into the wrong place.
+        if isMinimized(target) {
+            return .minimized
+        }
 
         var trueVal: CFBoolean = kCFBooleanTrue
         let setErr = withUnsafePointer(to: &trueVal) { ptr -> AXError in
@@ -332,9 +376,48 @@ public enum SafariUIQueries {
         }
         // Best-effort: also set focused. Some AX clients gate keystroke
         // routing on the focused attribute rather than main. If this
-        // fails we still return true for the main-attribute success.
+        // fails we still consider the main-attribute set successful.
         _ = AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        return setErr == .success
+        guard setErr == .success else { return .noMatch }
+
+        // Post-set verification: macOS silently ignores `kAXMainAttribute`
+        // writes for fullscreen-in-another-Space windows and a handful of
+        // other states beyond minimized. Re-read the attribute; if it's
+        // not true, the write was ignored and the dispatcher must surface
+        // `targetWindowNotReachable` rather than typing into the wrong
+        // window. The cost is one extra AX round-trip on the success path.
+        if !readBoolAttribute(target, kAXMainAttribute) {
+            return .notReachable
+        }
+        return .set
+    }
+
+    /// Read `kAXMinimizedAttribute` on `window`. Returns `true` only when
+    /// the attribute is present and explicitly `true`; missing or false
+    /// both yield `false`. AX failures are conservatively treated as
+    /// "not minimized" so legitimate users aren't blocked by transient
+    /// permission glitches.
+    private static func isMinimized(_ window: AXUIElement) -> Bool {
+        return readBoolAttribute(window, kAXMinimizedAttribute)
+    }
+
+    /// Shared helper for reading a boolean AX attribute. Returns `false`
+    /// on any read failure or non-CFBoolean value — callers must decide
+    /// whether "false" or "AX failure" is the more appropriate
+    /// interpretation in their context.
+    private static func readBoolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &ref)
+        guard err == .success, let value = ref else { return false }
+        // Swift bridges CFBoolean to Bool via `as? Bool`; the explicit
+        // CFBoolean fallback handles older toolchains that exposed it
+        // as a CFTypeRef without the auto-bridge.
+        if let b = value as? Bool { return b }
+        if CFGetTypeID(value) == CFBooleanGetTypeID() {
+            // swiftlint:disable:next force_cast
+            return CFBooleanGetValue((value as! CFBoolean))
+        }
+        return false
     }
 
     /// Read an AX window's screen-coordinate frame. Returns nil on any

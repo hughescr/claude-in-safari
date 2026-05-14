@@ -44,6 +44,7 @@ final class WireProtocolClarityTests: XCTestCase {
         SafariUIQueries.webAreaFrameOverride = nil
         SafariUIQueries.webAreaInWindowOverride = nil
         SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowOutcomeOverride = nil
         SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
     }

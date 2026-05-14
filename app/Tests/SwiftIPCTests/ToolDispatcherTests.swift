@@ -53,6 +53,7 @@ final class ToolDispatcherTests: XCTestCase {
         SafariUIQueries.webAreaFrameOverride = nil
         SafariUIQueries.webAreaInWindowOverride = nil
         SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowOutcomeOverride = nil
         SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
     }
@@ -899,6 +900,108 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.drags.count, 1)
         XCTAssertEqual(bridge.drags[0].start, CGPoint(x: 110, y: 220))
         XCTAssertEqual(bridge.drags[0].end, CGPoint(x: 210, y: 420))
+    }
+
+    // MARK: - Major #2: minimized / unreachable window
+
+    /// When AX reports the target window is minimized, the dispatcher
+    /// must throw `browser_unavailable` rather than typing into
+    /// whatever window was previously focused (macOS silently ignores
+    /// `kAXMainAttribute` writes on minimized windows).
+    func testType_targetWindowMinimized_throwsBrowserUnavailable() async throws {
+        SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowOutcomeOverride = { _ in .minimized }
+        defer {
+            SafariUIQueries.setMainWindowOutcomeOverride = nil
+            SafariUIQueries.setMainWindowOverride = { _ in true }
+        }
+
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("type"),
+                "text":   .string("hi"),
+                "tabId":  .int(1)
+            ]))
+            XCTFail("expected browser_unavailable for minimized target window")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .toolError(.browserUnavailable, let msg, let data) = err else {
+                XCTFail("expected browser_unavailable, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.localizedCaseInsensitiveContains("minimized"),
+                          "error must name the minimized state: \(msg)")
+            if case .object(let d)? = data, case .string(let req)? = d["requires"] {
+                XCTAssertEqual(req, "unminimize_target_window",
+                               "machine-readable taxonomy must surface for the minimized case")
+            } else {
+                XCTFail("expected data.requires = unminimize_target_window")
+            }
+        }
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "bridge.type must NOT be called when the window is minimized")
+    }
+
+    /// When AX reports the target window is not reachable (the
+    /// post-set re-read of `kAXMainAttribute` shows the write was
+    /// silently ignored — typical for fullscreen-in-another-Space
+    /// windows), the dispatcher must throw `browser_unavailable`
+    /// with the off-Space taxonomy.
+    func testType_targetWindowNotReachable_throwsBrowserUnavailable() async throws {
+        SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowOutcomeOverride = { _ in .notReachable }
+        defer {
+            SafariUIQueries.setMainWindowOutcomeOverride = nil
+            SafariUIQueries.setMainWindowOverride = { _ in true }
+        }
+
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("key"),
+                "text":   .string("Return"),
+                "tabId":  .int(1)
+            ]))
+            XCTFail("expected browser_unavailable for not-reachable target window")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .toolError(.browserUnavailable, _, let data) = err else {
+                XCTFail("expected browser_unavailable, got \(err)")
+                return
+            }
+            if case .object(let d)? = data, case .string(let req)? = d["requires"] {
+                XCTAssertEqual(req, "switch_to_target_window_space")
+            } else {
+                XCTFail("expected data.requires = switch_to_target_window_space")
+            }
+        }
+        XCTAssertTrue(bridge.keyPresses.isEmpty,
+                      "bridge.pressKey must NOT be called when the window is unreachable")
+    }
+
+    /// `.noMatch` from `setMainSafariWindow` is a SOFT failure — the
+    /// dispatcher logs but proceeds (events still reach Safari via
+    /// postToPid, just possibly to the wrong window). This is the
+    /// same behavior as pre-fix: a missing window match shouldn't
+    /// block legitimate input synthesis.
+    func testClick_targetWindowNoMatch_proceedsWithoutError() async throws {
+        SafariUIQueries.setMainWindowOverride = nil
+        SafariUIQueries.setMainWindowOutcomeOverride = { _ in .noMatch }
+        defer {
+            SafariUIQueries.setMainWindowOutcomeOverride = nil
+            SafariUIQueries.setMainWindowOverride = { _ in true }
+        }
+
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(10), .int(20)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1,
+                       "noMatch must NOT block the click — fallback to default focus")
     }
 
     // MARK: - Defense in depth: dispatcher refuses MCP-client _resolveOnly

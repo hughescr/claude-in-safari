@@ -566,17 +566,15 @@ final class ToolDispatcher: @unchecked Sendable {
             let screenPoint = SafariUIQueries.viewportToScreen(viewportPoint, webAreaFrame: webAreaFrame)
             // Make the target tab's window the key window so the click
             // goes to it rather than whatever Safari window was
-            // previously frontmost. Best-effort: a failure here is
-            // logged but doesn't block the click — the user-visible
-            // worst case is the click landing in the wrong window,
-            // which would also happen without this call. With it, the
-            // click goes to the correct tab in the correct window in
-            // the common case. We pass the JS-reported window rect (not
-            // the WebArea rect) for matching — the WebArea is INSIDE the
-            // window, so its rect doesn't uniquely identify the window
-            // when sidebars / inspector panes are open.
+            // previously frontmost. We pass the JS-reported window
+            // rect (not the WebArea rect) for matching — the WebArea
+            // is INSIDE the window, so its rect doesn't uniquely
+            // identify the window when sidebars / inspector panes are
+            // open. Minimized/unreachable windows are surfaced as
+            // BridgeErrors rather than silently routing keystrokes to
+            // whatever window was previously focused.
             if let windowRect = resolved.windowScreenRect {
-                _ = SafariUIQueries.setMainSafariWindow(pid: pid, matchingScreenRect: windowRect)
+                try checkSetMainWindow(pid: pid, matchingScreenRect: windowRect)
             }
             switch action {
             case "left_click":    try bridge.leftClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
@@ -630,7 +628,7 @@ final class ToolDispatcher: @unchecked Sendable {
             let screenStart = SafariUIQueries.viewportToScreen(viewportStart, webAreaFrame: webAreaFrame)
             let screenEnd = SafariUIQueries.viewportToScreen(viewportEnd, webAreaFrame: webAreaFrame)
             if let windowRect = resolved.windowScreenRect {
-                _ = SafariUIQueries.setMainSafariWindow(pid: pid, matchingScreenRect: windowRect)
+                try checkSetMainWindow(pid: pid, matchingScreenRect: windowRect)
             }
             try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
@@ -662,7 +660,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // gone, etc.) we proceed with the input synthesis anyway —
             // events still reach Safari via postToPid, just possibly
             // the wrong window.
-            await focusTargetWindow(action: action, tabId: obj["tabId"], pid: pid)
+            try await focusTargetWindow(action: action, tabId: obj["tabId"], pid: pid)
             try bridge.type(text: text, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
                 "typed":  .bool(true),
@@ -681,7 +679,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // Tab,Enter,Tab,Enter,Tab,Enter).
             let tokens = try parseKeySequence(text, bridge: bridge)
             let pid = try requireSafariPid()
-            await focusTargetWindow(action: action, tabId: obj["tabId"], pid: pid)
+            try await focusTargetWindow(action: action, tabId: obj["tabId"], pid: pid)
             for _ in 0..<times {
                 for (keyCode, modifiers) in tokens {
                     try bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
@@ -702,11 +700,19 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Make the target tab's window the AX-key window WITHOUT bringing
     /// Safari to the foreground. Used by `type` and `key` to ensure
     /// keystrokes route to the requested tab even when another Safari
-    /// window is frontmost. Best-effort: if the resolve hop fails or
-    /// returns no rect, we proceed with the input synthesis anyway —
-    /// the user-visible worst case is the same as today (keystrokes
-    /// route to whatever Safari window was previously focused).
-    private func focusTargetWindow(action: String, tabId: JSONValue?, pid: pid_t) async {
+    /// window is frontmost.
+    ///
+    /// Throws `BridgeError.targetWindowMinimized` or `.targetWindowNotReachable`
+    /// when AX detects the matched window cannot be made main — typing
+    /// keystrokes into a minimized or off-Space window would silently
+    /// route them to whatever window was previously focused, which is
+    /// worse than failing loudly with a remediation hint.
+    ///
+    /// Soft failures (resolve hop throws, JS returns no rect, no
+    /// overlapping AX window) are logged and tolerated — the
+    /// user-visible worst case is the same as the pre-fix behavior
+    /// (events route to whatever Safari window was previously focused).
+    private func focusTargetWindow(action: String, tabId: JSONValue?, pid: pid_t) async throws {
         let resolved: ResolveOnlyResult
         do {
             resolved = try await resolveOnly(action: action, tabId: tabId, ref: nil)
@@ -716,12 +722,39 @@ final class ToolDispatcher: @unchecked Sendable {
             )
             return
         }
-        if let rect = resolved.windowScreenRect {
-            _ = SafariUIQueries.setMainSafariWindow(pid: pid, matchingScreenRect: rect)
+        guard let rect = resolved.windowScreenRect else {
+            // Page-world locked down enough to hide screenX/Y.
+            // Proceed without window-focus correction.
+            return
         }
-        // No rect → page-world locked down enough to hide screenX/Y.
-        // Proceed without window-focus correction; events still go to
-        // Safari via postToPid, just possibly the wrong window.
+        try checkSetMainWindow(pid: pid, matchingScreenRect: rect)
+    }
+
+    /// Set the matching Safari AX window as main and translate the
+    /// outcome into a thrown `BridgeError` when the failure is one
+    /// that the user can act on (minimized, off-Space). `.noMatch`
+    /// is logged but not thrown — that's a soft failure equivalent
+    /// to the pre-fix behavior (events still reach Safari via
+    /// postToPid, just possibly to the wrong window).
+    private func checkSetMainWindow(pid: pid_t, matchingScreenRect rect: CGRect) throws {
+        let outcome = SafariUIQueries.setMainSafariWindow(pid: pid, matchingScreenRect: rect)
+        switch outcome {
+        case .set:
+            return
+        case .noMatch:
+            // No AX window overlaps the requested rect. This is rare
+            // (the JS hop ran in the target tab's content world, so a
+            // missing window would mean the user closed it between
+            // the JS hop and the AX query). Soft-fail: proceed and
+            // let the user-visible worst case be the same as pre-fix.
+            logger.info(
+                "setMainSafariWindow: no AX window overlapped \(String(describing: rect), privacy: .public); proceeding without window focus"
+            )
+        case .minimized:
+            throw BridgeError.targetWindowMinimized
+        case .notReachable:
+            throw BridgeError.targetWindowNotReachable
+        }
     }
 
     /// Look up the AX WebArea frame to use as the viewport origin for
@@ -1168,6 +1201,20 @@ final class ToolDispatcher: @unchecked Sendable {
             data["bundleId"] = .string(bundleId)
         case .appleScriptFailed(_, let osCode):
             data["appleScriptCode"] = .int(Int64(osCode))
+        case .targetWindowMinimized:
+            // Machine-readable taxonomy so callers can differentiate
+            // a minimized-window error from other browser_unavailable
+            // states (Safari quit, no AX window) without parsing the
+            // human-readable description.
+            data["requires"] = .string("unminimize_target_window")
+            data["hint"] = .string(error.description)
+        case .targetWindowNotReachable:
+            // Off-Space / fullscreen-in-another-Space failure. The
+            // remediation requires the user to switch Spaces — we
+            // can't do it from sandboxed code without an entitlement
+            // that's not granted to a Mac App Store binary.
+            data["requires"] = .string("switch_to_target_window_space")
+            data["hint"] = .string(error.description)
         default:
             break
         }
