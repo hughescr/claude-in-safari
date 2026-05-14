@@ -51,8 +51,11 @@ private func responsibility_spawnattrs_setdisclaim(
 ///      and a new env containing `CSC_DISCLAIMED=1`.
 ///    - Inherits stdin/stdout/stderr automatically (no `posix_spawn_file_actions_t`
 ///      needed — POSIX default is to inherit all open fds).
-///    - Calls `exit(0)` so the parent vanishes and the disclaimed child
-///      inherits the stdio pipes that Claude Code is listening on.
+///    - Closes its own copies of fd 0/1/2 so it never races with the child
+///      on pipe I/O.
+///    - Calls `waitpid` in a loop until the child exits, then mirrors its
+///      exit status. The PID the MCP harness is tracking stays alive for
+///      the full lifetime of the disclaimed child.
 ///
 /// 2. **Child** (the disclaimed MCP server):
 ///    - Sees `CSC_DISCLAIMED=1` → returns immediately, runs as normal.
@@ -79,8 +82,9 @@ enum DisclaimRelaunch {
     ///
     /// If `CSC_DISCLAIMED=1` is already in the environment this function
     /// returns immediately (no-op). Otherwise it performs the
-    /// fork+exec-with-disclaim dance described in the file-level comment
-    /// and exits the parent on success.
+    /// fork+exec-with-disclaim dance described in the file-level comment:
+    /// spawns the disclaimed child, closes its own stdio, and blocks in
+    /// `waitpid` until the child exits, then mirrors the child's exit status.
     static func disclaimAndRelaunchIfNeeded() {
         // Already the disclaimed child — nothing to do.
         if ProcessInfo.processInfo.environment[sentinelEnvKey] == sentinelEnvVal {
@@ -151,16 +155,56 @@ enum DisclaimRelaunch {
         posix_spawnattr_destroy(&attr)
 
         if rc == 0 {
-            // Parent: the disclaimed child is running and will inherit our
-            // stdio pipes. Exit cleanly so Claude Code's read end doesn't
-            // see an unexpected close (the child's fd copy keeps the pipe
-            // open). Use _exit(0) to skip atexit handlers — nothing needs
-            // cleanup at this very early stage.
-            logger.info("DisclaimRelaunch: spawned disclaimed child pid=\(childPid, privacy: .public) — parent exiting")
-            // Free before _exit for cleanliness (though the OS reclaims all
-            // memory anyway on _exit).
+            // Parent: the disclaimed child is running and has inherited our
+            // stdio pipes. We must NOT exit here — the MCP harness (Claude
+            // Code) spawned *this* PID and tracks it via SIGCHLD/waitpid.
+            // If we exit now the harness sees the MCP server die and tears
+            // down the connection, even though the child is still running.
+            //
+            // Instead:
+            //   1. Free C-string memory (not needed anymore).
+            //   2. Close our own copies of fd 0/1/2 so we never race with
+            //      the child on reads/writes — the child's dup'd fds are the
+            //      only ones pointing at those kernel pipes.
+            //   3. waitpid the child in a loop (to handle EINTR).
+            //   4. Mirror the child's exit status using _exit so the harness
+            //      observes the child's actual termination reason.
+            logger.info("DisclaimRelaunch: spawned disclaimed child pid=\(childPid, privacy: .public) — parent waiting")
             freeAll(envCStrings, argvCStrings)
-            Darwin._exit(0)
+
+            // Close parent's stdio so it never races the child on pipe I/O.
+            Darwin.close(0)
+            Darwin.close(1)
+            Darwin.close(2)
+
+            // waitpid loop — restart on EINTR.
+            var status: Int32 = 0
+            while true {
+                let wpid = Darwin.waitpid(childPid, &status, 0)
+                if wpid == childPid { break }
+                if wpid == -1 && Darwin.errno == EINTR { continue }
+                // Unexpected error from waitpid — bail with a non-zero code.
+                Darwin._exit(1)
+            }
+
+            // Decode wait status using sys/wait.h formulas:
+            //   WIFEXITED(s)  ↔  (s & 0x7f) == 0
+            //   WEXITSTATUS(s)↔  (s >> 8) & 0xff
+            //   WIFSIGNALED(s)↔  (s & 0x7f) != 0 && (s & 0x7f) != 0x7f
+            //   WTERMSIG(s)   ↔  s & 0x7f
+            let termSig = status & 0x7f
+            let exitCode = (status >> 8) & 0xff
+            let exited   = termSig == 0
+            let signaled = termSig != 0 && termSig != 0x7f
+
+            if exited {
+                Darwin._exit(exitCode)
+            } else if signaled {
+                // Standard shell convention: signal-death → 128 + signal.
+                Darwin._exit(128 + termSig)
+            } else {
+                Darwin._exit(1)
+            }
         }
 
         // Spawn failed — fall through and run without disclaiming.
