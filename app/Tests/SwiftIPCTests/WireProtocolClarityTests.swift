@@ -29,6 +29,10 @@ final class WireProtocolClarityTests: XCTestCase {
         PermissionsHelper.accessibilityOverride = true
         SafariUIQueries.safariPidOverride = 12345
         SafariUIQueries.webAreaFrameOverride = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        // Identity webAreaInWindowOverride so the AX WebArea inside the
+        // matched window matches the JS-supplied window rect. Same
+        // rationale as ToolDispatcherTests.
+        SafariUIQueries.webAreaInWindowOverride = { rect in rect }
         // No-op setMainWindow so the AX call doesn't touch the real
         // hierarchy. Same rationale as ToolDispatcherTests.
         SafariUIQueries.setMainWindowOverride = { _ in true }
@@ -38,6 +42,7 @@ final class WireProtocolClarityTests: XCTestCase {
         PermissionsHelper.accessibilityOverride = nil
         SafariUIQueries.safariPidOverride = nil
         SafariUIQueries.webAreaFrameOverride = nil
+        SafariUIQueries.webAreaInWindowOverride = nil
         SafariUIQueries.setMainWindowOverride = nil
         SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
@@ -607,7 +612,7 @@ final class WireProtocolClarityTests: XCTestCase {
             return .object([
                 "ok":      .bool(true),
                 "clicked": .bool(true),
-                "viewportScreenRect": .object([
+                "windowScreenRect": .object([
                     "x":      .double(f.origin.x),
                     "y":      .double(f.origin.y),
                     "width":  .double(f.size.width),

@@ -31,6 +31,14 @@ final class ToolDispatcherTests: XCTestCase {
         PermissionsHelper.accessibilityOverride = true
         SafariUIQueries.safariPidOverride = Self.stubSafariPid
         SafariUIQueries.webAreaFrameOverride = Self.stubWebAreaFrame
+        // Default window-aware override: AX claims the WebArea inside the
+        // matched window has the SAME origin and size as the requested
+        // window rect (i.e. simulate zero-chrome, zero-sidebar). Tests
+        // that want to model a chrome offset override this with a
+        // non-identity transform; tests that just want a static rect
+        // can leave it nil and the legacy `webAreaFrameOverride` kicks
+        // in instead.
+        SafariUIQueries.webAreaInWindowOverride = { rect in rect }
         // No-op setMainWindow by default so the AX call in the
         // dispatcher's click path doesn't actually try to walk the
         // real AX hierarchy. Tests that care about the call record
@@ -43,6 +51,7 @@ final class ToolDispatcherTests: XCTestCase {
         PermissionsHelper.accessibilityOverride = nil
         SafariUIQueries.safariPidOverride = nil
         SafariUIQueries.webAreaFrameOverride = nil
+        SafariUIQueries.webAreaInWindowOverride = nil
         SafariUIQueries.setMainWindowOverride = nil
         SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
@@ -190,9 +199,12 @@ final class ToolDispatcherTests: XCTestCase {
     ///     (so the `computer`/`resize_window` tool entries exist),
     ///   - a `FakeInputBridge` / `FakeWindowBridge`,
     ///   - and a default `dispatchViaSafariOverride` that returns a
-    ///     synthetic resolve-only response (carrying the
-    ///     `webAreaFrameOverride` rect as `viewportScreenRect`). Tests
-    ///     that need a specific resolve response can overwrite the
+    ///     synthetic resolve-only response. The response carries
+    ///     `windowScreenRect` derived from `webAreaFrameOverride`. With
+    ///     the identity `webAreaInWindowOverride` set in setUp, AX
+    ///     reports the same rect as the WebArea — so coordinate
+    ///     translation is just `webAreaFrameOverride.origin + viewport`.
+    ///     Tests that need a specific resolve response can overwrite the
     ///     override after construction.
     ///
     /// The mailbox is constructed but never started — none of these
@@ -229,7 +241,7 @@ final class ToolDispatcherTests: XCTestCase {
             return .object([
                 "ok":      .bool(true),
                 "clicked": .bool(true),
-                "viewportScreenRect": .object([
+                "windowScreenRect": .object([
                     "x":      .double(f.origin.x),
                     "y":      .double(f.origin.y),
                     "width":  .double(f.size.width),
@@ -498,10 +510,14 @@ final class ToolDispatcherTests: XCTestCase {
         // The JS resolve-only response carries:
         //   * `coordinate: [x, y]` — the ref's rect center in viewport
         //     pixels (JS-resolved geometry).
-        //   * `viewportScreenRect` — the target tab's viewport in
-        //     screen coordinates (per-tab; multi-window safe).
-        // Swift translates the viewport coordinate by the screen-rect
-        // origin to get the final CGEvent point.
+        //   * `windowScreenRect` — the target tab's outer window rect
+        //     in screen coordinates (per-tab; multi-window safe). Swift
+        //     uses this to find the matching AX window and then
+        //     descends into its AXWebArea to get the precise viewport
+        //     origin for translation. With the identity
+        //     `webAreaInWindowOverride`, AX reports the same rect as
+        //     the WebArea — so the final screen point is just
+        //     window-origin + viewport.
         var capturedHopName: String?
         var capturedHopParams: JSONValue?
         dispatcher.dispatchViaSafariOverride = { name, p in
@@ -514,7 +530,7 @@ final class ToolDispatcherTests: XCTestCase {
                 "ref":        .string("ref_42"),
                 "clicked":    .bool(true),
                 "coordinate": .array([.int(120), .int(240)]),
-                "viewportScreenRect": .object([
+                "windowScreenRect": .object([
                     "x":      .int(50),
                     "y":      .int(80),
                     "width":  .int(1280),
@@ -638,16 +654,19 @@ final class ToolDispatcherTests: XCTestCase {
     func testClick_multiWindow_translatesAgainstTargetTabsWindow() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
-        // Simulate tab B's window: viewport at screen (900, 150).
-        // Override the JS resolve hop to return THAT rect — proving
-        // that Swift uses the JS-supplied rect, not AX's first-window
-        // rect (which the stubbed webAreaFrameOverride at (0,0,...)
-        // would imply).
+        // Simulate tab B's window: outer window rect at screen
+        // (900, 150). Override the JS resolve hop to return THAT
+        // rect — proving Swift uses the JS-supplied window rect to
+        // scope the AX WebArea lookup, not the legacy front-window
+        // path (which the stubbed webAreaFrameOverride at (0,0,...)
+        // would imply). The identity webAreaInWindowOverride set in
+        // setUp means AX reports the WebArea at the same origin as
+        // the window.
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object([
                 "ok":      .bool(true),
                 "clicked": .bool(true),
-                "viewportScreenRect": .object([
+                "windowScreenRect": .object([
                     "x":      .double(900),
                     "y":      .double(150),
                     "width":  .double(800),
@@ -667,12 +686,66 @@ final class ToolDispatcherTests: XCTestCase {
                        "viewport.y (50) + tab-B-window.origin.y (150)")
     }
 
+    /// Regression: the JS hop returns the OUTER window rect (`screenX`,
+    /// `screenY`, `outerWidth`, `outerHeight`). The dispatcher must use
+    /// AX to find the AXWebArea INSIDE the matched window — NOT estimate
+    /// the viewport origin by half of `outerWidth - innerWidth` (which
+    /// the previous chrome-symmetry math did). With a vertical tab
+    /// sidebar all the chrome-width is on the LEFT, so half-math
+    /// under-shifts by tens of pixels and clicks land in the sidebar.
+    ///
+    /// This test simulates a sidebar: JS window rect at (200, 100, 1000,
+    /// 800); AX reports the WebArea at (440, 180, 760, 720) — 240 px
+    /// shifted right (sidebar) and 80 px shifted down (URL bar). A
+    /// viewport click at (10, 10) must land at screen (450, 190) —
+    /// `webAreaOrigin + viewportCoord` — NOT at the buggy
+    /// `windowOrigin + halfChromeWidth + viewportCoord` (which would
+    /// place it at (200 + 120 + 10, 100 + 80 + 10) = (330, 190), tens
+    /// of pixels left of the actual content area).
+    func testClick_chromeOffset_translatesAgainstWebAreaNotHalfChrome() async throws {
+        // AX-side override: simulate a left sidebar. Window at (200,100)
+        // has its WebArea at (440, 180) — sidebar width 240, chrome
+        // height 80.
+        SafariUIQueries.webAreaInWindowOverride = { rect in
+            CGRect(x: rect.origin.x + 240, y: rect.origin.y + 80,
+                   width: rect.width - 240, height: rect.height - 80)
+        }
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            return .object([
+                "ok":      .bool(true),
+                "clicked": .bool(true),
+                "windowScreenRect": .object([
+                    "x":      .double(200),
+                    "y":      .double(100),
+                    "width":  .double(1000),
+                    "height": .double(800)
+                ])
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(10), .int(10)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        // EXPECTED: webArea.origin (440, 180) + viewport (10, 10) = (450, 190)
+        // BUGGY (old chromeWidth/2 math): window.origin (200, 100) +
+        //   halfChrome (120, 80) + viewport (10, 10) = (330, 190) —
+        //   tens of pixels left of the actual content area.
+        XCTAssertEqual(bridge.clicks[0].point.x, 450, accuracy: 0.01,
+                       "x must use AX WebArea origin (440), NOT windowOrigin + halfChromeWidth (330)")
+        XCTAssertEqual(bridge.clicks[0].point.y, 190, accuracy: 0.01,
+                       "y must use AX WebArea origin (180) + viewport (10) = 190")
+    }
+
     /// Companion: when JS supplies the rect for tab B's window, the
     /// dispatcher must ALSO ask AX to make that window the key window.
     /// Without this, keystrokes posted via `postToPid` go to whichever
     /// window Safari most recently focused — defeating the per-tab
-    /// routing. The assertion is that `setSafariWindowMain` was
-    /// invoked with the matching rect.
+    /// routing. The assertion is that `setMainSafariWindow` was
+    /// invoked with the matching window rect.
     func testType_multiWindow_setsKeyWindowToTargetTab() async throws {
         // Record `setMainSafariWindow` invocations.
         SafariUIQueries.setMainWindowOverride = { _ in true }
@@ -689,7 +762,7 @@ final class ToolDispatcherTests: XCTestCase {
             return .object([
                 "ok":      .bool(true),
                 "clicked": .bool(true),
-                "viewportScreenRect": .object([
+                "windowScreenRect": .object([
                     "x":      .double(900),
                     "y":      .double(150),
                     "width":  .double(800),
@@ -708,7 +781,7 @@ final class ToolDispatcherTests: XCTestCase {
         // AX must have been asked to make the window at (900, 150)
         // the key window.
         XCTAssertEqual(SafariUIQueries.setMainWindowCalls.count, 1,
-                       "type must invoke setSafariWindowMain to route keystrokes to the right window")
+                       "type must invoke setMainSafariWindow to route keystrokes to the right window")
         let rect = SafariUIQueries.setMainWindowCalls[0]
         XCTAssertEqual(rect.origin.x, 900, accuracy: 0.01)
         XCTAssertEqual(rect.origin.y, 150, accuracy: 0.01)

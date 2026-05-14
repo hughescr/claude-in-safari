@@ -64,7 +64,9 @@ public enum SafariUIQueries {
 
     // MARK: - WebArea frame
 
-    /// Test seam controlling `safariWebAreaScreenFrame(pid:)`. Three states:
+    /// Test seam controlling both `safariWebAreaScreenFrame(pid:)` and
+    /// `safariWebAreaScreenFrame(forWindowOf:matchingScreenRect:)`. Three
+    /// states:
     ///
     /// - `nil` (default): query AX for real (production behavior).
     /// - `.some(.some(rect))`: return `rect` unconditionally.
@@ -81,6 +83,14 @@ public enum SafariUIQueries {
     /// the WebArea element cannot be found in the AX hierarchy. The caller
     /// should treat nil as a permission/geometry failure and surface a
     /// descriptive error rather than guessing coordinates.
+    ///
+    /// This front-window variant is the LEGACY fallback path used only
+    /// when the JS resolve-only hop fails to identify a target window
+    /// (e.g. page-world locked down enough to hide `window.screenX`).
+    /// Prefer `safariWebAreaScreenFrame(forWindowOf:matchingScreenRect:)`
+    /// when a JS-supplied window rect is available — that variant scopes
+    /// the AXWebArea lookup to the matched window and handles multi-window
+    /// Safari sessions correctly.
     ///
     /// Note: Cocoa's `NSWindow` API exposes window frames in flipped
     /// coordinates (origin bottom-left). The AX API uses screen coordinates
@@ -104,14 +114,89 @@ public enum SafariUIQueries {
         guard windowsErr == .success, let windowsArr = windowsRef as? [AXUIElement], let frontWindow = windowsArr.first else {
             return nil
         }
+        return webAreaFrame(inWindow: frontWindow)
+    }
 
-        // Recursively walk the AX subtree of the front window to find the
-        // first AXWebArea. Safari's hierarchy is roughly:
+    /// Test seam controlling `safariWebAreaScreenFrame(forWindowOf:matchingScreenRect:)`.
+    /// When non-nil, the closure receives the `matchingScreenRect` the
+    /// dispatcher would have used and returns the WebArea rect that
+    /// should appear inside the matched window. Returning nil from the
+    /// closure simulates "no overlapping AX window" or "no AXWebArea
+    /// descendant in the matched window".
+    ///
+    /// Default behavior (no override set) falls through to
+    /// `webAreaFrameOverride`, which lets older tests that only inject
+    /// a single static rect keep working unchanged.
+    public static var webAreaInWindowOverride: ((CGRect) -> CGRect?)?
+
+    /// Returns the screen-coordinate rectangle of the `AXWebArea` inside
+    /// the Safari AX window whose frame best matches `matchingScreenRect`.
+    /// Used when the JS `_resolveOnly` hop supplied a window rect
+    /// (`window.screenX/Y` + outer dimensions) — this is the multi-window
+    /// safe path: JS owns window identity, Swift owns intra-window
+    /// geometry.
+    ///
+    /// "Best match" is the window with the largest overlap area with
+    /// `matchingScreenRect`. Falling back to "first window" if no frame
+    /// overlaps is intentionally NOT done — guess-the-wrong-window would
+    /// silently route input to the wrong tab; surfacing nil lets the
+    /// caller produce a meaningful error.
+    ///
+    /// Returns nil if AX permission is denied, no AX window overlaps the
+    /// requested rect, or the matched window's subtree has no AXWebArea.
+    public static func safariWebAreaScreenFrame(
+        forWindowOf pid: pid_t,
+        matchingScreenRect rect: CGRect
+    ) -> CGRect? {
+        // Primary test seam: window-aware override. Returning nil
+        // simulates "no overlapping AX window or no AXWebArea".
+        if let override = webAreaInWindowOverride {
+            return override(rect)
+        }
+        // Legacy test seam: the static `webAreaFrameOverride` returns the
+        // same rect regardless of which window we're matching. Tests
+        // that don't care about per-window resolution set this and the
+        // returned rect is treated as the WebArea inside whichever
+        // window the dispatcher requested.
+        if let override = webAreaFrameOverride { return override }
+
+        let app = AXUIElementCreateApplication(pid)
+        var windowsRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windowsRef)
+        guard err == .success,
+              let windows = windowsRef as? [AXUIElement],
+              !windows.isEmpty else {
+            return nil
+        }
+
+        var bestWindow: AXUIElement?
+        var bestOverlap: CGFloat = 0
+        for window in windows {
+            guard let frame = windowFrame(of: window) else { continue }
+            let overlap = frame.intersection(rect)
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestOverlap {
+                bestOverlap = area
+                bestWindow = window
+            }
+        }
+        guard let target = bestWindow else { return nil }
+        return webAreaFrame(inWindow: target)
+    }
+
+    /// Walk `window`'s AX subtree to find the first `AXWebArea` and
+    /// return its `kAXPositionAttribute` + `kAXSizeAttribute` as a CGRect.
+    /// Returns nil if no AXWebArea descendant is found or position/size
+    /// cannot be read.
+    private static func webAreaFrame(inWindow window: AXUIElement) -> CGRect? {
+        // Recursively walk the AX subtree of `window` to find the first
+        // AXWebArea. Safari's hierarchy is roughly:
         //   AXWindow → AXTabGroup → AXSplitGroup → AXScrollArea → AXWebArea
         // but we don't want to hardcode that path — it varies by Safari
         // version and by the user's tab/sidebar configuration. A DFS is
         // simple and robust.
-        guard let webArea = findWebArea(in: frontWindow) else { return nil }
+        guard let webArea = findWebArea(in: window) else { return nil }
 
         // Read position + size. Both return CFTypeRef wrapping an AXValue
         // that we have to unwrap with AXValueGetValue.

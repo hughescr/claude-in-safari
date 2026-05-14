@@ -16786,8 +16786,8 @@
       tabId: params.tabId,
       clicked: true
     };
-    if (result.viewportScreenRect !== undefined) {
-      out.viewportScreenRect = result.viewportScreenRect;
+    if (result.windowScreenRect !== undefined) {
+      out.windowScreenRect = result.windowScreenRect;
     }
     return out;
   }
@@ -16796,15 +16796,13 @@
     if (typeof w.screenX !== "number" || typeof w.screenY !== "number") {
       return { found: true };
     }
-    const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
-    const chromeWidth = Math.max(0, w.outerWidth - w.innerWidth);
     return {
       found: true,
-      viewportScreenRect: {
-        x: w.screenX + Math.floor(chromeWidth / 2),
-        y: w.screenY + chromeHeight,
-        width: w.innerWidth,
-        height: w.innerHeight
+      windowScreenRect: {
+        x: w.screenX,
+        y: w.screenY,
+        width: w.outerWidth,
+        height: w.outerHeight
       }
     };
   }
@@ -16830,34 +16828,32 @@
       coordinate: [result.x, result.y],
       visible: result.visible ?? true
     };
-    if (result.viewportScreenRect !== undefined) {
-      out.viewportScreenRect = result.viewportScreenRect;
+    if (result.windowScreenRect !== undefined) {
+      out.windowScreenRect = result.windowScreenRect;
     }
     return out;
   }
   function refCoordinateInjected(args) {
     const w = globalThis.window;
-    let viewportScreenRect;
+    let windowScreenRect;
     if (typeof w.screenX === "number" && typeof w.screenY === "number") {
-      const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
-      const chromeWidth = Math.max(0, w.outerWidth - w.innerWidth);
-      viewportScreenRect = {
-        x: w.screenX + Math.floor(chromeWidth / 2),
-        y: w.screenY + chromeHeight,
-        width: w.innerWidth,
-        height: w.innerHeight
+      windowScreenRect = {
+        x: w.screenX,
+        y: w.screenY,
+        width: w.outerWidth,
+        height: w.outerHeight
       };
     }
     const el = globalThis.document.querySelector(args.selector);
     if (el === null) {
-      return { found: false, reason: "element-not-found", viewportScreenRect };
+      return { found: false, reason: "element-not-found", windowScreenRect };
     }
     el.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
     const rect = el.getBoundingClientRect();
     const visible = rect.width > 0 && rect.height > 0;
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    return { found: true, x, y, visible, viewportScreenRect };
+    return { found: true, x, y, visible, windowScreenRect };
   }
   function doRefDrag(_params) {
     return Promise.reject(new InvalidParamsError("computer.left_click_drag: ref-based drag start/end is not yet supported " + "in the JS path; pass both `start_coordinate` and `coordinate` as pixel " + "tuples so the native bridge can synthesize the drag.", { tool: "computer", action: "left_click_drag", requires: "native_bridge" }));

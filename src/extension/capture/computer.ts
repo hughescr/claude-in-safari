@@ -363,16 +363,17 @@ interface ComputerResult {
      */
     defaults?:            InjectedClickDefaults
     /**
-     * Present on `_resolveOnly` responses: the target tab's viewport
-     * rectangle in global screen coordinates (top-left origin, matching
-     * CGEvent's coordinate space). The Swift dispatcher uses this rect
-     * to translate viewport pixel coordinates to screen pixel
-     * coordinates for `CGEvent.postToPid` — per-tab, so multi-window
-     * Safari sessions route input to the correct window. Never set by
-     * MCP clients; it's a dispatcher-internal protocol field tied to
+     * Present on `_resolveOnly` responses: the target tab's OUTER
+     * WINDOW rectangle in global screen coordinates (top-left origin,
+     * matching CGEvent's coordinate space). The Swift dispatcher uses
+     * this rect to identify the target tab's AX window in multi-window
+     * Safari sessions; it then descends INTO that window's AX hierarchy
+     * to read the AXWebArea position+size, which is the precise
+     * viewport origin for coordinate translation. Never set by MCP
+     * clients; it's a dispatcher-internal protocol field tied to
      * `_resolveOnly`.
      */
-    viewportScreenRect?:  { x: number, y: number, width: number, height: number }
+    windowScreenRect?:    { x: number, y: number, width: number, height: number }
 }
 
 export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ComputerResult> {
@@ -834,7 +835,7 @@ async function doResolveOnly(
     }
     const result = unwrapFrame(frames, params.action, params.tabId);
     // `clicked: true` doubles as the resolve-only success sentinel.
-    // The Swift dispatcher only inspects `viewportScreenRect` (and
+    // The Swift dispatcher only inspects `windowScreenRect` (and
     // `coordinate` for ref-bearing resolves) from this payload; the
     // bool tells it the JS hop completed without throwing.
     const out: ComputerResult = {
@@ -842,34 +843,53 @@ async function doResolveOnly(
         tabId:   params.tabId,
         clicked: true,
     };
-    if(result.viewportScreenRect !== undefined) {
-        out.viewportScreenRect = result.viewportScreenRect;
+    if(result.windowScreenRect !== undefined) {
+        out.windowScreenRect = result.windowScreenRect;
     }
     return out;
 }
 
 /**
- * Inject-into-page-world: return just the viewport's screen-coordinate
- * rect. Used by the resolve-only path when no ref is supplied (i.e.
- * coordinate-only clicks and type/key focus-fetch). Geometry logic is
- * inlined because `executeScript` serializes the function and runs it
- * in the page world — captured closures like `computeViewportScreenRect`
- * are NOT available across that boundary.
+ * Inject-into-page-world: return the target tab's OUTER WINDOW rect in
+ * screen coordinates. Used by the resolve-only path when no ref is
+ * supplied (i.e. coordinate-only clicks and type/key focus-fetch).
+ *
+ * The Swift dispatcher uses this rect to identify the target tab's
+ * AX window in multi-window Safari sessions; it then descends the
+ * matched window's AX hierarchy to find the AXWebArea and uses ITS
+ * position as the viewport origin for coordinate translation. This
+ * cleanly separates concerns: JS owns window identity (via
+ * `window.screenX/Y/outerWidth/outerHeight`, which uniquely identify
+ * the window), Swift owns intra-window geometry (via AX).
+ *
+ * Why NOT chrome-symmetry math here: subtracting half of
+ * `outerWidth - innerWidth` to estimate the viewport's left edge
+ * assumes browser chrome is split equally left/right. Safari with a
+ * vertical tab sidebar puts ALL the chrome-width on the left, so
+ * half-math under-shifts by tens of pixels and clicks land in the
+ * sidebar. The window-rect-plus-AX-WebArea path bypasses this
+ * assumption entirely.
+ *
+ * Returns `{ found: true }` with no rect when `screenX`/`screenY` are
+ * unavailable (cross-origin-locked-down page world). Swift falls back
+ * to AX-only translation in that case.
+ *
+ * Geometry logic is inlined because `executeScript` serializes the
+ * function and runs it in the page world — captured closures are
+ * not available across that boundary.
  */
 function viewportRectInjected(): RefCoordinateResult {
     const w = globalThis.window;
     if(typeof w.screenX !== 'number' || typeof w.screenY !== 'number') {
         return { found: true };
     }
-    const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
-    const chromeWidth  = Math.max(0, w.outerWidth - w.innerWidth);
     return {
-        found:              true,
-        viewportScreenRect: {
-            x:      w.screenX + Math.floor(chromeWidth / 2),
-            y:      w.screenY + chromeHeight,
-            width:  w.innerWidth,
-            height: w.innerHeight,
+        found:            true,
+        windowScreenRect: {
+            x:      w.screenX,
+            y:      w.screenY,
+            width:  w.outerWidth,
+            height: w.outerHeight,
         },
     };
 }
@@ -907,54 +927,58 @@ async function resolveRefCoordinate(
         coordinate: [result.x, result.y] as readonly [number, number],
         visible:    result.visible ?? true,
     };
-    if(result.viewportScreenRect !== undefined) {
-        out.viewportScreenRect = result.viewportScreenRect;
+    if(result.windowScreenRect !== undefined) {
+        out.windowScreenRect = result.windowScreenRect;
     }
     return out;
 }
 
 /**
  * Shape returned by {@link refCoordinateInjected}. Carries the resolved
- * viewport coordinate plus the viewport's position in screen coordinates
- * so the Swift dispatcher can translate the click point per-tab WITHOUT
- * relying on AX `safariWebAreaScreenFrame` (which only sees the first AX
- * window and breaks in multi-window setups).
+ * viewport coordinate plus the target tab's OUTER WINDOW rect in screen
+ * coordinates. Swift uses the window rect to identify the matching AX
+ * window in multi-window Safari sessions, then descends to find the
+ * AXWebArea inside that window — which is the precise viewport origin
+ * for coordinate translation.
  */
 interface RefCoordinateResult {
-    found:               boolean
-    x?:                  number
-    y?:                  number
-    visible?:            boolean
-    reason?:             string
+    found:             boolean
+    x?:                number
+    y?:                number
+    visible?:          boolean
+    reason?:           string
     /**
-     * The target tab's viewport position in global screen coordinates
+     * The target tab's OUTER window rect in global screen coordinates
      * (top-left origin, points). Computed from `window.screenX`,
-     * `window.screenY`, and the visualViewport offset within the window.
-     * Used by Swift to translate viewport pixel coords → screen pixel
-     * coords for `CGEvent.postToPid`. Absent only if the page world is
-     * cross-origin-locked down enough that `screenX` is unavailable; in
-     * that case Swift falls back to `safariWebAreaScreenFrame`.
+     * `window.screenY`, `window.outerWidth`, `window.outerHeight` —
+     * the bounds of the entire Safari window including chrome.
+     *
+     * Used by Swift to find the matching AX window in multi-window
+     * sessions. Swift then descends INTO that window's AX hierarchy
+     * to read the AXWebArea position+size, which IS the viewport
+     * origin (no chrome-symmetry assumptions). Absent only if the
+     * page world is cross-origin-locked down enough that `screenX`
+     * is unavailable; in that case Swift falls back to the AX
+     * front-window WebArea (legacy path, multi-window unsafe).
      */
-    viewportScreenRect?: { x: number, y: number, width: number, height: number }
+    windowScreenRect?: { x: number, y: number, width: number, height: number }
 }
 
 /**
  * Inject-into-page-world function: resolve `selector` to its first match,
  * scroll it into view, and return its bounding-rect center in viewport
- * CSS pixels PLUS the viewport's screen-coordinate rect. The screen rect
- * lets the Swift dispatcher translate viewport coords to screen coords
- * for `CGEvent.postToPid` correctly per-tab — critical when Safari has
- * multiple windows open (where AX-based `safariWebAreaScreenFrame`
- * would return the first window's rect, not necessarily the target
- * tab's window).
+ * CSS pixels PLUS the target tab's OUTER WINDOW rect in screen
+ * coordinates. The window rect lets Swift identify the matching AX
+ * window in multi-window Safari sessions.
  *
- * `window.screenX`/`screenY` give the *window's* top-left corner in
+ * `window.screenX`/`screenY` give the window's top-left corner in
  * screen coords (origin: top-left of the primary display, matching
- * CGEvent's coordinate space). The viewport sits inside the window
- * below the chrome (URL bar, tab bar) — the chrome's height is
- * `window.outerHeight - window.innerHeight`. Mirrors the geometry
- * computation in {@link clickInjected} so the resolved coordinate
- * matches what a synthetic-event path would have used.
+ * CGEvent's coordinate space). `window.outerWidth`/`outerHeight` give
+ * the entire window's size including chrome. Swift descends into the
+ * matched AX window to find the AXWebArea, which gives the precise
+ * viewport origin — no chrome-symmetry math required (which would
+ * break with Safari's vertical tab sidebar putting all chrome on the
+ * left).
  */
 function refCoordinateInjected(args: { selector: string }): RefCoordinateResult {
     // Geometry computation is inlined (rather than calling a helper)
@@ -962,32 +986,25 @@ function refCoordinateInjected(args: { selector: string }): RefCoordinateResult 
     // world via `executeScript({ world: 'MAIN' })`; closures referenced
     // here would NOT be available across that boundary.
     const w = globalThis.window;
-    let viewportScreenRect: { x: number, y: number, width: number, height: number } | undefined;
+    let windowScreenRect: { x: number, y: number, width: number, height: number } | undefined;
     if(typeof w.screenX === 'number' && typeof w.screenY === 'number') {
-        // `outerHeight - innerHeight` gives the height of the window
-        // chrome (URL bar, tab bar, bookmarks). The viewport's top
-        // edge in screen coords is `screenY + chromeHeight`. The
-        // `outerWidth - innerWidth` delta is typically 0 on macOS
-        // (no left/right chrome) but we account for it symmetrically.
-        const chromeHeight = Math.max(0, w.outerHeight - w.innerHeight);
-        const chromeWidth  = Math.max(0, w.outerWidth - w.innerWidth);
-        viewportScreenRect = {
-            x:      w.screenX + Math.floor(chromeWidth / 2),
-            y:      w.screenY + chromeHeight,
-            width:  w.innerWidth,
-            height: w.innerHeight,
+        windowScreenRect = {
+            x:      w.screenX,
+            y:      w.screenY,
+            width:  w.outerWidth,
+            height: w.outerHeight,
         };
     }
     const el = globalThis.document.querySelector(args.selector);
     if(el === null) {
-        return { found: false, reason: 'element-not-found', viewportScreenRect };
+        return { found: false, reason: 'element-not-found', windowScreenRect };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
     const visible = rect.width > 0 && rect.height > 0;
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    return { found: true, x, y, visible, viewportScreenRect };
+    return { found: true, x, y, visible, windowScreenRect };
 }
 
 /**
