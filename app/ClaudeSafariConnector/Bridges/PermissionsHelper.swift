@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import os.log
 
 /// Tri-state result of `AEDeterminePermissionToAutomateTarget`.
 public enum AppleEventsAuthStatus: Equatable, Sendable {
@@ -24,6 +25,13 @@ public enum AppleEventsAuthStatus: Equatable, Sendable {
 /// Test seam: a static `accessibilityOverride` lets unit tests force a
 /// known result without granting real Accessibility access to xctest.
 public enum PermissionsHelper {
+
+    // MARK: - Diagnostics
+
+    private static let logger = Logger(
+        subsystem: "com.rungie.claude-in-safari",
+        category: "PermissionsHelper"
+    )
 
     // MARK: - Test seam
 
@@ -127,6 +135,11 @@ public enum PermissionsHelper {
                 )
             )
         }
+        logger.info("[CSC-AE-DIAG] AECreateDesc(bundleId=\(bundleId, privacy: .public)) returned createStatus=\(createStatus, privacy: .public)")
+        LogStore.shared.info(
+            "[CSC-AE-DIAG] AECreateDesc(bundleId=\(bundleId)) returned createStatus=\(createStatus)",
+            category: "PermissionsHelper"
+        )
         guard createStatus == noErr else {
             return .notDetermined
         }
@@ -137,6 +150,11 @@ public enum PermissionsHelper {
             DescType(typeWildCard),
             DescType(typeWildCard),
             askUserIfNeeded
+        )
+        logger.info("[CSC-AE-DIAG] AEDeterminePermissionToAutomateTarget(bundleId=\(bundleId, privacy: .public), askUserIfNeeded=\(askUserIfNeeded, privacy: .public)) returned status=\(status, privacy: .public)")
+        LogStore.shared.info(
+            "[CSC-AE-DIAG] AEDeterminePermissionToAutomateTarget(bundleId=\(bundleId), askUserIfNeeded=\(askUserIfNeeded)) returned status=\(status)",
+            category: "PermissionsHelper"
         )
 
         switch status {
