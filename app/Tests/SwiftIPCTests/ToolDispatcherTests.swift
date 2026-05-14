@@ -787,6 +787,120 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(rect.origin.y, 150, accuracy: 0.01)
     }
 
+    // MARK: - Major #3: resolve-hop throw fallback
+
+    /// When `dispatchViaSafariOverride` throws on a COORDINATE-based
+    /// click (e.g. transient `executeScript` failure, tab gone, content
+    /// script not ready), the native dispatcher must fall back to
+    /// AX-only translation rather than propagating the failure. The
+    /// user-supplied viewport coordinate doesn't need JS resolution;
+    /// only the per-tab window-rect resolution would have benefited
+    /// from JS, so AX front-window WebArea is a reasonable fallback.
+    func testClick_coordinateResolveHopThrows_fallsBackToAX() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Resolve hop throws — simulating a transient executeScript
+        // failure. With the fallback, the click still lands via AX
+        // front-window WebArea (the legacy `webAreaFrameOverride`).
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.browserUnavailable(
+                "executeScript transient failure (simulated)"
+            )
+        }
+        // Set up a non-identity AX WebArea so the test proves the
+        // fallback path used IT (not a no-op default).
+        SafariUIQueries.webAreaFrameOverride = CGRect(x: 100, y: 200, width: 1280, height: 720)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(10), .int(20)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1,
+                       "coordinate click must fall back to AX, not propagate the throw")
+        XCTAssertEqual(bridge.clicks[0].point.x, 110, accuracy: 0.01,
+                       "fallback uses AX webArea origin (100) + viewport (10) = 110")
+        XCTAssertEqual(bridge.clicks[0].point.y, 220, accuracy: 0.01,
+                       "fallback uses AX webArea origin (200) + viewport (20) = 220")
+    }
+
+    /// When the resolve hop throws on a REF-based click, the dispatcher
+    /// MUST propagate — refs cannot be resolved to coordinates without
+    /// the JS hop, so there's no fallback. The user gets a meaningful
+    /// error rather than a click landing somewhere arbitrary.
+    func testClick_refResolveHopThrows_propagatesError() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.browserUnavailable(
+                "executeScript transient failure (simulated)"
+            )
+        }
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("left_click"),
+                "ref":    .string("ref_42"),
+                "tabId":  .int(1)
+            ]))
+            XCTFail("expected ref-only click to propagate the resolve-hop error")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .browserUnavailable = err else {
+                XCTFail("expected browserUnavailable, got \(err)")
+                return
+            }
+        }
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "bridge must not be called when ref resolve fails")
+    }
+
+    /// When the resolve hop throws on a `type` (no coordinate), the
+    /// dispatcher must SKIP the focus hop and proceed with the keystrokes
+    /// — events still go to Safari via `postToPid`, just possibly to
+    /// the wrong window. Same fallback behavior as pre-fix.
+    func testType_resolveHopThrows_proceedsWithoutWindowFocus() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // Record `setMainSafariWindow` invocations to prove they did
+        // NOT occur (no rect → no focus hop).
+        SafariUIQueries.setMainWindowCalls.removeAll()
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.browserUnavailable(
+                "executeScript transient failure (simulated)"
+            )
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("type"),
+            "text":   .string("hi"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.typed.count, 1,
+                       "type must proceed even when resolveOnly throws")
+        XCTAssertEqual(bridge.typed[0].text, "hi")
+        XCTAssertTrue(SafariUIQueries.setMainWindowCalls.isEmpty,
+                      "no setMainSafariWindow call when resolve throws (no window rect to match)")
+    }
+
+    /// Drag with both coordinates and a throwing resolve hop must
+    /// still drag via AX-only translation. Same logic as click.
+    func testDrag_resolveHopThrows_fallsBackToAX() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.browserUnavailable(
+                "executeScript transient failure (simulated)"
+            )
+        }
+        SafariUIQueries.webAreaFrameOverride = CGRect(x: 100, y: 200, width: 1280, height: 720)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("left_click_drag"),
+            "start_coordinate": .array([.int(10), .int(20)]),
+            "coordinate":       .array([.int(110), .int(220)]),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.drags.count, 1)
+        XCTAssertEqual(bridge.drags[0].start, CGPoint(x: 110, y: 220))
+        XCTAssertEqual(bridge.drags[0].end, CGPoint(x: 210, y: 420))
+    }
+
     // MARK: - Defense in depth: dispatcher refuses MCP-client _resolveOnly
 
     /// If `_resolveOnly: true` reaches the dispatcher (the MCP boundary
