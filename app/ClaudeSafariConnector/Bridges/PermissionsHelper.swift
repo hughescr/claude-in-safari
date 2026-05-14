@@ -160,11 +160,25 @@ public enum PermissionsHelper {
     /// `com.apple.security.temporary-exception.apple-events` in the
     /// entitlements file (see `docs/ENTITLEMENTS.md`).
     ///
-    /// Script body: `tell application "Safari" to return its name`.
-    /// This is side-effect-free and works on any running scriptable app.
-    /// AppleScript launches the target if it's not running, which is
-    /// acceptable for our use (the alternative — checking via
-    /// `running` — wouldn't trigger TCC).
+    /// ### Why the probe MUST be a real Apple Event
+    ///
+    /// The script body is `tell application "Safari" to count windows`.
+    /// It MUST be a command that requires Safari to actually respond — NOT
+    /// a static property lookup like `return its name`. A static lookup
+    /// resolves against the AppleScript dictionary in memory without ever
+    /// sending an Apple Event over the wire. TCC never sees such a request,
+    /// so the consent prompt never fires and we return a false `.granted`
+    /// result even though the user has never been asked.
+    ///
+    /// `count windows` is side-effect-free and forces real AE communication:
+    /// - Granted + Safari running → returns the integer count.
+    /// - Denied → `errAEEventNotPermitted (-1743)`.
+    /// - Safari not running → launches it (acceptable for a probe), then
+    ///   returns `0` (or the denial error if not yet permitted).
+    ///
+    /// Do NOT "simplify" this back to `return its name` or any other
+    /// property that the AppleScript runtime can answer without contacting
+    /// Safari. See `docs/ENTITLEMENTS.md §3.3` for the full analysis.
     static func executeProbeScript(bundleId: String) -> AppleEventsAuthStatus {
         let appName: String
         switch bundleId {
@@ -176,7 +190,7 @@ public enum PermissionsHelper {
             // bundle id in the temporary-exception.apple-events array.
             return .notDetermined
         }
-        let source = "tell application \"\(appName)\" to return its name"
+        let source = "tell application \"\(appName)\" to count windows"
 
         var errorInfo: NSDictionary?
         let script = NSAppleScript(source: source)

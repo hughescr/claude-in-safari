@@ -152,13 +152,26 @@ forum threads — is to skip the pre-check entirely.
 AppleScript against the target:
 
 ```applescript
-tell application "Safari" to return its name
+tell application "Safari" to count windows
 ```
 
 via `NSAppleScript.executeAndReturnError`. The first invocation,
 provided the process has a UI session, causes TCC to display the
 system consent prompt. On subsequent invocations the persisted
 decision applies. We translate the result:
+
+> **Gotcha: the probe script MUST require actual Apple Event
+> communication.** Scripts like `tell application "X" to return its
+> name` resolve statically against the AppleScript dictionary and don't
+> send an Apple Event at all — TCC never sees the request, so the
+> prompt doesn't fire and we get a false `.granted` result. Always use
+> a command or property that requires the target app to actually respond
+> (e.g. `count windows`, `name of front window`,
+> `URL of current tab of front window`). This false-positive was
+> confirmed empirically: clicking "Request Apple Events access" returned
+> a green checkmark, but `ClaudeSafariConnector` never appeared in
+> System Settings → Privacy & Security → Automation and no TCC prompt
+> was ever displayed.
 
 - Success → `.granted`.
 - `errAEEventNotPermitted (-1743)` → `.denied`.
