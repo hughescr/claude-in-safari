@@ -319,6 +319,12 @@ Store ingestion notarizes as part of review.
 The .app ships two separate bundles with separate entitlements files
 because the App Group sandbox model demands it.
 
+For the full rationale (in particular why we need BOTH
+`automation.apple-events` AND `temporary-exception.apple-events`,
+why we don't use `AEDeterminePermissionToAutomateTarget`, and how to
+add a new Apple-Events target), see
+[`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md).
+
 ### Main app — `ClaudeSafariConnector.entitlements`
 
 | Entitlement | Why |
@@ -326,7 +332,8 @@ because the App Group sandbox model demands it.
 | `com.apple.security.app-sandbox` | App Store requirement. |
 | `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
 | `com.apple.security.network.client` | Local mailbox + future telemetry. |
-| `com.apple.security.automation.apple-events` | Drive Safari via AppleScript (`AppleScriptBridge`). Sufficient on macOS 10.15+; runtime consent is gated by TCC on first use. |
+| `com.apple.security.automation.apple-events` | Drive Safari via AppleScript (`AppleScriptBridge`). Necessary but NOT sufficient in sandboxed contexts; the array entitlement below is also required. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
+| `com.apple.security.temporary-exception.apple-events` (`com.apple.Safari`) | Sandbox bundle-id resolution gate for Apple Events. Required IN ADDITION to the boolean entitlement above — they protect different layers and are NOT redundant. The "temporary-exception" name is historical; the entitlement is App-Review acceptable with documented per-target need. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
 | `com.apple.security.files.user-selected.read-write` | Security-scoped bookmark for `~/.claude.json` / `claude_desktop_config.json` (first-launch onboarding). |
 
 ### Extension — `Extension.entitlements`

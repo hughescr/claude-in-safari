@@ -146,6 +146,22 @@ to unregister stragglers. Debug builds also require the
 "Develop → Allow Unsigned Extensions" toggle in Safari (resets on
 every Safari restart).
 
+## Permissions & entitlements
+
+Apple-Events + Accessibility entitlement requirements and the
+sandboxed-TCC permission model are documented in
+[`docs/ENTITLEMENTS.md`](docs/ENTITLEMENTS.md). Two non-obvious rules:
+
+- **Do not remove `com.apple.security.temporary-exception.apple-events`
+  from the main app's entitlements.** Both `automation.apple-events`
+  AND `temporary-exception.apple-events` are required for sandboxed
+  Apple Events to reach Safari; they protect different layers (TCC vs
+  sandbox bundle-id resolution).
+- **Do not use `AEDeterminePermissionToAutomateTarget`.** It has
+  unfixed hang bugs and conflates sandbox-layer failures with TCC
+  failures. The codebase uses the NSAppleScript natural-trigger
+  pattern instead (`PermissionsHelper.executeProbeScript`).
+
 ## Out of scope for v1
 
 - App Store submission and signing certs (the .app builds and runs

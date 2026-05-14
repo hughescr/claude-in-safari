@@ -1,0 +1,292 @@
+# Entitlements & Permissions
+
+This document explains every entitlement in
+[`app/ClaudeSafariConnector/ClaudeSafariConnector.entitlements`](../app/ClaudeSafariConnector/ClaudeSafariConnector.entitlements),
+why we adopted the runtime permission strategy we did, and what to change
+if you add a new Apple-Events target. It captures lessons that are not
+recoverable from Apple's official docs because those docs are spread
+across forum threads, archived TQAs, and several conflicting "modern"
+versus "legacy" pages.
+
+If you're modifying entitlements, the bridges in
+[`app/ClaudeSafariConnector/Bridges/`](../app/ClaudeSafariConnector/Bridges/),
+or the System-Settings deep-link UI, read this end-to-end first.
+
+## 1. The problem
+
+macOS Apple-Events access from an App-Sandbox + Hardened-Runtime app is
+gated by **three overlapping but distinct layers**:
+
+1. **Hardened Runtime** — gates capabilities at code-signing time. Bits
+   like `com.apple.security.automation.apple-events` are read from the
+   signed entitlement set and either enable or block the capability
+   wholesale.
+2. **App Sandbox** — runtime container. Sandboxed processes can only
+   reach resources, bundle IDs, and IPC endpoints the sandbox profile
+   has been told about. This is where
+   `com.apple.security.temporary-exception.apple-events` lives.
+3. **TCC (Transparency, Consent, and Control)** — the user-facing
+   per-app, per-target consent database. This is what surfaces the
+   "App X would like to control App Y" prompt and the Privacy &
+   Security panes in System Settings.
+
+Apple's own documentation tends to describe each layer in isolation,
+making it easy to assume the "modern" boolean entitlement
+(`com.apple.security.automation.apple-events`) supersedes the older
+array entitlement (`com.apple.security.temporary-exception.apple-events`).
+It does not. They gate **different layers** and a sandboxed app
+typically needs both.
+
+## 2. Our entitlements, annotated
+
+Each key in our entitlement plist:
+
+### `com.apple.security.app-sandbox` (true)
+
+Mac App Store requirement. Engages the sandbox container; everything
+else in this list is meaningful only in that context. We keep this on
+unconditionally — both for App Store eligibility and because the
+sandbox is also what enforces the App-Group container we use for the
+extension-↔-app mailbox.
+
+### `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`)
+
+Shared container for the Unix-domain mailbox that brokers IPC between
+the main `.app` (MCP-server side) and the embedded Safari Web
+Extension `.appex` (browser-automation side). Without this, the two
+processes can't share files.
+
+### `com.apple.security.network.client` (true)
+
+Needed for the local Unix-domain mailbox (`AF_UNIX` sockets are
+counted as a network capability by the sandbox) and reserved for any
+future telemetry / update channel. We do NOT need
+`network.server` — we never accept inbound TCP/UDP.
+
+### `com.apple.security.automation.apple-events` (true)
+
+Hardened-Runtime / TCC boolean: unlocks the consent-prompt path for
+Apple Events. Required, but **not sufficient by itself** in a
+sandboxed app. With only this entitlement set,
+`AEDeterminePermissionToAutomateTarget(com.apple.Safari, askUserIfNeeded:true)`
+returns `procNotFound (-600)` synchronously, before tccd is consulted
+— the user never sees a consent prompt because the sandbox blocked
+bundle-id resolution upstream of TCC.
+
+### `com.apple.security.temporary-exception.apple-events` (array: `com.apple.Safari`)
+
+App-Sandbox per-target whitelist: tells the sandbox profile which
+bundle IDs are legitimate Apple-Events targets. Required IN ADDITION
+to the boolean above. The "temporary" in the name is purely
+historical; this entitlement remains the documented path for
+sandboxed apps targeting bundles that don't publish a
+`com.apple.security.scripting-targets` access group — which is the
+case for Safari today. App Store Review accepts it when justified
+(per-target need, no modern alternative).
+
+### `com.apple.security.files.user-selected.read-write` (true)
+
+Security-scoped bookmarks for `~/.claude.json` and
+`~/Library/Application Support/Claude/claude_desktop_config.json`,
+written by the first-launch onboarding flow so the user only has to
+grant access once. The sandbox blocks blind reads of `~`; the
+NSOpenPanel-issued bookmark is the only way to read those files.
+
+## 3. The Apple-Events saga (today's lesson)
+
+The state of the art for sandboxed Apple-Events permission is poorly
+documented in Apple's first-party material and surprisingly contested
+in third-party blogs. Here is what we verified empirically.
+
+### 3.1 The two-layer model
+
+Sending an Apple Event from a sandboxed app traverses:
+
+1. **Sandbox bundle-id resolution.** The sandbox profile inspects the
+   target's bundle id. If the id is not in
+   `com.apple.security.temporary-exception.apple-events` and the
+   target publishes no matching `scripting-targets` group, the call
+   fails with `procNotFound (-600)` immediately. tccd is never
+   consulted. There is no UI feedback.
+2. **TCC user consent.** Once the sandbox lets the call through, tccd
+   checks its database. If no decision is recorded, it shows the
+   "App X would like to control App Y" prompt (provided the calling
+   process has a UI session — see §3.3). The user's answer is
+   persisted per (app, target) pair.
+
+Both layers must say yes for an Apple Event to succeed. We learned
+this the hard way: commit `0d13cd7` (2026-05-13) removed the array
+entitlement on the assumption that the boolean was sufficient on
+macOS 10.15+. Apple-Events to Safari stopped working with
+`procNotFound`; the diagnostic logging in `94abe81` confirmed the
+fault was at layer 1, not layer 2. The fix is to keep both
+entitlements present.
+
+### 3.2 Why we don't use `AEDeterminePermissionToAutomateTarget`
+
+It's the obvious API for "ask if I can drive this app, prompt if
+needed". Unfortunately:
+
+- **Hang bugs.** Apple has acknowledged that the call can hang
+  indefinitely on macOS 10.15 and later. Open Feedback IDs:
+  - FB8919870
+  - FB9030678
+  - FB9126429
+  - FB5345023 (open since 2018, never fixed across multiple macOS
+    majors)
+- **No usable silent-status mode.** With `askUserIfNeeded: false`, the
+  call returns `errAEEventWouldRequireUserConsent (-1744)` whenever
+  TCC has no decision. There is no way to distinguish "denied" from
+  "not yet asked" without prompting.
+- **Sandbox-layer mishandling.** As noted above, in a sandboxed app
+  the call can synthesize `procNotFound (-600)` at the sandbox layer
+  and return it as if it were a Carbon AE error from tccd, conflating
+  two very different failure modes.
+
+The practitioner-recommended alternative — endorsed by Apple staff in
+forum threads — is to skip the pre-check entirely.
+
+### 3.3 The "natural-trigger" pattern we adopt
+
+`PermissionsHelper.executeProbeScript` runs a minimal, side-effect-free
+AppleScript against the target:
+
+```applescript
+tell application "Safari" to return its name
+```
+
+via `NSAppleScript.executeAndReturnError`. The first invocation,
+provided the process has a UI session, causes TCC to display the
+system consent prompt. On subsequent invocations the persisted
+decision applies. We translate the result:
+
+- Success → `.granted`.
+- `errAEEventNotPermitted (-1743)` → `.denied`.
+- Anything else → `.notDetermined` (a deliberately conservative
+  bucket: `procNotFound (-600)` if Safari fails to launch,
+  `errAEEventWouldRequireUserConsent (-1744)` while a prompt is
+  pending, syntax errors during refactors, …).
+
+`AppleScriptBridge.executeAppleScript` no longer pre-checks permission;
+it runs the real script and converts the same error codes via
+`AppleScriptBridge.mapAppleScriptErrorCode`. This means the consent
+prompt fires the very first time a user runs a tool that touches
+Safari (typically `resize_window`), which is the documented user
+experience for sandboxed Apple-Events.
+
+Two consequences worth knowing:
+
+1. **`refreshPermissions()` in the UI no longer auto-probes Apple
+   Events status.** A silent probe would mean popping the consent
+   dialog every time the user opens the app. The UI shows
+   `.notDetermined` until the user clicks "Request Apple Events
+   access".
+2. **MCP-server mode must have a UI session for the first prompt to
+   render.** We use `.accessory` activation policy (see
+   `App.swift:runMCPServerMode`), which keeps the process headless
+   while preserving the ability to display system-mediated TCC
+   dialogs. `.prohibited` would block them.
+
+### 3.4 Error-code reference
+
+A small cheat sheet for the codes you'll see in
+`mapAppleScriptErrorCode`, `executeProbeScript`, and Console.app:
+
+| Code   | Symbol                              | Meaning                                                                                        |
+| ------ | ----------------------------------- | ---------------------------------------------------------------------------------------------- |
+| -1743  | `errAEEventNotPermitted`            | User explicitly denied this app the right to send AE to this target.                           |
+| -10005 | `errAENotPermittedToSend`           | Older variant of the same denial; surfaces in some inter-app paths.                            |
+| -1744  | `errAEEventWouldRequireUserConsent` | `askUserIfNeeded:false` + no decision recorded yet. Treat as "ask again later".                |
+| -600   | `procNotFound`                      | Target isn't running AND/OR sandbox blocked bundle-id resolution. Inspect entitlements first.  |
+| 1002   | (context-dependent)                 | Only meaningful from a `do JavaScript` Safari call: "Develop > Allow JavaScript from AE" off.  |
+
+## 4. Adding a new Apple-Events target
+
+1. Add the target's bundle id to the
+   `com.apple.security.temporary-exception.apple-events` array in
+   `app/ClaudeSafariConnector/ClaudeSafariConnector.entitlements`.
+2. Add a `case "<bundle id>": appName = "<Localized App Name>"` arm
+   to `PermissionsHelper.executeProbeScript`. AppleScript's
+   `tell application` resolves by name; the bundle id alone is not
+   enough.
+3. Rebuild + reinstall (e.g. `app/scripts/build-and-install.sh`). The
+   next tool call that touches the new target will trigger a fresh
+   TCC consent prompt.
+4. Document the new target in this file's §2 list.
+
+## 5. App Store Review considerations
+
+Both `com.apple.security.automation.apple-events` and
+`com.apple.security.temporary-exception.apple-events` are acceptable
+on the Mac App Store. Reviewers may ask for justification of the
+latter; the answer for this project is:
+
+- Safari is our only AppleScript target, used for browser automation
+  (specifically window resizing via
+  `AppleScriptBridge.setSafariWindowBounds` and an AppleScript
+  fallback for `do JavaScript`).
+- Safari does not publish a `com.apple.security.scripting-targets`
+  access group, so the modern `scripting-targets` mechanism doesn't
+  apply.
+- The functionality the user is consenting to is also gated by TCC at
+  runtime, so the user retains per-target opt-in.
+
+Reference sources:
+
+- Apple TQA QA1888 — when to use `temporary-exception.apple-events`.
+- Apple `EntitlementKeyReference` (archive) — the legacy/temporary
+  page that still documents the entitlement.
+- Apple Forums thread 766021 (Quinn "The Eskimo!") — recommends
+  `NSAppleScript.executeAndReturnError` over
+  `AEDeterminePermissionToAutomateTarget`.
+
+## 6. Sources
+
+- Apple TQA QA1888 — <https://developer.apple.com/library/archive/qa/qa1888/_index.html>
+- Apple `EntitlementKeyReference` (Archive) — <https://developer.apple.com/library/archive/documentation/Miscellaneous/Reference/EntitlementKeyReference/Chapters/AppSandboxTemporaryExceptionEntitlements.html>
+- Lapcat — Hardened Runtime and Sandboxing — <https://lapcatsoftware.com/articles/hardened-runtime-sandboxing.html>
+- Felix Schwarz — New Apple Event APIs in macOS Mojave — <https://www.felix-schwarz.org/blog/2018/08/new-apple-event-apis-in-macos-mojave>
+- Jesse Squires — Executing AppleScript in a Mac App on macOS Mojave — <https://www.jessesquires.com/blog/2018/11/17/executing-applescript-in-mac-app-on-macos-mojave/>
+- Apple Forums 766021 — Eskimo on `NSAppleScript` natural-trigger — <https://developer.apple.com/forums/thread/766021>
+- Apple Forums 666528 — `AEDetermine…` hang bug discussion — <https://developer.apple.com/forums/thread/666528>
+
+## 7. TCC and LaunchServices hygiene
+
+A subtle gotcha we hit while debugging Apple-Events on a development
+machine: when multiple copies of the same bundle id are registered
+with LaunchServices at different paths (typical when you have a
+`/Applications/...` install and one or more
+`${TMPDIR}/.../DerivedData/...` debug builds), tccd attributes Apple
+Events to whichever instance LS chose at consent-prompt time. The
+result is a System-Settings → Privacy → Automation entry that points
+at a stale build and silently denies events from the current build.
+
+If you see "User denied" behavior that doesn't match any prompt you
+remember dismissing, run `app/scripts/clean-registrations.sh` (or
+just `build-and-install.sh`, which performs a clean reinstall via
+`/Applications` + `lsregister`). Task #71 tracks automating this
+cleanup as part of the test teardown.
+
+## 8. Accessibility (CGEvent)
+
+The CGEvent path (`computer` tool's click / drag / type / key
+operations) is gated by **Accessibility**, not Apple-Events. There is
+no entitlement for Accessibility access; it is granted by the user
+via System Settings → Privacy & Security → Accessibility and queried
+at runtime via `AXIsProcessTrusted()`.
+
+Practical notes:
+
+- `AXIsProcessTrustedWithOptions(prompt: true)` only fires its system
+  prompt the **first time** it is called for a given `(uid, app)`
+  pair. After that — even after deny — subsequent calls are silent
+  no-ops. The "Request Accessibility access" UI button therefore
+  ALWAYS opens System Settings as a fallback, so the user has a
+  reliable next step. See `AppState.requestAccessibilityAccess`.
+- `PermissionsHelper.accessibilityOverride` is a test seam that lets
+  XCTest force a known result without granting real Accessibility
+  access to the xctest binary. Used heavily by
+  `CGEventBridgeTests`.
+- `PermissionsHelper.openAccessibilitySettings` uses the
+  `x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`
+  URL scheme. The Automation pane uses `?Privacy_Automation`.

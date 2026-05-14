@@ -246,6 +246,15 @@ See `app/ClaudeSafariConnector/DisclaimRelaunch.swift`.
 Open System Settings → Privacy & Security → Automation →
 ClaudeSafariConnector and toggle **Safari** on.
 
+**Underlying entitlements rationale:** Native bridges
+(`resize_window`, AppleScript-backed fallbacks for the `javascript`
+tool) require the main app to ship with both
+`com.apple.security.automation.apple-events` and
+`com.apple.security.temporary-exception.apple-events` for
+`com.apple.Safari`. The first-launch UI walks the user through the
+TCC consent; the two entitlements are explained in detail (and why
+both are needed) in [`docs/ENTITLEMENTS.md`](ENTITLEMENTS.md).
+
 ## Result data: the `defaults` field on `computer` clicks
 
 `tool_response.result` for the click-family `computer` actions
