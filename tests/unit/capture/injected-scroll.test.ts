@@ -99,7 +99,7 @@ class FakeElement {
     listeners:           Map<string, ((ev: FakeEvent) => void)[]>;
     scrollIntoViewCalls: number;
     /** Always null — FakeElement has no DOM parent; stops tryFocus upward walk. */
-    parentElement:       null = null;
+    parentElement = null;
 
     constructor(refAttr: string, rectOpts: FakeRectOpts) {
         this.refAttr = refAttr;
@@ -292,10 +292,17 @@ describe('clickInjected', () => {
         for(const ev of enterEvents) {
             expect(ev.bubbles).toBe(false);
         }
-        // Left-click button is 0; buttons bitmask is 1 (bit 0) for all events.
+        // Per UI Events spec: button=0 (left) on all events.
+        // buttons bitmask is 1 (bit 0 = pressed) only during press phase;
+        // hover-entry, release (mouseup/pointerup), click, and dblclick use buttons=0.
+        const pressEvents = new Set(['pointerdown', 'mousedown']);
         for(const ev of el.received) {
             expect(ev.button).toBe(0);
-            expect(ev.buttons).toBe(1);
+            if(pressEvents.has(ev.type)) {
+                expect(ev.buttons).toBe(1);
+            } else {
+                expect(ev.buttons).toBe(0);
+            }
         }
     });
 
@@ -318,10 +325,16 @@ describe('clickInjected', () => {
             'MouseEvent:mouseup',
             'MouseEvent:contextmenu',
         ]);
+        // Per UI Events spec: button=2 (right) on all events.
+        // buttons bitmask is 4 (bit 2 = secondary pressed) only during press phase.
+        const pressEvents = new Set(['pointerdown', 'mousedown']);
         for(const ev of el.received) {
             expect(ev.button).toBe(2);
-            // Right-click buttons bitmask: bit 1 set = 4.
-            expect(ev.buttons).toBe(4);
+            if(pressEvents.has(ev.type)) {
+                expect(ev.buttons).toBe(4);
+            } else {
+                expect(ev.buttons).toBe(0);
+            }
         }
     });
 
@@ -430,9 +443,16 @@ describe('clickInjected', () => {
         expect(types).toContain('click');
     });
 
-    it('marks visible:true when the rect has nonzero width or height', () => {
+    it('marks visible:false when the rect has nonzero width but zero height (AND semantics)', () => {
+        // The spec for "occupies area" requires BOTH dimensions to be nonzero.
         env.addElement('ref_thin', { left: 10, top: 20, width: 200, height: 0 });
         const result = clickInjected({ selector: '[data-claude-ref="ref_thin"]', kind: 'left' });
+        expect(result.visible).toBe(false);
+    });
+
+    it('marks visible:true when the rect has nonzero width AND height', () => {
+        env.addElement('ref_visible', { left: 10, top: 20, width: 200, height: 40 });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_visible"]', kind: 'left' });
         expect(result.visible).toBe(true);
     });
 

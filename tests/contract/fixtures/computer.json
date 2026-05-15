@@ -86,7 +86,7 @@
       }
     },
     {
-      "name": "left-click-coordinate-native",
+      "name": "left-click-coordinate",
       "request": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000133",
@@ -108,9 +108,9 @@
         "kind": "tool_response",
         "ok": true,
         "result": {
-          "ok": true,
           "action": "left_click",
           "tabId": 1,
+          "clicked": true,
           "coordinate": [
             10,
             20
@@ -180,11 +180,10 @@
         "ok": false,
         "error": {
           "code": "invalid_params",
-          "message": "computer.left_click_drag: ref-based drag start/end is not yet supported in the JS path; pass both `start_coordinate` and `coordinate` as pixel tuples so the native bridge can synthesize the drag.",
+          "message": "computer.left_click_drag: both start_coordinate and coordinate are required (ref-based drag endpoints are not supported; supply pixel coordinates).",
           "data": {
             "tool": "computer",
-            "action": "left_click_drag",
-            "requires": "native_bridge"
+            "action": "left_click_drag"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"
