@@ -16763,17 +16763,78 @@
         throw new TabNotFoundError(`computer.${params.action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
       }
     }
+    const windowId = await tryLookupWindowId(params.tabId, deps);
+    let viewportCoord = params.coordinate;
     if (typeof params.ref === "string") {
       const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
       if (entry === undefined) {
         throw new InvalidRefError(`computer.${params.action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`, { ref: params.ref, tabId: params.tabId });
       }
-      const action = params.action;
-      return resolveRefCoordinate(action, entry.selector, params, deps);
+      const refResult = await injectRefCoordinate(entry.selector, params, deps);
+      const out2 = {
+        action: params.action,
+        tabId: params.tabId,
+        clicked: true,
+        ref: params.ref,
+        coordinate: [refResult.x, refResult.y],
+        visible: refResult.visible
+      };
+      if (refResult.screenX !== undefined && refResult.screenY !== undefined) {
+        out2.screenCoordinate = [
+          refResult.screenX + refResult.x,
+          refResult.screenY + refResult.y
+        ];
+      }
+      if (windowId !== undefined) {
+        out2.windowId = windowId;
+      }
+      return out2;
     }
+    const windowOrigin = await injectWindowScreenOrigin(params, deps);
+    const out = {
+      action: params.action,
+      tabId: params.tabId,
+      clicked: true
+    };
+    if (windowId !== undefined) {
+      out.windowId = windowId;
+    }
+    if (viewportCoord !== undefined && windowOrigin.screenX !== undefined && windowOrigin.screenY !== undefined) {
+      out.screenCoordinate = [
+        windowOrigin.screenX + viewportCoord[0],
+        windowOrigin.screenY + viewportCoord[1]
+      ];
+    }
+    if (params.startCoordinate !== undefined && windowOrigin.screenX !== undefined && windowOrigin.screenY !== undefined) {
+      out.screenEndCoordinate = [
+        windowOrigin.screenX + params.startCoordinate[0],
+        windowOrigin.screenY + params.startCoordinate[1]
+      ];
+    }
+    return out;
+  }
+  async function tryLookupWindowId(tabId, deps) {
+    const tabs = deps.browser.tabs;
+    if (tabs === undefined || typeof tabs.get !== "function") {
+      return;
+    }
+    try {
+      const tab = await tabs.get(tabId);
+      if (typeof tab.windowId === "number" && Number.isInteger(tab.windowId)) {
+        return tab.windowId;
+      }
+      return;
+    } catch (err) {
+      if (err instanceof Error && /no tab with id/i.test(err.message)) {
+        throw new TabNotFoundError(`computer: tab ${tabId.toString()} not found`, { tabId });
+      }
+      return;
+    }
+  }
+  async function injectRefCoordinate(selector, params, deps) {
     let frames;
     try {
-      frames = await callExecuteScript(deps, params.tabId, viewportRectInjected, []);
+      frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ selector }]);
     } catch (err) {
       if (err instanceof Error && /no tab with id/i.test(err.message)) {
         throw new TabNotFoundError(`computer.${params.action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
@@ -16781,79 +16842,59 @@
       throw err;
     }
     const result = unwrapFrame(frames, params.action, params.tabId);
-    const out = {
-      action: params.action,
-      tabId: params.tabId,
-      clicked: true
-    };
-    if (result.windowScreenRect !== undefined) {
-      out.windowScreenRect = result.windowScreenRect;
+    if (!result.found || result.x === undefined || result.y === undefined) {
+      throw new InvalidRefError(`computer.${params.action}: ref "${params.ref ?? ""}" did not resolve to an element on the live page`, { ref: params.ref, tabId: params.tabId, reason: result.reason });
     }
-    return out;
+    return {
+      x: result.x,
+      y: result.y,
+      visible: result.visible ?? true,
+      screenX: result.screenX,
+      screenY: result.screenY
+    };
   }
-  function viewportRectInjected() {
+  async function injectWindowScreenOrigin(params, deps) {
+    let frames;
+    try {
+      frames = await callExecuteScript(deps, params.tabId, windowScreenOriginInjected, []);
+    } catch (err) {
+      if (err instanceof Error && /no tab with id/i.test(err.message)) {
+        throw new TabNotFoundError(`computer.${params.action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+      }
+      throw err;
+    }
+    const result = unwrapFrame(frames, params.action, params.tabId);
+    return { screenX: result.screenX, screenY: result.screenY };
+  }
+  function windowScreenOriginInjected() {
     const w = globalThis.window;
     if (typeof w.screenX !== "number" || typeof w.screenY !== "number") {
       return { found: true };
     }
     return {
       found: true,
-      windowScreenRect: {
-        x: w.screenX,
-        y: w.screenY,
-        width: w.outerWidth,
-        height: w.outerHeight
-      }
+      screenX: w.screenX,
+      screenY: w.screenY
     };
-  }
-  async function resolveRefCoordinate(action, selector, params, deps) {
-    let frames;
-    try {
-      frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ selector }]);
-    } catch (err) {
-      if (err instanceof Error && /no tab with id/i.test(err.message)) {
-        throw new TabNotFoundError(`computer.${action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
-      }
-      throw err;
-    }
-    const result = unwrapFrame(frames, action, params.tabId);
-    if (!result.found || result.x === undefined || result.y === undefined) {
-      throw new InvalidRefError(`computer.${action}: ref "${params.ref ?? ""}" did not resolve to an element on the live page`, { ref: params.ref, tabId: params.tabId, reason: result.reason });
-    }
-    const out = {
-      action,
-      tabId: params.tabId,
-      clicked: true,
-      ref: params.ref,
-      coordinate: [result.x, result.y],
-      visible: result.visible ?? true
-    };
-    if (result.windowScreenRect !== undefined) {
-      out.windowScreenRect = result.windowScreenRect;
-    }
-    return out;
   }
   function refCoordinateInjected(args) {
     const w = globalThis.window;
-    let windowScreenRect;
+    let screenX;
+    let screenY;
     if (typeof w.screenX === "number" && typeof w.screenY === "number") {
-      windowScreenRect = {
-        x: w.screenX,
-        y: w.screenY,
-        width: w.outerWidth,
-        height: w.outerHeight
-      };
+      screenX = w.screenX;
+      screenY = w.screenY;
     }
     const el = globalThis.document.querySelector(args.selector);
     if (el === null) {
-      return { found: false, reason: "element-not-found", windowScreenRect };
+      return { found: false, reason: "element-not-found", screenX, screenY };
     }
     el.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
     const rect = el.getBoundingClientRect();
     const visible = rect.width > 0 && rect.height > 0;
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    return { found: true, x, y, visible, windowScreenRect };
+    return { found: true, x, y, visible, screenX, screenY };
   }
   function doRefDrag(_params) {
     return Promise.reject(new InvalidParamsError("computer.left_click_drag: ref-based drag start/end is not yet supported " + "in the JS path; pass both `start_coordinate` and `coordinate` as pixel " + "tuples so the native bridge can synthesize the drag.", { tool: "computer", action: "left_click_drag", requires: "native_bridge" }));
