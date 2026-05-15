@@ -377,15 +377,20 @@ com.rungie.claude-in-safari.Extension  (Extension.appex)
 
 ## 8. Accessibility (CGEvent) and the sandbox-vs-AX constraint
 
-The CGEvent path (`computer` tool's click / drag / type / key
-operations) is gated by **Accessibility**, not Apple-Events. There is
-no entitlement for Accessibility access; it is granted by the user
-via System Settings → Privacy & Security → Accessibility and queried
-at runtime via `AXIsProcessTrusted()`.
+The CGEvent path (`computer` tool's **keyboard** operations: `type`, `key`)
+is gated by **Accessibility**, not Apple-Events. There is no entitlement for
+Accessibility access; it is granted by the user via System Settings → Privacy
+& Security → Accessibility and queried at runtime via `AXIsProcessTrusted()`.
 
-**Accessibility is hard-required** for the `computer` tool: there is
-no fallback path. CGEvent input synthesis won't fire without it.
-Without the grant the `computer` tool surfaces a `permission_denied`
+**Accessibility is required for keyboard (`type`, `key`) but NOT for mouse
+actions.** Mouse actions (`left_click`, `right_click`, `double_click`,
+`triple_click`, `left_click_drag`, `scroll`, `hover`) are now dispatched as
+synthetic DOM events (`isTrusted: false`) by the JS content-script handler,
+bypassing CGEvent entirely. This is a deliberate design choice: `CGEvent.postToPid`
+cannot deliver mouse clicks to background Safari windows because WebKit's
+`acceptsFirstMouse` swallows them as click-to-activate events.
+
+Without the Accessibility grant, keyboard operations surface a `permission_denied`
 response with `data.requires: "accessibility_grant"`.
 
 ### Why `CGEvent.postToPid` instead of the foreground HID tap
@@ -429,32 +434,38 @@ tool click dispatch cannot use AX to:
 
 Both operations silently fail on sandboxed callers.
 
-### JS owns viewport→screen translation (the sandbox-compatible path)
+### Mouse: JS synthetic DOM events (the acceptsFirstMouse workaround)
 
-Because AX is unavailable for cross-process geometry, the dispatcher
-delegates all coordinate translation to the JS content-script world,
-which is NOT sandboxed in the same way — it runs inside Safari's own
-process where it can read `window.screenX` / `window.screenY`.
+`CGEvent.postToPid` cannot deliver mouse clicks to background Safari windows.
+When a Safari window is not the key window, WebKit's `acceptsFirstMouse`
+behavior swallows the first click as a click-to-activate event — the page
+never sees it. This is a fundamental WebKit constraint, not a sandbox issue.
 
-The `_resolveOnly` dispatch hop works as follows:
+**Resolution**: all mouse actions are dispatched as synthetic DOM events by
+the JS content-script world:
+1. The JS handler at `src/extension/capture/computer.ts` receives the click
+   action and dispatches to `coordinateClickInjected` (for coordinate-based
+   clicks) or `clickInjected` (for ref-based clicks) in the page world.
+2. These functions use `document.elementFromPoint(x, y)` or `document.querySelector`
+   to resolve the target, then dispatch a faithful pointer/mouse event sequence:
+   `pointerover → pointerenter → pointermove → mouseover → mouseenter → mousemove →
+   pointerdown → mousedown → focus → pointerup → mouseup → click` (or `contextmenu`
+   for right-click; multiple cycles for double/triple).
+3. Events have `isTrusted: false`. Sites with anti-bot protections that gate on
+   `event.isTrusted` may not respond.
+
+### Keyboard: JS resolve hop then CGEvent.postToPid
+
+For `type` and `key`, the CGEvent path is still used:
 
 1. **Look up Safari's PID** via `NSWorkspace.runningApplications`
    (`SafariUIQueries.safariPid()`).
 2. **JS resolve hop** — send a `_resolveOnly: true` request to the
    target tab's content world via `SFSafariApplication.dispatchMessage`.
-   The JS handler in `src/extension/capture/computer.ts`:
-   a. Activates the target tab (`chrome.tabs.update({active: true})`)
-      so `window.screenX/Y` reflects the right tab. `active` does NOT
-      bring Safari to the foreground.
-   b. Reads `window.screenX` / `window.screenY` — MDN documents these
-      as the screen-space position of the viewport's top-left (no
-      chrome-offset math required; Safari's vertical tab sidebar sits
-      outside the viewport so `screenX` already accounts for it).
-   c. Resolves any `ref` to its element bounding-rect center.
-   d. Returns `{ screenCoordinate, screenEndCoordinate?, coordinate?, windowId }`.
-3. **Window reorder** — for `type` / `key` (no coordinate), the
-   dispatcher calls `AppleScriptBridge.setSafariWindowFront(windowId:)`
-   which runs:
+   The JS handler returns `{ windowMatchURL }` — the URL of the target
+   tab, used to identify which Safari window needs to be reordered.
+3. **Window reorder** — the dispatcher calls
+   `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)` which runs:
    ```applescript
    tell application "Safari" to set index of window id N to 1
    ```
@@ -463,11 +474,12 @@ The `_resolveOnly` dispatch hop works as follows:
    Empirically verified: `osascript` with `set index of window id N to 1`
    does not bring Safari to the foreground (terminal stays frontmost).
    `activate window N` would — we deliberately use the index-set form.
-4. **CGEvent dispatch** — synthesize the CGEvent at the JS-returned
-   screen coordinate and route it via `postToPid(safariPid)`.
+4. **CGEvent dispatch** — synthesize the CGEvent and route it via
+   `postToPid(safariPid)`. Delivers `isTrusted: true` OS-level events
+   regardless of which app is in the foreground.
 
 Safari stays in the background throughout; the user's terminal never
-receives the input.
+receives the keyboard input.
 
 ### AppleEvents: the sandbox-compatible window-focus escape hatch
 
