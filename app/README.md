@@ -446,15 +446,16 @@ a permission that macOS gates separately:
 | Bridge | Permission | What it does |
 | --- | --- | --- |
 | `CGEventBridge` | **Accessibility** (`AXIsProcessTrusted`) | Synthesizes mouse / keyboard events for the `computer` tool. Routes via `CGEvent.postToPid(safariPid)` so events land on Safari directly without bringing it to the foreground — the user's terminal/editor never receives the input. |
-| `SafariUIQueries` | **Accessibility** (read + write AX) | Looks up Safari's PID via `NSWorkspace`. For each native input dispatch, the dispatcher first runs a JS resolve-only hop (via `SFSafariApplication.dispatchMessage`) in the target tab's content world to get `window.screenX/Y/outerWidth/outerHeight`. Swift then descends into the matching Safari AX window to read the `AXWebArea` position+size — the precise viewport origin in screen coordinates, no chrome-symmetry math needed. The AX hierarchy walk also pre-checks `kAXMinimizedAttribute` and post-verifies `kAXMainAttribute` so minimized / off-Space windows surface as actionable errors. `setMainSafariWindow` writes `kAXMainAttribute = true` on the matched window so subsequent keystrokes route to the right tab WITHOUT bringing Safari to the foreground — AX-level main-window changes are decoupled from system-wide app focus. Fallback path when JS resolve fails: front-window `AXWebArea` (multi-window unsafe but always available). All AX operations share the Accessibility grant `CGEventBridge` already requires — no additional permission. |
-| `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Runs `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
+| `SafariUIQueries` | **Accessibility** (`AXIsProcessTrusted`, read-only for PID lookup only) | Looks up Safari's running PID via `NSWorkspace`. This is the only AX operation performed — a sandboxed app cannot use cross-app AX to read another process's window geometry (`AXUIElementCopyAttributeValue` silently fails at the sandbox-IPC layer regardless of TCC grants; confirmed by Apple DTS threads 794253 and 805556). All viewport→screen coordinate translation is owned by the JS content-script world via the `_resolveOnly` dispatch hop. |
+| `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Two roles: (1) `setSafariWindowFront(windowId:)` — runs `tell application "Safari" to set index of window id N to 1` to reorder Safari's internal window stack so the target tab's window is first, WITHOUT activating Safari at the macOS app level (empirically: `set index of window id N to 1` does not foreground Safari; `activate` would). Called by the `computer` dispatcher for `type` / `key` actions to route keystrokes to the correct Safari window. (2) `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
 | `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and the NSAppleScript probe pattern (see `docs/ENTITLEMENTS.md`); deep-links into the relevant System Settings panes. |
 
 The .app's Permissions pane (`UI/PermissionsView.swift`) drives both
 prompts so users don't hit a `permission_denied` error inside a tool
 call before they've granted access. **Accessibility is hard-required**
 for the `computer` tool — there is no fallback path. See
-`docs/ENTITLEMENTS.md §8` for the full rationale.
+`docs/ENTITLEMENTS.md §8` for the full rationale and sandbox-vs-AX
+constraint.
 
 ## Layout
 

@@ -235,8 +235,9 @@ on the Mac App Store. Reviewers may ask for justification of the
 latter; the answer for this project is:
 
 - Safari is our only AppleScript target, used for browser automation
-  (specifically window resizing via
-  `AppleScriptBridge.setSafariWindowBounds` and an AppleScript
+  (specifically window resizing via `AppleScriptBridge.setSafariWindowBounds`,
+  window-stack reordering via `AppleScriptBridge.setSafariWindowFront`
+  for the `computer` tool's `type`/`key` routing, and an AppleScript
   fallback for `do JavaScript`).
 - Safari does not publish a `com.apple.security.scripting-targets`
   access group, so the modern `scripting-targets` mechanism doesn't
@@ -374,7 +375,7 @@ com.rungie.claude-in-safari.Extension  (Extension.appex)
 3. Run `app/scripts/build-and-install.sh --reset-tcc` to reset TCC
    and re-prompt with the canonical app path.
 
-## 8. Accessibility (CGEvent)
+## 8. Accessibility (CGEvent) and the sandbox-vs-AX constraint
 
 The CGEvent path (`computer` tool's click / drag / type / key
 operations) is gated by **Accessibility**, not Apple-Events. There is
@@ -383,11 +384,9 @@ via System Settings → Privacy & Security → Accessibility and queried
 at runtime via `AXIsProcessTrusted()`.
 
 **Accessibility is hard-required** for the `computer` tool: there is
-no fallback path. CGEvent input synthesis won't fire without it, and
-the read-only AX queries that resolve Safari's WebArea screen rect
-also fail closed. Without the grant the `computer` tool surfaces a
-`permission_denied` response with `data.requires:
-"accessibility_grant"`.
+no fallback path. CGEvent input synthesis won't fire without it.
+Without the grant the `computer` tool surfaces a `permission_denied`
+response with `data.requires: "accessibility_grant"`.
 
 ### Why `CGEvent.postToPid` instead of the foreground HID tap
 
@@ -402,46 +401,93 @@ The current implementation calls `event.postToPid(safariPid)` instead,
 which delivers events directly to the Safari process regardless of
 which app has foreground focus. Same `isTrusted: true` semantics
 (sites can't distinguish from real input); same Accessibility gate
-(macOS still requires the grant before posting). The dispatcher:
+(macOS still requires the grant before posting).
 
-1. Looks up Safari's PID via `NSWorkspace.runningApplications` (see
-   `SafariUIQueries.safariPid()`).
-2. Runs a JS `_resolveOnly` hop in the target tab's content world via
-   `SFSafariApplication.dispatchMessage`, which returns the tab's
-   outer window rect (`window.screenX/Y/outerWidth/outerHeight`).
-3. Uses that rect to find the matching Safari AX window (largest
-   overlap) and descends into its hierarchy to read the `AXWebArea`
-   position+size — the precise viewport origin in screen coordinates.
-   See `SafariUIQueries.safariWebAreaScreenFrame(forWindowOf:matchingScreenRect:)`.
-   No chrome-symmetry math is needed; the AX hierarchy gives the
-   exact WebArea bounds even when Safari has a vertical tab sidebar
-   that shifts the content area right.
-4. Writes `kAXMainAttribute = true` on the matched window
-   (`SafariUIQueries.setMainSafariWindow`) so keystrokes route to the
-   right tab WITHOUT bringing Safari to the foreground — AX-level
-   main-window changes are decoupled from system-wide app focus.
-5. Synthesizes the CGEvent with the resolved screen point and routes
-   it via `postToPid`.
+### Why a sandboxed app CANNOT use cross-app AX for coordinate translation
 
-Safari stays in the background; the user's terminal never receives
-the input. The AX read+write operations share the Accessibility grant
-that gates CGEvent posting — no incremental permission cost.
+A critical constraint discovered empirically and confirmed by Apple DTS
+(Apple Developer Forums threads
+[794253](https://developer.apple.com/forums/thread/794253) and
+[805556](https://developer.apple.com/forums/thread/805556)):
 
-**Limitations of AX-driven window focus.** macOS silently ignores
-`AXUIElementSetAttributeValue(kAXMainAttribute)` writes in two cases
-we surface as actionable errors rather than typing into the wrong
-window:
+**A sandboxed macOS app cannot use cross-app Accessibility APIs, even
+with TCC granted.**
 
-- **Minimized window.** Pre-check via `kAXMinimizedAttribute`.
-  Dispatch throws `BridgeError.targetWindowMinimized`, mapped to
-  `browser_unavailable` on the wire with `requires =
-  unminimize_target_window`.
-- **Off-Space / fullscreen-in-another-Space.** Post-set re-read of
-  `kAXMainAttribute` to verify the write took effect. If not, throws
-  `BridgeError.targetWindowNotReachable` (`requires =
-  switch_to_target_window_space`). Sandboxed code cannot reliably
-  detect Mission Control Space membership in advance, so the post-set
-  verify is the cheapest available signal.
+`AXIsProcessTrusted()` returns `true` from a sandboxed process as a
+legacy artifact, but `AXUIElementCopyAttributeValue` on *another*
+process silently fails at the sandbox-IPC layer below TCC. No error is
+returned; the call simply produces no data. This is not a TCC denial
+(System Settings shows the permission as granted); it is a fundamental
+sandbox boundary.
+
+In practice: even if the user grants Accessibility access, `computer`
+tool click dispatch cannot use AX to:
+
+- Read Safari's `AXWebArea` screen rect to translate viewport coords.
+- Write `kAXMainAttribute = true` to route keystrokes to a specific
+  Safari window.
+
+Both operations silently fail on sandboxed callers.
+
+### JS owns viewport→screen translation (the sandbox-compatible path)
+
+Because AX is unavailable for cross-process geometry, the dispatcher
+delegates all coordinate translation to the JS content-script world,
+which is NOT sandboxed in the same way — it runs inside Safari's own
+process where it can read `window.screenX` / `window.screenY`.
+
+The `_resolveOnly` dispatch hop works as follows:
+
+1. **Look up Safari's PID** via `NSWorkspace.runningApplications`
+   (`SafariUIQueries.safariPid()`).
+2. **JS resolve hop** — send a `_resolveOnly: true` request to the
+   target tab's content world via `SFSafariApplication.dispatchMessage`.
+   The JS handler in `src/extension/capture/computer.ts`:
+   a. Activates the target tab (`chrome.tabs.update({active: true})`)
+      so `window.screenX/Y` reflects the right tab. `active` does NOT
+      bring Safari to the foreground.
+   b. Reads `window.screenX` / `window.screenY` — MDN documents these
+      as the screen-space position of the viewport's top-left (no
+      chrome-offset math required; Safari's vertical tab sidebar sits
+      outside the viewport so `screenX` already accounts for it).
+   c. Resolves any `ref` to its element bounding-rect center.
+   d. Returns `{ screenCoordinate, screenEndCoordinate?, coordinate?, windowId }`.
+3. **Window reorder** — for `type` / `key` (no coordinate), the
+   dispatcher calls `AppleScriptBridge.setSafariWindowFront(windowId:)`
+   which runs:
+   ```applescript
+   tell application "Safari" to set index of window id N to 1
+   ```
+   This reorders Safari's *internal* window stack so the target tab's
+   window is first — WITHOUT activating Safari at the macOS app level.
+   Empirically verified: `osascript` with `set index of window id N to 1`
+   does not bring Safari to the foreground (terminal stays frontmost).
+   `activate window N` would — we deliberately use the index-set form.
+4. **CGEvent dispatch** — synthesize the CGEvent at the JS-returned
+   screen coordinate and route it via `postToPid(safariPid)`.
+
+Safari stays in the background throughout; the user's terminal never
+receives the input.
+
+### AppleEvents: the sandbox-compatible window-focus escape hatch
+
+`com.apple.security.temporary-exception.apple-events` (see §2) is
+what makes step 3 above possible. Apple Events cross the sandbox
+boundary because the sandbox profile explicitly whitelists
+`com.apple.Safari` as an Apple-Events target. AX does not have an
+equivalent whitelist mechanism — it is blocked wholesale for cross-
+process operations from sandboxed callers.
+
+Why `set index of window id N to 1` instead of `activate`:
+
+- `activate` is the standard AppleScript command that brings an
+  application to the macOS foreground — exactly what we want to avoid.
+- `set index of window id N to 1` reorders Safari's internal window
+  stack (the order the `windows` property returns them) without
+  changing macOS app-level focus. Safari stays backgrounded; the
+  target window becomes Safari's "window 1" for internal routing
+  purposes. Empirically confirmed across multiple macOS / Safari
+  version combinations during smoke testing.
 
 Practical notes:
 
@@ -453,14 +499,9 @@ Practical notes:
   reliable next step. See `AppState.requestAccessibilityAccess`.
 - `PermissionsHelper.accessibilityOverride` is a test seam that lets
   XCTest force a known result without granting real Accessibility
-  access to the xctest binary. Used heavily by
-  `CGEventBridgeTests`.
+  access to the xctest binary. Used heavily by `CGEventBridgeTests`.
 - `PermissionsHelper.openAccessibilitySettings` uses the
   `x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`
   URL scheme. The Automation pane uses `?Privacy_Automation`.
-- `SafariUIQueries.safariPidOverride` and `webAreaFrameOverride` are
-  test seams that let unit tests stub PID + frame without a running
-  Safari. The override is a `pid_t??` / `CGRect??` so tests can
-  distinguish "fall through to real query" (`nil`) from "force a nil
-  result" (`.some(nil)`) — the latter is what `ToolDispatcherTests`
-  uses to exercise the `safariNotRunning` branch.
+- `SafariUIQueries.safariPidOverride` is a test seam that lets unit
+  tests stub the PID without a running Safari.
