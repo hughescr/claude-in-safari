@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os.log
 
 /// Synthesizes mouse and keyboard events so the `computer` tool can drive
 /// Safari without bringing it to the foreground. The Safari Web Extension
@@ -43,6 +44,8 @@ public final class CGEventBridge: InputEventBridge {
     /// Optional event source. Pass nil for `CGEventSource(stateID: .hidSystemState)`,
     /// which is the right default for synthesizing user-like input.
     private let source: CGEventSource?
+    private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
+                                category: "CGEventBridge")
 
     public init(source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
         self.source = source
@@ -68,6 +71,9 @@ public final class CGEventBridge: InputEventBridge {
 
     public func mouseMove(to point: CGPoint, targetPid: pid_t) throws {
         try requirePermission()
+        logger.debug(
+            "mouseMove: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1))) targetPid=\(targetPid)"
+        )
         guard let event = CGEvent(
             mouseEventSource: source,
             mouseType: .mouseMoved,
@@ -81,6 +87,9 @@ public final class CGEventBridge: InputEventBridge {
 
     public func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
         try requirePermission()
+        logger.debug(
+            "drag: from=(\(start.x, format: .fixed(precision: 1)), \(start.y, format: .fixed(precision: 1))) to=(\(end.x, format: .fixed(precision: 1)), \(end.y, format: .fixed(precision: 1))) targetPid=\(targetPid)"
+        )
         // A real OS drag is mouseDown → one or more mouseDragged → mouseUp.
         // We synthesize a single mouseDragged at the endpoint to keep the
         // surface area minimal and predictable for tests; sites that gate
@@ -139,6 +148,7 @@ public final class CGEventBridge: InputEventBridge {
     /// those.
     public func type(text: String, targetPid: pid_t) throws {
         try requirePermission()
+        logger.debug("type: length=\(text.count) targetPid=\(targetPid)")
         guard !text.isEmpty else { return }
 
         // Iterate over Characters (extended grapheme clusters) so an emoji
@@ -155,6 +165,7 @@ public final class CGEventBridge: InputEventBridge {
     /// keyboard shortcuts (Cmd+A).
     public func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags = [], times: Int = 1, targetPid: pid_t) throws {
         try requirePermission()
+        logger.debug("pressKey: keyCode=\(keyCode) times=\(times) targetPid=\(targetPid)")
         guard times > 0 else {
             throw BridgeError.invalidInput("times must be > 0, got \(times)")
         }
@@ -199,8 +210,35 @@ public final class CGEventBridge: InputEventBridge {
         targetPid: pid_t
     ) throws {
         try requirePermission()
+        logger.debug(
+            "click: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1))) button=\(button == .right ? "right" : "left", privacy: .public) clickCount=\(clickCount) targetPid=\(targetPid)"
+        )
         let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+
+        // Pre-post a mouseMoved event to the same point before the click.
+        //
+        // Without this, WebKit may not have an up-to-date hit-test target for
+        // the click location. macOS synthesises a mouseMoved during real user
+        // interaction (the OS continuously updates the cursor position), but
+        // postToPid-only events skip the HID stream entirely — WebKit never
+        // sees a pointer enter/hover the element before the mouseDown, so its
+        // internal hit-test state for the window may still point at the last
+        // real cursor position. A preflight mouseMoved at the click point
+        // updates WebKit's hover state, making it accept the subsequent
+        // mouseDown as an in-window content click.
+        //
+        // This is sandbox-legal (postToPid requires only Accessibility
+        // permission, which we already hold), and non-foregrounding (we still
+        // target the specific Safari pid, not the HID tap).
+        if let moveEvent = CGEvent(
+            mouseEventSource: source,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ) {
+            moveEvent.postToPid(targetPid)
+        }
 
         for clickIndex in 1...clickCount {
             guard

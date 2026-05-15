@@ -4,14 +4,17 @@ import Foundation
 import os.log
 import SafariServices
 
-/// Synthesizes raw mouse and keyboard input. The dispatcher routes
-/// `computer.{left_click,right_click,double_click,triple_click,
-/// left_click_drag,key,type}` through this bridge instead of the Safari
-/// extension because Safari's WebExtension API can't synthesize OS-level
-/// HID events.
+/// Synthesizes raw keyboard input. The dispatcher routes
+/// `computer.{key,type}` through this bridge as `CGEvent.postToPid`
+/// events (`isTrusted: true`). Mouse actions (`left_click`, etc.) are
+/// handled entirely by the JS content-script as synthetic DOM events
+/// (`isTrusted: false`) — `CGEvent.postToPid` cannot deliver mouse clicks
+/// to background Safari windows (WebKit's `acceptsFirstMouse` swallows them
+/// as click-to-activate events).
 ///
-/// Conformance is provided by `CGEventBridge`. Concrete impls live in
-/// `app/ClaudeSafariConnector/Bridges/*.swift`.
+/// The protocol still declares mouse methods so tests can verify the bridge
+/// is NOT called for mouse actions. Conformance provided by `CGEventBridge`.
+/// Concrete impls live in `app/ClaudeSafariConnector/Bridges/*.swift`.
 protocol InputEventBridge: AnyObject {
     func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
@@ -100,13 +103,16 @@ final class ToolDispatcher: @unchecked Sendable {
         self.mcpUuid = mcpUuid
     }
 
-    /// Test seam for the JS-side dispatch. When non-nil, the dispatcher
-    /// calls this closure instead of routing through
-    /// `SFSafariApplication.dispatchMessage`. Tests use it to feed
-    /// synthetic resolve-only responses so the native input fast-path
-    /// can be exercised without a running Safari + extension. Production
-    /// callers leave it nil. The hook is invoked only for internal
-    /// resolve-only requests so MCP `tools/call` paths can't reach it.
+    /// Test seam for the JS-side dispatch. When non-nil, ALL calls to
+    /// `dispatchViaSafari` use this closure instead of the real
+    /// `SFSafariApplication.dispatchMessage` IPC path. This includes:
+    ///   - Mouse-action fall-throughs (left_click etc. return nil from
+    ///     `dispatchComputerNatively` and fall to `dispatchViaSafari`).
+    ///   - `_resolveOnly` hops for type/key keyboard routing.
+    ///   - Any other tool call that reaches `dispatchViaSafari`.
+    ///
+    /// Tests use it to feed synthetic responses without a running Safari
+    /// + extension. Production callers leave it nil.
     var dispatchViaSafariOverride: ((String, JSONValue) async throws -> JSONValue)?
 
     /// Errors thrown by `call(...)`. Mapped to MCP wire errors by the caller.
@@ -166,7 +172,16 @@ final class ToolDispatcher: @unchecked Sendable {
     /// out so the native fast-path (e.g. ref-based clicks that need to
     /// resolve a DOM element rect before synthesizing a CGEvent) can
     /// re-enter the JS path without recursing into `tryNativeDispatch`.
+    ///
+    /// When `dispatchViaSafariOverride` is set (test seam), ALL calls go
+    /// through the override — including the mouse-click fall-through from
+    /// `dispatchComputerNatively`. This makes the override a complete
+    /// replacement for the real IPC path, not just the `resolveOnly` hop.
     private func dispatchViaSafari(name: String, params: JSONValue) async throws -> JSONValue {
+        // Test seam: the override replaces the entire IPC path.
+        if let override = dispatchViaSafariOverride {
+            return try await override(name, params)
+        }
         // Cold-launch pre-check: gate dispatch on Safari being running AND
         // the bg page being ready.
         //
@@ -496,36 +511,22 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Returns nil if the requested action isn't one of the natively-routed
     /// computer actions, in which case the caller falls back to the
     /// mailbox (so the JS handler in `src/extension/capture/computer.ts`
-    /// can serve `screenshot`, `wait`, `scroll`, `scroll_to`, `hover`,
-    /// `zoom`).
+    /// can serve the action.
     ///
-    /// Click-family actions (`left_click`, `right_click`, `double_click`,
-    /// `triple_click`, `left_click_drag`) accept either a pixel
-    /// `coordinate` or an element `ref` from `read_page`/`find`. The
-    /// native fast-path can synthesize HID events from explicit
-    /// coordinates but cannot resolve refs (the per-tab ref-map lives in
-    /// the JS extension). When `coordinate` is absent we therefore make
-    /// a JS `_resolveOnly` hop that returns the ref's bounding-rect
-    /// center.
+    /// Mouse actions (left_click, right_click, double_click, triple_click,
+    /// left_click_drag, scroll, hover) are now served entirely by the JS
+    /// handler as synthetic DOM events (isTrusted: false). This sidesteps
+    /// the CGEvent.postToPid background-window limitation where WebKit's
+    /// acceptsFirstMouse swallows clicks as click-to-activate events.
     ///
-    /// In every native dispatch — including coordinate-only clicks — we
-    /// make a JS `_resolveOnly` hop. JS owns coordinate translation
-    /// entirely: it knows `window.screenX/Y` for the target tab's
-    /// window, so it returns a screen-coordinate point + the target
-    /// tab's URL (the cross-runtime window-match key — see
-    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`).
-    /// Swift just dispatches the CGEvent at that point. JS also
-    /// activates the tab (`chrome.tabs.update({active: true})`) so
-    /// subsequent type/key events land in the right place.
+    /// Keyboard (type, key) remains native via CGEvent.postToPid — these
+    /// deliver isTrusted: true OS-level events regardless of window focus.
+    /// The JS _resolveOnly hop is still used for type/key to look up the
+    /// target tab's URL so the AppleScript window bridge can reorder
+    /// Safari's window stack without activating Safari at the OS level.
     ///
-    /// Why JS owns translation: a sandboxed macOS app cannot use
-    /// cross-app Accessibility APIs to read another process's window
-    /// geometry. AX queries silently fail at the sandbox-IPC layer
-    /// regardless of TCC grants. JS in the content script is the only
-    /// sandbox-compatible source of truth for per-tab window position.
-    /// See `docs/ENTITLEMENTS.md` for the sandbox-vs-AX rationale.
+    /// screenshot, wait, scroll, scroll_to, hover, zoom are served by JS.
     private func dispatchComputerNatively(params: JSONValue) async throws -> JSONValue? {
-        guard let bridge = inputBridge else { return nil }
         guard case let .object(obj) = params else { return nil }
         guard case let .string(action)? = obj["action"] else { return nil }
         // Resolve-only requests are dispatcher-internal. If MCPServer
@@ -534,108 +535,14 @@ final class ToolDispatcher: @unchecked Sendable {
         if case .bool(true)? = obj["_resolveOnly"] { return nil }
 
         switch action {
-        case "left_click", "right_click", "double_click", "triple_click":
-            let hasCoordinate = obj["coordinate"] != nil && !isJSONNull(obj["coordinate"])
-            let hasRef = obj["ref"] != nil && !isJSONNull(obj["ref"])
-            // Neither present → defer to JS for a helpful error message.
-            // (When both are present, `coordinate` wins by precedence and
-            // we still go through resolve-only so JS can translate.)
-            guard hasCoordinate || hasRef else { return nil }
-            let pid = try requireSafariPid()
-            // Permission check before the JS hop — surfaces a clean
-            // `permission_denied` error rather than letting CGEvent.post
-            // silently no-op when Accessibility is denied.
-            try requireAccessibility()
-            // Single JS hop: returns the screen-coordinate point for
-            // either the user-supplied viewport coordinate or the ref's
-            // resolved rect-center, plus the target tab's URL (used as
-            // the window-match key for the AE reorder). The hop also
-            // activates the tab.
-            //
-            // For ref-bearing clicks the resolve MUST succeed — without
-            // the ref→coordinate translation the click has no target.
-            // For coordinate-bearing clicks resolve failure is also fatal:
-            // without `window.screenX/Y` from the content world there's no
-            // sandbox-compatible way to translate viewport→screen.
-            let viewportObj = hasCoordinate
-                ? try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
-                : nil
-            let resolved = try await resolveOnly(
-                action: action,
-                tabId: obj["tabId"],
-                ref: hasCoordinate ? nil : obj["ref"],
-                viewport: viewportObj
-            )
-            guard let screenPoint = resolved.screenCoordinate else {
-                throw DispatchError.internalError(
-                    "resolve-only: JS returned no screenCoordinate for \(action)"
-                )
-            }
-            let modifiers = try parseModifiers(obj["modifiers"])
-            // Bring the target tab's Safari window to the front WITHOUT
-            // activating Safari at the macOS app level. Soft-fail on any
-            // error: events still reach Safari via postToPid, just
-            // possibly the wrong window.
-            try bringTargetWindowFront(matchingTabURL: resolved.windowMatchURL, action: action)
-            switch action {
-            case "left_click":    try bridge.leftClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
-            case "right_click":   try bridge.rightClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
-            case "double_click":  try bridge.doubleClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
-            case "triple_click":  try bridge.tripleClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
-            default: break
-            }
-            // Echo back the viewport coordinate the caller asked for (or
-            // the ref). The model thinks in viewport coordinates; the
-            // screen-point math is dispatcher-internal noise.
-            var extra: [String: JSONValue] = [:]
-            if let viewportPoint = viewportObj {
-                extra["coordinate"] = jsonCoordinate(viewportPoint)
-            } else if let refCoord = resolved.viewportCoordinate {
-                extra["coordinate"] = jsonCoordinate(refCoord)
-            }
-            if hasRef, case let .string(ref)? = obj["ref"] {
-                extra["ref"] = .string(ref)
-                extra["clicked"] = .bool(true)
-            }
-            return successPayload(obj: obj, action: action, extra: extra)
-
-        case "left_click_drag":
-            // Drags need both endpoints as pixel coordinates. If either
-            // is missing or only `ref` is supplied, defer to JS.
-            guard obj["coordinate"] != nil, !isJSONNull(obj["coordinate"]),
-                  obj["start_coordinate"] != nil, !isJSONNull(obj["start_coordinate"]) else {
-                return nil
-            }
-            let viewportStart = try requireCoordinate(obj["start_coordinate"], field: "start_coordinate", action: action)
-            let viewportEnd = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
-            let modifiers = try parseModifiers(obj["modifiers"])
-            let pid = try requireSafariPid()
-            try requireAccessibility()
-            // Drag uses the same per-tab resolve hop as click. JS
-            // translates BOTH endpoints to screen coordinates using the
-            // target tab's window position. Failure is fatal — there's
-            // no sandbox-compatible fallback.
-            let resolved = try await resolveOnly(
-                action: action,
-                tabId: obj["tabId"],
-                ref: nil,
-                viewport: viewportStart,
-                viewportEnd: viewportEnd
-            )
-            guard let screenStart = resolved.screenCoordinate,
-                  let screenEnd = resolved.screenEndCoordinate else {
-                throw DispatchError.internalError(
-                    "resolve-only: JS returned incomplete screen coordinates for \(action)"
-                )
-            }
-            try bringTargetWindowFront(matchingTabURL: resolved.windowMatchURL, action: action)
-            try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
-            return successPayload(obj: obj, action: action, extra: [
-                "start_coordinate": jsonCoordinate(viewportStart),
-                "coordinate":       jsonCoordinate(viewportEnd)
-            ])
+        // Mouse actions: defer to JS synthetic DOM event path entirely.
+        case "left_click", "right_click", "double_click", "triple_click",
+             "left_click_drag", "scroll", "scroll_to", "hover":
+            return nil
 
         case "type":
+            // Keyboard input: native CGEvent path (isTrusted: true).
+            guard let bridge = inputBridge else { return nil }
             guard case let .string(text)? = obj["text"] else {
                 throw BridgeError.invalidInput("computer.type: text must be a string")
             }
@@ -664,6 +571,9 @@ final class ToolDispatcher: @unchecked Sendable {
             // throws, we proceed with the input synthesis anyway —
             // events still reach Safari via postToPid, just possibly
             // the wrong window.
+            logger.debug(
+                "type dispatch: length=\(text.count) targetPid=\(pid) tabId=\(String(describing: obj["tabId"]), privacy: .public)"
+            )
             try await focusTargetWindow(action: action, tabId: obj["tabId"])
             try bridge.type(text: text, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
@@ -672,6 +582,8 @@ final class ToolDispatcher: @unchecked Sendable {
             ])
 
         case "key":
+            // Keyboard input: native CGEvent path (isTrusted: true).
+            guard let bridge = inputBridge else { return nil }
             guard case let .string(text)? = obj["text"] else {
                 throw BridgeError.invalidInput("computer.key: text must be a string naming the key (e.g. \"Return\", \"cmd+a\", or space-separated like \"Backspace Backspace Delete\")")
             }
@@ -684,6 +596,9 @@ final class ToolDispatcher: @unchecked Sendable {
             let tokens = try parseKeySequence(text, bridge: bridge)
             let pid = try requireSafariPid()
             try requireAccessibility()
+            logger.debug(
+                "key dispatch: text=\(text, privacy: .public) times=\(times) targetPid=\(pid) tabId=\(String(describing: obj["tabId"]), privacy: .public)"
+            )
             try await focusTargetWindow(action: action, tabId: obj["tabId"])
             for _ in 0..<times {
                 for (keyCode, modifiers) in tokens {
@@ -696,8 +611,9 @@ final class ToolDispatcher: @unchecked Sendable {
             ])
 
         default:
-            // Anything not in the native subset (screenshot, wait, scroll,
-            // scroll_to, hover, zoom) is served by the JS handler.
+            // All other actions (screenshot, wait, scroll, scroll_to,
+            // hover, zoom, and any future additions) are served by the
+            // JS handler in src/extension/capture/computer.ts.
             return nil
         }
     }
@@ -752,6 +668,9 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         do {
             try bridge.setSafariWindowFront(matchingTabURL: matchingTabURL)
+            logger.debug(
+                "bringTargetWindowFront: AE window reorder succeeded for \(action, privacy: .public) url=\(matchingTabURL, privacy: .public)"
+            )
         } catch {
             logger.warning(
                 "bringTargetWindowFront: AE reorder failed for \(action); proceeding anyway: \(String(describing: error), privacy: .public)"
@@ -759,19 +678,18 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
-    /// Payload returned by the JS `_resolveOnly` short-circuit. Carries
-    /// the screen-coordinate point Swift should dispatch to plus the
-    /// target tab's URL — the cross-runtime window-match key the AE
-    /// reorder uses (see
-    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`). The
-    /// `viewportCoordinate` field is populated only when the JS hop
-    /// resolved a ref (so the caller can echo it back to the model);
-    /// `screenEndCoordinate` only for drag.
+    /// Payload returned by the JS `_resolveOnly` short-circuit.
     ///
-    /// JS owns coordinate translation in full — Swift never knows the
-    /// viewport-to-screen offset because a sandboxed app cannot read
-    /// Safari's window geometry via AX. JS sees `window.screenX/Y` from
-    /// its content world and does the arithmetic there.
+    /// Used by the `type` / `key` native keyboard path: the resolve hop
+    /// activates the target tab and returns `windowMatchURL` so the
+    /// AppleScript window bridge can reorder Safari's window stack.
+    ///
+    /// `screenCoordinate`, `screenEndCoordinate`, and `viewportCoordinate`
+    /// were previously consumed by the (now-removed) CGEvent mouse dispatch
+    /// path. They are retained in the struct for parse-compatibility with
+    /// any JS resolve response that still sends them, but no Swift code
+    /// currently reads them. Mouse actions now route entirely through the JS
+    /// synthetic DOM event path.
     struct ResolveOnlyResult {
         let screenCoordinate: CGPoint?
         let screenEndCoordinate: CGPoint?
@@ -827,12 +745,7 @@ final class ToolDispatcher: @unchecked Sendable {
             resolveObj["start_coordinate"] = jsonCoordinate(viewportEnd)
         }
 
-        let result: JSONValue
-        if let override = dispatchViaSafariOverride {
-            result = try await override("computer", .object(resolveObj))
-        } else {
-            result = try await dispatchViaSafari(name: "computer", params: .object(resolveObj))
-        }
+        let result = try await dispatchViaSafari(name: "computer", params: .object(resolveObj))
 
         guard case let .object(resp) = result else {
             throw DispatchError.internalError(

@@ -73,7 +73,8 @@ final class ToolRegistry {
     /// remains the lede.
     static let safariDescriptionAddenda: [String: String] = [
         "tabs_context": "**Safari note**: this connector returns ALL open tabs in your Safari profile (not just MCP-managed ones — Safari has no equivalent of Chrome's tab-group concept). This is a deliberate enhancement over the Chrome connector for better cross-session discovery.",
-        "switch_browser": "**Safari note**: not supported on Safari (single-instance). This tool always returns NotSupportedError on Safari."
+        "switch_browser": "**Safari note**: not supported on Safari (single-instance). This tool always returns NotSupportedError on Safari.",
+        "computer": "**Safari note**: mouse interactions (left_click, right_click, double_click, triple_click, left_click_drag, scroll, hover) are delivered as synthetic DOM events injected into the page and will appear to the page as `isTrusted: false`. Sites that gate on `event.isTrusted` (anti-bot protections, native menus, browser-gated dialogs) may not respond. Keyboard input (type, key) remains real OS-level CGEvent input with `isTrusted: true`. The following actions cannot be performed at all: native file picker dialogs (use `file_upload` / `upload_image` tools instead), WebAuthn/passkey prompts, beforeunload dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets."
     ]
 
     /// Resolved description used for `tools/list` responses. Returns the
