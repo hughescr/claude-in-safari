@@ -131,7 +131,7 @@ tools appear under the `mcp__claude-in-safari__*` prefix.
 | `read_console_messages` | Drains | implemented | Drained from per-tab buffer populated by the content-script shim. |
 | `read_network_requests` | Drains | degraded | Only sees requests made via `fetch` / `XHR` from page JS — not browser-initiated requests (image, CSS, navigation). |
 | `gif_creator` | Capture | degraded | Captures the visible viewport only; export is deferred (frames collected, encoder TBD). |
-| `computer` | Capture/Input | requires Accessibility | Real mouse/keyboard via `CGEventBridge` — needs Accessibility grant. |
+| `computer` | Capture/Input | mouse: no special permission; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use synthetic DOM events (`isTrusted: false`) — no Accessibility needed. Keyboard (`type`, `key`) uses native CGEvent (`isTrusted: true`) and requires Accessibility grant. |
 | `browser_batch` | Misc | implemented | Sequential dispatcher over the rest of the registry; rejects nested calls. |
 | `file_upload` | Stub | not yet | Native bridge work is deferred. |
 | `upload_image` | Stub | not yet | Same. |
@@ -144,7 +144,7 @@ Categories at a glance:
 - **Tabs / navigation** — `navigate`, `tabs_create`, `tabs_close`,
   `tabs_context`.
 - **DOM** — `read_page`, `get_page_text`, `find`, `javascript_tool`.
-- **Input** — `form_input` (DOM), `computer` (native CGEvent).
+- **Input** — `form_input` (DOM), `computer` (mouse: synthetic DOM events; keyboard: native CGEvent).
 - **Capture** — `gif_creator`.
 - **Drains** — `read_console_messages`, `read_network_requests`.
 - **Batch / misc** — `browser_batch`, `resize_window`.
@@ -162,9 +162,12 @@ Categories at a glance:
 - **`gif_creator` is visible-viewport-only**, with frames collected but
   encoded export deferred (frame collection is wired; the GIF encoder
   bundle ships in a later milestone).
-- **`computer`** needs **Accessibility** permission. The Permissions
-  pane in the .app's UI links you to System Settings; until granted,
-  calls return `permission_denied`.
+- **`computer` keyboard actions** (`type`, `key`) need **Accessibility**
+  permission — they use native CGEvent (`isTrusted: true`). The Permissions
+  pane in the .app's UI links you to System Settings; until granted, keyboard
+  calls return `permission_denied`. **Mouse actions** (click, drag, scroll,
+  hover) use synthetic DOM events (`isTrusted: false`) and succeed without
+  Accessibility — sites that gate on `event.isTrusted` may not respond.
 - **AppleScript-driven paths** (used as a back-channel for some Safari
   operations) require:
   - Safari → **Develop → Allow JavaScript from Apple Events**.

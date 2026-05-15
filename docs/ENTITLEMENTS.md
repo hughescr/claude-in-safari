@@ -467,13 +467,24 @@ For `type` and `key`, the CGEvent path is still used:
 3. **Window reorder** — the dispatcher calls
    `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)` which runs:
    ```applescript
-   tell application "Safari" to set index of window id N to 1
+   tell application "Safari"
+     repeat with w in windows
+       if URL of current tab of w is "<windowMatchURL>" then
+         set index of w to 1
+         exit repeat
+       end if
+     end repeat
+   end tell
    ```
-   This reorders Safari's *internal* window stack so the target tab's
-   window is first — WITHOUT activating Safari at the macOS app level.
-   Empirically verified: `osascript` with `set index of window id N to 1`
-   does not bring Safari to the foreground (terminal stays frontmost).
-   `activate window N` would — we deliberately use the index-set form.
+   This iterates Safari's windows, finds the one whose current tab URL
+   matches the URL returned by the JS resolve hop, and reorders that
+   window to index 1 — WITHOUT activating Safari at the macOS app level.
+   URL matching is used (not AppleScript window ids) because Web Extension
+   `chrome.windows` ids and Safari AppleScript window ids are different
+   numbers with no mapping between them.
+   Empirically verified: `set index of w to 1` does not bring Safari to
+   the foreground (terminal stays frontmost). `activate` would — we
+   deliberately use the index-set form.
 4. **CGEvent dispatch** — synthesize the CGEvent and route it via
    `postToPid(safariPid)`. Delivers `isTrusted: true` OS-level events
    regardless of which app is in the foreground.
@@ -490,16 +501,16 @@ boundary because the sandbox profile explicitly whitelists
 equivalent whitelist mechanism — it is blocked wholesale for cross-
 process operations from sandboxed callers.
 
-Why `set index of window id N to 1` instead of `activate`:
+Why `set index of w to 1` instead of `activate`:
 
 - `activate` is the standard AppleScript command that brings an
   application to the macOS foreground — exactly what we want to avoid.
-- `set index of window id N to 1` reorders Safari's internal window
-  stack (the order the `windows` property returns them) without
-  changing macOS app-level focus. Safari stays backgrounded; the
-  target window becomes Safari's "window 1" for internal routing
-  purposes. Empirically confirmed across multiple macOS / Safari
-  version combinations during smoke testing.
+- `set index of w to 1` reorders Safari's internal window stack (the
+  order the `windows` property returns them) without changing macOS
+  app-level focus. Safari stays backgrounded; the matched window
+  becomes Safari's "window 1" for internal routing purposes.
+  Empirically confirmed across multiple macOS / Safari version
+  combinations during smoke testing.
 
 Practical notes:
 
