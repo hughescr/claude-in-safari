@@ -195,11 +195,13 @@ final class AppleScriptBridgeTests: XCTestCase {
 
     // MARK: - setSafariWindowFront
 
-    /// `setSafariWindowFront(windowId:)` builds the Safari `set index of
-    /// window id N to 1` AppleScript exactly so Safari reorders the
-    /// matching window to the front WITHOUT calling `activate` (which
-    /// would foreground Safari and steal keyboard focus from the user).
-    func testSetSafariWindowFront_emitsSetIndexOneScript() throws {
+    /// `setSafariWindowFront(matchingTabURL:)` builds the iterate-windows-
+    /// and-match-by-URL AppleScript exactly. The crucial invariants:
+    ///   - the script uses `URL of current tab of w` (the documented
+    ///     Safari AppleScript property),
+    ///   - it calls `set index of w to 1` (NOT `activate`) so Safari
+    ///     reorders without coming to the macOS foreground.
+    func testSetSafariWindowFront_emitsIterateAndMatchScript() throws {
         let bridge = AppleScriptBridge()
         var seenSource: String?
         var seenTarget: String?
@@ -210,15 +212,20 @@ final class AppleScriptBridgeTests: XCTestCase {
             seenIsJS = isJS
             return NSAppleEventDescriptor.null()
         }
-        try bridge.setSafariWindowFront(windowId: 42)
+        try bridge.setSafariWindowFront(matchingTabURL: "https://example.com/page")
 
-        // The crucial invariant: `set index of window id N to 1`. If a
-        // future refactor accidentally adds `activate` to this script,
-        // Safari will come forward and steal focus — exactly what the
-        // whole architecture is trying to avoid.
         XCTAssertNotNil(seenSource)
-        XCTAssertTrue(seenSource?.contains("set index of window id 42 to 1") == true,
-                      "script must reorder window 42 to index 1, got: \(seenSource ?? "nil")")
+        // Must iterate Safari's windows looking up `URL of current tab`.
+        XCTAssertTrue(seenSource?.contains("repeat with w in windows") == true,
+                      "script must iterate Safari windows, got: \(seenSource ?? "nil")")
+        XCTAssertTrue(seenSource?.contains("URL of current tab of w") == true,
+                      "script must match on URL of current tab, got: \(seenSource ?? "nil")")
+        XCTAssertTrue(seenSource?.contains("\"https://example.com/page\"") == true,
+                      "script must embed the URL literal, got: \(seenSource ?? "nil")")
+        XCTAssertTrue(seenSource?.contains("set index of w to 1") == true,
+                      "script must reorder the matched window to index 1, got: \(seenSource ?? "nil")")
+        XCTAssertTrue(seenSource?.contains("exit repeat") == true,
+                      "script must stop after the first match, got: \(seenSource ?? "nil")")
         // Guard against a regression that adds `activate` to the script.
         XCTAssertFalse(seenSource?.contains("activate") == true,
                        "setSafariWindowFront MUST NOT call `activate` — that would foreground Safari")
@@ -228,21 +235,70 @@ final class AppleScriptBridgeTests: XCTestCase {
         XCTAssertEqual(seenIsJS, false)
     }
 
-    /// Invalid windowId (non-positive) is rejected at the bridge before
-    /// any AppleScript is generated. Apple Events have non-trivial cost
-    /// (consent prompt on first use, IPC round-trip every call) — bad
-    /// inputs should fail fast.
-    func testSetSafariWindowFront_rejectsZeroAndNegativeIds() {
+    /// URLs with embedded double-quotes and backslashes are escaped so
+    /// they don't break out of the AppleScript string literal. The
+    /// bridge reuses `escapeForAppleScriptString` (the same helper used
+    /// for `do JavaScript` payloads).
+    func testSetSafariWindowFront_escapesQuotesAndBackslashes() throws {
+        let bridge = AppleScriptBridge()
+        var seenSource: String?
+        bridge.executeAppleScriptOverride = { source, _, _ in
+            seenSource = source
+            return NSAppleEventDescriptor.null()
+        }
+        // Synthetic URL with a `"` and `\` in it. (Not a real URL — real
+        // URLs would percent-encode these — but the escape MUST handle
+        // them safely regardless to prevent literal-injection breakouts.)
+        try bridge.setSafariWindowFront(matchingTabURL: #"https://x.test/a"b\c"#)
+
+        XCTAssertNotNil(seenSource)
+        // `"` becomes `\"`, `\` becomes `\\`. The raw quote and the raw
+        // backslash must NOT appear unescaped inside the script literal.
+        XCTAssertTrue(seenSource?.contains(#"\""#) == true,
+                      "double-quote must be escaped, got: \(seenSource ?? "nil")")
+        XCTAssertTrue(seenSource?.contains(#"\\"#) == true,
+                      "backslash must be escaped, got: \(seenSource ?? "nil")")
+    }
+
+    /// Empty URL is rejected at the bridge before any AppleScript is
+    /// generated. Apple Events have non-trivial cost (consent prompt on
+    /// first use, IPC round-trip every call) — bad inputs should fail fast.
+    func testSetSafariWindowFront_rejectsEmptyURL() {
         let bridge = AppleScriptBridge()
         var overrideInvoked = false
         bridge.executeAppleScriptOverride = { _, _, _ in
             overrideInvoked = true
             return NSAppleEventDescriptor.null()
         }
-        for id in [0, -1, -42] {
+        do {
+            try bridge.setSafariWindowFront(matchingTabURL: "")
+            XCTFail("expected invalidInput for empty URL")
+        } catch let err as BridgeError {
+            guard case .invalidInput = err else {
+                XCTFail("expected invalidInput, got \(err)")
+                return
+            }
+        } catch {
+            XCTFail("expected BridgeError, got \(error)")
+        }
+        XCTAssertFalse(overrideInvoked,
+                       "AppleScript engine must not be invoked for empty URL")
+    }
+
+    /// URLs containing newlines or null bytes are rejected. These can't
+    /// appear in well-formed URLs and would either inject extra
+    /// AppleScript statements or terminate the literal mid-script.
+    func testSetSafariWindowFront_rejectsNewlinesAndNullBytes() {
+        let bridge = AppleScriptBridge()
+        var overrideInvoked = false
+        bridge.executeAppleScriptOverride = { _, _, _ in
+            overrideInvoked = true
+            return NSAppleEventDescriptor.null()
+        }
+        for bad in ["https://x.test/\nfoo", "https://x.test/\rfoo", "https://x.test/\0foo"] {
             do {
-                try bridge.setSafariWindowFront(windowId: id)
-                XCTFail("expected invalidInput for windowId=\(id)")
+                try bridge.setSafariWindowFront(matchingTabURL: bad)
+                XCTFail("expected invalidInput for URL containing control char")
             } catch let err as BridgeError {
                 guard case .invalidInput = err else {
                     XCTFail("expected invalidInput, got \(err)")
@@ -253,25 +309,24 @@ final class AppleScriptBridgeTests: XCTestCase {
             }
         }
         XCTAssertFalse(overrideInvoked,
-                       "AppleScript engine must not be invoked for invalid windowIds")
+                       "AppleScript engine must not be invoked for URLs with control chars")
     }
 
-    /// AppleScript errors (e.g. "Can't get window id N" when the window
-    /// was closed between the JS resolve hop and the AE call) propagate
-    /// up as `appleScriptFailed`. The dispatcher swallows these so the
-    /// user-visible behavior is just "events reach the wrong Safari
-    /// window" rather than a tool failure — but the bridge itself
-    /// surfaces them honestly.
+    /// AppleScript errors (e.g. `URL of current tab` accessor failed on
+    /// some window state) propagate up as `appleScriptFailed`. The
+    /// dispatcher swallows these so the user-visible behavior is just
+    /// "events reach the wrong Safari window" rather than a tool failure
+    /// — but the bridge itself surfaces them honestly.
     func testSetSafariWindowFront_propagatesAppleScriptFailure() {
         let bridge = AppleScriptBridge()
         bridge.executeAppleScriptOverride = { _, _, _ in
             throw BridgeError.appleScriptFailed(
-                message: "Safari got an error: Can't get window id 42.",
+                message: "Safari got an error: …",
                 code: -1728
             )
         }
         do {
-            try bridge.setSafariWindowFront(windowId: 42)
+            try bridge.setSafariWindowFront(matchingTabURL: "https://example.com/")
             XCTFail("expected appleScriptFailed")
         } catch let err as BridgeError {
             guard case .appleScriptFailed(_, let code) = err else {
@@ -295,7 +350,7 @@ final class AppleScriptBridgeTests: XCTestCase {
             throw BridgeError.appleEventsDenied(bundleId: target)
         }
         do {
-            try bridge.setSafariWindowFront(windowId: 42)
+            try bridge.setSafariWindowFront(matchingTabURL: "https://example.com/")
             XCTFail("expected appleEventsDenied")
         } catch let err as BridgeError {
             guard case .appleEventsDenied(let bundleId, _) = err else {

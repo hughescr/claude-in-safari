@@ -16763,7 +16763,7 @@
         throw new TabNotFoundError(`computer.${params.action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
       }
     }
-    const windowId = await tryLookupWindowId(params.tabId, deps);
+    const windowMatchURL = await tryLookupTabURL(params.tabId, deps);
     let viewportCoord = params.coordinate;
     if (typeof params.ref === "string") {
       const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
@@ -16785,8 +16785,8 @@
           refResult.screenY + refResult.y
         ];
       }
-      if (windowId !== undefined) {
-        out2.windowId = windowId;
+      if (windowMatchURL !== undefined) {
+        out2.windowMatchURL = windowMatchURL;
       }
       return out2;
     }
@@ -16796,8 +16796,8 @@
       tabId: params.tabId,
       clicked: true
     };
-    if (windowId !== undefined) {
-      out.windowId = windowId;
+    if (windowMatchURL !== undefined) {
+      out.windowMatchURL = windowMatchURL;
     }
     if (viewportCoord !== undefined && windowOrigin.screenX !== undefined && windowOrigin.screenY !== undefined) {
       out.screenCoordinate = [
@@ -16813,15 +16813,15 @@
     }
     return out;
   }
-  async function tryLookupWindowId(tabId, deps) {
+  async function tryLookupTabURL(tabId, deps) {
     const tabs = deps.browser.tabs;
     if (tabs === undefined || typeof tabs.get !== "function") {
       return;
     }
     try {
       const tab = await tabs.get(tabId);
-      if (typeof tab.windowId === "number" && Number.isInteger(tab.windowId)) {
-        return tab.windowId;
+      if (typeof tab.url === "string" && tab.url.length > 0) {
+        return tab.url;
       }
       return;
     } catch (err) {

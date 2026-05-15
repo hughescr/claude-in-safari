@@ -15,7 +15,7 @@ interface ExecuteScriptCall {
 }
 
 interface FakeBrowserOpts {
-    tabs?:              { id: number, windowId: number }[]
+    tabs?:              { id: number, windowId: number, url?: string }[]
     executeScriptStub?: (call: ExecuteScriptCall) => unknown
     capturedDataUrl?:   string
 }
@@ -24,7 +24,7 @@ interface ScriptingFrameResult<T> { result?: T, error?: unknown }
 
 interface FakeBrowser {
     tabs: {
-        get:               (tabId: number) => Promise<{ windowId?: number }>
+        get:               (tabId: number) => Promise<{ windowId?: number, url?: string }>
         captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
     }
     scripting: {
@@ -39,7 +39,7 @@ interface FakeBrowser {
 }
 
 function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
-    const tabs = opts.tabs ?? [{ id: 1, windowId: 100 }];
+    const tabs = opts.tabs ?? [{ id: 1, windowId: 100, url: 'https://stub.test/' }];
     const executeCalls: ExecuteScriptCall[] = [];
     return {
         tabs: {
@@ -48,7 +48,7 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
                 if(tab === undefined) {
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
-                return Promise.resolve({ windowId: tab.windowId });
+                return Promise.resolve({ windowId: tab.windowId, url: tab.url });
             },
             captureVisibleTab(_windowId, _options) {
                 return Promise.resolve(opts.capturedDataUrl ?? 'data:image/png;base64,XYZ');

@@ -572,7 +572,7 @@ final class WireProtocolClarityTests: XCTestCase {
         init(error: BridgeError) { self.error = error }
         func resizeSafariWindow(width: Int, height: Int) throws { throw error }
         func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws { throw error }
-        func setSafariWindowFront(windowId: Int) throws { throw error }
+        func setSafariWindowFront(matchingTabURL: String) throws { throw error }
     }
 
     /// Build a dispatcher with the supplied bridges.
@@ -600,16 +600,16 @@ final class WireProtocolClarityTests: XCTestCase {
         )
         // Default resolve-only response: report (100, 200) as the
         // screen-coordinate the dispatcher should dispatch CGEvent at,
-        // plus a stub windowId. The denial tests don't actually care
-        // about the screen point — they fail at the bridge call before
-        // it matters — but the dispatcher requires SOME screen coord
-        // for click/drag paths or it throws `internalError`.
+        // plus a stub windowMatchURL. The denial tests don't actually
+        // care about the screen point — they fail at the bridge call
+        // before it matters — but the dispatcher requires SOME screen
+        // coord for click/drag paths or it throws `internalError`.
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object([
                 "ok":               .bool(true),
                 "clicked":          .bool(true),
                 "screenCoordinate": .array([.double(100), .double(200)]),
-                "windowId":         .int(1)
+                "windowMatchURL":   .string("https://stub.test/")
             ])
         }
         return dispatcher

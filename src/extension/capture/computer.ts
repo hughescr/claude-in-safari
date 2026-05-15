@@ -380,22 +380,34 @@ interface ComputerResult {
      */
     screenEndCoordinate?: readonly [number, number]
     /**
-     * Present on `_resolveOnly` responses: the AppleScript window id
-     * of the target tab's Safari window. Swift uses this to invoke
-     * `tell application "Safari" to set index of window id N to 1`
-     * via `AppleScriptBridge.setSafariWindowFront`, which reorders
-     * Safari's window stack to put the target tab's window in front
-     * WITHOUT bringing Safari to the macOS foreground.
+     * Present on `_resolveOnly` responses: the URL of the target tab,
+     * used by Swift as the match key when asking Safari (via Apple
+     * Events) to reorder its window stack:
      *
-     * In current Safari versions this matches `chrome.windows.id`
-     * empirically — there's no documented contract, but the IDs have
-     * been observed to be identical across our smoke tests. If the
-     * IDs ever diverge, `setSafariWindowFront` will throw an
-     * AppleScript "can't get window id N" error, which the dispatcher
-     * swallows; events still reach Safari via `postToPid`, just
-     * possibly to the wrong window.
+     *     tell application "Safari"
+     *       repeat with w in windows
+     *         if URL of current tab of w is "<this-url>" then
+     *           set index of w to 1
+     *           exit repeat
+     *         end if
+     *       end repeat
+     *     end tell
+     *
+     * Why URL and not `chrome.windows.id`: Safari's AppleScript window
+     * ids are NOT the same numbers as the Web Extension `chrome.windows`
+     * ids (smoke tests showed e.g. JS-id 209 vs AppleScript-id 18823).
+     * There is no Web Extension API that exposes the AppleScript id.
+     * `URL of current tab of window N` is a documented Safari
+     * AppleScript property and is observable from both sides, so we
+     * use it as the cross-runtime identifier.
+     *
+     * Match is exact-string against `chrome.tabs.get(tabId).url`. URL
+     * collisions (two tabs at the same URL in different windows) would
+     * route to whichever window matches first in Safari's iteration
+     * order — see the dispatcher's TODO for a sentinel-fragment
+     * mitigation if that ever bites.
      */
-    windowId?:            number
+    windowMatchURL?:      string
 }
 
 export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ComputerResult> {
@@ -830,15 +842,19 @@ async function doResolveOnly(
         // to Safari's PID; only per-tab window focus is weaker.
     }
 
-    // Window id lookup — used by Swift's AppleEvent window-reorder.
+    // Tab URL lookup — used by Swift's AppleEvent window-reorder as
+    // the match key (`URL of current tab of window N` is a documented
+    // Safari AppleScript property; the Web Extension `chrome.windows.id`
+    // and Safari's AppleScript window id are NOT the same numbers, so
+    // we identify the target window by its current-tab URL instead).
     // Best-effort: failure here doesn't block the resolve, the
-    // dispatcher just skips the reorder when no windowId comes back.
-    const windowId = await tryLookupWindowId(params.tabId, deps);
+    // dispatcher just skips the reorder when no URL comes back.
+    const windowMatchURL = await tryLookupTabURL(params.tabId, deps);
 
     // Decide the viewport coordinate Swift wants translated:
     //   - ref-based:    look up the selector, take rect-center.
     //   - coord-based:  Swift's supplied `params.coordinate`.
-    //   - type/key:     no viewport coord; we still return windowId.
+    //   - type/key:     no viewport coord; we still return windowMatchURL.
     let viewportCoord: readonly [number, number] | undefined = params.coordinate;
     if(typeof params.ref === 'string') {
         const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
@@ -867,8 +883,8 @@ async function doResolveOnly(
                 refResult.screenY + refResult.y,
             ] as readonly [number, number];
         }
-        if(windowId !== undefined) {
-            out.windowId = windowId;
+        if(windowMatchURL !== undefined) {
+            out.windowMatchURL = windowMatchURL;
         }
         return out;
     }
@@ -885,8 +901,8 @@ async function doResolveOnly(
         tabId:   params.tabId,
         clicked: true,
     };
-    if(windowId !== undefined) {
-        out.windowId = windowId;
+    if(windowMatchURL !== undefined) {
+        out.windowMatchURL = windowMatchURL;
     }
     if(viewportCoord !== undefined
         && windowOrigin.screenX !== undefined
@@ -910,20 +926,21 @@ async function doResolveOnly(
 }
 
 /**
- * Look up the AppleScript window id for `tabId` via `chrome.tabs.get`
- * + `chrome.windows.get`. Returns `undefined` on any failure (tab gone,
- * APIs unavailable) — the dispatcher skips the AE reorder rather than
+ * Look up the target tab's URL via `chrome.tabs.get`. Returns
+ * `undefined` on any failure (tab has no URL yet, `tabs.get` is
+ * unavailable) — the dispatcher then skips the AE reorder rather than
  * surfacing the failure.
  *
- * Empirically, `chrome.windows.id` matches Safari's AppleScript window
- * id on current versions. There's no documented contract; if Apple ever
- * changes that the AE reorder will throw "can't get window id N", which
- * the dispatcher swallows. See the docstring on
- * `AppleScriptBridge.setSafariWindowFront` for the full rationale.
+ * The URL is Swift's window-match key: it iterates Safari's window
+ * list via AppleScript and reorders the window whose `URL of current
+ * tab` matches this string. See `windowMatchURL` on `ComputerResult`
+ * and `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)` for
+ * the full rationale (the short version: Web Extension window ids
+ * and Safari AppleScript window ids are different numbers).
  */
-async function tryLookupWindowId(tabId: number, deps: ComputerHandlerDeps): Promise<number | undefined> {
+async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promise<string | undefined> {
     interface TabsGetLike {
-        get?: (tabId: number) => Promise<{ windowId?: number }>
+        get?: (tabId: number) => Promise<{ url?: string }>
     }
     const tabs = (deps.browser as unknown as { tabs?: TabsGetLike }).tabs;
     if(tabs === undefined || typeof tabs.get !== 'function') {
@@ -931,8 +948,8 @@ async function tryLookupWindowId(tabId: number, deps: ComputerHandlerDeps): Prom
     }
     try {
         const tab = await tabs.get(tabId);
-        if(typeof tab.windowId === 'number' && Number.isInteger(tab.windowId)) {
-            return tab.windowId;
+        if(typeof tab.url === 'string' && tab.url.length > 0) {
+            return tab.url;
         }
         return undefined;
     } catch (err) {

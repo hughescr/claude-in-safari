@@ -39,10 +39,16 @@ protocol InputEventBridge: AnyObject {
 protocol WindowControlBridge: AnyObject {
     func resizeSafariWindow(width: Int, height: Int) throws
     func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws
-    /// Reorder Safari's internal window stack so `windowId` is the
+    /// Reorder Safari's internal window stack so that whichever window
+    /// has a current tab whose URL equals `matchingTabURL` becomes the
     /// front-most window. Does NOT activate Safari at the macOS app level —
     /// keyboard focus stays with whatever app the user is currently using.
-    func setSafariWindowFront(windowId: Int) throws
+    ///
+    /// URL match (rather than window-id match) is required because Web
+    /// Extension `chrome.windows` ids and Safari AppleScript window ids
+    /// are NOT the same numbers. See the implementation docstring on
+    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`.
+    func setSafariWindowFront(matchingTabURL: String) throws
 }
 
 /// Routes MCP `tools/call` invocations to either:
@@ -506,9 +512,11 @@ final class ToolDispatcher: @unchecked Sendable {
     /// make a JS `_resolveOnly` hop. JS owns coordinate translation
     /// entirely: it knows `window.screenX/Y` for the target tab's
     /// window, so it returns a screen-coordinate point + the target
-    /// window's `windowId`. Swift just dispatches the CGEvent at that
-    /// point. JS also activates the tab (`chrome.tabs.update({active:
-    /// true})`) so subsequent type/key events land in the right place.
+    /// tab's URL (the cross-runtime window-match key — see
+    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`).
+    /// Swift just dispatches the CGEvent at that point. JS also
+    /// activates the tab (`chrome.tabs.update({active: true})`) so
+    /// subsequent type/key events land in the right place.
     ///
     /// Why JS owns translation: a sandboxed macOS app cannot use
     /// cross-app Accessibility APIs to read another process's window
@@ -540,8 +548,9 @@ final class ToolDispatcher: @unchecked Sendable {
             try requireAccessibility()
             // Single JS hop: returns the screen-coordinate point for
             // either the user-supplied viewport coordinate or the ref's
-            // resolved rect-center, plus the target tab's AppleScript
-            // windowId. The hop also activates the tab.
+            // resolved rect-center, plus the target tab's URL (used as
+            // the window-match key for the AE reorder). The hop also
+            // activates the tab.
             //
             // For ref-bearing clicks the resolve MUST succeed — without
             // the ref→coordinate translation the click has no target.
@@ -567,7 +576,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // activating Safari at the macOS app level. Soft-fail on any
             // error: events still reach Safari via postToPid, just
             // possibly the wrong window.
-            try bringTargetWindowFront(windowId: resolved.windowId, action: action)
+            try bringTargetWindowFront(matchingTabURL: resolved.windowMatchURL, action: action)
             switch action {
             case "left_click":    try bridge.leftClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
             case "right_click":   try bridge.rightClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
@@ -619,7 +628,7 @@ final class ToolDispatcher: @unchecked Sendable {
                     "resolve-only: JS returned incomplete screen coordinates for \(action)"
                 )
             }
-            try bringTargetWindowFront(windowId: resolved.windowId, action: action)
+            try bringTargetWindowFront(matchingTabURL: resolved.windowMatchURL, action: action)
             try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
                 "start_coordinate": jsonCoordinate(viewportStart),
@@ -645,8 +654,9 @@ final class ToolDispatcher: @unchecked Sendable {
             // tab's window the front-most Safari window — otherwise
             // keystrokes land in whatever tab was previously focused in
             // some other Safari window. JS activates the tab and
-            // returns the AppleScript windowId; Swift asks Safari (via
-            // AppleEvents) to reorder its window stack. Both steps are
+            // returns the target tab's URL; Swift asks Safari (via
+            // AppleEvents) to find the window whose current tab matches
+            // that URL and reorder it to index 1. Both steps are
             // sandbox-compatible.
             //
             // Best-effort: if the resolve hop fails (transient
@@ -692,13 +702,13 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
-    /// Best-effort: resolve the target tab's AppleScript window and ask
-    /// Safari (via Apple Events) to make that window the front-most one.
-    /// Used by `type` / `key` (no coordinate input) where the resolve hop
-    /// is only there to (1) activate the tab in its window and (2) tell
-    /// us which Safari window to reorder.
+    /// Best-effort: resolve the target tab's URL and ask Safari (via
+    /// Apple Events) to make the window whose current tab matches that
+    /// URL the front-most one. Used by `type` / `key` (no coordinate
+    /// input) where the resolve hop is only there to (1) activate the
+    /// tab in its window and (2) tell us which Safari window to reorder.
     ///
-    /// Failures (resolve hop throws, JS returns no windowId, AE reorder
+    /// Failures (resolve hop throws, JS returns no URL, AE reorder
     /// fails) are logged and tolerated. The user-visible worst case is
     /// the same as the pre-fix behavior: keystrokes still reach Safari
     /// via postToPid, just possibly to a different Safari window than
@@ -713,14 +723,14 @@ final class ToolDispatcher: @unchecked Sendable {
             )
             return
         }
-        guard let windowId = resolved.windowId else {
-            // JS couldn't supply a windowId (tab queried in a state
-            // where the chrome.windows lookup failed). Proceed without
-            // window-focus correction.
+        guard let matchingTabURL = resolved.windowMatchURL else {
+            // JS couldn't supply a URL (tab queried in a state where
+            // chrome.tabs.get returned no url, e.g. about:blank during
+            // load). Proceed without window-focus correction.
             return
         }
         do {
-            try bringTargetWindowFront(windowId: windowId, action: action)
+            try bringTargetWindowFront(matchingTabURL: matchingTabURL, action: action)
         } catch {
             // Swallow: `bringTargetWindowFront` already logged the cause.
         }
@@ -732,26 +742,28 @@ final class ToolDispatcher: @unchecked Sendable {
     /// prefers "events reach the wrong Safari window" over "fail the
     /// tool call entirely" — the user-visible degradation is the same
     /// as Safari's default routing behavior.
-    private func bringTargetWindowFront(windowId: Int?, action: String) throws {
-        guard let windowId = windowId else { return }
+    private func bringTargetWindowFront(matchingTabURL: String?, action: String) throws {
+        guard let matchingTabURL = matchingTabURL else { return }
         guard let bridge = windowBridge else {
             logger.warning(
-                "bringTargetWindowFront: no windowBridge wired (testing without AE); skipping reorder for \(action) windowId=\(windowId)"
+                "bringTargetWindowFront: no windowBridge wired (testing without AE); skipping reorder for \(action)"
             )
             return
         }
         do {
-            try bridge.setSafariWindowFront(windowId: windowId)
+            try bridge.setSafariWindowFront(matchingTabURL: matchingTabURL)
         } catch {
             logger.warning(
-                "bringTargetWindowFront: AE reorder failed for \(action) windowId=\(windowId); proceeding anyway: \(String(describing: error), privacy: .public)"
+                "bringTargetWindowFront: AE reorder failed for \(action); proceeding anyway: \(String(describing: error), privacy: .public)"
             )
         }
     }
 
     /// Payload returned by the JS `_resolveOnly` short-circuit. Carries
     /// the screen-coordinate point Swift should dispatch to plus the
-    /// AppleScript windowId for the target tab's Safari window. The
+    /// target tab's URL — the cross-runtime window-match key the AE
+    /// reorder uses (see
+    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`). The
     /// `viewportCoordinate` field is populated only when the JS hop
     /// resolved a ref (so the caller can echo it back to the model);
     /// `screenEndCoordinate` only for drag.
@@ -764,7 +776,7 @@ final class ToolDispatcher: @unchecked Sendable {
         let screenCoordinate: CGPoint?
         let screenEndCoordinate: CGPoint?
         let viewportCoordinate: CGPoint?
-        let windowId: Int?
+        let windowMatchURL: String?
     }
 
     /// Ask the JS-side `computer` handler to translate viewport coords
@@ -778,8 +790,9 @@ final class ToolDispatcher: @unchecked Sendable {
     ///   3. Activate the target tab in its window via
     ///      `chrome.tabs.update({active: true})` so subsequent
     ///      keystrokes land in the right place.
-    ///   4. Return the AppleScript windowId so Swift can ask Safari
-    ///      (via Apple Events) to reorder its window stack.
+    ///   4. Return the target tab's URL so Swift can ask Safari
+    ///      (via Apple Events) to find the window whose current tab
+    ///      matches that URL and reorder it to index 1.
     ///
     /// The `_resolveOnly` flag is invisible to MCP clients (stripped at
     /// the MCP-server boundary in `MCPServer.swift`); only this
@@ -830,7 +843,7 @@ final class ToolDispatcher: @unchecked Sendable {
         // `screenCoordinate` is the primary output — JS-computed
         // screen-space point Swift dispatches CGEvent at. Required for
         // all click/drag paths; absent for type/key resolves where only
-        // the windowId matters.
+        // the windowMatchURL matters.
         var screenCoord: CGPoint?
         if case let .array(arr)? = resp["screenCoordinate"], arr.count == 2 {
             let x = try numericDouble(arr[0], context: "resolve-only screenCoordinate[0]")
@@ -851,22 +864,20 @@ final class ToolDispatcher: @unchecked Sendable {
             let y = try numericDouble(arr[1], context: "resolve-only coordinate[1]")
             viewportCoord = CGPoint(x: x, y: y)
         }
-        // AppleScript window id (NOT the Web Extension windowId — see
-        // `AppleScriptBridge.setSafariWindowFront`'s docstring). JS
-        // looks it up via `chrome.windows.get` + a small AppleScript
-        // hop — present whenever JS could identify the target window.
-        var windowId: Int?
-        if case let .int(v)? = resp["windowId"] {
-            windowId = Int(v)
-        } else if case let .double(v)? = resp["windowId"] {
-            windowId = Int(v)
+        // Target tab URL — the cross-runtime window-match key for the
+        // AE reorder (see `AppleScriptBridge.setSafariWindowFront(
+        // matchingTabURL:)`). JS reads it from `chrome.tabs.get(tabId).url`;
+        // present whenever JS could read the tab's URL.
+        var windowMatchURL: String?
+        if case let .string(v)? = resp["windowMatchURL"], !v.isEmpty {
+            windowMatchURL = v
         }
 
         return ResolveOnlyResult(
             screenCoordinate: screenCoord,
             screenEndCoordinate: screenEnd,
             viewportCoordinate: viewportCoord,
-            windowId: windowId
+            windowMatchURL: windowMatchURL
         )
     }
 

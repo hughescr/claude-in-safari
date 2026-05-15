@@ -86,46 +86,81 @@ public final class AppleScriptBridge: WindowControlBridge {
         _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
     }
 
-    /// Make the Safari window with the given AppleScript window id the
-    /// front-most window WITHOUT bringing Safari to the macOS foreground.
+    /// Make the Safari window whose current tab's URL equals
+    /// `matchingTabURL` the front-most window WITHOUT bringing Safari to
+    /// the macOS foreground.
     ///
-    /// `tell application "Safari" to set index of window id N to 1`
-    /// reorders Safari's internal window stack — it does NOT call
-    /// `activate`, so the current foreground app retains keyboard focus.
-    /// Combined with `CGEvent.postToPid(safariPid)`, this routes synthetic
-    /// keystrokes and ref-less mouse events to the right Safari window in
-    /// multi-window sessions even when Safari is in the background.
+    /// The generated AppleScript iterates Safari's window list and
+    /// reorders the first match:
+    ///
+    ///     tell application "Safari"
+    ///         repeat with w in windows
+    ///             if URL of current tab of w is "<urlEscaped>" then
+    ///                 set index of w to 1
+    ///                 exit repeat
+    ///             end if
+    ///         end repeat
+    ///     end tell
+    ///
+    /// `set index of w to 1` reorders Safari's internal window stack
+    /// — it does NOT call `activate`, so the current foreground app
+    /// retains keyboard focus. Combined with `CGEvent.postToPid(safariPid)`,
+    /// this routes synthetic keystrokes and ref-less mouse events to the
+    /// right Safari window in multi-window sessions even when Safari is
+    /// in the background.
+    ///
+    /// Why URL match (and not Web Extension `chrome.windows.id`): Safari's
+    /// AppleScript window ids are NOT the same numbers as the Web
+    /// Extension `chrome.windows` ids (smoke tests observed e.g. JS-side
+    /// id 209 vs AppleScript id 18823). There is no Web Extension API
+    /// that exposes the AppleScript id. `URL of current tab of window N`
+    /// is a documented Safari AppleScript property and is observable from
+    /// both sides, so we use the URL string as the cross-runtime
+    /// identifier.
     ///
     /// Why AppleEvents (and not AX): a sandboxed macOS app cannot use
     /// cross-app Accessibility APIs to reorder another process's windows.
     /// `AXUIElementSetAttributeValue(_, kAXMainAttribute, …)` silently
     /// fails at the sandbox-IPC layer. We have an Apple Events temporary
     /// exception entitlement for Safari (see `docs/ENTITLEMENTS.md`), so
-    /// the `set index` Apple Event reaches Safari and succeeds.
+    /// the iteration + `set index` Apple Event reaches Safari and succeeds.
     ///
-    /// Limitation: AppleScript window IDs are NOT the same as the
-    /// Web Extension `chrome.windows` IDs. The dispatcher passes the
-    /// AppleScript ID through from a JS-side `windowId` lookup (see
-    /// `doResolveOnly`). If the IDs ever diverge — Apple has not
-    /// documented their relationship and there's no Web Extension API to
-    /// query the AppleScript id — `set index` will throw an AppleScript
-    /// "can't get window id N" error which we propagate as
-    /// `appleScriptFailed`. Empirically the two IDs match in current
-    /// Safari versions; if that changes the manual smoke procedure in
-    /// `docs/MANUAL_SMOKE.md` will catch it.
-    public func setSafariWindowFront(windowId: Int) throws {
-        guard windowId > 0 else {
-            throw BridgeError.invalidInput("setSafariWindowFront: windowId must be positive, got \(windowId)")
+    /// URL collisions: two tabs at the same URL in different windows
+    /// would route to whichever window matches first via AppleScript's
+    /// iteration order. We accept that as a documented limitation. If it
+    /// ever causes routing bugs in production, the mitigation is to
+    /// prepend a unique URL fragment sentinel (e.g. `#__csc_<tabId>__`)
+    /// from JS before the resolve hop, match by that sentinel, then
+    /// strip it. TODO: implement sentinel-based matching if collisions
+    /// are observed.
+    public func setSafariWindowFront(matchingTabURL: String) throws {
+        guard !matchingTabURL.isEmpty else {
+            throw BridgeError.invalidInput("setSafariWindowFront: matchingTabURL must not be empty")
         }
+        // Reject characters that would break the AppleScript string
+        // literal even after escaping. Newlines/null bytes don't appear
+        // in well-formed URLs and would either inject extra statements
+        // or terminate the script mid-literal.
+        if matchingTabURL.contains("\n") || matchingTabURL.contains("\r") || matchingTabURL.contains("\0") {
+            throw BridgeError.invalidInput(
+                "setSafariWindowFront: matchingTabURL must not contain newlines or null bytes"
+            )
+        }
+        let urlEscaped = Self.escapeForAppleScriptString(matchingTabURL)
         let source = """
         tell application "Safari"
-            set index of window id \(windowId) to 1
+            repeat with w in windows
+                if URL of current tab of w is "\(urlEscaped)" then
+                    set index of w to 1
+                    exit repeat
+                end if
+            end repeat
         end tell
         """
         // `set index` is a plain Apple Event, not `do JavaScript`. A
-        // `1002` here would be a generic AppleScript error (typically
-        // "Safari got an error: Can't get window id N" — the requested
-        // window doesn't exist anymore), not a Develop-menu denial.
+        // `1002` here would be a generic AppleScript error (e.g. the
+        // `URL of current tab` accessor failed on a window with no tabs),
+        // not a Develop-menu denial.
         _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
     }
 

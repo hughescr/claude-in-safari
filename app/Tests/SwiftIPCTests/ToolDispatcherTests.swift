@@ -8,11 +8,14 @@ import Darwin
 /// Architecture under test: the dispatcher delegates viewport→screen
 /// translation to the JS `_resolveOnly` hop entirely. JS returns a
 /// screen-coordinate point (computed from `window.screenX/Y` for the
-/// target tab) plus the AppleScript windowId of the target tab's window.
+/// target tab) plus the target tab's URL, used as the cross-runtime
+/// window-match key for the AE reorder (Safari AppleScript window ids
+/// are NOT the same numbers as `chrome.windows.id`, so URL match is
+/// the only stable identifier shared by both sides).
 /// Swift dispatches the CGEvent at the JS-supplied screen point via
 /// `CGEvent.postToPid`, then asks the AppleScript window bridge to
-/// reorder Safari's window stack via the new `setSafariWindowFront`
-/// hook (no AX involvement — see `docs/ENTITLEMENTS.md` for the
+/// reorder Safari's window stack via `setSafariWindowFront(matchingTabURL:)`
+/// (no AX involvement — see `docs/ENTITLEMENTS.md` for the
 /// sandbox-vs-AX rationale).
 ///
 /// All tests drive the dispatcher with fake bridges; nothing here posts
@@ -166,8 +169,8 @@ final class ToolDispatcherTests: XCTestCase {
         var resizeCalls: [(width: Int, height: Int)] = []
         var setBoundsCalls: [(x: Int, y: Int, width: Int, height: Int)] = []
         /// Every `setSafariWindowFront` invocation, in order. The test
-        /// can assert on the windowId reorder requests.
-        var setFrontCalls: [Int] = []
+        /// can assert on the URL-match reorder requests.
+        var setFrontCalls: [String] = []
         /// When non-nil, `setSafariWindowFront` throws this error. Used
         /// to verify the dispatcher tolerates AE failures gracefully.
         var setFrontError: BridgeError?
@@ -178,8 +181,8 @@ final class ToolDispatcherTests: XCTestCase {
         func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws {
             setBoundsCalls.append((x, y, width, height))
         }
-        func setSafariWindowFront(windowId: Int) throws {
-            setFrontCalls.append(windowId)
+        func setSafariWindowFront(matchingTabURL: String) throws {
+            setFrontCalls.append(matchingTabURL)
             if let err = setFrontError { throw err }
         }
     }
@@ -192,7 +195,7 @@ final class ToolDispatcherTests: XCTestCase {
     ///   - a `FakeInputBridge` / `FakeWindowBridge`,
     ///   - a default `dispatchViaSafariOverride` that echoes the caller's
     ///     coordinate back as the screenCoordinate and reports a stub
-    ///     windowId. Coordinate-bearing click tests that don't care
+    ///     windowMatchURL. Coordinate-bearing click tests that don't care
     ///     about window translation get viewport==screen by default.
     ///     Tests that need specific behavior override after construction.
     ///
@@ -215,19 +218,19 @@ final class ToolDispatcherTests: XCTestCase {
         )
         // Default override: echo the dispatcher's supplied `coordinate`
         // back as `screenCoordinate` (viewport-origin = screen-origin)
-        // and return a stub windowId. Drag tests get the `start` echo
-        // too. Tests that need different geometry overwrite this.
+        // and return a stub windowMatchURL. Drag tests get the `start`
+        // echo too. Tests that need different geometry overwrite this.
         dispatcher.dispatchViaSafariOverride = { _, params in
             guard case let .object(obj) = params else {
                 return .object([
                     "ok":               .bool(true),
                     "screenCoordinate": .array([.double(0), .double(0)]),
-                    "windowId":         .int(1)
+                    "windowMatchURL":   .string("https://stub.test/")
                 ])
             }
             var resp: [String: JSONValue] = [
-                "ok":       .bool(true),
-                "windowId": .int(1)
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://stub.test/")
             ]
             if let coord = obj["coordinate"] {
                 resp["screenCoordinate"] = coord
@@ -376,7 +379,7 @@ final class ToolDispatcherTests: XCTestCase {
             return .object([
                 "ok":               .bool(true),
                 "screenCoordinate": .array([.double(150), .double(280)]),
-                "windowId":         .int(2)
+                "windowMatchURL":   .string("https://example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -490,7 +493,7 @@ final class ToolDispatcherTests: XCTestCase {
                 "clicked":          .bool(true),
                 "coordinate":       .array([.int(120), .int(240)]),
                 "screenCoordinate": .array([.int(170), .int(320)]),
-                "windowId":         .int(7)
+                "windowMatchURL":   .string("https://ref.example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -606,7 +609,7 @@ final class ToolDispatcherTests: XCTestCase {
                 "ok":                  .bool(true),
                 "screenCoordinate":    .array([.double(60), .double(100)]),
                 "screenEndCoordinate": .array([.double(160), .double(300)]),
-                "windowId":            .int(3)
+                "windowMatchURL":      .string("https://drag.example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -620,24 +623,24 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.drags[0].end, CGPoint(x: 160, y: 300))
         XCTAssertEqual(bridge.drags[0].targetPid, Self.stubSafariPid)
         // Drag must have asked Safari to bring the target window front.
-        XCTAssertEqual(window.setFrontCalls, [3])
+        XCTAssertEqual(window.setFrontCalls, ["https://drag.example.test/"])
     }
 
     // MARK: - Multi-window correctness (tab-window affinity via AE reorder)
 
-    /// `type` / `key` invoke `setSafariWindowFront(windowId:)` so
+    /// `type` / `key` invoke `setSafariWindowFront(matchingTabURL:)` so
     /// Safari reorders its internal window stack to put the target
-    /// tab's window at index 1. Combined with `CGEvent.postToPid`,
-    /// this routes the keystrokes to the right window even when
-    /// Safari is in the background.
+    /// tab's window (matched by URL) at index 1. Combined with
+    /// `CGEvent.postToPid`, this routes the keystrokes to the right
+    /// window even when Safari is in the background.
     func testType_setsSafariWindowFrontForTargetTab() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object([
-                "ok":       .bool(true),
-                "windowId": .int(42)
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://type.example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -647,7 +650,7 @@ final class ToolDispatcherTests: XCTestCase {
         ]))
         XCTAssertEqual(bridge.typed.count, 1)
         XCTAssertEqual(bridge.typed[0].text, "hi")
-        XCTAssertEqual(window.setFrontCalls, [42],
+        XCTAssertEqual(window.setFrontCalls, ["https://type.example.test/"],
                        "type must reorder Safari's windows to put target tab's window at index 1")
     }
 
@@ -657,8 +660,8 @@ final class ToolDispatcherTests: XCTestCase {
         let dispatcher = try makeDispatcher(input: bridge, window: window)
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object([
-                "ok":       .bool(true),
-                "windowId": .int(99)
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://key.example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -667,12 +670,12 @@ final class ToolDispatcherTests: XCTestCase {
             "tabId":  .int(2)
         ]))
         XCTAssertEqual(bridge.keyPresses.count, 1)
-        XCTAssertEqual(window.setFrontCalls, [99])
+        XCTAssertEqual(window.setFrontCalls, ["https://key.example.test/"])
     }
 
     /// Click also brings the target window front so subsequent
     /// interactions land on the correct window. The `setSafariWindowFront`
-    /// call must arrive with the windowId JS resolved.
+    /// call must arrive with the URL JS resolved.
     func testClick_setsSafariWindowFrontForTargetTab() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
@@ -681,7 +684,7 @@ final class ToolDispatcherTests: XCTestCase {
             return .object([
                 "ok":               .bool(true),
                 "screenCoordinate": .array([.double(500), .double(600)]),
-                "windowId":         .int(11)
+                "windowMatchURL":   .string("https://click.example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -690,7 +693,7 @@ final class ToolDispatcherTests: XCTestCase {
             "tabId": .int(2)
         ]))
         XCTAssertEqual(bridge.clicks.count, 1)
-        XCTAssertEqual(window.setFrontCalls, [11])
+        XCTAssertEqual(window.setFrontCalls, ["https://click.example.test/"])
     }
 
     /// AE reorder failure (e.g. window closed between the JS hop and
@@ -701,13 +704,13 @@ final class ToolDispatcherTests: XCTestCase {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         window.setFrontError = .appleScriptFailed(
-            message: "Can't get window id 42", code: -1728
+            message: "URL of current tab failed", code: -1728
         )
         let dispatcher = try makeDispatcher(input: bridge, window: window)
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object([
-                "ok":       .bool(true),
-                "windowId": .int(42)
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://error.example.test/")
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -716,19 +719,19 @@ final class ToolDispatcherTests: XCTestCase {
             "tabId":  .int(2)
         ]))
         XCTAssertEqual(bridge.typed.count, 1, "type proceeds even when AE reorder fails")
-        XCTAssertEqual(window.setFrontCalls, [42])
+        XCTAssertEqual(window.setFrontCalls, ["https://error.example.test/"])
     }
 
-    /// No windowId in the resolve response → skip the reorder
+    /// No windowMatchURL in the resolve response → skip the reorder
     /// entirely. Equivalent to pre-fix behavior (events still reach
     /// Safari, just not per-tab-routed).
-    func testType_noWindowId_skipsReorder() async throws {
+    func testType_noWindowMatchURL_skipsReorder() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
         dispatcher.dispatchViaSafariOverride = { _, _ in
-            // No windowId field — resolve hop succeeded but JS
-            // couldn't determine the AppleScript window id.
+            // No windowMatchURL field — resolve hop succeeded but JS
+            // couldn't read the target tab's URL.
             return .object([
                 "ok": .bool(true)
             ])
@@ -740,7 +743,7 @@ final class ToolDispatcherTests: XCTestCase {
         ]))
         XCTAssertEqual(bridge.typed.count, 1)
         XCTAssertTrue(window.setFrontCalls.isEmpty,
-                      "no windowId → no setSafariWindowFront call")
+                      "no windowMatchURL → no setSafariWindowFront call")
     }
 
     /// Foreground guard: the dispatcher must NEVER bring Safari to the
