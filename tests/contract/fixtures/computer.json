@@ -114,7 +114,15 @@
           "coordinate": [
             10,
             20
-          ]
+          ],
+          "visible": true,
+          "defaults": {
+            "pointerdown": false,
+            "mousedown": false,
+            "pointerup": false,
+            "mouseup": false,
+            "click": false
+          }
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }
