@@ -8,43 +8,38 @@
  * |-------------------|-------------|-----|
  * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab` |
  * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s — **not alarm-safe, see note below** |
- * | `scroll`          | implemented (JS, primary) | `executeScript` injects `window.scrollBy` |
+ * | `scroll`          | implemented (JS, primary) | synthetic WheelEvent + `scrollBy` |
  * | `scroll_to`       | implemented (JS, primary) | ref-map → `scrollIntoView` |
- * | `hover`           | partial (JS, primary)     | synthetic `mouseover` (no native CSS hover) |
+ * | `hover`           | implemented (JS, primary) | full pointer/mouse enter+move sequence |
  * | `type`            | implemented (Swift `InputEventBridge`, primary) — JS `execCommand` impl below is a fallback |
  * | `key`             | implemented (Swift `InputEventBridge`, primary) — JS throws `NotSupportedError` if reached |
- * | `left_click` and friends | implemented (Swift `InputEventBridge` for `coordinate`; JS synthetic-event for `ref`) |
- * | `left_click_drag` | implemented (Swift `InputEventBridge` for both-coords; JS path narrowed — see below) |
+ * | `left_click` and friends | implemented (JS, primary) | synthetic DOM PointerEvent/MouseEvent sequence |
+ * | `left_click_drag` | implemented (JS, primary) | synthetic pointer/mouse down→move→up sequence |
  * | `zoom`            | NotSupported | OffscreenCanvas + cropping deferred to a future phase |
  * | `save_to_disk` flag | NotSupported on this layer | will return data URL only; persistence needs the host app |
  *
  * ## Routing
  *
- * In production, `app/ClaudeSafariConnector/ToolDispatcher.swift` intercepts
- * click / drag / type / key actions and serves them via `CGEventBridge`
- * (real OS-level HID events). The dispatcher makes a single
- * `_resolveOnly: true` hop back into this handler to:
- *   - activate the target tab in its window,
- *   - translate the viewport coordinate (either supplied or resolved
- *     from a `ref`) to a screen-space point using `window.screenX/Y`,
- *   - look up the AppleScript window id so Swift can ask Safari to
- *     reorder its window stack.
+ * Mouse interactions (click/drag/scroll/hover) are delivered entirely as
+ * synthetic DOM events injected into the target tab's page world. These
+ * events have `isTrusted: false` — sites that gate on `event.isTrusted`
+ * (anti-bot protections, native-menu triggers) may not respond to them.
  *
- * JS owns viewport→screen translation entirely because a sandboxed
- * macOS app cannot use Accessibility APIs to read another process's
- * window geometry — see `docs/ENTITLEMENTS.md`. The content script is
- * the only sandbox-compatible source of truth for `window.screenX/Y`.
+ * Keyboard (`type`, `key`) continues to route through the native Swift
+ * `InputEventBridge` (CGEvent.postToPid), which delivers real OS-level
+ * HID events with `isTrusted: true`. The Swift dispatcher makes a
+ * `_resolveOnly: true` hop back into this handler for type/key solely
+ * to look up the target tab's URL so Safari's window stack can be
+ * reordered to route keystrokes to the correct window — no coordinate
+ * translation needed.
  *
- * `left_click_drag` is intentionally narrowed in the JS path: only the
- * "both endpoints are pixel coordinates" case routes through the native
- * bridge; `ref`-based start/end raise `InvalidParamsError` here, with a
- * clear pointer to use coordinates until follow-up work covers it.
+ * Because mouse events now live entirely in JS, the `_resolveOnly` path
+ * is no longer used for click/drag/scroll/hover. It is preserved for
+ * type/key.
  *
  * The remaining `NotSupportedError`s carry a `requires` tag identifying
  * the missing capability (e.g. `native_bridge` for actions that need the
- * Swift host process) so the dispatcher's tooling can surface a coherent
- * message if a future code path does route through the .appex (e.g. a
- * non-macOS host).
+ * Swift host process).
  *
  * ## v1 limitation: `wait` and bg-page unloads
  *
@@ -55,6 +50,16 @@
  * workaround within the WebExtensions model for a multi-second synchronous
  * wait that must survive a page unload. Callers should avoid issuing `wait`
  * actions during periods when the bg page is likely to be idle.
+ *
+ * ## Hard-fail surface (synthetic DOM events cannot help)
+ *
+ * These actions cannot be accomplished with synthetic DOM events:
+ * - Native `<input type=file>` picker (use `file_upload` / `upload_image` tools)
+ * - WebAuthn / Passkey prompts (browser-gated, require real user gesture)
+ * - `beforeunload` confirmation dialogs
+ * - Autoplay / fullscreen / clipboard-paste user-activation gates
+ * - Native OS drag-and-drop targets (desktop file drop)
+ * - Gesture-gated OAuth `window.open` popups
  */
 
 import {
@@ -70,6 +75,10 @@ import {
     type InjectedClickArgs,
     type InjectedClickDefaults,
     type InjectedClickResult,
+    type InjectedCoordinateClickArgs,
+    type InjectedCoordinateClickResult,
+    type InjectedDragArgs,
+    type InjectedDragResult,
     type InjectedHoverArgs,
     type InjectedHoverResult,
     type InjectedScrollArgs,
@@ -79,6 +88,8 @@ import {
     type InjectedTypeArgs,
     type InjectedTypeResult,
     clickInjected,
+    coordinateClickInjected,
+    dragInjected,
     hoverInjected,
     scrollInjected,
     scrollToInjected,
@@ -163,6 +174,13 @@ interface ComputerParams {
     scrollAmount?:    number
     saveToDisk?:      boolean
     /**
+     * Optional modifier keys as a "+" separated string (e.g. "cmd+shift").
+     * Parsed from the `modifiers` parameter; forwarded to injected event
+     * helpers so synthetic events carry the correct `ctrlKey`/`shiftKey`/
+     * `altKey`/`metaKey` flags.
+     */
+    modifiers?:       string
+    /**
      * Internal sentinel set by the Swift `ToolDispatcher` when it needs the
      * click-family handler to resolve `ref` → element bounding-rect center
      * WITHOUT dispatching the synthetic mouse-event sequence. The dispatcher
@@ -195,7 +213,7 @@ function parseParams(raw: unknown): ComputerParams {
         action: action as ComputerAction,
         tabId,
     };
-    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly } = raw;
+    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly, modifiers } = raw;
     if(duration !== undefined) {
         if(typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
             throw new InvalidParamsError('computer: duration must be a non-negative number', { received: duration });
@@ -243,6 +261,12 @@ function parseParams(raw: unknown): ComputerParams {
             throw new InvalidParamsError('computer: save_to_disk must be a boolean', { received: saveToDisk });
         }
         out.saveToDisk = saveToDisk;
+    }
+    if(modifiers !== undefined) {
+        if(typeof modifiers !== 'string') {
+            throw new InvalidParamsError('computer: modifiers must be a string', { received: modifiers });
+        }
+        out.modifiers = modifiers;
     }
     if(resolveOnly !== undefined) {
         // Parsed for ANY action even though only click-family,
@@ -365,10 +389,11 @@ interface ComputerResult {
     /**
      * Present on `_resolveOnly` responses: the JS-computed screen-space
      * point Swift should dispatch the CGEvent at. Computed by adding
-     * the target tab's `window.screenX/Y` to the resolved viewport
-     * coordinate. JS owns this translation because a sandboxed macOS
-     * app cannot use Accessibility APIs to read another process's
-     * window geometry (see `docs/ENTITLEMENTS.md`).
+     * the viewport's screen origin (NOT simply `window.screenX/Y` — see
+     * {@link windowScreenOriginInjected} for the chrome-offset derivation)
+     * to the resolved viewport coordinate. JS owns this translation
+     * because a sandboxed macOS app cannot use Accessibility APIs to
+     * read another process's window geometry (see `docs/ENTITLEMENTS.md`).
      */
     screenCoordinate?:    readonly [number, number]
     /**
@@ -457,10 +482,10 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
             case 'right_click':
             case 'double_click':
             case 'triple_click': {
-                return doRefClick(parsed.action, parsed, deps, mcpUuid);
+                return doClick(parsed.action, parsed, deps, mcpUuid);
             }
             case 'left_click_drag': {
-                return doRefDrag(parsed);
+                return doDrag(parsed, deps);
             }
             case 'zoom': {
                 throw new NotSupportedError(
@@ -524,6 +549,9 @@ async function doScroll(
     if(params.coordinate !== undefined) {
         args.x = params.coordinate[0];
         args.y = params.coordinate[1];
+    }
+    if(params.modifiers !== undefined) {
+        args.modifiers = params.modifiers;
     }
     let frames: ExecuteScriptFrameResult<InjectedScrollResult>[];
     try {
@@ -623,6 +651,9 @@ async function doHover(
         args.x = params.coordinate[0];
         args.y = params.coordinate[1];
     }
+    if(params.modifiers !== undefined) {
+        args.modifiers = params.modifiers;
+    }
     let frames: ExecuteScriptFrameResult<InjectedHoverResult>[];
     try {
         frames = await callExecuteScript(deps, params.tabId, hoverInjected, [args]);
@@ -707,22 +738,67 @@ const CLICK_KIND_BY_ACTION: Readonly<Record<ClickAction, InjectedClickArgs['kind
 };
 
 /**
- * Click resolution path for `left_click` / `right_click` / `double_click` /
- * `triple_click`. The native Swift bridge already handles the
- * `coordinate`-only case; this handler runs when the dispatcher deferred
- * because the call carries a `ref` (or no positional info at all).
+ * Unified click handler for `left_click` / `right_click` / `double_click` /
+ * `triple_click`. Accepts either a `coordinate` (viewport CSS px) or a `ref`
+ * from a prior `read_page` / `find` call.
  *
- * Strategy: resolve the ref → CSS selector via the per-tab ref-map, then
- * inject {@link clickInjected} into the page world to dispatch the
- * appropriate synthetic `MouseEvent` and report back the bounding-rect
- * center so callers can echo it.
+ * Both paths dispatch a faithful synthetic DOM PointerEvent/MouseEvent
+ * sequence into the page world. Events have `isTrusted: false` — sites that
+ * gate on that flag (anti-bot, native-menu triggers) may not respond. For
+ * all other sites (React, Vue, standard DOM listeners) the sequence is
+ * indistinguishable from a real click at the browser-DOM level.
+ *
+ * Coordinate path: injects {@link coordinateClickInjected} which does
+ * hit-testing via `elementFromPoint` and dispatches on the resolved element.
+ * Ref path: resolves selector via the per-tab ref-map, then injects
+ * {@link clickInjected} which scrolls the element into view and dispatches
+ * on it.
  */
-async function doRefClick(
+async function doClick(
     action: ClickAction,
     params: ComputerParams,
     deps: ComputerHandlerDeps,
     mcpUuid: string
 ): Promise<ComputerResult> {
+    const kind = CLICK_KIND_BY_ACTION[action];
+
+    // Coordinate-based click: hit-test via elementFromPoint, dispatch on result.
+    if(params.coordinate !== undefined) {
+        const args: InjectedCoordinateClickArgs = {
+            kind,
+            x: params.coordinate[0],
+            y: params.coordinate[1],
+            modifiers: params.modifiers,
+        };
+        let frames: ExecuteScriptFrameResult<InjectedCoordinateClickResult>[];
+        try {
+            frames = await callExecuteScript(deps, params.tabId, coordinateClickInjected, [args]);
+        } catch (err) {
+            if(err instanceof Error && /no tab with id/i.test(err.message)) {
+                throw new TabNotFoundError(
+                    `computer.${action}: tab ${params.tabId.toString()} not found`,
+                    { tabId: params.tabId }
+                );
+            }
+            throw err;
+        }
+        const result = unwrapFrame(frames, action, params.tabId);
+        const out: ComputerResult = {
+            action,
+            tabId:      params.tabId,
+            clicked:    result.clicked,
+            coordinate: [args.x, args.y],
+        };
+        if(result.visible !== undefined) {
+            out.visible = result.visible;
+        }
+        if(result.defaults !== undefined) {
+            out.defaults = result.defaults;
+        }
+        return out;
+    }
+
+    // Ref-based click: resolve selector, scroll into view, dispatch.
     if(typeof params.ref !== 'string') {
         throw new InvalidParamsError(
             `computer.${action}: ref or coordinate is required`,
@@ -737,8 +813,9 @@ async function doRefClick(
         );
     }
     const args: InjectedClickArgs = {
-        kind:     CLICK_KIND_BY_ACTION[action],
+        kind,
         selector: entry.selector,
+        modifiers: params.modifiers,
     };
     let frames: ExecuteScriptFrameResult<InjectedClickResult>[];
     try {
@@ -799,12 +876,15 @@ async function doRefClick(
  *      coordinate.
  *   3. If a `coordinate` was supplied by Swift: uses it verbatim as
  *      the viewport coordinate.
- *   4. Translates viewport→screen via `screenX/Y + viewport`.
- *      `window.screenX` is documented (MDN) as the screen-space
- *      position of the viewport's top-left, so no chrome-offset
- *      math is required. If empirical smoke testing shows otherwise
- *      on Safari, see `docs/MANUAL_SMOKE.md` "computer tool" for the
- *      verification step.
+ *   4. Translates viewport→screen via `viewportOrigin + viewportCoord`.
+ *      The viewport screen origin is NOT simply `window.screenX/Y`
+ *      (which is the outer window's top-left, including native chrome).
+ *      The correct formula is `screenX + (outerWidth - innerWidth)` /
+ *      `screenY + (outerHeight - innerHeight)`. JS computes this inside
+ *      the injected functions so Swift receives a ready-to-use screen
+ *      point. See `windowScreenOriginInjected` and
+ *      `refCoordinateInjected` for the derivation and empirical
+ *      verification.
  *   5. Looks up the AppleScript window id via `chrome.windows.get`
  *      so Swift can ask Safari (via Apple Events) to reorder its
  *      window stack so the target tab's window is at index 1.
@@ -971,12 +1051,32 @@ interface RefCoordinateResult {
     visible?: boolean
     reason?:  string
     /**
-     * `window.screenX` / `window.screenY` captured from the page world
-     * (omitted only when the page is cross-origin-locked-down enough to
-     * hide them — which the resolve hop treats as a fatal failure since
-     * there's no sandbox-compatible fallback for the translation).
+     * The screen-space X origin of the viewport's **top-left corner**
+     * (not the outer window's top-left corner). Computed in the page
+     * world as `window.screenX + (window.outerWidth - window.innerWidth)`.
+     * On Safari with no left/right chrome (which is always the case on
+     * macOS Safari — all chrome is at the top), this equals
+     * `window.screenX` exactly. Kept general so right-sidebar or detached
+     * toolbar layouts continue to work without code changes.
+     *
+     * Omitted only when the page is cross-origin-locked-down enough to
+     * hide the window geometry properties — the resolve hop treats that
+     * as a fatal failure since there's no sandbox-compatible fallback.
      */
     screenX?: number
+    /**
+     * The screen-space Y origin of the viewport's **top-left corner**
+     * (not the outer window's top-left corner). Computed in the page
+     * world as `window.screenY + (window.outerHeight - window.innerHeight)`.
+     * This accounts for all browser chrome at the top of the window
+     * (tab bar, address bar, bookmarks bar, etc.) so that adding
+     * `clientY` to this value yields the true screen Y of the pointer.
+     *
+     * Empirical verification (single maximised Safari 26 window):
+     *   window.screenY=39, outerHeight=1290, innerHeight=1238 → screenY=91
+     *   A real human click at clientY=613 recorded event.screenY=704
+     *   704 = 91 + 613 ✓
+     */
     screenY?: number
 }
 
@@ -1044,38 +1144,78 @@ async function injectWindowScreenOrigin(
 }
 
 /**
- * Inject-into-page-world: report `window.screenX/Y` for the target
- * tab's window. No element resolution. The shared
- * {@link RefCoordinateResult} shape carries `found: true` as a no-op
- * sentinel (the type wasn't worth splitting for one field).
+ * Inject-into-page-world: report the **viewport's** screen-space
+ * top-left origin for the target tab's window. No element resolution.
+ * The shared {@link RefCoordinateResult} shape carries `found: true`
+ * as a no-op sentinel (the type wasn't worth splitting for one field).
  *
- * `window.screenX` is documented as the screen-coordinate position of
- * the viewport's top-left (top-level windows; iframes report
- * differently). On Safari with a vertical tab sidebar the sidebar
- * sits OUTSIDE the viewport, so `screenX` already accounts for the
- * sidebar width — no extra chrome offset needed.
+ * ### Why not just `window.screenX/Y`?
  *
- * If the page-world is cross-origin-locked down enough to hide
- * `screenX/Y`, we omit them; Swift propagates a `permission_denied`-
- * style failure rather than guessing.
+ * `window.screenX/Y` is the screen-space position of the **outer
+ * window's** top-left corner (the title bar / native chrome). Adding
+ * a viewport `clientY` to `window.screenY` therefore falls short by
+ * exactly `outerHeight − innerHeight` (the browser chrome height —
+ * tab bar, address bar, bookmarks bar, etc.).
+ *
+ * The correct viewport Y origin is:
+ *   `window.screenY + (window.outerHeight − window.innerHeight)`
+ *
+ * Empirical (maximised Safari 26):
+ *   screenY=39, outerHeight=1290, innerHeight=1238 → viewportOriginY=91
+ *   real event.screenY for clientY=613: 704 = 91 + 613 ✓
+ *
+ * X is analogous (`screenX + outerWidth − innerWidth`); on macOS
+ * Safari there is no left/right browser chrome so the X inset is 0,
+ * but we compute it correctly for completeness.
+ *
+ * No dpr scaling: `screenX/Y`, `outerWidth/Height`, and
+ * `innerWidth/Height` are all in CSS px / logical points. `CGEvent`
+ * consumes logical points. Do NOT multiply by `devicePixelRatio`.
+ *
+ * If the page-world is cross-origin-locked down enough to hide the
+ * window geometry properties, we omit them; Swift propagates a
+ * `permission_denied`-style failure rather than guessing.
  */
 function windowScreenOriginInjected(): RefCoordinateResult {
     const w = globalThis.window;
-    if(typeof w.screenX !== 'number' || typeof w.screenY !== 'number') {
+    if(
+        typeof w.screenX !== 'number'
+        || typeof w.screenY !== 'number'
+        || typeof w.outerWidth !== 'number'
+        || typeof w.outerHeight !== 'number'
+        || typeof w.innerWidth !== 'number'
+        || typeof w.innerHeight !== 'number'
+    ) {
         return { found: true };
     }
+    // Viewport origin in screen space = outer-window origin + chrome insets.
+    // All Safari chrome sits at the top, so the X inset is 0 in practice,
+    // but we compute both correctly for generality.
     return {
         found:   true,
-        screenX: w.screenX,
-        screenY: w.screenY,
+        screenX: w.screenX + (w.outerWidth - w.innerWidth),
+        screenY: w.screenY + (w.outerHeight - w.innerHeight),
     };
 }
 
 /**
  * Inject-into-page-world: resolve `selector` to its first match, scroll
  * it into view, return its bounding-rect center in viewport CSS pixels
- * PLUS `window.screenX/Y` so the dispatcher can translate to screen
- * coordinates in a single hop.
+ * PLUS the **viewport's** screen-space top-left origin so the dispatcher
+ * can translate to screen coordinates in a single hop.
+ *
+ * ### Viewport origin computation
+ *
+ * `window.screenX/Y` is the outer-window (title bar) origin, not the
+ * viewport origin. Browser chrome (tab bar, address bar, etc.) sits
+ * between the outer-window top and the viewport top. The correct
+ * viewport screen origin is:
+ *   screenX = window.screenX + (window.outerWidth  − window.innerWidth)
+ *   screenY = window.screenY + (window.outerHeight − window.innerHeight)
+ *
+ * Adding viewport `clientX/Y` to these values yields the true screen
+ * coordinate. No `devicePixelRatio` scaling: all these properties and
+ * `CGEvent` operate in logical CSS px / points.
  */
 function refCoordinateInjected(args: { selector: string }): RefCoordinateResult {
     // Geometry computation is inlined because `executeScript` serializes
@@ -1084,9 +1224,20 @@ function refCoordinateInjected(args: { selector: string }): RefCoordinateResult 
     const w = globalThis.window;
     let screenX: number | undefined;
     let screenY: number | undefined;
-    if(typeof w.screenX === 'number' && typeof w.screenY === 'number') {
-        screenX = w.screenX;
-        screenY = w.screenY;
+    if(
+        typeof w.screenX === 'number'
+        && typeof w.screenY === 'number'
+        && typeof w.outerWidth === 'number'
+        && typeof w.outerHeight === 'number'
+        && typeof w.innerWidth === 'number'
+        && typeof w.innerHeight === 'number'
+    ) {
+        // Viewport origin in screen space = outer-window origin + chrome insets.
+        // All Safari chrome sits at the top (no left/right chrome on macOS
+        // Safari), so the X inset is typically 0 — but computed correctly
+        // for generality.
+        screenX = w.screenX + (w.outerWidth - w.innerWidth);
+        screenY = w.screenY + (w.outerHeight - w.innerHeight);
     }
     const el = globalThis.document.querySelector(args.selector);
     if(el === null) {
@@ -1101,18 +1252,50 @@ function refCoordinateInjected(args: { selector: string }): RefCoordinateResult 
 }
 
 /**
- * `left_click_drag` JS-path handler. The native Swift bridge serves the
- * "both endpoints are pixel coordinates" case directly. This JS path is
- * only reached when at least one endpoint is missing / `ref`-based — and
- * for v1 that's an explicit error: drag with a ref endpoint requires
- * resolving two element rects in the page world plus pointerdown /
- * pointermove / pointerup synthesis, which is out of scope here.
+ * `left_click_drag` handler. Dispatches a synthetic pointer/mouse drag
+ * sequence entirely in the page world:
+ *   pointerdown + mousedown at start → pointermove + mousemove steps →
+ *   pointerup + mouseup at end.
+ *
+ * Accepts `start_coordinate` + `coordinate` (both required as pixel tuples).
+ * Ref-based drag endpoints are not supported — use coordinates from a prior
+ * `screenshot` + `read_page` call.
  */
-function doRefDrag(_params: ComputerParams): Promise<ComputerResult> {
-    return Promise.reject(new InvalidParamsError(
-        'computer.left_click_drag: ref-based drag start/end is not yet supported '
-        + 'in the JS path; pass both `start_coordinate` and `coordinate` as pixel '
-        + 'tuples so the native bridge can synthesize the drag.',
-        { tool: 'computer', action: 'left_click_drag', requires: 'native_bridge' }
-    ));
+async function doDrag(
+    params: ComputerParams,
+    deps: ComputerHandlerDeps
+): Promise<ComputerResult> {
+    if(params.startCoordinate === undefined || params.coordinate === undefined) {
+        throw new InvalidParamsError(
+            'computer.left_click_drag: both start_coordinate and coordinate are required '
+            + '(ref-based drag endpoints are not supported; supply pixel coordinates).',
+            { tool: 'computer', action: 'left_click_drag' }
+        );
+    }
+    const args: InjectedDragArgs = {
+        startX:    params.startCoordinate[0],
+        startY:    params.startCoordinate[1],
+        endX:      params.coordinate[0],
+        endY:      params.coordinate[1],
+        modifiers: params.modifiers,
+    };
+    let frames: ExecuteScriptFrameResult<InjectedDragResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, dragInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer.left_click_drag: tab ${params.tabId.toString()} not found`,
+                { tabId: params.tabId }
+            );
+        }
+        throw err;
+    }
+    const result = unwrapFrame(frames, 'left_click_drag', params.tabId);
+    return {
+        action:     'left_click_drag',
+        tabId:      params.tabId,
+        clicked:    result.dragged,
+        coordinate: [args.endX, args.endY],
+    };
 }

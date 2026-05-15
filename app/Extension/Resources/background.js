@@ -16194,6 +16194,50 @@
         break;
       }
     }
+    let ctrlKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let metaKey = false;
+    if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
+      for (const tok of args.modifiers.toLowerCase().split("+")) {
+        if (tok === "ctrl" || tok === "control") {
+          ctrlKey = true;
+        } else if (tok === "shift") {
+          shiftKey = true;
+        } else if (tok === "alt" || tok === "option" || tok === "opt") {
+          altKey = true;
+        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
+          metaKey = true;
+        }
+      }
+    }
+    const cx = typeof args.x === "number" ? args.x : win.innerWidth / 2;
+    const cy = typeof args.y === "number" ? args.y : win.innerHeight / 2;
+    let wheelTarget = null;
+    if (typeof args.x === "number" && typeof args.y === "number") {
+      wheelTarget = globalThis.document.elementFromPoint(args.x, args.y);
+    }
+    const wheelEl = wheelTarget ?? globalThis.document.documentElement;
+    const WheelEventCtor = typeof globalThis.WheelEvent === "function" ? globalThis.WheelEvent : undefined;
+    if (WheelEventCtor !== undefined) {
+      wheelEl.dispatchEvent(new WheelEventCtor("wheel", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: globalThis,
+        clientX: cx,
+        clientY: cy,
+        screenX: cx + globalThis.screenX,
+        screenY: cy + globalThis.screenY,
+        deltaX: dx,
+        deltaY: dy,
+        deltaMode: 0,
+        ctrlKey,
+        shiftKey,
+        altKey,
+        metaKey
+      }));
+    }
     if (typeof args.x === "number" && typeof args.y === "number") {
       const target = globalThis.document.elementFromPoint(args.x, args.y);
       let el = target;
@@ -16223,18 +16267,72 @@
   }
   function hoverInjected(args) {
     let el = null;
+    let cx = 0;
+    let cy = 0;
     if (typeof args.selector === "string") {
       el = globalThis.document.querySelector(args.selector);
+      if (el !== null) {
+        el.scrollIntoView({ behavior: "auto", block: "center", inline: "center" });
+        const rect = el.getBoundingClientRect();
+        cx = Math.round(rect.left + rect.width / 2);
+        cy = Math.round(rect.top + rect.height / 2);
+      }
     } else if (typeof args.x === "number" && typeof args.y === "number") {
-      el = globalThis.document.elementFromPoint(args.x, args.y);
+      cx = args.x;
+      cy = args.y;
+      el = globalThis.document.elementFromPoint(cx, cy);
     }
     if (el === null) {
       return { hovered: false, reason: "element-not-found" };
     }
-    const opts = { bubbles: true, cancelable: true };
-    el.dispatchEvent(new MouseEvent("mouseover", opts));
-    el.dispatchEvent(new MouseEvent("mouseenter", opts));
-    el.dispatchEvent(new MouseEvent("mousemove", opts));
+    let ctrlKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let metaKey = false;
+    if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
+      for (const tok of args.modifiers.toLowerCase().split("+")) {
+        if (tok === "ctrl" || tok === "control") {
+          ctrlKey = true;
+        } else if (tok === "shift") {
+          shiftKey = true;
+        } else if (tok === "alt" || tok === "option" || tok === "opt") {
+          altKey = true;
+        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
+          metaKey = true;
+        }
+      }
+    }
+    const baseInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: globalThis,
+      clientX: cx,
+      clientY: cy,
+      screenX: cx + globalThis.screenX,
+      screenY: cy + globalThis.screenY,
+      button: 0,
+      buttons: 0,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey
+    };
+    const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
+    const pointerInit = {
+      ...baseInit,
+      pointerId: 1,
+      pointerType: "mouse",
+      isPrimary: true
+    };
+    if (PointerEventCtor !== undefined) {
+      el.dispatchEvent(new PointerEventCtor("pointerover", pointerInit));
+      el.dispatchEvent(new PointerEventCtor("pointerenter", { ...pointerInit, bubbles: false }));
+      el.dispatchEvent(new PointerEventCtor("pointermove", pointerInit));
+    }
+    el.dispatchEvent(new MouseEvent("mouseover", baseInit));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...baseInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mousemove", baseInit));
     return { hovered: true };
   }
   function clickInjected(args) {
@@ -16247,6 +16345,23 @@
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
     const visible = rect.width > 0 || rect.height > 0;
+    let ctrlKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let metaKey = false;
+    if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
+      for (const tok of args.modifiers.toLowerCase().split("+")) {
+        if (tok === "ctrl" || tok === "control") {
+          ctrlKey = true;
+        } else if (tok === "shift") {
+          shiftKey = true;
+        } else if (tok === "alt" || tok === "option" || tok === "opt") {
+          altKey = true;
+        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
+          metaKey = true;
+        }
+      }
+    }
     const button = args.kind === "right" ? 2 : 0;
     const buttons = button === 0 ? 1 : 4;
     const baseInit = {
@@ -16256,11 +16371,29 @@
       view: globalThis,
       clientX: x,
       clientY: y,
+      screenX: x + globalThis.screenX,
+      screenY: y + globalThis.screenY,
       button,
-      buttons
+      buttons,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey
     };
     const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
     const defaults = {};
+    const tryFocus = () => {
+      let focusEl = el;
+      while (focusEl !== null) {
+        if (typeof focusEl.focus === "function") {
+          try {
+            focusEl.focus();
+          } catch {}
+          break;
+        }
+        focusEl = focusEl.parentElement;
+      }
+    };
     const dispatchDownUp = (detail) => {
       const initWithDetail = { ...baseInit, detail };
       if (PointerEventCtor !== undefined) {
@@ -16274,6 +16407,7 @@
       }
       const mdOk = el.dispatchEvent(new MouseEvent("mousedown", initWithDetail));
       defaults.mousedown = !mdOk;
+      tryFocus();
       if (PointerEventCtor !== undefined) {
         const puOk = el.dispatchEvent(new PointerEventCtor("pointerup", {
           ...initWithDetail,
@@ -16295,6 +16429,30 @@
         defaults.contextmenu = !ok;
       }
     };
+    if (PointerEventCtor !== undefined) {
+      el.dispatchEvent(new PointerEventCtor("pointerover", {
+        ...baseInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+      el.dispatchEvent(new PointerEventCtor("pointerenter", {
+        ...baseInit,
+        bubbles: false,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+      el.dispatchEvent(new PointerEventCtor("pointermove", {
+        ...baseInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+    }
+    el.dispatchEvent(new MouseEvent("mouseover", baseInit));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...baseInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mousemove", baseInit));
     switch (args.kind) {
       case "left": {
         dispatchClickCycle("click", 1);
@@ -16321,6 +16479,224 @@
       }
     }
     return { clicked: true, coordinate: [x, y], visible, defaults };
+  }
+  function coordinateClickInjected(args) {
+    const { x, y } = args;
+    const target = globalThis.document.elementFromPoint(x, y);
+    const el = target ?? globalThis.document.documentElement;
+    let ctrlKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let metaKey = false;
+    if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
+      for (const tok of args.modifiers.toLowerCase().split("+")) {
+        if (tok === "ctrl" || tok === "control") {
+          ctrlKey = true;
+        } else if (tok === "shift") {
+          shiftKey = true;
+        } else if (tok === "alt" || tok === "option" || tok === "opt") {
+          altKey = true;
+        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
+          metaKey = true;
+        }
+      }
+    }
+    const button = args.kind === "right" ? 2 : 0;
+    const buttons = button === 0 ? 1 : 4;
+    const baseInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: globalThis,
+      clientX: x,
+      clientY: y,
+      screenX: x + globalThis.screenX,
+      screenY: y + globalThis.screenY,
+      button,
+      buttons,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey
+    };
+    const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
+    const defaults = {};
+    const tryFocus = () => {
+      let focusEl = el;
+      while (focusEl !== null) {
+        if (typeof focusEl.focus === "function") {
+          try {
+            focusEl.focus();
+          } catch {}
+          break;
+        }
+        focusEl = focusEl.parentElement;
+      }
+    };
+    const dispatchDownUp = (detail) => {
+      const initWithDetail = { ...baseInit, detail };
+      if (PointerEventCtor !== undefined) {
+        const ok = el.dispatchEvent(new PointerEventCtor("pointerdown", {
+          ...initWithDetail,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true
+        }));
+        defaults.pointerdown = !ok;
+      }
+      const mdOk = el.dispatchEvent(new MouseEvent("mousedown", initWithDetail));
+      defaults.mousedown = !mdOk;
+      tryFocus();
+      if (PointerEventCtor !== undefined) {
+        const puOk = el.dispatchEvent(new PointerEventCtor("pointerup", {
+          ...initWithDetail,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true
+        }));
+        defaults.pointerup = !puOk;
+      }
+      const muOk = el.dispatchEvent(new MouseEvent("mouseup", initWithDetail));
+      defaults.mouseup = !muOk;
+    };
+    const dispatchClickCycle = (clickType, detail) => {
+      dispatchDownUp(detail);
+      const ok = el.dispatchEvent(new MouseEvent(clickType, { ...baseInit, detail }));
+      if (clickType === "click") {
+        defaults.click = !ok;
+      } else {
+        defaults.contextmenu = !ok;
+      }
+    };
+    const rect = el.getBoundingClientRect();
+    const visible = rect.width > 0 && rect.height > 0;
+    if (PointerEventCtor !== undefined) {
+      el.dispatchEvent(new PointerEventCtor("pointerover", {
+        ...baseInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+      el.dispatchEvent(new PointerEventCtor("pointerenter", {
+        ...baseInit,
+        bubbles: false,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+      el.dispatchEvent(new PointerEventCtor("pointermove", {
+        ...baseInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+    }
+    el.dispatchEvent(new MouseEvent("mouseover", baseInit));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...baseInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mousemove", baseInit));
+    switch (args.kind) {
+      case "left": {
+        dispatchClickCycle("click", 1);
+        break;
+      }
+      case "right": {
+        dispatchClickCycle("contextmenu", 1);
+        break;
+      }
+      case "double": {
+        dispatchClickCycle("click", 1);
+        dispatchClickCycle("click", 2);
+        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...baseInit, detail: 2 }));
+        defaults.dblclick = !dcOk;
+        break;
+      }
+      case "triple": {
+        dispatchClickCycle("click", 1);
+        dispatchClickCycle("click", 2);
+        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...baseInit, detail: 2 }));
+        defaults.dblclick = !dcOk;
+        dispatchClickCycle("click", 3);
+        break;
+      }
+    }
+    return { clicked: true, visible, defaults };
+  }
+  function dragInjected(args) {
+    let ctrlKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let metaKey = false;
+    if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
+      for (const tok of args.modifiers.toLowerCase().split("+")) {
+        if (tok === "ctrl" || tok === "control") {
+          ctrlKey = true;
+        } else if (tok === "shift") {
+          shiftKey = true;
+        } else if (tok === "alt" || tok === "option" || tok === "opt") {
+          altKey = true;
+        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
+          metaKey = true;
+        }
+      }
+    }
+    const startTarget = globalThis.document.elementFromPoint(args.startX, args.startY);
+    const startEl = startTarget ?? globalThis.document.documentElement;
+    const endTarget = globalThis.document.elementFromPoint(args.endX, args.endY);
+    const endEl = endTarget ?? globalThis.document.documentElement;
+    const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
+    const makeInit = (cx, cy, btns) => ({
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: globalThis,
+      clientX: cx,
+      clientY: cy,
+      screenX: cx + globalThis.screenX,
+      screenY: cy + globalThis.screenY,
+      button: 0,
+      buttons: btns,
+      ctrlKey,
+      shiftKey,
+      altKey,
+      metaKey
+    });
+    const downInit = makeInit(args.startX, args.startY, 1);
+    if (PointerEventCtor !== undefined) {
+      startEl.dispatchEvent(new PointerEventCtor("pointerdown", {
+        ...downInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+    }
+    startEl.dispatchEvent(new MouseEvent("mousedown", downInit));
+    const STEPS = 4;
+    for (let i = 1;i <= STEPS; i++) {
+      const t = i / STEPS;
+      const mx = args.startX + (args.endX - args.startX) * t;
+      const my = args.startY + (args.endY - args.startY) * t;
+      const moveInit = makeInit(mx, my, 1);
+      if (PointerEventCtor !== undefined) {
+        startEl.dispatchEvent(new PointerEventCtor("pointermove", {
+          ...moveInit,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true
+        }));
+      }
+      startEl.dispatchEvent(new MouseEvent("mousemove", moveInit));
+    }
+    const upInit = makeInit(args.endX, args.endY, 0);
+    if (PointerEventCtor !== undefined) {
+      endEl.dispatchEvent(new PointerEventCtor("pointerup", {
+        ...upInit,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true
+      }));
+    }
+    endEl.dispatchEvent(new MouseEvent("mouseup", { ...upInit, button: 0 }));
+    return { dragged: true };
   }
   function typeInjected(args) {
     const active = globalThis.document.activeElement;
@@ -16410,7 +16786,7 @@
       action,
       tabId
     };
-    const { duration: duration3, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly } = raw;
+    const { duration: duration3, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly, modifiers } = raw;
     if (duration3 !== undefined) {
       if (typeof duration3 !== "number" || !Number.isFinite(duration3) || duration3 < 0) {
         throw new InvalidParamsError("computer: duration must be a non-negative number", { received: duration3 });
@@ -16453,6 +16829,12 @@
         throw new InvalidParamsError("computer: save_to_disk must be a boolean", { received: saveToDisk });
       }
       out.saveToDisk = saveToDisk;
+    }
+    if (modifiers !== undefined) {
+      if (typeof modifiers !== "string") {
+        throw new InvalidParamsError("computer: modifiers must be a string", { received: modifiers });
+      }
+      out.modifiers = modifiers;
     }
     if (resolveOnly !== undefined) {
       if (typeof resolveOnly !== "boolean") {
@@ -16538,10 +16920,10 @@
         case "right_click":
         case "double_click":
         case "triple_click": {
-          return doRefClick(parsed.action, parsed, deps, mcpUuid);
+          return doClick(parsed.action, parsed, deps, mcpUuid);
         }
         case "left_click_drag": {
-          return doRefDrag(parsed);
+          return doDrag(parsed, deps);
         }
         case "zoom": {
           throw new NotSupportedError("computer.zoom: viewport-region capture (capture + canvas crop) is " + "deferred to a follow-up phase.", { tool: "computer", action: "zoom" });
@@ -16587,6 +16969,9 @@
     if (params.coordinate !== undefined) {
       args.x = params.coordinate[0];
       args.y = params.coordinate[1];
+    }
+    if (params.modifiers !== undefined) {
+      args.modifiers = params.modifiers;
     }
     let frames;
     try {
@@ -16653,6 +17038,9 @@
       args.x = params.coordinate[0];
       args.y = params.coordinate[1];
     }
+    if (params.modifiers !== undefined) {
+      args.modifiers = params.modifiers;
+    }
     let frames;
     try {
       frames = await callExecuteScript(deps, params.tabId, hoverInjected, [args]);
@@ -16710,7 +17098,39 @@
     double_click: "double",
     triple_click: "triple"
   };
-  async function doRefClick(action, params, deps, mcpUuid) {
+  async function doClick(action, params, deps, mcpUuid) {
+    const kind = CLICK_KIND_BY_ACTION[action];
+    if (params.coordinate !== undefined) {
+      const args2 = {
+        kind,
+        x: params.coordinate[0],
+        y: params.coordinate[1],
+        modifiers: params.modifiers
+      };
+      let frames2;
+      try {
+        frames2 = await callExecuteScript(deps, params.tabId, coordinateClickInjected, [args2]);
+      } catch (err) {
+        if (err instanceof Error && /no tab with id/i.test(err.message)) {
+          throw new TabNotFoundError(`computer.${action}: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+        }
+        throw err;
+      }
+      const result2 = unwrapFrame(frames2, action, params.tabId);
+      const out2 = {
+        action,
+        tabId: params.tabId,
+        clicked: result2.clicked,
+        coordinate: [args2.x, args2.y]
+      };
+      if (result2.visible !== undefined) {
+        out2.visible = result2.visible;
+      }
+      if (result2.defaults !== undefined) {
+        out2.defaults = result2.defaults;
+      }
+      return out2;
+    }
     if (typeof params.ref !== "string") {
       throw new InvalidParamsError(`computer.${action}: ref or coordinate is required`, { tool: "computer", action });
     }
@@ -16719,8 +17139,9 @@
       throw new InvalidRefError(`computer.${action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`, { ref: params.ref, tabId: params.tabId });
     }
     const args = {
-      kind: CLICK_KIND_BY_ACTION[action],
-      selector: entry.selector
+      kind,
+      selector: entry.selector,
+      modifiers: params.modifiers
     };
     let frames;
     try {
@@ -16868,22 +17289,22 @@
   }
   function windowScreenOriginInjected() {
     const w = globalThis.window;
-    if (typeof w.screenX !== "number" || typeof w.screenY !== "number") {
+    if (typeof w.screenX !== "number" || typeof w.screenY !== "number" || typeof w.outerWidth !== "number" || typeof w.outerHeight !== "number" || typeof w.innerWidth !== "number" || typeof w.innerHeight !== "number") {
       return { found: true };
     }
     return {
       found: true,
-      screenX: w.screenX,
-      screenY: w.screenY
+      screenX: w.screenX + (w.outerWidth - w.innerWidth),
+      screenY: w.screenY + (w.outerHeight - w.innerHeight)
     };
   }
   function refCoordinateInjected(args) {
     const w = globalThis.window;
     let screenX;
     let screenY;
-    if (typeof w.screenX === "number" && typeof w.screenY === "number") {
-      screenX = w.screenX;
-      screenY = w.screenY;
+    if (typeof w.screenX === "number" && typeof w.screenY === "number" && typeof w.outerWidth === "number" && typeof w.outerHeight === "number" && typeof w.innerWidth === "number" && typeof w.innerHeight === "number") {
+      screenX = w.screenX + (w.outerWidth - w.innerWidth);
+      screenY = w.screenY + (w.outerHeight - w.innerHeight);
     }
     const el = globalThis.document.querySelector(args.selector);
     if (el === null) {
@@ -16896,8 +17317,33 @@
     const y = Math.round(rect.top + rect.height / 2);
     return { found: true, x, y, visible, screenX, screenY };
   }
-  function doRefDrag(_params) {
-    return Promise.reject(new InvalidParamsError("computer.left_click_drag: ref-based drag start/end is not yet supported " + "in the JS path; pass both `start_coordinate` and `coordinate` as pixel " + "tuples so the native bridge can synthesize the drag.", { tool: "computer", action: "left_click_drag", requires: "native_bridge" }));
+  async function doDrag(params, deps) {
+    if (params.startCoordinate === undefined || params.coordinate === undefined) {
+      throw new InvalidParamsError("computer.left_click_drag: both start_coordinate and coordinate are required " + "(ref-based drag endpoints are not supported; supply pixel coordinates).", { tool: "computer", action: "left_click_drag" });
+    }
+    const args = {
+      startX: params.startCoordinate[0],
+      startY: params.startCoordinate[1],
+      endX: params.coordinate[0],
+      endY: params.coordinate[1],
+      modifiers: params.modifiers
+    };
+    let frames;
+    try {
+      frames = await callExecuteScript(deps, params.tabId, dragInjected, [args]);
+    } catch (err) {
+      if (err instanceof Error && /no tab with id/i.test(err.message)) {
+        throw new TabNotFoundError(`computer.left_click_drag: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
+      }
+      throw err;
+    }
+    const result = unwrapFrame(frames, "left_click_drag", params.tabId);
+    return {
+      action: "left_click_drag",
+      tabId: params.tabId,
+      clicked: result.dragged,
+      coordinate: [args.endX, args.endY]
+    };
   }
   // src/extension/capture/gif-creator.ts
   var CAPTURE_INTERVAL_MS = 200;
