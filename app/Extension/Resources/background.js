@@ -16200,19 +16200,37 @@
     let metaKey = false;
     if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
       for (const tok of args.modifiers.toLowerCase().split("+")) {
-        if (tok === "ctrl" || tok === "control") {
-          ctrlKey = true;
-        } else if (tok === "shift") {
-          shiftKey = true;
-        } else if (tok === "alt" || tok === "option" || tok === "opt") {
-          altKey = true;
-        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
-          metaKey = true;
+        switch (tok) {
+          case "ctrl":
+          case "control": {
+            ctrlKey = true;
+            break;
+          }
+          case "shift": {
+            shiftKey = true;
+            break;
+          }
+          case "alt":
+          case "option":
+          case "opt": {
+            altKey = true;
+            break;
+          }
+          case "cmd":
+          case "meta":
+          case "command":
+          case "win":
+          case "windows": {
+            metaKey = true;
+            break;
+          }
         }
       }
     }
     const cx = typeof args.x === "number" ? args.x : win.innerWidth / 2;
     const cy = typeof args.y === "number" ? args.y : win.innerHeight / 2;
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
     let wheelTarget = null;
     if (typeof args.x === "number" && typeof args.y === "number") {
       wheelTarget = globalThis.document.elementFromPoint(args.x, args.y);
@@ -16227,8 +16245,8 @@
         view: globalThis,
         clientX: cx,
         clientY: cy,
-        screenX: cx + globalThis.screenX,
-        screenY: cy + globalThis.screenY,
+        screenX: cx + viewportOriginX,
+        screenY: cy + viewportOriginY,
         deltaX: dx,
         deltaY: dy,
         deltaMode: 0,
@@ -16291,17 +16309,35 @@
     let metaKey = false;
     if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
       for (const tok of args.modifiers.toLowerCase().split("+")) {
-        if (tok === "ctrl" || tok === "control") {
-          ctrlKey = true;
-        } else if (tok === "shift") {
-          shiftKey = true;
-        } else if (tok === "alt" || tok === "option" || tok === "opt") {
-          altKey = true;
-        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
-          metaKey = true;
+        switch (tok) {
+          case "ctrl":
+          case "control": {
+            ctrlKey = true;
+            break;
+          }
+          case "shift": {
+            shiftKey = true;
+            break;
+          }
+          case "alt":
+          case "option":
+          case "opt": {
+            altKey = true;
+            break;
+          }
+          case "cmd":
+          case "meta":
+          case "command":
+          case "win":
+          case "windows": {
+            metaKey = true;
+            break;
+          }
         }
       }
     }
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
     const baseInit = {
       bubbles: true,
       cancelable: true,
@@ -16309,8 +16345,8 @@
       view: globalThis,
       clientX: cx,
       clientY: cy,
-      screenX: cx + globalThis.screenX,
-      screenY: cy + globalThis.screenY,
+      screenX: cx + viewportOriginX,
+      screenY: cy + viewportOriginY,
       button: 0,
       buttons: 0,
       ctrlKey,
@@ -16344,26 +16380,44 @@
     const rect = el.getBoundingClientRect();
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    const visible = rect.width > 0 || rect.height > 0;
+    const visible = rect.width > 0 && rect.height > 0;
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
     if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
       for (const tok of args.modifiers.toLowerCase().split("+")) {
-        if (tok === "ctrl" || tok === "control") {
-          ctrlKey = true;
-        } else if (tok === "shift") {
-          shiftKey = true;
-        } else if (tok === "alt" || tok === "option" || tok === "opt") {
-          altKey = true;
-        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
-          metaKey = true;
+        switch (tok) {
+          case "ctrl":
+          case "control": {
+            ctrlKey = true;
+            break;
+          }
+          case "shift": {
+            shiftKey = true;
+            break;
+          }
+          case "alt":
+          case "option":
+          case "opt": {
+            altKey = true;
+            break;
+          }
+          case "cmd":
+          case "meta":
+          case "command":
+          case "win":
+          case "windows": {
+            metaKey = true;
+            break;
+          }
         }
       }
     }
     const button = args.kind === "right" ? 2 : 0;
-    const buttons = button === 0 ? 1 : 4;
+    const buttonsDown = button === 0 ? 1 : 4;
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
     const baseInit = {
       bubbles: true,
       cancelable: true,
@@ -16371,15 +16425,16 @@
       view: globalThis,
       clientX: x,
       clientY: y,
-      screenX: x + globalThis.screenX,
-      screenY: y + globalThis.screenY,
+      screenX: x + viewportOriginX,
+      screenY: y + viewportOriginY,
       button,
-      buttons,
+      buttons: buttonsDown,
       ctrlKey,
       shiftKey,
       altKey,
       metaKey
     };
+    const hoverInit = { ...baseInit, buttons: 0 };
     const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
     const defaults = {};
     const tryFocus = () => {
@@ -16394,35 +16449,37 @@
         focusEl = focusEl.parentElement;
       }
     };
+    const releaseInit = { ...baseInit, buttons: 0 };
     const dispatchDownUp = (detail) => {
-      const initWithDetail = { ...baseInit, detail };
+      const downWithDetail = { ...baseInit, detail };
+      const upWithDetail = { ...releaseInit, detail };
       if (PointerEventCtor !== undefined) {
         const ok = el.dispatchEvent(new PointerEventCtor("pointerdown", {
-          ...initWithDetail,
+          ...downWithDetail,
           pointerId: 1,
           pointerType: "mouse",
           isPrimary: true
         }));
         defaults.pointerdown = !ok;
       }
-      const mdOk = el.dispatchEvent(new MouseEvent("mousedown", initWithDetail));
+      const mdOk = el.dispatchEvent(new MouseEvent("mousedown", downWithDetail));
       defaults.mousedown = !mdOk;
       tryFocus();
       if (PointerEventCtor !== undefined) {
         const puOk = el.dispatchEvent(new PointerEventCtor("pointerup", {
-          ...initWithDetail,
+          ...upWithDetail,
           pointerId: 1,
           pointerType: "mouse",
           isPrimary: true
         }));
         defaults.pointerup = !puOk;
       }
-      const muOk = el.dispatchEvent(new MouseEvent("mouseup", initWithDetail));
+      const muOk = el.dispatchEvent(new MouseEvent("mouseup", upWithDetail));
       defaults.mouseup = !muOk;
     };
     const dispatchClickCycle = (clickType, detail) => {
       dispatchDownUp(detail);
-      const ok = el.dispatchEvent(new MouseEvent(clickType, { ...baseInit, detail }));
+      const ok = el.dispatchEvent(new MouseEvent(clickType, { ...releaseInit, detail }));
       if (clickType === "click") {
         defaults.click = !ok;
       } else {
@@ -16431,28 +16488,28 @@
     };
     if (PointerEventCtor !== undefined) {
       el.dispatchEvent(new PointerEventCtor("pointerover", {
-        ...baseInit,
+        ...hoverInit,
         pointerId: 1,
         pointerType: "mouse",
         isPrimary: true
       }));
       el.dispatchEvent(new PointerEventCtor("pointerenter", {
-        ...baseInit,
+        ...hoverInit,
         bubbles: false,
         pointerId: 1,
         pointerType: "mouse",
         isPrimary: true
       }));
       el.dispatchEvent(new PointerEventCtor("pointermove", {
-        ...baseInit,
+        ...hoverInit,
         pointerId: 1,
         pointerType: "mouse",
         isPrimary: true
       }));
     }
-    el.dispatchEvent(new MouseEvent("mouseover", baseInit));
-    el.dispatchEvent(new MouseEvent("mouseenter", { ...baseInit, bubbles: false }));
-    el.dispatchEvent(new MouseEvent("mousemove", baseInit));
+    el.dispatchEvent(new MouseEvent("mouseover", hoverInit));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...hoverInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mousemove", hoverInit));
     switch (args.kind) {
       case "left": {
         dispatchClickCycle("click", 1);
@@ -16465,14 +16522,14 @@
       case "double": {
         dispatchClickCycle("click", 1);
         dispatchClickCycle("click", 2);
-        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...baseInit, detail: 2 }));
+        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...releaseInit, detail: 2 }));
         defaults.dblclick = !dcOk;
         break;
       }
       case "triple": {
         dispatchClickCycle("click", 1);
         dispatchClickCycle("click", 2);
-        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...baseInit, detail: 2 }));
+        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...releaseInit, detail: 2 }));
         defaults.dblclick = !dcOk;
         dispatchClickCycle("click", 3);
         break;
@@ -16484,25 +16541,44 @@
     const { x, y } = args;
     const target = globalThis.document.elementFromPoint(x, y);
     const el = target ?? globalThis.document.documentElement;
+    const hitFound = target !== null;
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
     if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
       for (const tok of args.modifiers.toLowerCase().split("+")) {
-        if (tok === "ctrl" || tok === "control") {
-          ctrlKey = true;
-        } else if (tok === "shift") {
-          shiftKey = true;
-        } else if (tok === "alt" || tok === "option" || tok === "opt") {
-          altKey = true;
-        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
-          metaKey = true;
+        switch (tok) {
+          case "ctrl":
+          case "control": {
+            ctrlKey = true;
+            break;
+          }
+          case "shift": {
+            shiftKey = true;
+            break;
+          }
+          case "alt":
+          case "option":
+          case "opt": {
+            altKey = true;
+            break;
+          }
+          case "cmd":
+          case "meta":
+          case "command":
+          case "win":
+          case "windows": {
+            metaKey = true;
+            break;
+          }
         }
       }
     }
     const button = args.kind === "right" ? 2 : 0;
-    const buttons = button === 0 ? 1 : 4;
+    const buttonsDown = button === 0 ? 1 : 4;
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
     const baseInit = {
       bubbles: true,
       cancelable: true,
@@ -16510,15 +16586,16 @@
       view: globalThis,
       clientX: x,
       clientY: y,
-      screenX: x + globalThis.screenX,
-      screenY: y + globalThis.screenY,
+      screenX: x + viewportOriginX,
+      screenY: y + viewportOriginY,
       button,
-      buttons,
+      buttons: buttonsDown,
       ctrlKey,
       shiftKey,
       altKey,
       metaKey
     };
+    const hoverInit = { ...baseInit, buttons: 0 };
     const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
     const defaults = {};
     const tryFocus = () => {
@@ -16533,35 +16610,39 @@
         focusEl = focusEl.parentElement;
       }
     };
+    const releaseInit = { ...baseInit, buttons: 0 };
     const dispatchDownUp = (detail) => {
-      const initWithDetail = { ...baseInit, detail };
+      const downWithDetail = { ...baseInit, detail };
+      const upWithDetail = { ...releaseInit, detail };
       if (PointerEventCtor !== undefined) {
         const ok = el.dispatchEvent(new PointerEventCtor("pointerdown", {
-          ...initWithDetail,
+          ...downWithDetail,
           pointerId: 1,
           pointerType: "mouse",
           isPrimary: true
         }));
         defaults.pointerdown = !ok;
       }
-      const mdOk = el.dispatchEvent(new MouseEvent("mousedown", initWithDetail));
+      const mdOk = el.dispatchEvent(new MouseEvent("mousedown", downWithDetail));
       defaults.mousedown = !mdOk;
-      tryFocus();
+      if (hitFound) {
+        tryFocus();
+      }
       if (PointerEventCtor !== undefined) {
         const puOk = el.dispatchEvent(new PointerEventCtor("pointerup", {
-          ...initWithDetail,
+          ...upWithDetail,
           pointerId: 1,
           pointerType: "mouse",
           isPrimary: true
         }));
         defaults.pointerup = !puOk;
       }
-      const muOk = el.dispatchEvent(new MouseEvent("mouseup", initWithDetail));
+      const muOk = el.dispatchEvent(new MouseEvent("mouseup", upWithDetail));
       defaults.mouseup = !muOk;
     };
     const dispatchClickCycle = (clickType, detail) => {
       dispatchDownUp(detail);
-      const ok = el.dispatchEvent(new MouseEvent(clickType, { ...baseInit, detail }));
+      const ok = el.dispatchEvent(new MouseEvent(clickType, { ...releaseInit, detail }));
       if (clickType === "click") {
         defaults.click = !ok;
       } else {
@@ -16572,28 +16653,28 @@
     const visible = rect.width > 0 && rect.height > 0;
     if (PointerEventCtor !== undefined) {
       el.dispatchEvent(new PointerEventCtor("pointerover", {
-        ...baseInit,
+        ...hoverInit,
         pointerId: 1,
         pointerType: "mouse",
         isPrimary: true
       }));
       el.dispatchEvent(new PointerEventCtor("pointerenter", {
-        ...baseInit,
+        ...hoverInit,
         bubbles: false,
         pointerId: 1,
         pointerType: "mouse",
         isPrimary: true
       }));
       el.dispatchEvent(new PointerEventCtor("pointermove", {
-        ...baseInit,
+        ...hoverInit,
         pointerId: 1,
         pointerType: "mouse",
         isPrimary: true
       }));
     }
-    el.dispatchEvent(new MouseEvent("mouseover", baseInit));
-    el.dispatchEvent(new MouseEvent("mouseenter", { ...baseInit, bubbles: false }));
-    el.dispatchEvent(new MouseEvent("mousemove", baseInit));
+    el.dispatchEvent(new MouseEvent("mouseover", hoverInit));
+    el.dispatchEvent(new MouseEvent("mouseenter", { ...hoverInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent("mousemove", hoverInit));
     switch (args.kind) {
       case "left": {
         dispatchClickCycle("click", 1);
@@ -16606,14 +16687,14 @@
       case "double": {
         dispatchClickCycle("click", 1);
         dispatchClickCycle("click", 2);
-        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...baseInit, detail: 2 }));
+        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...releaseInit, detail: 2 }));
         defaults.dblclick = !dcOk;
         break;
       }
       case "triple": {
         dispatchClickCycle("click", 1);
         dispatchClickCycle("click", 2);
-        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...baseInit, detail: 2 }));
+        const dcOk = el.dispatchEvent(new MouseEvent("dblclick", { ...releaseInit, detail: 2 }));
         defaults.dblclick = !dcOk;
         dispatchClickCycle("click", 3);
         break;
@@ -16628,14 +16709,30 @@
     let metaKey = false;
     if (typeof args.modifiers === "string" && args.modifiers.length > 0) {
       for (const tok of args.modifiers.toLowerCase().split("+")) {
-        if (tok === "ctrl" || tok === "control") {
-          ctrlKey = true;
-        } else if (tok === "shift") {
-          shiftKey = true;
-        } else if (tok === "alt" || tok === "option" || tok === "opt") {
-          altKey = true;
-        } else if (tok === "cmd" || tok === "meta" || tok === "command" || tok === "win" || tok === "windows") {
-          metaKey = true;
+        switch (tok) {
+          case "ctrl":
+          case "control": {
+            ctrlKey = true;
+            break;
+          }
+          case "shift": {
+            shiftKey = true;
+            break;
+          }
+          case "alt":
+          case "option":
+          case "opt": {
+            altKey = true;
+            break;
+          }
+          case "cmd":
+          case "meta":
+          case "command":
+          case "win":
+          case "windows": {
+            metaKey = true;
+            break;
+          }
         }
       }
     }
@@ -16644,6 +16741,8 @@
     const endTarget = globalThis.document.elementFromPoint(args.endX, args.endY);
     const endEl = endTarget ?? globalThis.document.documentElement;
     const PointerEventCtor = typeof globalThis.PointerEvent === "function" ? globalThis.PointerEvent : undefined;
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
     const makeInit = (cx, cy, btns) => ({
       bubbles: true,
       cancelable: true,
@@ -16651,8 +16750,8 @@
       view: globalThis,
       clientX: cx,
       clientY: cy,
-      screenX: cx + globalThis.screenX,
-      screenY: cy + globalThis.screenY,
+      screenX: cx + viewportOriginX,
+      screenY: cy + viewportOriginY,
       button: 0,
       buttons: btns,
       ctrlKey,
@@ -17185,7 +17284,7 @@
       }
     }
     const windowMatchURL = await tryLookupTabURL(params.tabId, deps);
-    let viewportCoord = params.coordinate;
+    const viewportCoord = params.coordinate;
     if (typeof params.ref === "string") {
       const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
       if (entry === undefined) {

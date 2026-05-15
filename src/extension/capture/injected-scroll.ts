@@ -23,11 +23,11 @@
  */
 
 export interface InjectedScrollArgs {
-    direction: 'up' | 'down' | 'left' | 'right'
-    amount:    number
+    direction:  'up' | 'down' | 'left' | 'right'
+    amount:     number
     /** Optional anchor — pixel coordinates from the viewport top-left. */
-    x?:        number
-    y?:        number
+    x?:         number
+    y?:         number
     /** Optional modifier keys in "key+key" format, e.g. "cmd+shift". */
     modifiers?: string
 }
@@ -76,15 +76,42 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
-            if(tok === 'ctrl' || tok === 'control') { ctrlKey = true; }
-            else if(tok === 'shift') { shiftKey = true; }
-            else if(tok === 'alt' || tok === 'option' || tok === 'opt') { altKey = true; }
-            else if(tok === 'cmd' || tok === 'meta' || tok === 'command' || tok === 'win' || tok === 'windows') { metaKey = true; }
+            switch(tok) {
+                case 'ctrl':
+                case 'control': {
+                    ctrlKey = true;
+                    break;
+                }
+                case 'shift': {
+                    shiftKey = true;
+                    break;
+                }
+                case 'alt':
+                case 'option':
+                case 'opt': {
+                    altKey = true;
+                    break;
+                }
+                case 'cmd':
+                case 'meta':
+                case 'command':
+                case 'win':
+                case 'windows': {
+                    metaKey = true;
+                    break;
+                }
+            }
         }
     }
 
     const cx = typeof args.x === 'number' ? args.x : win.innerWidth / 2;
     const cy = typeof args.y === 'number' ? args.y : win.innerHeight / 2;
+
+    // Viewport screen origin: `window.screenX/Y` is the outer-window (title
+    // bar) corner. Add the browser-chrome inset so screenX/Y on the event
+    // matches what a real trusted mouse event would carry.
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
 
     // Dispatch WheelEvent at the anchor point so page scroll-listeners fire.
     let wheelTarget: Element | null = null;
@@ -102,8 +129,8 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
             view:       globalThis as unknown as Window,
             clientX:    cx,
             clientY:    cy,
-            screenX:    cx + globalThis.screenX,
-            screenY:    cy + globalThis.screenY,
+            screenX:    cx + viewportOriginX,
+            screenY:    cy + viewportOriginY,
             deltaX:     dx,
             deltaY:     dy,
             deltaMode:  0, // DOM_DELTA_PIXEL
@@ -201,19 +228,46 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         return { hovered: false, reason: 'element-not-found' };
     }
 
-    // Parse modifiers (inlined).
+    // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
-            if(tok === 'ctrl' || tok === 'control') { ctrlKey = true; }
-            else if(tok === 'shift') { shiftKey = true; }
-            else if(tok === 'alt' || tok === 'option' || tok === 'opt') { altKey = true; }
-            else if(tok === 'cmd' || tok === 'meta' || tok === 'command' || tok === 'win' || tok === 'windows') { metaKey = true; }
+            switch(tok) {
+                case 'ctrl':
+                case 'control': {
+                    ctrlKey = true;
+                    break;
+                }
+                case 'shift': {
+                    shiftKey = true;
+                    break;
+                }
+                case 'alt':
+                case 'option':
+                case 'opt': {
+                    altKey = true;
+                    break;
+                }
+                case 'cmd':
+                case 'meta':
+                case 'command':
+                case 'win':
+                case 'windows': {
+                    metaKey = true;
+                    break;
+                }
+            }
         }
     }
+
+    // Viewport screen origin: `window.screenX/Y` is the outer-window (title
+    // bar) corner. Add the browser-chrome inset so screenX/Y on the event
+    // matches what a real trusted mouse event would carry.
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
 
     const baseInit: MouseEventInit = {
         bubbles:    true,
@@ -222,8 +276,8 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         view:       globalThis as unknown as Window,
         clientX:    cx,
         clientY:    cy,
-        screenX:    cx + globalThis.screenX,
-        screenY:    cy + globalThis.screenY,
+        screenX:    cx + viewportOriginX,
+        screenY:    cy + viewportOriginY,
         button:     0,
         buttons:    0,
         ctrlKey,
@@ -254,9 +308,9 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
 
 export interface InjectedClickArgs {
     /** Click variant. Maps to a specific MouseEvent type / detail count. */
-    kind:      'left' | 'right' | 'double' | 'triple'
+    kind: 'left' | 'right' | 'double' | 'triple'
     /** CSS selector resolved from a ref-map entry (set by the BG worker). */
-    selector:  string
+    selector: string
     /** Optional modifier keys in "key+key" format, e.g. "cmd+shift". */
     modifiers?: string
 }
@@ -323,10 +377,14 @@ export interface InjectedClickResult {
  * Event sequence (per action):
  *   - `left`   → pointerover/enter/move → pointerdown, mousedown, focus,
  *                pointerup, mouseup, click
- *   - `right`  → same but contextmenu instead of click, button=2/buttons=2
+ *   - `right`  → same but contextmenu instead of click, button=2/buttons=4
  *   - `double` → full sequence with `detail: 1`, then full sequence with
  *                `detail: 2`, then `dblclick`
  *   - `triple` → full sequence ×1, ×2 + dblclick, ×3
+ *
+ * Per the UI Events spec, `buttons` carries the pressed-button bitmask only
+ * during `pointerdown` / `mousedown`; `pointerup`, `mouseup`, `click`,
+ * `contextmenu`, and `dblclick` use `buttons: 0`.
  *
  * Events have `isTrusted: false`. Sites gating on `isTrusted` may not respond.
  */
@@ -339,30 +397,58 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     const rect = el.getBoundingClientRect();
     const x = Math.round(rect.left + rect.width / 2);
     const y = Math.round(rect.top + rect.height / 2);
-    const visible = rect.width > 0 || rect.height > 0;
+    const visible = rect.width > 0 && rect.height > 0;
 
-    // Parse modifiers (inlined).
+    // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
-            if(tok === 'ctrl' || tok === 'control') { ctrlKey = true; }
-            else if(tok === 'shift') { shiftKey = true; }
-            else if(tok === 'alt' || tok === 'option' || tok === 'opt') { altKey = true; }
-            else if(tok === 'cmd' || tok === 'meta' || tok === 'command' || tok === 'win' || tok === 'windows') { metaKey = true; }
+            switch(tok) {
+                case 'ctrl':
+                case 'control': {
+                    ctrlKey = true;
+                    break;
+                }
+                case 'shift': {
+                    shiftKey = true;
+                    break;
+                }
+                case 'alt':
+                case 'option':
+                case 'opt': {
+                    altKey = true;
+                    break;
+                }
+                case 'cmd':
+                case 'meta':
+                case 'command':
+                case 'win':
+                case 'windows': {
+                    metaKey = true;
+                    break;
+                }
+            }
         }
     }
 
     const button = args.kind === 'right' ? 2 : 0;
     // `buttons` is a bitmask of currently-held buttons: bit 0 = primary,
     // bit 1 = secondary. Encoded directly to avoid a no-bitwise lint hit.
-    const buttons = button === 0 ? 1 : 4;
+    const buttonsDown = button === 0 ? 1 : 4;
     // `view: window` is set on every event so listener code reading
     // `event.view` resolves; `composed: true` lets events cross shadow-DOM
     // boundaries (critical for Web Components-based sites).
     // boundary cast: page-world `globalThis` IS the Window at runtime, but the function body is type-checked under the worker/library typing where `globalThis` is `Window | typeof globalThis`. The DOM listener contract explicitly accepts `Window` here.
+
+    // Viewport screen origin: `window.screenX/Y` is the outer-window (title
+    // bar) corner. Add the browser-chrome inset so screenX/Y on the event
+    // matches what a real trusted mouse event would carry.
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
+
     const baseInit: MouseEventInit = {
         bubbles:    true,
         cancelable: true,
@@ -370,15 +456,19 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
         view:       globalThis as unknown as Window,
         clientX:    x,
         clientY:    y,
-        screenX:    x + globalThis.screenX,
-        screenY:    y + globalThis.screenY,
+        screenX:    x + viewportOriginX,
+        screenY:    y + viewportOriginY,
         button,
-        buttons,
+        buttons:    buttonsDown,
         ctrlKey,
         shiftKey,
         altKey,
         metaKey,
     };
+    // Hover-entry events occur before any button is pressed, so buttons=0.
+    // Per UI Events spec, `buttons` reflects currently-held buttons; on hover
+    // the cursor arrives with no button held.
+    const hoverInit: MouseEventInit = { ...baseInit, buttons: 0 };
     // PointerEvent is universally available on shipping browsers, but the
     // page world's globals can be anything (sites occasionally delete
     // constructors). Probe defensively and fall back to the mouse-only
@@ -394,48 +484,63 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     const defaults: InjectedClickDefaults = {};
 
     // Helper: focus the target or nearest focusable ancestor.
+    // Note: walks parentElement only — does not cross shadow-DOM host
+    // boundaries (known minor limitation; hosts are opaque from within).
     const tryFocus = (): void => {
         let focusEl: Element | null = el;
         while(focusEl !== null) {
             if(typeof (focusEl as HTMLElement).focus === 'function') {
-                try { (focusEl as HTMLElement).focus(); } catch { /* ignore */ }
+                try {
+                    (focusEl as HTMLElement).focus();
+                } catch{ /* ignore */ }
                 break;
             }
             focusEl = focusEl.parentElement;
         }
     };
 
+    // Per UI Events spec: pressed-button `buttons` bitmask applies only
+    // to the press phase (pointerdown/mousedown). Release and click events
+    // carry `buttons: 0`. `button` (logical button index) stays consistent
+    // across all events — 0 for left, 2 for right.
+    const releaseInit: MouseEventInit = { ...baseInit, buttons: 0 };
+
     const dispatchDownUp = (detail: number): void => {
-        const initWithDetail: MouseEventInit = { ...baseInit, detail };
+        const downWithDetail: MouseEventInit = { ...baseInit, detail };
+        const upWithDetail: MouseEventInit = { ...releaseInit, detail };
         if(PointerEventCtor !== undefined) {
             const ok = el.dispatchEvent(new PointerEventCtor('pointerdown', {
-                ...initWithDetail,
+                ...downWithDetail,
                 pointerId:   1,
                 pointerType: 'mouse',
                 isPrimary:   true,
             }));
             defaults.pointerdown = !ok;
         }
-        const mdOk = el.dispatchEvent(new MouseEvent('mousedown', initWithDetail));
+        const mdOk = el.dispatchEvent(new MouseEvent('mousedown', downWithDetail));
         defaults.mousedown = !mdOk;
         // Focus the target (or nearest focusable ancestor) after mousedown,
         // matching real browser behavior where mousedown triggers focus changes.
         tryFocus();
         if(PointerEventCtor !== undefined) {
             const puOk = el.dispatchEvent(new PointerEventCtor('pointerup', {
-                ...initWithDetail,
+                ...upWithDetail,
                 pointerId:   1,
                 pointerType: 'mouse',
                 isPrimary:   true,
             }));
             defaults.pointerup = !puOk;
         }
-        const muOk = el.dispatchEvent(new MouseEvent('mouseup', initWithDetail));
+        const muOk = el.dispatchEvent(new MouseEvent('mouseup', upWithDetail));
         defaults.mouseup = !muOk;
     };
+    // Intentionally identical to coordinateClickInjected.dispatchClickCycle —
+    // cannot share: executeScript serializes the body; closures are unavailable
+    // across page-world boundaries.
     const dispatchClickCycle = (clickType: 'click' | 'contextmenu', detail: number): void => {
         dispatchDownUp(detail);
-        const ok = el.dispatchEvent(new MouseEvent(clickType, { ...baseInit, detail }));
+        // click/contextmenu/dblclick carry buttons:0 per UI Events spec.
+        const ok = el.dispatchEvent(new MouseEvent(clickType, { ...releaseInit, detail }));
         if(clickType === 'click') {
             defaults.click = !ok;
         } else {
@@ -444,21 +549,22 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     };
 
     // Dispatch pointerover/enter/move before down events (matching real browser
-    // sequence when the cursor moves to a new element).
+    // sequence when the cursor moves to a new element). These use hoverInit
+    // (buttons:0) because the cursor arrives before any button is pressed.
     if(PointerEventCtor !== undefined) {
         el.dispatchEvent(new PointerEventCtor('pointerover', {
-            ...baseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
+            ...hoverInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
         }));
         el.dispatchEvent(new PointerEventCtor('pointerenter', {
-            ...baseInit, bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true
+            ...hoverInit, bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true
         }));
         el.dispatchEvent(new PointerEventCtor('pointermove', {
-            ...baseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
+            ...hoverInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
         }));
     }
-    el.dispatchEvent(new MouseEvent('mouseover', baseInit));
-    el.dispatchEvent(new MouseEvent('mouseenter', { ...baseInit, bubbles: false }));
-    el.dispatchEvent(new MouseEvent('mousemove', baseInit));
+    el.dispatchEvent(new MouseEvent('mouseover', hoverInit));
+    el.dispatchEvent(new MouseEvent('mouseenter', { ...hoverInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent('mousemove', hoverInit));
 
     switch(args.kind) {
         case 'left': {
@@ -472,14 +578,16 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
         case 'double': {
             dispatchClickCycle('click', 1);
             dispatchClickCycle('click', 2);
-            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2 }));
+            // dblclick carries buttons:0 per UI Events spec.
+            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...releaseInit, detail: 2 }));
             defaults.dblclick = !dcOk;
             break;
         }
         case 'triple': {
             dispatchClickCycle('click', 1);
             dispatchClickCycle('click', 2);
-            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2 }));
+            // dblclick carries buttons:0 per UI Events spec.
+            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...releaseInit, detail: 2 }));
             defaults.dblclick = !dcOk;
             dispatchClickCycle('click', 3);
             break;
@@ -491,9 +599,9 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
 // --- Coordinate-based click (hit-testing via elementFromPoint) ---
 
 export interface InjectedCoordinateClickArgs {
-    kind:      'left' | 'right' | 'double' | 'triple'
-    x:         number
-    y:         number
+    kind: 'left' | 'right' | 'double' | 'triple'
+    x: number
+    y: number
     modifiers?: string
 }
 
@@ -515,30 +623,68 @@ export interface InjectedCoordinateClickResult {
  * always (the click was issued; whether the page responded is indicated by
  * the `defaults` flags).
  *
+ * When `elementFromPoint` returns null (hit-test missed), focus is NOT
+ * attempted — real browsers don't focus `<html>` on a whitespace click.
+ *
+ * Per the UI Events spec, `buttons` carries the pressed-button bitmask only
+ * during `pointerdown` / `mousedown`; release and click events use `buttons: 0`.
+ *
  * Events have `isTrusted: false`. Inline focus-on-mousedown matches the
  * real browser's focus-management behavior for most input elements.
  */
 export function coordinateClickInjected(args: InjectedCoordinateClickArgs): InjectedCoordinateClickResult {
     const { x, y } = args;
     const target = globalThis.document.elementFromPoint(x, y);
+    // When elementFromPoint returns null (hit on whitespace/transparent area),
+    // dispatch on documentElement to mirror real browser behavior.
     const el = target ?? globalThis.document.documentElement;
+    // Track whether the hit-test found a specific element (null = miss).
+    const hitFound = target !== null;
 
-    // Parse modifiers (inlined).
+    // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
-            if(tok === 'ctrl' || tok === 'control') { ctrlKey = true; }
-            else if(tok === 'shift') { shiftKey = true; }
-            else if(tok === 'alt' || tok === 'option' || tok === 'opt') { altKey = true; }
-            else if(tok === 'cmd' || tok === 'meta' || tok === 'command' || tok === 'win' || tok === 'windows') { metaKey = true; }
+            switch(tok) {
+                case 'ctrl':
+                case 'control': {
+                    ctrlKey = true;
+                    break;
+                }
+                case 'shift': {
+                    shiftKey = true;
+                    break;
+                }
+                case 'alt':
+                case 'option':
+                case 'opt': {
+                    altKey = true;
+                    break;
+                }
+                case 'cmd':
+                case 'meta':
+                case 'command':
+                case 'win':
+                case 'windows': {
+                    metaKey = true;
+                    break;
+                }
+            }
         }
     }
 
     const button = args.kind === 'right' ? 2 : 0;
-    const buttons = button === 0 ? 1 : 4;
+    const buttonsDown = button === 0 ? 1 : 4;
+
+    // Viewport screen origin: `window.screenX/Y` is the outer-window (title
+    // bar) corner. Add the browser-chrome inset so screenX/Y on the event
+    // matches what a real trusted mouse event would carry.
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
+
     const baseInit: MouseEventInit = {
         bubbles:    true,
         cancelable: true,
@@ -546,59 +692,87 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
         view:       globalThis as unknown as Window,
         clientX:    x,
         clientY:    y,
-        screenX:    x + globalThis.screenX,
-        screenY:    y + globalThis.screenY,
+        screenX:    x + viewportOriginX,
+        screenY:    y + viewportOriginY,
         button,
-        buttons,
+        buttons:    buttonsDown,
         ctrlKey,
         shiftKey,
         altKey,
         metaKey,
     };
+    // Hover-entry events occur before any button is pressed, so buttons=0.
+    const hoverInit: MouseEventInit = { ...baseInit, buttons: 0 };
     const PointerEventCtor: typeof PointerEvent | undefined
         = typeof globalThis.PointerEvent === 'function' ? globalThis.PointerEvent : undefined;
     const defaults: InjectedClickDefaults = {};
 
+    // Helper: focus the target or nearest focusable ancestor.
+    // Note: walks parentElement only — does not cross shadow-DOM host
+    // boundaries (known minor limitation; hosts are opaque from within).
+    // Not called when the hit-test missed (target null) — real browsers
+    // don't focus <html> on a whitespace click.
+    // Intentionally identical to clickInjected.tryFocus — cannot share:
+    // executeScript serializes the body; closures are unavailable across
+    // page-world boundaries.
+    // eslint-disable-next-line sonarjs/no-identical-functions
     const tryFocus = (): void => {
         let focusEl: Element | null = el;
         while(focusEl !== null) {
             if(typeof (focusEl as HTMLElement).focus === 'function') {
-                try { (focusEl as HTMLElement).focus(); } catch { /* ignore */ }
+                try {
+                    (focusEl as HTMLElement).focus();
+                } catch{ /* ignore */ }
                 break;
             }
             focusEl = focusEl.parentElement;
         }
     };
 
+    // Per UI Events spec: pressed-button `buttons` bitmask applies only
+    // to the press phase (pointerdown/mousedown). Release and click events
+    // carry `buttons: 0`. `button` (logical button index) stays consistent
+    // across all events — 0 for left, 2 for right.
+    const releaseInit: MouseEventInit = { ...baseInit, buttons: 0 };
+
     const dispatchDownUp = (detail: number): void => {
-        const initWithDetail: MouseEventInit = { ...baseInit, detail };
+        const downWithDetail: MouseEventInit = { ...baseInit, detail };
+        const upWithDetail: MouseEventInit = { ...releaseInit, detail };
         if(PointerEventCtor !== undefined) {
             const ok = el.dispatchEvent(new PointerEventCtor('pointerdown', {
-                ...initWithDetail,
+                ...downWithDetail,
                 pointerId:   1,
                 pointerType: 'mouse',
                 isPrimary:   true,
             }));
             defaults.pointerdown = !ok;
         }
-        const mdOk = el.dispatchEvent(new MouseEvent('mousedown', initWithDetail));
+        const mdOk = el.dispatchEvent(new MouseEvent('mousedown', downWithDetail));
         defaults.mousedown = !mdOk;
-        tryFocus();
+        // Focus only when the hit-test found a real element (not documentElement fallback).
+        if(hitFound) {
+            tryFocus();
+        }
         if(PointerEventCtor !== undefined) {
             const puOk = el.dispatchEvent(new PointerEventCtor('pointerup', {
-                ...initWithDetail,
+                ...upWithDetail,
                 pointerId:   1,
                 pointerType: 'mouse',
                 isPrimary:   true,
             }));
             defaults.pointerup = !puOk;
         }
-        const muOk = el.dispatchEvent(new MouseEvent('mouseup', initWithDetail));
+        const muOk = el.dispatchEvent(new MouseEvent('mouseup', upWithDetail));
         defaults.mouseup = !muOk;
     };
+    // Intentionally identical to clickInjected.dispatchClickCycle — cannot
+    // share: executeScript serializes the body; closures are unavailable across
+    // page-world boundaries.
+    // eslint-disable-next-line sonarjs/no-identical-functions
     const dispatchClickCycle = (clickType: 'click' | 'contextmenu', detail: number): void => {
         dispatchDownUp(detail);
-        const ok = el.dispatchEvent(new MouseEvent(clickType, { ...baseInit, detail }));
+        // click/contextmenu/dblclick carry buttons:0 per UI Events spec.
+        const ok = el.dispatchEvent(new MouseEvent(clickType, { ...releaseInit, detail }));
         if(clickType === 'click') {
             defaults.click = !ok;
         } else {
@@ -609,21 +783,22 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
     const rect = el.getBoundingClientRect();
     const visible = rect.width > 0 && rect.height > 0;
 
-    // Dispatch hover-entry events before down events.
+    // Dispatch hover-entry events before down events. Use hoverInit (buttons:0)
+    // because the cursor arrives before any button is pressed.
     if(PointerEventCtor !== undefined) {
         el.dispatchEvent(new PointerEventCtor('pointerover', {
-            ...baseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
+            ...hoverInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
         }));
         el.dispatchEvent(new PointerEventCtor('pointerenter', {
-            ...baseInit, bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true
+            ...hoverInit, bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true
         }));
         el.dispatchEvent(new PointerEventCtor('pointermove', {
-            ...baseInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
+            ...hoverInit, pointerId: 1, pointerType: 'mouse', isPrimary: true
         }));
     }
-    el.dispatchEvent(new MouseEvent('mouseover', baseInit));
-    el.dispatchEvent(new MouseEvent('mouseenter', { ...baseInit, bubbles: false }));
-    el.dispatchEvent(new MouseEvent('mousemove', baseInit));
+    el.dispatchEvent(new MouseEvent('mouseover', hoverInit));
+    el.dispatchEvent(new MouseEvent('mouseenter', { ...hoverInit, bubbles: false }));
+    el.dispatchEvent(new MouseEvent('mousemove', hoverInit));
 
     switch(args.kind) {
         case 'left': {
@@ -637,14 +812,16 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
         case 'double': {
             dispatchClickCycle('click', 1);
             dispatchClickCycle('click', 2);
-            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2 }));
+            // dblclick carries buttons:0 per UI Events spec.
+            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...releaseInit, detail: 2 }));
             defaults.dblclick = !dcOk;
             break;
         }
         case 'triple': {
             dispatchClickCycle('click', 1);
             dispatchClickCycle('click', 2);
-            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...baseInit, detail: 2 }));
+            // dblclick carries buttons:0 per UI Events spec.
+            const dcOk = el.dispatchEvent(new MouseEvent('dblclick', { ...releaseInit, detail: 2 }));
             defaults.dblclick = !dcOk;
             dispatchClickCycle('click', 3);
             break;
@@ -656,10 +833,10 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
 // --- Drag ---
 
 export interface InjectedDragArgs {
-    startX:    number
-    startY:    number
-    endX:      number
-    endY:      number
+    startX: number
+    startY: number
+    endX: number
+    endY: number
     modifiers?: string
 }
 
@@ -681,17 +858,38 @@ export interface InjectedDragResult {
  * Events have `isTrusted: false`.
  */
 export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
-    // Parse modifiers (inlined).
+    // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
-            if(tok === 'ctrl' || tok === 'control') { ctrlKey = true; }
-            else if(tok === 'shift') { shiftKey = true; }
-            else if(tok === 'alt' || tok === 'option' || tok === 'opt') { altKey = true; }
-            else if(tok === 'cmd' || tok === 'meta' || tok === 'command' || tok === 'win' || tok === 'windows') { metaKey = true; }
+            switch(tok) {
+                case 'ctrl':
+                case 'control': {
+                    ctrlKey = true;
+                    break;
+                }
+                case 'shift': {
+                    shiftKey = true;
+                    break;
+                }
+                case 'alt':
+                case 'option':
+                case 'opt': {
+                    altKey = true;
+                    break;
+                }
+                case 'cmd':
+                case 'meta':
+                case 'command':
+                case 'win':
+                case 'windows': {
+                    metaKey = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -703,6 +901,12 @@ export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
     const PointerEventCtor: typeof PointerEvent | undefined
         = typeof globalThis.PointerEvent === 'function' ? globalThis.PointerEvent : undefined;
 
+    // Viewport screen origin: `window.screenX/Y` is the outer-window (title
+    // bar) corner. Add the browser-chrome inset so screenX/Y on the event
+    // matches what a real trusted mouse event would carry.
+    const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
+    const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
+
     const makeInit = (cx: number, cy: number, btns: number): MouseEventInit => ({
         bubbles:    true,
         cancelable: true,
@@ -710,8 +914,8 @@ export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
         view:       globalThis as unknown as Window,
         clientX:    cx,
         clientY:    cy,
-        screenX:    cx + globalThis.screenX,
-        screenY:    cy + globalThis.screenY,
+        screenX:    cx + viewportOriginX,
+        screenY:    cy + viewportOriginY,
         button:     0,
         buttons:    btns,
         ctrlKey,

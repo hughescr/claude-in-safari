@@ -183,11 +183,10 @@ interface ComputerParams {
     /**
      * Internal sentinel set by the Swift `ToolDispatcher` when it needs the
      * click-family handler to resolve `ref` → element bounding-rect center
-     * WITHOUT dispatching the synthetic mouse-event sequence. The dispatcher
-     * uses the returned coordinate to synthesize a real CGEvent click via
-     * `CGEvent.postToPid`. The synthetic-event fallback path is suppressed
-     * so the user-visible result is a single, trusted-event click rather
-     * than overlapping synthetic + native dispatches.
+     * WITHOUT dispatching the synthetic mouse-event sequence. Used by the
+     * native keyboard path (`type`, `key`) to look up the target tab's URL
+     * so Swift can reorder Safari's window stack via Apple Events before
+     * dispatching CGEvent keystrokes.
      *
      * Never set by MCP clients — the parameter is not in the upstream
      * schema and would be silently ignored even if it were. It's a
@@ -429,8 +428,8 @@ interface ComputerResult {
      * Match is exact-string against `chrome.tabs.get(tabId).url`. URL
      * collisions (two tabs at the same URL in different windows) would
      * route to whichever window matches first in Safari's iteration
-     * order — see the dispatcher's TODO for a sentinel-fragment
-     * mitigation if that ever bites.
+     * order — a sentinel-fragment approach is a potential future
+     * mitigation if URL collisions prove problematic in practice.
      */
     windowMatchURL?:      string
 }
@@ -885,9 +884,9 @@ async function doClick(
  *      point. See `windowScreenOriginInjected` and
  *      `refCoordinateInjected` for the derivation and empirical
  *      verification.
- *   5. Looks up the AppleScript window id via `chrome.windows.get`
- *      so Swift can ask Safari (via Apple Events) to reorder its
- *      window stack so the target tab's window is at index 1.
+ *   5. Looks up the target tab's URL via `chrome.tabs.get` so Swift
+ *      can ask Safari (via Apple Events) to reorder its window stack
+ *      by matching `URL of current tab of window N` against this URL.
  *
  * For drag (`left_click_drag`), Swift passes BOTH viewport endpoints
  * — `coordinate` is the primary, `start_coordinate` is the secondary
@@ -935,7 +934,7 @@ async function doResolveOnly(
     //   - ref-based:    look up the selector, take rect-center.
     //   - coord-based:  Swift's supplied `params.coordinate`.
     //   - type/key:     no viewport coord; we still return windowMatchURL.
-    let viewportCoord: readonly [number, number] | undefined = params.coordinate;
+    const viewportCoord: readonly [number, number] | undefined = params.coordinate;
     if(typeof params.ref === 'string') {
         const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
         if(entry === undefined) {
@@ -984,7 +983,8 @@ async function doResolveOnly(
     if(windowMatchURL !== undefined) {
         out.windowMatchURL = windowMatchURL;
     }
-    if(viewportCoord !== undefined
+    if(
+        viewportCoord !== undefined
         && windowOrigin.screenX !== undefined
         && windowOrigin.screenY !== undefined
     ) {
@@ -993,7 +993,8 @@ async function doResolveOnly(
             windowOrigin.screenY + viewportCoord[1],
         ] as readonly [number, number];
     }
-    if(params.startCoordinate !== undefined
+    if(
+        params.startCoordinate !== undefined
         && windowOrigin.screenX !== undefined
         && windowOrigin.screenY !== undefined
     ) {
