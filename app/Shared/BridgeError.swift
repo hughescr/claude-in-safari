@@ -11,6 +11,11 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// macOS Accessibility (a.k.a. "Input Monitoring" for CGEvent purposes)
     /// has not been granted to this application. The user must grant it in
     /// System Settings > Privacy & Security > Accessibility.
+    ///
+    /// Note: this grant is required to POST CGEvents. It does NOT enable
+    /// cross-app Accessibility *reads* — sandboxed apps can't perform
+    /// `AXUIElementCopyAttributeValue` on another app regardless of this
+    /// grant. See `docs/ENTITLEMENTS.md` for the sandbox-vs-AX distinction.
     case accessibilityDenied
 
     /// Apple Events / Automation has not been granted for the named target
@@ -41,62 +46,13 @@ public enum BridgeError: Error, Equatable, Sendable {
     case invalidInput(String)
 
     /// Safari is not currently running, but the requested operation
-    /// (CGEvent.postToPid input synthesis or a Safari-WebArea geometry
-    /// query) requires it. Distinct from `accessibilityDenied` (which is
+    /// (CGEvent.postToPid input synthesis or a Safari-window query)
+    /// requires it. Distinct from `accessibilityDenied` (which is
     /// about a TCC grant) and `appleEventsDenied` (Apple Events / Automation
     /// grant): this is purely a presence-of-process problem, recoverable by
     /// launching Safari. Mapped to `browser_unavailable` on the wire so the
     /// caller can distinguish from a permission denial.
     case safariNotRunning
-
-    /// Safari IS running but has no windows visible to the AX API
-    /// (typically all windows minimized to the dock, or AX has not yet
-    /// indexed the newly-launched app). Distinct from `safariNotRunning`
-    /// so user-facing remediation guidance can be specific: "open or
-    /// restore a Safari window" rather than "launch Safari". Mapped to
-    /// `browser_unavailable` on the wire so client retry semantics
-    /// match (both are transient, recoverable-by-action states).
-    case noActiveWindow
-
-    /// Safari is running with windows present, but the AX hierarchy
-    /// does not expose a `AXWebArea` element for input geometry
-    /// resolution. Likely causes: window in the middle of a route
-    /// transition; a non-content view (preferences) is frontmost; AX
-    /// has not yet indexed the window's view tree after a recent
-    /// resize. Distinct from `safariNotRunning`/`noActiveWindow` so
-    /// remediation can be specific ("try resizing the window or
-    /// switching tabs"). Mapped to `invariant_violation` on the wire
-    /// — this is a structural mismatch between the requested
-    /// operation and the live AX tree, not a permission or
-    /// availability problem.
-    case webAreaNotFound
-
-    /// The Safari AX window matching the target tab is currently
-    /// minimized to the dock. macOS silently ignores
-    /// `AXUIElementSetAttributeValue(kAXMainAttribute, true)` writes
-    /// on minimized windows, so the keystroke or click would route
-    /// to whatever window already had focus. Surface this as a
-    /// distinct user-actionable error rather than swallowing the
-    /// failure. Mapped to `browser_unavailable` on the wire — the
-    /// user can recover by unminimizing the window.
-    case targetWindowMinimized
-
-    /// The Safari AX window matching the target tab exists but cannot
-    /// be made the key window. Most likely causes:
-    ///   - the window is fullscreen in its own Space and not currently
-    ///     visible on the active Space,
-    ///   - the window lives on a different Mission Control Space than
-    ///     the user is viewing.
-    ///
-    /// macOS silently ignores `kAXMainAttribute` writes in these
-    /// states. We detect this by re-reading `kAXMainAttribute` after
-    /// writing — if the value didn't take effect, the dispatcher
-    /// surfaces this error rather than typing keystrokes into
-    /// whatever window happens to be focused. Mapped to
-    /// `browser_unavailable` so the wire-level retry semantics match
-    /// the minimized case. The remediation hint asks the user to
-    /// switch to the Space containing the target window.
-    case targetWindowNotReachable
 
     /// Wire-level error code consumed by the dispatcher when building a
     /// `ToolResponseErr` envelope.
@@ -110,13 +66,8 @@ public enum BridgeError: Error, Equatable, Sendable {
         case .unsupportedKey,
              .invalidInput:
             return "invalid_params"
-        case .safariNotRunning,
-             .noActiveWindow,
-             .targetWindowMinimized,
-             .targetWindowNotReachable:
+        case .safariNotRunning:
             return "browser_unavailable"
-        case .webAreaNotFound:
-            return "invariant_violation"
         }
     }
 
@@ -141,19 +92,6 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "Invalid input: \(detail)"
         case .safariNotRunning:
             return "Safari is not running. Launch Safari and try again."
-        case .noActiveWindow:
-            return "Safari is running but has no open windows. " +
-                "Open a Safari window (Cmd-N) or restore a minimized one and try again."
-        case .webAreaNotFound:
-            return "Could not find an active web area in Safari. " +
-                "Try resizing the window or switching tabs, then retry."
-        case .targetWindowMinimized:
-            return "The Safari window for this tab is minimized. " +
-                "Unminimize it before using keyboard or mouse actions."
-        case .targetWindowNotReachable:
-            return "The Safari window for this tab cannot be made the key window. " +
-                "It may be fullscreen in another Mission Control Space — " +
-                "switch to that Space and try again."
         }
     }
 }

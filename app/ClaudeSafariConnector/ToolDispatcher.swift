@@ -28,10 +28,21 @@ protocol InputEventBridge: AnyObject {
 /// `browser.windows.update`, which Safari does not honor reliably from a
 /// Web Extension context.
 ///
+/// Also exposes `setSafariWindowFront` — used by the `computer` native
+/// fast-path to route ref-less keystrokes/clicks to the correct Safari
+/// window in multi-window sessions WITHOUT bringing Safari to the macOS
+/// foreground. This is the sandbox-compatible replacement for the AX-based
+/// "set main window" approach (which a sandboxed app cannot perform on
+/// another process — see `docs/ENTITLEMENTS.md`).
+///
 /// Conformance is provided by `AppleScriptBridge`.
 protocol WindowControlBridge: AnyObject {
     func resizeSafariWindow(width: Int, height: Int) throws
     func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws
+    /// Reorder Safari's internal window stack so `windowId` is the
+    /// front-most window. Does NOT activate Safari at the macOS app level —
+    /// keyboard focus stays with whatever app the user is currently using.
+    func setSafariWindowFront(windowId: Int) throws
 }
 
 /// Routes MCP `tools/call` invocations to either:
@@ -492,14 +503,19 @@ final class ToolDispatcher: @unchecked Sendable {
     /// center.
     ///
     /// In every native dispatch — including coordinate-only clicks — we
-    /// make a JS `_resolveOnly` hop to fetch the target tab's viewport
-    /// rect in screen coordinates. This makes the screen-coord
-    /// translation per-tab correct: in multi-window Safari, the
-    /// hop runs in the requested tab's content world, so
-    /// `window.screenX`/`screenY` reflect THAT tab's window — not
-    /// whatever AX picks as the first window. The hop ALSO activates
-    /// the tab in its window (`chrome.tabs.update({active: true})`) so
-    /// type/key events land in the right place.
+    /// make a JS `_resolveOnly` hop. JS owns coordinate translation
+    /// entirely: it knows `window.screenX/Y` for the target tab's
+    /// window, so it returns a screen-coordinate point + the target
+    /// window's `windowId`. Swift just dispatches the CGEvent at that
+    /// point. JS also activates the tab (`chrome.tabs.update({active:
+    /// true})`) so subsequent type/key events land in the right place.
+    ///
+    /// Why JS owns translation: a sandboxed macOS app cannot use
+    /// cross-app Accessibility APIs to read another process's window
+    /// geometry. AX queries silently fail at the sandbox-IPC layer
+    /// regardless of TCC grants. JS in the content script is the only
+    /// sandbox-compatible source of truth for per-tab window position.
+    /// See `docs/ENTITLEMENTS.md` for the sandbox-vs-AX rationale.
     private func dispatchComputerNatively(params: JSONValue) async throws -> JSONValue? {
         guard let bridge = inputBridge else { return nil }
         guard case let .object(obj) = params else { return nil }
@@ -515,67 +531,43 @@ final class ToolDispatcher: @unchecked Sendable {
             let hasRef = obj["ref"] != nil && !isJSONNull(obj["ref"])
             // Neither present → defer to JS for a helpful error message.
             // (When both are present, `coordinate` wins by precedence and
-            // we still go through resolve-only to fetch the window rect
-            // for the target tab.)
+            // we still go through resolve-only so JS can translate.)
             guard hasCoordinate || hasRef else { return nil }
             let pid = try requireSafariPid()
-            // Single JS hop: returns the target tab's window rect (always)
-            // plus, when `ref` was supplied, the ref's center coordinate.
-            // The resolve hop also activates the tab.
+            // Permission check before the JS hop — surfaces a clean
+            // `permission_denied` error rather than letting CGEvent.post
+            // silently no-op when Accessibility is denied.
+            try requireAccessibility()
+            // Single JS hop: returns the screen-coordinate point for
+            // either the user-supplied viewport coordinate or the ref's
+            // resolved rect-center, plus the target tab's AppleScript
+            // windowId. The hop also activates the tab.
             //
             // For ref-bearing clicks the resolve MUST succeed — without
             // the ref→coordinate translation the click has no target.
-            // For coordinate-bearing clicks we tolerate resolve failure
-            // and fall back to AX-only translation (front-window WebArea).
-            let resolved: ResolveOnlyResult
-            do {
-                resolved = try await resolveOnly(
-                    action: action,
-                    tabId: obj["tabId"],
-                    ref: hasCoordinate ? nil : obj["ref"]
+            // For coordinate-bearing clicks resolve failure is also fatal:
+            // without `window.screenX/Y` from the content world there's no
+            // sandbox-compatible way to translate viewport→screen.
+            let viewportObj = hasCoordinate
+                ? try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
+                : nil
+            let resolved = try await resolveOnly(
+                action: action,
+                tabId: obj["tabId"],
+                ref: hasCoordinate ? nil : obj["ref"],
+                viewport: viewportObj
+            )
+            guard let screenPoint = resolved.screenCoordinate else {
+                throw DispatchError.internalError(
+                    "resolve-only: JS returned no screenCoordinate for \(action)"
                 )
-            } catch {
-                if !hasCoordinate {
-                    throw error  // ref-only: cannot proceed without resolve
-                }
-                logger.warning(
-                    "resolveOnly failed for coordinate \(action); falling back to AX-only: \(String(describing: error), privacy: .public)"
-                )
-                resolved = ResolveOnlyResult(windowScreenRect: nil, coordinate: nil)
-            }
-            let viewportPoint: CGPoint
-            if hasCoordinate {
-                viewportPoint = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
-            } else {
-                guard let refCoord = resolved.coordinate else {
-                    throw DispatchError.internalError(
-                        "resolve-only: JS returned no coordinate for ref-bearing \(action)"
-                    )
-                }
-                viewportPoint = refCoord
             }
             let modifiers = try parseModifiers(obj["modifiers"])
-            // Use the JS-reported window rect to scope the AX WebArea
-            // lookup to the matched window; fall back to AX front-window
-            // WebArea if no window rect was supplied.
-            let webAreaFrame = try requireWebAreaFrame(
-                windowScreenRect: resolved.windowScreenRect,
-                pid: pid,
-                action: action
-            )
-            let screenPoint = SafariUIQueries.viewportToScreen(viewportPoint, webAreaFrame: webAreaFrame)
-            // Make the target tab's window the key window so the click
-            // goes to it rather than whatever Safari window was
-            // previously frontmost. We pass the JS-reported window
-            // rect (not the WebArea rect) for matching — the WebArea
-            // is INSIDE the window, so its rect doesn't uniquely
-            // identify the window when sidebars / inspector panes are
-            // open. Minimized/unreachable windows are surfaced as
-            // BridgeErrors rather than silently routing keystrokes to
-            // whatever window was previously focused.
-            if let windowRect = resolved.windowScreenRect {
-                try checkSetMainWindow(pid: pid, matchingScreenRect: windowRect)
-            }
+            // Bring the target tab's Safari window to the front WITHOUT
+            // activating Safari at the macOS app level. Soft-fail on any
+            // error: events still reach Safari via postToPid, just
+            // possibly the wrong window.
+            try bringTargetWindowFront(windowId: resolved.windowId, action: action)
             switch action {
             case "left_click":    try bridge.leftClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
             case "right_click":   try bridge.rightClick(at: screenPoint, modifiers: modifiers, targetPid: pid)
@@ -584,12 +576,14 @@ final class ToolDispatcher: @unchecked Sendable {
             default: break
             }
             // Echo back the viewport coordinate the caller asked for (or
-            // resolved from the ref). The model thinks in viewport
-            // coordinates, and surfacing the internal screen-point math
-            // would just be noise.
-            var extra: [String: JSONValue] = [
-                "coordinate": jsonCoordinate(viewportPoint)
-            ]
+            // the ref). The model thinks in viewport coordinates; the
+            // screen-point math is dispatcher-internal noise.
+            var extra: [String: JSONValue] = [:]
+            if let viewportPoint = viewportObj {
+                extra["coordinate"] = jsonCoordinate(viewportPoint)
+            } else if let refCoord = resolved.viewportCoordinate {
+                extra["coordinate"] = jsonCoordinate(refCoord)
+            }
             if hasRef, case let .string(ref)? = obj["ref"] {
                 extra["ref"] = .string(ref)
                 extra["clicked"] = .bool(true)
@@ -607,29 +601,25 @@ final class ToolDispatcher: @unchecked Sendable {
             let viewportEnd = try requireCoordinate(obj["coordinate"], field: "coordinate", action: action)
             let modifiers = try parseModifiers(obj["modifiers"])
             let pid = try requireSafariPid()
-            // Drag uses the same per-tab resolve hop as click — window
-            // identification must be per-tab to handle multi-window
-            // sessions correctly. Tolerate resolve failure and fall back
-            // to AX-only translation.
-            let resolved: ResolveOnlyResult
-            do {
-                resolved = try await resolveOnly(action: action, tabId: obj["tabId"], ref: nil)
-            } catch {
-                logger.warning(
-                    "resolveOnly failed for \(action); falling back to AX-only: \(String(describing: error), privacy: .public)"
-                )
-                resolved = ResolveOnlyResult(windowScreenRect: nil, coordinate: nil)
-            }
-            let webAreaFrame = try requireWebAreaFrame(
-                windowScreenRect: resolved.windowScreenRect,
-                pid: pid,
-                action: action
+            try requireAccessibility()
+            // Drag uses the same per-tab resolve hop as click. JS
+            // translates BOTH endpoints to screen coordinates using the
+            // target tab's window position. Failure is fatal — there's
+            // no sandbox-compatible fallback.
+            let resolved = try await resolveOnly(
+                action: action,
+                tabId: obj["tabId"],
+                ref: nil,
+                viewport: viewportStart,
+                viewportEnd: viewportEnd
             )
-            let screenStart = SafariUIQueries.viewportToScreen(viewportStart, webAreaFrame: webAreaFrame)
-            let screenEnd = SafariUIQueries.viewportToScreen(viewportEnd, webAreaFrame: webAreaFrame)
-            if let windowRect = resolved.windowScreenRect {
-                try checkSetMainWindow(pid: pid, matchingScreenRect: windowRect)
+            guard let screenStart = resolved.screenCoordinate,
+                  let screenEnd = resolved.screenEndCoordinate else {
+                throw DispatchError.internalError(
+                    "resolve-only: JS returned incomplete screen coordinates for \(action)"
+                )
             }
+            try bringTargetWindowFront(windowId: resolved.windowId, action: action)
             try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
                 "start_coordinate": jsonCoordinate(viewportStart),
@@ -650,17 +640,21 @@ final class ToolDispatcher: @unchecked Sendable {
                 )
             }
             let pid = try requireSafariPid()
+            try requireAccessibility()
             // Type with no coordinate still needs to make the target
-            // tab's window key — otherwise keystrokes land in whatever
-            // tab was previously focused in some Safari window. The
-            // resolve-only hop activates the tab AND returns the
-            // window's screen rect, which we use to find the matching
-            // AX window via `setMainSafariWindow`. Best-effort: if the
-            // resolve hop fails (transient executeScript error, tab
-            // gone, etc.) we proceed with the input synthesis anyway —
+            // tab's window the front-most Safari window — otherwise
+            // keystrokes land in whatever tab was previously focused in
+            // some other Safari window. JS activates the tab and
+            // returns the AppleScript windowId; Swift asks Safari (via
+            // AppleEvents) to reorder its window stack. Both steps are
+            // sandbox-compatible.
+            //
+            // Best-effort: if the resolve hop fails (transient
+            // executeScript error, tab gone, etc.) or the AE reorder
+            // throws, we proceed with the input synthesis anyway —
             // events still reach Safari via postToPid, just possibly
             // the wrong window.
-            try await focusTargetWindow(action: action, tabId: obj["tabId"], pid: pid)
+            try await focusTargetWindow(action: action, tabId: obj["tabId"])
             try bridge.type(text: text, targetPid: pid)
             return successPayload(obj: obj, action: action, extra: [
                 "typed":  .bool(true),
@@ -679,7 +673,8 @@ final class ToolDispatcher: @unchecked Sendable {
             // Tab,Enter,Tab,Enter,Tab,Enter).
             let tokens = try parseKeySequence(text, bridge: bridge)
             let pid = try requireSafariPid()
-            try await focusTargetWindow(action: action, tabId: obj["tabId"], pid: pid)
+            try requireAccessibility()
+            try await focusTargetWindow(action: action, tabId: obj["tabId"])
             for _ in 0..<times {
                 for (keyCode, modifiers) in tokens {
                     try bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
@@ -697,136 +692,94 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
-    /// Make the target tab's window the AX-key window WITHOUT bringing
-    /// Safari to the foreground. Used by `type` and `key` to ensure
-    /// keystrokes route to the requested tab even when another Safari
-    /// window is frontmost.
+    /// Best-effort: resolve the target tab's AppleScript window and ask
+    /// Safari (via Apple Events) to make that window the front-most one.
+    /// Used by `type` / `key` (no coordinate input) where the resolve hop
+    /// is only there to (1) activate the tab in its window and (2) tell
+    /// us which Safari window to reorder.
     ///
-    /// Throws `BridgeError.targetWindowMinimized` or `.targetWindowNotReachable`
-    /// when AX detects the matched window cannot be made main — typing
-    /// keystrokes into a minimized or off-Space window would silently
-    /// route them to whatever window was previously focused, which is
-    /// worse than failing loudly with a remediation hint.
-    ///
-    /// Soft failures (resolve hop throws, JS returns no rect, no
-    /// overlapping AX window) are logged and tolerated — the
-    /// user-visible worst case is the same as the pre-fix behavior
-    /// (events route to whatever Safari window was previously focused).
-    private func focusTargetWindow(action: String, tabId: JSONValue?, pid: pid_t) async throws {
+    /// Failures (resolve hop throws, JS returns no windowId, AE reorder
+    /// fails) are logged and tolerated. The user-visible worst case is
+    /// the same as the pre-fix behavior: keystrokes still reach Safari
+    /// via postToPid, just possibly to a different Safari window than
+    /// the one hosting the target tab.
+    private func focusTargetWindow(action: String, tabId: JSONValue?) async throws {
         let resolved: ResolveOnlyResult
         do {
-            resolved = try await resolveOnly(action: action, tabId: tabId, ref: nil)
+            resolved = try await resolveOnly(action: action, tabId: tabId, ref: nil, viewport: nil)
         } catch {
             logger.warning(
                 "focusTargetWindow: resolveOnly failed for \(action); proceeding without window focus: \(String(describing: error), privacy: .public)"
             )
             return
         }
-        guard let rect = resolved.windowScreenRect else {
-            // Page-world locked down enough to hide screenX/Y.
-            // Proceed without window-focus correction.
+        guard let windowId = resolved.windowId else {
+            // JS couldn't supply a windowId (tab queried in a state
+            // where the chrome.windows lookup failed). Proceed without
+            // window-focus correction.
             return
         }
-        try checkSetMainWindow(pid: pid, matchingScreenRect: rect)
+        do {
+            try bringTargetWindowFront(windowId: windowId, action: action)
+        } catch {
+            // Swallow: `bringTargetWindowFront` already logged the cause.
+        }
     }
 
-    /// Set the matching Safari AX window as main and translate the
-    /// outcome into a thrown `BridgeError` when the failure is one
-    /// that the user can act on (minimized, off-Space). `.noMatch`
-    /// is logged but not thrown — that's a soft failure equivalent
-    /// to the pre-fix behavior (events still reach Safari via
-    /// postToPid, just possibly to the wrong window).
-    private func checkSetMainWindow(pid: pid_t, matchingScreenRect rect: CGRect) throws {
-        let outcome = SafariUIQueries.setMainSafariWindow(pid: pid, matchingScreenRect: rect)
-        switch outcome {
-        case .set:
-            return
-        case .noMatch:
-            // No AX window overlaps the requested rect. This is rare
-            // (the JS hop ran in the target tab's content world, so a
-            // missing window would mean the user closed it between
-            // the JS hop and the AX query). Soft-fail: proceed and
-            // let the user-visible worst case be the same as pre-fix.
-            logger.info(
-                "setMainSafariWindow: no AX window overlapped \(String(describing: rect), privacy: .public); proceeding without window focus"
+    /// Wrapper around `WindowControlBridge.setSafariWindowFront` that
+    /// converts the call into a no-op (with a warning log) when the
+    /// window bridge isn't wired or the AE reorder throws. The dispatcher
+    /// prefers "events reach the wrong Safari window" over "fail the
+    /// tool call entirely" — the user-visible degradation is the same
+    /// as Safari's default routing behavior.
+    private func bringTargetWindowFront(windowId: Int?, action: String) throws {
+        guard let windowId = windowId else { return }
+        guard let bridge = windowBridge else {
+            logger.warning(
+                "bringTargetWindowFront: no windowBridge wired (testing without AE); skipping reorder for \(action) windowId=\(windowId)"
             )
-        case .minimized:
-            throw BridgeError.targetWindowMinimized
-        case .notReachable:
-            throw BridgeError.targetWindowNotReachable
+            return
         }
-    }
-
-    /// Look up the AX WebArea frame to use as the viewport origin for
-    /// coordinate translation. When the JS hop supplied a
-    /// `windowScreenRect`, we scope the AX lookup to the matching window
-    /// (multi-window safe). Otherwise we fall back to AX front-window
-    /// WebArea — which is the only option when the page-world hid
-    /// `window.screenX`. In both cases we surface a distinct
-    /// `BridgeError` if the AX call cannot produce a frame.
-    private func requireWebAreaFrame(
-        windowScreenRect: CGRect?,
-        pid: pid_t,
-        action: String
-    ) throws -> CGRect {
-        guard PermissionsHelper.isAccessibilityGranted() else {
-            throw BridgeError.accessibilityDenied
+        do {
+            try bridge.setSafariWindowFront(windowId: windowId)
+        } catch {
+            logger.warning(
+                "bringTargetWindowFront: AE reorder failed for \(action) windowId=\(windowId); proceeding anyway: \(String(describing: error), privacy: .public)"
+            )
         }
-        guard SafariUIQueries.safariPid() != nil else {
-            throw BridgeError.safariNotRunning
-        }
-        if let windowRect = windowScreenRect {
-            // Primary path: scope WebArea lookup to the JS-identified
-            // window. This is the only path that yields a correct
-            // viewport origin in multi-window sessions OR when the
-            // window has a vertical tab sidebar (left-side chrome that
-            // shifts the WebArea right of the window origin).
-            if let frame = SafariUIQueries.safariWebAreaScreenFrame(
-                forWindowOf: pid,
-                matchingScreenRect: windowRect
-            ) {
-                return frame
-            }
-            // No overlapping window or no WebArea descendant — surface
-            // the structural failure rather than guessing.
-            if SafariUIQueries.safariHasAnyWindow(pid: pid) {
-                throw BridgeError.webAreaNotFound
-            }
-            throw BridgeError.noActiveWindow
-        }
-        return try requireWebAreaFrameFallback(pid: pid, action: action)
     }
 
     /// Payload returned by the JS `_resolveOnly` short-circuit. Carries
-    /// the target tab's WINDOW rect in global screen coordinates AND
-    /// (when `ref` was supplied) the ref's resolved rect-center
-    /// coordinate in viewport CSS pixels.
+    /// the screen-coordinate point Swift should dispatch to plus the
+    /// AppleScript windowId for the target tab's Safari window. The
+    /// `viewportCoordinate` field is populated only when the JS hop
+    /// resolved a ref (so the caller can echo it back to the model);
+    /// `screenEndCoordinate` only for drag.
     ///
-    /// Why window-rect (not viewport-rect): JS reports
-    /// `window.screenX/Y/outerWidth/outerHeight` — the OUTER window
-    /// bounds, which uniquely identify a window without depending on
-    /// chrome-symmetry assumptions (which break on Safari sidebars).
-    /// Swift uses this rect to find the matching AX window and then
-    /// descends into that window's AX hierarchy to read the precise
-    /// AXWebArea position, which IS the viewport origin. Clean
-    /// separation: JS owns window identity, Swift owns intra-window
-    /// geometry.
+    /// JS owns coordinate translation in full — Swift never knows the
+    /// viewport-to-screen offset because a sandboxed app cannot read
+    /// Safari's window geometry via AX. JS sees `window.screenX/Y` from
+    /// its content world and does the arithmetic there.
     struct ResolveOnlyResult {
-        let windowScreenRect: CGRect?
-        let coordinate: CGPoint?
+        let screenCoordinate: CGPoint?
+        let screenEndCoordinate: CGPoint?
+        let viewportCoordinate: CGPoint?
+        let windowId: Int?
     }
 
-    /// Ask the JS-side `computer` handler to resolve viewport geometry
-    /// (and optionally a `ref`'s rect-center) for the target tab WITHOUT
-    /// dispatching synthetic events. Used by every native CGEvent
-    /// dispatch (click-family, drag, type, key) to:
-    ///   1. Get the target tab's viewport-in-screen rect so coordinate
-    ///      translation is per-tab correct (multi-window safe).
+    /// Ask the JS-side `computer` handler to translate viewport coords
+    /// to screen coords (and optionally resolve a `ref`'s rect-center)
+    /// for the target tab WITHOUT dispatching synthetic events. Used by
+    /// every native CGEvent dispatch (click-family, drag, type, key) to:
+    ///   1. Compute the screen-coordinate point Swift should dispatch
+    ///      to — JS knows `window.screenX/Y` for the target tab's
+    ///      window and is the only sandbox-compatible source of truth.
     ///   2. Resolve any `ref` to its bounding-rect center.
     ///   3. Activate the target tab in its window via
     ///      `chrome.tabs.update({active: true})` so subsequent
-    ///      keystrokes land in the right place. The JS handler does
-    ///      this on every `_resolveOnly` call.
+    ///      keystrokes land in the right place.
+    ///   4. Return the AppleScript windowId so Swift can ask Safari
+    ///      (via Apple Events) to reorder its window stack.
     ///
     /// The `_resolveOnly` flag is invisible to MCP clients (stripped at
     /// the MCP-server boundary in `MCPServer.swift`); only this
@@ -837,21 +790,29 @@ final class ToolDispatcher: @unchecked Sendable {
     private func resolveOnly(
         action: String,
         tabId: JSONValue?,
-        ref: JSONValue?
+        ref: JSONValue?,
+        viewport: CGPoint?,
+        viewportEnd: CGPoint? = nil
     ) async throws -> ResolveOnlyResult {
-        // Modifiers, start_coordinate, text, etc. are deliberately
-        // OMITTED from the resolve-only payload. The JS resolve path
-        // doesn't dispatch DOM events — it only reads geometry and
-        // (optionally) resolves a ref — so it would do nothing with
-        // those fields. Keeping the payload minimal also avoids
-        // exposing dispatcher-side state (modifier mask, drag start)
-        // to the page-world resolution code.
+        // Modifiers, text, etc. are deliberately OMITTED from the
+        // resolve-only payload. The JS resolve path doesn't dispatch
+        // DOM events — it only computes geometry and (optionally)
+        // resolves a ref — so it would do nothing with those fields.
+        // Keeping the payload minimal also avoids exposing
+        // dispatcher-side state (modifier mask) to the page-world
+        // resolution code.
         var resolveObj: [String: JSONValue] = [
             "action":       .string(action),
             "_resolveOnly": .bool(true)
         ]
         if let tabId = tabId { resolveObj["tabId"] = tabId }
         if let ref = ref { resolveObj["ref"] = ref }
+        if let viewport = viewport {
+            resolveObj["coordinate"] = jsonCoordinate(viewport)
+        }
+        if let viewportEnd = viewportEnd {
+            resolveObj["start_coordinate"] = jsonCoordinate(viewportEnd)
+        }
 
         let result: JSONValue
         if let override = dispatchViaSafariOverride {
@@ -866,37 +827,47 @@ final class ToolDispatcher: @unchecked Sendable {
             )
         }
 
-        var coord: CGPoint?
+        // `screenCoordinate` is the primary output — JS-computed
+        // screen-space point Swift dispatches CGEvent at. Required for
+        // all click/drag paths; absent for type/key resolves where only
+        // the windowId matters.
+        var screenCoord: CGPoint?
+        if case let .array(arr)? = resp["screenCoordinate"], arr.count == 2 {
+            let x = try numericDouble(arr[0], context: "resolve-only screenCoordinate[0]")
+            let y = try numericDouble(arr[1], context: "resolve-only screenCoordinate[1]")
+            screenCoord = CGPoint(x: x, y: y)
+        }
+        var screenEnd: CGPoint?
+        if case let .array(arr)? = resp["screenEndCoordinate"], arr.count == 2 {
+            let x = try numericDouble(arr[0], context: "resolve-only screenEndCoordinate[0]")
+            let y = try numericDouble(arr[1], context: "resolve-only screenEndCoordinate[1]")
+            screenEnd = CGPoint(x: x, y: y)
+        }
+        // Viewport coordinate echoed back for ref-bearing resolves so
+        // the dispatcher can return it to the MCP caller verbatim.
+        var viewportCoord: CGPoint?
         if case let .array(arr)? = resp["coordinate"], arr.count == 2 {
             let x = try numericDouble(arr[0], context: "resolve-only coordinate[0]")
             let y = try numericDouble(arr[1], context: "resolve-only coordinate[1]")
-            coord = CGPoint(x: x, y: y)
+            viewportCoord = CGPoint(x: x, y: y)
+        }
+        // AppleScript window id (NOT the Web Extension windowId — see
+        // `AppleScriptBridge.setSafariWindowFront`'s docstring). JS
+        // looks it up via `chrome.windows.get` + a small AppleScript
+        // hop — present whenever JS could identify the target window.
+        var windowId: Int?
+        if case let .int(v)? = resp["windowId"] {
+            windowId = Int(v)
+        } else if case let .double(v)? = resp["windowId"] {
+            windowId = Int(v)
         }
 
-        // Accept the new `windowScreenRect` name first; fall back to the
-        // legacy `viewportScreenRect` for backward compatibility with
-        // older extension JS that hasn't been rebuilt yet. Either field
-        // carries the same wire shape (x, y, width, height); semantic
-        // shift is that the new field reports the OUTER window rect
-        // (screenX/Y + outerWidth/Height) for AX-window matching, while
-        // the old field reported a chrome-adjusted viewport rect that
-        // mis-handled vertical sidebars.
-        let rectField: JSONValue?
-        if let v = resp["windowScreenRect"] {
-            rectField = v
-        } else {
-            rectField = resp["viewportScreenRect"]
-        }
-        var rect: CGRect?
-        if case let .object(rectObj)? = rectField {
-            let rx = try numericDouble(rectObj["x"] ?? .null, context: "windowScreenRect.x")
-            let ry = try numericDouble(rectObj["y"] ?? .null, context: "windowScreenRect.y")
-            let rw = try numericDouble(rectObj["width"] ?? .null, context: "windowScreenRect.width")
-            let rh = try numericDouble(rectObj["height"] ?? .null, context: "windowScreenRect.height")
-            rect = CGRect(x: rx, y: ry, width: rw, height: rh)
-        }
-
-        return ResolveOnlyResult(windowScreenRect: rect, coordinate: coord)
+        return ResolveOnlyResult(
+            screenCoordinate: screenCoord,
+            screenEndCoordinate: screenEnd,
+            viewportCoordinate: viewportCoord,
+            windowId: windowId
+        )
     }
 
     /// Look up Safari's PID; throw `BridgeError.safariNotRunning` if
@@ -914,55 +885,14 @@ final class ToolDispatcher: @unchecked Sendable {
         return pid
     }
 
-    /// AX-only fallback for the viewport origin: looks up Safari's
-    /// front-window `AXWebArea` frame. Reached when the JS
-    /// `_resolveOnly` hop didn't return a window rect (page-world
-    /// hid `window.screenX/Y`) or when the resolve hop threw and the
-    /// caller chose to fall back rather than propagate.
-    ///
-    /// Limitation: in multi-window Safari sessions this returns the
-    /// FIRST AX window's WebArea — which may not be the target tab's
-    /// window. The window-scoped variant
-    /// (`safariWebAreaScreenFrame(forWindowOf:matchingScreenRect:)`)
-    /// is preferred when a JS window rect is available.
-    ///
-    /// Failure classification — we deliberately surface DISTINCT
-    /// `BridgeError` variants so user-facing remediation messages match
-    /// the actual cause:
-    ///
-    ///   - Accessibility denied → `accessibilityDenied`. The bridge's
-    ///     permission check would normally catch this, but the AX read
-    ///     here happens before the bridge call.
-    ///   - Safari not running → `safariNotRunning` (different message
-    ///     than "no window": prompts the user to LAUNCH Safari).
-    ///   - Safari running but no AX windows → `noActiveWindow` (prompts
-    ///     the user to OPEN or restore a window).
-    ///   - Safari running with windows but no `AXWebArea` →
-    ///     `webAreaNotFound` (prompts the user to resize or switch
-    ///     tabs — usually means an AX-tree transition window).
-    private func requireWebAreaFrameFallback(pid: pid_t, action: String) throws -> CGRect {
+    /// Check Accessibility (Input Monitoring for CGEvent purposes). The
+    /// grant is required to POST CGEvents to another process. We check
+    /// up-front so the user gets a `permission_denied` error rather
+    /// than a silent no-op when the post is gated by macOS.
+    private func requireAccessibility() throws {
         guard PermissionsHelper.isAccessibilityGranted() else {
             throw BridgeError.accessibilityDenied
         }
-        // Re-check Safari presence: requireSafariPid is called by every
-        // entry point but the PID could have gone stale between then
-        // and now (Safari quit mid-call). Cheap to re-check.
-        guard SafariUIQueries.safariPid() != nil else {
-            throw BridgeError.safariNotRunning
-        }
-        // Walk the AX hierarchy. `safariWebAreaScreenFrame` returns nil
-        // for several distinguishable failure modes — split them out
-        // here so the wire error code matches the actual cause.
-        if let frame = SafariUIQueries.safariWebAreaScreenFrame(pid: pid) {
-            return frame
-        }
-        // Distinguish "no windows" from "windows but no WebArea" by
-        // querying the AX window list directly. This is a single AX
-        // round-trip and runs only on the rare fallback path.
-        if SafariUIQueries.safariHasAnyWindow(pid: pid) {
-            throw BridgeError.webAreaNotFound
-        }
-        throw BridgeError.noActiveWindow
     }
 
     /// Maximum characters accepted by `computer.type` in a single tool
@@ -1201,20 +1131,6 @@ final class ToolDispatcher: @unchecked Sendable {
             data["bundleId"] = .string(bundleId)
         case .appleScriptFailed(_, let osCode):
             data["appleScriptCode"] = .int(Int64(osCode))
-        case .targetWindowMinimized:
-            // Machine-readable taxonomy so callers can differentiate
-            // a minimized-window error from other browser_unavailable
-            // states (Safari quit, no AX window) without parsing the
-            // human-readable description.
-            data["requires"] = .string("unminimize_target_window")
-            data["hint"] = .string(error.description)
-        case .targetWindowNotReachable:
-            // Off-Space / fullscreen-in-another-Space failure. The
-            // remediation requires the user to switch Spaces — we
-            // can't do it from sandboxed code without an entitlement
-            // that's not granted to a Mac App Store binary.
-            data["requires"] = .string("switch_to_target_window_space")
-            data["hint"] = .string(error.description)
         default:
             break
         }

@@ -19,33 +19,23 @@ final class WireProtocolClarityTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        // Stub Safari PID + WebArea frame so the dispatcher's native path
-        // doesn't need a real Safari process. The denial tests use a
-        // `DenyingInputBridge` that throws before any PID/frame is read,
-        // but the dispatcher's `requireSafariPid` / `requireWebAreaFrame`
-        // run BEFORE the bridge call — they'd surface a misleading
-        // `safariNotRunning` error if Safari weren't found, masking the
-        // permission-denial path we're trying to test.
+        // Stub Safari PID so the dispatcher's native path doesn't need a
+        // real Safari process. The denial tests use a `DenyingInputBridge`
+        // that throws before the bridge call, but the dispatcher's
+        // `requireSafariPid` runs BEFORE the bridge — it'd surface a
+        // misleading `safariNotRunning` error if Safari weren't found,
+        // masking the permission-denial path we're trying to test.
+        // Accessibility is also pre-checked by the dispatcher before
+        // dispatching CGEvents — keep it granted so the denial paths we
+        // DO want to test (Accessibility throwing from the input bridge,
+        // Apple Events denial from the window bridge) are reachable.
         PermissionsHelper.accessibilityOverride = true
         SafariUIQueries.safariPidOverride = 12345
-        SafariUIQueries.webAreaFrameOverride = CGRect(x: 0, y: 0, width: 1280, height: 720)
-        // Identity webAreaInWindowOverride so the AX WebArea inside the
-        // matched window matches the JS-supplied window rect. Same
-        // rationale as ToolDispatcherTests.
-        SafariUIQueries.webAreaInWindowOverride = { rect in rect }
-        // No-op setMainWindow so the AX call doesn't touch the real
-        // hierarchy. Same rationale as ToolDispatcherTests.
-        SafariUIQueries.setMainWindowOverride = { _ in true }
     }
 
     override func tearDown() {
         PermissionsHelper.accessibilityOverride = nil
         SafariUIQueries.safariPidOverride = nil
-        SafariUIQueries.webAreaFrameOverride = nil
-        SafariUIQueries.webAreaInWindowOverride = nil
-        SafariUIQueries.setMainWindowOverride = nil
-        SafariUIQueries.setMainWindowOutcomeOverride = nil
-        SafariUIQueries.setMainWindowCalls.removeAll()
         super.tearDown()
     }
 
@@ -582,6 +572,7 @@ final class WireProtocolClarityTests: XCTestCase {
         init(error: BridgeError) { self.error = error }
         func resizeSafariWindow(width: Int, height: Int) throws { throw error }
         func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws { throw error }
+        func setSafariWindowFront(windowId: Int) throws { throw error }
     }
 
     /// Build a dispatcher with the supplied bridges.
@@ -607,18 +598,18 @@ final class WireProtocolClarityTests: XCTestCase {
             inputBridge: input,
             windowBridge: window
         )
+        // Default resolve-only response: report (100, 200) as the
+        // screen-coordinate the dispatcher should dispatch CGEvent at,
+        // plus a stub windowId. The denial tests don't actually care
+        // about the screen point — they fail at the bridge call before
+        // it matters — but the dispatcher requires SOME screen coord
+        // for click/drag paths or it throws `internalError`.
         dispatcher.dispatchViaSafariOverride = { _, _ in
-            let f: CGRect = SafariUIQueries.webAreaFrameOverride.flatMap { $0 }
-                ?? CGRect(x: 0, y: 0, width: 1280, height: 720)
             return .object([
-                "ok":      .bool(true),
-                "clicked": .bool(true),
-                "windowScreenRect": .object([
-                    "x":      .double(f.origin.x),
-                    "y":      .double(f.origin.y),
-                    "width":  .double(f.size.width),
-                    "height": .double(f.size.height)
-                ])
+                "ok":               .bool(true),
+                "clicked":          .bool(true),
+                "screenCoordinate": .array([.double(100), .double(200)]),
+                "windowId":         .int(1)
             ])
         }
         return dispatcher

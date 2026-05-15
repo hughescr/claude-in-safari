@@ -24,10 +24,14 @@ import Foundation
 /// ### Coordinate space
 ///
 /// `point` values are global screen points (top-left origin), which is
-/// what `CGEvent` consumes natively. The `ToolDispatcher` is responsible
-/// for translating from MCP-level viewport CSS pixels to screen points
-/// using `SafariUIQueries.viewportToScreen`. This bridge knows nothing
-/// about Safari's window geometry; it just posts events to the named PID.
+/// what `CGEvent` consumes natively. Viewport→screen translation happens
+/// in the JS `_resolveOnly` hop (which knows `window.screenX/Y` for the
+/// target tab); the `ToolDispatcher` just forwards the JS-supplied screen
+/// point to this bridge. A sandboxed macOS app can't use Accessibility
+/// APIs to read another process's window geometry, so JS is the only
+/// sandbox-compatible source of truth — see `docs/ENTITLEMENTS.md`. This
+/// bridge knows nothing about Safari's window geometry; it just posts
+/// events to the named PID.
 ///
 /// ### Permission gating
 ///

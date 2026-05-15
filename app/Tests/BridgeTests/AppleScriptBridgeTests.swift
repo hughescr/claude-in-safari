@@ -192,4 +192,119 @@ final class AppleScriptBridgeTests: XCTestCase {
         XCTAssertTrue(err.description.contains("Develop"),
                       "description must surface the Safari-specific hint, got: \(err.description)")
     }
+
+    // MARK: - setSafariWindowFront
+
+    /// `setSafariWindowFront(windowId:)` builds the Safari `set index of
+    /// window id N to 1` AppleScript exactly so Safari reorders the
+    /// matching window to the front WITHOUT calling `activate` (which
+    /// would foreground Safari and steal keyboard focus from the user).
+    func testSetSafariWindowFront_emitsSetIndexOneScript() throws {
+        let bridge = AppleScriptBridge()
+        var seenSource: String?
+        var seenTarget: String?
+        var seenIsJS: Bool?
+        bridge.executeAppleScriptOverride = { source, target, isJS in
+            seenSource = source
+            seenTarget = target
+            seenIsJS = isJS
+            return NSAppleEventDescriptor.null()
+        }
+        try bridge.setSafariWindowFront(windowId: 42)
+
+        // The crucial invariant: `set index of window id N to 1`. If a
+        // future refactor accidentally adds `activate` to this script,
+        // Safari will come forward and steal focus — exactly what the
+        // whole architecture is trying to avoid.
+        XCTAssertNotNil(seenSource)
+        XCTAssertTrue(seenSource?.contains("set index of window id 42 to 1") == true,
+                      "script must reorder window 42 to index 1, got: \(seenSource ?? "nil")")
+        // Guard against a regression that adds `activate` to the script.
+        XCTAssertFalse(seenSource?.contains("activate") == true,
+                       "setSafariWindowFront MUST NOT call `activate` — that would foreground Safari")
+        XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
+        // `set index` is not a `do JavaScript` call — surfacing `1002`
+        // from it must NOT be misclassified as a Develop-menu denial.
+        XCTAssertEqual(seenIsJS, false)
+    }
+
+    /// Invalid windowId (non-positive) is rejected at the bridge before
+    /// any AppleScript is generated. Apple Events have non-trivial cost
+    /// (consent prompt on first use, IPC round-trip every call) — bad
+    /// inputs should fail fast.
+    func testSetSafariWindowFront_rejectsZeroAndNegativeIds() {
+        let bridge = AppleScriptBridge()
+        var overrideInvoked = false
+        bridge.executeAppleScriptOverride = { _, _, _ in
+            overrideInvoked = true
+            return NSAppleEventDescriptor.null()
+        }
+        for id in [0, -1, -42] {
+            do {
+                try bridge.setSafariWindowFront(windowId: id)
+                XCTFail("expected invalidInput for windowId=\(id)")
+            } catch let err as BridgeError {
+                guard case .invalidInput = err else {
+                    XCTFail("expected invalidInput, got \(err)")
+                    return
+                }
+            } catch {
+                XCTFail("expected BridgeError, got \(error)")
+            }
+        }
+        XCTAssertFalse(overrideInvoked,
+                       "AppleScript engine must not be invoked for invalid windowIds")
+    }
+
+    /// AppleScript errors (e.g. "Can't get window id N" when the window
+    /// was closed between the JS resolve hop and the AE call) propagate
+    /// up as `appleScriptFailed`. The dispatcher swallows these so the
+    /// user-visible behavior is just "events reach the wrong Safari
+    /// window" rather than a tool failure — but the bridge itself
+    /// surfaces them honestly.
+    func testSetSafariWindowFront_propagatesAppleScriptFailure() {
+        let bridge = AppleScriptBridge()
+        bridge.executeAppleScriptOverride = { _, _, _ in
+            throw BridgeError.appleScriptFailed(
+                message: "Safari got an error: Can't get window id 42.",
+                code: -1728
+            )
+        }
+        do {
+            try bridge.setSafariWindowFront(windowId: 42)
+            XCTFail("expected appleScriptFailed")
+        } catch let err as BridgeError {
+            guard case .appleScriptFailed(_, let code) = err else {
+                XCTFail("expected appleScriptFailed, got \(err)")
+                return
+            }
+            XCTAssertEqual(code, -1728)
+        } catch {
+            XCTFail("expected BridgeError, got \(error)")
+        }
+    }
+
+    /// Apple Events denial (`-1743`) propagates as `appleEventsDenied`
+    /// — the dispatcher then surfaces it to the MCP caller with
+    /// `requires: apple_events_grant`. Tested at the
+    /// `mapAppleScriptErrorCode` level too, but worth a bridge-level
+    /// integration check.
+    func testSetSafariWindowFront_propagatesAppleEventsDenied() {
+        let bridge = AppleScriptBridge()
+        bridge.executeAppleScriptOverride = { _, target, _ in
+            throw BridgeError.appleEventsDenied(bundleId: target)
+        }
+        do {
+            try bridge.setSafariWindowFront(windowId: 42)
+            XCTFail("expected appleEventsDenied")
+        } catch let err as BridgeError {
+            guard case .appleEventsDenied(let bundleId, _) = err else {
+                XCTFail("expected appleEventsDenied, got \(err)")
+                return
+            }
+            XCTAssertEqual(bundleId, AppleScriptBridge.safariBundleId)
+        } catch {
+            XCTFail("expected BridgeError, got \(error)")
+        }
+    }
 }

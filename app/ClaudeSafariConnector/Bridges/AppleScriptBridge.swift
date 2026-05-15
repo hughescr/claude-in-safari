@@ -44,6 +44,16 @@ public final class AppleScriptBridge: WindowControlBridge {
     /// Used for the Apple Events permission check on every call.
     public static let safariBundleId = "com.apple.Safari"
 
+    /// Test seam: when non-nil, `executeAppleScript` invokes this closure
+    /// instead of compiling+running real AppleScript. Tests use it to
+    /// observe the source that would have been sent to Safari and to
+    /// simulate Apple-Events failures (e.g. `appleScriptFailed`,
+    /// `appleEventsDenied`) without driving a real consent flow. The
+    /// closure receives `(source, target, isJavaScriptCall)` so tests can
+    /// assert on the script text and target bundle id; throwing from the
+    /// closure mimics an AppleScript error reaching the caller.
+    public var executeAppleScriptOverride: ((String, String, Bool) throws -> NSAppleEventDescriptor)?
+
     public init() {}
 
     // MARK: - Safari window management
@@ -73,6 +83,49 @@ public final class AppleScriptBridge: WindowControlBridge {
         // "Develop > Allow JavaScript from Apple Events" toggle. Pass
         // `isJavaScriptCall: false` so the mapper falls through to
         // `appleScriptFailed` for that code.
+        _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
+    }
+
+    /// Make the Safari window with the given AppleScript window id the
+    /// front-most window WITHOUT bringing Safari to the macOS foreground.
+    ///
+    /// `tell application "Safari" to set index of window id N to 1`
+    /// reorders Safari's internal window stack — it does NOT call
+    /// `activate`, so the current foreground app retains keyboard focus.
+    /// Combined with `CGEvent.postToPid(safariPid)`, this routes synthetic
+    /// keystrokes and ref-less mouse events to the right Safari window in
+    /// multi-window sessions even when Safari is in the background.
+    ///
+    /// Why AppleEvents (and not AX): a sandboxed macOS app cannot use
+    /// cross-app Accessibility APIs to reorder another process's windows.
+    /// `AXUIElementSetAttributeValue(_, kAXMainAttribute, …)` silently
+    /// fails at the sandbox-IPC layer. We have an Apple Events temporary
+    /// exception entitlement for Safari (see `docs/ENTITLEMENTS.md`), so
+    /// the `set index` Apple Event reaches Safari and succeeds.
+    ///
+    /// Limitation: AppleScript window IDs are NOT the same as the
+    /// Web Extension `chrome.windows` IDs. The dispatcher passes the
+    /// AppleScript ID through from a JS-side `windowId` lookup (see
+    /// `doResolveOnly`). If the IDs ever diverge — Apple has not
+    /// documented their relationship and there's no Web Extension API to
+    /// query the AppleScript id — `set index` will throw an AppleScript
+    /// "can't get window id N" error which we propagate as
+    /// `appleScriptFailed`. Empirically the two IDs match in current
+    /// Safari versions; if that changes the manual smoke procedure in
+    /// `docs/MANUAL_SMOKE.md` will catch it.
+    public func setSafariWindowFront(windowId: Int) throws {
+        guard windowId > 0 else {
+            throw BridgeError.invalidInput("setSafariWindowFront: windowId must be positive, got \(windowId)")
+        }
+        let source = """
+        tell application "Safari"
+            set index of window id \(windowId) to 1
+        end tell
+        """
+        // `set index` is a plain Apple Event, not `do JavaScript`. A
+        // `1002` here would be a generic AppleScript error (typically
+        // "Safari got an error: Can't get window id N" — the requested
+        // window doesn't exist anymore), not a Develop-menu denial.
         _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
     }
 
@@ -117,6 +170,12 @@ public final class AppleScriptBridge: WindowControlBridge {
         target: String = AppleScriptBridge.safariBundleId,
         isJavaScriptCall: Bool = false
     ) throws -> NSAppleEventDescriptor {
+        // Test seam: when overridden, skip the real AppleScript engine
+        // entirely so unit tests can observe the generated source +
+        // simulate Apple-Events failures.
+        if let override = executeAppleScriptOverride {
+            return try override(source, target, isJavaScriptCall)
+        }
         // No pre-flight permission gate: the natural-trigger pattern lets
         // TCC surface its consent prompt on the first real execution.
         // `mapAppleScriptErrorCode` translates `-1743` / `-10005` (and the

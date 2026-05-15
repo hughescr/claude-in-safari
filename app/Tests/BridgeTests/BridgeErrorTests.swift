@@ -32,34 +32,6 @@ final class BridgeErrorTests: XCTestCase {
         XCTAssertEqual(BridgeError.safariNotRunning.errorCode, "browser_unavailable")
     }
 
-    /// `noActiveWindow` and `webAreaNotFound` were split out from the
-    /// catch-all `safariNotRunning` to distinguish "Safari running, no
-    /// windows" and "Safari running, no WebArea" from "Safari not
-    /// running at all" — the user-facing remediation differs and
-    /// callers benefit from distinct wire codes.
-    func testNoActiveWindowMapsToBrowserUnavailable() {
-        XCTAssertEqual(BridgeError.noActiveWindow.errorCode, "browser_unavailable")
-        XCTAssertTrue(BridgeError.noActiveWindow.description.contains("no open windows"))
-    }
-
-    func testWebAreaNotFoundMapsToInvariantViolation() {
-        XCTAssertEqual(BridgeError.webAreaNotFound.errorCode, "invariant_violation")
-        XCTAssertTrue(BridgeError.webAreaNotFound.description.contains("web area"))
-    }
-
-    /// Minimized / not-reachable map to `browser_unavailable` so client
-    /// retry semantics match the soft transient cases — the user can
-    /// unminimize or switch Spaces and retry.
-    func testTargetWindowMinimizedMapsToBrowserUnavailable() {
-        XCTAssertEqual(BridgeError.targetWindowMinimized.errorCode, "browser_unavailable")
-        XCTAssertTrue(BridgeError.targetWindowMinimized.description.localizedCaseInsensitiveContains("minimized"))
-    }
-
-    func testTargetWindowNotReachableMapsToBrowserUnavailable() {
-        XCTAssertEqual(BridgeError.targetWindowNotReachable.errorCode, "browser_unavailable")
-        XCTAssertTrue(BridgeError.targetWindowNotReachable.description.localizedCaseInsensitiveContains("space"))
-    }
-
     func testDescriptionsAreNonEmpty() {
         let cases: [BridgeError] = [
             .accessibilityDenied,
@@ -68,10 +40,6 @@ final class BridgeErrorTests: XCTestCase {
             .unsupportedKey("zz"),
             .invalidInput("nope"),
             .safariNotRunning,
-            .noActiveWindow,
-            .webAreaNotFound,
-            .targetWindowMinimized,
-            .targetWindowNotReachable,
         ]
         for err in cases {
             XCTAssertFalse(err.description.isEmpty, "\(err) has empty description")
