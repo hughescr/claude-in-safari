@@ -5,26 +5,28 @@ import Darwin
 
 /// Tests for `ToolDispatcher`'s native fast-path.
 ///
-/// Architecture under test: the dispatcher delegates viewport→screen
-/// translation to the JS `_resolveOnly` hop entirely. JS returns a
-/// screen-coordinate point (computed from `window.screenX/Y` for the
-/// target tab) plus the target tab's URL, used as the cross-runtime
-/// window-match key for the AE reorder (Safari AppleScript window ids
-/// are NOT the same numbers as `chrome.windows.id`, so URL match is
-/// the only stable identifier shared by both sides).
-/// Swift dispatches the CGEvent at the JS-supplied screen point via
-/// `CGEvent.postToPid`, then asks the AppleScript window bridge to
-/// reorder Safari's window stack via `setSafariWindowFront(matchingTabURL:)`
-/// (no AX involvement — see `docs/ENTITLEMENTS.md` for the
-/// sandbox-vs-AX rationale).
+/// Architecture under test:
+///
+/// **Mouse actions** (left_click, right_click, double_click, triple_click,
+/// left_click_drag, scroll, hover): handled entirely by the JS extension via
+/// synthetic DOM events (`isTrusted: false`). `dispatchComputerNatively`
+/// returns nil for all mouse actions, deferring to the `dispatchViaSafari`
+/// path. The CGEvent bridge is never called for mouse input. This sidesteps
+/// the WebKit `acceptsFirstMouse` background-window limitation.
+///
+/// **Keyboard actions** (type, key): native CGEvent path (`isTrusted: true`).
+/// The dispatcher uses a `_resolveOnly` JS hop to discover the target tab's
+/// URL for `setSafariWindowFront(matchingTabURL:)` — this reorders Safari's
+/// internal window stack without activating Safari at the macOS app level.
 ///
 /// All tests drive the dispatcher with fake bridges; nothing here posts
 /// real CGEvents or runs AppleScript.
 final class ToolDispatcherTests: XCTestCase {
 
     /// Stub PID so the native dispatch path doesn't need a real Safari
-    /// process. Key/type tests use this PID; click tests use it as the
-    /// target for `postToPid`.
+    /// process. Type/key tests use this PID as the target for `postToPid`.
+    /// Mouse click/drag tests no longer use CGEvent so the PID is only
+    /// needed here to satisfy the setUp override.
     static let stubSafariPid: pid_t = 12345
 
     override func setUp() {
@@ -195,8 +197,9 @@ final class ToolDispatcherTests: XCTestCase {
     ///   - a `FakeInputBridge` / `FakeWindowBridge`,
     ///   - a default `dispatchViaSafariOverride` that echoes the caller's
     ///     coordinate back as the screenCoordinate and reports a stub
-    ///     windowMatchURL. Coordinate-bearing click tests that don't care
-    ///     about window translation get viewport==screen by default.
+    ///     windowMatchURL. Mouse-action tests override this to control
+    ///     the JS stub return value. Type/key tests use it to supply
+    ///     windowMatchURL for the AE reorder hop.
     ///     Tests that need specific behavior override after construction.
     ///
     /// The mailbox is constructed but never started — none of these
@@ -365,34 +368,28 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
-    // MARK: - Bug 2: ref/coordinate routing on click actions
+    // MARK: - Mouse click routing (JS synthetic DOM events)
 
-    /// Coordinate-based click: the dispatcher must hand the viewport
-    /// coordinate to the JS resolve hop and dispatch at the
-    /// JS-supplied screen coordinate (no Swift-side translation).
-    func testClick_withCoordinate_dispatchesAtJSSuppliedScreenCoordinate() async throws {
+    /// Coordinate-based click: mouse clicks are now handled entirely by the
+    /// JS synthetic DOM event path. The native CGEvent bridge must NOT be
+    /// called — `dispatchComputerNatively` returns nil for all mouse actions.
+    func testClick_withCoordinate_routesToJSNotCGEvent() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
-        // Override the resolve hop to translate viewport (100, 200) to
-        // screen (150, 280) — JS owns the math.
+        var jsCallCount = 0
         dispatcher.dispatchViaSafariOverride = { _, _ in
-            return .object([
-                "ok":               .bool(true),
-                "screenCoordinate": .array([.double(150), .double(280)]),
-                "windowMatchURL":   .string("https://example.test/")
-            ])
+            jsCallCount += 1
+            return .object(["clicked": .bool(true)])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("left_click"),
             "coordinate": .array([.int(100), .int(200)]),
             "tabId": .int(1)
         ]))
-        XCTAssertEqual(bridge.clicks.count, 1)
-        XCTAssertEqual(bridge.clicks[0].kind, "left")
-        XCTAssertEqual(bridge.clicks[0].point.x, 150)
-        XCTAssertEqual(bridge.clicks[0].point.y, 280)
-        XCTAssertEqual(bridge.clicks[0].targetPid, Self.stubSafariPid,
-                       "postToPid must route to Safari, not foreground")
+        // Native bridge must NOT be called — JS owns all mouse input.
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "mouse clicks must not reach CGEvent bridge; JS handles them as synthetic DOM events")
+        XCTAssertEqual(jsCallCount, 1, "dispatcher must route left_click to the JS handler")
     }
 
     /// `type` and `key` actions don't need a coordinate, but they DO
@@ -422,23 +419,19 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.keyPresses[0].targetPid, Self.stubSafariPid)
     }
 
-    /// Safari not running → the native dispatcher surfaces a
-    /// `browser_unavailable` rather than calling the bridge with PID 0.
-    /// This is the user-facing failure mode when the cold-launch
-    /// pre-check is bypassed (e.g. unit tests, native-only dispatch).
-    func testClick_safariNotRunning_throwsBrowserUnavailable() async throws {
-        // Force the "Safari not running" state regardless of whether
-        // Safari is actually running on this developer machine. Using
-        // `nil` here would clear the override and fall through to the
-        // real NSWorkspace query, making the test non-deterministic.
+    /// Safari not running → `type` (still native) must surface
+    /// `browser_unavailable` before reaching the bridge. Mouse clicks
+    /// now go to the JS path entirely and are unaffected by this check.
+    func testType_safariNotRunning_throwsBrowserUnavailable() async throws {
+        // Force the "Safari not running" state.
         SafariUIQueries.safariPidOverride = .some(nil)
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         do {
             _ = try await dispatcher.call(name: "computer", params: params([
-                "action": .string("left_click"),
-                "coordinate": .array([.int(100), .int(200)]),
-                "tabId": .int(1)
+                "action": .string("type"),
+                "text":   .string("hello"),
+                "tabId":  .int(1)
             ]))
             XCTFail("expected browserUnavailable when Safari is not running")
         } catch let err as ToolDispatcher.DispatchError {
@@ -447,22 +440,22 @@ final class ToolDispatcherTests: XCTestCase {
                 return
             }
         }
-        XCTAssertTrue(bridge.clicks.isEmpty,
-                      "bridge must not be called when Safari isn't running")
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "type bridge must not be called when Safari isn't running")
     }
 
-    /// Accessibility denied → the dispatcher surfaces
-    /// `permission_denied` before reaching the bridge or any IPC hop.
-    /// The CGEvent post would silently no-op without this grant.
-    func testClick_accessibilityDenied_throwsPermissionDeniedBeforeBridge() async throws {
+    /// Accessibility denied → `type` (still native) must surface
+    /// `permission_denied` before reaching the bridge. Mouse clicks
+    /// now go to the JS path and do not require an accessibility grant.
+    func testType_accessibilityDenied_throwsPermissionDeniedBeforeBridge() async throws {
         PermissionsHelper.accessibilityOverride = false
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         do {
             _ = try await dispatcher.call(name: "computer", params: params([
-                "action": .string("left_click"),
-                "coordinate": .array([.int(10), .int(20)]),
-                "tabId": .int(1)
+                "action": .string("type"),
+                "text":   .string("hello"),
+                "tabId":  .int(1)
             ]))
             XCTFail("expected permissionDenied when Accessibility is not granted")
         } catch let err as ToolDispatcher.DispatchError {
@@ -471,13 +464,33 @@ final class ToolDispatcherTests: XCTestCase {
                 return
             }
         }
-        XCTAssertTrue(bridge.clicks.isEmpty)
+        XCTAssertTrue(bridge.typed.isEmpty)
     }
 
-    /// With only `ref`, the native path performs a two-hop resolve: it
-    /// asks JS (via `_resolveOnly`) to convert the ref to a screen
-    /// coordinate, then dispatches a real CGEvent via `postToPid`.
-    func testClick_withRefOnly_resolvesThenDispatchesViaCGEvent() async throws {
+    /// Mouse clicks don't check accessibility — they're synthetic DOM
+    /// events delivered by the JS path. Accessibility denied must not
+    /// block a click when the extension is reachable.
+    func testClick_accessibilityDenied_doesNotBlock() async throws {
+        PermissionsHelper.accessibilityOverride = false
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        // JS path returns success.
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            return .object(["clicked": .bool(true)])
+        }
+        // Should NOT throw — accessibility is only required for keyboard.
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("left_click"),
+            "coordinate": .array([.int(10), .int(20)]),
+            "tabId": .int(1)
+        ]))
+        XCTAssertTrue(bridge.clicks.isEmpty, "CGEvent bridge must not be called for mouse clicks")
+    }
+
+    /// With only `ref`, the click is dispatched entirely by JS (synthetic
+    /// DOM events). The JS handler gets the original params including
+    /// the ref; no `_resolveOnly` sentinel is added by the Swift side.
+    func testClick_withRefOnly_routesToJSNotCGEvent() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         var capturedHopName: String?
@@ -486,14 +499,8 @@ final class ToolDispatcherTests: XCTestCase {
             capturedHopName = name
             capturedHopParams = p
             return .object([
-                "ok":               .bool(true),
-                "action":           .string("left_click"),
-                "tabId":            .int(1),
-                "ref":              .string("ref_42"),
-                "clicked":          .bool(true),
-                "coordinate":       .array([.int(120), .int(240)]),
-                "screenCoordinate": .array([.int(170), .int(320)]),
-                "windowMatchURL":   .string("https://ref.example.test/")
+                "clicked":    .bool(true),
+                "coordinate": .array([.int(120), .int(240)])
             ])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
@@ -501,116 +508,119 @@ final class ToolDispatcherTests: XCTestCase {
             "ref":    .string("ref_42"),
             "tabId":  .int(1)
         ]))
-        // Hop must have been made to the JS computer handler with
-        // `_resolveOnly: true` and the original ref/tabId.
+        // JS handler was called with the original params (no _resolveOnly sentinel).
         XCTAssertEqual(capturedHopName, "computer")
         guard case let .object(hopObj)? = capturedHopParams else {
             XCTFail("hop params should be an object")
             return
         }
-        if case .bool(let v)? = hopObj["_resolveOnly"] {
-            XCTAssertTrue(v, "resolve-only sentinel must be true")
-        } else {
-            XCTFail("resolve hop must carry _resolveOnly")
+        // Mouse actions must NOT carry _resolveOnly — that's only for
+        // type/key's window-focus lookup now.
+        if case .bool(true)? = hopObj["_resolveOnly"] {
+            XCTFail("mouse click must NOT use the _resolveOnly sentinel")
         }
         if case .string(let r)? = hopObj["ref"] {
             XCTAssertEqual(r, "ref_42")
         } else {
-            XCTFail("resolve hop must carry the ref")
+            XCTFail("ref must be forwarded to JS handler")
         }
-        if case .int(let t)? = hopObj["tabId"] {
-            XCTAssertEqual(t, 1)
-        }
-        // Native bridge must have been called with the JS-supplied
-        // screen coordinate. Correct PID plumbed through so postToPid
-        // lands on Safari.
-        XCTAssertEqual(bridge.clicks.count, 1,
-                       "ref-click must reach the bridge after a successful resolve")
-        XCTAssertEqual(bridge.clicks[0].kind, "left")
-        XCTAssertEqual(bridge.clicks[0].point.x, 170, accuracy: 0.01)
-        XCTAssertEqual(bridge.clicks[0].point.y, 320, accuracy: 0.01)
-        XCTAssertEqual(bridge.clicks[0].targetPid, Self.stubSafariPid)
+        // Native bridge must NOT have been called.
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "ref-click must NOT reach the CGEvent bridge; JS handles it")
     }
 
-    /// When both `coordinate` and `ref` are present the native path
-    /// uses `coordinate` (documented preference; the JS path makes the
-    /// same choice today). JS still owns the translation.
-    func testClick_withRefAndCoordinate_prefersCoordinate() async throws {
+    /// With both `coordinate` and `ref`, JS handles the click entirely.
+    /// The CGEvent bridge must not be called.
+    func testClick_withRefAndCoordinate_routesToJSNotCGEvent() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
-        // Default resolve override echoes coordinate as screenCoordinate.
+        var jsCallCount = 0
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            jsCallCount += 1
+            return .object(["clicked": .bool(true)])
+        }
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("left_click"),
             "coordinate": .array([.int(50), .int(75)]),
             "ref": .string("ref_99"),
             "tabId": .int(1)
         ]))
-        XCTAssertEqual(bridge.clicks.count, 1)
-        XCTAssertEqual(bridge.clicks[0].point.x, 50)
-        XCTAssertEqual(bridge.clicks[0].point.y, 75)
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "CGEvent bridge must not be called when JS handles the click")
+        XCTAssertEqual(jsCallCount, 1)
     }
 
-    /// With neither `coordinate` nor `ref` we still defer to the JS
-    /// path — which produces a more informative error than the bridge's
-    /// "must be a 2-element array" message. As with the `ref`-only case,
-    /// the strict signal is the bridge: no `clicks` recorded means the
-    /// native path returned nil before reaching `bridge.leftClick`.
+    /// With neither `coordinate` nor `ref`, the JS path handles the
+    /// click and must raise an error (the TS handler raises InvalidParams).
+    /// The native CGEvent bridge must never be called.
     func testClick_withNeither_defersToJSPath() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
+        // Simulate JS raising invalid_params when neither ref nor coordinate is present.
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.toolError(
+                .invalidParams, "left_click requires either ref or coordinate", nil
+            )
+        }
         do {
             _ = try await dispatcher.call(name: "computer", params: params([
                 "action": .string("left_click"),
                 "tabId": .int(1)
             ]))
-            XCTFail("expected dispatch to fail at the IPC layer")
+            XCTFail("expected JS to fail with invalidParams when neither ref nor coordinate supplied")
         } catch let err as ToolDispatcher.DispatchError {
             if case .toolError(.invalidParams, _, _) = err {
-                XCTFail("native path raised invalidParams instead of deferring")
+                // Expected.
+            } else {
+                XCTFail("expected invalidParams, got \(err)")
             }
         }
         XCTAssertTrue(bridge.clicks.isEmpty,
-                      "native bridge.leftClick must not be called when no coordinate is supplied")
+                      "native bridge.leftClick must not be called — mouse clicks go to JS")
         XCTAssertTrue(bridge.drags.isEmpty)
     }
 
-    /// Drag with only `ref` (or partial coords) must also defer. Strict:
-    /// `bridge.mouseDrag` must not have been called.
-    func testDrag_withRefOnly_defersToJSPath() async throws {
+    /// Drag with only `ref` is routed to JS. The JS path raises an
+    /// error (ref-only drag is not supported). The native bridge must
+    /// not be called.
+    func testDrag_withRefOnly_routesToJSNotCGEvent() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.toolError(
+                .invalidParams, "left_click_drag with ref is not supported in v1", nil
+            )
+        }
         do {
             _ = try await dispatcher.call(name: "computer", params: params([
                 "action": .string("left_click_drag"),
                 "ref": .string("ref_5"),
                 "tabId": .int(1)
             ]))
-            XCTFail("expected dispatch to fail at the IPC layer")
+            XCTFail("expected JS to fail on ref-only drag")
         } catch let err as ToolDispatcher.DispatchError {
             if case .toolError(.invalidParams, _, _) = err {
-                XCTFail("native path raised invalidParams instead of deferring")
+                // Expected.
+            } else {
+                XCTFail("expected invalidParams, got \(err)")
             }
         }
         XCTAssertTrue(bridge.drags.isEmpty,
-                      "native bridge.mouseDrag must not be called when start_coordinate is missing")
+                      "native bridge.mouseDrag must not be called — drags go to JS")
         XCTAssertTrue(bridge.clicks.isEmpty)
     }
 
-    /// Drag with both endpoints: dispatcher hands BOTH viewport coords
-    /// to the JS resolve hop and dispatches at the JS-supplied screen
-    /// start/end. Confirms the resolve→drag plumbing carries the second
-    /// endpoint correctly.
-    func testDrag_bothEndpoints_dispatchesAtJSSuppliedScreenPoints() async throws {
+    /// Drag with both endpoints: the dispatcher routes the call to JS
+    /// (synthetic DOM events), not the CGEvent bridge. The native bridge
+    /// must not see any drag calls.
+    func testDrag_bothEndpoints_routesToJSNotCGEvent() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var jsCallCount = 0
         dispatcher.dispatchViaSafariOverride = { _, _ in
-            return .object([
-                "ok":                  .bool(true),
-                "screenCoordinate":    .array([.double(60), .double(100)]),
-                "screenEndCoordinate": .array([.double(160), .double(300)]),
-                "windowMatchURL":      .string("https://drag.example.test/")
-            ])
+            jsCallCount += 1
+            return .object(["dragged": .bool(true)])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("left_click_drag"),
@@ -618,12 +628,13 @@ final class ToolDispatcherTests: XCTestCase {
             "coordinate": .array([.int(110), .int(220)]),
             "tabId": .int(1)
         ]))
-        XCTAssertEqual(bridge.drags.count, 1)
-        XCTAssertEqual(bridge.drags[0].start, CGPoint(x: 60, y: 100))
-        XCTAssertEqual(bridge.drags[0].end, CGPoint(x: 160, y: 300))
-        XCTAssertEqual(bridge.drags[0].targetPid, Self.stubSafariPid)
-        // Drag must have asked Safari to bring the target window front.
-        XCTAssertEqual(window.setFrontCalls, ["https://drag.example.test/"])
+        // JS handles the drag; CGEvent bridge must not be called.
+        XCTAssertTrue(bridge.drags.isEmpty,
+                      "native bridge.mouseDrag must not be called — drags are synthetic DOM events")
+        XCTAssertEqual(jsCallCount, 1, "dispatcher must route left_click_drag to JS")
+        // Drag no longer calls setSafariWindowFront — only type/key do.
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "mouse drag does not invoke AE window reorder")
     }
 
     // MARK: - Multi-window correctness (tab-window affinity via AE reorder)
@@ -673,27 +684,25 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(window.setFrontCalls, ["https://key.example.test/"])
     }
 
-    /// Click also brings the target window front so subsequent
-    /// interactions land on the correct window. The `setSafariWindowFront`
-    /// call must arrive with the URL JS resolved.
-    func testClick_setsSafariWindowFrontForTargetTab() async throws {
+    /// Mouse clicks are synthetic DOM events dispatched by JS — they do
+    /// NOT invoke `setSafariWindowFront`. Only `type` and `key` need the
+    /// AE window reorder because they use CGEvent.postToPid (which
+    /// requires the target window to be at the front of Safari's stack).
+    func testClick_doesNotCallSetSafariWindowFront() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
         dispatcher.dispatchViaSafariOverride = { _, _ in
-            return .object([
-                "ok":               .bool(true),
-                "screenCoordinate": .array([.double(500), .double(600)]),
-                "windowMatchURL":   .string("https://click.example.test/")
-            ])
+            return .object(["clicked": .bool(true)])
         }
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("left_click"),
             "coordinate": .array([.int(10), .int(20)]),
             "tabId": .int(2)
         ]))
-        XCTAssertEqual(bridge.clicks.count, 1)
-        XCTAssertEqual(window.setFrontCalls, ["https://click.example.test/"])
+        XCTAssertTrue(bridge.clicks.isEmpty, "CGEvent bridge must not be called for mouse clicks")
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "mouse clicks must not invoke AE window reorder — only type/key need it")
     }
 
     /// AE reorder failure (e.g. window closed between the JS hop and
@@ -813,12 +822,11 @@ final class ToolDispatcherTests: XCTestCase {
                       "Forbidden foreground-activation tokens found: \(offenders). Safari must never be brought to the foreground by the dispatcher; AE-driven window-stack reordering is the only sanctioned mechanism.")
     }
 
-    // MARK: - Resolve-hop failure modes
+    // MARK: - JS dispatch failure modes for mouse actions
 
-    /// When the resolve hop throws on a ref-based click, the
-    /// dispatcher MUST propagate — refs cannot be resolved to
-    /// coordinates without the JS hop.
-    func testClick_refResolveHopThrows_propagatesError() async throws {
+    /// When the JS handler throws on a ref-based click, the dispatcher
+    /// propagates the error. The native bridge must not be called.
+    func testClick_refJSHopThrows_propagatesError() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         dispatcher.dispatchViaSafariOverride = { _, _ in
@@ -832,22 +840,20 @@ final class ToolDispatcherTests: XCTestCase {
                 "ref":    .string("ref_42"),
                 "tabId":  .int(1)
             ]))
-            XCTFail("expected ref-only click to propagate the resolve-hop error")
+            XCTFail("expected ref click to propagate the JS error")
         } catch let err as ToolDispatcher.DispatchError {
             guard case .browserUnavailable = err else {
                 XCTFail("expected browserUnavailable, got \(err)")
                 return
             }
         }
-        XCTAssertTrue(bridge.clicks.isEmpty)
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "native bridge must not be called when JS throws")
     }
 
-    /// When the resolve hop throws on a coordinate-bearing click, the
-    /// dispatcher ALSO propagates — there's no sandbox-compatible
-    /// fallback for viewport→screen translation. AX is unavailable to
-    /// a sandboxed app, so the failure surfaces to the caller rather
-    /// than the dispatcher guessing a screen point.
-    func testClick_coordinateResolveHopThrows_propagatesError() async throws {
+    /// When the JS handler throws on a coordinate-bearing click, the
+    /// dispatcher propagates the error. The native bridge must not be called.
+    func testClick_coordinateJSHopThrows_propagatesError() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         dispatcher.dispatchViaSafariOverride = { _, _ in
@@ -861,7 +867,7 @@ final class ToolDispatcherTests: XCTestCase {
                 "coordinate": .array([.int(10), .int(20)]),
                 "tabId":      .int(1)
             ]))
-            XCTFail("expected coordinate click to propagate the resolve-hop error")
+            XCTFail("expected coordinate click to propagate the JS error")
         } catch let err as ToolDispatcher.DispatchError {
             guard case .browserUnavailable = err else {
                 XCTFail("expected browserUnavailable, got \(err)")
@@ -869,7 +875,7 @@ final class ToolDispatcherTests: XCTestCase {
             }
         }
         XCTAssertTrue(bridge.clicks.isEmpty,
-                      "coordinate click must NOT fall back to guessing when resolve throws")
+                      "native bridge must not be called when JS throws")
     }
 
     /// When the resolve hop throws on a `type` (no coordinate), the
@@ -899,9 +905,10 @@ final class ToolDispatcherTests: XCTestCase {
 
     /// If `_resolveOnly: true` reaches the dispatcher (the MCP boundary
     /// strip is the primary defense; this is defense in depth), the
-    /// native fast-path must NOT short-circuit through the resolve
-    /// hop. We return nil so the call falls through to the JS handler.
-    func testResolveOnlyOnDispatcher_doesNotShortCircuitNativePath() async throws {
+    /// dispatcher returns nil so the call falls through to the JS handler.
+    /// Mouse clicks no longer use native CGEvent at all, so the bridge
+    /// must always be empty for click calls regardless of _resolveOnly.
+    func testResolveOnlyOnDispatcher_doesNotReachNativeBridge() async throws {
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         dispatcher.dispatchViaSafariOverride = { _, _ in

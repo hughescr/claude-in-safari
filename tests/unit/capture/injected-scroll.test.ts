@@ -98,6 +98,8 @@ class FakeElement {
     received:            CapturedEvent[];
     listeners:           Map<string, ((ev: FakeEvent) => void)[]>;
     scrollIntoViewCalls: number;
+    /** Always null — FakeElement has no DOM parent; stops tryFocus upward walk. */
+    parentElement:       null = null;
 
     constructor(refAttr: string, rectOpts: FakeRectOpts) {
         this.refAttr = refAttr;
@@ -249,7 +251,7 @@ describe('clickInjected', () => {
         expect(result.coordinate).toBeUndefined();
     });
 
-    it('left click dispatches pointerdown -> mousedown -> pointerup -> mouseup -> click with composed:true', () => {
+    it('left click dispatches hover-entry then pointerdown -> mousedown -> pointerup -> mouseup -> click with composed:true', () => {
         const el = env.addElement('ref_1', { left: 100, top: 50, width: 80, height: 40 });
         const result = clickInjected({ selector: '[data-claude-ref="ref_1"]', kind: 'left' });
         expect(result.clicked).toBe(true);
@@ -258,7 +260,15 @@ describe('clickInjected', () => {
         expect(result.coordinate).toEqual([140, 70]);
         expect(el.scrollIntoViewCalls).toBe(1);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
+        // Full sequence: hover-entry events precede the down/up/click sequence,
+        // matching real browser behavior when the cursor first enters an element.
         expect(types).toEqual([
+            'PointerEvent:pointerover',
+            'PointerEvent:pointerenter',
+            'PointerEvent:pointermove',
+            'MouseEvent:mouseover',
+            'MouseEvent:mouseenter',
+            'MouseEvent:mousemove',
             'PointerEvent:pointerdown',
             'MouseEvent:mousedown',
             'PointerEvent:pointerup',
@@ -266,8 +276,10 @@ describe('clickInjected', () => {
             'MouseEvent:click',
         ]);
         // Every dispatched event must be `composed: true` so it crosses
-        // shadow-DOM boundaries; bubbles + cancelable are also load-bearing.
-        for(const ev of el.received) {
+        // shadow-DOM boundaries. Note: pointerenter/mouseenter have bubbles:false
+        // by spec — check all others for bubbles:true.
+        const nonEnterEvents = el.received.filter(e => e.type !== 'pointerenter' && e.type !== 'mouseenter');
+        for(const ev of nonEnterEvents) {
             expect(ev.composed).toBe(true);
             expect(ev.bubbles).toBe(true);
             expect(ev.cancelable).toBe(true);
@@ -275,7 +287,12 @@ describe('clickInjected', () => {
             expect(ev.clientY).toBe(70);
             expect(ev.view).toBeDefined();
         }
-        // Left-click button is 0; buttons bitmask is 1 (bit 0).
+        // pointerenter and mouseenter have bubbles:false by spec.
+        const enterEvents = el.received.filter(e => e.type === 'pointerenter' || e.type === 'mouseenter');
+        for(const ev of enterEvents) {
+            expect(ev.bubbles).toBe(false);
+        }
+        // Left-click button is 0; buttons bitmask is 1 (bit 0) for all events.
         for(const ev of el.received) {
             expect(ev.button).toBe(0);
             expect(ev.buttons).toBe(1);
@@ -287,7 +304,14 @@ describe('clickInjected', () => {
         const result = clickInjected({ selector: '[data-claude-ref="ref_r"]', kind: 'right' });
         expect(result.clicked).toBe(true);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
+        // Hover-entry events precede down/up/contextmenu.
         expect(types).toEqual([
+            'PointerEvent:pointerover',
+            'PointerEvent:pointerenter',
+            'PointerEvent:pointermove',
+            'MouseEvent:mouseover',
+            'MouseEvent:mouseenter',
+            'MouseEvent:mousemove',
             'PointerEvent:pointerdown',
             'MouseEvent:mousedown',
             'PointerEvent:pointerup',
@@ -306,8 +330,14 @@ describe('clickInjected', () => {
         const result = clickInjected({ selector: '[data-claude-ref="ref_d"]', kind: 'double' });
         expect(result.clicked).toBe(true);
         const summary = el.received.map(e => `${e.type}:${e.detail.toString()}`);
-        // Two click cycles (detail 1, then detail 2) followed by dblclick(2).
+        // Hover-entry events (detail:0) precede two click cycles followed by dblclick.
         expect(summary).toEqual([
+            'pointerover:0',
+            'pointerenter:0',
+            'pointermove:0',
+            'mouseover:0',
+            'mouseenter:0',
+            'mousemove:0',
             'pointerdown:1',
             'mousedown:1',
             'pointerup:1',
@@ -327,7 +357,14 @@ describe('clickInjected', () => {
         const result = clickInjected({ selector: '[data-claude-ref="ref_t"]', kind: 'triple' });
         expect(result.clicked).toBe(true);
         const summary = el.received.map(e => `${e.type}:${e.detail.toString()}`);
+        // Hover-entry events (detail:0) precede three click cycles.
         expect(summary).toEqual([
+            'pointerover:0',
+            'pointerenter:0',
+            'pointermove:0',
+            'mouseover:0',
+            'mouseenter:0',
+            'mousemove:0',
             'pointerdown:1',
             'mousedown:1',
             'pointerup:1',
@@ -356,8 +393,12 @@ describe('clickInjected', () => {
         el.addEventListener('pointerdown', () => {
             seen.push('pointerdown');
         });
+        el.addEventListener('pointerover', () => {
+            seen.push('pointerover');
+        });
         clickInjected({ selector: '[data-claude-ref="ref_listen"]', kind: 'left' });
-        expect(seen).toEqual(['pointerdown', 'click:1:true']);
+        // pointerover fires before pointerdown; click fires last.
+        expect(seen).toEqual(['pointerover', 'pointerdown', 'click:1:true']);
     });
 
     it('falls back to the mouse-only sequence when PointerEvent is unavailable', () => {
@@ -366,8 +407,11 @@ describe('clickInjected', () => {
         const result = clickInjected({ selector: '[data-claude-ref="ref_legacy"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
-        // No PointerEvents — only mousedown/mouseup/click.
+        // No PointerEvents — hover-entry events are mouse-only, then mousedown/mouseup/click.
         expect(types).toEqual([
+            'MouseEvent:mouseover',
+            'MouseEvent:mouseenter',
+            'MouseEvent:mousemove',
             'MouseEvent:mousedown',
             'MouseEvent:mouseup',
             'MouseEvent:click',
@@ -409,6 +453,12 @@ describe('clickInjected', () => {
         expect(result.defaults?.click).toBe(false);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
         expect(types).toEqual([
+            'PointerEvent:pointerover',
+            'PointerEvent:pointerenter',
+            'PointerEvent:pointermove',
+            'MouseEvent:mouseover',
+            'MouseEvent:mouseenter',
+            'MouseEvent:mousemove',
             'PointerEvent:pointerdown',
             'MouseEvent:mousedown',
             'PointerEvent:pointerup',

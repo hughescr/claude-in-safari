@@ -598,36 +598,37 @@ final class WireProtocolClarityTests: XCTestCase {
             inputBridge: input,
             windowBridge: window
         )
-        // Default resolve-only response: report (100, 200) as the
-        // screen-coordinate the dispatcher should dispatch CGEvent at,
-        // plus a stub windowMatchURL. The denial tests don't actually
-        // care about the screen point — they fail at the bridge call
-        // before it matters — but the dispatcher requires SOME screen
-        // coord for click/drag paths or it throws `internalError`.
+        // Default resolve-only response for type/key window-focus hop.
+        // Mouse clicks (left_click, etc.) no longer use the native bridge;
+        // they go to JS via dispatchViaSafari and don't hit DenyingInputBridge.
+        // The keyboard denial tests (type/key) need a windowMatchURL so
+        // focusTargetWindow can resolve without hanging on real IPC.
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object([
-                "ok":               .bool(true),
-                "clicked":          .bool(true),
-                "screenCoordinate": .array([.double(100), .double(200)]),
-                "windowMatchURL":   .string("https://stub.test/")
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://stub.test/")
             ])
         }
         return dispatcher
     }
 
-    /// Accessibility denial via the `computer` tool (left_click) must
+    /// Accessibility denial via the `computer` tool (`type`) must
     /// surface as `permission_denied` with `data.requires = accessibility_grant`
     /// and a non-empty `hint`. Without `requires`, callers can't tell an
     /// OS-permission denial from any other `permission_denied`.
+    ///
+    /// Note: mouse actions (left_click etc.) no longer go through the native
+    /// bridge — they're synthetic DOM events injected by JS. Only keyboard
+    /// actions (type, key) still use CGEvent and require accessibility.
     func testAccessibilityDenialEmitsRequiresField() async throws {
         let dispatcher = try makeDispatcher(
             input: DenyingInputBridge(error: .accessibilityDenied)
         )
         do {
             _ = try await dispatcher.call(name: "computer", params: .object([
-                "action": .string("left_click"),
-                "coordinate": .array([.int(100), .int(200)]),
-                "tabId": .int(1)
+                "action": .string("type"),
+                "text":   .string("hello"),
+                "tabId":  .int(1)
             ]))
             XCTFail("expected accessibility denial to throw")
         } catch let err as ToolDispatcher.DispatchError {
@@ -756,6 +757,9 @@ final class WireProtocolClarityTests: XCTestCase {
     /// `invalidInput`) must NOT carry a `requires` field — `requires` is
     /// scoped to OS-permission denials by design. Adding it elsewhere
     /// would silently broaden the taxonomy.
+    ///
+    /// Note: mouse actions no longer use the native bridge; use `type` to
+    /// exercise the invalidInput path via the CGEvent keyboard path.
     func testInvalidInputDoesNotEmitRequires() async throws {
         let dispatcher = try makeDispatcher(
             input: DenyingInputBridge(
@@ -764,9 +768,9 @@ final class WireProtocolClarityTests: XCTestCase {
         )
         do {
             _ = try await dispatcher.call(name: "computer", params: .object([
-                "action": .string("left_click"),
-                "coordinate": .array([.int(50), .int(50)]),
-                "tabId": .int(1)
+                "action": .string("type"),
+                "text":   .string("hello"),
+                "tabId":  .int(1)
             ]))
             XCTFail("expected invalid input to throw")
         } catch let err as ToolDispatcher.DispatchError {

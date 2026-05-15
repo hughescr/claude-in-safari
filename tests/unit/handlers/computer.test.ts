@@ -238,13 +238,30 @@ describe('computer', () => {
             .rejects.toBeInstanceOf(NotSupportedError);
     });
 
+    it('left_click with coordinate dispatches coordinateClickInjected (no ref needed)', async () => {
+        // Mouse actions are now handled entirely in JS via synthetic DOM events.
+        // A coordinate-only left_click hits coordinateClickInjected which uses
+        // document.elementFromPoint — no ref required.
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ clicked: true, visible: true }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'left_click', tabId: 1, coordinate: [10, 20] }, TEST_CTX);
+        expect(result.clicked).toBe(true);
+        expect(browser.executeCalls).toHaveLength(1);
+        const [call] = browser.executeCalls as [ExecuteScriptCall];
+        expect(call.fnName).toBe('coordinateClickInjected');
+        const [injectedArgs] = call.args as [{ kind: string, x: number, y: number }];
+        expect(injectedArgs.kind).toBe('left');
+        expect(injectedArgs.x).toBe(10);
+        expect(injectedArgs.y).toBe(20);
+    });
+
     it('left_click without ref or coordinate throws InvalidParamsError', async () => {
-        // The native Swift dispatcher handles `coordinate`-only clicks
-        // before the call ever reaches this JS handler. When a click
-        // *does* reach JS without a `ref`, we have nothing to resolve.
+        // Neither ref nor coordinate: no way to resolve a target.
         const browser = makeBrowser();
         const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'left_click', tabId: 1, coordinate: [10, 20] }, TEST_CTX))
+        await expect(handler({ action: 'left_click', tabId: 1 }, TEST_CTX))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -383,6 +400,130 @@ describe('computer', () => {
                 // would dispatch synthetic events that we don't want to
                 // overlap with the upcoming CGEvent click.
                 expect(injectedName).toContain('refCoordinate');
+            });
+
+            it('ref resolve: computes screenCoordinate as viewportOrigin + refCenter', async () => {
+                // Lead #1 fix regression test.
+                //
+                // `refCoordinateInjected` (page world) returns the VIEWPORT-
+                // ORIGIN-adjusted screen position:
+                //   screenX = window.screenX + (outerWidth  − innerWidth)
+                //   screenY = window.screenY + (outerHeight − innerHeight)
+                //
+                // Empirical measurement (maximised Safari 26):
+                //   screenY=39, outerHeight=1290, innerHeight=1238 → viewportOriginY=91
+                //   screenX=0,  outerWidth=2056,  innerWidth=2056  → viewportOriginX=0
+                //
+                // So for a ref element at viewport (42, 99), the correct
+                // screenCoordinate is (0+42, 91+99) = (42, 190).
+                //
+                // Prior to the fix, the stub would have returned raw
+                // screenX=0, screenY=39 (outer window origin), which would
+                // give screenCoordinate (42, 138) — off by 52 px (=outerHeight−innerHeight).
+                resetRefMapForTesting();
+                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-screen"]');
+                const browser = makeBrowser({
+                    executeScriptStub: () => ({
+                        // Mimic what refCoordinateInjected returns AFTER the fix:
+                        // viewport origin in screen space (already chrome-offset).
+                        found:   true,
+                        x:       42,
+                        y:       99,
+                        visible: true,
+                        screenX: 0,   // window.screenX + (outerWidth - innerWidth) = 0 + 0 = 0
+                        screenY: 91,  // window.screenY + (outerHeight - innerHeight) = 39 + 52 = 91
+                    }),
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                const result = await handler({
+                    action:       'left_click',
+                    tabId:        1,
+                    ref:          entry.refId,
+                    _resolveOnly: true,
+                }, TEST_CTX);
+                // screenCoordinate = viewportOrigin + refCenter
+                // = (0, 91) + (42, 99) = (42, 190)
+                expect(result.screenCoordinate).toEqual([42, 190]);
+            });
+
+            it('coordinate resolve: computes screenCoordinate as viewportOrigin + suppliedViewportCoord', async () => {
+                // Lead #1 fix regression test for the coordinate path.
+                //
+                // When Swift passes a pixel coordinate (no ref), the
+                // `windowScreenOriginInjected` function returns the viewport
+                // screen origin (chrome-offset). The result is:
+                //   screenCoordinate = viewportOrigin + coordinate
+                //
+                // Empirical measurement replicated: viewport (996, 613) with
+                // viewportOrigin (0, 91) → screenCoordinate (996, 704).
+                // That is exactly event.screenY=704 that a real human click
+                // at clientY=613 recorded in the test harness.
+                resetRefMapForTesting();
+                const browser = makeBrowser({
+                    executeScriptStub: () => ({
+                        // windowScreenOriginInjected returns viewport origin
+                        // (already chrome-offset: screenY + outerHeight - innerHeight).
+                        found:   true,
+                        screenX: 0,   // viewport left = outer left (no left chrome)
+                        screenY: 91,  // viewport top  = 39 + (1290 - 1238) = 91
+                    }),
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                const result = await handler({
+                    action:       'left_click',
+                    tabId:        1,
+                    coordinate:   [996, 613],
+                    _resolveOnly: true,
+                }, TEST_CTX);
+                // screenCoordinate = (0 + 996, 91 + 613) = (996, 704)
+                expect(result.screenCoordinate).toEqual([996, 704]);
+            });
+
+            it('coordinate resolve without chrome: screenCoordinate = viewportOrigin + coord (zero inset)', async () => {
+                // Variant: window with no browser chrome inset (e.g. a test
+                // browser or a future chromeless window mode). outerHeight ==
+                // innerHeight, so the viewport Y-origin equals screenY exactly.
+                resetRefMapForTesting();
+                const browser = makeBrowser({
+                    executeScriptStub: () => ({
+                        found:   true,
+                        screenX: 100,
+                        screenY: 50,  // no chrome: outerHeight == innerHeight
+                    }),
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                const result = await handler({
+                    action:       'left_click',
+                    tabId:        1,
+                    coordinate:   [200, 300],
+                    _resolveOnly: true,
+                }, TEST_CTX);
+                expect(result.screenCoordinate).toEqual([300, 350]);
+            });
+
+            it('drag resolve: screenCoordinate + screenEndCoordinate use viewportOrigin', async () => {
+                // For left_click_drag, both endpoints use the same viewport
+                // origin (same window). `coordinate` is passed as the
+                // start point in the resolveOnly call; `start_coordinate`
+                // is the end point. Both must have the chrome offset applied.
+                resetRefMapForTesting();
+                const browser = makeBrowser({
+                    executeScriptStub: () => ({
+                        found:   true,
+                        screenX: 0,
+                        screenY: 91,
+                    }),
+                });
+                const handler = buildComputerHandler({ browser, refMap });
+                const result = await handler({
+                    action:           'left_click_drag',
+                    tabId:            1,
+                    coordinate:       [100, 200],
+                    start_coordinate: [50, 100],
+                    _resolveOnly:     true,
+                }, TEST_CTX);
+                expect(result.screenCoordinate).toEqual([100, 291]);    // 0+100, 91+200
+                expect(result.screenEndCoordinate).toEqual([50, 191]); // 0+50,  91+100
             });
 
             it('throws InvalidRefError when resolve-only returns found:false', async () => {
