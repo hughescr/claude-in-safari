@@ -51,7 +51,15 @@ public final class CGEventBridge: InputEventBridge {
         self.source = source
     }
 
-    // MARK: - Mouse
+    // MARK: - Mouse methods (retained for planned fast-path + test seam)
+    //
+    // The following mouse methods are retained for the planned
+    // trusted-CGEvent-when-focused fast path (see project task #126) and
+    // as a negative test seam that asserts these methods are NOT called on
+    // the v1 production mouse path (content-script synthetic DOM events).
+    // Do NOT remove — `CGEvent.postToPid` cannot deliver clicks to background
+    // Safari windows (WebKit's `acceptsFirstMouse` swallows them), so these
+    // are only safe to call when the target tab's window already has focus.
 
     public func leftClick(at point: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
         try clickInternal(at: point, button: .left, clickCount: 1, modifiers: modifiers, targetPid: targetPid)

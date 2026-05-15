@@ -16,6 +16,12 @@ import SafariServices
 /// is NOT called for mouse actions. Conformance provided by `CGEventBridge`.
 /// Concrete impls live in `app/ClaudeSafariConnector/Bridges/*.swift`.
 protocol InputEventBridge: AnyObject {
+    // MARK: - Mouse methods (retained for planned fast-path + test seam)
+    //
+    // Retained for the planned trusted-CGEvent-when-focused fast path
+    // (see project task #126) and as a negative test seam that asserts
+    // these methods are NOT called on the v1 production mouse path
+    // (which is content-script synthetic DOM events). Do NOT remove.
     func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
@@ -684,12 +690,16 @@ final class ToolDispatcher: @unchecked Sendable {
     /// activates the target tab and returns `windowMatchURL` so the
     /// AppleScript window bridge can reorder Safari's window stack.
     ///
-    /// `screenCoordinate`, `screenEndCoordinate`, and `viewportCoordinate`
-    /// were previously consumed by the (now-removed) CGEvent mouse dispatch
-    /// path. They are retained in the struct for parse-compatibility with
-    /// any JS resolve response that still sends them, but no Swift code
-    /// currently reads them. Mouse actions now route entirely through the JS
-    /// synthetic DOM event path.
+    /// Fields on `ResolveOnlyResult`:
+    ///
+    /// - `screenCoordinate`, `screenEndCoordinate`, `viewportCoordinate`:
+    ///   Retained for the planned trusted-CGEvent-when-focused fast path
+    ///   (see project task #126) and for parse-compatibility with JS resolve
+    ///   responses that still send them. NOT consumed by the v1 production
+    ///   mouse path (which is content-script synthetic DOM events); no Swift
+    ///   code currently reads these fields. Do NOT remove.
+    /// - `windowMatchURL`: Active. Swift's AppleEvent window-reorder match
+    ///   key for keyboard input (`type`, `key`).
     struct ResolveOnlyResult {
         let screenCoordinate: CGPoint?
         let screenEndCoordinate: CGPoint?
@@ -828,6 +838,9 @@ final class ToolDispatcher: @unchecked Sendable {
     /// True iff `value` is nil-or-`.null` (the JSON `null` sentinel).
     /// Used by click-family routing to treat an explicit `null` the same
     /// as a missing field.
+    ///
+    /// Retained for the planned trusted-CGEvent-when-focused fast path
+    /// (see project task #126). NOT on the v1 production mouse path.
     private func isJSONNull(_ value: JSONValue?) -> Bool {
         guard let value = value else { return true }
         if case .null = value { return true }
@@ -874,6 +887,10 @@ final class ToolDispatcher: @unchecked Sendable {
         return .object(out)
     }
 
+    /// Parse a `[x, y]` JSON array into a `CGPoint`. Throws on malformed input.
+    ///
+    /// Retained for the planned trusted-CGEvent-when-focused fast path
+    /// (see project task #126). NOT on the v1 production mouse path.
     private func requireCoordinate(_ value: JSONValue?, field: String, action: String) throws -> CGPoint {
         guard case let .array(arr) = value ?? .null, arr.count == 2 else {
             throw BridgeError.invalidInput("computer.\(action): \(field) must be a 2-element [x, y] array")
@@ -942,6 +959,10 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Parse a "modifiers" string like "cmd+shift" into CGEventFlags.
     /// Empty / nil yields no modifiers. Unknown tokens throw
     /// `BridgeError.invalidInput` — matches the MCP schema.
+    ///
+    /// Retained for the planned trusted-CGEvent-when-focused fast path
+    /// (see project task #126). Currently used only by `type`/`key`
+    /// keyboard dispatch; NOT on the v1 production mouse path.
     private func parseModifiers(_ value: JSONValue?) throws -> CGEventFlags {
         guard let value = value else { return [] }
         if case .null = value { return [] }
