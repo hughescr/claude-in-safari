@@ -164,6 +164,28 @@ public final class AppleScriptBridge: WindowControlBridge {
         _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
     }
 
+    /// Returns the URL of the current tab of Safari's front window.
+    ///
+    /// Used by the mouse fast-path predicate in `ToolDispatcher` to check
+    /// whether the target tab's window is already the key window, without
+    /// any active foreground activation. The caller treats any thrown error
+    /// as a predicate miss (→ JS fallback); errors are never surfaced to the
+    /// MCP client on the mouse path.
+    ///
+    /// Script does NOT call `activate` — the strict no-activate invariant
+    /// applies here as everywhere else. This is the same Apple Events
+    /// channel as `setSafariWindowFront` and `setSafariWindowBounds`, both
+    /// of which are already granted. `isJavaScriptCall: false` ensures
+    /// that a transient `1002` is surfaced as a generic script failure
+    /// rather than a spurious "Develop menu" permission denial.
+    public func frontWindowCurrentTabURL() throws -> String {
+        let source = """
+        tell application "Safari" to return URL of current tab of front window
+        """
+        let descriptor = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
+        return descriptor.stringValue ?? ""
+    }
+
     /// Runs `js` inside Safari's active tab via `do JavaScript`. The user
     /// must have enabled "Develop > Allow JavaScript from Apple Events"
     /// in Safari (a one-time toggle) for this to succeed; otherwise the

@@ -549,6 +549,8 @@ final class WireProtocolClarityTests: XCTestCase {
         func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
         func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
         func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
+        func mouseMove(to point: CGPoint, targetPid: pid_t) throws { throw error }
+        func scroll(at point: CGPoint, deltaX: Int, deltaY: Int, targetPid: pid_t) throws { throw error }
         func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws { throw error }
         func type(text: String, targetPid: pid_t) throws { throw error }
         func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws { throw error }
@@ -573,6 +575,7 @@ final class WireProtocolClarityTests: XCTestCase {
         func resizeSafariWindow(width: Int, height: Int) throws { throw error }
         func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws { throw error }
         func setSafariWindowFront(matchingTabURL: String) throws { throw error }
+        func frontWindowCurrentTabURL() throws -> String { throw error }
     }
 
     /// Build a dispatcher with the supplied bridges.

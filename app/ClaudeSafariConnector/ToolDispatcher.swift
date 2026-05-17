@@ -4,28 +4,36 @@ import Foundation
 import os.log
 import SafariServices
 
-/// Synthesizes raw keyboard input. The dispatcher routes
+/// Synthesizes raw keyboard and mouse input. The dispatcher routes
 /// `computer.{key,type}` through this bridge as `CGEvent.postToPid`
-/// events (`isTrusted: true`). Mouse actions (`left_click`, etc.) are
-/// handled entirely by the JS content-script as synthetic DOM events
-/// (`isTrusted: false`) — `CGEvent.postToPid` cannot deliver mouse clicks
-/// to background Safari windows (WebKit's `acceptsFirstMouse` swallows them
-/// as click-to-activate events).
+/// events (`isTrusted: true`). For mouse actions (`left_click`, etc.),
+/// the dispatcher uses a key-window fast-path predicate: when the target
+/// tab's window is passively detected to already be the frontmost Safari
+/// window, clicks/hover/scroll are dispatched via `CGEvent.postToPid`
+/// (trusted); otherwise they fall back to the JS content-script as
+/// synthetic DOM events (`isTrusted: false`).
 ///
-/// The protocol still declares mouse methods so tests can verify the bridge
-/// is NOT called for mouse actions. Conformance provided by `CGEventBridge`.
+/// `CGEvent.postToPid` cannot deliver mouse clicks to background Safari
+/// windows (WebKit's `acceptsFirstMouse` swallows them as
+/// click-to-activate events). The key-window guard ensures we only
+/// call mouse methods when it is safe to do so.
+///
+/// Conformance provided by `CGEventBridge`.
 /// Concrete impls live in `app/ClaudeSafariConnector/Bridges/*.swift`.
 protocol InputEventBridge: AnyObject {
-    // MARK: - Mouse methods (retained for planned fast-path + test seam)
+    // MARK: - Mouse methods (key-window fast-path + test seam)
     //
-    // Retained for the planned trusted-CGEvent-when-focused fast path
-    // (see project task #126) and as a negative test seam that asserts
-    // these methods are NOT called on the v1 production mouse path
-    // (which is content-script synthetic DOM events). Do NOT remove.
+    // Called on the trusted-CGEvent fast path when the target tab's
+    // window is already the key window of a frontmost Safari (see
+    // `ToolDispatcher.dispatchComputerNatively` and project task #126).
+    // Also serve as a test seam to assert these methods are NOT called
+    // when the key-window predicate is false.
     func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
+    func mouseMove(to point: CGPoint, targetPid: pid_t) throws
+    func scroll(at point: CGPoint, deltaX: Int, deltaY: Int, targetPid: pid_t) throws
     func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
     func type(text: String, targetPid: pid_t) throws
     func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws
@@ -44,6 +52,10 @@ protocol InputEventBridge: AnyObject {
 /// "set main window" approach (which a sandboxed app cannot perform on
 /// another process — see `docs/ENTITLEMENTS.md`).
 ///
+/// `frontWindowCurrentTabURL` is used by the mouse key-window predicate
+/// to verify the front Safari window hosts the target tab before
+/// dispatching trusted CGEvents.
+///
 /// Conformance is provided by `AppleScriptBridge`.
 protocol WindowControlBridge: AnyObject {
     func resizeSafariWindow(width: Int, height: Int) throws
@@ -58,6 +70,10 @@ protocol WindowControlBridge: AnyObject {
     /// are NOT the same numbers. See the implementation docstring on
     /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`.
     func setSafariWindowFront(matchingTabURL: String) throws
+    /// Returns the URL of the current tab of Safari's front window.
+    /// Used by the mouse key-window predicate gate. Any error → predicate
+    /// false (JS fallback). Implementations must NOT call `activate`.
+    func frontWindowCurrentTabURL() throws -> String
 }
 
 /// Routes MCP `tools/call` invocations to either:
@@ -82,6 +98,8 @@ final class ToolDispatcher: @unchecked Sendable {
     let mcpUuid: String
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "ToolDispatcher")
+    private let mouseLogger = Logger(subsystem: "com.rungie.claude-in-safari",
+                                     category: "MouseFastPath")
 
     /// `requestTimeout` defaults to 30 s, matching the TS-side
     /// `requestTimeoutMs` default in `src/config/index.ts`.
@@ -517,21 +535,35 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Returns nil if the requested action isn't one of the natively-routed
     /// computer actions, in which case the caller falls back to the
     /// mailbox (so the JS handler in `src/extension/capture/computer.ts`
-    /// can serve the action.
+    /// can serve the action).
     ///
-    /// Mouse actions (left_click, right_click, double_click, triple_click,
-    /// left_click_drag, scroll, hover) are now served entirely by the JS
-    /// handler as synthetic DOM events (isTrusted: false). This sidesteps
-    /// the CGEvent.postToPid background-window limitation where WebKit's
-    /// acceptsFirstMouse swallows clicks as click-to-activate events.
+    /// **Mouse fast-path (6 scoped actions):** `left_click`, `right_click`,
+    /// `double_click`, `triple_click`, `hover`, and `scroll` attempt a
+    /// trusted `CGEvent.postToPid` dispatch when a key-window predicate
+    /// is satisfied:
     ///
-    /// Keyboard (type, key) remains native via CGEvent.postToPid — these
-    /// deliver isTrusted: true OS-level events regardless of window focus.
-    /// The JS _resolveOnly hop is still used for type/key to look up the
-    /// target tab's URL so the AppleScript window bridge can reorder
-    /// Safari's window stack without activating Safari at the OS level.
+    ///   1. `inputBridge` is wired.
+    ///   2. Accessibility is granted (plain Bool check — NOT `requireAccessibility()`
+    ///      which throws and would surface `permission_denied`).
+    ///   3. `SafariUIQueries.isSafariFrontmost()` — cheap NSWorkspace check,
+    ///      no Apple Events; returns false quickly when Safari is backgrounded.
+    ///   4. `resolveOnly()` returns non-nil `screenCoordinate` AND
+    ///      `windowMatchURL`.
+    ///   5. `isTargetWindowKey(matchingTabURL:)` — confirms front Safari
+    ///      window's current tab URL matches the resolved URL.
+    ///   6. `requireSafariPid()` + CGEventBridge method at `screenCoordinate`.
     ///
-    /// screenshot, wait, scroll, scroll_to, hover, zoom are served by JS.
+    /// Any miss at 1–5 or throw at 6 → `os_log` + `return nil` → unchanged
+    /// JS path. The fast-path being unavailable must never fail a tool call.
+    /// Result carries `method: "native"` when the fast-path fires.
+    ///
+    /// `left_click_drag` and `scroll_to` remain JS-only (not scoped).
+    ///
+    /// **Keyboard** (`type`, `key`): native CGEvent.postToPid (isTrusted:true),
+    /// regardless of window focus. The JS _resolveOnly hop provides the
+    /// target tab URL for the AE window-stack reorder.
+    ///
+    /// All other actions (screenshot, wait, zoom, etc.) are served by JS.
     private func dispatchComputerNatively(params: JSONValue) async throws -> JSONValue? {
         guard case let .object(obj) = params else { return nil }
         guard case let .string(action)? = obj["action"] else { return nil }
@@ -541,9 +573,15 @@ final class ToolDispatcher: @unchecked Sendable {
         if case .bool(true)? = obj["_resolveOnly"] { return nil }
 
         switch action {
-        // Mouse actions: defer to JS synthetic DOM event path entirely.
+        // Mouse actions: attempt trusted CGEvent fast-path when the target
+        // window is passively detected to be the key window; fall back to
+        // JS synthetic DOM events otherwise. `left_click_drag` and
+        // `scroll_to` remain JS-only (not within the scoped-action set).
         case "left_click", "right_click", "double_click", "triple_click",
-             "left_click_drag", "scroll", "scroll_to", "hover":
+             "hover", "scroll":
+            return try await dispatchMouseNatively(action: action, obj: obj)
+
+        case "left_click_drag", "scroll_to":
             return nil
 
         case "type":
@@ -624,6 +662,176 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
+    /// Attempt trusted CGEvent mouse dispatch for one of the 6 scoped
+    /// actions (`left_click`, `right_click`, `double_click`, `triple_click`,
+    /// `hover`, `scroll`). Returns a success payload with
+    /// `method:"native"` when the fast-path fires; returns nil to fall
+    /// back to the JS path on any predicate miss or error.
+    ///
+    /// Gate order (cheap-first):
+    ///   1. `inputBridge != nil`
+    ///   2. `PermissionsHelper.isAccessibilityGranted()` as plain Bool
+    ///   3. `SafariUIQueries.isSafariFrontmost()` (NSWorkspace, no AE)
+    ///   4. `resolveOnly(...)` → non-nil `screenCoordinate` AND `windowMatchURL`
+    ///   5. `isTargetWindowKey(matchingTabURL:)` (one AE round-trip)
+    ///   6. `requireSafariPid()` + CGEventBridge method
+    private func dispatchMouseNatively(action: String, obj: [String: JSONValue]) async throws -> JSONValue? {
+        // Gate 1: bridge wired?
+        guard let bridge = inputBridge else {
+            mouseLogger.debug("\(action, privacy: .public): gate1 miss — no inputBridge; JS fallback")
+            return nil
+        }
+        // Gate 2: accessibility granted? (plain Bool — must NOT throw)
+        guard PermissionsHelper.isAccessibilityGranted() else {
+            mouseLogger.debug("\(action, privacy: .public): gate2 miss — accessibility not granted; JS fallback")
+            return nil
+        }
+        // Gate 3: Safari frontmost? (cheap NSWorkspace check, no AE)
+        guard SafariUIQueries.isSafariFrontmost() else {
+            mouseLogger.debug("\(action, privacy: .public): gate3 miss — Safari not frontmost; JS fallback")
+            return nil
+        }
+        // Gate 4: resolveOnly hop → screenCoordinate + windowMatchURL
+        //
+        // Bug-1 fix: forward the incoming `coordinate` ([x,y] viewport point)
+        // as `viewport:` so the JS _resolveOnly handler emits a `screenCoordinate`
+        // in its response. With `viewport: nil` and no `ref`, JS returned no
+        // `screenCoordinate`, so gate 4 always missed for coordinate-based actions.
+        // Ref-based calls pass `ref:` and `viewport: nil` (unchanged). If neither
+        // is present, gate 4 will correctly miss (no screenCoordinate) → JS fallback.
+        let incomingViewport: CGPoint?
+        if case let .array(arr) = obj["coordinate"] ?? .null, arr.count == 2,
+           let x = (try? numericDouble(arr[0], context: "coordinate[0]")),
+           let y = (try? numericDouble(arr[1], context: "coordinate[1]")) {
+            incomingViewport = CGPoint(x: x, y: y)
+        } else {
+            incomingViewport = nil
+        }
+        let resolved: ResolveOnlyResult
+        do {
+            resolved = try await resolveOnly(
+                action:   action,
+                tabId:    obj["tabId"],
+                ref:      obj["ref"],
+                viewport: incomingViewport
+            )
+        } catch {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — resolveOnly threw: \(String(describing: error), privacy: .public); JS fallback")
+            return nil
+        }
+        guard let screenCoordinate = resolved.screenCoordinate else {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — no screenCoordinate in resolve result; JS fallback")
+            return nil
+        }
+        guard let windowMatchURL = resolved.windowMatchURL else {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — no windowMatchURL in resolve result; JS fallback")
+            return nil
+        }
+        // Gate 5: confirm the front Safari window's tab URL matches
+        guard isTargetWindowKey(matchingTabURL: windowMatchURL) else {
+            mouseLogger.debug("\(action, privacy: .public): gate5 miss — front window URL does not match \(windowMatchURL, privacy: .public); JS fallback")
+            return nil
+        }
+        // Gate 6: get Safari PID + post CGEvent
+        do {
+            let pid = try requireSafariPid()
+            switch action {
+            case "left_click":
+                try bridge.leftClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+            case "right_click":
+                try bridge.rightClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+            case "double_click":
+                try bridge.doubleClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+            case "triple_click":
+                try bridge.tripleClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+            case "hover":
+                try bridge.mouseMove(to: screenCoordinate, targetPid: pid)
+            case "scroll":
+                // Bug-2 fix: the MCP contract uses scroll_direction (up|down|left|right)
+                // and scroll_amount (default 3), not deltaX/deltaY. Translate to pixel
+                // deltas in DOM convention (down/right = positive), matching the JS
+                // fallback path (injected-scroll.ts). Direction sign mapping:
+                //
+                //   "down"  → dy = +(stepPx * amount)   DOM-convention positive = down
+                //   "up"    → dy = -(stepPx * amount)   DOM-convention negative = up
+                //   "right" → dx = +(stepPx * amount)   DOM-convention positive = right
+                //   "left"  → dx = -(stepPx * amount)   DOM-convention negative = left
+                //
+                // NOTE: CGEvent scroll-wheel sign is INVERTED relative to DOM convention.
+                // CGEventBridge.scroll() negates both axes when constructing the
+                // CGEvent so the on-screen scroll direction matches this DOM-convention
+                // mapping and the JS fallback. Do NOT negate here — negate in the bridge.
+                // Native scroll only engages when an anchor coordinate was supplied (so
+                // incomingViewport is non-nil and gate 4 produced a screenCoordinate);
+                // without it gate 4 misses and this branch is never reached.
+                // Fix 1: compute pixel delta in Double first, then round to nearest
+                // Int — preserves fractional amounts (e.g. 1.9 → 190px, matching the
+                // JS path's `stepPx * amount` which keeps full Double precision).
+                // Truncating with Int(v) first (old code) would give 1 → ×100 = 100px,
+                // a 9px divergence from JS for amount=1.9.
+                let stepPx = 100.0
+                let amount: Double = {
+                    switch obj["scroll_amount"] {
+                    case .int(let v)?:    return max(1.0, Double(v))
+                    case .double(let v)?: return max(1.0, v)
+                    default:              return 3.0
+                    }
+                }()
+                // Fix 2: missing or unknown scroll_direction → gate miss → JS fallback.
+                // The JS path raises InvalidParamsError for a missing/invalid direction;
+                // the native path must not silently no-op with (0,0) and return success.
+                guard case let .string(dir)? = obj["scroll_direction"] else {
+                    mouseLogger.debug("\(action, privacy: .public): gate6 miss — scroll_direction absent; JS fallback")
+                    return nil
+                }
+                let deltaX: Int
+                let deltaY: Int
+                switch dir {
+                case "down":  deltaX = 0; deltaY = +Int((stepPx * amount).rounded())
+                case "up":    deltaX = 0; deltaY = -Int((stepPx * amount).rounded())
+                case "right": deltaX = +Int((stepPx * amount).rounded()); deltaY = 0
+                case "left":  deltaX = -Int((stepPx * amount).rounded()); deltaY = 0
+                default:
+                    mouseLogger.debug("\(action, privacy: .public): gate6 miss — unknown scroll_direction '\(dir, privacy: .public)'; JS fallback")
+                    return nil
+                }
+                try bridge.scroll(at: screenCoordinate, deltaX: deltaX, deltaY: deltaY, targetPid: pid)
+            default:
+                // Should not happen given the caller's switch.
+                return nil
+            }
+            mouseLogger.info("\(action, privacy: .public): fast-path succeeded at screenCoordinate=(\(screenCoordinate.x, format: .fixed(precision: 1)), \(screenCoordinate.y, format: .fixed(precision: 1))) pid=\(pid)")
+            return successPayload(obj: obj, action: action, extra: ["method": .string("native")])
+        } catch {
+            mouseLogger.warning("\(action, privacy: .public): gate6 error — \(String(describing: error), privacy: .public); JS fallback")
+            return nil
+        }
+    }
+
+    /// Returns `true` iff Safari is frontmost AND the URL of the current
+    /// tab of its front window equals `matchingTabURL` (non-empty exact
+    /// string match). Any thrown error from the AppleScript round-trip
+    /// yields `false` — the predicate is best-effort.
+    ///
+    /// Call this ONLY after `SafariUIQueries.isSafariFrontmost()` has
+    /// returned `true` (it is not re-checked here to avoid a TOCTOU gap).
+    private func isTargetWindowKey(matchingTabURL: String) -> Bool {
+        guard !matchingTabURL.isEmpty else { return false }
+        // Require a wired bridge; missing bridge → predicate false.
+        guard let bridge = windowBridge else {
+            mouseLogger.debug("isTargetWindowKey: no windowBridge wired; predicate false")
+            return false
+        }
+        // `try?` on a throwing call that returns `String` yields `String?`.
+        guard let currentURL = try? bridge.frontWindowCurrentTabURL() else {
+            mouseLogger.debug("isTargetWindowKey: frontWindowCurrentTabURL threw; predicate false")
+            return false
+        }
+        let match = !currentURL.isEmpty && currentURL == matchingTabURL
+        mouseLogger.debug("isTargetWindowKey: frontURL=\(currentURL, privacy: .public) targetURL=\(matchingTabURL, privacy: .public) match=\(match)")
+        return match
+    }
+
     /// Best-effort: resolve the target tab's URL and ask Safari (via
     /// Apple Events) to make the window whose current tab matches that
     /// URL the front-most one. Used by `type` / `key` (no coordinate
@@ -686,20 +894,24 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Payload returned by the JS `_resolveOnly` short-circuit.
     ///
-    /// Used by the `type` / `key` native keyboard path: the resolve hop
-    /// activates the target tab and returns `windowMatchURL` so the
-    /// AppleScript window bridge can reorder Safari's window stack.
+    /// Used by both the `type`/`key` keyboard path and the 6-action
+    /// mouse key-window fast-path.
     ///
     /// Fields on `ResolveOnlyResult`:
     ///
-    /// - `screenCoordinate`, `screenEndCoordinate`, `viewportCoordinate`:
-    ///   Retained for the planned trusted-CGEvent-when-focused fast path
-    ///   (see project task #126) and for parse-compatibility with JS resolve
-    ///   responses that still send them. NOT consumed by the v1 production
-    ///   mouse path (which is content-script synthetic DOM events); no Swift
-    ///   code currently reads these fields. Do NOT remove.
-    /// - `windowMatchURL`: Active. Swift's AppleEvent window-reorder match
-    ///   key for keyboard input (`type`, `key`).
+    /// - `screenCoordinate`: The JS-computed screen-space point Swift
+    ///   dispatches `CGEvent.postToPid` to. Required for all scoped-mouse
+    ///   fast-path actions (`left_click`, `right_click`, `double_click`,
+    ///   `triple_click`, `hover`, `scroll`) when the key-window predicate
+    ///   is satisfied. Absent for `type`/`key` resolves (only
+    ///   `windowMatchURL` matters there).
+    /// - `screenEndCoordinate`: End point for drag actions (not on the
+    ///   scoped-mouse fast-path; retained for parse-compatibility).
+    /// - `viewportCoordinate`: Viewport-space echo for ref-bearing resolves;
+    ///   returned verbatim to the MCP caller.
+    /// - `windowMatchURL`: Active for both keyboard and mouse paths.
+    ///   Keyboard: AppleEvent window-reorder match key (`setSafariWindowFront`).
+    ///   Mouse: key-window predicate URL match (`isTargetWindowKey`).
     struct ResolveOnlyResult {
         let screenCoordinate: CGPoint?
         let screenEndCoordinate: CGPoint?
@@ -838,9 +1050,6 @@ final class ToolDispatcher: @unchecked Sendable {
     /// True iff `value` is nil-or-`.null` (the JSON `null` sentinel).
     /// Used by click-family routing to treat an explicit `null` the same
     /// as a missing field.
-    ///
-    /// Retained for the planned trusted-CGEvent-when-focused fast path
-    /// (see project task #126). NOT on the v1 production mouse path.
     private func isJSONNull(_ value: JSONValue?) -> Bool {
         guard let value = value else { return true }
         if case .null = value { return true }
@@ -888,9 +1097,6 @@ final class ToolDispatcher: @unchecked Sendable {
     }
 
     /// Parse a `[x, y]` JSON array into a `CGPoint`. Throws on malformed input.
-    ///
-    /// Retained for the planned trusted-CGEvent-when-focused fast path
-    /// (see project task #126). NOT on the v1 production mouse path.
     private func requireCoordinate(_ value: JSONValue?, field: String, action: String) throws -> CGPoint {
         guard case let .array(arr) = value ?? .null, arr.count == 2 else {
             throw BridgeError.invalidInput("computer.\(action): \(field) must be a 2-element [x, y] array")
@@ -960,9 +1166,9 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Empty / nil yields no modifiers. Unknown tokens throw
     /// `BridgeError.invalidInput` — matches the MCP schema.
     ///
-    /// Retained for the planned trusted-CGEvent-when-focused fast path
-    /// (see project task #126). Currently used only by `type`/`key`
-    /// keyboard dispatch; NOT on the v1 production mouse path.
+    /// Used by `type`/`key` keyboard dispatch. The mouse fast-path passes
+    /// no modifiers (`CGEventFlags()`); the click schema carries no modifier
+    /// params, so this is not called on the mouse path.
     private func parseModifiers(_ value: JSONValue?) throws -> CGEventFlags {
         guard let value = value else { return [] }
         if case .null = value { return [] }

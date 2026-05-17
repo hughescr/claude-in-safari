@@ -60,11 +60,12 @@ final class CGEventBridgeTests: XCTestCase {
 
     // MARK: - Permission gating
     //
-    // The bridge now requires a target PID for every input call (so it can
-    // route events to Safari via `CGEvent.postToPid` instead of stealing
-    // foreground focus). The permission check runs BEFORE any PID-using
-    // code, so these tests pass an arbitrary placeholder PID — the bridge
-    // never reaches the post call when permission is denied.
+    // The bridge requires a target PID in every method signature (for
+    // keyboard routing via `postToPid` and for logging). Mouse actions
+    // deliver via the HID event tap, not postToPid, but the permission
+    // check runs BEFORE any post, so these tests pass an arbitrary
+    // placeholder PID — the bridge always throws before reaching the
+    // post call when permission is denied.
     private let placeholderPid: pid_t = 99999
 
     func testLeftClickThrowsWhenAccessibilityDenied() {

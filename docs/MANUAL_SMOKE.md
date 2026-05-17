@@ -301,7 +301,58 @@ foreground app. The .app's Permissions pane has a "Grant access"
 button that triggers the same prompt up-front so you don't have to
 hit it inside a tool call.
 
-## 14. Stubs — should reject cleanly [STUB]
+## 14. `computer` — trusted mouse (key-window fast-path) [OK]
+
+When the **target tab's Safari window is already the key window** (frontmost
+app, front Safari window), click/hover/scroll are dispatched via the HID
+event tap (`event.post(tap: .cghidEventTap)`, `isTrusted: true`) rather than
+synthetic DOM events. Sites that gate on `isTrusted` (anti-bot, native menus)
+respect these events. The cursor is warped to the target coordinate before
+posting and restored ~10 ms later.
+
+### Verifying the fast-path fires
+
+1. Navigate Safari to a test page (e.g. `about:blank`).
+2. Keep Safari frontmost and the target tab's window at the front.
+3. In Claude Code, open the JS console for that tab to monitor events.
+4. Call a scoped mouse action:
+
+```text
+Use mcp__claude-in-safari__computer { "action": "left_click", "coordinate": [400, 300], "tabId": <id> }
+```
+
+Expected:
+- Result object contains `"method": "native"`.
+- The page's `mousedown` / `click` events show `event.isTrusted === true`.
+
+Repeat with `right_click`, `double_click`, `triple_click`, `hover`
+(CSS `:hover` now applies), and `scroll` (page scrolls at the cursor in
+the requested direction — `scroll_direction: "down"` must scroll the page
+DOWN, i.e. `window.scrollY` increases; `"up"` must decrease it).
+
+### Verifying the JS fallback (backgrounded Safari)
+
+5. Focus another app (e.g. the terminal), leaving Safari in the background.
+6. Call the same `left_click` action.
+
+Expected:
+- Result object does **not** contain `"method": "native"`.
+- The page sees `isTrusted: false` (JS synthetic DOM event — unchanged behavior).
+- The user's focus is NOT stolen.
+
+### Regression guard — no permission_denied on accessibility-denied machine
+
+7. Revoke the Accessibility permission for `ClaudeSafariConnector` in
+   System Settings → Privacy & Security → Accessibility.
+8. Call `left_click` with Safari frontmost.
+
+Expected:
+- The tool **succeeds** via the JS fallback (no `permission_denied` error).
+- The result has no `"method": "native"` key.
+
+Re-grant Accessibility and relaunch the .app afterwards.
+
+## 15. Stubs — should reject cleanly [STUB]
 
 ```text
 Use mcp__claude-in-safari__file_upload      # NotSupported

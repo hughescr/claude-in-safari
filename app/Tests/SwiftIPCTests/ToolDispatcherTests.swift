@@ -7,12 +7,13 @@ import Darwin
 ///
 /// Architecture under test:
 ///
-/// **Mouse actions** (left_click, right_click, double_click, triple_click,
-/// left_click_drag, scroll, hover): handled entirely by the JS extension via
-/// synthetic DOM events (`isTrusted: false`). `dispatchComputerNatively`
-/// returns nil for all mouse actions, deferring to the `dispatchViaSafari`
-/// path. The CGEvent bridge is never called for mouse input. This sidesteps
-/// the WebKit `acceptsFirstMouse` background-window limitation.
+/// **Mouse fast-path (6 scoped actions):** `left_click`, `right_click`,
+/// `double_click`, `triple_click`, `hover`, `scroll` attempt a trusted
+/// `CGEvent.postToPid` dispatch when a key-window predicate is satisfied:
+/// Safari is frontmost, accessibility is granted, and the front Safari
+/// window's current tab URL matches the resolved `windowMatchURL`. On any
+/// predicate miss the dispatcher falls back to the JS path (return nil).
+/// `left_click_drag` and `scroll_to` are always JS.
 ///
 /// **Keyboard actions** (type, key): native CGEvent path (`isTrusted: true`).
 /// The dispatcher uses a `_resolveOnly` JS hop to discover the target tab's
@@ -25,19 +26,22 @@ final class ToolDispatcherTests: XCTestCase {
 
     /// Stub PID so the native dispatch path doesn't need a real Safari
     /// process. Type/key tests use this PID as the target for `postToPid`.
-    /// Mouse click/drag tests no longer use CGEvent so the PID is only
-    /// needed here to satisfy the setUp override.
+    /// Mouse fast-path tests also need a Safari PID for `requireSafariPid()`.
     static let stubSafariPid: pid_t = 12345
 
     override func setUp() {
         super.setUp()
         PermissionsHelper.accessibilityOverride = true
         SafariUIQueries.safariPidOverride = Self.stubSafariPid
+        // Default: Safari NOT frontmost — existing tests exercise the
+        // predicate-miss branch and must continue to route mouse via JS.
+        SafariUIQueries.safariFrontmostOverride = false
     }
 
     override func tearDown() {
         PermissionsHelper.accessibilityOverride = nil
         SafariUIQueries.safariPidOverride = nil
+        SafariUIQueries.safariFrontmostOverride = nil
         super.tearDown()
     }
 
@@ -69,8 +73,21 @@ final class ToolDispatcherTests: XCTestCase {
             let targetPid: pid_t
         }
 
+        struct MoveCall: Equatable {
+            let point: CGPoint
+            let targetPid: pid_t
+        }
+        struct ScrollCall: Equatable {
+            let point: CGPoint
+            let deltaX: Int
+            let deltaY: Int
+            let targetPid: pid_t
+        }
+
         var clicks: [ClickCall] = []
         var drags: [DragCall] = []
+        var moves: [MoveCall] = []
+        var scrolls: [ScrollCall] = []
         var typed: [TypeCall] = []
         var keyPresses: [KeyPressCall] = []
 
@@ -96,6 +113,12 @@ final class ToolDispatcherTests: XCTestCase {
         }
         func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
             clicks.append(ClickCall(kind: "triple", point: point, modifiers: modifiers.rawValue, targetPid: targetPid))
+        }
+        func mouseMove(to point: CGPoint, targetPid: pid_t) throws {
+            moves.append(MoveCall(point: point, targetPid: targetPid))
+        }
+        func scroll(at point: CGPoint, deltaX: Int, deltaY: Int, targetPid: pid_t) throws {
+            scrolls.append(ScrollCall(point: point, deltaX: deltaX, deltaY: deltaY, targetPid: targetPid))
         }
         func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
             drags.append(DragCall(start: start, end: end, modifiers: modifiers.rawValue, targetPid: targetPid))
@@ -165,8 +188,9 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
-    /// Records `setSafariWindowFront` invocations so tests can assert
-    /// per-tab window-focus routing.
+    /// Records `setSafariWindowFront` and `frontWindowCurrentTabURL`
+    /// invocations so tests can assert per-tab window-focus routing and
+    /// key-window predicate reads.
     final class FakeWindowBridge: WindowControlBridge {
         var resizeCalls: [(width: Int, height: Int)] = []
         var setBoundsCalls: [(x: Int, y: Int, width: Int, height: Int)] = []
@@ -176,6 +200,15 @@ final class ToolDispatcherTests: XCTestCase {
         /// When non-nil, `setSafariWindowFront` throws this error. Used
         /// to verify the dispatcher tolerates AE failures gracefully.
         var setFrontError: BridgeError?
+        /// URL returned by `frontWindowCurrentTabURL()`. Defaults to ""
+        /// (empty → predicate always false unless explicitly set).
+        var frontTabURL: String = ""
+        /// When non-nil, `frontWindowCurrentTabURL()` throws this error
+        /// instead of returning `frontTabURL`. Used to exercise the
+        /// "AE round-trip throws → predicate false" path.
+        var frontTabError: BridgeError?
+        /// Number of times `frontWindowCurrentTabURL()` was called.
+        var frontTabReads: Int = 0
 
         func resizeSafariWindow(width: Int, height: Int) throws {
             resizeCalls.append((width, height))
@@ -186,6 +219,11 @@ final class ToolDispatcherTests: XCTestCase {
         func setSafariWindowFront(matchingTabURL: String) throws {
             setFrontCalls.append(matchingTabURL)
             if let err = setFrontError { throw err }
+        }
+        func frontWindowCurrentTabURL() throws -> String {
+            frontTabReads += 1
+            if let err = frontTabError { throw err }
+            return frontTabURL
         }
     }
 
@@ -368,12 +406,14 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
-    // MARK: - Mouse click routing (JS synthetic DOM events)
+    // MARK: - Mouse click routing (predicate-miss → JS fallback)
 
-    /// Coordinate-based click: mouse clicks are now handled entirely by the
-    /// JS synthetic DOM event path. The native CGEvent bridge must NOT be
-    /// called — `dispatchComputerNatively` returns nil for all mouse actions.
+    /// Coordinate-based click with Safari NOT frontmost: exercises the
+    /// gate-3 miss branch. The dispatcher returns nil from
+    /// `dispatchMouseNatively` and falls through to the JS path.
+    /// The native CGEvent bridge must NOT be called.
     func testClick_withCoordinate_routesToJSNotCGEvent() async throws {
+        // setUp sets safariFrontmostOverride = false → gate3 miss → JS path.
         let bridge = FakeInputBridge()
         let dispatcher = try makeDispatcher(input: bridge)
         var jsCallCount = 0
@@ -386,10 +426,10 @@ final class ToolDispatcherTests: XCTestCase {
             "coordinate": .array([.int(100), .int(200)]),
             "tabId": .int(1)
         ]))
-        // Native bridge must NOT be called — JS owns all mouse input.
+        // Native bridge must NOT be called — predicate miss → JS fallback.
         XCTAssertTrue(bridge.clicks.isEmpty,
-                      "mouse clicks must not reach CGEvent bridge; JS handles them as synthetic DOM events")
-        XCTAssertEqual(jsCallCount, 1, "dispatcher must route left_click to the JS handler")
+                      "mouse clicks must not reach CGEvent bridge when Safari is not frontmost")
+        XCTAssertEqual(jsCallCount, 1, "dispatcher must route left_click to the JS handler on miss")
     }
 
     /// `type` and `key` actions don't need a coordinate, but they DO
@@ -467,24 +507,33 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertTrue(bridge.typed.isEmpty)
     }
 
-    /// Mouse clicks don't check accessibility — they're synthetic DOM
-    /// events delivered by the JS path. Accessibility denied must not
-    /// block a click when the extension is reachable.
+    /// Mouse clicks don't surface `permission_denied` when accessibility is
+    /// denied — the fast-path silently skips to JS (gate-2 miss). JS
+    /// returns success. No `permission_denied` error must reach the caller.
     func testClick_accessibilityDenied_doesNotBlock() async throws {
         PermissionsHelper.accessibilityOverride = false
+        // Safari would be frontmost + URL matches, but accessibility gate
+        // fires first (gate 2) and silently yields nil → JS.
+        SafariUIQueries.safariFrontmostOverride = true
+        let window = FakeWindowBridge()
+        window.frontTabURL = "https://stub.test/"
         let bridge = FakeInputBridge()
-        let dispatcher = try makeDispatcher(input: bridge)
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
         // JS path returns success.
         dispatcher.dispatchViaSafariOverride = { _, _ in
             return .object(["clicked": .bool(true)])
         }
-        // Should NOT throw — accessibility is only required for keyboard.
+        // Must NOT throw permission_denied — mouse falls back silently.
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("left_click"),
             "coordinate": .array([.int(10), .int(20)]),
             "tabId": .int(1)
         ]))
-        XCTAssertTrue(bridge.clicks.isEmpty, "CGEvent bridge must not be called for mouse clicks")
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "CGEvent bridge must not be called when accessibility is denied")
+        // No window-front call on the mouse path.
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "mouse path must never call setSafariWindowFront")
     }
 
     /// With only `ref`, the click is dispatched entirely by JS (synthetic
@@ -684,11 +733,14 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(window.setFrontCalls, ["https://key.example.test/"])
     }
 
-    /// Mouse clicks are synthetic DOM events dispatched by JS — they do
-    /// NOT invoke `setSafariWindowFront`. Only `type` and `key` need the
-    /// AE window reorder because they use CGEvent.postToPid (which
-    /// requires the target window to be at the front of Safari's stack).
+    /// Mouse clicks — even on the native fast-path — must NEVER call
+    /// `setSafariWindowFront`. Only `type` and `key` need the AE window
+    /// reorder because they use CGEvent.postToPid (which requires the
+    /// target window to be at the front of Safari's stack). The mouse
+    /// fast-path uses the key-window predicate instead (passively reads
+    /// the front window; never reorders).
     func testClick_doesNotCallSetSafariWindowFront() async throws {
+        // Exercise the JS-fallback path (Safari not frontmost → gate3 miss).
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
@@ -700,9 +752,8 @@ final class ToolDispatcherTests: XCTestCase {
             "coordinate": .array([.int(10), .int(20)]),
             "tabId": .int(2)
         ]))
-        XCTAssertTrue(bridge.clicks.isEmpty, "CGEvent bridge must not be called for mouse clicks")
         XCTAssertTrue(window.setFrontCalls.isEmpty,
-                      "mouse clicks must not invoke AE window reorder — only type/key need it")
+                      "mouse must never invoke AE window reorder — only type/key need it")
     }
 
     /// AE reorder failure (e.g. window closed between the JS hop and
@@ -753,6 +804,415 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.typed.count, 1)
         XCTAssertTrue(window.setFrontCalls.isEmpty,
                       "no windowMatchURL → no setSafariWindowFront call")
+    }
+
+    // MARK: - Mouse key-window fast-path (positive cases)
+
+    /// Helper: build a dispatcher wired for the key-window fast-path.
+    /// Safari is frontmost, the window bridge reports `frontTabURL`, and the
+    /// dispatchViaSafariOverride emulates the real JS resolve contract: it
+    /// returns `screenCoordinate` ONLY when the resolve request actually
+    /// contains a `coordinate` key OR a `ref` key, mirroring computer.ts.
+    /// This makes the coordinate-forwarding regression (Bug 1) detectable —
+    /// without the fix, viewport: nil → no `coordinate` in the resolve
+    /// request → no `screenCoordinate` in the response → gate 4 miss.
+    private func makeFastPathDispatcher(
+        input: FakeInputBridge,
+        window: FakeWindowBridge,
+        frontTabURL: String = "https://fast.test/",
+        screenCoordinate: (Double, Double) = (100.0, 200.0)
+    ) throws -> ToolDispatcher {
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = frontTabURL
+        let dispatcher = try makeDispatcher(input: input, window: window)
+        // Emulate real JS _resolveOnly contract: only emit `screenCoordinate`
+        // when the incoming resolve request carries a `coordinate` or `ref` key.
+        // A request with neither produces no `screenCoordinate` → gate 4 miss.
+        let coord = screenCoordinate
+        let url = frontTabURL
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            guard case let .object(req) = p else {
+                return .object(["ok": .bool(true), "windowMatchURL": .string(url)])
+            }
+            let hasCoord = req["coordinate"] != nil
+            let hasRef   = req["ref"] != nil
+            var resp: [String: JSONValue] = [
+                "ok":             .bool(true),
+                "windowMatchURL": .string(url)
+            ]
+            if hasCoord || hasRef {
+                resp["screenCoordinate"] = .array([.double(coord.0), .double(coord.1)])
+            }
+            return .object(resp)
+        }
+        return dispatcher
+    }
+
+    /// left_click with all gates satisfied → CGEventBridge.leftClick called
+    /// at the resolved screenCoordinate; result carries method:"native".
+    func testMouseFastPath_leftClick_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window)
+        let result = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1, "leftClick must be dispatched natively")
+        XCTAssertEqual(bridge.clicks[0].kind, "left")
+        XCTAssertEqual(bridge.clicks[0].point, CGPoint(x: 100, y: 200))
+        XCTAssertEqual(bridge.clicks[0].targetPid, Self.stubSafariPid)
+        XCTAssertEqual(bridge.clicks[0].modifiers, 0, "no modifiers on mouse fast-path")
+        guard case let .object(obj) = result,
+              case let .string(method)? = obj["method"] else {
+            XCTFail("result must carry method:native")
+            return
+        }
+        XCTAssertEqual(method, "native")
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "fast-path must never call setSafariWindowFront")
+    }
+
+    /// right_click on fast-path → rightClick called at screen coord.
+    func testMouseFastPath_rightClick_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (50.0, 75.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("right_click"),
+            "coordinate": .array([.int(50), .int(75)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].kind, "right")
+        XCTAssertEqual(bridge.clicks[0].point, CGPoint(x: 50, y: 75))
+        XCTAssertEqual(bridge.clicks[0].targetPid, Self.stubSafariPid)
+    }
+
+    /// double_click on fast-path → doubleClick called at screen coord.
+    func testMouseFastPath_doubleClick_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (10.0, 20.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("double_click"),
+            "coordinate": .array([.int(10), .int(20)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].kind, "double")
+        XCTAssertEqual(bridge.clicks[0].point, CGPoint(x: 10, y: 20))
+    }
+
+    /// triple_click on fast-path → tripleClick called at screen coord.
+    func testMouseFastPath_tripleClick_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (30.0, 40.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("triple_click"),
+            "coordinate": .array([.int(30), .int(40)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].kind, "triple")
+        XCTAssertEqual(bridge.clicks[0].point, CGPoint(x: 30, y: 40))
+    }
+
+    /// hover on fast-path → mouseMove called at screen coord.
+    func testMouseFastPath_hover_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (60.0, 80.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("hover"),
+            "coordinate": .array([.int(60), .int(80)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.moves.count, 1, "hover must call mouseMove on fast-path")
+        XCTAssertEqual(bridge.moves[0].point, CGPoint(x: 60, y: 80))
+        XCTAssertEqual(bridge.moves[0].targetPid, Self.stubSafariPid)
+        XCTAssertTrue(bridge.clicks.isEmpty, "hover must not call any click method")
+    }
+
+    /// scroll on fast-path with MCP contract params → scroll called at screen
+    /// coord with correctly-signed pixel deltas.
+    ///
+    /// Contract: scroll_direction "down", scroll_amount 3 (default).
+    /// Expected: deltaY = +(100 * 3) = +300 (positive = scroll down, matching
+    /// CGEventBridge .pixel-unit wheel1 positive = scroll down, same sign as
+    /// DOM scrollBy(0, positive)). deltaX = 0.
+    func testMouseFastPath_scroll_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (120.0, 240.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("scroll"),
+            "coordinate":       .array([.int(120), .int(240)]),
+            "scroll_direction": .string("down"),
+            "scroll_amount":    .int(3),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.scrolls.count, 1, "scroll must call scroll on fast-path")
+        XCTAssertEqual(bridge.scrolls[0].point, CGPoint(x: 120, y: 240))
+        XCTAssertEqual(bridge.scrolls[0].deltaX, 0,
+                       "scroll_direction down has no horizontal component")
+        XCTAssertEqual(bridge.scrolls[0].deltaY, 300,
+                       "down+amount 3 → deltaY = +(100 * 3) = +300")
+        XCTAssertEqual(bridge.scrolls[0].targetPid, Self.stubSafariPid)
+    }
+
+    /// scroll "up" on fast-path → negative deltaY (scroll up).
+    func testMouseFastPath_scroll_upDirection_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (50.0, 100.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("scroll"),
+            "coordinate":       .array([.int(50), .int(100)]),
+            "scroll_direction": .string("up"),
+            "scroll_amount":    .int(2),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.scrolls.count, 1)
+        XCTAssertEqual(bridge.scrolls[0].deltaX, 0)
+        XCTAssertEqual(bridge.scrolls[0].deltaY, -200,
+                       "up+amount 2 → deltaY = -(100 * 2) = -200")
+    }
+
+    /// scroll "right" on fast-path → positive deltaX.
+    func testMouseFastPath_scroll_rightDirection_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (70.0, 90.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("scroll"),
+            "coordinate":       .array([.int(70), .int(90)]),
+            "scroll_direction": .string("right"),
+            "scroll_amount":    .int(1),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.scrolls.count, 1)
+        XCTAssertEqual(bridge.scrolls[0].deltaX, 100,
+                       "right+amount 1 → deltaX = +(100 * 1) = +100")
+        XCTAssertEqual(bridge.scrolls[0].deltaY, 0)
+    }
+
+    /// Fractional scroll_amount is rounded to nearest pixel, matching JS precision.
+    /// amount=1.9 → Int((100.0 * 1.9).rounded()) = Int(190.0) = 190, NOT 100
+    /// (which is what truncating Int(1.9)×100 would give).
+    func testMouseFastPath_scroll_fractionalAmount_roundsToNearest() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (10.0, 20.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("scroll"),
+            "coordinate":       .array([.int(10), .int(20)]),
+            "scroll_direction": .string("down"),
+            "scroll_amount":    .double(1.9),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.scrolls.count, 1,
+                       "fractional amount must still reach the native bridge")
+        XCTAssertEqual(bridge.scrolls[0].deltaY, 190,
+                       "amount 1.9 → Int((100.0 * 1.9).rounded()) = 190, not 100")
+        XCTAssertEqual(bridge.scrolls[0].deltaX, 0)
+    }
+
+    /// Missing scroll_direction → native fast-path returns nil (JS fallback),
+    /// not a silent (0,0) no-op. No native ScrollCall must be recorded; the
+    /// JS path is invoked instead.
+    func testMouseFastPath_scroll_missingDirection_fallsBackToJS() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        var jsCallCount = 0
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = "https://fast.test/"
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            // Both the _resolveOnly hop and the full JS dispatch hit this override.
+            jsCallCount += 1
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                return .object([
+                    "ok":               .bool(true),
+                    "screenCoordinate": .array([.double(10.0), .double(20.0)]),
+                    "windowMatchURL":   .string("https://fast.test/")
+                ])
+            }
+            return .object(["ok": .bool(true), "scrolledX": .int(0), "scrolledY": .int(0)])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("scroll"),
+            "coordinate": .array([.int(10), .int(20)]),
+            // scroll_direction intentionally absent
+            "tabId":      .int(1)
+        ]))
+        XCTAssertTrue(bridge.scrolls.isEmpty,
+                      "missing scroll_direction must not produce a native scroll call")
+        XCTAssertGreaterThan(jsCallCount, 0,
+                             "JS path must be invoked when direction is absent")
+    }
+
+    /// Unknown scroll_direction → fast-path gate miss → JS fallback, no throw.
+    func testMouseFastPath_scroll_unknownDirection_fallsBackToJS() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        var jsCallCount = 0
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = "https://fast.test/"
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            jsCallCount += 1
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                return .object([
+                    "ok":               .bool(true),
+                    "screenCoordinate": .array([.double(10.0), .double(20.0)]),
+                    "windowMatchURL":   .string("https://fast.test/")
+                ])
+            }
+            return .object(["ok": .bool(true), "scrolledX": .int(0), "scrolledY": .int(0)])
+        }
+        // Must not throw — silent fallback invariant.
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("scroll"),
+            "coordinate":       .array([.int(10), .int(20)]),
+            "scroll_direction": .string("diagonal"),   // not a valid direction
+            "tabId":            .int(1)
+        ]))
+        XCTAssertTrue(bridge.scrolls.isEmpty,
+                      "unknown scroll_direction must not produce a native scroll call")
+        XCTAssertGreaterThan(jsCallCount, 0,
+                             "JS path must be invoked for unknown direction")
+    }
+
+    /// Coordinate-based click: verifies that the incoming `coordinate` is
+    /// forwarded as `viewport:` to resolveOnly (Bug-1 regression test).
+    /// The fake resolve override only emits `screenCoordinate` when the
+    /// request carries a `coordinate` key — without the Bug-1 fix this test
+    /// would produce a gate-4 miss and route to JS instead.
+    func testMouseFastPath_coordinateClick_forwardsCoordinateToResolve() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        // Track whether the resolve hop actually received a `coordinate` key.
+        var resolveRequestHadCoordinate = false
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = "https://fast.test/"
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            if case let .object(req) = p, req["coordinate"] != nil {
+                resolveRequestHadCoordinate = true
+                return .object([
+                    "ok":               .bool(true),
+                    "screenCoordinate": .array([.double(42.0), .double(84.0)]),
+                    "windowMatchURL":   .string("https://fast.test/")
+                ])
+            }
+            // No coordinate in request → return only windowMatchURL (gate 4 miss path).
+            return .object(["ok": .bool(true), "windowMatchURL": .string("https://fast.test/")])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(42), .int(84)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertTrue(resolveRequestHadCoordinate,
+                      "Bug-1: dispatchMouseNatively must forward the coordinate to the resolve hop")
+        XCTAssertEqual(bridge.clicks.count, 1,
+                       "coordinate click must reach CGEvent bridge on fast-path")
+        XCTAssertEqual(bridge.clicks[0].point, CGPoint(x: 42, y: 84))
+    }
+
+    // MARK: - Mouse fast-path negative cases
+
+    /// Safari frontmost + URL mismatch → gate-5 miss → JS fallback.
+    /// Bridge must be empty.
+    func testMouseFastPath_urlMismatch_fallsBackToJS() async throws {
+        SafariUIQueries.safariFrontmostOverride = true
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        window.frontTabURL = "https://other.example.com/"  // does NOT match resolve result
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var jsCallCount = 0
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            jsCallCount += 1
+            // Resolve returns a DIFFERENT URL than what frontTabURL has.
+            return .object([
+                "ok":               .bool(true),
+                "screenCoordinate": .array([.double(100), .double(200)]),
+                "windowMatchURL":   .string("https://target.example.com/")
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertTrue(bridge.clicks.isEmpty, "URL mismatch → JS fallback, no native dispatch")
+        // The JS override is called: once for the _resolveOnly hop inside
+        // dispatchMouseNatively, then again for the fallback full dispatch.
+        XCTAssertGreaterThan(jsCallCount, 0, "JS must be called on fallback")
+        XCTAssertTrue(window.setFrontCalls.isEmpty, "mouse must never call setSafariWindowFront")
+    }
+
+    /// frontWindowCurrentTabURL throws → gate-5 evaluates to false → JS fallback.
+    func testMouseFastPath_frontURLThrows_fallsBackToJS() async throws {
+        SafariUIQueries.safariFrontmostOverride = true
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        window.frontTabError = .appleScriptFailed(message: "Safari not responding", code: -600)
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var jsCallCount = 0
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            jsCallCount += 1
+            return .object([
+                "ok":               .bool(true),
+                "screenCoordinate": .array([.double(100), .double(200)]),
+                "windowMatchURL":   .string("https://target.example.com/")
+            ])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertTrue(bridge.clicks.isEmpty, "AE error → JS fallback, no native dispatch")
+        XCTAssertGreaterThan(jsCallCount, 0)
+    }
+
+    /// left_click_drag is always JS-only; must never reach bridge even
+    /// when Safari is frontmost with URL match.
+    func testMouseFastPath_leftClickDrag_alwaysJS() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        // All gates would pass, but drag is not in the scoped-action set.
+        let _ = try makeFastPathDispatcher(input: bridge, window: window)
+        // Re-make dispatcher, setting a different override for drag.
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = "https://fast.test/"
+        var jsCallCount = 0
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            jsCallCount += 1
+            return .object(["dragged": .bool(true)])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("left_click_drag"),
+            "start_coordinate": .array([.int(10), .int(20)]),
+            "coordinate":       .array([.int(110), .int(220)]),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertTrue(bridge.drags.isEmpty, "left_click_drag must never reach CGEvent bridge")
+        XCTAssertEqual(jsCallCount, 1)
+        XCTAssertTrue(window.setFrontCalls.isEmpty)
     }
 
     /// Foreground guard: the dispatcher must NEVER bring Safari to the

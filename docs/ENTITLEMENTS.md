@@ -434,15 +434,72 @@ tool click dispatch cannot use AX to:
 
 Both operations silently fail on sandboxed callers.
 
-### Mouse: JS synthetic DOM events (the acceptsFirstMouse workaround)
+### Mouse: key-window fast-path + JS synthetic DOM events fallback
 
-`CGEvent.postToPid` cannot deliver mouse clicks to background Safari windows.
-When a Safari window is not the key window, WebKit's `acceptsFirstMouse`
-behavior swallows the first click as a click-to-activate event — the page
-never sees it. This is a fundamental WebKit constraint, not a sandbox issue.
+Mouse events are delivered via `event.post(tap: .cghidEventTap)` — the HID
+event tap — which routes to the frontmost/key window. The ToolDispatcher
+key-window gate ensures Safari is that window before any mouse method is
+called. `CGEvent.postToPid` was originally used for mouse events but was
+found not to work: even with the correct coordinate embedded in the event and
+the cursor warped to the target, WebKit does not reliably hit-test `postToPid`
+mouse events at the intended location. The HID tap route resolves this because
+the OS uses the real cursor position (which we warp beforehand) for hit-testing.
+No new entitlement is required — Accessibility is already held. Mouse events
+cannot be delivered via `postToPid`; keyboard events cannot use the HID tap
+(they must reach Safari's pid regardless of which app is frontmost).
 
-**Resolution**: all mouse actions are dispatched as synthetic DOM events by
-the JS content-script world:
+**Fast-path (when the target window IS already the key window):** For the
+6 scoped actions (`left_click`, `right_click`, `double_click`, `triple_click`,
+`hover`, `scroll`), the dispatcher runs a passive key-window predicate and,
+when it passes, dispatches via the HID event tap (`isTrusted: true`):
+
+1. `inputBridge != nil` and `PermissionsHelper.isAccessibilityGranted()` —
+   accessibility gate checked as a plain Bool (no throw, no `permission_denied`
+   surface on the mouse path).
+2. `SafariUIQueries.isSafariFrontmost()` — cheap `CGWindowListCopyWindowInfo`
+   check using window owner-PID and layer metadata (session-independent, no
+   Screen Recording TCC grant needed), no Apple Events. Deliberately avoids
+   `NSWorkspace.frontmostApplication`, which returns unreliable results from
+   the sessionless MCP stdio subprocess context. Returns false immediately
+   when Safari is backgrounded (the common case), skipping the AppleScript
+   round-trip.
+3. `resolveOnly()` JS hop — returns `screenCoordinate` and `windowMatchURL`.
+4. `AppleScriptBridge.frontWindowCurrentTabURL()` — reads the URL of the
+   current tab of Safari's front window (already-granted AE channel;
+   `isJavaScriptCall: false`). Matches against `windowMatchURL`.
+5. On match: `requireSafariPid()` + `CGEventBridge.<method>(at: screenCoordinate)`.
+   Result carries `method: "native"`.
+6. Any miss or throw at any gate → `os_log` + `return nil` → JS fallback.
+
+**Strict no-activate invariant:** The mouse fast-path MUST NEVER call
+`setSafariWindowFront`, `activate`, or any foreground-raising mechanism.
+`frontWindowCurrentTabURL()` is a passive read-only call; it does not contain
+`activate`. The key-window predicate only reads state — it never changes it.
+
+**Cursor warp and restore:** The trusted mouse fast-path calls
+`CGWarpMouseCursorPosition` to move the hardware cursor to the target
+coordinate before posting events via the HID tap. After all events have been
+posted the fast-path waits 10 ms (so WebKit can dequeue and hit-test the
+click against the warped position) and then restores the cursor to the
+position it held before the action. The net visible effect is a brief pointer
+jump to the target followed by a return to the original position ~10 ms later.
+This only occurs when Safari is already the key/frontmost window, matching
+real automated-click behavior. `CGWarpMouseCursorPosition` requires only
+Accessibility permission (already held for the fast-path); no extra
+entitlement is needed. If event construction throws after the warp, the
+cursor is restored immediately (no settle) before the error propagates.
+
+**Residual risks (accepted best-effort):**
+- Chrome or a sheet may steal first-responder between the predicate check and
+  the HID tap post (check→post TOCTOU race). Worst case: a swallowed click
+  the model can retry.
+- Two Safari windows with the same current-tab URL → first match wins (same
+  collision case as `setSafariWindowFront`, documented in `AppleScriptBridge`).
+- Modal sheets and drawer windows may prevent the click from reaching the
+  content area even when the predicate passes.
+
+**JS fallback (all other cases):** all mouse actions fall back to synthetic
+DOM events dispatched by the JS content-script world:
 1. The JS handler at `src/extension/capture/computer.ts` receives the click
    action and dispatches to `coordinateClickInjected` (for coordinate-based
    clicks) or `clickInjected` (for ref-based clicks) in the page world.
@@ -453,6 +510,8 @@ the JS content-script world:
    for right-click; multiple cycles for double/triple).
 3. Events have `isTrusted: false`. Sites with anti-bot protections that gate on
    `event.isTrusted` may not respond.
+
+`left_click_drag` and `scroll_to` are always JS-only (not in the scoped-action set).
 
 ### Keyboard: JS resolve hop then CGEvent.postToPid
 
@@ -528,3 +587,7 @@ Practical notes:
   URL scheme. The Automation pane uses `?Privacy_Automation`.
 - `SafariUIQueries.safariPidOverride` is a test seam that lets unit
   tests stub the PID without a running Safari.
+- `SafariUIQueries.safariFrontmostOverride` is a test seam that lets
+  unit tests force the `isSafariFrontmost()` return value. Dispatcher
+  tests set it to `false` in `setUp` so existing mouse-action tests
+  exercise the predicate-miss (JS fallback) branch deterministically.

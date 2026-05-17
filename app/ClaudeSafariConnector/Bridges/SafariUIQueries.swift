@@ -1,5 +1,7 @@
 import AppKit
+import CoreGraphics
 import Foundation
+import os.log
 
 /// Looks up the running Safari process so the dispatcher can synthesize
 /// CGEvents that target Safari directly via `CGEvent.postToPid` — without
@@ -29,7 +31,25 @@ import Foundation
 /// focus is handled via Apple Events (`AppleScriptBridge.setSafariWindowFront`).
 /// Both routes are sandbox-compatible. See `docs/ENTITLEMENTS.md` for the
 /// full rationale.
+///
+/// ### Frontmost detection: CGWindowList, not NSWorkspace
+///
+/// `isSafariFrontmost()` deliberately uses `CGWindowListCopyWindowInfo`
+/// (window metadata: owner PID + layer) rather than
+/// `NSWorkspace.shared.frontmostApplication`. `NSWorkspace.frontmostApplication`
+/// is unreliable from a sessionless MCP stdio subprocess (a faceless process
+/// without a proper Aqua/window-server session) — it returns stale or wrong
+/// data in that context, causing the gate to always report Safari as not
+/// frontmost even when it is. `CGWindowListCopyWindowInfo` is a window-server
+/// syscall that consults live window-server state and is session-independent.
+///
+/// Reading only window owner-PID and layer metadata does NOT require the
+/// Screen Recording TCC grant (only window titles and image content do),
+/// so no new entitlement is introduced.
 public enum SafariUIQueries {
+
+    private static let logger = Logger(subsystem: "com.rungie.claude-in-safari",
+                                       category: "SafariUIQueries")
 
     /// Test seam controlling `safariPid()`. The double-optional encodes
     /// a three-state semantics that a single optional cannot — we need
@@ -45,6 +65,59 @@ public enum SafariUIQueries {
     ///   path on a developer machine where Safari is running for other
     ///   reasons (e.g. the developer's actual browser session).
     public static var safariPidOverride: pid_t??
+
+    /// Test seam controlling `isSafariFrontmost()`.
+    ///
+    /// - `.none` (default): no override; the real CGWindowList check runs.
+    /// - `.some(true)`: force "Safari is frontmost".
+    /// - `.some(false)`: force "Safari is NOT frontmost".
+    public static var safariFrontmostOverride: Bool?
+
+    /// Returns `true` iff Safari is the frontmost application.
+    ///
+    /// Uses `CGWindowListCopyWindowInfo` (window-server metadata: owner PID
+    /// + layer) rather than `NSWorkspace.shared.frontmostApplication`.
+    /// `NSWorkspace.frontmostApplication` is unreliable from the MCP server's
+    /// stdio-subprocess context (a faceless process without an Aqua session);
+    /// it returns stale or wrong data, so the gate would always miss.
+    /// `CGWindowListCopyWindowInfo` consults live window-server state and is
+    /// session-independent.
+    ///
+    /// Algorithm: the window list is ordered front-to-back. Skip entries at
+    /// non-zero `kCGWindowLayer` (menubar, Dock, screensaver, overlays).
+    /// The FIRST layer-0 window's `kCGWindowOwnerPID` is the frontmost regular
+    /// application's PID. Compare against Safari's PID.
+    ///
+    /// No Apple Events, no Accessibility, no Screen Recording grant needed —
+    /// reading owner PID and layer metadata is publicly available via the
+    /// window-server IPC.
+    public static func isSafariFrontmost() -> Bool {
+        if let override = safariFrontmostOverride { return override }
+
+        guard let safariPid = safariPid() else {
+            logger.debug("isSafariFrontmost: Safari not running → false")
+            return false
+        }
+
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID)
+                as? [[String: Any]] else {
+            logger.debug("isSafariFrontmost: CGWindowListCopyWindowInfo returned nil → false")
+            return false
+        }
+
+        for window in windowList {
+            guard let layer = window[kCGWindowLayer as String] as? Int,
+                  layer == 0 else { continue }
+            guard let ownerPid = window[kCGWindowOwnerPID as String] as? pid_t else { continue }
+            let result = ownerPid == safariPid
+            logger.debug("isSafariFrontmost: frontmost layer-0 ownerPID=\(ownerPid, privacy: .public) safariPID=\(safariPid, privacy: .public) → \(result, privacy: .public)")
+            return result
+        }
+
+        logger.debug("isSafariFrontmost: no layer-0 window found → false")
+        return false
+    }
 
     /// Returns Safari's PID if it's running, or nil if Safari is not
     /// running. Re-queries NSWorkspace on every call (O(running-procs) —

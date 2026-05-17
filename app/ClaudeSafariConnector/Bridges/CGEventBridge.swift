@@ -7,20 +7,29 @@ import os.log
 /// API surface is too narrow for this — it cannot synthesize OS-level
 /// input — so we route through CoreGraphics' `CGEvent`.
 ///
-/// ### Why `postToPid` and not `post(tap: .cghidEventTap)`?
+/// ### Delivery split: mouse via HID tap, keyboard via postToPid
 ///
-/// `post(tap:)` delivers the event into the HID event tap and the OS routes
-/// it to whatever app currently owns keyboard focus. When the user is
-/// reading the terminal, that's the terminal — so `computer.type "hello"`
-/// would type into the user's terminal instead of Safari. Today's manual
-/// smoke run reproduced exactly this bug.
+/// **Mouse events** (`click`, `move`, `drag`, `scroll`) use
+/// `event.post(tap: .cghidEventTap)`, which injects into the HID event
+/// stream and is delivered to whatever app currently owns the key window.
+/// This is safe for mouse because the ToolDispatcher key-window gate
+/// (`isSafariFrontmost()` + URL match) guarantees Safari is the
+/// frontmost/key window before any mouse method is called. The gate
+/// enforces the precondition; these methods must NOT be called outside it.
+/// `postToPid` cannot deliver mouse clicks to WebKit reliably: even when
+/// the coordinate is embedded in the event and the cursor is warped to
+/// the target, WebKit does not hit-test `postToPid` mouse events at the
+/// embedded coordinate — clicks land elsewhere. The HID tap route resolves
+/// this because the OS delivers to the key window using the real cursor
+/// position (which we warp to the target beforehand).
 ///
-/// `CGEvent.postToPid(_:)` addresses a specific process directly: Safari
-/// receives the events regardless of which app has foreground focus, and
-/// the user's terminal never sees them. `isTrusted: true` semantics are
-/// preserved — sites can't distinguish these from real user input. This
-/// is the documented approach for browser-automation tools that don't want
-/// to disturb the user's workflow.
+/// **Keyboard events** (`type`, `pressKey`) continue to use
+/// `event.postToPid(safariPid)`, which addresses Safari's process directly
+/// and delivers regardless of which app has foreground focus. This lets the
+/// tool type into Safari while the user's terminal remains in the
+/// foreground. Mouse events cannot use `postToPid` because WebKit's
+/// hit-testing breaks; keyboard events cannot use the HID tap because the
+/// tap delivers to whichever app is frontmost — not necessarily Safari.
 ///
 /// ### Coordinate space
 ///
@@ -32,7 +41,7 @@ import os.log
 /// APIs to read another process's window geometry, so JS is the only
 /// sandbox-compatible source of truth — see `docs/ENTITLEMENTS.md`. This
 /// bridge knows nothing about Safari's window geometry; it just posts
-/// events to the named PID.
+/// events via the appropriate delivery channel.
 ///
 /// ### Permission gating
 ///
@@ -51,15 +60,23 @@ public final class CGEventBridge: InputEventBridge {
         self.source = source
     }
 
-    // MARK: - Mouse methods (retained for planned fast-path + test seam)
+    // MARK: - Mouse methods (key-window fast-path)
     //
-    // The following mouse methods are retained for the planned
-    // trusted-CGEvent-when-focused fast path (see project task #126) and
-    // as a negative test seam that asserts these methods are NOT called on
-    // the v1 production mouse path (content-script synthetic DOM events).
-    // Do NOT remove — `CGEvent.postToPid` cannot deliver clicks to background
-    // Safari windows (WebKit's `acceptsFirstMouse` swallows them), so these
-    // are only safe to call when the target tab's window already has focus.
+    // The following mouse methods are called on the trusted-CGEvent fast
+    // path in `ToolDispatcher.dispatchMouseNatively` when the key-window
+    // predicate is satisfied (Safari frontmost + front window URL matches
+    // the target tab). Events are delivered via `event.post(tap: .cghidEventTap)`
+    // to the HID stream, which routes to the frontmost/key window. The
+    // ToolDispatcher gate enforces that Safari is that window before calling
+    // any of these methods — do NOT call them outside that gate.
+    //
+    // The targetPid parameter is carried through the protocol signature for
+    // source-compatibility with the keyboard path (which does use postToPid)
+    // and for logging. Mouse delivery via cghidEventTap is not addressed by
+    // PID; the OS routes to the key window automatically.
+    //
+    // They also serve as a test seam: when the predicate is false the
+    // dispatcher returns nil (JS fallback) and the bridge is never called.
 
     public func leftClick(at point: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
         try clickInternal(at: point, button: .left, clickCount: 1, modifiers: modifiers, targetPid: targetPid)
@@ -79,68 +96,103 @@ public final class CGEventBridge: InputEventBridge {
 
     public func mouseMove(to point: CGPoint, targetPid: pid_t) throws {
         try requirePermission()
-        logger.debug(
-            "mouseMove: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1))) targetPid=\(targetPid)"
-        )
-        guard let event = CGEvent(
-            mouseEventSource: source,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) else {
-            throw BridgeError.invalidInput("Failed to construct mouseMoved event")
+        // targetPid is unused for mouse delivery (HID tap routes to key window).
+        // Retained in the signature for protocol source-compatibility.
+        _ = targetPid
+        try performWithCursorRestore {
+            self.mouseMoveCore(to: point)
         }
-        event.postToPid(targetPid)
     }
 
     public func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags = [], targetPid: pid_t) throws {
         try requirePermission()
+        // targetPid is unused for mouse delivery (HID tap routes to key window).
+        // Retained in the signature for protocol source-compatibility.
+        _ = targetPid
         logger.debug(
-            "drag: from=(\(start.x, format: .fixed(precision: 1)), \(start.y, format: .fixed(precision: 1))) to=(\(end.x, format: .fixed(precision: 1)), \(end.y, format: .fixed(precision: 1))) targetPid=\(targetPid)"
+            "drag: from=(\(start.x, format: .fixed(precision: 1)), \(start.y, format: .fixed(precision: 1))) to=(\(end.x, format: .fixed(precision: 1)), \(end.y, format: .fixed(precision: 1)))"
         )
-        // A real OS drag is mouseDown → one or more mouseDragged → mouseUp.
-        // We synthesize a single mouseDragged at the endpoint to keep the
-        // surface area minimal and predictable for tests; sites that gate
-        // drag-start on a minimum pointer-move distance still see the
-        // delta because start ≠ end is the common case for tool-driven
-        // drags (the model picks start_coordinate and coordinate
-        // separately).
-        let mkEvent: (CGEventType, CGPoint) throws -> CGEvent = { [source] type, point in
-            guard let event = CGEvent(
-                mouseEventSource: source,
-                mouseType: type,
-                mouseCursorPosition: point,
-                mouseButton: .left
-            ) else {
-                throw BridgeError.invalidInput("Failed to construct mouse event \(type)")
+        try performWithCursorRestore {
+            // Warp to the drag-start point so the mouseDown lands at the right
+            // element. Warp again to the end point before the dragged/up
+            // events. Events are delivered via the HID tap to the key window
+            // (Safari, gated by ToolDispatcher). See clickInternal for the
+            // full WebKit hit-test / warp rationale.
+            //
+            // Note: mouseDrag is not currently on the production fast-path
+            // (left_click_drag always uses JS), but the warp+restore is applied
+            // for correctness and consistency with click/move.
+            CGWarpMouseCursorPosition(start)
+            let mkEvent: (CGEventType, CGPoint) throws -> CGEvent = { [source] type, point in
+                guard let event = CGEvent(
+                    mouseEventSource: source,
+                    mouseType: type,
+                    mouseCursorPosition: point,
+                    mouseButton: .left
+                ) else {
+                    throw BridgeError.invalidInput("Failed to construct mouse event \(type)")
+                }
+                if !modifiers.isEmpty {
+                    event.flags = modifiers
+                }
+                return event
             }
-            if !modifiers.isEmpty {
-                event.flags = modifiers
-            }
-            return event
+            // A real OS drag is mouseDown → one or more mouseDragged → mouseUp.
+            // We synthesize a single mouseDragged at the endpoint to keep the
+            // surface area minimal and predictable for tests; sites that gate
+            // drag-start on a minimum pointer-move distance still see the
+            // delta because start ≠ end is the common case for tool-driven
+            // drags (the model picks start_coordinate and coordinate
+            // separately).
+            try mkEvent(.leftMouseDown, start).post(tap: .cghidEventTap)
+            CGWarpMouseCursorPosition(end)
+            try mkEvent(.leftMouseDragged, end).post(tap: .cghidEventTap)
+            try mkEvent(.leftMouseUp, end).post(tap: .cghidEventTap)
         }
-        try mkEvent(.leftMouseDown, start).postToPid(targetPid)
-        try mkEvent(.leftMouseDragged, end).postToPid(targetPid)
-        try mkEvent(.leftMouseUp, end).postToPid(targetPid)
     }
 
     public func scroll(at point: CGPoint, deltaX: Int = 0, deltaY: Int = 0, targetPid: pid_t) throws {
         try requirePermission()
-        // Move the cursor to the scroll origin first so the scroll lands
-        // over the right element (CGEvent scroll events don't carry a
-        // location of their own).
-        try mouseMove(to: point, targetPid: targetPid)
-        guard let event = CGEvent(
-            scrollWheelEvent2Source: source,
-            units: .pixel,
-            wheelCount: 2,
-            wheel1: Int32(deltaY),
-            wheel2: Int32(deltaX),
-            wheel3: 0
-        ) else {
-            throw BridgeError.invalidInput("Failed to construct scroll event")
+        // targetPid is unused for mouse delivery (HID tap routes to key window).
+        // Retained in the signature for protocol source-compatibility.
+        _ = targetPid
+        // Snapshot and restore the cursor once around the entire scroll action
+        // (move-to-origin + wheel event). We call mouseMoveCore directly to
+        // avoid a nested snapshot/restore inside mouseMove — the outer
+        // performWithCursorRestore below owns the single save/settle/restore
+        // for this user-visible action.
+        try performWithCursorRestore {
+            // Move the cursor to the scroll origin first so the scroll lands
+            // over the right element (CGEvent scroll events don't carry a
+            // location of their own). mouseMoveCore also warps the hardware
+            // cursor to `point` and posts via the HID tap so the scroll event
+            // hits the intended element.
+            self.mouseMoveCore(to: point)
+            // CGEvent scroll-wheel sign is INVERTED relative to DOM WheelEvent.deltaY
+            // and Element.scrollBy convention. ToolDispatcher passes DOM-convention
+            // deltas (down/right = positive, matching the JS fallback in
+            // injected-scroll.ts). Negate both axes here so a trusted CGEvent
+            // scroll moves the page in the SAME direction as the requested direction
+            // and the JS fallback.
+            // Verified by live smoke 2026-05-16: pre-fix, scroll_direction="down"
+            // scrolled the page UP (deltaY=+300 → CGEvent wheel1=+300 → page scrolled
+            // UP). Post-fix, negation makes wheel1=−300 → page scrolls DOWN as
+            // requested. Manual smoke in docs/MANUAL_SMOKE.md §14 includes a
+            // scroll-direction check.
+            guard let event = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: Int32(-deltaY),
+                wheel2: Int32(-deltaX),
+                wheel3: 0
+            ) else {
+                throw BridgeError.invalidInput("Failed to construct scroll event")
+            }
+            // Scroll wheel events are delivered via the HID tap so they
+            // reach the frontmost (gated) Safari window.
+            event.post(tap: .cghidEventTap)
         }
-        event.postToPid(targetPid)
     }
 
     // MARK: - Keyboard
@@ -154,6 +206,10 @@ public final class CGEventBridge: InputEventBridge {
     /// in Safari and most Cocoa/AppKit apps, but does *not* synthesize
     /// keyboard shortcuts (Cmd+A, Tab, Escape) — use `pressKey` for
     /// those.
+    ///
+    /// Keyboard events use `postToPid` (not the HID tap) so they reach
+    /// Safari's process regardless of which app is frontmost. This lets
+    /// the tool type into Safari while the user's terminal stays in focus.
     public func type(text: String, targetPid: pid_t) throws {
         try requirePermission()
         logger.debug("type: length=\(text.count) targetPid=\(targetPid)")
@@ -171,6 +227,9 @@ public final class CGEventBridge: InputEventBridge {
     /// Synthesizes the named key `times` times, optionally with modifiers.
     /// Use this for non-character keys (arrows, escape, return) or for
     /// keyboard shortcuts (Cmd+A).
+    ///
+    /// Keyboard events use `postToPid` (not the HID tap) so they reach
+    /// Safari's process regardless of which app is frontmost.
     public func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags = [], times: Int = 1, targetPid: pid_t) throws {
         try requirePermission()
         logger.debug("pressKey: keyCode=\(keyCode) times=\(times) targetPid=\(targetPid)")
@@ -210,6 +269,57 @@ public final class CGEventBridge: InputEventBridge {
         }
     }
 
+    /// Snapshots the current hardware cursor position, runs `body`, then
+    /// restores the cursor to the snapshot.
+    ///
+    /// On the **success path**: waits 10 ms after all events have been posted
+    /// before restoring, so WebKit has time to dequeue and hit-test the click
+    /// against the warped position before the cursor moves back. Without the
+    /// settle the restore warp races the click delivery and the click may land
+    /// at the restored position.
+    ///
+    /// On the **error path**: restores immediately (no settle) then rethrows.
+    /// The events likely never landed, so there is no WebKit state to protect.
+    ///
+    /// Snapshot uses `CGEvent(source: nil)?.location` — global top-left-origin
+    /// screen points, the same coordinate space as `CGWarpMouseCursorPosition`.
+    /// Do NOT use `NSEvent.mouseLocation`, which is bottom-left-origin and
+    /// requires a coordinate-system flip.
+    ///
+    /// If the snapshot returns nil (should not happen on normal hardware; could
+    /// occur in headless CI), the restore is skipped and a debug log is emitted.
+    /// The warp and event posts still proceed normally.
+    ///
+    /// IMPORTANT: callers must call `requirePermission()` BEFORE calling this
+    /// helper so that permission-denied throws happen before the snapshot or
+    /// any cursor movement.
+    ///
+    /// Note: deterministic unit testing of actual cursor movement is not
+    /// practical in CI (it would move the real cursor on developer machines).
+    /// Permission-gating tests pass because requirePermission() is called by
+    /// all public methods before this helper is invoked.
+    private func performWithCursorRestore(_ body: () throws -> Void) throws {
+        let original = CGEvent(source: nil)?.location
+        if original == nil {
+            logger.debug("performWithCursorRestore: could not snapshot cursor position; restore skipped")
+        }
+        do {
+            try body()
+        } catch {
+            // Error path: restore immediately (no settle), then rethrow.
+            if let original {
+                CGWarpMouseCursorPosition(original)
+            }
+            throw error
+        }
+        // Success path: settle 10 ms so WebKit dequeues the click at the
+        // warped target position before the cursor returns to its origin.
+        Thread.sleep(forTimeInterval: 0.010)
+        if let original {
+            CGWarpMouseCursorPosition(original)
+        }
+    }
+
     private func clickInternal(
         at point: CGPoint,
         button: CGMouseButton,
@@ -218,69 +328,110 @@ public final class CGEventBridge: InputEventBridge {
         targetPid: pid_t
     ) throws {
         try requirePermission()
+        // targetPid is unused for mouse delivery (HID tap routes to key window).
+        // Retained in the signature for protocol source-compatibility and logging.
         logger.debug(
             "click: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1))) button=\(button == .right ? "right" : "left", privacy: .public) clickCount=\(clickCount) targetPid=\(targetPid)"
         )
-        let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+        try performWithCursorRestore {
+            // Warp the hardware cursor to the target point.
+            //
+            // Why the warp is required:
+            // Mouse events are delivered via the HID tap (`post(tap: .cghidEventTap)`),
+            // which routes to the frontmost/key window. The OS uses the REAL cursor
+            // position for hit-testing, not the coordinate embedded in the event.
+            // CGWarpMouseCursorPosition moves the OS cursor atomically to the target
+            // before the events are posted, so WebKit hit-tests at the right location.
+            // It requires only Accessibility permission (already held) and no extra
+            // entitlement.
+            //
+            // The cursor is inside performWithCursorRestore, which snapshots the
+            // original position before this warp and restores it ~10 ms after all
+            // events have been posted (so WebKit sees the warp position during
+            // hit-testing before the cursor jumps back).
+            CGWarpMouseCursorPosition(point)
 
-        // Pre-post a mouseMoved event to the same point before the click.
-        //
-        // Without this, WebKit may not have an up-to-date hit-test target for
-        // the click location. macOS synthesises a mouseMoved during real user
-        // interaction (the OS continuously updates the cursor position), but
-        // postToPid-only events skip the HID stream entirely — WebKit never
-        // sees a pointer enter/hover the element before the mouseDown, so its
-        // internal hit-test state for the window may still point at the last
-        // real cursor position. A preflight mouseMoved at the click point
-        // updates WebKit's hover state, making it accept the subsequent
-        // mouseDown as an in-window content click.
-        //
-        // This is sandbox-legal (postToPid requires only Accessibility
-        // permission, which we already hold), and non-foregrounding (we still
-        // target the specific Safari pid, not the HID tap).
-        if let moveEvent = CGEvent(
+            let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
+            let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
+
+            // Pre-post a mouseMoved event to the same point before the click.
+            //
+            // The warp above ensures the OS cursor position is already at
+            // `point`. This preflight mouseMoved additionally primes WebKit's
+            // hover state: a real OS click always has a preceding series of
+            // mouseMoved events updating hover/focus state; without this,
+            // elements relying on :hover CSS or mouseover listeners may not be
+            // in the expected state when the mouseDown arrives.
+            if let moveEvent = CGEvent(
+                mouseEventSource: source,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: point,
+                mouseButton: button
+            ) {
+                moveEvent.post(tap: .cghidEventTap)
+            }
+
+            for clickIndex in 1...clickCount {
+                guard
+                    let down = CGEvent(
+                        mouseEventSource: source,
+                        mouseType: downType,
+                        mouseCursorPosition: point,
+                        mouseButton: button
+                    ),
+                    let up = CGEvent(
+                        mouseEventSource: source,
+                        mouseType: upType,
+                        mouseCursorPosition: point,
+                        mouseButton: button
+                    )
+                else {
+                    throw BridgeError.invalidInput("Failed to construct click events")
+                }
+                // The "click count" field is what makes the OS treat repeated
+                // clicks as double-/triple-click rather than independent
+                // single clicks. CoreGraphics exposes it via setIntegerValueField.
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
+                if !modifiers.isEmpty {
+                    down.flags = modifiers
+                    up.flags = modifiers
+                }
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    /// Core mouseMoved implementation: warps the hardware cursor and posts a
+    /// `.mouseMoved` event via the HID tap. Does NOT snapshot or restore the cursor.
+    ///
+    /// Called by `mouseMove` (via `performWithCursorRestore`) and directly by
+    /// `scroll` (which manages its own single save/settle/restore around the
+    /// entire move+wheel action so the cursor is only snapshotted once).
+    private func mouseMoveCore(to point: CGPoint) {
+        CGWarpMouseCursorPosition(point)
+        logger.debug(
+            "mouseMove: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1)))"
+        )
+        guard let event = CGEvent(
             mouseEventSource: source,
             mouseType: .mouseMoved,
             mouseCursorPosition: point,
-            mouseButton: button
-        ) {
-            moveEvent.postToPid(targetPid)
+            mouseButton: .left
+        ) else {
+            // Non-fatal: log and return. Event construction failures here are
+            // extremely rare and the scroll/hover action can still proceed.
+            logger.debug("mouseMove: failed to construct mouseMoved event; skipping post")
+            return
         }
-
-        for clickIndex in 1...clickCount {
-            guard
-                let down = CGEvent(
-                    mouseEventSource: source,
-                    mouseType: downType,
-                    mouseCursorPosition: point,
-                    mouseButton: button
-                ),
-                let up = CGEvent(
-                    mouseEventSource: source,
-                    mouseType: upType,
-                    mouseCursorPosition: point,
-                    mouseButton: button
-                )
-            else {
-                throw BridgeError.invalidInput("Failed to construct click events")
-            }
-            // The "click count" field is what makes the OS treat repeated
-            // clicks as double-/triple-click rather than independent
-            // single clicks. CoreGraphics exposes it via setIntegerValueField.
-            down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
-            up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
-            if !modifiers.isEmpty {
-                down.flags = modifiers
-                up.flags = modifiers
-            }
-            down.postToPid(targetPid)
-            up.postToPid(targetPid)
-        }
+        event.post(tap: .cghidEventTap)
     }
 
     private func postUnicode(utf16: [UInt16], keyDown: Bool, targetPid: pid_t) throws {
         // virtualKey 0 is a placeholder; the unicode string overrides it.
+        // Keyboard events use postToPid so they reach Safari regardless of
+        // which app is frontmost — see the class-level doc comment.
         guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else {
             throw BridgeError.invalidInput("Failed to construct unicode keyboard event")
         }

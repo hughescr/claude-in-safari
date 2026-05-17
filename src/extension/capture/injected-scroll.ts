@@ -122,6 +122,7 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     const WheelEventCtor: typeof WheelEvent | undefined
         = typeof globalThis.WheelEvent === 'function' ? globalThis.WheelEvent : undefined;
     if(WheelEventCtor !== undefined) {
+        // boundary cast: WheelEventInit.view requires Window but injected script runs in isolated world with globalThis typed as WindowOrWorkerGlobalScope
         wheelEl.dispatchEvent(new WheelEventCtor('wheel', {
             bubbles:    true,
             cancelable: true,
@@ -268,7 +269,7 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
     // matches what a real trusted mouse event would carry.
     const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
     const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
-
+    // boundary cast: MouseEventInit.view requires Window but injected script runs in isolated world with globalThis typed as WindowOrWorkerGlobalScope
     const baseInit: MouseEventInit = {
         bubbles:    true,
         cancelable: true,
@@ -448,7 +449,7 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     // matches what a real trusted mouse event would carry.
     const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
     const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
-
+    // boundary cast: MouseEventInit.view requires Window but injected script runs in isolated world with globalThis typed as WindowOrWorkerGlobalScope
     const baseInit: MouseEventInit = {
         bubbles:    true,
         cancelable: true,
@@ -684,7 +685,7 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
     // matches what a real trusted mouse event would carry.
     const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
     const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
-
+    // boundary cast: MouseEventInit.view requires Window but injected script runs in isolated world with globalThis typed as WindowOrWorkerGlobalScope
     const baseInit: MouseEventInit = {
         bubbles:    true,
         cancelable: true,
@@ -906,7 +907,7 @@ export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
     // matches what a real trusted mouse event would carry.
     const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
     const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
-
+    // boundary cast: MouseEventInit.view requires Window but injected script runs in isolated world with globalThis typed as WindowOrWorkerGlobalScope
     const makeInit = (cx: number, cy: number, btns: number): MouseEventInit => ({
         bubbles:    true,
         cancelable: true,

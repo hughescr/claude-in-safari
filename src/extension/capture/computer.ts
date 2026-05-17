@@ -132,6 +132,7 @@ interface TabsUpdateLike {
 }
 
 function findTabsUpdate(browser: ComputerBrowserApi): TabsUpdateLike['update'] | undefined {
+    // boundary cast: ComputerBrowserApi is a minimal structural type; tabs.update exists at runtime but is not declared to avoid over-constraining the interface
     const t = (browser as unknown as { tabs?: { update?: unknown } }).tabs;
     if(t && typeof t.update === 'function') {
         return t.update as TabsUpdateLike['update'];
@@ -1023,6 +1024,7 @@ async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promis
     interface TabsGetLike {
         get?: (tabId: number) => Promise<{ url?: string }>
     }
+    // boundary cast: ComputerHandlerDeps.browser is a minimal structural type; tabs.get exists at runtime but is not declared to avoid over-constraining the interface
     const tabs = (deps.browser as unknown as { tabs?: TabsGetLike }).tabs;
     if(tabs === undefined || typeof tabs.get !== 'function') {
         return undefined;

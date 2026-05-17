@@ -362,4 +362,80 @@ final class AppleScriptBridgeTests: XCTestCase {
             XCTFail("expected BridgeError, got \(error)")
         }
     }
+
+    // MARK: - frontWindowCurrentTabURL
+
+    /// `frontWindowCurrentTabURL()` must send the exact script
+    /// `tell application "Safari" to return URL of current tab of front window`
+    /// with `isJavaScriptCall: false` and return the descriptor's stringValue.
+    ///
+    /// The strict no-activate invariant: the script must NOT contain
+    /// `activate` — passive read only.
+    func testFrontWindowCurrentTabURL_scriptShapeAndReturn() throws {
+        let bridge = AppleScriptBridge()
+        var seenSource: String?
+        var seenTarget: String?
+        var seenIsJS: Bool?
+        bridge.executeAppleScriptOverride = { source, target, isJS in
+            seenSource = source
+            seenTarget = target
+            seenIsJS = isJS
+            // Return a descriptor with the test URL as its string value.
+            let desc = NSAppleEventDescriptor(string: "https://current.example.test/page")
+            return desc
+        }
+        let result = try bridge.frontWindowCurrentTabURL()
+
+        XCTAssertEqual(result, "https://current.example.test/page",
+                       "must return the descriptor's stringValue")
+        // Script shape assertions.
+        XCTAssertNotNil(seenSource)
+        XCTAssertTrue(seenSource?.contains("URL of current tab of front window") == true,
+                      "script must read URL of current tab, got: \(seenSource ?? "nil")")
+        XCTAssertTrue(seenSource?.contains("tell application \"Safari\"") == true,
+                      "script must target Safari, got: \(seenSource ?? "nil")")
+        // The no-activate invariant.
+        XCTAssertFalse(seenSource?.contains("activate") == true,
+                       "frontWindowCurrentTabURL MUST NOT call `activate` — passive read only")
+        // Not a JavaScript call — `1002` must not be misclassified.
+        XCTAssertEqual(seenIsJS, false,
+                       "frontWindowCurrentTabURL must pass isJavaScriptCall: false")
+        XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
+    }
+
+    /// When the descriptor has no string value (e.g. Safari returned nil),
+    /// `frontWindowCurrentTabURL()` must return "" rather than crashing.
+    func testFrontWindowCurrentTabURL_nilDescriptorStringValue_returnsEmpty() throws {
+        let bridge = AppleScriptBridge()
+        bridge.executeAppleScriptOverride = { _, _, _ in
+            // NSAppleEventDescriptor.null() has no string value.
+            return NSAppleEventDescriptor.null()
+        }
+        let result = try bridge.frontWindowCurrentTabURL()
+        XCTAssertEqual(result, "",
+                       "nil stringValue must produce empty string, not a crash")
+    }
+
+    /// Apple Events denied (`-1743`) propagates as `appleEventsDenied`.
+    /// The dispatcher's key-window predicate treats any thrown error as
+    /// predicate=false (JS fallback) — but the bridge itself surfaces the
+    /// error correctly so callers can decide how to handle it.
+    func testFrontWindowCurrentTabURL_appleEventsDenied_throws() {
+        let bridge = AppleScriptBridge()
+        bridge.executeAppleScriptOverride = { _, target, _ in
+            throw BridgeError.appleEventsDenied(bundleId: target)
+        }
+        do {
+            _ = try bridge.frontWindowCurrentTabURL()
+            XCTFail("expected appleEventsDenied")
+        } catch let err as BridgeError {
+            guard case .appleEventsDenied(let bundleId, _) = err else {
+                XCTFail("expected appleEventsDenied, got \(err)")
+                return
+            }
+            XCTAssertEqual(bundleId, AppleScriptBridge.safariBundleId)
+        } catch {
+            XCTFail("expected BridgeError, got \(error)")
+        }
+    }
 }

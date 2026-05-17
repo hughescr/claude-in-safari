@@ -150,7 +150,7 @@ every Safari restart).
 
 Apple-Events + Accessibility entitlement requirements and the
 sandboxed-TCC permission model are documented in
-[`docs/ENTITLEMENTS.md`](docs/ENTITLEMENTS.md). Two non-obvious rules:
+[`docs/ENTITLEMENTS.md`](docs/ENTITLEMENTS.md). Non-obvious rules:
 
 - **Do not remove `com.apple.security.temporary-exception.apple-events`
   from the main app's entitlements.** Both `automation.apple-events`
@@ -161,6 +161,24 @@ sandboxed-TCC permission model are documented in
   unfixed hang bugs and conflates sandbox-layer failures with TCC
   failures. The codebase uses the NSAppleScript natural-trigger
   pattern instead (`PermissionsHelper.executeProbeScript`).
+- **Mouse fast-path is passively gated — do not add activation.**
+  `left_click`, `right_click`, `double_click`, `triple_click`, `hover`,
+  and `scroll` use a key-window predicate: (1) `CGWindowList` owner-PID
+  check (session-independent, no Screen Recording needed) — no Apple Events,
+  (2) AppleScript read of front window's current-tab URL (already-granted
+  channel). On a match, mouse events are delivered via the HID event tap
+  (`event.post(tap: .cghidEventTap)`, `isTrusted: true`) to the frontmost
+  Safari window. The HID tap is required because `CGEvent.postToPid` does
+  not reliably deliver mouse events into WebKit's hit-testing path. The
+  cursor is warped to the target coordinate (`CGWarpMouseCursorPosition`)
+  before posting, then restored ~10 ms later (a brief pointer jump). Keyboard
+  still uses `postToPid` (background delivery to Safari's pid; HID tap would
+  send to whichever app is frontmost). ANY predicate miss silently falls back
+  to JS synthetic DOM events (`isTrusted: false`). The dispatcher MUST NEVER
+  call `setSafariWindowFront`, `activate`, or any other foreground-raising
+  mechanism on the mouse path. Residual risks: chrome/sheet first-responder
+  stealing, check→post TOCTOU race, identical-URL window collision — all
+  accepted as best-effort (worst case: a swallowed click the model can retry).
 
 ## Out of scope for v1
 
