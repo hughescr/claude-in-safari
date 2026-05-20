@@ -97,6 +97,15 @@ export const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug', 'trace']
 export type ConsoleLevel = typeof CONSOLE_LEVELS[number];
 
 /**
+ * Levels for which a capture stack trace is worth the cost. Stack capture
+ * via `new Error().stack` costs 5–50 µs per call; for high-frequency levels
+ * (`log`, `info`, `debug`, `trace`) that overhead adds up on debug-heavy or
+ * animation-heavy pages. We only capture for `error` and `warn` where the
+ * attribution context materially aids debugging.
+ */
+const STACK_CAPTURE_LEVELS = new Set<ConsoleLevel>(['error', 'warn']);
+
+/**
  * Captured console entry, sent via `dispatchCaptured('console', entry)`.
  * Defined here (not in `shared/`) because no other layer constructs one.
  */
@@ -184,25 +193,47 @@ function makeWrapper(level: ConsoleLevel, original: (...args: unknown[]) => void
             // Original threw — re-throw is unsafe (might break the page).
             // Swallow and continue capture.
         }
-        try {
-            const cappedArgs = args.map(arg => capArgSize(safeSerialize(arg)));
-            const entry: CapturedConsoleMessage = {
-                t:    Date.now(),
-                level,
-                args: capEntryTotal(cappedArgs),
-            };
-            const url = readLocationHref();
-            if(url !== undefined) {
-                entry.url = url;
+
+        // Capture timestamp and stack synchronously. Stack is only captured for
+        // error/warn (M1): it costs 5–50 µs per call via `new Error().stack`
+        // and is not worth the overhead for high-frequency levels.
+        const t = Date.now();
+        const stack = STACK_CAPTURE_LEVELS.has(level) ? captureStack() : undefined;
+
+        // Defer the serialize+dispatch work to a microtask (M2) so the page's
+        // caller resumes immediately after `original()` returns. Serialization
+        // and dispatch are pure overhead from the page's perspective and can
+        // happen on the next microtask checkpoint without any visible difference
+        // in capture latency.
+        //
+        // Trade-off: if the page mutates a logged object between the
+        // `console.log(obj)` call returning and this microtask running, capture
+        // will see the mutated value (no snapshot semantics). This is the same
+        // behaviour as Sentry's breadcrumb capture and is generally acceptable;
+        // revisit if a real mutation-sensitivity issue is reported.
+        queueMicrotask(() => {
+            try {
+                // L2: share a single node counter across all args so the total
+                // MAX_NODES budget applies to the whole call, not per argument.
+                const sharedCounter = { n: 0 };
+                const cappedArgs = args.map(arg => capArgSize(safeSerialize(arg, sharedCounter)));
+                const entry: CapturedConsoleMessage = {
+                    t,
+                    level,
+                    args: capEntryTotal(cappedArgs),
+                };
+                const url = readLocationHref();
+                if(url !== undefined) {
+                    entry.url = url;
+                }
+                if(stack !== undefined) {
+                    entry.stack = stack;
+                }
+                dispatchCaptured('console', entry);
+            } catch{
+                // Capture path must never throw upward.
             }
-            const stack = captureStack();
-            if(stack !== undefined) {
-                entry.stack = stack;
-            }
-            dispatchCaptured('console', entry);
-        } catch{
-            // Capture path must never throw upward.
-        }
+        });
     };
 }
 

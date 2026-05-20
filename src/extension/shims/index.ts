@@ -72,8 +72,10 @@ export {
 export type { CapturedPayload, ShimChannel } from './dispatch';
 export {
     dispatchCaptured,
+    installPageWorldPortReceiver,
     installPostMessageTrampoline,
     isCapturedPayload,
+    PORT_SETUP_MARKER,
     POSTMESSAGE_MARKER
 } from './dispatch';
 

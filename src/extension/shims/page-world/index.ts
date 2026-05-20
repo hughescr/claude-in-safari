@@ -31,7 +31,13 @@
  */
 
 import { installConsoleShim } from '../console';
+import { installPageWorldPortReceiver } from '../dispatch';
 import { installNetworkShim } from '../network';
 
+// M3: install the port receiver before the shims so any captures that occur
+// during shim installation can use the port once it arrives. The receiver
+// listens for the one-time PORT_SETUP_MARKER message from the content world
+// and stores the transferred MessagePort for subsequent dispatchCaptured calls.
+installPageWorldPortReceiver();
 installConsoleShim();
 installNetworkShim();

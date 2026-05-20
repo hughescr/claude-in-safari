@@ -41,6 +41,18 @@ import type { CapturedNetworkRequest } from './network';
  */
 export const POSTMESSAGE_MARKER = '__claude-safari-connector__';
 
+/**
+ * Marker embedded in the one-time setup message that transfers a
+ * `MessagePort` from the content-script world to the page world.
+ *
+ * Why a separate marker? The setup message is the only broadcast we send on
+ * `window.postMessage('*')` after M3. Every subsequent capture dispatch uses
+ * the transferred port exclusively. Third-party `message` listeners (Stripe,
+ * OAuth, WalletConnect, …) still see this one-time setup message, but it
+ * carries no user data and arrives exactly once per content-script lifetime.
+ */
+export const PORT_SETUP_MARKER = '__claude-safari-connector-port__';
+
 /** Channels supported by the shim layer. */
 export type ShimChannel = 'console' | 'network';
 
@@ -60,6 +72,39 @@ export interface CapturedPayload {
 interface MarkerEnvelope {
     [POSTMESSAGE_MARKER]: true
     payload:              CapturedPayload
+}
+
+/**
+ * One-time setup envelope sent from the content-script world to the page
+ * world to transfer a `MessagePort`. After this single broadcast, all
+ * subsequent capture traffic flows through the port exclusively.
+ */
+interface PortSetupEnvelope {
+    [PORT_SETUP_MARKER]: true
+}
+
+/**
+ * Page-world dedicated `MessagePort`, installed by
+ * {@link installPageWorldPortReceiver}. When set, {@link dispatchCaptured}
+ * uses it instead of `window.postMessage` — avoiding wakeups on every
+ * third-party `message` listener (Stripe, OAuth, WalletConnect, etc.).
+ *
+ * Module-level so `dispatchCaptured` and `installPageWorldPortReceiver`
+ * share the reference. Set once at page-world startup; never cleared in
+ * production. Tests must call {@link _resetPageWorldPortForTest} in `afterEach`
+ * to avoid cross-test contamination.
+ */
+let pageWorldPort: { postMessage: (msg: unknown) => void } | undefined;
+
+/**
+ * Reset the module-level `pageWorldPort` to `undefined`. **Only for use in
+ * unit tests** — call this in `afterEach` to prevent cross-test contamination
+ * of the page-world port state.
+ *
+ * @internal
+ */
+export function _resetPageWorldPortForTest(): void {
+    pageWorldPort = undefined;
 }
 
 /** Slice of `chrome.runtime` we actually call. Cross-world-safe. */
@@ -152,9 +197,19 @@ function swallowAsyncReject(err: unknown): void {
 }
 
 /**
- * Send a captured payload toward the background. Picks the runtime path when
- * available; otherwise posts to `window.postMessage` for the trampoline to
- * forward.
+ * Send a captured payload toward the background. Picks the delivery path in
+ * priority order:
+ *
+ *   1. **Content-script runtime** — when `chrome.runtime.sendMessage` is
+ *      available, forward directly to the background.
+ *   2. **Dedicated MessagePort** (M3) — when the page world received its port
+ *      from the content-script via {@link installPageWorldPortReceiver}, post
+ *      directly on that port. Only the content-script's `port2` listener sees
+ *      the message; no third-party `window.message` listener wakes up.
+ *   3. **window.postMessage broadcast** — last-resort fallback used before the
+ *      port handshake completes (or if the browser doesn't support
+ *      `MessageChannel`). Wakes every site listener; the trampoline in the
+ *      content-script world forwards it to the background.
  *
  * Errors at the boundary are swallowed: the shim is a best-effort capture and
  * must never break page execution. We deliberately do not log here — the only
@@ -170,7 +225,23 @@ export function dispatchCaptured(channel: ShimChannel, entry: CapturedConsoleMes
         return;
     }
 
-    // Page-world fallback.
+    // M3: use the dedicated port when available. Port messages only reach the
+    // content-script's `port2.onmessage` listener — third-party `window.message`
+    // handlers (Stripe, OAuth, WalletConnect, Disqus, Intercom, …) are not
+    // woken up. Fall back to postMessage if the port hasn't been received yet
+    // (race before the handshake message arrives) or isn't supported.
+    if(pageWorldPort !== undefined) {
+        try {
+            pageWorldPort.postMessage(payload);
+        } catch{
+            // Swallow — port may have been closed (e.g. extension reload).
+        }
+        return;
+    }
+
+    // Page-world fallback: broadcast postMessage. The content-script trampoline
+    // listens for POSTMESSAGE_MARKER and forwards to the background. Third-
+    // party listeners will also wake and must filter our marker out.
     const win = (globalThis as { window?: { postMessage?: (msg: unknown, target: string) => void } }).window;
     if(win?.postMessage === undefined) {
         return;
@@ -194,17 +265,133 @@ interface MessageEventLike {
     source?: unknown
     origin?: unknown
     data?:   unknown
+    ports?:  unknown
+}
+
+/** Minimal `MessagePort` shape we interact with. */
+interface MessagePortLike {
+    postMessage:      (msg: unknown) => void
+    addEventListener: (type: 'message', handler: (ev: { data: unknown }) => void) => void
+    close?:           () => void
+    start?:           () => void
+}
+
+/** Minimal `MessageChannel` shape — only the two ports matter here. */
+interface MessageChannelLike {
+    port1: MessagePortLike
+    port2: MessagePortLike
 }
 
 interface WindowLike {
     addEventListener:     (type: string, handler: (ev: MessageEventLike) => void) => void
     removeEventListener?: (type: string, handler: (ev: MessageEventLike) => void) => void
+    postMessage?:         (msg: unknown, target: string, transfer?: unknown[]) => void
     location?:            { origin?: unknown }
+    MessageChannel?:      new () => MessageChannelLike
 }
 
 /**
- * Install the content-script-world trampoline that turns marker-wrapped
- * `window.postMessage` payloads into `runtime.sendMessage` calls.
+ * Install a one-time listener in the **page world** that receives the
+ * `MessagePort` sent by the content-script trampoline. Once the port is
+ * received, {@link dispatchCaptured} switches to posting on it rather than
+ * broadcasting on `window.postMessage`.
+ *
+ * ## Why this exists (M3)
+ *
+ * `window.postMessage(envelope, '*')` wakes every site-side `message`
+ * listener, including Stripe Elements, OAuth flows, WalletConnect, Disqus,
+ * and Intercom. Each of these checks the marker and returns — but the wakeup
+ * itself is the cost. A dedicated `MessagePort` delivers only to its paired
+ * port; no broadcast occurs.
+ *
+ * ## Handshake protocol
+ *
+ * 1. Content world calls {@link installPostMessageTrampoline}, which creates a
+ *    `MessageChannel` and posts `port1` to the page world via a one-time
+ *    `window.postMessage` with `PORT_SETUP_MARKER`.
+ * 2. Page world calls this function at startup. It installs a one-time
+ *    `window.message` listener that watches for `PORT_SETUP_MARKER`, captures
+ *    `port1`, stores it in {@link pageWorldPort}, and removes itself.
+ * 3. All subsequent {@link dispatchCaptured} calls use `port1.postMessage()`
+ *    instead of `window.postMessage()`.
+ *
+ * The `port1` transfer happens during page-world initialisation and is
+ * invisible to the page (the `PORT_SETUP_MARKER` message carries no user
+ * data). Any captures that race the handshake fall back to `window.postMessage`
+ * normally — no entries are lost.
+ *
+ * ## Safari notes
+ *
+ * `MessageChannel` and port transfer via `postMessage` work in Safari 15+.
+ * The function guards `MessageChannel` availability and falls back gracefully
+ * if it is absent.
+ *
+ * Returns a teardown function (for tests).
+ */
+export function installPageWorldPortReceiver(
+    win?: WindowLike
+): () => void {
+    const target = win ?? (globalThis as { window?: WindowLike }).window;
+    if(target === undefined || typeof target.addEventListener !== 'function') {
+        return noop;
+    }
+
+    let removed = false;
+    const handler = (ev: MessageEventLike): void => {
+        if(removed) {
+            return;
+        }
+        const data = ev.data;
+        if(typeof data !== 'object' || data === null) {
+            return;
+        }
+        const tagged = data as Record<string, unknown>;
+        if(tagged[PORT_SETUP_MARKER] !== true) {
+            return;
+        }
+        // The port is delivered in `event.ports[0]`. It may be undefined if
+        // the browser doesn't support port transfer or if the message was
+        // forged — guard defensively.
+        const ports = ev.ports;
+        if(!Array.isArray(ports) || ports.length === 0) {
+            return;
+        }
+        const port = ports[0] as MessagePortLike | undefined;
+        if(port === undefined || typeof port.postMessage !== 'function') {
+            return;
+        }
+        // Start the port so it can deliver queued messages (needed for some
+        // browsers when using `onmessage` style; a no-op in others).
+        port.start?.();
+        pageWorldPort = port;
+        // Tear down the setup listener: we only need the port once.
+        removed = true;
+        if(typeof target.removeEventListener === 'function') {
+            target.removeEventListener('message', handler);
+        }
+    };
+    target.addEventListener('message', handler);
+    return () => {
+        removed = true;
+        if(typeof target.removeEventListener === 'function') {
+            target.removeEventListener('message', handler);
+        }
+    };
+}
+
+/**
+ * Install the content-script-world trampoline that forwards page-world
+ * captured payloads to `runtime.sendMessage`.
+ *
+ * Two paths are established (M3):
+ *
+ *   1. **Dedicated MessagePort** — if `MessageChannel` is available, creates a
+ *      channel, sends `port1` to the page world via a one-time setup broadcast,
+ *      and listens on `port2` for captured payloads. Third-party `message`
+ *      listeners are not woken for subsequent captures.
+ *   2. **postMessage trampoline** — always installed as a fallback for captures
+ *      that arrive before the port handshake or on environments without
+ *      `MessageChannel`.
  *
  * Returns a teardown function (mostly for tests; in production the listener
  * lives for the content script's lifetime).
@@ -223,6 +410,47 @@ export function installPostMessageTrampoline(
         // skip silently rather than re-broadcasting.
         return noop;
     }
+
+    // M3: if MessageChannel is available, create a channel and send port1 to
+    // the page world. The page world's installPageWorldPortReceiver() will
+    // receive it and use it for subsequent dispatches.
+    let port2: MessagePortLike | undefined;
+    let portTeardown: (() => void) | undefined;
+    if(typeof target.MessageChannel === 'function') {
+        try {
+            const channel = new target.MessageChannel();
+            port2 = channel.port2;
+            // Listen on port2 for captured payloads from the page world.
+            const port2Handler = (ev: { data: unknown }): void => {
+                const payload = ev.data;
+                if(!isCapturedPayload(payload)) {
+                    return;
+                }
+                sendAndSwallow(runtime, payload);
+            };
+            port2.addEventListener('message', port2Handler);
+            port2.start?.();
+            // One-time broadcast to hand port1 to the page world. The page world
+            // and content world share the same origin, so we use the known origin
+            // for the target (same-origin restriction). If origin is unknown
+            // (unit-test stubs), we use '/' which the browser interprets as same
+            // origin; a foreign page cannot receive the port that way.
+            const setupEnvelope: PortSetupEnvelope = { [PORT_SETUP_MARKER]: true };
+            const origin = typeof target.location?.origin === 'string'
+                ? target.location.origin
+                : '/';
+            target.postMessage?.(setupEnvelope, origin, [channel.port1]);
+            portTeardown = () => {
+                port2!.close?.();
+            };
+        } catch{
+            // MessageChannel creation or port transfer failed — fall through to
+            // the postMessage-only path.
+            port2 = undefined;
+            portTeardown = undefined;
+        }
+    }
+
     // The expected `event.source` for a legitimate trampoline message is the
     // window object the trampoline runs in (the page-world script and the
     // content-script trampoline share the same `window`). Anything else —
@@ -277,6 +505,7 @@ export function installPostMessageTrampoline(
     target.addEventListener('message', handler);
     return () => {
         removed = true;
+        portTeardown?.();
         // Actually detach from the underlying event target. In production
         // (the SW's content-script lifetime) this is largely cosmetic —
         // listeners get reaped when the world tears down — but in tests

@@ -26,16 +26,22 @@
 /** Maximum recursion depth before falling back to a placeholder. */
 const MAX_DEPTH = 8;
 
-/** Maximum total nodes visited per `safeSerialize` call. */
+/** Maximum total nodes visited across all args in a single console call. */
 const MAX_NODES = 1000;
 
 /**
  * Serialize one argument into a structured-clone-safe value. See module
  * docstring for the conversion table.
+ *
+ * @param input - The value to serialize.
+ * @param sharedCounter - Optional node counter shared across multiple
+ *   `safeSerialize` calls in the same console entry. When supplied, the
+ *   `MAX_NODES` budget is consumed across all args rather than reset per arg.
+ *   Pass `undefined` (or omit) for standalone calls.
  */
-export function safeSerialize(input: unknown): unknown {
+export function safeSerialize(input: unknown, sharedCounter?: { n: number }): unknown {
     const seen = new WeakMap<object, true>();
-    const counter = { n: 0 };
+    const counter = sharedCounter ?? { n: 0 };
     return walk(input, 0, seen, counter);
 }
 

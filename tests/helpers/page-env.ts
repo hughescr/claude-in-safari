@@ -28,6 +28,7 @@ interface MessageEventShape {
     data:   unknown
     source: unknown
     origin: string
+    ports?: unknown[]
 }
 
 interface ListenerSet {
@@ -118,8 +119,85 @@ export function makeFakeRuntime(): FakeRuntime {
     };
 }
 
+/**
+ * Minimal fake `MessagePort` for testing M3 MessageChannel dispatch.
+ * Uses `addEventListener('message', ...)` matching the production
+ * `MessagePortLike` interface.
+ */
+export interface FakeMessagePort {
+    postMessage:      (msg: unknown) => void
+    addEventListener: (type: 'message', handler: (ev: { data: unknown }) => void) => void
+    close:            () => void
+    start:            () => void
+    /** Test introspection: messages posted to this port. */
+    _messages:        unknown[]
+    /** Deliver a message to all attached listeners (simulates cross-port receive). */
+    _deliver:         (data: unknown) => void
+}
+
+/**
+ * Minimal fake `MessageChannel` for testing M3 MessageChannel dispatch.
+ * port1 and port2 are wired: posting to port1 delivers to port2 listeners
+ * and vice versa.
+ */
+export interface FakeMessageChannel {
+    port1: FakeMessagePort
+    port2: FakeMessagePort
+}
+
+export function makeFakeMessageChannel(): FakeMessageChannel {
+    // Use shared listener sets so each port can deliver to the other's
+    // handlers without a forward reference.
+    const port1Listeners = new Set<(ev: { data: unknown }) => void>();
+    const port2Listeners = new Set<(ev: { data: unknown }) => void>();
+    const port1Messages: unknown[] = [];
+    const port2Messages: unknown[] = [];
+
+    function deliver(listeners: Set<(ev: { data: unknown }) => void>, data: unknown): void {
+        for(const h of listeners) {
+            h({ data });
+        }
+    }
+
+    const port1: FakeMessagePort = {
+        _messages: port1Messages,
+        close(): void { /* no-op */ },
+        start(): void { /* no-op */ },
+        addEventListener(_type: 'message', handler: (ev: { data: unknown }) => void): void {
+            port1Listeners.add(handler);
+        },
+        postMessage(msg: unknown): void {
+            port1Messages.push(msg);
+            // Posting on port1 delivers to port2's listeners.
+            deliver(port2Listeners, msg);
+        },
+        _deliver(data: unknown): void {
+            deliver(port1Listeners, data);
+        },
+    };
+
+    const port2: FakeMessagePort = {
+        _messages: port2Messages,
+        close(): void { /* no-op */ },
+        start(): void { /* no-op */ },
+        addEventListener(_type: 'message', handler: (ev: { data: unknown }) => void): void {
+            port2Listeners.add(handler);
+        },
+        postMessage(msg: unknown): void {
+            port2Messages.push(msg);
+            // Posting on port2 delivers to port1's listeners.
+            deliver(port1Listeners, msg);
+        },
+        _deliver(data: unknown): void {
+            deliver(port2Listeners, data);
+        },
+    };
+
+    return { port1, port2 };
+}
+
 export interface FakeWindow {
-    postMessage:           (data: unknown, target: string) => void
+    postMessage:           (data: unknown, target: string, transfer?: unknown[]) => void
     addEventListener:      (type: string, handler: (ev: MessageEventShape) => void) => void
     removeEventListener:   (type: string, handler: (ev: MessageEventShape) => void) => void
     /**
@@ -130,9 +208,9 @@ export interface FakeWindow {
      * `origin` to `https://example.test`. Pass overrides via the second
      * argument to drive the source/origin guards directly.
      */
-    _emitMessage:          (data: unknown, override?: { source?: unknown, origin?: string }) => void
+    _emitMessage:          (data: unknown, override?: { source?: unknown, origin?: string, ports?: unknown[] }) => void
     /** Test introspection: messages posted via postMessage. */
-    _posted:               { data: unknown, target: string }[]
+    _posted:               { data: unknown, target: string, transfer?: unknown[] }[]
     /** Test introspection: number of currently-attached 'message' listeners. */
     _messageListenerCount: () => number
     /**
@@ -141,14 +219,26 @@ export interface FakeWindow {
      * origin-guard tests.
      */
     location:              { origin: string }
+    /** Optional: fake MessageChannel constructor for M3 tests. */
+    MessageChannel?:       new () => FakeMessageChannel
 }
 
 export function makeFakeWindow(): FakeWindow {
     const messageListeners = makeListenerSet();
-    const posted: { data: unknown, target: string }[] = [];
+    const posted: { data: unknown, target: string, transfer?: unknown[] }[] = [];
     const win: FakeWindow = {
-        postMessage: (data, target) => {
-            posted.push({ data, target });
+        postMessage: (data, target, transfer?) => {
+            posted.push({ data, target, transfer });
+            // If transferring ports, also emit a message event so listeners
+            // (like installPageWorldPortReceiver) see it with `ports` attached.
+            if(transfer !== undefined && transfer.length > 0) {
+                messageListeners.emit({
+                    data,
+                    source: win,
+                    origin: win.location.origin,
+                    ports:  transfer,
+                });
+            }
         },
         addEventListener: (type, handler) => {
             if(type === 'message') {
@@ -165,6 +255,7 @@ export function makeFakeWindow(): FakeWindow {
                 data,
                 source: override?.source === undefined ? win : override.source,
                 origin: override?.origin ?? win.location.origin,
+                ports:  override?.ports,
             });
         },
         _posted:               posted,
@@ -263,7 +354,7 @@ export interface PageEnv {
 
 export interface SetupPageEnvOptions {
     /** Install a `chrome.runtime` mock (the trampoline target). Default: false. */
-    withRuntime?:     boolean
+    withRuntime?:        boolean
     /**
      * Install a `browser.runtime` mock **without** a `chrome` global,
      * simulating the Safari page-world leak. Default: false.
@@ -272,11 +363,17 @@ export interface SetupPageEnvOptions {
      * `browser.runtime` carries a `FakeRuntime`. Use this to exercise the
      * page-world discriminator in `findRuntime()`.
      */
-    withBrowserOnly?: boolean
+    withBrowserOnly?:    boolean
     /** Skip installing `document`. Useful for exercising headless code paths. */
-    withoutDocument?: boolean
+    withoutDocument?:    boolean
     /** Skip installing `window`. */
-    withoutWindow?:   boolean
+    withoutWindow?:      boolean
+    /**
+     * Install a `MessageChannel` constructor on the fake window for M3 tests.
+     * The constructor creates a `FakeMessageChannel` whose ports are wired:
+     * posting to port1 delivers to port2 listeners and vice versa.
+     */
+    withMessageChannel?: boolean
 }
 
 /**
@@ -304,6 +401,10 @@ export function setupPageEnv(options: SetupPageEnvOptions = {}): PageEnv {
     } else {
         remember('window');
         root.window = fakeWindow;
+    }
+
+    if(options.withMessageChannel === true) {
+        fakeWindow.MessageChannel = makeFakeMessageChannel as unknown as new () => FakeMessageChannel;
     }
 
     let fakeDocument: FakeDocument = makeFakeDocument();

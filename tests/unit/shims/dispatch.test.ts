@@ -4,9 +4,12 @@ import {
     type CapturedConsoleMessage,
     type CapturedPayload,
     dispatchCaptured,
+    installPageWorldPortReceiver,
     installPostMessageTrampoline,
+    PORT_SETUP_MARKER,
     POSTMESSAGE_MARKER
 } from '@/extension/shims';
+import { _resetPageWorldPortForTest } from '@/extension/shims/dispatch';
 
 const sampleConsole: CapturedConsoleMessage = {
     t:     1234,
@@ -18,7 +21,10 @@ describe('dispatchCaptured', () => {
     let env: PageEnv;
 
     afterEach(() => {
-        env?.restore();
+        env.restore();
+        // Reset module-level pageWorldPort so M3 state doesn't bleed
+        // across tests.
+        _resetPageWorldPortForTest();
     });
 
     it('falls back to window.postMessage when no runtime is available', () => {
@@ -74,6 +80,7 @@ describe('installPostMessageTrampoline', () => {
 
     afterEach(() => {
         env.restore();
+        _resetPageWorldPortForTest();
     });
 
     it('forwards marker-tagged events to runtime.sendMessage', () => {
@@ -187,5 +194,165 @@ describe('installPostMessageTrampoline', () => {
         };
         env.window._emitMessage({ [POSTMESSAGE_MARKER]: true, payload });
         expect(env.runtime?._sent).toHaveLength(0);
+    });
+});
+
+describe('M3 MessageChannel handshake', () => {
+    let env: PageEnv;
+
+    beforeEach(() => {
+        // MessageChannel env: content-script world with runtime + MessageChannel.
+        env = setupPageEnv({ withRuntime: true, withMessageChannel: true });
+    });
+
+    afterEach(() => {
+        env.restore();
+        _resetPageWorldPortForTest();
+    });
+
+    it('installPostMessageTrampoline sends a PORT_SETUP_MARKER message with a port in the transfer list', () => {
+        const teardown = installPostMessageTrampoline();
+        try {
+            // The trampoline should have posted a setup message to transfer port1.
+            const setupPosts = env.window._posted.filter((p) => {
+                const d = p.data as Record<string, unknown>;
+                return d[PORT_SETUP_MARKER] === true;
+            });
+            expect(setupPosts).toHaveLength(1);
+            const setupPost = setupPosts[0];
+            expect(Array.isArray(setupPost.transfer)).toBe(true);
+            expect(setupPost.transfer?.length).toBe(1);
+        } finally {
+            teardown();
+        }
+    });
+
+    it('installPageWorldPortReceiver stores the port and uses it for dispatchCaptured (page-world env)', () => {
+        // This test simulates the page-world side, which has NO chrome.runtime.
+        // We need a page-world env (no runtime) for dispatchCaptured to use the port.
+        env.restore();
+        env = setupPageEnv(); // page world: no chrome, no runtime
+
+        const receiverTeardown = installPageWorldPortReceiver();
+        try {
+            const dispatched: unknown[] = [];
+            const fakePort = {
+                postMessage: (msg: unknown): void => {
+                    dispatched.push(msg);
+                },
+                addEventListener(_type: 'message', _handler: (ev: { data: unknown }) => void): void { /* no-op */ },
+                close(): void { /* no-op */ },
+                start(): void { /* no-op */ },
+            };
+            // Emit the setup message with the port in `ports`.
+            env.window._emitMessage(
+                { [PORT_SETUP_MARKER]: true },
+                { ports: [fakePort] }
+            );
+            // After receiving the port, subsequent dispatchCaptured calls
+            // should use port.postMessage (M3 path), not window.postMessage.
+            dispatchCaptured('console', sampleConsole);
+            expect(dispatched).toHaveLength(1);
+            const sent = dispatched[0] as CapturedPayload;
+            expect(sent.kind).toBe('captured');
+            expect(sent.channel).toBe('console');
+            // window.postMessage must NOT have been called with the POSTMESSAGE_MARKER.
+            const broadcasts = env.window._posted.filter((p) => {
+                const d = p.data as Record<string, unknown>;
+                return d[POSTMESSAGE_MARKER] === true;
+            });
+            expect(broadcasts).toHaveLength(0);
+        } finally {
+            receiverTeardown();
+        }
+    });
+
+    it('full handshake: port1 carries payloads to port2 listener which forwards to runtime', () => {
+        // Simulate the mechanical wiring of the M3 full handshake:
+        // 1. Content world installs the trampoline → creates MessageChannel, sends port1.
+        // 2. Page world receiver captures port1 from the setup message.
+        // 3. Page world sends a captured payload on port1.
+        // 4. Content world's port2 listener receives it and calls runtime.sendMessage.
+        //
+        // Because both worlds share the same fake window in tests and FakeMessageChannel
+        // wires port1 ↔ port2, we can drive the full path in a single env.
+
+        const receiverTeardown = installPageWorldPortReceiver();
+        const trampolineTeardown = installPostMessageTrampoline();
+        try {
+            // The trampoline posted the setup message with port1 in the transfer list.
+            // FakeWindow routes postMessage-with-transfer to message listeners, so
+            // installPageWorldPortReceiver should have captured port1.
+            //
+            // Verify by sending a payload on the port (simulating page-world dispatch).
+            // FakeMessageChannel wires port1 → port2: posting on port1 delivers to
+            // port2's addEventListener('message') listener, which is the trampoline.
+            const setupPost = env.window._posted.find((p) => {
+                const d = p.data as Record<string, unknown>;
+                return d[PORT_SETUP_MARKER] === true;
+            });
+            expect(setupPost?.transfer?.length).toBe(1);
+
+            // The port1 received by the page world receiver is a FakeMessagePort.
+            // Send a captured payload directly on port1 (simulating page-world dispatchCaptured).
+            const port1 = setupPost?.transfer?.[0] as { postMessage: (msg: unknown) => void } | undefined;
+            expect(typeof port1?.postMessage).toBe('function');
+
+            // Clear prior runtime sends.
+            env.runtime!._sent.length = 0;
+
+            const payload: CapturedPayload = {
+                kind:    'captured',
+                channel: 'console',
+                entry:   sampleConsole,
+            };
+            // Posting on port1 → wires to port2 listener (trampoline) → runtime.sendMessage.
+            port1!.postMessage(payload);
+
+            expect(env.runtime!._sent).toHaveLength(1);
+            expect(env.runtime!._sent[0]).toEqual(payload);
+        } finally {
+            trampolineTeardown();
+            receiverTeardown();
+        }
+    });
+
+    it('falls back to postMessage broadcast if no MessageChannel available (no port yet)', () => {
+        // Before the handshake completes (or if browser lacks MessageChannel),
+        // dispatchCaptured must still work via the window.postMessage fallback.
+        env.restore();
+        env = setupPageEnv(); // page world: no runtime, no MessageChannel
+
+        dispatchCaptured('console', sampleConsole);
+        expect(env.window._posted).toHaveLength(1);
+        const posted = env.window._posted[0]?.data as Record<string, unknown>;
+        expect(posted[POSTMESSAGE_MARKER]).toBe(true);
+    });
+
+    it('installPageWorldPortReceiver ignores setup message without a valid port', () => {
+        env.restore();
+        env = setupPageEnv();
+
+        const teardown = installPageWorldPortReceiver();
+        // Emit a setup-marker message but without any ports.
+        env.window._emitMessage({ [PORT_SETUP_MARKER]: true });
+        // Should still fall back to postMessage (port not captured).
+        dispatchCaptured('console', sampleConsole);
+        expect(env.window._posted).toHaveLength(1);
+        teardown();
+    });
+
+    it('installPageWorldPortReceiver ignores non-setup messages', () => {
+        env.restore();
+        env = setupPageEnv();
+
+        const teardown = installPageWorldPortReceiver();
+        // Emit unrelated messages.
+        env.window._emitMessage({ unrelated: true });
+        env.window._emitMessage({ [POSTMESSAGE_MARKER]: true, payload: { kind: 'captured' } });
+        // Port not captured, so dispatchCaptured still uses postMessage.
+        dispatchCaptured('console', sampleConsole);
+        expect(env.window._posted).toHaveLength(1);
+        teardown();
     });
 });
