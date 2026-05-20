@@ -10,7 +10,7 @@ const TEST_CTX = { mcpUuid: MCP_A };
 describe('form_input', () => {
     it('resolves the ref via the ref-map and applies the value', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="x_0"]');
+        const entry = refMap.allocate(1, MCP_A, '#element-x');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: 'hello' } }],
         });
@@ -20,12 +20,12 @@ describe('form_input', () => {
         expect(result.ref).toBe(entry.refId);
         expect(result.value).toBe('hello');
         const args = browser.calls.executeScript[0]?.args[0] as { selector: string, value: unknown } | undefined;
-        expect(args?.selector).toBe('[data-claude-ref="x_0"]');
+        expect(args?.selector).toBe('#element-x');
     });
 
     it('handles boolean values for checkboxes', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="cb"]');
+        const entry = refMap.allocate(1, MCP_A, '#checkbox-el');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: true } }],
         });
@@ -43,10 +43,8 @@ describe('form_input', () => {
     });
 
     it('rejects ref that does not match the allowlist (selector-injection guard)', async () => {
-        // CSS-selector-injection payload: would close the attribute selector
-        // in `[data-claude-ref="..."]` and re-root the lookup at any element
-        // on the page. validateRefId must reject before the ref is ever
-        // forwarded to refMap.resolve.
+        // CSS-selector-injection payload. validateRefId must reject before the
+        // ref is ever forwarded to refMap.resolve.
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
@@ -93,7 +91,7 @@ describe('form_input', () => {
 
     it('accepts string[] for <select multiple> REPLACE semantics (fix-up #14 fix #2)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
+        const entry = refMap.allocate(1, MCP_A, '#multi-el');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: 'a,c' } }],
         });
@@ -136,7 +134,7 @@ describe('form_input', () => {
         // 'no-matching-option'`. This pins that the boundary doesn't
         // reject empty arrays — the page-world helper handles them.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
+        const entry = refMap.allocate(1, MCP_A, '#multi-el');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option' } }],
         });
@@ -153,7 +151,7 @@ describe('form_input', () => {
         // cap rejects anything above 64 with a clear InvalidParamsError so
         // the caller can fall back to per-option calls.
         resetRefMapForTesting();
-        refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
+        refMap.allocate(1, MCP_A, '#multi-el');
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
         const oversized = Array.from({ length: 65 }, (_, i) => `opt-${i.toString()}`);
@@ -174,7 +172,7 @@ describe('form_input', () => {
 
     it('reports applied=false when the page reports no-matching-option', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="sel"]');
+        const entry = refMap.allocate(1, MCP_A, '#select-el');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'no-matching-option' } }],
         });
@@ -186,7 +184,7 @@ describe('form_input', () => {
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(99, MCP_A, '[data-claude-ref="x"]');
+        const entry = refMap.allocate(99, MCP_A, '#element-x');
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });

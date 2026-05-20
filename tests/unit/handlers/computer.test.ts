@@ -121,7 +121,7 @@ describe('computer', () => {
 
     it('scroll_to resolves the ref via the ref-map', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="x"]');
+        const entry = refMap.allocate(1, MCP_A, '#element-x');
         const browser = makeBrowser({
             executeScriptStub: () => ({ scrolled: true }),
         });
@@ -154,7 +154,7 @@ describe('computer', () => {
         // recovery code (re-issue read_page) regardless of which tool
         // detected the staleness.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+        const entry = refMap.allocate(1, MCP_A, '#gone-element');
         const browser = makeBrowser({
             executeScriptStub: () => ({ scrolled: false, reason: 'element-not-found' }),
         });
@@ -190,7 +190,7 @@ describe('computer', () => {
         // a legitimate query, but a ref earned via read_page should never
         // silently no-op.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+        const entry = refMap.allocate(1, MCP_A, '#gone-element');
         const browser = makeBrowser({
             executeScriptStub: () => ({ hovered: false, reason: 'element-not-found' }),
         });
@@ -281,7 +281,7 @@ describe('computer', () => {
         for(const { action, kind } of variants) {
             it(`${action} resolves the ref and echoes the bounding-rect center`, async () => {
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-1"]');
+                const entry = refMap.allocate(1, MCP_A, '#btn-1');
                 const browser = makeBrowser({
                     executeScriptStub: () => ({ clicked: true, coordinate: [42, 99] }),
                 });
@@ -298,7 +298,7 @@ describe('computer', () => {
                 // selector was resolved via ref-map (not passed through
                 // raw) and the kind discriminator matches the action.
                 const [injectedArgs] = call.args as [{ kind: string, selector: string }];
-                expect(injectedArgs.selector).toBe('[data-claude-ref="btn-1"]');
+                expect(injectedArgs.selector).toBe('#btn-1');
                 expect(injectedArgs.kind).toBe(kind);
             });
         }
@@ -312,7 +312,7 @@ describe('computer', () => {
             // result simulates a page that calls preventDefault on
             // pointerdown only; the handler must echo every flag verbatim.
             resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-2"]');
+            const entry = refMap.allocate(1, MCP_A, '#btn-2');
             const fakeDefaults = {
                 pointerdown: true,
                 mousedown:   false,
@@ -344,7 +344,7 @@ describe('computer', () => {
             // the injected return doesn't include one (older injected code
             // path or a non-click variant added later).
             resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-3"]');
+            const entry = refMap.allocate(1, MCP_A, '#btn-3');
             const browser = makeBrowser({
                 executeScriptStub: () => ({ clicked: true, coordinate: [1, 2] }),
             });
@@ -374,7 +374,7 @@ describe('computer', () => {
 
             it('returns rect-center coordinate without dispatching synthetic events', async () => {
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-resolve"]');
+                const entry = refMap.allocate(1, MCP_A, '#btn-resolve');
                 let injectedName = '';
                 const browser = makeBrowser({
                     executeScriptStub: (call) => {
@@ -421,7 +421,7 @@ describe('computer', () => {
                 // screenX=0, screenY=39 (outer window origin), which would
                 // give screenCoordinate (42, 138) — off by 52 px (=outerHeight−innerHeight).
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-screen"]');
+                const entry = refMap.allocate(1, MCP_A, '#btn-screen');
                 const browser = makeBrowser({
                     executeScriptStub: () => ({
                         // Mimic what refCoordinateInjected returns AFTER the fix:
@@ -528,7 +528,7 @@ describe('computer', () => {
 
             it('throws InvalidRefError when resolve-only returns found:false', async () => {
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+                const entry = refMap.allocate(1, MCP_A, '#gone-element');
                 const browser = makeBrowser({
                     executeScriptStub: () => ({ found: false, reason: 'element-not-found' }),
                 });
@@ -559,7 +559,7 @@ describe('computer', () => {
 
         it('throws InvalidRefError when the page reports element-not-found', async () => {
             resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+            const entry = refMap.allocate(1, MCP_A, '#gone-element');
             // Ref exists in the map but the element was removed before
             // we could click it (page DOM mutated). The injected script
             // returns clicked:false with a reason, and we wrap that as
@@ -581,10 +581,8 @@ describe('computer', () => {
         });
 
         it('rejects ref that does not match the allowlist (selector-injection guard)', async () => {
-            // CSS-selector-injection payload: would close the
-            // `[data-claude-ref="..."]` attribute selector in clickInjected
-            // / scrollToInjected / hoverInjected. validateRefId must reject
-            // at parseParams before the ref ever reaches refMap.resolve or
+            // CSS-selector-injection payload. validateRefId must reject at
+            // parseParams before the ref ever reaches refMap.resolve or
             // executeScript.
             resetRefMapForTesting();
             const browser = makeBrowser();

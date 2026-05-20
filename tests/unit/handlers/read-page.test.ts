@@ -11,19 +11,19 @@ describe('read_page', () => {
         return [{
             result: {
                 root: {
-                    refId:      '[data-claude-ref="inj_1_0"]',
+                    refId:      '#main',
                     tagName:    'body',
                     role:       'body',
                     name:       'body-name',
-                    selector:   '[data-claude-ref="inj_1_0"]',
+                    selector:   '#main',
                     attributes: { id: 'main' },
                     children:   [
                         {
-                            refId:      '[data-claude-ref="inj_1_1"]',
+                            refId:      'body > button:nth-child(1)',
                             tagName:    'button',
                             role:       'button',
                             name:       'Click me',
-                            selector:   '[data-claude-ref="inj_1_1"]',
+                            selector:   'body > button:nth-child(1)',
                             attributes: { type: 'submit' },
                             children:   [],
                         },
@@ -63,7 +63,7 @@ describe('read_page', () => {
         expect(refMap.size(42, MCP_A)).toBe(2);
         const buttonRef = result.root?.children[0]?.refId ?? '';
         const resolved = refMap.resolve(42, MCP_A, buttonRef);
-        expect(resolved?.selector).toBe('[data-claude-ref="inj_1_1"]');
+        expect(resolved?.selector).toBe('body > button:nth-child(1)');
     });
 
     it('passes depth, filter, max_chars args through to the injected fn', async () => {
@@ -83,12 +83,12 @@ describe('read_page', () => {
     });
 
     it('resolves ref_id through the ref-map and forwards the stored selector', async () => {
-        // Option B: the wire `ref_<N>` and page-world `data-claude-ref`
-        // namespaces are disjoint. The handler must consult the ref-map and
-        // forward the *stored* selector (`[data-claude-ref="inj_..."]`) to
-        // the injected function — never the raw ref string.
+        // The wire `ref_<N>` namespace and the page-world structural selector
+        // namespace are disjoint. The handler must consult the ref-map and
+        // forward the *stored* selector (a structural CSS path) to the injected
+        // function — never the raw ref string.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_abc_3"]');
+        const entry = refMap.allocate(1, MCP_A, '#some-element');
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
@@ -96,7 +96,7 @@ describe('read_page', () => {
         await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         expect(call?.args[0]).toMatchObject({
-            rootSelector: '[data-claude-ref="inj_abc_3"]',
+            rootSelector: '#some-element',
         });
     });
 
@@ -246,8 +246,8 @@ describe('read_page', () => {
         // Pre-allocate so the wire id resolves to a stored selector. A
         // well-formed ref that isn't in the map is now an InvalidRefError
         // (see the ref-not-in-map case above) — the format check alone is
-        // not sufficient post-Option-B.
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_seed_0"]');
+        // not sufficient.
+        const entry = refMap.allocate(1, MCP_A, '#seed-element');
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
@@ -285,18 +285,17 @@ describe('read_page', () => {
         expect(result.root).toBeNull();
     });
 
-    // ─── idPrefix: cryptographic randomness (R6 fix) ────────────────────
+    // ─── no idPrefix (R6 regression: stamping eliminated) ───────────────
     //
-    // The `idPrefix` flows into the page-world walker which stamps
-    // `data-claude-ref="${prefix}_${counter}"` onto each visited element.
-    // Before the fix the prefix was `inj_${Date.now().toString(36)}` —
-    // perfectly predictable to a hostile page. The page could pre-stamp its
-    // own elements with the predicted attribute *before* `read_page` ran,
-    // so a later `form_input(ref_<N>)` would resolve to the attacker's node
-    // (querySelector returns first-in-DOM-order match). The fix replaces
-    // the timestamp with `crypto.randomUUID()` (≥122 bits of entropy).
+    // The old `idPrefix` flowed into the page-world walker which stamped
+    // `data-claude-ref="${prefix}_${counter}"` onto each visited element —
+    // triggering page-side MutationObservers (Heap, Mixpanel auto-track).
+    // The fix replaced stamping with structural CSS path selectors that
+    // require no DOM mutation. As a result `idPrefix` is no longer passed
+    // to the injected function at all. Pin this so a future regression that
+    // re-introduces stamping (and its idPrefix) is caught immediately.
 
-    it('uses a crypto-random idPrefix shaped `inj_<random>` (R6 fix)', async () => {
+    it('does NOT pass idPrefix to the injected function (no-stamping contract)', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
@@ -304,31 +303,9 @@ describe('read_page', () => {
         const handler = buildReadPageHandler({ browser, refMap });
         await handler({ tabId: 1 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
-        // boundary cast: executeScript args are stored as `unknown[]` in the
-        // mock recorder; we know the first arg is the InjectedReadPageArgs.
-        const args = call?.args[0] as { idPrefix: string };
-        expect(args.idPrefix).toMatch(/^inj_[a-f0-9]{16}$/);
-        // Sanity: not the old `inj_<ms-base36>` shape (length 8-9 base36 chars).
-        expect(args.idPrefix).not.toMatch(/^inj_[0-9a-z]{1,12}$/);
-    });
-
-    it('produces a different idPrefix on each call (R6 fix)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        // Run a small batch synchronously back-to-back. Date.now() in the
-        // old impl could collide for any pair of calls hitting the same ms;
-        // crypto.randomUUID() gives ≥122 bits per draw so 50 collisions are
-        // far below any practical probability bound.
-        const prefixes = new Set<string>();
-        for(let i = 0; i < 50; i++) {
-            await handler({ tabId: 1 }, TEST_CTX);
-            const args = browser.calls.executeScript[i]?.args[0] as { idPrefix: string };
-            prefixes.add(args.idPrefix);
-        }
-        expect(prefixes.size).toBe(50);
+        const args = call?.args[0] as Record<string, unknown>;
+        // idPrefix must be absent — the injected function no longer accepts it.
+        expect(Object.hasOwn(args, 'idPrefix')).toBe(false);
     });
 
     // ─── explicit fail on stale ref (R6 fix) ────────────────────────────
@@ -343,7 +320,7 @@ describe('read_page', () => {
 
     it('throws InvalidRefError when ref_id resolves but element is gone (R6 fix)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_abc_3"]');
+        const entry = refMap.allocate(1, MCP_A, '#some-element');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{
                 result: {
@@ -365,7 +342,7 @@ describe('read_page', () => {
         // Positive control for the fix: when the page-world doesn't surface
         // `error`, the handler returns the walked tree as before.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="inj_abc_3"]');
+        const entry = refMap.allocate(1, MCP_A, '#some-element');
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });

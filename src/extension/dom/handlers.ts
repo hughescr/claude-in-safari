@@ -6,7 +6,7 @@
  *   1. Validates the inbound params shape.
  *   2. Calls `browser.scripting.executeScript({ target: { tabId }, func, args })`
  *      with the corresponding injected function from `./injected-*.ts`.
- *   3. Maps the page-world allocated `data-claude-ref` selectors into stable
+ *   3. Maps the page-world produced structural CSS selectors into stable
  *      `ref_id`s via the per-tab ref-map.
  *   4. Returns the typed result envelope.
  */
@@ -33,37 +33,6 @@ import {
 
 /** Single-frame `executeScript` result entry. */
 interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
-
-/**
- * Mint a per-call page-world id prefix.
- *
- * The prefix flows into `injected-find` / `injected-read-page` which stamp
- * `data-claude-ref="${prefix}_${counter}"` onto walked elements. If the
- * prefix were predictable (e.g. `Date.now().toString(36)`), a hostile page
- * could pre-stamp its own elements with the predicted attribute *before* the
- * walker runs. The injected walker would still stamp legitimate refs, but
- * `document.querySelector('[data-claude-ref="…"]')` returns the **first**
- * match in DOM order — and the attacker's planted element would have been
- * inserted earlier. Subsequent `form_input` / `computer.left_click` calls
- * resolving `ref_<N>` through the ref-map would land on the attacker's node.
- *
- * Using `crypto.randomUUID()` (cryptographically random) means a page can no
- * longer predict the prefix; collisions are computationally infeasible
- * (≥122 bits of entropy from a v4 UUID — UUIDv4 fixes the version nibble at
- * position 13 and two variant bits at position 17, so 6 of the 128 bits are
- * non-random). We strip the dashes and slice the first 16 hex chars to keep
- * DOM attributes compact. That window straddles the fixed `4` at the 13th
- * char of the canonical (dashed) form (which becomes the 13th char of the
- * dashless form too — index 12), so the slice carries ≥60 bits of entropy
- * — well above any realistic guessing budget for a hostile page that has
- * to predict the prefix before our walker runs.
- *
- * `crypto.randomUUID()` is available in Bun (Node 19+) and Safari 15.4+;
- * `src/shared/envelope.ts` already relies on it for envelope ids.
- */
-function makeIdPrefix(kind: 'inj' | 'find'): string {
-    return `${kind}_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
-}
 
 /**
  * Slice of `browser.scripting` we depend on. Generic over the result type so
@@ -196,8 +165,9 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
         // Allowlist enforcement at the boundary. `read_page` is the only entry
         // path that lets the model re-root the walk at a previously-allocated
         // ref; the validator rejects anything that isn't `ref_<digits>` so a
-        // crafted payload like `'x"],*[id="'` can't escape the
-        // `[data-claude-ref="..."]` attribute selector built page-side.
+        // crafted payload can't be used to craft an arbitrary selector.
+        // The stored selector is one produced by our own `makeSelector`
+        // (an `#id` or `:nth-child` path) — never user-controlled.
         validateRefId(refId, 'read_page');
     }
     const out: ReadPageParams = { tabId };
@@ -331,13 +301,13 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
     return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<ReadPageResult> => {
         const parsed = parseReadPageParams(rawParams);
         // The wire-level `ref_<digits>` namespace and the page-world
-        // `data-claude-ref="inj_<random>_<N>"` namespace are intentionally
-        // disjoint — a wire id is allocated by `RefMapImpl.allocate` while
-        // the attribute id is stamped in `makeSelector` inside the page.
-        // Resolving the wire id through the ref-map yields the stored
-        // selector (`[data-claude-ref="inj_<...>"]`), which is what the
-        // injected helper uses to re-root the walk. Without this lookup
-        // the page-side `querySelector` would always miss.
+        // structural selector namespace are intentionally disjoint — a wire id
+        // is allocated by `RefMapImpl.allocate` while the selector is built by
+        // `makeSelector` inside the page as `#id` or a `:nth-child` path.
+        // Resolving the wire id through the ref-map yields the stored selector,
+        // which is what the injected helper uses to re-root the walk via
+        // `doc.querySelector(rootSelector)`. Without this lookup the page-side
+        // querySelector would always miss.
         let rootSelector: string | undefined;
         if(parsed.refId !== undefined) {
             const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid, parsed.refId);
@@ -354,7 +324,6 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
             filter:   parsed.filter ?? 'all',
             maxChars: parsed.maxChars ?? DEFAULT_MAX_CHARS,
             rootSelector,
-            idPrefix: makeIdPrefix('inj'),
         };
         let frames: ExecuteScriptFrameResult<InjectedReadPageResult>[];
         try {
@@ -486,8 +455,7 @@ export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: {
         const { query, tabId } = parseFindParams(rawParams);
         const args: InjectedFindArgs = {
             query,
-            idPrefix: makeIdPrefix('find'),
-            limit:    FIND_LIMIT,
+            limit: FIND_LIMIT,
         };
         let frames: ExecuteScriptFrameResult<InjectedFindResult>[];
         try {
