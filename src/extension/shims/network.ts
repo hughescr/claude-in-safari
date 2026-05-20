@@ -435,6 +435,7 @@ interface XhrInstance {
     send:                           (body?: unknown) => void
     setRequestHeader:               (name: string, value: string) => void
     addEventListener:               (type: string, handler: () => void) => void
+    removeEventListener?:           (type: string, handler: () => void) => void
     getAllResponseHeaders?:         () => string
     status?:                        number
     response?:                      unknown
@@ -516,6 +517,35 @@ function startCapture(res: unknown, meta: FetchMeta, start: number): void {
     });
 }
 
+/**
+ * Fingerprint-resistant placeholder for the fetch toString override. Bot-
+ * detectors (DataDome, PerimeterX, Cloudflare) commonly test:
+ *   - `fetch.toString().includes('[native code]')`
+ *   - `fetch.name === 'fetch'`
+ *   - `Object.getOwnPropertyDescriptor(window,'fetch').get` presence
+ *
+ * We satisfy the first two by overriding `name` and `toString` on the
+ * wrapper. The getter-descriptor check is satisfied by using
+ * `Object.defineProperty` with a `get` accessor rather than a plain
+ * value assignment.
+ */
+const FETCH_NATIVE_TOSTRING = 'function fetch() {\n    [native code]\n}';
+
+/**
+ * Apply fingerprint-resistance properties to a wrapped method so that
+ * bot-detectors see `[native code]` in `toString()` and the correct name.
+ * Uses non-enumerable, configurable descriptors to stay close to native.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- widest callable type needed so callers pass any function without a cast
+function disguiseWrapper(fn: (...args: any[]) => unknown, name: string, nativeToString: string): void {
+    Object.defineProperty(fn, 'name', { value: name, configurable: true });
+    Object.defineProperty(fn, 'toString', {
+        value:        () => nativeToString,
+        configurable: true,
+        writable:     true,
+    });
+}
+
 function installFetchShim(target: FetchTarget): () => void {
     const original = target.fetch;
     if(typeof original !== 'function') {
@@ -526,7 +556,16 @@ function installFetchShim(target: FetchTarget): () => void {
     }
     const wrapped: FetchFn = (input, init) => {
         const start = Date.now();
-        const meta = extractFetchMeta(input, init);
+        // H3: wrap extractFetchMeta in try/catch so a hostile/exotic Headers
+        // Proxy (e.g. Apollo HttpLink, GraphQL tracing headers) can throw
+        // without breaking the caller's fetch. Capture is best-effort.
+        let meta: FetchMeta;
+        try {
+            meta = extractFetchMeta(input, init);
+        } catch{
+            meta = { method: 'GET', url: '<extraction-failed>' };
+        }
+        const capturedMeta = meta;
 
         return original.call(target, input, init)
             .then((res: unknown) => {
@@ -534,20 +573,36 @@ function installFetchShim(target: FetchTarget): () => void {
                 // promise on it. cloneAndCapture may block for up to
                 // CAPTURE_TIMEOUT_MS on open-ended streams; the caller must
                 // not wait for that.
-                startCapture(res, meta, start);
+                startCapture(res, capturedMeta, start);
                 return res;
             })
             .catch((err: unknown) => {
                 // Original fetch itself rejected (network error, abort, etc.).
                 // The capture never produced a response; dispatch the error.
-                dispatchFetchError(err, meta, start);
+                dispatchFetchError(err, capturedMeta, start);
                 throw err;
             });
     };
-    target.fetch = wrapped;
+    // H2: disguise the wrapper so fingerprint checks see [native code].
+    disguiseWrapper(wrapped, 'fetch', FETCH_NATIVE_TOSTRING);
+    // H2: install via defineProperty with a getter so
+    // `Object.getOwnPropertyDescriptor(window, 'fetch').get` is present,
+    // which is a common bot-detector check.
+    Object.defineProperty(target, 'fetch', {
+        get:          () => wrapped,
+        configurable: true,
+        enumerable:   true,
+    });
     (target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH] = true;
     return () => {
-        target.fetch = original;
+        // Restore original as a plain value (matches how it was before we
+        // installed the getter).
+        Object.defineProperty(target, 'fetch', {
+            value:        original,
+            writable:     true,
+            configurable: true,
+            enumerable:   true,
+        });
         delete (target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH];
     };
 }
@@ -678,10 +733,18 @@ function mergeHeaders(out: Record<string, string>, headers: unknown): void {
         }
         return;
     }
-    for(const [k, v] of Object.entries(headers as Record<string, unknown>)) {
-        if(typeof v === 'string') {
-            out[k.toLowerCase()] = v;
+    // H3: Object.entries can throw on exotic Proxy objects (e.g. Apollo
+    // HttpLink's header proxies, GraphQL tracing instrumentation) whose
+    // `ownKeys` trap throws. Wrap in try/catch so capture gets as much as
+    // it can and extraction of the remaining args continues unharmed.
+    try {
+        for(const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+            if(typeof v === 'string') {
+                out[k.toLowerCase()] = v;
+            }
         }
+    } catch{
+        // best-effort: partial header capture is acceptable
     }
 }
 
@@ -911,6 +974,13 @@ interface XhrPrivateState {
     requestTruncated: boolean
     start:            number
     captured:         boolean
+    /**
+     * H5: reference to the `loadend` handler attached by the most recent
+     * `patchedSend`. Stored here so `patchedOpen` can remove it before
+     * creating a fresh state — prevents stale listeners from firing when
+     * a caller catches a `send()` error and retries via `.open()` + `.send()`.
+     */
+    loadendHandler:   (() => void) | undefined
 }
 
 const XHR_STATE = Symbol.for('csc.shims.network.xhr.state');
@@ -929,6 +999,21 @@ function installXhrShim(target: XhrHostShape): () => void {
     const originalSetHeader = proto.setRequestHeader;
 
     proto.open = function patchedOpen(this: XhrInstance, ...args: unknown[]): void {
+        // H5: remove any stale `loadend` listener from a prior `send()` call
+        // that never completed (e.g. originalSend threw a SecurityError or
+        // InvalidStateError). The stale listener holds a closure over the old
+        // state object; if it fires alongside the new listener on the next
+        // successful `loadend`, it produces a double-dispatch with stale data.
+        // Removing it here — before creating fresh state — ensures exactly one
+        // dispatch per request lifecycle.
+        const prevState = (this as Record<PropertyKey, unknown>)[XHR_STATE] as XhrPrivateState | undefined;
+        if(prevState?.loadendHandler !== undefined && typeof this.removeEventListener === 'function') {
+            try {
+                this.removeEventListener('loadend', prevState.loadendHandler);
+            } catch{
+                // best-effort: some environments don't implement removeEventListener
+            }
+        }
         const method = typeof args[0] === 'string' ? args[0] : 'GET';
         const url = redactUrl(parseXhrUrl(args[1]));
         const state: XhrPrivateState = {
@@ -939,6 +1024,7 @@ function installXhrShim(target: XhrHostShape): () => void {
             requestTruncated: false,
             start:            0,
             captured:         false,
+            loadendHandler:   undefined,
         };
         (this as Record<PropertyKey, unknown>)[XHR_STATE] = state;
         originalOpen.apply(this, args);
@@ -960,6 +1046,11 @@ function installXhrShim(target: XhrHostShape): () => void {
             state.requestBody = extracted.value;
             state.requestTruncated = extracted.truncated;
             const finish = makeXhrFinishHandler(this, state);
+            // H5: store the handler reference so patchedOpen can remove it
+            // on a subsequent open() call before the listener ever fires
+            // (e.g. when originalSend threw and the caller retries via
+            // .open() + .send()).
+            state.loadendHandler = finish;
             try {
                 this.addEventListener('loadend', finish);
             } catch{
@@ -968,6 +1059,16 @@ function installXhrShim(target: XhrHostShape): () => void {
         }
         originalSend.call(this, body);
     };
+
+    // H2: disguise XHR prototype wrappers so `toString()` returns `[native
+    // code]` and `.name` matches the original method name. Bot-detectors
+    // sometimes probe `XMLHttpRequest.prototype.open.toString()` etc.
+    disguiseWrapper(proto.open, 'open',
+        'function open() {\n    [native code]\n}');
+    disguiseWrapper(proto.send, 'send',
+        'function send() {\n    [native code]\n}');
+    disguiseWrapper(proto.setRequestHeader, 'setRequestHeader',
+        'function setRequestHeader() {\n    [native code]\n}');
 
     (target as Record<PropertyKey, unknown>)[INSTALL_MARKER_XHR] = true;
 

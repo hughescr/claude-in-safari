@@ -612,6 +612,7 @@ interface FakeXhr {
     send:                   (body?: unknown) => void
     setRequestHeader:       (name: string, value: string) => void
     addEventListener:       (type: string, handler: () => void) => void
+    removeEventListener:    (type: string, handler: () => void) => void
     getAllResponseHeaders?: () => string
 }
 
@@ -670,6 +671,15 @@ function makeFakeXhrCtor(
         public addEventListener(type: string, handler: () => void): void {
             if(type === 'loadend') {
                 this.loadendHandlers.push(handler);
+            }
+        }
+
+        public removeEventListener(type: string, handler: () => void): void {
+            if(type === 'loadend') {
+                const idx = this.loadendHandlers.indexOf(handler);
+                if(idx !== -1) {
+                    this.loadendHandlers.splice(idx, 1);
+                }
             }
         }
 
@@ -1533,5 +1543,309 @@ describe('requestTruncated symmetry parity', () => {
         expect(last?.entry.requestTruncated).toBe(true);
         const body = last?.entry.requestBody ?? '';
         expect(body.includes('\u{FFFD}')).toBe(false);
+    });
+});
+
+// ─────────────── H2: fingerprint-resistance (bot-detector invisibility) ──────
+//
+// Bot-detectors (DataDome, PerimeterX, Cloudflare) probe:
+//   - `fetch.toString().includes('[native code]')`
+//   - `fetch.name === 'fetch'`
+//   - `Object.getOwnPropertyDescriptor(window, 'fetch').get` presence
+//   - Same checks for XMLHttpRequest prototype methods
+//
+// These tests assert that the shim wrapper is invisible to those probes.
+
+describe('H2 — fetch/XHR wrapper fingerprint resistance', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+        const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = (_input: unknown, _init?: unknown) =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('fetch.toString() includes [native code]', () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: unknown }).fetch as { toString: () => string };
+        expect(fetchFn.toString()).toContain('[native code]');
+    });
+
+    it('fetch.name === "fetch"', () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: unknown }).fetch as { name: string };
+        expect(fetchFn.name).toBe('fetch');
+    });
+
+    it('Object.getOwnPropertyDescriptor(target, "fetch").get is a function (getter present)', () => {
+        teardown = installNetworkShim(globalThis as never);
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        expect(typeof descriptor?.get).toBe('function');
+    });
+
+    it('Object.getOwnPropertyDescriptor(target, "fetch").configurable === true', () => {
+        teardown = installNetworkShim(globalThis as never);
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        expect(descriptor?.configurable).toBe(true);
+    });
+
+    it('XMLHttpRequest.prototype.open.toString() includes [native code]', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const XhrCtor = (globalThis as { XMLHttpRequest: { prototype: { open: { toString: () => string } } } }).XMLHttpRequest;
+        expect(XhrCtor.prototype.open.toString()).toContain('[native code]');
+    });
+
+    it('XMLHttpRequest.prototype.open.name === "open"', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const XhrCtor = (globalThis as { XMLHttpRequest: { prototype: { open: { name: string } } } }).XMLHttpRequest;
+        expect(XhrCtor.prototype.open.name).toBe('open');
+    });
+
+    it('XMLHttpRequest.prototype.send.toString() includes [native code]', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const XhrCtor = (globalThis as { XMLHttpRequest: { prototype: { send: { toString: () => string } } } }).XMLHttpRequest;
+        expect(XhrCtor.prototype.send.toString()).toContain('[native code]');
+    });
+
+    it('XMLHttpRequest.prototype.send.name === "send"', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const XhrCtor = (globalThis as { XMLHttpRequest: { prototype: { send: { name: string } } } }).XMLHttpRequest;
+        expect(XhrCtor.prototype.send.name).toBe('send');
+    });
+
+    it('XMLHttpRequest.prototype.setRequestHeader.toString() includes [native code]', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const XhrCtor = (globalThis as { XMLHttpRequest: { prototype: { setRequestHeader: { toString: () => string } } } }).XMLHttpRequest;
+        expect(XhrCtor.prototype.setRequestHeader.toString()).toContain('[native code]');
+    });
+
+    it('XMLHttpRequest.prototype.setRequestHeader.name === "setRequestHeader"', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const XhrCtor = (globalThis as { XMLHttpRequest: { prototype: { setRequestHeader: { name: string } } } }).XMLHttpRequest;
+        expect(XhrCtor.prototype.setRequestHeader.name).toBe('setRequestHeader');
+    });
+});
+
+// ─────────────── H3: hostile Headers proxy — never propagates to caller ──────
+//
+// Apollo HttpLink, GraphQL clients with tracing, and other libraries use
+// `Proxy`-wrapped Headers objects. A hostile proxy whose `ownKeys` trap
+// throws must NOT cause the wrapped `fetch` to throw — capture is
+// best-effort and the native fetch call must always reach the wire.
+
+describe('H3 — hostile Headers proxy does not propagate to caller', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+        const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = (_input: unknown, _init?: unknown) =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('wrapped fetch resolves normally when init.headers is a throwing Proxy', async () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+
+        // A Proxy that throws on `ownKeys` — this triggers the Object.entries
+        // fallthrough path in mergeHeaders. Apollo HttpLink uses similar patterns
+        // for request-tracing header injection.
+        const hostileHeaders = new Proxy<Record<string, string>>({}, {
+            ownKeys(): never {
+                throw new Error('ownKeys trap: boom');
+            },
+            // Also make 'entries' property absent so the Headers.entries() path
+            // doesn't apply — forces the Object.entries fallthrough.
+            has(_t: Record<string, string>, key: string): boolean {
+                if(key === 'entries') {
+                    return false;
+                }
+                return key in _t;
+            },
+            get(_t: Record<string, string>, key: string): unknown {
+                if(key === 'entries') {
+                    return undefined;
+                }
+                return _t[key];
+            },
+        });
+
+        // Must NOT throw — the native fetch must still resolve.
+        const res = await fetchFn('https://api.example.com/hostile', {
+            method:  'GET',
+            headers: hostileHeaders,
+        });
+        expect((res as { status: number }).status).toBe(200);
+    });
+
+    it('captured entry has safe-default headers when extraction fails', async () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+
+        const hostileHeaders = new Proxy<Record<string, string>>({}, {
+            ownKeys(): never { throw new Error('boom'); },
+            get(_t: Record<string, string>, key: string): unknown {
+                if(key === 'entries') {
+                    return undefined;
+                }
+                return _t[key];
+            },
+        });
+
+        await fetchFn('https://api.example.com/hostile', {
+            method:  'POST',
+            headers: hostileHeaders,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const captured = readPosted(env);
+        const last = captured[captured.length - 1];
+        // Capture must have produced an entry (even with partial/missing headers).
+        expect(last).toBeDefined();
+        // URL was safe to extract (string input, not affected by headers failure).
+        expect(last?.entry.url).toContain('api.example.com/hostile');
+        // No throw propagated — entry has a status from the response.
+        expect(last?.entry.status).toBe(200);
+    });
+});
+
+// ─────────────── H5: XHR retry — no stale listener double-dispatch ────────
+//
+// When a caller retries an XHR via .open() + .send() after a prior .send()
+// left a stale loadend listener (because originalSend threw before loadend
+// could fire), exactly one dispatch must fire for the second request cycle.
+
+describe('H5 — XHR retry does not double-dispatch via stale loadend listener', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('exactly one dispatch fires after a successful second send following a first send that threw', () => {
+        // Build a fake XHR whose first send() throws synchronously (simulating
+        // SecurityError on TRACE or InvalidStateError on mis-use), while the
+        // second send() succeeds normally.
+        let sendCallCount = 0;
+        const loadendHandlers: (() => void)[] = [];
+        const removedHandlers: (() => void)[] = [];
+
+        // Use a plain function constructor so the prototype is writable,
+        // matching how installXhrShim patches proto.open / proto.send / etc.
+        function ThrowingXhrCtor(this: Record<string, unknown>): void {
+            this.method = 'GET';
+            this.url = '';
+            this.status = 200;
+            this.responseText = 'ok';
+            this.responseType = '';
+            this.rawResponseHeaders = 'Content-Type: text/plain';
+        }
+        ThrowingXhrCtor.prototype.open = function(method: string, url: string): void {
+            (this as Record<string, unknown>).method = method;
+            (this as Record<string, unknown>).url = url;
+        };
+        ThrowingXhrCtor.prototype.send = function(_body?: unknown): void {
+            sendCallCount += 1;
+            if(sendCallCount === 1) {
+                throw new Error('SecurityError: TRACE method not allowed');
+            }
+            // Second send: fire loadend synchronously for all registered handlers.
+            // Snapshot the list before iterating so removals during iteration
+            // (e.g. the patchedOpen cleanup) don't cause handlers to be skipped.
+            const snapshot = [...loadendHandlers];
+            for(const h of snapshot) {
+                h();
+            }
+        };
+        ThrowingXhrCtor.prototype.setRequestHeader = function(_name: string, _value: string): void { /* no-op */ };
+        ThrowingXhrCtor.prototype.addEventListener = function(type: string, handler: () => void): void {
+            if(type === 'loadend') {
+                loadendHandlers.push(handler);
+            }
+        };
+        ThrowingXhrCtor.prototype.removeEventListener = function(type: string, handler: () => void): void {
+            if(type === 'loadend') {
+                const idx = loadendHandlers.indexOf(handler);
+                if(idx !== -1) {
+                    loadendHandlers.splice(idx, 1);
+                    removedHandlers.push(handler);
+                }
+            }
+        };
+        ThrowingXhrCtor.prototype.getAllResponseHeaders = function(): string {
+            const state = this as Record<string, unknown>;
+            return typeof state.rawResponseHeaders === 'string' ? state.rawResponseHeaders : '';
+        };
+
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = ThrowingXhrCtor;
+        teardown = installNetworkShim(globalThis as never);
+
+        const XhrCtor = (globalThis as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest;
+        const xhr = new XhrCtor();
+
+        // First cycle: open + send (throws).
+        xhr.open('GET', 'https://api.example.com/retry-test');
+        let firstSendThrew = false;
+        try {
+            xhr.send();
+        } catch {
+            firstSendThrew = true;
+        }
+        expect(firstSendThrew).toBe(true);
+
+        // Second cycle: re-open + re-send (succeeds). patchedOpen must have
+        // removed the stale listener from the first cycle.
+        xhr.open('GET', 'https://api.example.com/retry-test');
+        xhr.send();
+
+        const captured = readPosted(env);
+        // Exactly one dispatch — not two (which would indicate a stale listener fired).
+        expect(captured).toHaveLength(1);
+        // The dispatched entry must reflect the second (successful) request.
+        expect(captured[0]?.entry.url).toContain('retry-test');
+        // The stale listener from the first cycle must have been removed.
+        expect(removedHandlers).toHaveLength(1);
     });
 });
