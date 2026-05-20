@@ -1649,6 +1649,113 @@ describe('H2 — fetch/XHR wrapper fingerprint resistance', () => {
     });
 });
 
+// ─────────────── H2b: window.fetch reassignment (Next.js / strict-mode pages) ──
+//
+// Commit a6ae941 introduced a getter-only descriptor for window.fetch to pass
+// bot-detector fingerprint checks. In strict mode (all ES modules and any
+// script that opts in with "use strict"), assignment to a getter-only property
+// throws `TypeError: Attempted to assign to readonly property`, which crashes
+// React trees that layer their own fetch wrapper (e.g. Civitai / Next.js).
+//
+// The fix adds a setter that stores the new value in `currentFetch`. The getter
+// still returns a function (fingerprint checks pass), but the page's wrapper
+// sits above ours. Trade-off: our capture shim no longer fires for fetches made
+// after the page reassigns — the same behaviour as before H2.
+
+describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regression)', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+
+    beforeEach(() => {
+        env = setupPageEnv();
+        const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = (_input: unknown, _init?: unknown) =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        env.restore();
+        jest.restoreAllMocks();
+    });
+
+    it('reassignment succeeds (no TypeError in strict mode)', () => {
+        // TypeScript ES modules are always in strict mode, so this test
+        // exercises the strict-mode path directly — no "use strict" pragma needed.
+        teardown = installNetworkShim(globalThis as never);
+
+        const newFn = function testWrapper(_input: unknown, _init?: unknown): Promise<unknown> {
+            return Promise.resolve(makeFakeResponse({ status: 418, body: 'wrapper' }));
+        };
+
+        // In strict mode, this assignment would throw `TypeError: Attempted to
+        // assign to readonly property` if the descriptor had no setter.
+        // The test passes only when the setter is present.
+        expect(() => {
+            (globalThis as unknown as { fetch: unknown }).fetch = newFn;
+        }).not.toThrow();
+
+        // After reassignment, reading the property returns the page's wrapper.
+        const current = (globalThis as unknown as { fetch: unknown }).fetch;
+        expect(current).toBe(newFn);
+    });
+
+    it('fingerprint properties are preserved after shim install (getter, toString, name)', () => {
+        teardown = installNetworkShim(globalThis as never);
+
+        // Getter must be a function (bot-detector check).
+        const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        expect(typeof descriptor?.get).toBe('function');
+
+        const fetchFn = (globalThis as { fetch: unknown }).fetch as { toString: () => string, name: string };
+        // `toString()` must include [native code].
+        expect(fetchFn.toString()).toContain('[native code]');
+        // `.name` must equal "fetch".
+        expect(fetchFn.name).toBe('fetch');
+    });
+
+    it('capture works before any reassignment', async () => {
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+
+        await fetchFn('https://api.example.com/before-reassign');
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const captured = readPosted(env);
+        expect(captured.length).toBeGreaterThan(0);
+        expect(captured[captured.length - 1]?.entry.url).toContain('before-reassign');
+    });
+
+    it('after page reassigns, the page wrapper is invoked and our capture does not fire (documented trade-off)', async () => {
+        teardown = installNetworkShim(globalThis as never);
+
+        // Page installs its own wrapper on top of ours.
+        let pageWrapperCalled = false;
+        const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> => {
+            pageWrapperCalled = true;
+            return Promise.resolve(makeFakeResponse({ status: 200, body: 'page-wrapper' }));
+        };
+        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
+
+        // Call fetch — the page's wrapper should be invoked, not our shim.
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchFn('https://api.example.com/after-reassign');
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(pageWrapperCalled).toBe(true);
+
+        // Our capture shim no longer fires for calls routed through the page's
+        // wrapper (trade-off: same behaviour as before the H2 getter was added).
+        const captured = readPosted(env);
+        const afterEntries = captured.filter(c => c.entry.url.includes('after-reassign'));
+        expect(afterEntries).toHaveLength(0);
+    });
+});
+
 // ─────────────── H3: hostile Headers proxy — never propagates to caller ──────
 //
 // Apollo HttpLink, GraphQL clients with tracing, and other libraries use

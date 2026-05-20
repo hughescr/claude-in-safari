@@ -588,8 +588,22 @@ function installFetchShim(target: FetchTarget): () => void {
     // H2: install via defineProperty with a getter so
     // `Object.getOwnPropertyDescriptor(window, 'fetch').get` is present,
     // which is a common bot-detector check.
+    //
+    // A setter is also installed so that pages which layer their own fetch
+    // wrapper on top of ours (e.g. Next.js / React apps in strict mode that do
+    // `window.fetch = ourWrapper`) can reassign without throwing a TypeError.
+    // In strict mode, assignment to a getter-only (no setter) property throws
+    // "Attempted to assign to readonly property". Without the setter, apps like
+    // Civitai (Next.js/strict-mode) crash with a React tree error on load.
+    //
+    // Trade-off: once the page reassigns, `currentFetch` points to the page's
+    // wrapper rather than our capture wrapper — our shim no longer intercepts
+    // those fetches. This is the same behaviour as before the H2 getter-only
+    // descriptor was introduced and is the accepted cost of compatibility.
+    let currentFetch: FetchFn = wrapped;
     Object.defineProperty(target, 'fetch', {
-        get:          () => wrapped,
+        get:          () => currentFetch,
+        set:          (newValue: unknown) => { currentFetch = newValue as FetchFn; },
         configurable: true,
         enumerable:   true,
     });
