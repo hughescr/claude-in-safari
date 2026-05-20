@@ -47,6 +47,7 @@ export {
 } from './console';
 export type { CapturedNetworkRequest } from './network';
 export {
+    CAPTURE_TIMEOUT_MS,
     installNetworkShim,
     MAX_BODY_BYTES,
     redactFormEncodedBody,

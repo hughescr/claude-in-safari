@@ -50,6 +50,15 @@ import { dispatchCaptured } from './dispatch';
 export const MAX_BODY_BYTES = 64 * 1024;
 
 /**
+ * Maximum time (ms) the capture pipeline is allowed to hold a cloned response
+ * body reader open. Open-ended / streamed responses that never deliver `done:
+ * true` would otherwise keep the clone tee alive indefinitely; this bound
+ * ensures they are cancelled and the accumulated bytes dispatched promptly.
+ * Placed next to {@link MAX_BODY_BYTES} so both budget constants stay together.
+ */
+export const CAPTURE_TIMEOUT_MS = 5000;
+
+/**
  * Header names whose values are replaced with `<redacted>` before capture.
  * Compared case-insensitively (callers normalize via `.toLowerCase()` first).
  * Keep this list in sync with {@link SENSITIVE_QUERY_PARAMS}'s rationale —
@@ -458,6 +467,55 @@ export function installNetworkShim(
 
 // ─────────────────────────── fetch ───────────────────────────────────────
 
+/**
+ * Build and dispatch an error-shaped network entry for a failed fetch. Used
+ * by both the original-fetch-rejected path and the capture-pipeline-error path
+ * so both emit a consistent entry shape to `read_network_requests`.
+ *
+ * Extracted to a standalone function so `installFetchShim` can call it from
+ * inside `.then()` handlers without creating nested promise chains (the
+ * `promise/no-nesting` rule fires when `.catch()` is chained on a promise
+ * created inside a `.then()` callback).
+ */
+function dispatchFetchError(err: unknown, meta: FetchMeta, start: number): void {
+    const entry: CapturedNetworkRequest = {
+        t:          start,
+        durationMs: Date.now() - start,
+        type:       'fetch',
+        method:     meta.method,
+        url:        meta.url,
+        error:      err instanceof Error ? err.message : String(err),
+    };
+    if(meta.requestHeaders !== undefined) {
+        entry.requestHeaders = meta.requestHeaders;
+    }
+    if(meta.requestBody !== undefined) {
+        entry.requestBody = meta.requestBody;
+    }
+    if(meta.requestTruncated === true) {
+        entry.requestTruncated = true;
+    }
+    dispatchCaptured('network', entry);
+}
+
+/**
+ * Start a fire-and-forget capture pipeline for a successful response.
+ * Errors from the capture pipeline are swallowed into an error-shaped entry
+ * so a capture failure never propagates back to the page.
+ *
+ * Extracted to a standalone function for the same `promise/no-nesting`
+ * reason as {@link dispatchFetchError}: building a `.catch()`-terminated
+ * promise chain inside a `.then()` handler is flagged by the rule.
+ */
+function startCapture(res: unknown, meta: FetchMeta, start: number): void {
+    void cloneAndCapture(res, meta, start).catch((err: unknown) => {
+        // Capture errors are non-fatal to the page; dispatch an error-shaped
+        // entry so the request at least appears in read_network_requests (even
+        // if the body is missing).
+        dispatchFetchError(err, meta, start);
+    });
+}
+
 function installFetchShim(target: FetchTarget): () => void {
     const original = target.fetch;
     if(typeof original !== 'function') {
@@ -470,32 +528,19 @@ function installFetchShim(target: FetchTarget): () => void {
         const start = Date.now();
         const meta = extractFetchMeta(input, init);
 
-        let response: unknown;
         return original.call(target, input, init)
             .then((res: unknown) => {
-                response = res;
-                return cloneAndCapture(res, meta, start);
+                // Fire-and-forget: kick off capture without gating the caller's
+                // promise on it. cloneAndCapture may block for up to
+                // CAPTURE_TIMEOUT_MS on open-ended streams; the caller must
+                // not wait for that.
+                startCapture(res, meta, start);
+                return res;
             })
-            .then(() => response)
             .catch((err: unknown) => {
-                const entry: CapturedNetworkRequest = {
-                    t:          start,
-                    durationMs: Date.now() - start,
-                    type:       'fetch',
-                    method:     meta.method,
-                    url:        meta.url,
-                    error:      err instanceof Error ? err.message : String(err),
-                };
-                if(meta.requestHeaders !== undefined) {
-                    entry.requestHeaders = meta.requestHeaders;
-                }
-                if(meta.requestBody !== undefined) {
-                    entry.requestBody = meta.requestBody;
-                }
-                if(meta.requestTruncated === true) {
-                    entry.requestTruncated = true;
-                }
-                dispatchCaptured('network', entry);
+                // Original fetch itself rejected (network error, abort, etc.).
+                // The capture never produced a response; dispatch the error.
+                dispatchFetchError(err, meta, start);
                 throw err;
             });
     };
@@ -694,9 +739,39 @@ async function streamCapBody(
     let totalBytes = 0;
     const chunks: Uint8Array[] = [];
     let truncated = false;
+
+    // Hard time bound: an open-ended stream (e.g. a server-sent-event feed,
+    // or a Next.js streaming route that never closes) must not hold the clone
+    // tee alive forever. After CAPTURE_TIMEOUT_MS, cancel the reader and
+    // dispatch whatever bytes arrived up to that point, marked as truncated.
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    // `resolveTimeout` lets the read loop clear the timer cleanly on early exit.
+    let resolveTimeout: (() => void) | undefined;
+    const timeoutRace = new Promise<'timeout'>((resolve) => {
+        resolveTimeout = () => {
+            resolve('timeout');
+        };
+        timeoutId = setTimeout(() => {
+            resolve('timeout');
+        }, CAPTURE_TIMEOUT_MS);
+    });
+
     try {
         while(true) {
-            const result = await reader.read();
+            const raceResult = await Promise.race([reader.read(), timeoutRace]);
+            if(raceResult === 'timeout') {
+                // Time limit reached — cancel the reader and mark as truncated.
+                truncated = true;
+                if(typeof reader.cancel === 'function') {
+                    // cancel() may return void (older shims) or Promise<void>;
+                    // wrap in Promise.resolve so .catch is always available.
+                    Promise.resolve(reader.cancel()).catch(() => {
+                        // best-effort: some shims don't support cancellation
+                    });
+                }
+                break;
+            }
+            const result = raceResult;
             if(result.done) {
                 break;
             }
@@ -724,6 +799,11 @@ async function streamCapBody(
             totalBytes += value.byteLength;
         }
     } finally {
+        // Clear the timeout so the timer doesn't fire after we're done.
+        clearTimeout(timeoutId);
+        if(resolveTimeout !== undefined) {
+            resolveTimeout();
+        }
         // Best-effort: release any reader lock so the caller can re-read if
         // they hold a separate clone. Tests sometimes stub readers without
         // a `releaseLock`, so swallow.

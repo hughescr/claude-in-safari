@@ -3,6 +3,7 @@ import { type PageEnv, setupPageEnv } from '../../helpers/page-env';
 import {
     type CapturedNetworkRequest,
     type CapturedPayload,
+    CAPTURE_TIMEOUT_MS,
     installNetworkShim,
     MAX_BODY_BYTES,
     redactFormEncodedBody,
@@ -17,6 +18,108 @@ import { findCleanCutPoint } from '@/extension/shims/network';
 
 interface ReceivedNet {
     entry: CapturedNetworkRequest
+}
+
+// ─── Response factory helpers (module-level to satisfy sonarjs/no-nested-functions) ─
+
+/**
+ * Build a fake streaming response whose `read()` callback never settles
+ * (simulates an infinite server-push stream). Accepts external callbacks so
+ * tests can track cancel without needing closures inside deeply nested
+ * function bodies.
+ */
+/** A promise that never settles, shared by `makeNeverResolvingResponse`. */
+const neverSettles = new Promise<{ done: boolean, value?: Uint8Array }>(() => { /* intentionally pending */ });
+
+function makeNeverResolvingResponse(
+    onCancel: () => void
+): unknown {
+    const make = (): unknown => {
+        const body = {
+            getReader(): unknown {
+                return {
+                    read(): Promise<{ done: boolean, value?: Uint8Array }> {
+                        return neverSettles;
+                    },
+                    cancel(): Promise<void> {
+                        onCancel();
+                        return Promise.resolve();
+                    },
+                };
+            },
+        };
+        return { status: 200, headers: { entries: (): Iterable<[string, string]> => [] }, body, clone: () => make() };
+    };
+    return make();
+}
+
+/**
+ * Build a fake streaming response that emits one-byte chunks forever (never
+ * signals `done: true`). Used to exercise the CAPTURE_TIMEOUT_MS path.
+ * Accepts external callbacks so tests can track reads and cancel calls.
+ */
+function makeInfiniteChunkResponse(
+    onRead: () => void,
+    onCancel: () => void
+): unknown {
+    const make = (): unknown => {
+        const body = {
+            getReader(): unknown {
+                let readCount = 0;
+                return {
+                    read(): Promise<{ done: boolean, value?: Uint8Array }> {
+                        onRead();
+                        readCount += 1;
+                        return Promise.resolve({
+                            done:  false,
+                            value: new Uint8Array([0x61 + (readCount % 26)]),
+                        });
+                    },
+                    cancel(): Promise<void> {
+                        onCancel();
+                        return Promise.resolve();
+                    },
+                };
+            },
+        };
+        return { status: 200, headers: { entries: (): Iterable<[string, string]> => [] }, body, clone: () => make() };
+    };
+    return make();
+}
+
+/**
+ * Build a fake response whose page-branch is a fast `.text()` call while the
+ * capture-branch clone reader delivers a single chunk then closes. Used to
+ * assert that a slow capture branch cannot block the caller's `.text()`.
+ */
+function makeBackpressuredResponse(): unknown {
+    const makeCloneBody = (): { getReader: () => unknown } => ({
+        getReader(): unknown {
+            let sent = false;
+            return {
+                read(): Promise<{ done: boolean, value?: Uint8Array }> {
+                    if(sent) {
+                        return Promise.resolve({ done: true });
+                    }
+                    sent = true;
+                    return Promise.resolve({ done: false, value: new Uint8Array([0x61]) });
+                },
+                cancel(): Promise<void> { return Promise.resolve(); },
+            };
+        },
+    });
+    const makeClone = (): unknown => ({
+        status:  200,
+        headers: { entries: (): Iterable<[string, string]> => [] },
+        body:    makeCloneBody(),
+    });
+    return {
+        status:  200,
+        headers: { entries: (): Iterable<[string, string]> => [] },
+        body:    null,
+        text():  Promise<string> { return Promise.resolve('page-branch-data'); },
+        clone(): unknown { return makeClone(); },
+    };
 }
 
 function readPosted(env: PageEnv): ReceivedNet[] {
@@ -248,9 +351,15 @@ describe('installNetworkShim — fetch', () => {
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/huge');
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+        // Since capture is now fire-and-forget (decoupled from the caller's
+        // promise), we need to drain the microtask queue long enough for the
+        // capture pipeline to read its chunks (~5 reads + cancel + dispatch).
+        // Each `await reader.read()` in streamCapBody costs one microtask turn;
+        // add a generous margin so the test isn't fragile to minor scheduling
+        // differences.
+        for(let i = 0; i < 30; i++) {
+            await Promise.resolve();
+        }
 
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
@@ -346,6 +455,146 @@ describe('installNetworkShim — fetch', () => {
         expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
         // No replacement char from a half-decoded codepoint.
         expect(body.includes('\u{FFFD}')).toBe(false);
+    });
+
+    // ─── async capture decoupling (bug fix: open-ended streams) ──────────
+    //
+    // Before this fix, the wrapped `fetch` gated the caller's promise on
+    // `cloneAndCapture(...)`, which could block indefinitely on streamed
+    // responses. The fix fires capture as a void task so the caller's
+    // `.then((res) => ...)` receives the Response on the same microtask the
+    // original `fetch` resolved, regardless of capture progress.
+
+    it('wrapped fetch resolves on the same microtask as the original, regardless of capture progress', async () => {
+        // Build a response whose body reader never resolves — its `read()`
+        // returns a Promise that stays pending forever. Before the fix, the
+        // wrapped fetch would also stay pending forever. After the fix, the
+        // caller's promise resolves immediately with the Response object.
+        let cancelCalled = false;
+
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        const markCancel = (): void => {
+            cancelCalled = true;
+        };
+        target.fetch = () => Promise.resolve(makeNeverResolvingResponse(markCancel));
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+
+        // Race: the wrapped fetch vs. a promise that rejects after a small
+        // number of microtasks. If the wrapped fetch is blocked on capture
+        // it will lose the race.
+        let resolved = false;
+        const fetchPromise = fetchFn('https://api.example.com/never').then((res) => {
+            resolved = true;
+            return res;
+        });
+
+        // Allow microtasks to drain — the wrapped fetch's .then() should have
+        // resolved without waiting for the capture pipeline.
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect(resolved).toBe(true);
+
+        // Cleanup: the promise itself should be resolved (not pending).
+        const res = await fetchPromise;
+        expect((res as { status: number }).status).toBe(200);
+        expect(cancelCalled).toBe(false); // capture timeout hasn't fired yet
+    });
+
+    // The capture-timeout test uses fake timers; wrap in a nested describe so
+    // beforeEach/afterEach hooks satisfy the require-fake-timers-cleanup rule.
+    describe('with fake timers (capture timeout)', () => {
+        beforeEach(() => {
+            jest.useFakeTimers();
+        });
+
+        afterEach(() => {
+            jest.useRealTimers();
+        });
+
+        it('open-ended response body (never returns done: true) does not hang the caller, and is cancelled after the capture timeout', async () => {
+            // Build a response whose reader streams small chunks forever, never
+            // signalling `done: true`. After CAPTURE_TIMEOUT_MS, the capture
+            // pipeline must cancel the reader and dispatch the accumulated bytes
+            // as a truncated entry. The caller's fetch promise must resolve
+            // immediately (tested separately above; here we focus on the cancel).
+            let cancelCalled = false;
+            let readCount = 0;
+
+            const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+            target.fetch = () => Promise.resolve(makeInfiniteChunkResponse(
+                () => { readCount += 1; },
+                () => { cancelCalled = true; }
+            ));
+
+            teardown = installNetworkShim(globalThis as never);
+            const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+
+            // Caller's fetch resolves immediately (fire-and-forget capture).
+            const res = await fetchFn('https://api.example.com/infinite');
+            expect((res as { status: number }).status).toBe(200);
+
+            // Capture is running in background. Advance time past the timeout.
+            jest.advanceTimersByTime(CAPTURE_TIMEOUT_MS + 100);
+
+            // Allow microtasks to drain so the timeout promise settles and
+            // the cancel path executes.
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            // The reader must have been cancelled after the timeout.
+            expect(cancelCalled).toBe(true);
+            // readCount > 0 confirms the reader was actually being pumped before timeout.
+            expect(readCount).toBeGreaterThan(0);
+
+            // The captured entry must be marked as truncated (body was cut
+            // by the timeout, not by reaching MAX_BODY_BYTES).
+            const captured = readPosted(env);
+            const last = captured[captured.length - 1];
+            expect(last?.entry.responseTruncated).toBe(true);
+        });
+    });
+
+    it('backpressured cloned reader does not stall the page\'s branch', async () => {
+        // This test documents the tee-backpressure behaviour when using
+        // Response.clone() in a real browser. The two branches of a tee'd
+        // ReadableStream share a single underlying source; if the capture
+        // branch doesn't read, the page branch CAN be blocked by backpressure
+        // depending on the browser's internal HWM for the tee. However, our
+        // capture path uses Response.clone() (not a manual tee), and in our
+        // test harness the "response" returned to the caller is the ORIGINAL
+        // Response object (not the clone) — we only call clone() for the
+        // capture branch. So the caller's branch is never affected by the
+        // capture branch's read rate in our architecture.
+        //
+        // In a real browser with ReadableStream.tee() semantics, backpressure
+        // CAN propagate if the tee's internal buffer fills. Response.clone()
+        // is specified to tee the body internally. Testing true backpressure
+        // across two Response branches would require a real browser with a
+        // large streaming response — it's not reliably simulatable in this
+        // harness (Bun's ReadableStream tee does not enforce HWM backpressure
+        // the same way browsers do). We therefore document and skip the
+        // cross-branch backpressure case here; the other two tests cover the
+        // non-blocking guarantee from the fire-and-forget wrapper change.
+        //
+        // What we CAN assert: the caller receives the original Response (not
+        // the clone), so whatever the capture branch does cannot directly
+        // block .json()/.text() on the caller's side.
+
+        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = () => Promise.resolve(makeBackpressuredResponse());
+        teardown = installNetworkShim(globalThis as never);
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+
+        // The caller's fetch resolves immediately; calling .text() on the
+        // original response must not be blocked by the capture clone.
+        const res = await fetchFn('https://api.example.com/backpressure');
+        const text = await (res as { text: () => Promise<string> }).text();
+        expect(text).toBe('page-branch-data');
     });
 });
 
