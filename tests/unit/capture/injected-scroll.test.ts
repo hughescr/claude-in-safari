@@ -92,7 +92,7 @@ interface FakeRectOpts {
 }
 
 class FakeElement {
-    /** CSS selector key used by FakeDocument.querySelector for test resolution. */
+    /** Map of "data-claude-ref" attribute to selector resolution. Read-only. */
     refAttr:             string;
     rectOpts:            FakeRectOpts;
     received:            CapturedEvent[];
@@ -168,11 +168,15 @@ class FakeDocument {
     }
 
     querySelector(selector: string): FakeElement | null {
-        // Resolve by exact selector string match — the selector is whatever
-        // was stored in the ref-map (now a structural CSS path like `#id` or
-        // `body > tag:nth-child(N)`). Tests register elements with a `refAttr`
-        // that must match the selector passed to clickInjected/scrollInjected.
-        return this.elements.find(e => e.refAttr === selector) ?? null;
+        // Recognize `[data-claude-ref="X"]` patterns only — that's the ref-map
+        // selector shape used by the production code. The `]` inside a
+        // character class needs to be escaped to keep `regexp/strict` happy.
+        const match = /^\[data-claude-ref="([^"]+)"\]$/.exec(selector);
+        if(match === null) {
+            return null;
+        }
+        const ref = match[1];
+        return this.elements.find(e => e.refAttr === ref) ?? null;
     }
 }
 
@@ -241,15 +245,15 @@ describe('clickInjected', () => {
     });
 
     it('returns element-not-found when the selector matches nothing', () => {
-        const result = clickInjected({ selector: '#missing', kind: 'left' });
+        const result = clickInjected({ selector: '[data-claude-ref="missing"]', kind: 'left' });
         expect(result.clicked).toBe(false);
         expect(result.reason).toBe('element-not-found');
         expect(result.coordinate).toBeUndefined();
     });
 
     it('left click dispatches hover-entry then pointerdown -> mousedown -> pointerup -> mouseup -> click with composed:true', () => {
-        const el = env.addElement('#ref-1', { left: 100, top: 50, width: 80, height: 40 });
-        const result = clickInjected({ selector: '#ref-1', kind: 'left' });
+        const el = env.addElement('ref_1', { left: 100, top: 50, width: 80, height: 40 });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_1"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.visible).toBe(true);
         // Bounding-rect center is (140, 70).
@@ -303,8 +307,8 @@ describe('clickInjected', () => {
     });
 
     it('right click ends with contextmenu and uses button:2', () => {
-        const el = env.addElement('#ref-r', DEFAULT_RECT);
-        const result = clickInjected({ selector: '#ref-r', kind: 'right' });
+        const el = env.addElement('ref_r', DEFAULT_RECT);
+        const result = clickInjected({ selector: '[data-claude-ref="ref_r"]', kind: 'right' });
         expect(result.clicked).toBe(true);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
         // Hover-entry events precede down/up/contextmenu.
@@ -335,8 +339,8 @@ describe('clickInjected', () => {
     });
 
     it('double click dispatches two full sequences and a final dblclick', () => {
-        const el = env.addElement('#ref-d', DEFAULT_RECT);
-        const result = clickInjected({ selector: '#ref-d', kind: 'double' });
+        const el = env.addElement('ref_d', DEFAULT_RECT);
+        const result = clickInjected({ selector: '[data-claude-ref="ref_d"]', kind: 'double' });
         expect(result.clicked).toBe(true);
         const summary = el.received.map(e => `${e.type}:${e.detail.toString()}`);
         // Hover-entry events (detail:0) precede two click cycles followed by dblclick.
@@ -362,8 +366,8 @@ describe('clickInjected', () => {
     });
 
     it('triple click dispatches three full sequences plus a dblclick after the second click', () => {
-        const el = env.addElement('#ref-t', DEFAULT_RECT);
-        const result = clickInjected({ selector: '#ref-t', kind: 'triple' });
+        const el = env.addElement('ref_t', DEFAULT_RECT);
+        const result = clickInjected({ selector: '[data-claude-ref="ref_t"]', kind: 'triple' });
         expect(result.clicked).toBe(true);
         const summary = el.received.map(e => `${e.type}:${e.detail.toString()}`);
         // Hover-entry events (detail:0) precede three click cycles.
@@ -394,7 +398,7 @@ describe('clickInjected', () => {
     });
 
     it('listeners attached via addEventListener fire for synthetic events', () => {
-        const el = env.addElement('#ref-listen', DEFAULT_RECT);
+        const el = env.addElement('ref_listen', DEFAULT_RECT);
         const seen: string[] = [];
         el.addEventListener('click', (ev) => {
             seen.push(`click:${ev.detail.toString()}:${ev.composed.toString()}`);
@@ -405,15 +409,15 @@ describe('clickInjected', () => {
         el.addEventListener('pointerover', () => {
             seen.push('pointerover');
         });
-        clickInjected({ selector: '#ref-listen', kind: 'left' });
+        clickInjected({ selector: '[data-claude-ref="ref_listen"]', kind: 'left' });
         // pointerover fires before pointerdown; click fires last.
         expect(seen).toEqual(['pointerover', 'pointerdown', 'click:1:true']);
     });
 
     it('falls back to the mouse-only sequence when PointerEvent is unavailable', () => {
-        const el = env.addElement('#ref-legacy', DEFAULT_RECT);
+        const el = env.addElement('ref_legacy', DEFAULT_RECT);
         env.removePointerEvent();
-        const result = clickInjected({ selector: '#ref-legacy', kind: 'left' });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_legacy"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
         // No PointerEvents — hover-entry events are mouse-only, then mousedown/mouseup/click.
@@ -428,8 +432,8 @@ describe('clickInjected', () => {
     });
 
     it('marks visible:false when the element has a zero-area rect (e.g. display:none) but still dispatches events', () => {
-        const el = env.addElement('#ref-hidden', { left: 0, top: 0, width: 0, height: 0 });
-        const result = clickInjected({ selector: '#ref-hidden', kind: 'left' });
+        const el = env.addElement('ref_hidden', { left: 0, top: 0, width: 0, height: 0 });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_hidden"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.visible).toBe(false);
         // Rect center is (0, 0) — events still fire so listeners run.
@@ -441,23 +445,23 @@ describe('clickInjected', () => {
 
     it('marks visible:false when the rect has nonzero width but zero height (AND semantics)', () => {
         // The spec for "occupies area" requires BOTH dimensions to be nonzero.
-        env.addElement('#ref-thin', { left: 10, top: 20, width: 200, height: 0 });
-        const result = clickInjected({ selector: '#ref-thin', kind: 'left' });
+        env.addElement('ref_thin', { left: 10, top: 20, width: 200, height: 0 });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_thin"]', kind: 'left' });
         expect(result.visible).toBe(false);
     });
 
     it('marks visible:true when the rect has nonzero width AND height', () => {
-        env.addElement('#ref-visible', { left: 10, top: 20, width: 200, height: 40 });
-        const result = clickInjected({ selector: '#ref-visible', kind: 'left' });
+        env.addElement('ref_visible', { left: 10, top: 20, width: 200, height: 40 });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_visible"]', kind: 'left' });
         expect(result.visible).toBe(true);
     });
 
     it('records pointerdown defaultPrevented when a listener cancels it; remaining sequence still fires', () => {
-        const el = env.addElement('#ref-pdcancel', DEFAULT_RECT);
+        const el = env.addElement('ref_pdcancel', DEFAULT_RECT);
         el.addEventListener('pointerdown', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '#ref-pdcancel', kind: 'left' });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_pdcancel"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.defaults).toBeDefined();
         expect(result.defaults?.pointerdown).toBe(true);
@@ -484,43 +488,43 @@ describe('clickInjected', () => {
     });
 
     it('records click defaultPrevented when a listener cancels the final click', () => {
-        const el = env.addElement('#ref-clickcancel', DEFAULT_RECT);
+        const el = env.addElement('ref_clickcancel', DEFAULT_RECT);
         el.addEventListener('click', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '#ref-clickcancel', kind: 'left' });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_clickcancel"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.click).toBe(true);
         expect(result.defaults?.pointerdown).toBe(false);
     });
 
     it('records contextmenu defaultPrevented for right-click cancellation', () => {
-        const el = env.addElement('#ref-ctxcancel', DEFAULT_RECT);
+        const el = env.addElement('ref_ctxcancel', DEFAULT_RECT);
         el.addEventListener('contextmenu', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '#ref-ctxcancel', kind: 'right' });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_ctxcancel"]', kind: 'right' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.contextmenu).toBe(true);
     });
 
     it('records dblclick defaultPrevented for double-click cancellation', () => {
-        const el = env.addElement('#ref-dblcancel', DEFAULT_RECT);
+        const el = env.addElement('ref_dblcancel', DEFAULT_RECT);
         el.addEventListener('dblclick', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '#ref-dblcancel', kind: 'double' });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_dblcancel"]', kind: 'double' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.dblclick).toBe(true);
     });
 
     it('omits pointer-step defaults in the legacy fallback (PointerEvent missing)', () => {
-        const el = env.addElement('#ref-legacy-def', DEFAULT_RECT);
+        const el = env.addElement('ref_legacy_def', DEFAULT_RECT);
         el.addEventListener('mousedown', (ev) => {
             ev.preventDefault();
         });
         env.removePointerEvent();
-        const result = clickInjected({ selector: '#ref-legacy-def', kind: 'left' });
+        const result = clickInjected({ selector: '[data-claude-ref="ref_legacy_def"]', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.pointerdown).toBeUndefined();
         expect(result.defaults?.pointerup).toBeUndefined();

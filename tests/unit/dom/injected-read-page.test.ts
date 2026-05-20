@@ -8,9 +8,6 @@
  * older implementation treated the whole string as a single id and silently
  * dropped multi-label cases. The fix splits on whitespace and concatenates
  * each referenced element's text content with a space.
- *
- * DOM mutation policy: `readPageInjected` must never call `setAttribute` or
- * write `dataset.*` on any walked element. Selectors are structural CSS paths.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { readPageInjected } from '@/extension/dom/injected-read-page';
@@ -20,20 +17,9 @@ class FakeElement {
 
     public dataset: { claudeRef?: string } = {};
 
-    /** Children — must be set up by the test; mirrored to sibling/parent links by linkChildren(). */
     public children: FakeElement[] = [];
 
     public id: string;
-
-    /** DOM navigation properties wired by linkChildren(). */
-    public parentElement: FakeElement | null = null;
-
-    public firstElementChild: FakeElement | null = null;
-
-    public nextElementSibling: FakeElement | null = null;
-
-    /** Tracks every setAttribute call made on this element. */
-    public readonly setAttributeCalls: [string, string][] = [];
 
     private readonly attrs: Map<string, string>;
 
@@ -50,6 +36,9 @@ class FakeElement {
     }
 
     public getAttribute(name: string): string | null {
+        if(name === 'data-claude-ref' && this.dataset.claudeRef !== undefined) {
+            return this.dataset.claudeRef;
+        }
         return this.attrs.get(name) ?? null;
     }
 
@@ -58,7 +47,6 @@ class FakeElement {
     }
 
     public setAttribute(name: string, value: string): void {
-        this.setAttributeCalls.push([name, value]);
         this.attrs.set(name, value);
         if(name === 'data-claude-ref') {
             this.dataset.claudeRef = value;
@@ -69,21 +57,8 @@ class FakeElement {
         if(this.children.length === 0) {
             return this.inheritedTextContent;
         }
+        // Concat self text + children text in tree order, mirroring the DOM.
         return this.inheritedTextContent + this.children.map(c => c.textContent).join('');
-    }
-}
-
-/**
- * Wire parent, firstElementChild, and nextElementSibling links for an element
- * and its children recursively. Must be called on the body after assembling
- * the tree so that `makeSelector`'s `:nth-child` walk can navigate upward.
- */
-function linkChildren(parent: FakeElement, body: FakeElement): void {
-    parent.firstElementChild = parent.children[0] ?? null;
-    for(const [i, child] of parent.children.entries()) {
-        child.parentElement = parent === body ? body : parent;
-        child.nextElementSibling = parent.children[i + 1] ?? null;
-        linkChildren(child, body);
     }
 }
 
@@ -108,25 +83,36 @@ function findById(root: FakeElement, id: string): FakeElement | null {
 }
 
 function makeDoc(body: FakeElement, url = 'https://example.com/', title = 'Test'): FakeDocument {
-    // Wire all parent/sibling/firstElementChild links.
-    linkChildren(body, body);
     return {
         body,
         URL: url,
         title,
         querySelector(selector: string): FakeElement | null {
-            // Support `#id` selectors (the new structural format from makeSelector).
+            // Support both `#id` and `[data-claude-ref="..."]` selectors.
             if(selector.startsWith('#')) {
-                const escapedId = selector.slice(1);
-                // Reverse our fake CSS.escape (replace `\X` → `X`) for lookup.
-                const id = escapedId.replaceAll(/\\(.)/g, '$1');
+                const id = selector.slice(1);
                 return findById(body, id);
             }
-            // `body` and `body > ...` path selectors from makeSelector's nth-child path.
-            // For the IDREFS tests the elements all have ids, so this path is not needed.
-            return null;
+            const m = /^\[data-claude-ref="([^"]+)"\]$/.exec(selector);
+            if(m === null) {
+                return null;
+            }
+            return walk(body, e => e.dataset.claudeRef === m[1]);
         },
     };
+}
+
+function walk(root: FakeElement, predicate: (el: FakeElement) => boolean): FakeElement | null {
+    if(predicate(root)) {
+        return root;
+    }
+    for(const child of root.children) {
+        const found = walk(child, predicate);
+        if(found !== null) {
+            return found;
+        }
+    }
+    return null;
 }
 
 function installDocument(doc: FakeDocument): () => void {
@@ -144,16 +130,23 @@ function installDocument(doc: FakeDocument): () => void {
     const hadCss = Object.hasOwn(root, 'CSS');
     const prevCss = root.CSS;
     root.document = doc;
-    // HTMLElement is set to FakeElement so `el instanceof HTMLElement` in
-    // getValue() resolves correctly; makeSelector no longer uses instanceof.
     root.HTMLElement = FakeElement;
+    // Form-element constructors used by `el instanceof HTMLInputElement` etc.
+    // We don't need them to participate; just a noop class so instanceof
+    // returns false for our FakeElement instances.
     class NeverMatch {}
     root.HTMLInputElement = NeverMatch;
     root.HTMLTextAreaElement = NeverMatch;
     root.HTMLSelectElement = NeverMatch;
+    // CSS.escape is used by the IDREF resolution. Provide a minimal fallback
+    // so the injected function can call CSS.escape on the id.
     root.CSS = {
         escape(value: string): string {
-            return value.replaceAll(/[^\w-]/g, (c: string) => `\\${c}`);
+            // Match what the WHATWG spec describes for unreserved chars.
+            // For test ids we only use simple word characters, so a passthrough
+            // is sufficient; we still install something so the call doesn't
+            // throw.
+            return value.replaceAll(/[^\w-]/g, c => `\\${c}`);
         },
     };
     return () => {
@@ -190,97 +183,6 @@ function installDocument(doc: FakeDocument): () => void {
     };
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// No DOM mutation
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('readPageInjected — no DOM mutation', () => {
-    let restore: (() => void) | undefined;
-
-    beforeEach(() => {
-        restore = undefined;
-    });
-    afterEach(() => {
-        restore?.();
-        restore = undefined;
-    });
-
-    it('never calls setAttribute on walked elements', () => {
-        const label = new FakeElement('span', { id: 'lbl1', textContent: 'Hello label' });
-        const target = new FakeElement('div', { id: 'target', attrs: { 'aria-labelledby': 'lbl1' } });
-        const body = new FakeElement('body');
-        body.children = [label, target];
-
-        const doc = makeDoc(body);
-        restore = installDocument(doc);
-
-        readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-        });
-
-        // Collect all elements in the tree.
-        function allElements(el: FakeElement): FakeElement[] {
-            return [el, ...el.children.flatMap(c => allElements(c))];
-        }
-        const all = allElements(body);
-        const totalSetAttrCalls = all.reduce((sum, el) => sum + el.setAttributeCalls.length, 0);
-        expect(totalSetAttrCalls).toBe(0);
-    });
-
-    it('never sets dataset.claudeRef on walked elements', () => {
-        const el = new FakeElement('div', { id: 'foo', textContent: 'content' });
-        const body = new FakeElement('body');
-        body.children = [el];
-
-        const doc = makeDoc(body);
-        restore = installDocument(doc);
-
-        readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-        });
-
-        expect(el.dataset.claudeRef).toBeUndefined();
-        expect(body.dataset.claudeRef).toBeUndefined();
-    });
-
-    it('selectors are structural (#id or body path), never data-claude-ref', () => {
-        const el = new FakeElement('div', { id: 'main', textContent: 'content' });
-        const body = new FakeElement('body');
-        body.children = [el];
-
-        const doc = makeDoc(body);
-        restore = installDocument(doc);
-
-        const result = readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-        });
-
-        function collectSelectors(node: typeof result.root): string[] {
-            if(node === null) {
-                return [];
-            }
-            return [node.selector, ...node.children.flatMap(n => collectSelectors(n))];
-        }
-        const selectors = collectSelectors(result.root);
-        for(const sel of selectors) {
-            expect(sel.includes('data-claude-ref')).toBe(false);
-        }
-    });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// aria-labelledby IDREFS tests (existing behavior, unchanged)
-// ─────────────────────────────────────────────────────────────────────────────
-
 describe('readPageInjected — aria-labelledby IDREFS', () => {
     let restore: (() => void) | undefined;
 
@@ -307,13 +209,18 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             filter:       'all',
             maxChars:     10_000,
             rootSelector: undefined,
+            idPrefix:     'inj_test',
         });
         const root = result.root;
+        // Find the target (the one with aria-labelledby) in the tree.
+        // The target is the only `div` child; the `span#lbl1` is its sibling.
         const targetNode = root?.children.find(c => c.tagName === 'div');
         expect(targetNode?.name).toBe('Hello label');
     });
 
     it('resolves multi-id aria-labelledby and concatenates with spaces', () => {
+        // Multi-id IDREFS: `aria-labelledby="first second"` → name is the
+        // text of #first joined with text of #second by a space.
         const first = new FakeElement('span', { id: 'first', textContent: 'Hello' });
         const second = new FakeElement('span', { id: 'second', textContent: 'World' });
         const target = new FakeElement('div', { attrs: { 'aria-labelledby': 'first second' } });
@@ -328,6 +235,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             filter:       'all',
             maxChars:     10_000,
             rootSelector: undefined,
+            idPrefix:     'inj_test',
         });
         const root = result.root;
         const targetNode = root?.children.find(c => c.tagName === 'div');
@@ -338,6 +246,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
         const a = new FakeElement('span', { id: 'a', textContent: 'One' });
         const b = new FakeElement('span', { id: 'b', textContent: 'Two' });
         const c = new FakeElement('span', { id: 'c', textContent: 'Three' });
+        // Mix multiple spaces and a tab to ensure ASCII-whitespace tokenization.
         const target = new FakeElement('div', { attrs: { 'aria-labelledby': 'a  b\tc' } });
         const body = new FakeElement('body');
         body.children = [a, b, c, target];
@@ -350,6 +259,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             filter:       'all',
             maxChars:     10_000,
             rootSelector: undefined,
+            idPrefix:     'inj_test',
         });
         const root = result.root;
         const targetNode = root?.children.find(c2 => c2.tagName === 'div');
@@ -372,9 +282,11 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             filter:       'all',
             maxChars:     10_000,
             rootSelector: undefined,
+            idPrefix:     'inj_test',
         });
         const root = result.root;
         const targetNode = root?.children.find(c => c.tagName === 'div');
+        // No IDREFS resolve, so we fall through to the title attribute.
         expect(targetNode?.name).toBe('fallback-title');
     });
 });

@@ -277,7 +277,7 @@ function buildContractRegistry(): { registry: ToolRegistry } {
     // Seed the ref-map for handlers that use it (form_input, computer.scroll_to).
     // Contract tests always send CONTRACT_MCP_UUID in the request, so the
     // ref-map bucket must match.
-    refMap.allocate(1, CONTRACT_MCP_UUID, '#el-1');
+    refMap.allocate(1, CONTRACT_MCP_UUID, '[data-claude-ref="el-1"]');
 
     const consoleByTab = new Map<number, DrainConsoleEntry[]>([
         [1, [
@@ -296,11 +296,11 @@ function buildContractRegistry(): { registry: ToolRegistry } {
     const executeScriptByFnName: Record<string, unknown> = {
         readPageInjected: {
             root: {
-                refId:      '#body-root',
+                refId:      'inj_1',
                 tagName:    'BODY',
                 role:       '',
                 name:       '',
-                selector:   '#body-root',
+                selector:   '[data-claude-ref="inj_1"]',
                 attributes: {},
                 children:   [],
             },
@@ -318,8 +318,8 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         findInjected: {
             matches: [
                 {
-                    refId:      '#sign-in-btn',
-                    selector:   '#sign-in-btn',
+                    refId:      'inj_1',
+                    selector:   '[data-claude-ref="inj_1"]',
                     tagName:    'BUTTON',
                     text:       'Sign in',
                     role:       'button',

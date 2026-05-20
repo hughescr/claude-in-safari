@@ -17,12 +17,6 @@
  * `ref_id`s are allocated locally as `injected_N`. The handler in
  * `dom/handlers.ts` rewrites these to globally-unique `ref_M` values via the
  * background-side ref-map before returning to the caller.
- *
- * DOM mutation policy: this function MUST NOT stamp any attributes onto
- * walked elements. Selectors are built as structural CSS paths (`#id` or
- * `:nth-child` chains) that identify elements without any DOM writes.
- * Page-side `MutationObserver`s (analytics, auto-instrumentation) must
- * never fire due to a `read_page` or `find` call.
  */
 
 /** Args passed to the injected function. */
@@ -36,14 +30,15 @@ export interface InjectedReadPageArgs {
      * model-supplied `ref_id` through the per-tab ref-map and forwards the
      * stored selector here — we never receive the raw `ref_id`. This keeps
      * the wire-level `ref_<digits>` namespace decoupled from the page-world
-     * structural selector (`#id` or `:nth-child` path); without this
-     * indirection a raw `ref_42` lookup never matches.
+     * `data-claude-ref` attribute namespace (`inj_<base36>_<N>`); without
+     * this indirection a `[data-claude-ref="ref_42"]` lookup never matches.
      *
-     * The handler guarantees the selector is one we ourselves produced via
-     * `makeSelector` — either an `#id` selector or a `body > tag:nth-child(N)
-     * > ...` path — never user-controlled input.
+     * The handler guarantees the selector format (`[data-claude-ref="..."]`)
+     * — the value is one we ourselves stamped, never user-controlled.
      */
     rootSelector: string | undefined
+    /** Per-call seed so re-injection produces different ids if needed. */
+    idPrefix:     string
 }
 
 /** Output node shape produced inside the page. */
@@ -103,9 +98,8 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     // The handler resolves the model-supplied `ref_id` through the per-tab
     // ref-map and passes us the stored selector. The selector was originally
     // produced by this very file's `makeSelector` (or by `find`'s
-    // counterpart) as either `#escaped-id` or a `body > tag:nth-child(N) > …`
-    // structural path — never a `data-claude-ref` attribute selector (the DOM
-    // is never mutated). Because we control the selector format end-to-end —
+    // counterpart), so its shape is `[data-claude-ref="..."]` with a known
+    // page-world id. Because we control the selector format end-to-end —
     // it's never user-controlled — we use it directly without re-escaping.
     //
     // When `rootSelector` is provided but the element is no longer attached
@@ -133,6 +127,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         seedRoot = resolved;
     }
 
+    const counterRef = { value: 0 };
     const charsRef = { value: 0 };
     const truncatedRef = { value: false };
 
@@ -208,63 +203,16 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         return false;
     }
 
-    /**
-     * Build a structural CSS selector for `el` without mutating the DOM.
-     *
-     * Strategy (in priority order):
-     *   1. If the element has a non-empty `id` attribute, return `#<escaped-id>`.
-     *      IDs are the most stable and shortest selectors.
-     *   2. Otherwise, walk up the ancestor chain from `el` to `doc.body`,
-     *      recording `tagName:nth-child(N)` at each level (1-based, counting
-     *      element siblings of any tag), then join with ` > ` to form a path.
-     *      Capped at 15 ancestor levels to keep selectors compact.
-     *
-     * No DOM mutation — no `setAttribute`, no `dataset` writes, no
-     * `data-claude-ref` attributes. Page-side `MutationObserver`s watching
-     * attribute changes (Heap, Mixpanel auto-track, analytics that
-     * auto-instrument) are never triggered.
-     */
     function makeSelector(el: Element): string {
-        // Attempt 1: unique id attribute.
-        const eid = el.getAttribute('id');
-        if(eid !== null && eid !== '') {
-            return `#${CSS.escape(eid)}`;
+        const refId = `${args.idPrefix}_${counterRef.value.toString()}`;
+        counterRef.value += 1;
+        if(el instanceof HTMLElement) {
+            el.dataset.claudeRef = refId;
+        } else {
+            // eslint-disable-next-line unicorn/prefer-dom-node-dataset -- non-HTMLElements (e.g. SVGElement) lack .dataset on older Safari; setAttribute is the portable fallback
+            el.setAttribute('data-claude-ref', refId);
         }
-        // Attempt 2: :nth-child path up to body (max 15 levels).
-        const parts: string[] = [];
-        let cursor: Element | null = el;
-        let depth = 0;
-        const MAX_PATH_DEPTH = 15;
-        // eslint-disable-next-line sonarjs/different-types-comparison -- doc.body is Element|null in lib.dom; cursor is Element|null; they share type and can compare equal
-        while(cursor !== null && cursor !== doc.body && depth < MAX_PATH_DEPTH) {
-            // parentElement typed as any in Bun's DOM stubs; use explicit
-            // annotation so TypeScript can narrow to Element after the null
-            // check below. At runtime in the page world, parentElement always
-            // returns Element | null as per the WHATWG spec.
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- Bun stubs type parentElement as any
-            const parent: Element | null = cursor.parentElement;
-            if(parent === null) {
-                break;
-            }
-            // Find 1-based index of `cursor` among its element siblings.
-            // Access .children via the same Bun-stub workaround.
-            let index = 1;
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access -- Bun stubs type parentElement (and its members) as any
-            const kids: HTMLCollection = parent.children;
-            for(const kid of kids) {
-                if(kid === cursor) {
-                    break;
-                }
-                index += 1;
-            }
-            parts.unshift(`${cursor.tagName.toLowerCase()}:nth-child(${index.toString()})`);
-            cursor = parent;
-            depth += 1;
-        }
-        if(parts.length === 0) {
-            return 'body';
-        }
-        return `body > ${parts.join(' > ')}`;
+        return `[data-claude-ref="${refId}"]`;
     }
 
     function collectAttrs(el: Element): Record<string, string> {

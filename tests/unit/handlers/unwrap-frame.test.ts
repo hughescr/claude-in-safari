@@ -31,7 +31,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
         // Simulate Safari structured-clone stripping the Error prototype.
         // The page-world ReferenceError becomes { message, name } plain object.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '#element-x');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="x"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'boom', name: 'ReferenceError' } }],
         });
@@ -54,7 +54,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
         // failed instanceof Error → InvariantViolationError instead of
         // TabNotFoundError.
         resetRefMapForTesting();
-        const entry = refMap.allocate(99, 'A1B2C3D4E5F6', '#element-x');
+        const entry = refMap.allocate(99, 'A1B2C3D4E5F6', '[data-claude-ref="x"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'No tab with id: 99', name: 'Error' } }],
         });
@@ -66,7 +66,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
     it('plain-object error with only message (no name) is rethrown as an Error with the message', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '#element-y');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="y"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'unexpected null' } }],
         });
@@ -86,7 +86,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
     it('string error is rehydrated into an Error with that string as message', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '#element-z');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="z"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: 'page is broken' }],
         });
@@ -107,7 +107,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
         // `42`), rehydrateError returns undefined and we fall through to the
         // invariant-violation branch with the raw value included.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '#prim-el');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="prim"]');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: 42 }],
         });
@@ -119,7 +119,7 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
 
     it('real Error instance is rethrown unchanged (regression: rehydration must not break the happy path)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '#real-el');
+        const entry = refMap.allocate(1, 'A1B2C3D4E5F6', '[data-claude-ref="real"]');
         const realErr = new TypeError('real type error');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: realErr }],

@@ -22,8 +22,8 @@ describe('file_upload', () => {
         // Defense-in-depth: even though file_upload throws NotSupportedError
         // today, the ref allowlist runs first so a future implementation
         // that resolves through refMap can never bypass validation. The
-        // CSS-selector-injection payload below would be rejected before
-        // ever reaching refMap.resolve.
+        // CSS-selector-injection payload below would close out
+        // `[data-claude-ref="..."]` and re-root the lookup at any element.
         const handler = buildFileUploadHandler();
         await expect(handler({ paths: ['/tmp/x'], ref: 'x"],*[id="', tabId: 1 }, {}))
             .rejects.toBeInstanceOf(InvalidRefError);
