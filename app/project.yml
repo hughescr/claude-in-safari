@@ -216,6 +216,54 @@ targets:
         # See ClaudeSafariConnector target above: both configs use
         # Automatic signing; Developer ID re-signing happens post-build
         # in app/scripts/build-and-install.sh.
+    preBuildScripts:
+      # Builds the TypeScript Safari extension bundle (background.js,
+      # content.js, page-world.js, manifest.json, popup.html, icons/)
+      # into Extension/Resources/ before Xcode copies those files into
+      # the .appex. `bun run build` is fast (<5s); Xcode skips the phase
+      # when inputs haven't changed thanks to inputFiles/outputFiles.
+      #
+      # PATH detection: Xcode Run-Script phases do NOT source .zshrc /
+      # .bash_profile, so bun may not be on PATH. We probe the standard
+      # install locations before giving up with a clear error.
+      - script: |
+          if ! command -v bun >/dev/null 2>&1; then
+              for candidate in "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun" "/usr/local/bin/bun"; do
+                  if [ -x "$candidate" ]; then
+                      PATH="$(dirname "$candidate"):$PATH"
+                      break
+                  fi
+              done
+          fi
+          if ! command -v bun >/dev/null 2>&1; then
+              echo "error: bun is not on PATH and was not found in standard locations." >&2
+              echo "error: install bun (https://bun.sh) or add it to PATH for Xcode builds." >&2
+              exit 1
+          fi
+          cd "$PROJECT_DIR/.." && bun run build
+        name: "Build TypeScript extension bundle"
+        runOnlyWhenInstalling: false
+        basedOnDependencyAnalysis: true
+        shell: /bin/zsh
+        inputFiles:
+          - $(SRCROOT)/../src/extension/background/index.ts
+          - $(SRCROOT)/../src/extension/content/index.ts
+          - $(SRCROOT)/../src/extension/manifest.ts
+          - $(SRCROOT)/../package.json
+          - $(SRCROOT)/../tools/build.ts
+          - $(SRCROOT)/../tools/build-extension.ts
+          - $(SRCROOT)/../tools/build-manifest.ts
+        outputFiles:
+          - $(SRCROOT)/Extension/Resources/background.js
+          - $(SRCROOT)/Extension/Resources/content.js
+          - $(SRCROOT)/Extension/Resources/page-world.js
+          - $(SRCROOT)/Extension/Resources/manifest.json
+          - $(SRCROOT)/Extension/Resources/popup.html
+          - $(SRCROOT)/Extension/Resources/icons/icon-16.png
+          - $(SRCROOT)/Extension/Resources/icons/icon-32.png
+          - $(SRCROOT)/Extension/Resources/icons/icon-48.png
+          - $(SRCROOT)/Extension/Resources/icons/icon-128.png
+
     postBuildScripts:
       # Mirrors the host-app stamp so the embedded .appex's Info.plist
       # version stays in lockstep with the .app's. Otherwise users
