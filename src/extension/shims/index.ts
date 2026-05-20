@@ -33,6 +33,20 @@
  * which works once the file exists on disk. If neither path is available,
  * `installShims()` is a no-op rather than throwing — the page must keep
  * loading even if capture is unavailable.
+ *
+ * ## CSP and Trusted Types hardening
+ *
+ * Strict-CSP sites (github.com, banks, Google admin) block inline `<script>`
+ * tags silently — the page emits a `securitypolicyviolation` event but no JS
+ * exception is thrown. Sites enforcing `require-trusted-types-for 'script'`
+ * throw a `TypeError` on `script.textContent = <string>` because an untyped
+ * string is not a `TrustedScript`. Both failure modes previously caused the
+ * shim to silently stop working with no user-visible signal.
+ *
+ * The fix: wrap `appendInlineScript` in detection logic (Trusted Types
+ * policy creation + `securitypolicyviolation` listener) and fall through to
+ * the `src=` fallback (`page-world.js` is already in `web_accessible_resources`)
+ * when either failure is detected.
  */
 
 import { installConsoleShim } from './console';
@@ -86,14 +100,20 @@ declare const __PAGE_WORLD_BUNDLE__: string | undefined;
  *   2. Install the postMessage trampoline so page-world payloads route to
  *      the background.
  *   3. Inject the page-world bundle as a `<script>` tag.
+ *
+ * Returns a Promise that resolves once injection is complete (or has fallen
+ * back). Callers at `document_start` fire-and-forget this; the console/network
+ * shims and the postMessage trampoline are installed synchronously before the
+ * promise is returned, so capture begins immediately regardless of whether the
+ * injection promise has settled.
  */
-export function installShims(): void {
+export function installShims(): Promise<void> {
     installConsoleShim();
     installPostMessageTrampoline();
-    injectPageWorld();
+    return injectPageWorld();
 }
 
-function injectPageWorld(): void {
+async function injectPageWorld(): Promise<void> {
     // boundary cast: globalThis.document is the real DOM Document; DocumentLike is the narrow slice we use to avoid @types/dom; going through unknown is the only way to land on the narrower script-element shape we then call .append() with.
     const doc = (globalThis as unknown as { document?: DocumentLike }).document;
     if(doc === undefined) {
@@ -103,8 +123,12 @@ function injectPageWorld(): void {
     // Build-time substitution path: P7 inlines the bundle source.
     const bundle = readInjectedBundle();
     if(bundle !== undefined) {
-        appendInlineScript(doc, bundle);
-        return;
+        // Try inline first; falls back to src= on CSP violation or TT error.
+        const blocked = await appendInlineScript(doc, bundle);
+        if(!blocked) {
+            return;
+        }
+        // Inline was blocked — fall through to the src= path.
     }
 
     // Fallback path: load the file from web_accessible_resources.
@@ -147,36 +171,177 @@ function readPageWorldUrl(): string | undefined {
     return undefined;
 }
 
+/** Narrow slice of a Trusted Types `TrustedScript` object. */
+interface TrustedScriptLike {
+    toString(): string
+}
+
 interface ScriptElementLike {
-    textContent:  string | null
+    /**
+     * Accepts a plain string or a `TrustedScript` object (represented here as
+     * `TrustedScriptLike`). Browsers with Trusted Types enforce that only a
+     * `TrustedScript` may be assigned on TT-strict documents; we use the wider
+     * type here and let `getTrustedScript` produce the right shape.
+     */
+    textContent:  string | TrustedScriptLike | null
     setAttribute: (name: string, value: string) => void
     remove:       () => void
 }
 
-interface DocumentLike {
-    createElement:   (tag: string) => ScriptElementLike
-    documentElement: { append: (el: ScriptElementLike) => void } | null
-    head?:           { append: (el: ScriptElementLike) => void } | null
+/** Minimal shape of a CSP violation event we observe. */
+interface CspViolationEventLike {
+    violatedDirective: string
 }
 
-function appendInlineScript(doc: DocumentLike, source: string): void {
+interface DocumentLike {
+    createElement:       (tag: string) => ScriptElementLike
+    documentElement:     { append: (el: ScriptElementLike) => void } | null
+    head?:               { append: (el: ScriptElementLike) => void } | null
+    addEventListener:    (type: string, handler: (ev: CspViolationEventLike) => void, options?: { capture?: boolean }) => void
+    removeEventListener: (type: string, handler: (ev: CspViolationEventLike) => void, options?: { capture?: boolean }) => void
+}
+
+/** Narrow interface for a Trusted Types policy that creates TrustedScript values. */
+interface TrustedTypesPolicy {
+    createScript: (s: string) => TrustedScriptLike
+}
+
+/** Narrow interface for the `window.trustedTypes` API. */
+interface TrustedTypesAPI {
+    createPolicy?: (
+        name:  string,
+        rules: { createScript: (s: string) => string }
+    ) => TrustedTypesPolicy
+}
+
+/**
+ * Wrap `source` in a Trusted Types policy so it can be assigned to
+ * `script.textContent` on sites enforcing `require-trusted-types-for 'script'`.
+ *
+ * Behaviour by case:
+ *   - No `trustedTypes` API (most browsers/pages): returns `source` unchanged.
+ *   - `trustedTypes` present, policy creation succeeds: returns a `TrustedScript`.
+ *   - `createPolicy` throws (site has an explicit allowlist that excludes our
+ *     policy name, or we've already created the policy in this document):
+ *     returns `source` unchanged. The subsequent `script.textContent = source`
+ *     assignment will throw on TT-strict documents, which is caught by the
+ *     caller and treated as a signal to fall back to the `src=` path.
+ *
+ * Returns `TrustedScriptLike` in all cases: plain `string` satisfies the
+ * interface (it has `toString()`), so callers can use the result uniformly.
+ */
+function getTrustedScript(source: string): TrustedScriptLike {
+    const ttRaw = (globalThis as Record<string, unknown>).trustedTypes;
+    if(ttRaw === null || ttRaw === undefined || typeof ttRaw !== 'object') {
+        return source;
+    }
+    const tt = ttRaw as TrustedTypesAPI;
+    if(tt.createPolicy === undefined) {
+        return source;
+    }
+    try {
+        const policy = tt.createPolicy('claude-safari-connector', {
+            createScript: (s: string) => s,
+        });
+        return policy.createScript(source);
+    } catch{
+        // Policy name may already exist (content script re-ran) or may be
+        // rejected by the site's explicit trusted-types allowlist (e.g.
+        // Google's `trusted-types google#all 'allow-duplicates'` CSP).
+        // Return raw source; the textContent assignment will throw on TT-strict
+        // documents, and the caller's catch will trigger the src= fallback.
+        return source;
+    }
+}
+
+/** Shared mutable cell used by `appendInlineScript` and its violation handler. */
+interface CspState {
+    blocked: boolean
+}
+
+/**
+ * Attempt to inject `source` as an inline `<script>` element.
+ *
+ * Returns `false` (success — inline ran) or `true` (blocked — the caller
+ * should fall back to the `src=` path). Two failure modes are detected:
+ *
+ *   1. **Trusted Types** — `script.textContent = <string>` throws `TypeError`
+ *      on documents enforcing `require-trusted-types-for 'script'`. Caught
+ *      immediately; returns `true`.
+ *
+ *   2. **CSP inline-script block** — the browser executes the append but
+ *      silently prevents the script from running, emitting a
+ *      `securitypolicyviolation` event instead of throwing. We listen for
+ *      that event with `{ capture: true }` and yield a microtask
+ *      (`await Promise.resolve()`) so the synchronous violation dispatch has
+ *      a chance to fire before we check the flag.
+ *
+ * The listener is always removed before this function returns.
+ */
+
+async function appendInlineScript(doc: DocumentLike, source: string): Promise<boolean> {
     const root = doc.documentElement ?? doc.head;
     if(root === null || root === undefined) {
-        return;
+        // No element to append to; treat as blocked so caller tries src= path.
+        return true;
     }
+
+    // `cspState` is an object reference so the closure captures the same cell
+    // that the outer function reads. This avoids TSC's false "always false"
+    // analysis of `let cspBlocked = false` (TSC can't track closure mutations
+    // on primitives but does track property mutations on shared object refs).
+    const cspState: CspState = { blocked: false };
+    const violationHandler = (e: CspViolationEventLike): void => {
+        // React only to script-src violations — unrelated page violations
+        // (e.g. img-src) must not trigger our fallback.
+        if(e.violatedDirective.startsWith('script-src') || e.violatedDirective === 'script') {
+            cspState.blocked = true;
+        }
+    };
+    // Capture phase so we see it before any page listener can stop propagation.
+    doc.addEventListener('securitypolicyviolation', violationHandler, { capture: true });
+
     const script = doc.createElement('script');
-    script.textContent = source;
     try {
+        script.textContent = getTrustedScript(source);
         root.append(script);
-    } finally {
-        // The script has already executed by the time appendChild returns;
-        // remove the now-empty element so we don't leave it in the DOM.
+    } catch{
+        // Trusted Types TypeError (or any other synchronous error during
+        // injection). Remove listener and signal blocked immediately.
+        doc.removeEventListener('securitypolicyviolation', violationHandler, { capture: true });
         try {
             script.remove();
         } catch{
-            // Ignore: in detached / fragment cases remove() may throw.
+            // Ignore: detached / fragment cases.
         }
+        return true;
     }
+
+    // Yield a microtask: the `securitypolicyviolation` event fires synchronously
+    // after the browser processes the appended element, but only in the next
+    // task/microtask relative to the append call in some implementations.
+    // `Promise.resolve()` is sufficient to let it fire.
+    await Promise.resolve();
+
+    doc.removeEventListener('securitypolicyviolation', violationHandler, { capture: true });
+
+    if(cspState.blocked) {
+        // The inline script was blocked. Remove the inert element.
+        try {
+            script.remove();
+        } catch{
+            // Ignore: detached / fragment cases.
+        }
+        return true;
+    }
+
+    // Inline script ran successfully. Remove the now-empty element.
+    try {
+        script.remove();
+    } catch{
+        // Ignore: detached / fragment cases.
+    }
+    return false;
 }
 
 function appendSrcScript(doc: DocumentLike, url: string): void {

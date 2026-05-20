@@ -174,22 +174,43 @@ export function makeFakeWindow(): FakeWindow {
     return win;
 }
 
-interface FakeScriptElement {
-    textContent:  string | null
+/** Minimal shape of a Trusted Types TrustedScript (for test stubs). */
+export interface FakeTrustedScript {
+    readonly _trustedScript: true
+    toString(): string
+}
+
+export interface FakeScriptElement {
+    /** Accepts plain strings or fake TrustedScript objects. */
+    textContent:  string | FakeTrustedScript | null
     src:          string | null
     setAttribute: (name: string, value: string) => void
     remove:       () => void
 }
 
+/** Minimal CSP violation event shape passed to `securitypolicyviolation` listeners. */
+export interface FakeCspViolationEvent {
+    violatedDirective: string
+}
+
+type CspViolationListener = (ev: FakeCspViolationEvent) => void;
+
 export interface FakeDocument {
-    createElement:   (tag: string) => FakeScriptElement
-    documentElement: { append: (el: FakeScriptElement) => void }
+    createElement:       (tag: string) => FakeScriptElement
+    documentElement:     { append: (el: FakeScriptElement) => void }
     /** Test introspection: every script element ever appended. */
-    _scripts:        FakeScriptElement[]
+    _scripts:            FakeScriptElement[]
+    addEventListener:    (type: string, handler: CspViolationListener, options?: { capture?: boolean }) => void
+    removeEventListener: (type: string, handler: CspViolationListener, options?: { capture?: boolean }) => void
+    /** Test introspection: emit a synthetic `securitypolicyviolation` event. */
+    _emitCspViolation:   (event: FakeCspViolationEvent) => void
+    /** Test introspection: current number of attached `securitypolicyviolation` listeners. */
+    _cspListenerCount:   () => number
 }
 
 export function makeFakeDocument(): FakeDocument {
     const scripts: FakeScriptElement[] = [];
+    const cspListeners = new Set<CspViolationListener>();
     return {
         createElement: () => {
             const el: FakeScriptElement = {
@@ -212,6 +233,22 @@ export function makeFakeDocument(): FakeDocument {
             },
         },
         _scripts: scripts,
+        addEventListener(type, handler) {
+            if(type === 'securitypolicyviolation') {
+                cspListeners.add(handler);
+            }
+        },
+        removeEventListener(type, handler) {
+            if(type === 'securitypolicyviolation') {
+                cspListeners.delete(handler);
+            }
+        },
+        _emitCspViolation(event) {
+            for(const h of cspListeners) {
+                h(event);
+            }
+        },
+        _cspListenerCount: () => cspListeners.size,
     };
 }
 
