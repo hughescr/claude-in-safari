@@ -112,14 +112,24 @@ describe('read_page', () => {
         expect(browser.calls.executeScript).toHaveLength(0);
     });
 
-    it('uses MAIN world for the injection', async () => {
+    it('uses ISOLATED world for the injection (security: registry invisible to page)', async () => {
+        // fix(dom): move ref registry to ISOLATED world (security)
+        //
+        // The registry at `globalThis.__csc_ref_registry__v1` must live in the
+        // extension content-script world (ISOLATED), NOT the page's main world.
+        // Running in ISOLATED means:
+        //   - Pre-plant attack eliminated: page cannot write `globalThis.__csc_ref_registry__v1`
+        //     before our `??=` runs (different `globalThis` object).
+        //   - Post-tamper attack eliminated: page cannot write to `idToRef` or
+        //     observe `counter` to predict future `inj_<N>` keys.
+        //   - DOM walking is unaffected: both worlds share the live DOM tree.
         resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
         await handler({ tabId: 1 }, TEST_CTX);
-        expect(browser.calls.executeScript[0]?.world).toBe('MAIN');
+        expect(browser.calls.executeScript[0]?.world).toBe('ISOLATED');
     });
 
     it('propagates TabNotFoundError when injection rejects with no-tab error', async () => {

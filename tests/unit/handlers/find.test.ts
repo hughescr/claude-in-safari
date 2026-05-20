@@ -154,4 +154,66 @@ describe('find', () => {
         expect(args.query).toBe('q');
         expect(args.limit).toBe(20);
     });
+
+    // ─── ISOLATED-world injection (security regression) ──────────────────
+    //
+    // fix(dom): move ref registry to ISOLATED world (security)
+    //
+    // `find` must inject into `world: 'ISOLATED'` so that the
+    // `__csc_ref_registry__v1` WeakMap lives in the extension content-script
+    // world — invisible to page-world JS. This prevents:
+    //   - Pre-plant attacks: page cannot write `globalThis.__csc_ref_registry__v1`
+    //     before our `??=` runs (different `globalThis` in ISOLATED vs MAIN).
+    //   - Post-tamper attacks: page cannot write to `idToRef` or observe `counter`
+    //     to predict future `inj_<N>` keys.
+
+    it('uses ISOLATED world for the injection (security: registry invisible to page)', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => makeMatchesResult(0),
+        });
+        const handler = buildFindHandler({ browser, refMap });
+        await handler({ query: 'q', tabId: 1 }, TEST_CTX);
+        expect(browser.calls.executeScript[0]?.world).toBe('ISOLATED');
+    });
+
+    // ─── Security: registry isolation model ──────────────────────────────
+    //
+    // Because the tests run in a single-world environment (no real MAIN/ISOLATED
+    // separation — both are the test's `globalThis`), we cannot directly verify
+    // that a page-world `globalThis.__csc_ref_registry__v1` plant is invisible to
+    // the injected function. The world-isolation guarantee is enforced by the
+    // browser's extension sandbox — the `world: 'ISOLATED'` test above confirms
+    // we're requesting it.
+    //
+    // What we CAN test: the handler's executeScript call uses `world: 'ISOLATED'`
+    // (verified in the test above) and the injected function's registry init is
+    // the `??=` pattern. In a real browser, because both are in ISOLATED world,
+    // the page's `globalThis` (MAIN) is a completely different object — the page
+    // cannot touch the registry. This conceptual invariant is documented here so
+    // a future refactor that accidentally switches back to MAIN world is caught
+    // by the `world: 'ISOLATED'` assertion above.
+    //
+    // The handler-level test below verifies that the world field propagates
+    // correctly — the most testable proxy for the security property in a
+    // single-world test environment.
+
+    it('handler passes world:ISOLATED through to executeScript (security proxy for isolation)', async () => {
+        // This test is a stronger proxy for the isolation security property than
+        // a registry-shape test: if the handler passes `world: 'ISOLATED'` to
+        // the browser, the browser ensures the injected function runs in the
+        // extension world where the page cannot read or write `globalThis`.
+        resetRefMapForTesting();
+        const capturedDetails: { world?: string }[] = [];
+        const browser = createMockBrowserApi({
+            executeScriptStub: (details) => {
+                capturedDetails.push({ world: details.world });
+                return makeMatchesResult(0);
+            },
+        });
+        const handler = buildFindHandler({ browser, refMap });
+        await handler({ query: 'q', tabId: 1 }, TEST_CTX);
+        expect(capturedDetails).toHaveLength(1);
+        expect(capturedDetails[0]?.world).toBe('ISOLATED');
+    });
 });

@@ -1,9 +1,9 @@
 /**
- * Page-world injected function for `read_page`.
+ * ISOLATED-world injected function for `read_page`.
  *
  * IMPORTANT: This function is converted to a string by the browser at
- * `scripting.executeScript({ func })` time and re-evaluated in the target
- * page's main world. That means:
+ * `scripting.executeScript({ func })` time and re-evaluated in the extension's
+ * ISOLATED content-script world (NOT the page's main world). That means:
  *   - It must be self-contained: no closure references, no external imports.
  *   - It must serialize cleanly: no `new Function`, no template strings that
  *     produce runtime-only constructs the bundler might not preserve.
@@ -14,7 +14,7 @@
  * Output shape mirrors the upstream `read_page` accessibility tree:
  *   { tagName, role, name, ref_id, value?, attributes, children: [...] }
  *
- * `ref_id`s are allocated locally as `inj_<N>` via the page-world WeakMap
+ * `ref_id`s are allocated locally as `inj_<N>` via the ISOLATED-world WeakMap
  * registry. The handler in `dom/handlers.ts` rewrites these to globally-unique
  * `ref_M` values via the background-side ref-map before returning to the caller.
  *
@@ -24,10 +24,16 @@
  * (analytics, auto-instrumentation) must never fire due to a `read_page` call.
  *
  * Registry: `globalThis.__csc_ref_registry__v1` is a lazily-initialised object
- * shared between all `executeScript({ world: 'MAIN' })` invocations on the same
- * page (see `injected-find.ts` for the canonical description). Both `find` and
- * `read_page` share the same registry so refs allocated by `find` are resolvable
- * by `read_page(ref_id=...)`.
+ * shared between all `executeScript({ world: 'ISOLATED' })` invocations on the
+ * same page (see `injected-find.ts` for the canonical description). Both `find`
+ * and `read_page` share the same registry so refs allocated by `find` are
+ * resolvable by `read_page(ref_id=...)`.
+ *
+ * Security note: the ISOLATED world's `globalThis` is completely separate from
+ * the page's `window`. Page-world JS cannot read or write to this registry —
+ * eliminating both the pre-plant attack (`??=` override before our injection
+ * runs) and post-tamper attacks (writing to `idToRef`, observing `counter`).
+ * DOM walking is unaffected because both worlds share the live DOM tree.
  */
 
 /** Args passed to the injected function. */
@@ -107,11 +113,17 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     const doc = globalThis.document;
 
     /**
-     * Get or lazily initialise the page-world WeakMap registry.
+     * Get or lazily initialise the ISOLATED-world WeakMap registry.
      *
      * Shared with `findInjected` via the same `globalThis.__csc_ref_registry__v1`
      * key. Both functions must use identical registry initialisation so refs
      * minted by `find` are resolvable by `read_page(ref_id=...)`.
+     *
+     * This `globalThis` is the extension content-script world's global — NOT the
+     * page's `window`. Page-world JS cannot see or write to this registry. The
+     * `??=` pre-plant attack (page writing `__csc_ref_registry__v1` before this
+     * injection runs) is impossible because the two `globalThis` objects are
+     * completely independent.
      *
      * Kept inside the function body so the entire payload is self-contained
      * under `.toString()` serialization.

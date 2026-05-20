@@ -1,5 +1,5 @@
 /**
- * Page-world injected function for `find`.
+ * ISOLATED-world injected function for `find`.
  *
  * Walks visible text nodes and interactive elements, scoring each by:
  *   - exact match on innerText/aria-label/title/placeholder/alt → 100
@@ -7,23 +7,28 @@
  *   - substring match                                             → 25
  *
  * Returns up to 20 best-scoring matches. Each match carries a registry key
- * (`inj_<N>`) allocated by the page-world WeakMap registry, which the caller
+ * (`inj_<N>`) allocated by the ISOLATED-world WeakMap registry, which the caller
  * maps into a stable global `ref_id` via the background ref-map. The registry
  * never mutates the DOM — no attributes are stamped on walked elements.
  *
  * Registry: `globalThis.__csc_ref_registry__v1` is a lazily-initialised object
- * shared between all `executeScript({ world: 'MAIN' })` invocations on the same
+ * shared between all `executeScript({ world: 'ISOLATED' })` invocations on the same
  * page. It holds:
  *   - `elToId: WeakMap<Element, string>` — Element → `inj_<N>` (avoids re-minting)
  *   - `idToRef: Map<string, WeakRef<Element>>` — `inj_<N>` → element (resolution)
  *   - `counter: number` — monotone counter for minting new IDs
  *
- * Security note: because `executeScript` is invoked with `world: 'MAIN'`, the
- * registry lives in the page's JS context. A hostile page can read it; however,
- * it cannot forge a ref by tampering with `querySelector` results (the old
- * attribute-based approach's vulnerability), because ref resolution now goes
- * through `WeakRef.deref()` and an `isConnected` check — element identity
- * rather than selector string matching.
+ * Security note: `executeScript` is invoked with `world: 'ISOLATED'`, so the
+ * registry lives in the extension content-script world's `globalThis` — NOT the
+ * page's `window`. Page-world JS has zero visibility into the ISOLATED world's
+ * globals. This eliminates:
+ *   - Pre-plant attacks: the page cannot write `globalThis.__csc_ref_registry__v1`
+ *     before our `??=` runs (different `globalThis` object).
+ *   - Post-tamper attacks: the page cannot write to `idToRef` or increment
+ *     `counter` to make registry keys predictable.
+ *   - Read-back leaks: the page cannot enumerate registered `inj_<N>` keys.
+ * DOM walking works identically in ISOLATED world because both worlds share
+ * the same live DOM tree — only the JS global scope is separate.
  */
 
 export interface InjectedFindArgs {
@@ -93,13 +98,20 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     }
 
     /**
-     * Get or lazily initialise the page-world WeakMap registry.
+     * Get or lazily initialise the ISOLATED-world WeakMap registry.
      *
      * The registry key `__csc_ref_registry__v1` is stored on `globalThis`
-     * (the page's `window`). Since all `executeScript({ world: 'MAIN' })`
-     * invocations run in the same JS context, the registry persists between
-     * separate `find` / `read_page` calls and survives until the page
-     * navigates or the extension is reloaded.
+     * (the extension content-script world's global — NOT the page's `window`).
+     * Since all `executeScript({ world: 'ISOLATED' })` invocations run in the
+     * same extension JS context, the registry persists between separate `find` /
+     * `read_page` calls and survives until the page navigates or the extension
+     * is reloaded.
+     *
+     * Page-world JS cannot see or write to this `globalThis` — the ISOLATED
+     * world has a completely separate global scope from the page. The `??=`
+     * pre-plant attack (page writing `__csc_ref_registry__v1` before this runs)
+     * is impossible because the page's `window` and this `globalThis` are
+     * different objects.
      *
      * Kept inside the function body so the entire payload is self-contained
      * under `.toString()` serialization (same discipline as PAGE_WORLD_QUERY_CAP

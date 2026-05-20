@@ -4,11 +4,18 @@
  *
  * Each handler is a function that:
  *   1. Validates the inbound params shape.
- *   2. Calls `browser.scripting.executeScript({ target: { tabId }, func, args })`
+ *   2. Calls `browser.scripting.executeScript({ target: { tabId }, func, args, world: 'ISOLATED' })`
  *      with the corresponding injected function from `./injected-*.ts`.
- *   3. Maps the page-world WeakMap registry keys (`inj_<N>`) into stable
+ *   3. Maps the ISOLATED-world WeakMap registry keys (`inj_<N>`) into stable
  *      `ref_id`s via the per-tab ref-map.
  *   4. Returns the typed result envelope.
+ *
+ * The ISOLATED world is the extension content-script world: it shares the DOM
+ * with the page but has a completely separate `globalThis`. Page-world JS cannot
+ * read or write to ISOLATED-world globals, which means the WeakMap registry at
+ * `globalThis.__csc_ref_registry__v1` is invisible to hostile pages. This
+ * eliminates both the pre-plant attack (page writing `globalThis.__csc_ref_registry__v1`
+ * before our `??=` runs) and post-tamper attacks (page writing to `idToRef`).
  */
 
 import { InvalidParamsError, InvalidRefError, InvariantViolationError, TabNotFoundError } from '../../errors';
@@ -282,17 +289,32 @@ function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tab
     return first.result;
 }
 
+/**
+ * Thin wrapper around `browser.scripting.executeScript`.
+ *
+ * Default world is `'ISOLATED'` (the extension content-script world). DOM
+ * walking (`find`, `read_page`, `get_page_text`) runs there because the ISOLATED
+ * world has full access to the shared DOM but is invisible to page-world JS —
+ * a hostile page cannot read or tamper with the ISOLATED world's `globalThis`,
+ * eliminating the pre-plant attack (`??=` override) and post-tamper attacks on
+ * the WeakMap registry that would be possible if the registry lived in MAIN.
+ *
+ * Callers that genuinely need page globals (e.g. `javascript_tool`'s `eval`)
+ * are in `src/extension/input/handlers.ts` and use their own `callExecuteScript`
+ * with an explicit `world: 'MAIN'` — they do not go through this helper.
+ */
 function callExecuteScript<T, A extends unknown[]>(
     deps: DomHandlerDeps,
     tabId: number,
     func: (...args: A) => T,
-    args: A
+    args: A,
+    world: 'MAIN' | 'ISOLATED' = 'ISOLATED'
 ): Promise<ExecuteScriptFrameResult<T>[]> {
     return deps.browser.scripting.executeScript<T, A>({
         target: { tabId },
         func,
         args,
-        world:  'MAIN',
+        world,
     });
 }
 
