@@ -28,23 +28,27 @@ after adding a file.
 
 ## Coverage
 
-174 test methods total across 12 wired suites:
+~271 test methods total across 17 wired suites (counts drift across review
+passes; the source of truth is `xcodebuild test … 2>&1 | grep "Executed [0-9]" | tail -1`):
 
 - `AppleScriptBridgeTests` — string-escape correctness + error-code mapping
 - `BridgeErrorTests` — wire-code mapping vs. `src/errors/codes.ts`
 - `CGEventBridgeTests` — keycode table + permission gating
-- `FirstLaunchTests` — JSON merge + standard installs + shell-quote
-  escaping + bookmark refresh on stale resolution
+- `SafariUIQueriesTests` — PID lookup + frontmost-app predicate
+- `BgPageReadinessTests` — background-page readiness signalling
+- `DisclaimRelaunchTests` — relaunch disclaimer flow
 - `IPCMailboxTests` — server-side `EnvelopeWaiter`-by-id FIFO regression
 - `MailboxFramingTests` — encode/decode + unaligned slice + recovery
 - `MCPServerTests` — JSON-RPC stdio handler shape + version negotiation
+- `MultiMCPTests` — multiple concurrent MCP client sessions
 - `SchemaValidatorTests` — required / type / nested / enum
+- `StdinMCPModeDetectionTests` — stdin mode-detection heuristics
+- `ToolDispatcherRetryTests` — retry logic + backoff behaviour
 - `ToolDispatcherTests` — native bridge routing + ref/coordinate dispatch
 - `WireProtocolClarityTests` — error-code surface + `requires` field invariants
-
-Counts drift across review passes; the source of truth is whatever
-`xcodebuild test` reports. Run `xcodebuild test -scheme ClaudeSafariConnector
-… 2>&1 | grep "Executed [0-9]" | tail -1` for the live total.
+- `FirstLaunchTests` — JSON merge + standard installs + shell-quote
+  escaping + bookmark refresh on stale resolution
+- `StatusViewHelperTests` — status-view state derivation
 
 The cross-language envelope corpus under `tests/contract/fixtures/` is
 exercised separately by `bun run validate:swift-fixtures` (driven by

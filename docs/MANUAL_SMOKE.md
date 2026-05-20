@@ -296,10 +296,11 @@ and the bridges pick up the new TCC state — `AXIsProcessTrusted()` is
 cached per process and the in-app status won't refresh otherwise (the
 Refresh button can't bypass the cache).
 
-Subsequent calls succeed and synthesize real CGEvents at the
-foreground app. The .app's Permissions pane has a "Grant access"
-button that triggers the same prompt up-front so you don't have to
-hit it inside a tool call.
+Subsequent calls succeed and synthesize real CGEvents delivered via
+`CGEvent.postToPid(safariPid)` — Safari receives the keystrokes in the
+background; the foreground app does not change. The .app's Permissions
+pane has a "Grant access" button that triggers the same prompt up-front
+so you don't have to hit it inside a tool call.
 
 ## 14. `computer` — trusted mouse (key-window fast-path) [OK]
 
@@ -365,12 +366,104 @@ Use mcp__claude-in-safari__shortcuts_execute # NotSupported
 Each returns a `tool_response` with `ok: false` and `error.code: "not_supported"`.
 This is correct for v0.1.0 — see the README's Tools table.
 
-## 15. Logs surface in the UI [OK]
+## 16. Logs surface in the UI [OK]
 
 Open the **Logs** tab in the .app. Tool dispatches, mailbox events,
 and bridge errors all stream there in real time. Useful for diagnosing
 extension-side issues without diving into Safari's Web Extension
 inspector.
+
+## 17. `find` text cap — matches truncated at 100 code points [OK]
+
+Navigate to a Wikipedia article that contains the word "the" (or any
+other extremely common phrase):
+
+```text
+Use mcp__claude-in-safari__navigate { "url": "https://en.wikipedia.org/wiki/Safari_(web_browser)" }
+Use mcp__claude-in-safari__find { "pattern": "the" }
+```
+
+Expected:
+- Each match object's `text` field is at most ~100 characters
+  (code points; the injected finder truncates at 100 code points and
+  appends `…`).
+- No `<script>` or `<style>` content appears in any `text` value —
+  the finder skips non-visible nodes.
+
+If `text` fields are longer than ~100 characters, the truncation
+regression was introduced. If script/style text appears, the DOM
+traversal filter regressed.
+
+## 18. `browser_batch` navigate-then-JS sees the loaded page [OK]
+
+```text
+Use mcp__claude-in-safari__browser_batch {
+  "actions": [
+    { "name": "navigate", "input": { "url": "https://httpbin.org/get" } },
+    { "name": "javascript_tool", "input": { "code": "document.location.host" } }
+  ]
+}
+```
+
+Expected:
+- The `results` array has two entries, both with `ok: true`.
+- The second entry's `result.result` is `"httpbin.org"` — not the
+  prior page's host. This confirms the batch handler waits for the
+  navigation to complete before executing the JS step.
+- The first entry does **not** carry `waitedForLoad: false`
+  (absence means the wait succeeded).
+
+If the JS step returns the wrong host, the post-navigate load-wait is
+broken. If the first result carries `waitedForLoad: false`, the tab
+load timed out (increase the timeout or retry).
+
+## 19. `read_network_requests` — `limit: N` returns the N most recent [OK]
+
+Generate more than 100 fetch requests so the default limit applies,
+then verify ordering:
+
+```text
+Use mcp__claude-in-safari__javascript_tool {
+  "code": "for (let i = 0; i < 110; i++) await fetch(`https://httpbin.org/anything/${i}`)"
+}
+Use mcp__claude-in-safari__read_network_requests { "limit": 10 }
+```
+
+Expected:
+- Exactly 10 entries are returned.
+- The 10 URLs end with `/anything/100` through `/anything/109`
+  (the 10 most recent — not `/anything/0` through `/anything/9`).
+- `cleared: false` (the buffer is intact for a follow-up call).
+
+If the 10 oldest requests appear instead of the 10 newest, the
+`slice(-N)` tail-selection logic regressed.
+
+## 20. Safari addenda appear on `tools/list` [OK]
+
+```text
+Use mcp__claude-in-safari__tabs_context  (then inspect the MCP tool list)
+```
+
+Or query the MCP server directly:
+
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | /Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector
+```
+
+Expected:
+- The response includes **12 tools with a "Safari note" addendum**
+  appended to their description: `computer`, `file_upload`, `find`,
+  `get_page_text`, `gif_creator`, `read_network_requests`, `read_page`,
+  `shortcuts_execute`, `shortcuts_list`, `switch_browser`,
+  `tabs_context`, `upload_image`.
+- Each addendum is separated from the upstream description by a blank
+  line and begins with `**Safari note**:`.
+- No addendum text appears on tools that don't have one (e.g.
+  `navigate`, `javascript_tool`).
+
+If a tool is missing its addendum, `ToolRegistry.safariDescriptionAddenda`
+was not populated for that entry or `applyAddendum` is failing silently.
 
 ---
 

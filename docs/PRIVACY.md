@@ -22,8 +22,8 @@ actor, not a threat. It can:
   (equivalent to `javascript_tool`).
 - Read all open tabs.
 - Run arbitrary JavaScript in any page.
-- Submit forms, click buttons (with Accessibility permission), capture
-  screenshots.
+- Submit forms, click buttons (trusted CGEvent events when Accessibility
+  is granted; JS synthetic DOM events otherwise), capture screenshots.
 - Read cookies, `localStorage`, password fields via DOM access.
 
 **The threat surface is NOT the model. It is:**
@@ -42,17 +42,21 @@ actor, not a threat. It can:
 
 **Permissions the user must consciously grant:**
 
-- **Accessibility** (for `computer` mouse/keyboard synthesis) — System
-  Settings → Privacy & Security → Accessibility.
+- **Accessibility** (for `computer` keyboard synthesis and the mouse
+  trusted CGEvent fast-path) — System Settings → Privacy & Security →
+  Accessibility. Keyboard (`type`, `key`) hard-requires this; mouse
+  silently falls back to JS synthetic DOM events without it.
 - **Apple Events for Safari** (for `resize_window` fallback and the
   `do JavaScript` AppleScript path) — System Settings → Privacy &
   Security → Automation.
 - **Develop > Allow JavaScript from Apple Events** (for the AppleScript
   JS fallback).
 
-Without these grants, the corresponding tools fail with
+Without these grants, the corresponding tools either fail with
 `permission_denied` and a `requires` field pointing to the relevant
-grant. The connector never bypasses or works around denied permissions.
+grant, or degrade silently (mouse actions fall back to JS synthetic DOM
+events when Accessibility is not granted). The connector never bypasses
+or works around denied permissions for keyboard actions.
 
 Reviewers (model-based or human) auditing this codebase should treat
 "the model can do X via the connector" as by-design rather than a
@@ -74,7 +78,7 @@ nothing is collected proactively.
 | **Page console output** | `console.log` / `info` / `warn` / `error` / `debug` from the active page after the content script attaches. Stored per-tab in a bounded ring buffer in the extension's service worker. Cleared on tab close. | On `read_console_messages` calls. |
 | **Network activity (in-page)** | Page-initiated `fetch` and `XMLHttpRequest` calls — URL, method, status, and a truncated body. **Not** intercepted: navigation, image / CSS / font loads, `WebSocket`, `EventSource`, `navigator.sendBeacon`. Same per-tab ring-buffer pattern as console messages. | On `read_network_requests` calls. |
 | **Screenshots** | Visible-viewport pixels of the current Safari tab. Frames are collected only while a `gif_creator` recording is active or for an explicit `computer.screenshot` call; nothing is captured passively. | On `gif_creator` (`start_recording` / `stop_recording` / `export` / `clear`) and `computer.screenshot` calls. |
-| **Synthetic input** | Mouse and keyboard events delivered to the active app at OS level via the Accessibility API. The connector synthesizes — it does **not** observe — these events. | On `computer` calls (only when Accessibility is granted). |
+| **Synthetic input** | Mouse and keyboard events delivered to the active page. **Trusted CGEvent path** (keyboard `type`/`key` always; mouse fast-path when Safari is the key window and URL matches): OS-level events synthesized via the Accessibility API (`isTrusted: true`). **JS synthetic DOM path** (mouse fallback when the fast-path predicate misses): events injected into the page content world by the extension content script (`isTrusted: false`). The connector synthesizes — it does **not** observe — these events. | On `computer` calls. The trusted CGEvent path additionally requires Accessibility to be granted; the JS fallback runs regardless of Accessibility status. |
 | **Bundle paths and config files** | The connector reads (and on first-launch consent, writes) the user's `~/.claude.json` or `~/Library/Application Support/Claude/claude_desktop_config.json` to register itself as an MCP server. The user picks the file via `NSOpenPanel`; the OS returns a sandboxed bookmark. | Once at first launch (or when the user clicks "Connect to Claude"). |
 
 ### Redaction
@@ -140,9 +144,12 @@ The user retains direct, immediate control at every level:
 - **Close sensitive tabs** before invoking the connector. `tabs_context`
   returns every open tab in the current profile, including tabs the model
   did not open.
-- **Decline Accessibility permission** to disable input synthesis. The
-  `computer` tool will return `permission_denied` (`requires:
-  "accessibility_grant"`) until granted.
+- **Decline Accessibility permission** to disable keyboard input synthesis
+  (`type`, `key` return `permission_denied` with `requires:
+  "accessibility_grant"`) and the trusted CGEvent mouse fast-path (which
+  silently degrades to JS synthetic DOM events — mouse actions continue
+  to work, but with `isTrusted: false`). To fully disable input synthesis,
+  also disable the Safari extension (see below).
 - **Decline Apple Events permission** for Safari to disable the
   AppleScript-driven `do JavaScript` back-channel and `resize_window`
   fallback.

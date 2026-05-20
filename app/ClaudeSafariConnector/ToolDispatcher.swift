@@ -4,19 +4,26 @@ import Foundation
 import os.log
 import SafariServices
 
-/// Synthesizes raw keyboard and mouse input. The dispatcher routes
-/// `computer.{key,type}` through this bridge as `CGEvent.postToPid`
-/// events (`isTrusted: true`). For mouse actions (`left_click`, etc.),
-/// the dispatcher uses a key-window fast-path predicate: when the target
-/// tab's window is passively detected to already be the frontmost Safari
-/// window, clicks/hover/scroll are dispatched via `CGEvent.postToPid`
-/// (trusted); otherwise they fall back to the JS content-script as
-/// synthetic DOM events (`isTrusted: false`).
+/// Synthesizes raw keyboard and mouse input with a deliberate transport
+/// split between the two input classes:
 ///
-/// `CGEvent.postToPid` cannot deliver mouse clicks to background Safari
-/// windows (WebKit's `acceptsFirstMouse` swallows them as
-/// click-to-activate events). The key-window guard ensures we only
-/// call mouse methods when it is safe to do so.
+/// **Keyboard** (`computer.key`, `computer.type`): `CGEvent.postToPid(safariPid)`
+/// — delivers keystrokes directly to Safari's PID in the background.
+/// Safari does NOT need to be the frontmost app; `postToPid` bypasses
+/// the key-window requirement for keyboard events.
+///
+/// **Mouse fast-path** (`left_click`, `right_click`, `double_click`,
+/// `triple_click`, `hover`, `scroll`): `event.post(tap: .cghidEventTap)`
+/// — injects into the HID event stream, which delivers to the **key
+/// window** (the OS-level focused window). The key-window predicate
+/// therefore requires Safari to BE the key window before the fast-path
+/// fires; any miss falls back to JS synthetic DOM events (`isTrusted: false`).
+///
+/// `CGEvent.postToPid` is NOT used for mouse events. WebKit does not
+/// hit-test `postToPid` mouse events reliably — clicks land at the wrong
+/// point when Safari is not actively handling the delivery. The HID tap
+/// route resolves this by delivering to the already-focused window at
+/// the correct screen coordinate.
 ///
 /// Conformance provided by `CGEventBridge`.
 /// Concrete impls live in `app/ClaudeSafariConnector/Bridges/*.swift`.
@@ -82,8 +89,11 @@ protocol WindowControlBridge: AnyObject {
 ///     common case). dispatchMessage pushes the tool_request directly to
 ///     the extension's background-script JS, bypassing the .appex
 ///     `MailboxClient` round-trip. Safari is launched automatically by the
-///     API if not already running; a one-shot NSWorkspace fallback handles
-///     the case where dispatchMessage itself reports a launch failure.
+///     API if not already running; an NSWorkspace fallback handles the case
+///     where dispatchMessage itself reports a launch failure — 1 initial
+///     attempt in `dispatchViaSafari` plus up to 3 retries inside
+///     `launchSafariAndRetryDispatch`, for up to 4 total dispatchMessage
+///     attempts.
 final class ToolDispatcher: @unchecked Sendable {
 
     private let mailbox: IPCMailbox
@@ -138,6 +148,41 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Tests use it to feed synthetic responses without a running Safari
     /// + extension. Production callers leave it nil.
     var dispatchViaSafariOverride: ((String, JSONValue) async throws -> JSONValue)?
+
+    /// Test seam for every `SFSafariApplication.dispatchMessage` call, including
+    /// the initial attempt in `dispatchViaSafari` AND each retry-loop attempt in
+    /// `launchSafariAndRetryDispatch`. When non-nil, the closure is invoked
+    /// instead of the real Apple API for every dispatch attempt.
+    ///
+    /// The closure returns an optional `Error`: `nil` means success (no error),
+    /// non-nil simulates a dispatchMessage completion-handler error. This matches
+    /// the shape of the real completion-handler parameter.
+    ///
+    /// Used by `ToolDispatcherRetryTests` to exercise the initial dispatch and
+    /// the multi-attempt retry loop through the public `call()` entry point,
+    /// without a running Safari process. Production callers leave it nil.
+    var dispatchMessageOverride: (([String: Any]) -> Error?)?
+
+    /// Test seam for the `NSWorkspace.shared.openApplication` call inside
+    /// `launchSafariAndRetryDispatch`. When non-nil, the real NSWorkspace call
+    /// is skipped and this closure's return value is used as the launch error
+    /// (nil = success). Production callers leave it nil.
+    var openApplicationOverride: (() -> Error?)?
+
+    /// Timeout (seconds) for the initial `waitForBgPageReady` call inside
+    /// `launchSafariAndRetryDispatch`. Defaults to 15.0s (production). Tests
+    /// override to a short value (e.g. 0.05s) to avoid blocking.
+    var retryInitialReadinessTimeout: TimeInterval = 15.0
+
+    /// Timeout (seconds) for the between-attempt `waitForBgPageReady` re-checks
+    /// inside the retry loop in `launchSafariAndRetryDispatch`. Defaults to 0.5s
+    /// (production). Tests override to a short value (e.g. 0.05s).
+    ///
+    /// 0.5s is chosen because the bg page either re-readies quickly after a
+    /// failed attempt or it's a deeper failure that a long wait won't fix.
+    /// Worst-case additional latency for the retry loop: ~1.3s
+    /// (2 jitter sleeps × ~150ms + 2 readiness re-checks × 500ms).
+    var retryBetweenAttemptReadinessTimeout: TimeInterval = 0.5
 
     /// Errors thrown by `call(...)`. Mapped to MCP wire errors by the caller.
     enum DispatchError: Error {
@@ -342,6 +387,26 @@ final class ToolDispatcher: @unchecked Sendable {
         async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            // Test seam: dispatchMessageOverride covers both the initial attempt
+            // here and the retry-loop attempts inside launchSafariAndRetryDispatch.
+            // When set, invoke the override directly (synchronously) and handle
+            // the result, so tests can drive the full call() → retry-loop path
+            // without a running Safari process.
+            if let override = dispatchMessageOverride {
+                let error = override(userInfo)
+                if let error {
+                    self.logger.warning(
+                        "dispatchMessage failed (override): \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
+                    )
+                    self.launchSafariAndRetryDispatch(
+                        userInfo: userInfo,
+                        continuation: cont
+                    )
+                } else {
+                    cont.resume()
+                }
+                return
+            }
             SFSafariApplication.dispatchMessage(
                 withName: "tool_request",
                 toExtensionWithIdentifier: AppConstants.extensionBundleId,
@@ -353,8 +418,8 @@ final class ToolDispatcher: @unchecked Sendable {
                 }
                 if let error {
                     // dispatchMessage failed — extension not installed/enabled
-                    // or Safari could not be launched. Try a one-shot NSWorkspace
-                    // launch and retry dispatchMessage ONCE.
+                    // or Safari could not be launched. Launch Safari via NSWorkspace
+                    // and retry dispatchMessage up to 3 times with jitter.
                     self.logger.warning(
                         "dispatchMessage failed: \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
                     )
@@ -423,29 +488,46 @@ final class ToolDispatcher: @unchecked Sendable {
         return dict
     }
 
-    /// One-shot Safari launch + retry of `dispatchMessage`. Called when
+    /// Safari launch + multi-attempt retry of `dispatchMessage`. Called when
     /// the first `dispatchMessage` attempt returns an error (typically
     /// because Safari was not running or the extension wasn't found). We
     /// open Safari via NSWorkspace, wait for the bg page's proactive startup
     /// hello to arrive (which `SafariWebExtensionHandler` now broadcasts to
     /// every socket in `<App Group>/mailboxes/`), and then retry
-    /// `dispatchMessage` once. If the retry also fails we surface
-    /// `browserUnavailable` — no loop.
+    /// `dispatchMessage` up to 3 times with jitter between attempts.
     ///
-    /// The bg-page readiness wait (up to 15s) is the same mechanism as the
-    /// cold-launch primary path: `SafariWebExtensionHandler.broadcastLifecycleEnvelope`
-    /// fans out the undirected hello to all listening MCP servers; `IPCMailbox`
-    /// receives it and flips `isBgPageReady = true`, waking `waitForBgPageReady`.
+    /// The bg-page readiness wait (up to 15s for the initial wait, 0.5s between
+    /// subsequent attempts) is the same mechanism as the cold-launch primary
+    /// path: `SafariWebExtensionHandler.broadcastLifecycleEnvelope` fans out
+    /// the undirected hello to all listening MCP servers; `IPCMailbox` receives
+    /// it and flips `isBgPageReady = true`, waking `waitForBgPageReady`.
     ///
-    /// 15s timeout for this retry path (vs. 25s on the primary path): the
-    /// primary path's `awaitResponse` is already in-flight with the full
-    /// `requestTimeout` budget. The retry path contributes to that budget, so
-    /// a shorter wait here leaves more headroom for the subsequent
-    /// `dispatchMessage` round-trip.
+    /// 15s timeout for the initial readiness wait (vs. 25s on the primary
+    /// path): the primary path's `awaitResponse` is already in-flight with
+    /// the full `requestTimeout` budget. The retry path contributes to that
+    /// budget, so a shorter wait here leaves more headroom for the subsequent
+    /// `dispatchMessage` round-trips.
+    ///
+    /// Between attempts a jittered sleep of 150ms ± 50ms is inserted to
+    /// prevent lockstep races when multiple in-flight calls all fail at once.
+    /// Worst-case additional latency for the retry loop: ~1.3s
+    /// (2 jitter sleeps × ~150ms + 2 readiness re-checks × 500ms),
+    /// on top of the existing 15s initial launch wait.
     private func launchSafariAndRetryDispatch(
         userInfo: [String: Any],
         continuation: CheckedContinuation<Void, Error>
     ) {
+        // Test seam: bypass the real NSWorkspace.openApplication call.
+        if let openOverride = openApplicationOverride {
+            let launchError = openOverride()
+            _performRetryTask(
+                userInfo: userInfo,
+                launchError: launchError,
+                continuation: continuation
+            )
+            return
+        }
+
         let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
@@ -456,57 +538,137 @@ final class ToolDispatcher: @unchecked Sendable {
                 continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
                 return
             }
-            if let launchError {
-                self.logger.error(
-                    "Safari launch fallback failed: \(String(describing: launchError), privacy: .public)"
-                )
-                continuation.resume(throwing: DispatchError.browserUnavailable(
-                    "Safari is not running and could not be launched: \(launchError.localizedDescription)"
-                ))
+            self._performRetryTask(
+                userInfo: userInfo,
+                launchError: launchError,
+                continuation: continuation
+            )
+        }
+    }
+
+    /// Inner async retry loop called after the Safari launch attempt completes.
+    /// Factored out so the `openApplicationOverride` test seam can invoke it
+    /// directly (avoiding the NSWorkspace callback).
+    private func _performRetryTask(
+        userInfo: [String: Any],
+        launchError: Error?,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        if let launchError {
+            self.logger.error(
+                "Safari launch fallback failed: \(String(describing: launchError), privacy: .public)"
+            )
+            continuation.resume(throwing: DispatchError.browserUnavailable(
+                "Safari is not running and could not be launched: \(launchError.localizedDescription)"
+            ))
+            return
+        }
+        // Safari is launching. Wait for the bg page's proactive startup
+        // hello before retrying dispatchMessage. The hello arrives via
+        // SafariWebExtensionHandler.broadcastLifecycleEnvelope which fans
+        // the undirected hello out to every socket in <App Group>/mailboxes/.
+        Task { [weak self] in
+            guard let self else {
+                continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
                 return
             }
-            // Safari is launching. Wait for the bg page's proactive startup
-            // hello before retrying dispatchMessage. The hello arrives via
-            // SafariWebExtensionHandler.broadcastLifecycleEnvelope which fans
-            // the undirected hello out to every socket in <App Group>/mailboxes/.
-            Task { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+
+            // Initial readiness wait before the first attempt.
+            // Timeout is `retryInitialReadinessTimeout` (15s in production;
+            // overridden to a short value in tests).
+            do {
+                try await self.mailbox.waitForBgPageReady(timeout: self.retryInitialReadinessTimeout)
+                self.logger.info("launchSafariAndRetryDispatch: bg page ready — beginning dispatch retry loop")
+            } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+                self.logger.warning(
+                    "launchSafariAndRetryDispatch: bg page did not become ready within \(self.retryInitialReadinessTimeout)s — retrying dispatchMessage anyway"
+                )
+            } catch {
+                self.logger.warning(
+                    "launchSafariAndRetryDispatch: waitForBgPageReady error: \(String(describing: error), privacy: .public) — retrying anyway"
+                )
+            }
+
+            // Up to 3 dispatch attempts in the retry path.
+            let maxAttempts = 3
+            let retryStart = Date()
+            var lastError: Error?
+
+            for attempt in 1...maxAttempts {
+                // Jittered sleep between attempts (skip before the first attempt).
+                if attempt > 1 {
+                    // 150ms ± 50ms jitter: uniform random in [100ms, 200ms].
+                    let jitterNs = UInt64.random(in: 100_000_000...200_000_000)
+                    try? await Task.sleep(nanoseconds: jitterNs)
+
+                    // Short re-synchronisation wait so we re-confirm the bg page
+                    // is still ready after the sleep. A timeout here is non-fatal
+                    // — we attempt the dispatch regardless.
+                    // Timeout is `retryBetweenAttemptReadinessTimeout` (0.5s in
+                    // production; overridden to a short value in tests).
+                    do {
+                        try await self.mailbox.waitForBgPageReady(timeout: self.retryBetweenAttemptReadinessTimeout)
+                    } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+                        self.logger.info(
+                            "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check timed out — proceeding anyway"
+                        )
+                    } catch {
+                        self.logger.info(
+                            "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check error: \(String(describing: error), privacy: .public) — proceeding anyway"
+                        )
+                    }
+                }
+
+                let latencyMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+                self.logger.info(
+                    "launchSafariAndRetryDispatch: dispatch attempt \(attempt)/\(maxAttempts) (latency=\(latencyMs)ms)"
+                )
+
+                // Attempt dispatchMessage via a nested async/await bridge so the
+                // result is captured before deciding to loop or resume. The
+                // continuation is only resumed once: after the loop exits.
+                // The test seam (`dispatchMessageOverride`) substitutes a
+                // synchronous closure for the real Apple API, allowing tests to
+                // control per-attempt success/failure without a running Safari.
+                let dispatchError: Error?
+                if let override = self.dispatchMessageOverride {
+                    dispatchError = override(userInfo)
+                } else {
+                    dispatchError = await withCheckedContinuation { (innerCont: CheckedContinuation<Error?, Never>) in
+                        SFSafariApplication.dispatchMessage(
+                            withName: "tool_request",
+                            toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                            userInfo: userInfo
+                        ) { err in
+                            innerCont.resume(returning: err)
+                        }
+                    }
+                }
+
+                let latencyAfterMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+                if let dispatchError {
+                    self.logger.info(
+                        "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) failed (latency=\(latencyAfterMs)ms): \(String(describing: dispatchError), privacy: .public)"
+                    )
+                    lastError = dispatchError
+                    // Continue to next attempt (or exit loop if this was the last).
+                } else {
+                    self.logger.info(
+                        "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) succeeded (latency=\(latencyAfterMs)ms)"
+                    )
+                    continuation.resume()
                     return
                 }
-                do {
-                    try await self.mailbox.waitForBgPageReady(timeout: 15.0)
-                    self.logger.info("launchSafariAndRetryDispatch: bg page ready — retrying dispatchMessage")
-                } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
-                    self.logger.warning(
-                        "launchSafariAndRetryDispatch: bg page did not become ready within 15s — retrying dispatchMessage anyway"
-                    )
-                } catch {
-                    self.logger.warning(
-                        "launchSafariAndRetryDispatch: waitForBgPageReady error: \(String(describing: error), privacy: .public) — retrying anyway"
-                    )
-                }
-                SFSafariApplication.dispatchMessage(
-                    withName: "tool_request",
-                    toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                    userInfo: userInfo
-                ) { [weak self] retryError in
-                    guard let self else {
-                        continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
-                        return
-                    }
-                    if let retryError {
-                        self.logger.error(
-                            "dispatchMessage retry also failed: \(String(describing: retryError), privacy: .public)"
-                        )
-                        continuation.resume(throwing: DispatchError.browserUnavailable(
-                            "Safari extension is not reachable after launch: \(retryError.localizedDescription)"
-                        ))
-                    } else {
-                        continuation.resume()
-                    }
-                }
             }
+
+            // All attempts exhausted.
+            let totalMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+            self.logger.error(
+                "launchSafariAndRetryDispatch: all \(maxAttempts) dispatch attempts failed (total=\(totalMs)ms): \(String(describing: lastError), privacy: .public)"
+            )
+            continuation.resume(throwing: DispatchError.browserUnavailable(
+                "Safari extension is not reachable after launch: \(lastError?.localizedDescription ?? "unknown error")"
+            ))
         }
     }
 
@@ -539,7 +701,8 @@ final class ToolDispatcher: @unchecked Sendable {
     ///
     /// **Mouse fast-path (6 scoped actions):** `left_click`, `right_click`,
     /// `double_click`, `triple_click`, `hover`, and `scroll` attempt a
-    /// trusted `CGEvent.postToPid` dispatch when a key-window predicate
+    /// trusted CGEvent dispatch via the HID event tap
+    /// (`event.post(tap: .cghidEventTap)`) when a key-window predicate
     /// is satisfied:
     ///
     ///   1. `inputBridge` is wired.

@@ -198,7 +198,7 @@ export function buildReadConsoleMessagesHandler(
             filtered = filtered.filter(e => re.test(e.args.map(String).join(' ')));
         }
         if(filtered.length > parsed.limit) {
-            filtered = filtered.slice(0, parsed.limit);
+            filtered = filtered.slice(-parsed.limit);
         }
         if(parsed.clear) {
             // Discard the entire underlying buffer. We can't selectively remove
@@ -264,7 +264,7 @@ export function buildReadNetworkRequestsHandler(
             filtered = filtered.filter(e => e.url.includes(needle));
         }
         if(filtered.length > parsed.limit) {
-            filtered = filtered.slice(0, parsed.limit);
+            filtered = filtered.slice(-parsed.limit);
         }
         if(parsed.clear) {
             source.drainNetwork(parsed.tabId, { clear: true });

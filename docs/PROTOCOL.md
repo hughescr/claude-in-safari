@@ -178,7 +178,7 @@ Defined values for `requires`:
 | `"native_bridge"`                | The tool needs the Swift host's native bridge (e.g. `CGEventBridge` for OS-level input synthesis, `AppleScriptBridge` for Apple-Events-driven Safari control). Available when the .app is signed and the bridge classes are wired in; not present in some build configurations. |
 | `"platform_specific_capability"` | The tool exposes a capability that does not translate to Safari (e.g. `switch_browser` is a Chrome-only concept — Safari has a single browser instance and a single extension).                                                                       |
 | `"gif_encoder_bundle"`           | The tool needs the bundled gif.js encoder, which is not yet wired into the v1 build. Frame collection works; export does not.                                                                                                                       |
-| `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by keyboard actions (`type`, `key`) in the `computer` tool whose native CGEvent path was rejected by `AXIsProcessTrusted`. Mouse actions (`left_click`, `right_click`, etc.) are now synthetic DOM events and do not require Accessibility. The accompanying `hint` field carries a one-line user-facing instruction. |
+| `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by keyboard actions (`type`, `key`) in the `computer` tool whose native CGEvent path was rejected by `AXIsProcessTrusted`. For mouse actions (`left_click`, `right_click`, etc.), Accessibility is checked as part of the trusted fast-path predicate (key-window gate); a missing grant causes the fast-path to skip silently to the JS synthetic-DOM fallback — no `accessibility_grant` error is emitted on the mouse path. The accompanying `hint` field carries a one-line user-facing instruction. |
 | `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation), and may additionally require Safari's "Develop > Allow JavaScript from Apple Events" toggle. Used by the AppleScript bridge for `resize_window`'s native fallback and for the `do JavaScript` escape hatch. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
 
 Stub and partial handlers that emit `requires` today:
@@ -255,17 +255,26 @@ tool) require the main app to ship with both
 TCC consent; the two entitlements are explained in detail (and why
 both are needed) in [`docs/ENTITLEMENTS.md`](ENTITLEMENTS.md).
 
-## Result data: the `defaults` field on `computer` clicks
+## Result data: `computer` click responses — dual-path shapes
 
-`tool_response.result` for the click-family `computer` actions
-(`left_click`, `right_click`, `double_click`, `triple_click`,
-`left_click_drag`) carries an optional `defaults` object alongside the usual
-`action` / `tabId` / `coordinate` keys. All mouse actions are now dispatched
-via the page-world JS helper (`clickInjected` or `coordinateClickInjected` for
-ref-based and coordinate-based clicks respectively). The `defaults` field is
-always present when the click dispatch ran.
+The click-family `computer` actions (`left_click`, `right_click`,
+`double_click`, `triple_click`) produce one of two response shapes depending
+on which dispatch path fired:
 
-Shape:
+**Fast-path (trusted CGEvent via HID tap):** when Safari is the key window and
+the target tab's URL matches, Swift delivers a real OS-level mouse event and
+returns `method: "native"` alongside the usual `action` / `tabId` /
+`coordinate` keys. The `defaults` field is **absent** on this path — there is
+no synthetic DOM sequence to report on.
+
+**Fallback (synthetic DOM events):** any predicate miss falls through to the
+JS page-world helper (`clickInjected` or `coordinateClickInjected`). On this
+path `defaults` is present and carries the per-event `defaultPrevented` flags.
+
+`left_click_drag` is JS-only (no fast-path) and always carries `defaults`
+when the drag dispatch ran.
+
+The `defaults` shape (fallback path only):
 
 ```ts
 defaults?: {
@@ -309,7 +318,7 @@ so they are not mistaken for accidental:
 |--------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------|----------|-------|
 | `computer.*click*.result.defaults`   | Whether page handlers called `preventDefault()` on each step of a synthetic click sequence.                                            | Low      | Functionally equivalent to the model running `el.addEventListener('click', e => console.log(e.defaultPrevented))` itself via `javascript_tool`; the field just surfaces it without an explicit eval. |
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches.                                                    | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
-| `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. |
+| `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
 | `read_page` / `find` `data-claude-ref` markers | The connector adds `data-claude-ref` attributes to elements it has handed out as refs; pages that mutation-observe their own DOM can see this. | Low | Marker is namespaced and cleared on top-frame URL navigation only — SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so refs (and the underlying attributes on any nodes that survive the route) persist past a SPA route change; refs from before `pushState` may resolve to stale elements and surface as `InvalidRefError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts`. |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
@@ -332,14 +341,15 @@ graceful failures or partial results rather than wire-level errors.
 |-----------------------------------------------------|---------------------------------------------------------|----------|
 | **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `InvalidRefError` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. |
 | **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
-| **Synthetic events are not `isTrusted`**            | `form_input`, `computer` (all mouse actions)            | DOM-dispatched events have `isTrusted: false`; sites that gate on `event.isTrusted` (anti-bot protections, native-menu triggers, browser-gated dialogs) may not respond. **All mouse actions** in `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `scroll`, `hover`) are synthetic DOM events injected into the page via the JS handler — they have `isTrusted: false`. This is a fundamental Safari limitation: `CGEvent.postToPid` cannot deliver mouse clicks to background Safari windows because WebKit's `acceptsFirstMouse` swallows them as click-to-activate events. Keyboard input (`type`, `key`) remains native CGEvent (`postToPid`) with `isTrusted: true`. For `type` and `key`, the dispatcher calls `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)` which iterates Safari's windows via AppleScript and matches on `URL of current tab of window N` to find the correct window — then calls `set index of w to 1` to bring that window to index 1 WITHOUT activating Safari at the macOS app level. The following actions cannot be performed at all: native file picker dialogs (use `file_upload` / `upload_image` instead), WebAuthn/passkey prompts, `beforeunload` dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets. |
+| **`read_network_requests` buffer persists across navigation; `limit` returns newest** | `read_network_requests` | **Safari divergence from Chrome connector.** The per-tab network capture buffer is **not** cleared on navigation, including cross-domain navigation. Entries from before a navigate remain readable until the caller passes `clear: true` or the tab closes. The Chrome connector auto-clears on cross-domain navigation; this connector intentionally does not, since agents typically benefit from seeing pre-navigation requests alongside post-navigation ones. `limit: N` returns the **N most recent** requests (the tail of the FIFO buffer — equivalent to `slice(-N)`), not the N oldest. To get the oldest N entries, drain without a limit and slice client-side. |
+| **Synthetic events are not `isTrusted`** (fallback path only) | `form_input`, `computer` (mouse fallback path, `left_click_drag`) | `computer` mouse actions (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`) use a dual-path strategy. **Fast-path**: when Safari is the key window AND the front window's tab URL matches the target tab, events are dispatched as trusted CGEvents via the HID event tap (`isTrusted: true`); the response carries `method: "native"`. **Fallback**: any predicate miss silently falls back to synthetic DOM events injected into the page via the JS handler (`isTrusted: false`). `left_click_drag` is JS-only with no fast-path. `form_input` is always synthetic. Sites that gate on `event.isTrusted` (anti-bot protections, native-menu triggers, browser-gated dialogs) may not respond on the fallback path. Keyboard input (`type`, `key`) is always native CGEvent (`isTrusted: true`) regardless of window focus — the dispatcher makes a `_resolveOnly` JS hop to look up the target tab's URL, then calls `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)` which iterates Safari's windows via AppleScript and matches on `URL of current tab of window N` to reorder the window stack WITHOUT activating Safari at the macOS app level. The following actions cannot be performed at all: native file picker dialogs (use `file_upload` / `upload_image` instead), WebAuthn/passkey prompts, `beforeunload` dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets. |
 | **`gif_creator` viewport-only, no encoder yet**     | `gif_creator`                                           | Visible-viewport frames collected; export deferred. See `requires: gif_encoder_bundle`. |
 | **`gif_creator` bounded buffer (auto-stop)**        | `gif_creator`                                           | Recording sessions are capped at `MAX_FRAMES = 6000` (~20 minutes at the ~5 fps capture rate) AND `MAX_RECORDING_MS = 20 * 60 * 1000` (20-minute wall-clock ceiling). When either cap is reached the next interval tick clears the timer and flips `recording = false`; existing frames are retained. A subsequent `stop_recording` returns them with a normal success envelope (the already-stopped state short-circuits the final-frame capture). The auto-stop is silent (no audit log; structured logger pending P5/P6) — callers detect it by comparing returned `frameCount` / `durationMs` against the cap values. See `src/extension/capture/gif-creator.ts`. |
 | **Stub tools require native bridge**                | `file_upload`, `upload_image`, `shortcuts_*`            | Documented via the `requires` field on the error response. |
 | **Bg-page unload — brief ref-ID staleness window**  | All `ref`-based tools (`computer`, `form_input`, `find`) | Safari may unload the nonpersistent background page during idle periods. The bg page persists refMap and buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`). A narrow window exists where mutations written after the last flush but before unload are lost — this is a best-effort persistence model. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the 5 MB `chrome.storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
-| **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, the Swift host launches it pro-actively and waits up to 25 s for the extension's background page to send its Hello handshake before dispatching the tool request. This ensures the `port.onMessage` listener is wired before the payload arrives (fixing the prior behavior where the first call always timed out and only the retry succeeded). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. If the extension is not installed or not enabled, the 25 s wait will time out and the tool returns `browser_unavailable`. |
+| **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (the `isBgPageReady` signal), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) `waitForBgPageReady` re-check (non-fatal if it times out — the dispatch proceeds regardless). The primary cold-launch pre-check path also calls `waitForBgPageReady` with a **25 s** window before the very first `dispatchMessage` call (separate from the retry path). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
 | **Viewport coordinates assume page zoom = 100%**    | `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | The viewport pixel coordinates the model supplies (and the ones it reads back from `read_page` / `find` element rects) are CSS pixels at the page's native zoom level. Mouse actions use `document.elementFromPoint(x, y)` and dispatch at the client coordinate, so the coordinate space is always the viewport (CSS pixels). Zoom level affects element positions but `elementFromPoint` operates in CSS pixels, so the coordinate supplied must match what `getBoundingClientRect()` returns (i.e. coordinates at the page's current zoom level). |
-| **JS resolve hop required for keyboard native input** | `computer` (type, key)         | For `type` and `key`, the dispatcher makes a JS `_resolveOnly` hop into the target tab's content world to look up the tab's URL for `setSafariWindowFront(matchingTabURL:)`. This hop is required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails (transient executeScript error, tab gone), the dispatcher proceeds with the input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. |
+| **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 
 When adding a new tool, document any new limitation here so callers can
 plan around it.
@@ -477,7 +487,7 @@ The currently-registered overlay-driven divergences:
 | Tool        | Field               | Upstream                                | Safari (served at `tools/list`)                                                                  | Why                                                                                                                                                                                                  |
 |-------------|---------------------|-----------------------------------------|-----------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `form_input` | `value`            | `oneOf: [string, boolean, number]`      | `oneOf: [string, boolean, number, string[]]` (overlay appends the array arm)                       | The Safari `<select multiple>` REPLACE-semantics path needs an array form to select multiple options in one call; without the overlay the page-world array branch is unreachable dead code. See `src/extension/input/injected-form-input.ts` and the type guard `isStringArray` in `src/extension/input/handlers.ts`. The runtime handler accepts the Safari 4-arm view; the snapshot's 3-arm view is exposed only via `tests/schemas/upstream-pin.test.ts` (the byte-pinning test) so the upstream-pin invariant stays green while the model and pre-IPC validator both see the 4-arm Safari view.  |
-| `computer` | `coordinate`, `start_coordinate` | "pixels from the left/top edge" (ambiguous about which edge — screen, window, viewport) | "pixels from the left/top edge of the browser viewport — same coordinate system as `event.clientX` / `event.clientY`. Coordinates above the viewport (Safari URL bar, tab bar) are NOT supported." | All mouse actions are implemented as synthetic DOM events: the JS handler calls `document.elementFromPoint(x, y)` to resolve the target element, so the coordinate must be in viewport CSS pixels (the same space as `getBoundingClientRect()` and `event.clientX/Y`). The overlay nails this down so the model doesn't ask for clicks at y<0 (which the upstream wording technically permits). |
+| `computer` | `coordinate`, `start_coordinate` | "pixels from the left/top edge" (ambiguous about which edge — screen, window, viewport) | "pixels from the left/top edge of the browser viewport — same coordinate system as `event.clientX` / `event.clientY`. Coordinates above the viewport (Safari URL bar, tab bar) are NOT supported." | On the trusted CGEvent fast-path, the Swift dispatcher converts the viewport coordinate to screen space (via a JS `_resolveOnly` hop that reads `window.screenX/Y` plus chrome insets) before posting the HID event. When the dual-path predicate falls back to JS synthetic events, the JS handler calls `document.elementFromPoint(x, y)` to resolve the target element. In both cases the coordinate must be in viewport CSS pixels (the same space as `getBoundingClientRect()` and `event.clientX/Y`). The overlay nails this down so the model doesn't ask for clicks at y<0 (which the upstream wording technically permits). |
 
 The upstream-pin test (`tests/schemas/upstream-pin.test.ts`) validates
 shape only — name set, count, presence of `description` and `inputSchema`
@@ -494,6 +504,51 @@ the `safariSchemaOverlays` map should be re-reviewed to make sure it
 still targets fields that exist in the new snapshot. The overlay's
 defensive no-op on missing fields means a stale overlay degrades to
 upstream behavior rather than crashing the server.
+
+## `browser_batch` result shape
+
+`browser_batch` returns `{ results: Array<BatchOk | BatchErr> }`. Each element
+in the array is one of:
+
+```ts
+// Successful step
+{ ok: true, name: string, result: unknown, waitedForLoad?: false }
+
+// Failed step (batch halts here)
+{ ok: false, name: string, error: { code: string, message: string, data?: unknown } }
+```
+
+### `waitedForLoad` flag
+
+After each `navigate` step in a batch the handler calls `waitForTabComplete`
+(the same completion-wait used by the standalone `navigate` tool) to block
+until the tab finishes loading before executing the next step. This ensures
+subsequent steps — particularly `javascript_tool` or `read_page` — see the
+new page's DOM.
+
+When the post-navigation wait **does not complete** (tab was removed before
+the load finished, or the wait timed out), the step result carries
+`waitedForLoad: false`. This flag is:
+
+- Present and always `false` when set (it is never `true` — absence means
+  "wait succeeded or was not applicable").
+- Absent on all non-`navigate` steps.
+- Absent on `navigate` steps where the wait completed successfully.
+
+Example result when a navigate step's wait timed out:
+
+```json
+{
+  "ok": true,
+  "name": "navigate",
+  "result": { "tabId": 42, "url": "https://example.com" },
+  "waitedForLoad": false
+}
+```
+
+Callers that see `waitedForLoad: false` should treat the page as potentially
+still loading. Adding a `javascript_tool` step that polls
+`document.readyState === "complete"` is the recommended recovery pattern.
 
 ## Contract tests
 

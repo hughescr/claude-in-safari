@@ -49,13 +49,14 @@ export const DEFAULT_CAPACITIES: BufferCapacities = {
 /**
  * Optional `drain*` filter. Empty by default.
  *
+ * **`limit` semantics:** when supplied, the *newest* N entries are returned
+ * (tail of the FIFO buffer), matching the documented "N most recent" contract.
+ *
  * **`limit` + `clear` interaction:** when both are passed AND the limit
  * truncates the result (`limit < buf.length`), the implementation splices
- * off only the *returned* slice rather than dropping the whole buffer.
- * This preserves un-returned entries instead of silently losing them — the
- * older behavior would `delete` the entire tab buffer even though only a
- * prefix was returned to the caller. Production callers currently pass
- * `limit` and `clear` in separate calls, but the API is now sound for
+ * off only the *returned* tail rather than dropping the whole buffer.
+ * This preserves the un-returned older entries. Production callers currently
+ * pass `limit` and `clear` in separate calls, but the API is sound for
  * combined use.
  */
 export interface DrainOptions {
@@ -304,28 +305,37 @@ function pushBounded<T>(map: Map<number, T[]>, tabId: number, entry: T, cap: num
 /**
  * Drain a tab buffer, optionally limited and/or clearing.
  *
+ * When `limit` is supplied, the **newest** N entries are returned (i.e.
+ * `buf.slice(-limit)` — the tail, not the head). This matches the
+ * documented behaviour: "`limit: N` returns the N most recent entries".
+ *
  * Footgun protection: when `clear=true` AND `limit < buf.length` (a partial
- * drain that would otherwise discard the un-returned tail), we splice the
- * buffer rather than `delete`-ing the whole entry. The older behavior
- * silently lost the un-returned entries; callers passing `{ clear: true,
- * limit: N }` together expected only the returned prefix to be removed.
+ * drain), we splice the buffer rather than `delete`-ing the whole entry.
+ * Only the returned tail (newest entries) is removed; the older head is kept.
  *
  * The combination is currently unreachable in production — `read_console_messages`
  * and `read_network_requests` pass `limit` and `clear` in separate calls —
- * but the API is now consistent regardless.
+ * but the API is sound regardless.
  */
 function drainBuffer<T>(map: Map<number, T[]>, tabId: number, options: DrainOptions): T[] {
     const buf = map.get(tabId);
     if(buf === undefined || buf.length === 0) {
         return [];
     }
+    // Guard: `limit: 0` means "return nothing" — bail before building `out`.
+    // Without this, `buf.slice(-0)` would return the full buffer (because
+    // -0 === 0 in JS), and the subsequent `buf.splice(-out.length)` ==
+    // `buf.splice(-0)` == `buf.splice(0)` would silently wipe all entries.
+    if(options.limit === 0) {
+        return [];
+    }
     const limit = options.limit !== undefined && options.limit > 0 ? options.limit : undefined;
-    const out = limit === undefined ? [...buf] : buf.slice(0, limit);
+    const out = limit === undefined ? [...buf] : buf.slice(-limit);
     if(options.clear === true) {
         if(limit !== undefined && limit < buf.length) {
             // Partial drain with clear: splice off only the returned
-            // prefix and keep the un-returned tail.
-            buf.splice(0, out.length);
+            // tail (newest entries) and keep the un-returned head.
+            buf.splice(-out.length);
         } else {
             // Full drain (limit absent OR limit >= buf.length): drop the
             // whole buffer entry. `delete` keeps the Map size honest so

@@ -17,3 +17,5 @@ export {
 } from './tabs';
 export type { ResizeBrowserApi } from './resize';
 export { buildResizeWindowHandler } from './resize';
+export type { WaitForCompleteBrowserApi, WaitForCompleteResult } from './wait-for-complete';
+export { waitForTabComplete } from './wait-for-complete';

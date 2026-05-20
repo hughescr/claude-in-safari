@@ -74,6 +74,20 @@ describe('read_console_messages', () => {
         expect(custom.messages).toHaveLength(5);
     });
 
+    it('returns the NEWEST N messages when limit is applied (not the oldest)', async () => {
+        // Push 110 entries labelled 0..109 in insertion order (0 is oldest, 109 is newest).
+        const list = Array.from({ length: 110 }, (_, i) => entry('log', `msg-${i.toString()}`, i));
+        const store = makeFakeStore({ '8': list });
+        const handler = buildReadConsoleMessagesHandler(store.source);
+        const result = await handler({ tabId: 8, limit: 10 }, {});
+        expect(result.messages).toHaveLength(10);
+        // The returned slice must be the last 10 (newest), not the first 10 (oldest).
+        const args = result.messages.map(m => m.args[0]);
+        expect(args).toEqual(
+            Array.from({ length: 10 }, (_, i) => `msg-${(100 + i).toString()}`)
+        );
+    });
+
     it('clears the buffer when clear=true', async () => {
         const store = makeFakeStore({ '4': [entry('log', 'x')] });
         const handler = buildReadConsoleMessagesHandler(store.source);

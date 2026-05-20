@@ -427,7 +427,7 @@ Two layers of Swift-side gates:
    xctest target itself. Omitting `-destination` lets `xcodebuild`
    pick the host Mac, which is what the CI invocation expects.
 
-   174 test methods across 12 suites covering bridges,
+   ~271 test methods across 17 suites covering bridges,
    framing, schema validation, dispatcher routing, IPC FIFO ordering,
    MCP-server JSON-RPC, wire-protocol clarity, and first-launch JSON merge
    / bookmark handling. See `app/Tests/README.md` for the breakdown.
@@ -445,17 +445,21 @@ a permission that macOS gates separately:
 
 | Bridge | Permission | What it does |
 | --- | --- | --- |
-| `CGEventBridge` | **Accessibility** (`AXIsProcessTrusted`) | Synthesizes **keyboard** events (`type`, `key`) for the `computer` tool via `CGEvent.postToPid(safariPid)` — delivers `isTrusted: true` OS-level events without bringing Safari to the foreground. Mouse methods (`leftClick`, `rightClick`, `doubleClick`, `tripleClick`, `mouseDrag`) are retained as a test seam and for the planned trusted-CGEvent-when-focused fast path (project task #126), but are NOT on the v1 production mouse path — all mouse actions in v1 use content-script synthetic DOM events (`isTrusted: false`). |
+| `CGEventBridge` | **Accessibility** (`AXIsProcessTrusted`) | Synthesizes OS-level input events for the `computer` tool. **Keyboard** (`type`, `key`): `CGEvent.postToPid(safariPid)` — delivers to Safari regardless of which app is frontmost, `isTrusted: true`. **Mouse** (`leftClick`, `rightClick`, `doubleClick`, `tripleClick`, `mouseMove`, `scroll`): `event.post(tap: .cghidEventTap)` — delivers to the key window via the HID event stream; only called when the ToolDispatcher key-window predicate passes (Safari frontmost + URL match). When the predicate misses, mouse actions fall back to content-script synthetic DOM events (`isTrusted: false`). Mouse drag (`mouseDrag`) is wired in the bridge but `left_click_drag` still uses the JS path. |
 | `SafariUIQueries` | **Accessibility** (`AXIsProcessTrusted`, read-only for PID lookup only) | Looks up Safari's running PID via `NSWorkspace`. This is the only AX operation performed — a sandboxed app cannot use cross-app AX to read another process's window geometry (`AXUIElementCopyAttributeValue` silently fails at the sandbox-IPC layer regardless of TCC grants; confirmed by Apple DTS threads 794253 and 805556). All viewport→screen coordinate translation is owned by the JS content-script world via the `_resolveOnly` dispatch hop. |
 | `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Two roles: (1) `setSafariWindowFront(matchingTabURL:)` — iterates Safari's `windows` list via AppleScript, finds the window whose `URL of current tab` matches the URL returned by the JS `_resolveOnly` hop, then runs `set index of w to 1` to move that window to the front of Safari's internal window stack WITHOUT activating Safari at the macOS app level (`activate` would foreground Safari; `set index` does not — empirically confirmed). URL matching is used instead of AppleScript window ids because Web Extension `chrome.windows` ids and Safari AppleScript window ids are different numbers with no mapping between them. Called by the `computer` dispatcher for `type` / `key` actions to route keystrokes to the correct Safari window. (2) `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
 | `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and the NSAppleScript probe pattern (see `docs/ENTITLEMENTS.md`); deep-links into the relevant System Settings panes. |
 
 The .app's Permissions pane (`UI/PermissionsView.swift`) drives both
 prompts so users don't hit a `permission_denied` error inside a tool
-call before they've granted access. **Accessibility is hard-required**
-for the `computer` tool — there is no fallback path. See
-`docs/ENTITLEMENTS.md §8` for the full rationale and sandbox-vs-AX
-constraint.
+call before they've granted access. **Keyboard actions (`type`, `key`)
+hard-require Accessibility** — denial returns `permission_denied`
+(`requires: "accessibility_grant"`). **Mouse actions use a dual-path
+model**: Accessibility is required for the trusted CGEvent fast-path;
+without the grant, mouse actions silently degrade to JS synthetic DOM
+events (`isTrusted: false`) — they still work, just without the HID
+trust level. See `docs/ENTITLEMENTS.md §8` for the full rationale and
+sandbox-vs-AX constraint.
 
 ## Layout
 

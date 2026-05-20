@@ -62,6 +62,20 @@ describe('read_network_requests', () => {
         expect(small.requests).toHaveLength(3);
     });
 
+    it('returns the NEWEST N requests when limit is applied (not the oldest)', async () => {
+        // Push 110 entries with URLs 0..109 in insertion order (0 is oldest, 109 is newest).
+        const list = Array.from({ length: 110 }, (_, i) => req(`https://x.com/${i.toString()}`));
+        const store = makeStore({ '5': list });
+        const handler = buildReadNetworkRequestsHandler(store.source);
+        const result = await handler({ tabId: 5, limit: 10 }, {});
+        expect(result.requests).toHaveLength(10);
+        // The returned slice must be the last 10 (newest), not the first 10 (oldest).
+        const urls = result.requests.map(r => r.url);
+        expect(urls).toEqual(
+            Array.from({ length: 10 }, (_, i) => `https://x.com/${(100 + i).toString()}`)
+        );
+    });
+
     it('clears the buffer when clear=true', async () => {
         const store = makeStore({ '3': [req('https://x.com/')] });
         const handler = buildReadNetworkRequestsHandler(store.source);

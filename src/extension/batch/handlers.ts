@@ -24,6 +24,17 @@ import { InvalidParamsError, SafariConnectorError } from '../../errors';
 import { isObject } from '../../utils';
 
 /**
+ * Injectable wait-for-navigation function. The batch handler calls this after
+ * every `navigate` step so subsequent steps see the loaded page.
+ *
+ * The type is intentionally narrow — it accepts only `(tabId, options?)` so
+ * the batch module has no dependency on `ext-tabs` types beyond what it needs.
+ * The composition root (`ext-bg/dispatch.ts`) passes the real
+ * {@link waitForTabComplete} from `ext-tabs`.
+ */
+export type NavWaitFn = (tabId: number, options?: { timeoutMs?: number }) => Promise<{ ok: boolean, reason?: string }>;
+
+/**
  * Adapter the composition root passes in. Returns the handler for a tool name
  * (or `undefined` if unknown). Decoupled from `ext-bg`'s `ToolRegistry` shape
  * so this module stays at a low level in the dependency graph.
@@ -43,9 +54,15 @@ interface BatchParams {
 }
 
 interface BatchOk {
-    ok:     true
-    name:   string
-    result: unknown
+    ok:             true
+    name:           string
+    result:         unknown
+    /**
+     * Present and `false` on a `navigate` step when the post-navigation
+     * load wait timed out or the tab was removed before completion. Absent
+     * (i.e. implicitly `true`) on all other steps and on successful waits.
+     */
+    waitedForLoad?: false
 }
 
 interface BatchErr {
@@ -102,6 +119,23 @@ function parseParams(raw: unknown): BatchParams {
     return { actions: parsed };
 }
 
+/**
+ * After a successful `navigate` step, wait for the tab to finish loading.
+ * Returns `false` when the wait did not complete (timeout or tab gone), which
+ * the caller uses to annotate the step result with `waitedForLoad: false`.
+ */
+async function maybeWaitForLoad(action: BatchAction, navWait: NavWaitFn): Promise<boolean> {
+    if(!isObject(action.input)) {
+        return true; // defensive: no input object, skip the wait
+    }
+    const { tabId } = action.input;
+    if(typeof tabId !== 'number') {
+        return true; // tabId absent or malformed, skip the wait
+    }
+    const waitResult = await navWait(tabId);
+    return waitResult.ok;
+}
+
 function shapeError(name: string, err: unknown): BatchErr {
     if(err instanceof SafariConnectorError) {
         return {
@@ -124,7 +158,7 @@ function shapeError(name: string, err: unknown): BatchErr {
     };
 }
 
-export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: unknown, ctx: { mcpUuid: string }) => Promise<BatchResult> {
+export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: NavWaitFn): (params: unknown, ctx: { mcpUuid: string }) => Promise<BatchResult> {
     return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
@@ -141,7 +175,19 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: u
             try {
                 // eslint-disable-next-line no-await-in-loop -- intentional: actions execute sequentially per the schema description; parallelizing would violate the documented contract.
                 const result = await handler(action.input, ctx);
-                results.push({ ok: true, name: action.name, result });
+                const entry: BatchOk = { ok: true, name: action.name, result };
+
+                // After a navigate step, wait for the tab to finish loading so
+                // subsequent batch steps see the new page's DOM.
+                if(action.name === 'navigate' && navWait !== undefined) {
+                    // eslint-disable-next-line no-await-in-loop -- sequential by design; must await before next step.
+                    const loaded = await maybeWaitForLoad(action, navWait);
+                    if(!loaded) {
+                        entry.waitedForLoad = false;
+                    }
+                }
+
+                results.push(entry);
             } catch (err) {
                 results.push(shapeError(action.name, err));
                 break;

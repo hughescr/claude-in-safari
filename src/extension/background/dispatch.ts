@@ -83,7 +83,8 @@ import {
     buildTabsCreateHandler,
     type NavigateBrowserApi,
     type ResizeBrowserApi,
-    type TabsBrowserApi
+    type TabsBrowserApi,
+    waitForTabComplete
 } from '../tabs';
 
 /**
@@ -184,8 +185,10 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
     const composed: Record<ToolName, ToolHandler> = { ...stubs, ...overlay };
     // browser_batch wires last; closing over `composed` so it dispatches into
     // the final overlay (the production handlers, not the default stubs).
+    // Pass `waitForTabComplete` so the batch handler can pause after a navigate
+    // step until the new page finishes loading.
     const lookup: BatchHandlerLookup = name => composed[name as ToolName];
-    composed.browser_batch = buildBrowserBatchHandler(lookup);
+    composed.browser_batch = buildBrowserBatchHandler(lookup, waitForTabComplete);
     return composed;
 }
 

@@ -361,9 +361,9 @@ function buildContractRegistry(): { registry: ToolRegistry } {
 
     const overlay: Partial<Record<ToolName, ToolHandler>> = {
         navigate:              buildNavigateHandler(browser),
-        tabs_create:       buildTabsCreateHandler(browser),
-        tabs_close:        buildTabsCloseHandler(browser),
-        tabs_context:      buildTabsContextHandler(browser),
+        tabs_create:           buildTabsCreateHandler(browser),
+        tabs_close:            buildTabsCloseHandler(browser),
+        tabs_context:          buildTabsContextHandler(browser),
         read_page:             buildReadPageHandler({ browser, refMap }),
         get_page_text:         buildGetPageTextHandler({ browser, refMap }),
         find:                  buildFindHandler({ browser, refMap }),

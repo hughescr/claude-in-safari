@@ -241,6 +241,117 @@ describe('findInjected — data-claude-ref discipline', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Text-length cap and script/style skip regression tests
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('findInjected — text cap and tag filtering', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('caps match text to ≤102 code points even with emoji near the 100-code-point boundary and produces no lone surrogates', () => {
+        // Build a string of exactly 98 ASCII chars + 2 emoji (each emoji is a
+        // surrogate pair: 2 UTF-16 code units but 1 code point). The total is
+        // 100 code points but 102 UTF-16 code units — a naive `.slice(0, 100)`
+        // on the UTF-16 representation would split the second emoji's pair.
+        const emoji = '😀'; // U+1F600 — requires a surrogate pair in UTF-16
+        const base = 'a'.repeat(98);
+        const textWith100CodePoints = `${base}${emoji}${emoji}`; // 98 + 1 + 1 = 100 code points
+        // Add more text beyond the 100-code-point boundary (padding forces truncation).
+        const longText = `${textWith100CodePoints}${'b'.repeat(10)}`;
+
+        // The element must match the query so it lands in the results.
+        const needle = 'aaa'; // the base starts with 'a's
+        const el = new FakeElement('div', { textContent: longText });
+        const doc = makeDoc([el]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, idPrefix: 'find_emoji', limit: 20 });
+
+        expect(result.matches.length).toBeGreaterThan(0);
+        for(const m of result.matches) {
+            // Must be at most 101 code points (100 content + 1 ellipsis).
+            expect([...m.text].length).toBeLessThanOrEqual(101);
+            // Must end with ellipsis because truncation occurred.
+            expect(m.text.endsWith('…')).toBe(true);
+            // Verify no lone surrogates: encoding to UTF-8 via TextEncoder
+            // would throw/replace lone surrogates; instead check via regex.
+            // A lone high surrogate is \uD800–\uDBFF not followed by \uDC00–\uDFFF.
+            // A lone low surrogate is \uDC00–\uDFFF not preceded by \uD800–\uDBFF.
+            expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(m.text)).toBe(false);
+            expect(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(m.text)).toBe(false);
+        }
+    });
+
+    it('caps match text to ≤102 chars even when the container textContent is ≥1000 chars', () => {
+        // Build a <form> whose textContent is well over 1000 chars with the
+        // needle near the start, so it scores and lands in the result.
+        const needle = 'searchbox';
+        const padding = 'x'.repeat(1000);
+        const longText = `${needle} ${padding}`;
+        const form = new FakeElement('form', { textContent: longText });
+        const doc = makeDoc([form]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, idPrefix: 'find_cap_test', limit: 20 });
+
+        expect(result.matches.length).toBeGreaterThan(0);
+        for(const m of result.matches) {
+            // 100 content chars + the single '…' character = 101; allow 102 for safety.
+            expect([...m.text].length).toBeLessThanOrEqual(102);
+        }
+    });
+
+    it('does not return matches from <script> elements', () => {
+        const needle = 'searchbox';
+        // A <script> tag whose textContent contains the needle — must be skipped.
+        const script = new FakeElement('script', { textContent: 'var searchbox = true;' });
+        // A regular element that also contains the needle — must still match.
+        const button = new FakeElement('button', { textContent: needle });
+        const doc = makeDoc([script, button]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, idPrefix: 'find_script_test', limit: 20 });
+
+        // The button must appear; the script must not.
+        expect(result.matches.some(m => m.tagName === 'button')).toBe(true);
+        expect(result.matches.some(m => m.tagName === 'script')).toBe(false);
+    });
+
+    it('does not return matches from <style> elements', () => {
+        const needle = 'searchbox';
+        const style = new FakeElement('style', { textContent: '.searchbox { color: red; }' });
+        const input = new FakeElement('input', { attrs: { placeholder: needle }, textContent: '' });
+        const doc = makeDoc([style, input]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, idPrefix: 'find_style_test', limit: 20 });
+
+        expect(result.matches.some(m => m.tagName === 'input')).toBe(true);
+        expect(result.matches.some(m => m.tagName === 'style')).toBe(false);
+    });
+
+    it('does not return matches from <noscript> or <template> elements', () => {
+        const needle = 'searchbox';
+        const noscript = new FakeElement('noscript', { textContent: 'searchbox fallback' });
+        const template = new FakeElement('template', { textContent: 'searchbox template' });
+        const doc = makeDoc([noscript, template]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, idPrefix: 'find_noscript_test', limit: 20 });
+
+        expect(result.matches).toHaveLength(0);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Page-world self-containment regression tests
 //
 // `executeScript({ world: 'MAIN' })` serializes the function via `.toString()`

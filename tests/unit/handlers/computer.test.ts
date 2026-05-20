@@ -387,10 +387,10 @@ describe('computer', () => {
                 });
                 const handler = buildComputerHandler({ browser, refMap });
                 const result = await handler({
-                    action:        'left_click',
-                    tabId:         1,
-                    ref:           entry.refId,
-                    _resolveOnly:  true,
+                    action:       'left_click',
+                    tabId:        1,
+                    ref:          entry.refId,
+                    _resolveOnly: true,
                 }, TEST_CTX);
                 expect(result.clicked).toBe(true);
                 expect(result.coordinate).toEqual([42, 99]);
@@ -534,10 +534,10 @@ describe('computer', () => {
                 });
                 const handler = buildComputerHandler({ browser, refMap });
                 await expect(handler({
-                    action:        'left_click',
-                    tabId:         1,
-                    ref:           entry.refId,
-                    _resolveOnly:  true,
+                    action:       'left_click',
+                    tabId:        1,
+                    ref:          entry.refId,
+                    _resolveOnly: true,
                 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
             });
 
@@ -546,10 +546,10 @@ describe('computer', () => {
                 const browser = makeBrowser();
                 const handler = buildComputerHandler({ browser, refMap });
                 await expect(handler({
-                    action:        'left_click',
-                    tabId:         1,
-                    ref:           'ref_404',
-                    _resolveOnly:  true,
+                    action:       'left_click',
+                    tabId:        1,
+                    ref:          'ref_404',
+                    _resolveOnly: true,
                 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
                 // No script call should have happened — we fail at
                 // ref-map resolution before injection.

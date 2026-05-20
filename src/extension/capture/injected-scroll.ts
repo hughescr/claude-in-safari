@@ -309,9 +309,9 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
 
 export interface InjectedClickArgs {
     /** Click variant. Maps to a specific MouseEvent type / detail count. */
-    kind: 'left' | 'right' | 'double' | 'triple'
+    kind:       'left' | 'right' | 'double' | 'triple'
     /** CSS selector resolved from a ref-map entry (set by the BG worker). */
-    selector: string
+    selector:   string
     /** Optional modifier keys in "key+key" format, e.g. "cmd+shift". */
     modifiers?: string
 }
@@ -600,9 +600,9 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
 // --- Coordinate-based click (hit-testing via elementFromPoint) ---
 
 export interface InjectedCoordinateClickArgs {
-    kind: 'left' | 'right' | 'double' | 'triple'
-    x: number
-    y: number
+    kind:       'left' | 'right' | 'double' | 'triple'
+    x:          number
+    y:          number
     modifiers?: string
 }
 
@@ -834,10 +834,10 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
 // --- Drag ---
 
 export interface InjectedDragArgs {
-    startX: number
-    startY: number
-    endX: number
-    endY: number
+    startX:     number
+    startY:     number
+    endX:       number
+    endY:       number
     modifiers?: string
 }
 

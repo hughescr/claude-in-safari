@@ -70,14 +70,14 @@ describe('BufferStore', () => {
         expect(store.sizes(1)).toEqual({ console: 0, network: 1 });
     });
 
-    it('drainConsole with limit truncates the result', () => {
+    it('drainConsole with limit truncates the result to the NEWEST entries', () => {
         const store = new BufferStore();
         for(const i of [0, 1, 2, 3]) {
             store.push(2, consolePayload(`m-${i}`));
         }
         const drained = store.drainConsole(2, { limit: 2 });
         expect(drained).toHaveLength(2);
-        expect(drained.map(e => e.args[0])).toEqual(['m-0', 'm-1']);
+        expect(drained.map(e => e.args[0])).toEqual(['m-2', 'm-3']);
     });
 
     // ─── partial-drain + clear: data-loss footgun (review pass #11) ───
@@ -90,17 +90,18 @@ describe('BufferStore', () => {
     // Currently unreachable in production code (callers pass `limit` and
     // `clear` separately) but the API is now sound either way.
 
-    it('drainConsole({ limit, clear }) with partial drain preserves the un-returned tail', () => {
+    it('drainConsole({ limit, clear }) with partial drain returns the NEWEST and preserves the un-returned head', () => {
         const store = new BufferStore();
         for(const i of [0, 1, 2, 3, 4]) {
             store.push(3, consolePayload(`m-${i}`));
         }
         const drained = store.drainConsole(3, { limit: 2, clear: true });
-        expect(drained.map(e => e.args[0])).toEqual(['m-0', 'm-1']);
-        // The remaining 3 entries must still be in the buffer.
+        // newest 2 are returned
+        expect(drained.map(e => e.args[0])).toEqual(['m-3', 'm-4']);
+        // The remaining 3 older entries must still be in the buffer.
         expect(store.sizes(3).console).toBe(3);
         const remaining = store.drainConsole(3);
-        expect(remaining.map(e => e.args[0])).toEqual(['m-2', 'm-3', 'm-4']);
+        expect(remaining.map(e => e.args[0])).toEqual(['m-0', 'm-1', 'm-2']);
     });
 
     it('drainConsole({ limit, clear }) with limit >= buf.length clears the whole buffer', () => {
@@ -113,17 +114,39 @@ describe('BufferStore', () => {
         expect(store.sizes(4).console).toBe(0);
     });
 
-    it('drainNetwork({ limit, clear }) preserves un-returned network entries on partial drain', () => {
+    // ─── splice(-0) footgun guard (review pass #15 fix #3) ───────────────
+    //
+    // `buf.splice(-0)` collapses to `buf.splice(0)` in JavaScript because
+    // -0 === 0. If `out.length === 0` (e.g. a future caller passes `limit:0`)
+    // the partial-drain path would wipe the entire buffer. The fix adds an
+    // early-return guard before the splice so an empty result never mutates
+    // the underlying buffer.
+
+    it('drainConsole({ limit: 0, clear: true }) returns empty without clearing the buffer', () => {
+        const store = new BufferStore();
+        for(const i of [0, 1, 2]) {
+            store.push(6, consolePayload(`m-${i}`));
+        }
+        // Passing limit: 0 produces an empty result. Without the guard,
+        // `buf.splice(-0)` == `buf.splice(0)` would wipe all 3 entries.
+        const drained = store.drainConsole(6, { limit: 0, clear: true });
+        expect(drained).toHaveLength(0);
+        // Buffer must be untouched.
+        expect(store.sizes(6).console).toBe(3);
+    });
+
+    it('drainNetwork({ limit, clear }) returns the NEWEST and preserves un-returned older entries on partial drain', () => {
         const store = new BufferStore();
         for(const i of [0, 1, 2, 3]) {
             store.push(5, networkPayload(`https://x/${i.toString()}`));
         }
         const drained = store.drainNetwork(5, { limit: 1, clear: true });
         expect(drained).toHaveLength(1);
-        expect(drained[0]?.url).toBe('https://x/0');
+        // newest 1 is returned
+        expect(drained[0]?.url).toBe('https://x/3');
         expect(store.sizes(5).network).toBe(3);
         const remaining = store.drainNetwork(5);
-        expect(remaining.map(e => e.url)).toEqual(['https://x/1', 'https://x/2', 'https://x/3']);
+        expect(remaining.map(e => e.url)).toEqual(['https://x/0', 'https://x/1', 'https://x/2']);
     });
 
     it('dropTab removes both buffers for the tab', () => {

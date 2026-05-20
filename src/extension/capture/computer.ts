@@ -8,34 +8,44 @@
  * |-------------------|-------------|-----|
  * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab` |
  * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s — **not alarm-safe, see note below** |
- * | `scroll`          | implemented (JS, primary) | synthetic WheelEvent + `scrollBy` |
- * | `scroll_to`       | implemented (JS, primary) | ref-map → `scrollIntoView` |
- * | `hover`           | implemented (JS, primary) | full pointer/mouse enter+move sequence |
+ * | `scroll`          | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic WheelEvent + `scrollBy` fallback |
+ * | `scroll_to`       | implemented (JS, primary) | ref-map → `scrollIntoView` (JS-only, no fast-path) |
+ * | `hover`           | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic pointer/mouse enter+move fallback |
  * | `type`            | implemented (Swift `InputEventBridge`, primary) — JS `execCommand` impl below is a fallback |
  * | `key`             | implemented (Swift `InputEventBridge`, primary) — JS throws `NotSupportedError` if reached |
- * | `left_click` and friends | implemented (JS, primary) | synthetic DOM PointerEvent/MouseEvent sequence |
+ * | `left_click` and friends | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic DOM PointerEvent/MouseEvent fallback |
  * | `left_click_drag` | implemented (JS, primary) | synthetic pointer/mouse down→move→up sequence |
  * | `zoom`            | NotSupported | OffscreenCanvas + cropping deferred to a future phase |
  * | `save_to_disk` flag | NotSupported on this layer | will return data URL only; persistence needs the host app |
  *
  * ## Routing
  *
- * Mouse interactions (click/drag/scroll/hover) are delivered entirely as
- * synthetic DOM events injected into the target tab's page world. These
- * events have `isTrusted: false` — sites that gate on `event.isTrusted`
- * (anti-bot protections, native-menu triggers) may not respond to them.
+ * Mouse interactions (`left_click`, `right_click`, `double_click`,
+ * `triple_click`, `hover`, `scroll`) use a dual-path strategy coordinated
+ * by the Swift `ToolDispatcher`:
  *
- * Keyboard (`type`, `key`) continues to route through the native Swift
+ *   - **Fast-path (trusted)**: when Safari is the key window AND the front
+ *     window's current tab URL matches the target tab, the Swift dispatcher
+ *     issues a `_resolveOnly` hop into this handler to translate viewport
+ *     coordinates to screen coordinates, then delivers the event as a
+ *     trusted CGEvent via the HID event tap (`isTrusted: true`). The MCP
+ *     response carries `method: "native"`.
+ *   - **Fallback (synthetic)**: any predicate miss silently falls through to
+ *     synthetic DOM events injected into the target tab's page world
+ *     (`isTrusted: false`). Sites that gate on `event.isTrusted` (anti-bot
+ *     protections, native-menu triggers) may not respond on this path.
+ *
+ * `left_click_drag` and `scroll_to` are JS-only (no fast-path).
+ *
+ * Keyboard (`type`, `key`) always routes through the native Swift
  * `InputEventBridge` (CGEvent.postToPid), which delivers real OS-level
  * HID events with `isTrusted: true`. The Swift dispatcher makes a
  * `_resolveOnly: true` hop back into this handler for type/key solely
  * to look up the target tab's URL so Safari's window stack can be
- * reordered to route keystrokes to the correct window — no coordinate
- * translation needed.
+ * reordered to route keystrokes to the correct window.
  *
- * Because mouse events now live entirely in JS, the `_resolveOnly` path
- * is no longer used for click/drag/scroll/hover. It is preserved for
- * type/key.
+ * The `_resolveOnly` path is therefore used both for the mouse fast-path
+ * (coordinate/screen translation) and for keyboard routing (URL lookup).
  *
  * The remaining `NotSupportedError`s carry a `requires` tag identifying
  * the missing capability (e.g. `native_bridge` for actions that need the
@@ -742,11 +752,19 @@ const CLICK_KIND_BY_ACTION: Readonly<Record<ClickAction, InjectedClickArgs['kind
  * `triple_click`. Accepts either a `coordinate` (viewport CSS px) or a `ref`
  * from a prior `read_page` / `find` call.
  *
- * Both paths dispatch a faithful synthetic DOM PointerEvent/MouseEvent
- * sequence into the page world. Events have `isTrusted: false` — sites that
- * gate on that flag (anti-bot, native-menu triggers) may not respond. For
- * all other sites (React, Vue, standard DOM listeners) the sequence is
- * indistinguishable from a real click at the browser-DOM level.
+ * This function is the JS **fallback** path. The Swift `ToolDispatcher` may
+ * intercept these actions before they reach here and deliver them as trusted
+ * CGEvents via the HID event tap when the key-window predicate is satisfied
+ * (see the "Routing" section at the top of this file). When the fast-path
+ * fires, Swift does NOT call this handler for the synthetic event sequence —
+ * only the `_resolveOnly` hop runs in JS.
+ *
+ * On the fallback path, both coordinate- and ref-based variants dispatch a
+ * faithful synthetic DOM PointerEvent/MouseEvent sequence into the page world.
+ * Events have `isTrusted: false` — sites that gate on that flag (anti-bot,
+ * native-menu triggers) may not respond. For all other sites (React, Vue,
+ * standard DOM listeners) the sequence is indistinguishable from a real click
+ * at the browser-DOM level.
  *
  * Coordinate path: injects {@link coordinateClickInjected} which does
  * hit-testing via `elementFromPoint` and dispatches on the resolved element.
@@ -766,8 +784,8 @@ async function doClick(
     if(params.coordinate !== undefined) {
         const args: InjectedCoordinateClickArgs = {
             kind,
-            x: params.coordinate[0],
-            y: params.coordinate[1],
+            x:         params.coordinate[0],
+            y:         params.coordinate[1],
             modifiers: params.modifiers,
         };
         let frames: ExecuteScriptFrameResult<InjectedCoordinateClickResult>[];
@@ -814,7 +832,7 @@ async function doClick(
     }
     const args: InjectedClickArgs = {
         kind,
-        selector: entry.selector,
+        selector:  entry.selector,
         modifiers: params.modifiers,
     };
     let frames: ExecuteScriptFrameResult<InjectedClickResult>[];

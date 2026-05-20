@@ -377,21 +377,25 @@ com.rungie.claude-in-safari.Extension  (Extension.appex)
 
 ## 8. Accessibility (CGEvent) and the sandbox-vs-AX constraint
 
-The CGEvent path (`computer` tool's **keyboard** operations: `type`, `key`)
-is gated by **Accessibility**, not Apple-Events. There is no entitlement for
-Accessibility access; it is granted by the user via System Settings → Privacy
-& Security → Accessibility and queried at runtime via `AXIsProcessTrusted()`.
+The CGEvent path (`computer` tool) is gated by **Accessibility**, not
+Apple-Events. There is no entitlement for Accessibility access; it is granted
+by the user via System Settings → Privacy & Security → Accessibility and
+queried at runtime via `AXIsProcessTrusted()`.
 
-**Accessibility is required for keyboard (`type`, `key`) but NOT for mouse
-actions.** Mouse actions (`left_click`, `right_click`, `double_click`,
-`triple_click`, `left_click_drag`, `scroll`, `hover`) are now dispatched as
-synthetic DOM events (`isTrusted: false`) by the JS content-script handler,
-bypassing CGEvent entirely. This is a deliberate design choice: `CGEvent.postToPid`
-cannot deliver mouse clicks to background Safari windows because WebKit's
-`acceptsFirstMouse` swallows them as click-to-activate events.
+**Keyboard actions (`type`, `key`) always require Accessibility.** Without the
+grant, `requireAccessibility()` throws `BridgeError.accessibilityDenied`, which
+surfaces as a `permission_denied` response with `data.requires: "accessibility_grant"`.
 
-Without the Accessibility grant, keyboard operations surface a `permission_denied`
-response with `data.requires: "accessibility_grant"`.
+**Mouse actions have a dual-path model.** When the key-window predicate passes
+(Safari is frontmost AND the front window's current-tab URL matches the target),
+the trusted CGEvent fast-path is taken and Accessibility IS required — the
+dispatcher checks `PermissionsHelper.isAccessibilityGranted()` as gate 2 of the
+predicate. If the grant is missing the fast-path silently falls back to JS
+synthetic DOM events; no `accessibility_grant` error is emitted on the mouse
+path. When the predicate misses for any other reason (Safari backgrounded, URL
+mismatch, etc.) the JS fallback is taken unconditionally. See the
+"Mouse: key-window fast-path + JS synthetic DOM events fallback" subsection
+below for the full gate sequence and residual risks.
 
 ### Why `CGEvent.postToPid` instead of the foreground HID tap
 

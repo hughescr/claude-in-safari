@@ -17766,6 +17766,7 @@
       "LABEL",
       "SUMMARY"
     ]);
+    const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
     const doc2 = globalThis.document;
     const needle = args.query.toLowerCase().trim();
     if (needle === "") {
@@ -17816,15 +17817,9 @@
           bestText = c;
         }
       }
-      let displayText;
-      if (bestText !== "") {
-        displayText = bestText;
-      } else if (text.length > 100) {
-        displayText = `${text.slice(0, 100)}…`;
-      } else {
-        displayText = text;
-      }
-      return { score: best, text: displayText };
+      const displayText = bestText === "" ? text : bestText;
+      const codePoints = [...displayText];
+      return { score: best, text: codePoints.length > 100 ? `${codePoints.slice(0, 100).join("")}…` : displayText };
     }
     const all = doc2.body.querySelectorAll("*");
     const counterRef = { value: 0 };
@@ -17850,6 +17845,9 @@
     }
     const candidates = [];
     for (const el of all) {
+      if (skipTags.has(el.tagName)) {
+        continue;
+      }
       const result = scoreElement(el);
       if (result.score === 0) {
         continue;
@@ -18877,11 +18875,14 @@
     if (buf === undefined || buf.length === 0) {
       return [];
     }
+    if (options.limit === 0) {
+      return [];
+    }
     const limit = options.limit !== undefined && options.limit > 0 ? options.limit : undefined;
-    const out = limit === undefined ? [...buf] : buf.slice(0, limit);
+    const out = limit === undefined ? [...buf] : buf.slice(-limit);
     if (options.clear === true) {
       if (limit !== undefined && limit < buf.length) {
-        buf.splice(0, out.length);
+        buf.splice(-out.length);
       } else {
         map2.delete(tabId);
       }
@@ -18966,6 +18967,17 @@
     }
     return { actions: parsed };
   }
+  async function maybeWaitForLoad(action, navWait) {
+    if (!isObject(action.input)) {
+      return true;
+    }
+    const { tabId } = action.input;
+    if (typeof tabId !== "number") {
+      return true;
+    }
+    const waitResult = await navWait(tabId);
+    return waitResult.ok;
+  }
   function shapeError(name, err) {
     if (err instanceof SafariConnectorError) {
       return {
@@ -18987,7 +18999,7 @@
       error: { code: "internal_error", message: String(err) }
     };
   }
-  function buildBrowserBatchHandler(lookup) {
+  function buildBrowserBatchHandler(lookup, navWait) {
     return async (rawParams, ctx) => {
       const { actions } = parseParams3(rawParams);
       const results = [];
@@ -19003,7 +19015,14 @@
         }
         try {
           const result = await handler(action.input, ctx);
-          results.push({ ok: true, name: action.name, result });
+          const entry = { ok: true, name: action.name, result };
+          if (action.name === "navigate" && navWait !== undefined) {
+            const loaded = await maybeWaitForLoad(action, navWait);
+            if (!loaded) {
+              entry.waitedForLoad = false;
+            }
+          }
+          results.push(entry);
         } catch (err) {
           results.push(shapeError(action.name, err));
           break;
@@ -19074,7 +19093,7 @@
         filtered = filtered.filter((e) => re.test(e.args.map(String).join(" ")));
       }
       if (filtered.length > parsed.limit) {
-        filtered = filtered.slice(0, parsed.limit);
+        filtered = filtered.slice(-parsed.limit);
       }
       if (parsed.clear) {
         source.drainConsole(parsed.tabId, { clear: true });
@@ -19119,7 +19138,7 @@
         filtered = filtered.filter((e) => e.url.includes(needle));
       }
       if (filtered.length > parsed.limit) {
-        filtered = filtered.slice(0, parsed.limit);
+        filtered = filtered.slice(-parsed.limit);
       }
       if (parsed.clear) {
         source.drainNetwork(parsed.tabId, { clear: true });
@@ -19732,6 +19751,54 @@
       };
     };
   }
+  // src/extension/tabs/wait-for-complete.ts
+  function waitForTabComplete(tabId, options, api2) {
+    const chromeGlobal = globalThis.chrome;
+    const resolved = api2 ?? chromeGlobal;
+    const timeoutMs = options?.timeoutMs ?? 1e4;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      function cleanup() {
+        resolved.tabs.onUpdated.removeListener(onUpdated);
+        resolved.tabs.onRemoved.removeListener(onRemoved);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      }
+      function settle(result) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(result);
+      }
+      function onUpdated(updatedTabId, changeInfo) {
+        if (updatedTabId === tabId && changeInfo.status === "complete") {
+          settle({ ok: true });
+        }
+      }
+      function onRemoved(removedTabId) {
+        if (removedTabId === tabId) {
+          settle({ ok: false, reason: "tab_gone" });
+        }
+      }
+      resolved.tabs.onUpdated.addListener(onUpdated);
+      resolved.tabs.onRemoved.addListener(onRemoved);
+      timer = setTimeout(() => {
+        settle({ ok: false, reason: "timeout" });
+      }, timeoutMs);
+      resolved.tabs.get(tabId).then((tab) => {
+        if (tab.status === "complete") {
+          settle({ ok: true });
+        }
+      }, () => {
+        settle({ ok: false, reason: "tab_gone" });
+      });
+    });
+  }
   // src/extension/background/dispatch.ts
   function buildDefaultRegistry() {
     const entries = TOOL_NAMES.map((name) => [
@@ -19766,7 +19833,7 @@
     };
     const composed = { ...stubs, ...overlay };
     const lookup = (name) => composed[name];
-    composed.browser_batch = buildBrowserBatchHandler(lookup);
+    composed.browser_batch = buildBrowserBatchHandler(lookup, waitForTabComplete);
     return composed;
   }
   async function dispatch(env, send, options = {}) {

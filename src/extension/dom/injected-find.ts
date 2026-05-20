@@ -70,6 +70,7 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
         'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION',
         'LABEL', 'SUMMARY',
     ]);
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
     const doc = globalThis.document;
     const needle = args.query.toLowerCase().trim();
     if(needle === '') {
@@ -123,15 +124,13 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
                 bestText = c;
             }
         }
-        let displayText: string;
-        if(bestText !== '') {
-            displayText = bestText;
-        } else if(text.length > 100) {
-            displayText = `${text.slice(0, 100)}…`;
-        } else {
-            displayText = text;
-        }
-        return { score: best, text: displayText };
+        const displayText = bestText === '' ? text : bestText;
+        // Use code-point-aware slicing (spread → slice → join) so that a
+        // surrogate pair straddling position 100 is never split into a lone
+        // surrogate. The spread iterator yields Unicode scalar values, not
+        // UTF-16 code units, so emoji and supplementary CJK are handled safely.
+        const codePoints = [...displayText];
+        return { score: best, text: codePoints.length > 100 ? `${codePoints.slice(0, 100).join('')}…` : displayText };
     }
 
     const all = doc.body.querySelectorAll('*');
@@ -186,6 +185,9 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     const candidates: ScoredCandidate[] = [];
 
     for(const el of all) {
+        if(skipTags.has(el.tagName)) {
+            continue;
+        }
         const result = scoreElement(el);
         if(result.score === 0) {
             continue;
