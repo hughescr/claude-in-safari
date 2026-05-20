@@ -4,22 +4,46 @@
  * the injected body — these run the function directly against a small fake
  * DOM so the accessible-name / IDREFS-list parsing is observable.
  *
- * Pin point: `aria-labelledby` is a *space-separated list of IDREFS*. The
- * older implementation treated the whole string as a single id and silently
- * dropped multi-label cases. The fix splits on whitespace and concatenates
- * each referenced element's text content with a space.
+ * Pin points:
+ *   1. `aria-labelledby` is a *space-separated list of IDREFS*. The older
+ *      implementation treated the whole string as a single id and silently
+ *      dropped multi-label cases. The fix splits on whitespace and concatenates
+ *      each referenced element's text content with a space.
+ *   2. DOM mutation policy: `readPageInjected` must never call `setAttribute`
+ *      or write `dataset.*` on any walked element. Element identity is tracked
+ *      by the page-world WeakMap registry.
+ *   3. `rootRefKey` resolves through the WeakMap registry; detached/GC'd
+ *      elements return `error: 'element-not-found'`.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { readPageInjected } from '@/extension/dom/injected-read-page';
 
+/**
+ * Registry key used by the page-world WeakMap registry.
+ * Must match the `REGISTRY_KEY` constant inside `findInjected` / `readPageInjected`.
+ */
+const REGISTRY_KEY = '__csc_ref_registry__v1';
+
 class FakeElement {
     public readonly tagName: string;
 
-    public dataset: { claudeRef?: string } = {};
+    /** Tracks every setAttribute call made on this element. */
+    public readonly setAttributeCalls: [string, string][] = [];
 
+    /** Children — must be set up by the test; mirrored to sibling/parent links by linkChildren(). */
     public children: FakeElement[] = [];
 
     public id: string;
+
+    /** DOM navigation properties wired by linkChildren(). */
+    public parentElement: FakeElement | null = null;
+
+    /**
+     * Whether this element is currently attached to the document. Tests can
+     * set this to false to simulate a detached element (as if el.remove() was
+     * called and the WeakRef survived GC long enough for the test to observe).
+     */
+    public isConnected = true;
 
     private readonly attrs: Map<string, string>;
 
@@ -36,9 +60,6 @@ class FakeElement {
     }
 
     public getAttribute(name: string): string | null {
-        if(name === 'data-claude-ref' && this.dataset.claudeRef !== undefined) {
-            return this.dataset.claudeRef;
-        }
         return this.attrs.get(name) ?? null;
     }
 
@@ -47,10 +68,8 @@ class FakeElement {
     }
 
     public setAttribute(name: string, value: string): void {
+        this.setAttributeCalls.push([name, value]);
         this.attrs.set(name, value);
-        if(name === 'data-claude-ref') {
-            this.dataset.claudeRef = value;
-        }
     }
 
     public get textContent(): string {
@@ -88,31 +107,16 @@ function makeDoc(body: FakeElement, url = 'https://example.com/', title = 'Test'
         URL: url,
         title,
         querySelector(selector: string): FakeElement | null {
-            // Support both `#id` and `[data-claude-ref="..."]` selectors.
+            // Support `#id` selectors (for aria-labelledby IDREFS resolution).
+            // The WeakMap registry approach no longer uses querySelector for
+            // ref resolution — rootRefKey is looked up directly in the registry.
             if(selector.startsWith('#')) {
                 const id = selector.slice(1);
                 return findById(body, id);
             }
-            const m = /^\[data-claude-ref="([^"]+)"\]$/.exec(selector);
-            if(m === null) {
-                return null;
-            }
-            return walk(body, e => e.dataset.claudeRef === m[1]);
+            return null;
         },
     };
-}
-
-function walk(root: FakeElement, predicate: (el: FakeElement) => boolean): FakeElement | null {
-    if(predicate(root)) {
-        return root;
-    }
-    for(const child of root.children) {
-        const found = walk(child, predicate);
-        if(found !== null) {
-            return found;
-        }
-    }
-    return null;
 }
 
 function installDocument(doc: FakeDocument): () => void {
@@ -129,6 +133,8 @@ function installDocument(doc: FakeDocument): () => void {
     const prevSelect = root.HTMLSelectElement;
     const hadCss = Object.hasOwn(root, 'CSS');
     const prevCss = root.CSS;
+    const hadRegistry = Object.hasOwn(root, REGISTRY_KEY);
+    const prevRegistry = root[REGISTRY_KEY];
     root.document = doc;
     root.HTMLElement = FakeElement;
     // Form-element constructors used by `el instanceof HTMLInputElement` etc.
@@ -138,17 +144,14 @@ function installDocument(doc: FakeDocument): () => void {
     root.HTMLInputElement = NeverMatch;
     root.HTMLTextAreaElement = NeverMatch;
     root.HTMLSelectElement = NeverMatch;
-    // CSS.escape is used by the IDREF resolution. Provide a minimal fallback
-    // so the injected function can call CSS.escape on the id.
+    // CSS.escape is used by the IDREF resolution. Provide a minimal fallback.
     root.CSS = {
         escape(value: string): string {
-            // Match what the WHATWG spec describes for unreserved chars.
-            // For test ids we only use simple word characters, so a passthrough
-            // is sufficient; we still install something so the call doesn't
-            // throw.
             return value.replaceAll(/[^\w-]/g, c => `\\${c}`);
         },
     };
+    // Always reset the registry between tests to ensure isolation.
+    delete root[REGISTRY_KEY];
     return () => {
         if(had) {
             root.document = prev;
@@ -180,7 +183,44 @@ function installDocument(doc: FakeDocument): () => void {
         } else {
             delete root.CSS;
         }
+        if(hadRegistry) {
+            root[REGISTRY_KEY] = prevRegistry;
+        } else {
+            delete root[REGISTRY_KEY];
+        }
     };
+}
+
+/**
+ * Manually seed an element into the page-world WeakMap registry, simulating
+ * what `findInjected` or a prior `readPageInjected` call would do. Returns
+ * the allocated `inj_<N>` key.
+ *
+ * This helper lets tests exercise `rootRefKey` resolution without needing to
+ * run a full `find` or `read_page` call first.
+ */
+function seedRegistry(el: FakeElement): string {
+    interface Registry {
+        elToId:  WeakMap<object, string>
+        idToRef: Map<string, WeakRef<object>>
+        counter: number
+    }
+    const gThis = globalThis as Record<string, unknown>;
+    gThis[REGISTRY_KEY] ??= {
+        elToId:  new WeakMap(),
+        idToRef: new Map(),
+        counter: 0,
+    };
+    const registry = gThis[REGISTRY_KEY] as Registry;
+    const existing = registry.elToId.get(el);
+    if(existing !== undefined) {
+        return existing;
+    }
+    const id = `inj_${registry.counter.toString()}`;
+    registry.counter += 1;
+    registry.elToId.set(el, id);
+    registry.idToRef.set(id, new WeakRef(el));
+    return id;
 }
 
 describe('readPageInjected — aria-labelledby IDREFS', () => {
@@ -205,11 +245,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
         restore = installDocument(doc);
 
         const result = readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-            idPrefix:     'inj_test',
+            depth:      2,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
         });
         const root = result.root;
         // Find the target (the one with aria-labelledby) in the tree.
@@ -231,11 +270,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
         restore = installDocument(doc);
 
         const result = readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-            idPrefix:     'inj_test',
+            depth:      2,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
         });
         const root = result.root;
         const targetNode = root?.children.find(c => c.tagName === 'div');
@@ -255,11 +293,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
         restore = installDocument(doc);
 
         const result = readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-            idPrefix:     'inj_test',
+            depth:      2,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
         });
         const root = result.root;
         const targetNode = root?.children.find(c2 => c2.tagName === 'div');
@@ -278,15 +315,164 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
         restore = installDocument(doc);
 
         const result = readPageInjected({
-            depth:        2,
-            filter:       'all',
-            maxChars:     10_000,
-            rootSelector: undefined,
-            idPrefix:     'inj_test',
+            depth:      2,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
         });
         const root = result.root;
         const targetNode = root?.children.find(c => c.tagName === 'div');
         // No IDREFS resolve, so we fall through to the title attribute.
         expect(targetNode?.name).toBe('fallback-title');
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DOM mutation discipline
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — DOM mutation discipline', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('never calls setAttribute on any walked element', () => {
+        const child1 = new FakeElement('button', { textContent: 'click' });
+        const child2 = new FakeElement('a', { textContent: 'link' });
+        const body = new FakeElement('body');
+        body.children = [child1, child2];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined });
+
+        expect(child1.setAttributeCalls).toHaveLength(0);
+        expect(child2.setAttributeCalls).toHaveLength(0);
+    });
+
+    it('returns registry keys shaped `inj_<N>` in the node tree', () => {
+        const child = new FakeElement('button', { textContent: 'click' });
+        const body = new FakeElement('body');
+        body.children = [child];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined });
+
+        const childNode = result.root?.children[0];
+        expect(childNode?.refId).toMatch(/^inj_\d+$/);
+        expect(childNode?.selector).toMatch(/^inj_\d+$/);
+        // Must NOT look like a CSS selector.
+        expect(childNode?.refId.startsWith('[data-claude-ref=')).toBe(false);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// rootRefKey resolution via WeakMap registry
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — rootRefKey WeakMap resolution', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('re-roots the walk at the registered element when rootRefKey is provided', () => {
+        const child = new FakeElement('button', { textContent: 'click' });
+        const body = new FakeElement('body');
+        body.children = [child];
+        child.children = [];
+        child.parentElement = body;
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        // Seed the registry with `child` so we have a rootRefKey to pass.
+        const refKey = seedRegistry(child);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: refKey,
+        });
+        // Root of the walk is `child` — it's a button with no children.
+        expect(result.root?.tagName).toBe('button');
+        expect(result.error).toBeUndefined();
+    });
+
+    it('returns element-not-found when rootRefKey maps to an unknown key', () => {
+        const body = new FakeElement('body');
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        // Don't seed the registry — `inj_999` will not resolve.
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: 'inj_999',
+        });
+        expect(result.error).toBe('element-not-found');
+        expect(result.root).toBeNull();
+    });
+
+    it('returns element-not-found when the registered element is detached (isConnected=false)', () => {
+        const child = new FakeElement('button', { textContent: 'gone' });
+        const body = new FakeElement('body');
+        body.children = [child];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const refKey = seedRegistry(child);
+        // Simulate detachment.
+        child.isConnected = false;
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: refKey,
+        });
+        expect(result.error).toBe('element-not-found');
+        expect(result.root).toBeNull();
+    });
+
+    it('does NOT fall back to document.body when the root ref is not found', () => {
+        // This is the critical contract: the handler MUST NOT silently widen
+        // the read scope. If rootRefKey doesn't resolve, surface an explicit
+        // error — never return the whole-page body walk.
+        const child = new FakeElement('div', { textContent: 'page content' });
+        const body = new FakeElement('body');
+        body.children = [child];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: 'inj_missing',
+        });
+        expect(result.error).toBe('element-not-found');
+        // Root MUST be null — not the body.
+        expect(result.root).toBeNull();
     });
 });

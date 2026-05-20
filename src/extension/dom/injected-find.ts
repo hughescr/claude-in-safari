@@ -6,18 +6,37 @@
  *   - prefix match                                                → 50
  *   - substring match                                             → 25
  *
- * Returns up to 20 best-scoring matches. Each match carries a `data-claude-ref`
- * attribute that the caller maps into a stable global `ref_id` via the
- * background ref-map.
+ * Returns up to 20 best-scoring matches. Each match carries a registry key
+ * (`inj_<N>`) allocated by the page-world WeakMap registry, which the caller
+ * maps into a stable global `ref_id` via the background ref-map. The registry
+ * never mutates the DOM — no attributes are stamped on walked elements.
+ *
+ * Registry: `globalThis.__csc_ref_registry__v1` is a lazily-initialised object
+ * shared between all `executeScript({ world: 'MAIN' })` invocations on the same
+ * page. It holds:
+ *   - `elToId: WeakMap<Element, string>` — Element → `inj_<N>` (avoids re-minting)
+ *   - `idToRef: Map<string, WeakRef<Element>>` — `inj_<N>` → element (resolution)
+ *   - `counter: number` — monotone counter for minting new IDs
+ *
+ * Security note: because `executeScript` is invoked with `world: 'MAIN'`, the
+ * registry lives in the page's JS context. A hostile page can read it; however,
+ * it cannot forge a ref by tampering with `querySelector` results (the old
+ * attribute-based approach's vulnerability), because ref resolution now goes
+ * through `WeakRef.deref()` and an `isConnected` check — element identity
+ * rather than selector string matching.
  */
 
 export interface InjectedFindArgs {
-    query:    string
-    idPrefix: string
-    limit:    number
+    query: string
+    limit: number
 }
 
 export interface InjectedFindMatch {
+    /**
+     * Registry key produced by the page-world WeakMap registry (`inj_<N>`).
+     * Used by the handler to store in the background ref-map; never a
+     * `data-claude-ref` attribute selector — the DOM is never mutated.
+     */
     refId:      string
     selector:   string
     tagName:    string
@@ -59,10 +78,6 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
      * (commit 9fb8951) and `javascriptInjected` helpers (commit b1e44e0).
      */
     const PAGE_WORLD_QUERY_CAP = 1024;
-    // Defense-in-depth: bail before any DOM walk if the query is past the
-    // cap. Returning `{ matches: [], total: 0 }` keeps the page DOM
-    // pristine (no `data-claude-ref` stamps) — every other reject-early
-    // path in this function does the same.
     if(args.query.length > PAGE_WORLD_QUERY_CAP) {
         return { matches: [], total: 0 };
     }
@@ -75,6 +90,57 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     const needle = args.query.toLowerCase().trim();
     if(needle === '') {
         return { matches: [], total: 0 };
+    }
+
+    /**
+     * Get or lazily initialise the page-world WeakMap registry.
+     *
+     * The registry key `__csc_ref_registry__v1` is stored on `globalThis`
+     * (the page's `window`). Since all `executeScript({ world: 'MAIN' })`
+     * invocations run in the same JS context, the registry persists between
+     * separate `find` / `read_page` calls and survives until the page
+     * navigates or the extension is reloaded.
+     *
+     * Kept inside the function body so the entire payload is self-contained
+     * under `.toString()` serialization (same discipline as PAGE_WORLD_QUERY_CAP
+     * above).
+     */
+    interface Registry {
+        elToId:  WeakMap<Element, string>
+        idToRef: Map<string, WeakRef<Element>>
+        counter: number
+    }
+    const REGISTRY_KEY = '__csc_ref_registry__v1';
+    const gThis = globalThis as Record<string, unknown>;
+    gThis[REGISTRY_KEY] ??= {
+        elToId:  new WeakMap<Element, string>(),
+        idToRef: new Map<string, WeakRef<Element>>(),
+        counter: 0,
+    };
+    const registry = gThis[REGISTRY_KEY] as Registry;
+
+    /**
+     * Register `el` in the page-world WeakMap registry and return its `inj_<N>`
+     * key. If the element has already been registered (from a previous `find` or
+     * `read_page` call on this page), return the existing key without allocating
+     * a new one. This ensures element identity is preserved: the same key always
+     * resolves to the same element object.
+     *
+     * No DOM mutation — no `setAttribute`, no `dataset` writes, no
+     * `data-claude-ref` attributes. Page-side `MutationObserver`s watching
+     * attribute changes (Heap, Mixpanel auto-track, analytics that
+     * auto-instrument) are never triggered.
+     */
+    function registerElement(el: Element): string {
+        const existing = registry.elToId.get(el);
+        if(existing !== undefined) {
+            return existing;
+        }
+        const id = `inj_${registry.counter.toString()}`;
+        registry.counter += 1;
+        registry.elToId.set(el, id);
+        registry.idToRef.set(id, new WeakRef(el));
+        return id;
     }
 
     function scoreString(haystack: string): number {
@@ -134,27 +200,6 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     }
 
     const all = doc.body.querySelectorAll('*');
-    const counterRef = { value: 0 };
-
-    /**
-     * Stamp `data-claude-ref` on the element and return the resulting CSS
-     * attribute selector. Mutates the page DOM, so callers MUST defer this
-     * until after sort+slice — otherwise pre-slice elements would still
-     * carry the attribute even though they're discarded from the result,
-     * polluting the DOM (and giving observers an inflated signal of how
-     * many elements the connector touched).
-     */
-    function makeSelector(el: Element): string {
-        const refId = `${args.idPrefix}_${counterRef.value.toString()}`;
-        counterRef.value += 1;
-        if(el instanceof HTMLElement) {
-            el.dataset.claudeRef = refId;
-        } else {
-            // eslint-disable-next-line unicorn/prefer-dom-node-dataset -- non-HTMLElements (e.g. SVGElement) lack .dataset on older Safari; setAttribute is the portable fallback
-            el.setAttribute('data-claude-ref', refId);
-        }
-        return `[data-claude-ref="${refId}"]`;
-    }
 
     function collectAttrs(el: Element): Record<string, string> {
         const out: Record<string, string> = {};
@@ -170,9 +215,9 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     /**
      * Scored candidate buffer: holds everything we'd consider returning,
      * but does NOT mutate the DOM. We materialize attributes / text up
-     * front (cheap, read-only), then sort+slice, and ONLY THEN stamp
-     * `data-claude-ref` on the survivors via `makeSelector`. This keeps
-     * the page DOM untouched for the elements we end up discarding.
+     * front (cheap, read-only), then sort+slice, and only then register
+     * survivors in the page-world WeakMap registry. The DOM is never
+     * mutated — no attribute is ever set on any element.
      */
     interface ScoredCandidate {
         el:         Element
@@ -208,13 +253,13 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     candidates.sort((a, b) => b.score - a.score);
     const total = candidates.length;
     const survivors = candidates.slice(0, args.limit);
-    // Stamp `data-claude-ref` only on survivors. Pre-slice candidates are
-    // read-only — we observed them but never wrote anything to their DOM.
+    // Register survivors in the page-world WeakMap registry. Pre-slice
+    // candidates are read-only — the DOM is never mutated at any point.
     const matches: InjectedFindMatch[] = survivors.map((c) => {
-        const selector = makeSelector(c.el);
+        const refId = registerElement(c.el);
         return {
-            refId:      selector,
-            selector,
+            refId,
+            selector:   refId,
             tagName:    c.tagName,
             text:       c.text,
             role:       c.role,

@@ -14,9 +14,10 @@
  * 2. **`tabs.onUpdated`** — drops the per-tab ref-map (but not the capture
  *    buffers — page-level console / network entries remain interesting
  *    through a navigation) when the top frame's URL changes. Same-tab
- *    navigation replaces the DOM, so every `data-claude-ref` marker we
- *    sprayed earlier is gone; resolving an old `ref_id` would silently miss
- *    or, worse, hit a coincidentally-similar element on the new page.
+ *    navigation replaces the DOM and the page-world WeakMap registry, so
+ *    every `inj_<N>` key allocated earlier is gone; resolving an old
+ *    `ref_id` would return `element-not-found` at best or, on same-URL
+ *    navigations, hit a coincidentally-similar element on the new page.
  *
  *    We use `tabs.onUpdated` (covered by the existing `tabs` permission)
  *    so the manifest stays at the minimum permission surface — Apple App

@@ -11,8 +11,8 @@ const TEST_CTX = { mcpUuid: MCP_A };
 describe('find', () => {
     function makeMatchesResult(count: number, total: number = count): unknown {
         const matches = Array.from({ length: count }, (_, i) => ({
-            refId:      `[data-claude-ref="find_${i.toString()}"]`,
-            selector:   `[data-claude-ref="find_${i.toString()}"]`,
+            refId:      `inj_${i.toString()}`,
+            selector:   `inj_${i.toString()}`,
             tagName:    'button',
             text:       `Result ${i.toString()}`,
             role:       'button',
@@ -85,7 +85,7 @@ describe('find', () => {
         const first = result.matches[0];
         expect(first).toBeDefined();
         const resolved = refMap.resolve(5, MCP_A, first?.refId ?? '');
-        expect(resolved?.selector).toBe('[data-claude-ref="find_0"]');
+        expect(resolved?.selector).toBe('inj_0');
     });
 
     it('throws InvalidParamsError for missing query', async () => {
@@ -132,15 +132,14 @@ describe('find', () => {
         await expect(handler({ query: 'x', tabId: 99 }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    // ─── idPrefix: cryptographic randomness (R6 fix) ────────────────────
+    // ─── WeakMap registry: no idPrefix in args ───────────────────────────
     //
-    // See `read-page.test.ts` for the full rationale. Same threat model
-    // applies: a predictable `find_<ms-base36>` prefix lets a hostile page
-    // pre-stamp `data-claude-ref="find_<predicted>_0"` on its own DOM nodes,
-    // aliasing later `ref_<N>` lookups onto attacker-controlled elements.
-    // The fix uses `crypto.randomUUID()` (≥122 bits of entropy).
+    // The old approach sent a crypto-random `idPrefix` to the page world so
+    // the injected function could stamp `data-claude-ref="${prefix}_N"` on
+    // each element. The new WeakMap registry approach stores element identity
+    // in `globalThis.__csc_ref_registry__v1` — no prefix, no DOM mutation.
 
-    it('uses a crypto-random idPrefix shaped `find_<random>` (R6 fix)', async () => {
+    it('does NOT send idPrefix in the injected args (registry approach)', async () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeMatchesResult(0),
@@ -148,24 +147,11 @@ describe('find', () => {
         const handler = buildFindHandler({ browser, refMap });
         await handler({ query: 'q', tabId: 1 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { idPrefix: string };
-        expect(args.idPrefix).toMatch(/^find_[a-f0-9]{16}$/);
-    });
-
-    it('produces a different idPrefix on each call and disjoint from inj_ prefixes (R6 fix)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeMatchesResult(0),
-        });
-        const handler = buildFindHandler({ browser, refMap });
-        const prefixes = new Set<string>();
-        for(let i = 0; i < 50; i++) {
-            await handler({ query: 'q', tabId: 1 }, TEST_CTX);
-            const args = browser.calls.executeScript[i]?.args[0] as { idPrefix: string };
-            prefixes.add(args.idPrefix);
-            // No collision with the `inj_` namespace — different kind tag.
-            expect(args.idPrefix.startsWith('inj_')).toBe(false);
-        }
-        expect(prefixes.size).toBe(50);
+        const args = call?.args[0] as { idPrefix?: unknown, query: string, limit: number };
+        // idPrefix must NOT be present in the args.
+        expect(args.idPrefix).toBeUndefined();
+        // query and limit are still present.
+        expect(args.query).toBe('q');
+        expect(args.limit).toBe(20);
     });
 });

@@ -14,31 +14,40 @@
  * Output shape mirrors the upstream `read_page` accessibility tree:
  *   { tagName, role, name, ref_id, value?, attributes, children: [...] }
  *
- * `ref_id`s are allocated locally as `injected_N`. The handler in
- * `dom/handlers.ts` rewrites these to globally-unique `ref_M` values via the
- * background-side ref-map before returning to the caller.
+ * `ref_id`s are allocated locally as `inj_<N>` via the page-world WeakMap
+ * registry. The handler in `dom/handlers.ts` rewrites these to globally-unique
+ * `ref_M` values via the background-side ref-map before returning to the caller.
+ *
+ * DOM mutation policy: this function MUST NOT stamp any attributes onto
+ * walked elements. Element identity is tracked by the WeakMap registry
+ * (`globalThis.__csc_ref_registry__v1`). Page-side `MutationObserver`s
+ * (analytics, auto-instrumentation) must never fire due to a `read_page` call.
+ *
+ * Registry: `globalThis.__csc_ref_registry__v1` is a lazily-initialised object
+ * shared between all `executeScript({ world: 'MAIN' })` invocations on the same
+ * page (see `injected-find.ts` for the canonical description). Both `find` and
+ * `read_page` share the same registry so refs allocated by `find` are resolvable
+ * by `read_page(ref_id=...)`.
  */
 
 /** Args passed to the injected function. */
 export interface InjectedReadPageArgs {
-    depth:        number
-    filter:       'interactive' | 'all'
-    maxChars:     number
+    depth:    number
+    filter:   'interactive' | 'all'
+    maxChars: number
     /**
-     * Optional resolved CSS selector pointing at the element the walk should
-     * be re-rooted at. The handler in `dom/handlers.ts` resolves the
+     * Optional registry key (`inj_<N>`) pointing at the element the walk
+     * should be re-rooted at. The handler in `dom/handlers.ts` resolves the
      * model-supplied `ref_id` through the per-tab ref-map and forwards the
-     * stored selector here — we never receive the raw `ref_id`. This keeps
+     * stored registry key here — we never receive the raw `ref_id`. This keeps
      * the wire-level `ref_<digits>` namespace decoupled from the page-world
-     * `data-claude-ref` attribute namespace (`inj_<base36>_<N>`); without
-     * this indirection a `[data-claude-ref="ref_42"]` lookup never matches.
+     * registry key namespace (`inj_<N>`); without this indirection a raw
+     * `ref_42` key lookup never matches.
      *
-     * The handler guarantees the selector format (`[data-claude-ref="..."]`)
-     * — the value is one we ourselves stamped, never user-controlled.
+     * The handler guarantees the value is an `inj_<N>` key produced by this
+     * function or by `find`'s counterpart — never user-controlled input.
      */
-    rootSelector: string | undefined
-    /** Per-call seed so re-injection produces different ids if needed. */
-    idPrefix:     string
+    rootRefKey: string | undefined
 }
 
 /** Output node shape produced inside the page. */
@@ -61,9 +70,10 @@ export interface InjectedReadPageResult {
     url:       string
     title:     string
     /**
-     * Set by the page-world when the caller passed a `rootSelector` (i.e. the
+     * Set by the page-world when the caller passed a `rootRefKey` (i.e. the
      * handler resolved a `ref_id`) but the element is no longer attached to
-     * the DOM. The handler maps this to a wire-level `InvalidRefError`.
+     * the DOM (GC'd or detached). The handler maps this to a wire-level
+     * `InvalidRefError`.
      *
      * Critically: when this flag is set, the injected function MUST NOT walk
      * any other root. Falling back to `document.body` would silently widen
@@ -95,26 +105,71 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     ]);
 
     const doc = globalThis.document;
-    // The handler resolves the model-supplied `ref_id` through the per-tab
-    // ref-map and passes us the stored selector. The selector was originally
-    // produced by this very file's `makeSelector` (or by `find`'s
-    // counterpart), so its shape is `[data-claude-ref="..."]` with a known
-    // page-world id. Because we control the selector format end-to-end —
-    // it's never user-controlled — we use it directly without re-escaping.
+
+    /**
+     * Get or lazily initialise the page-world WeakMap registry.
+     *
+     * Shared with `findInjected` via the same `globalThis.__csc_ref_registry__v1`
+     * key. Both functions must use identical registry initialisation so refs
+     * minted by `find` are resolvable by `read_page(ref_id=...)`.
+     *
+     * Kept inside the function body so the entire payload is self-contained
+     * under `.toString()` serialization.
+     */
+    interface Registry {
+        elToId:  WeakMap<Element, string>
+        idToRef: Map<string, WeakRef<Element>>
+        counter: number
+    }
+    const REGISTRY_KEY = '__csc_ref_registry__v1';
+    const gThis = globalThis as Record<string, unknown>;
+    gThis[REGISTRY_KEY] ??= {
+        elToId:  new WeakMap<Element, string>(),
+        idToRef: new Map<string, WeakRef<Element>>(),
+        counter: 0,
+    };
+    const registry = gThis[REGISTRY_KEY] as Registry;
+
+    /**
+     * Register `el` in the page-world WeakMap registry and return its `inj_<N>`
+     * key. If already registered, return the existing key (element identity).
+     * No DOM mutation of any kind.
+     */
+    function registerElement(el: Element): string {
+        const existing = registry.elToId.get(el);
+        if(existing !== undefined) {
+            return existing;
+        }
+        const id = `inj_${registry.counter.toString()}`;
+        registry.counter += 1;
+        registry.elToId.set(el, id);
+        registry.idToRef.set(id, new WeakRef(el));
+        return id;
+    }
+
+    // Resolve the rootRefKey through the page-world registry. The key was
+    // originally produced by this function or `findInjected`'s registerElement,
+    // so its shape is `inj_<N>`. Because we control the key format end-to-end
+    // — it's never user-controlled — we use it directly.
     //
-    // When `rootSelector` is provided but the element is no longer attached
+    // When `rootRefKey` is provided but the element is no longer attached
     // (page rerendered between the originating `read_page`/`find` and this
-    // call), we MUST NOT silently fall back to `document.body`: that would
-    // widen the read from "the resolved subtree" to "the entire page" and
-    // the caller would have no way to tell they got the wrong document slice.
-    // Surface an explicit `error: 'element-not-found'` instead; the handler
-    // maps it to `InvalidRefError`.
+    // call, or GC'd), we MUST NOT silently fall back to `document.body`:
+    // that would widen the read from "the resolved subtree" to "the entire
+    // page" and the caller would have no way to tell they got the wrong
+    // document slice. Surface an explicit `error: 'element-not-found'` instead;
+    // the handler maps it to `InvalidRefError`.
     let seedRoot: Element;
-    if(args.rootSelector === undefined) {
+    if(args.rootRefKey === undefined) {
         seedRoot = doc.body;
     } else {
-        const resolved = doc.querySelector(args.rootSelector);
-        if(resolved === null) {
+        const weakRef = registry.idToRef.get(args.rootRefKey);
+        const resolved = weakRef?.deref() ?? null;
+        if(!resolved?.isConnected) {
+            // Drop the stale entry from the id→ref map so the WeakMap can
+            // release the element and free memory. args.rootRefKey is always
+            // defined here (we're in the else branch of the undefined check).
+            registry.idToRef.delete(args.rootRefKey);
             return {
                 root:      null,
                 truncated: false,
@@ -127,7 +182,6 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         seedRoot = resolved;
     }
 
-    const counterRef = { value: 0 };
     const charsRef = { value: 0 };
     const truncatedRef = { value: false };
 
@@ -203,18 +257,6 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         return false;
     }
 
-    function makeSelector(el: Element): string {
-        const refId = `${args.idPrefix}_${counterRef.value.toString()}`;
-        counterRef.value += 1;
-        if(el instanceof HTMLElement) {
-            el.dataset.claudeRef = refId;
-        } else {
-            // eslint-disable-next-line unicorn/prefer-dom-node-dataset -- non-HTMLElements (e.g. SVGElement) lack .dataset on older Safari; setAttribute is the portable fallback
-            el.setAttribute('data-claude-ref', refId);
-        }
-        return `[data-claude-ref="${refId}"]`;
-    }
-
     function collectAttrs(el: Element): Record<string, string> {
         const out: Record<string, string> = {};
         const interesting = ['id', 'name', 'type', 'href', 'src', 'placeholder', 'value', 'aria-label', 'role', 'alt', 'title'];
@@ -265,13 +307,13 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 return null;
             }
             // Otherwise, surface a thin wrapper so the tree stays connected.
-            const selector = makeSelector(el);
+            const refId = registerElement(el);
             const node: InjectedReadPageNode = {
-                refId:      selector,
+                refId,
                 tagName:    el.tagName.toLowerCase(),
                 role:       getRole(el),
                 name:       '',
-                selector,
+                selector:   refId,
                 attributes: {},
                 children,
             };
@@ -282,13 +324,13 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             return node;
         }
 
-        const selector = makeSelector(el);
+        const refId = registerElement(el);
         const node: InjectedReadPageNode = {
-            refId:      selector,
+            refId,
             tagName:    el.tagName.toLowerCase(),
             role:       getRole(el),
             name:       getName(el),
-            selector,
+            selector:   refId,
             attributes: collectAttrs(el),
             children:   [],
         };

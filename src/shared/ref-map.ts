@@ -21,12 +21,12 @@ import { InvalidRefError } from '../errors';
  *
  * The format is `ref_<digits>` (see `RefMapImpl.allocate`). Every per-tool
  * handler that accepts a model-supplied `ref` / `ref_id` MUST validate against
- * this regex before the value flows anywhere near a CSS selector literal —
- * without it, a payload like `'x"],*[id="'` can break out of the
- * `[data-claude-ref="..."]` attribute selector our injected scripts build and
- * re-root the handler (read_page, click, form_input, …) at any element on the
- * page. The risk is **CSS-selector injection** with the same blast radius as
- * arbitrary `querySelector(<attacker-controlled>)`.
+ * this regex before the value flows anywhere near a WeakMap registry key or
+ * CSS-selector literal — without it, a payload like `'x"],*[id="'` could be
+ * forwarded into a querySelector call or used to forge a registry key lookup,
+ * re-rooting the handler (read_page, click, form_input, …) at any element on
+ * the page. The risk is **injection** with the same blast radius as arbitrary
+ * `querySelector(<attacker-controlled>)`.
  *
  * This is the single source of truth for the format; ext-dom and the per-tool
  * handlers in ext-input / ext-capture / ext-stubs all consume it via
