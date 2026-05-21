@@ -63,21 +63,39 @@ interface McpScopeState {
     entries: Map<string, RefEntry>
     /** Monotonically increasing counter for `ref_N` allocations within this scope. */
     nextSeq: number
+    /**
+     * Generation counter (N-05 / H-BC). Bumped by `bumpGeneration` at the
+     * start of each fresh `read_page` / `find` walker pass. Every new entry
+     * captures the current value at allocation time; resolvers reject refs
+     * whose generation is less than the scope's current generation, even if
+     * the wire id is still present in the map.
+     *
+     * Starts at 0; first walker pass bumps to 1.
+     */
+    generation: number
 }
 
 /**
  * Serializable per-scope snapshot shape (used for storage serialization).
+ * v2.1 adds the `generation` field (N-05 / H-BC). Snapshots written before
+ * the bump (no `generation`) are restored as generation 0; the first
+ * `read_page` / `find` after restore bumps to 1, making any pre-restore
+ * ref ids correctly stale.
  */
 interface ScopedRefEntry {
     refId:       string
     selector:    string
     allocatedAt: number
+    generation:  number
 }
 
 /**
  * Per-MCP scope snapshot for one tab.
+ *
+ * `generation` field added in v2.1 (N-05). Older snapshots without the field
+ * are restored with `generation: 0` (see `hydrate.ts`).
  */
-type SnapshotScopeMap = Record<string /* mcpUuid */, { entries: [string, ScopedRefEntry][], nextSeq: number }>;
+type SnapshotScopeMap = Record<string /* mcpUuid */, { entries: [string, ScopedRefEntry][], nextSeq: number, generation: number }>;
 
 /**
  * Serializable refMap snapshot shape. Used by the storage flusher and hydrator.
@@ -154,9 +172,21 @@ export interface ExtendedRefMap extends RefMap {
      *
      * Callers (the hydrator) must pass the original `allocatedAt` timestamp
      * preserved in the snapshot so FIFO eviction ordering is consistent with
-     * the pre-unload state.
+     * the pre-unload state. `generation` is the per-entry generation captured
+     * at original allocation time; the scope's `currentGeneration` is reseeded
+     * upward (max of all restored entries' generations) so post-restore
+     * `bumpGeneration` calls produce monotonically increasing values.
      */
-    allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number): void
+    allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number, generation: number): void
+
+    /**
+     * Reseed the per-scope generation counter after hydration (N-05).
+     * Called by the hydrator with the per-scope generation captured in the
+     * snapshot so that post-restore `bumpGeneration` continues from where
+     * the pre-unload scope left off. No-op if the value is less than or
+     * equal to the current generation.
+     */
+    seedGeneration(tabId: number, mcpUuid: string, generation: number): void
 
     /**
      * Wire (or replace) the `onMutate` callback after construction. Used by
@@ -236,17 +266,30 @@ class RefMapImpl implements ExtendedRefMap {
                 }
                 byMcp.delete(oldestMcp);
             }
-            scope = { entries: new Map(), nextSeq: 1 };
+            scope = { entries: new Map(), nextSeq: 1, generation: 0 };
             byMcp.set(mcpUuid, scope);
         }
         return scope;
+    }
+
+    public bumpGeneration(tabId: number, mcpUuid: string): number {
+        // Lazily create the scope so handlers can bump pre-allocation. Created
+        // scopes start at generation 0; the bump produces 1 (the first walker
+        // pass's generation).
+        const scope = this.getOrCreateScope(tabId, mcpUuid);
+        scope.generation += 1;
+        // Note: bumpGeneration does NOT call onMutate. The persisted snapshot
+        // tracks per-entry generation; without entries to persist the counter
+        // alone has no effect on hydration. The next allocate()/allocateBatch
+        // call will fire onMutate normally.
+        return scope.generation;
     }
 
     public allocate(tabId: number, mcpUuid: string, selector: string): RefEntry {
         const scope = this.getOrCreateScope(tabId, mcpUuid);
         const refId = `ref_${scope.nextSeq.toString()}`;
         scope.nextSeq += 1;
-        const entry: RefEntry = { refId, selector, allocatedAt: Date.now() };
+        const entry: RefEntry = { refId, selector, allocatedAt: Date.now(), generation: scope.generation };
         scope.entries.set(refId, entry);
         // FIFO eviction within this scope.
         while(scope.entries.size > this.maxPerScope) {
@@ -272,7 +315,7 @@ class RefMapImpl implements ExtendedRefMap {
         for(const selector of selectors) {
             const refId = `ref_${scope.nextSeq.toString()}`;
             scope.nextSeq += 1;
-            const entry: RefEntry = { refId, selector, allocatedAt: now };
+            const entry: RefEntry = { refId, selector, allocatedAt: now, generation: scope.generation };
             scope.entries.set(refId, entry);
             // FIFO eviction within this scope.
             while(scope.entries.size > this.maxPerScope) {
@@ -289,7 +332,7 @@ class RefMapImpl implements ExtendedRefMap {
         return results;
     }
 
-    public allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number): void {
+    public allocateAt(tabId: number, mcpUuid: string, refId: string, selector: string, allocatedAt: number, generation: number): void {
         let byMcp = this.byTab.get(tabId);
         if(byMcp === undefined) {
             byMcp = new Map();
@@ -297,10 +340,10 @@ class RefMapImpl implements ExtendedRefMap {
         }
         let scope = byMcp.get(mcpUuid);
         if(scope === undefined) {
-            scope = { entries: new Map(), nextSeq: 1 };
+            scope = { entries: new Map(), nextSeq: 1, generation: 0 };
             byMcp.set(mcpUuid, scope);
         }
-        const entry: RefEntry = { refId, selector, allocatedAt };
+        const entry: RefEntry = { refId, selector, allocatedAt, generation };
         scope.entries.set(refId, entry);
         // Reseed nextSeq so future allocate() calls don't collide with restored IDs.
         const match = /^ref_(\d+)$/.exec(refId);
@@ -310,9 +353,36 @@ class RefMapImpl implements ExtendedRefMap {
                 scope.nextSeq = n + 1;
             }
         }
+        // Reseed the scope's currentGeneration upward to match the highest
+        // restored per-entry generation. Without this, a subsequent
+        // bumpGeneration could regress backward, causing already-stale refs
+        // from a long-gone walker pass to appear fresh again.
+        if(generation > scope.generation) {
+            scope.generation = generation;
+        }
         // Note: allocateAt does NOT call onMutate — hydration is a bulk restore
         // and the flusher's restoreSnapshot path bypasses onMutate to avoid
         // an immediate re-flush of data just read from storage.
+    }
+
+    public seedGeneration(tabId: number, mcpUuid: string, generation: number): void {
+        // Used by the hydrator to restore the per-scope current generation
+        // (which may exceed the max per-entry generation if a bumpGeneration
+        // happened after eviction of the older-gen entries that triggered it).
+        let byMcp = this.byTab.get(tabId);
+        if(byMcp === undefined) {
+            byMcp = new Map();
+            this.byTab.set(tabId, byMcp);
+        }
+        let scope = byMcp.get(mcpUuid);
+        if(scope === undefined) {
+            scope = { entries: new Map(), nextSeq: 1, generation: 0 };
+            byMcp.set(mcpUuid, scope);
+        }
+        if(generation > scope.generation) {
+            scope.generation = generation;
+        }
+        // No onMutate — same rationale as allocateAt.
     }
 
     public resolve(tabId: number, mcpUuid: string, refId: string): RefEntry | undefined {
@@ -401,9 +471,15 @@ class RefMapImpl implements ExtendedRefMap {
                 byMcpSnap[mcpUuid] = {
                     entries: [...scope.entries].map(([refId, entry]) => [
                         refId,
-                        { refId: entry.refId, selector: entry.selector, allocatedAt: entry.allocatedAt },
+                        {
+                            refId:       entry.refId,
+                            selector:    entry.selector,
+                            allocatedAt: entry.allocatedAt,
+                            generation:  entry.generation,
+                        },
                     ]),
-                    nextSeq: scope.nextSeq,
+                    nextSeq:    scope.nextSeq,
+                    generation: scope.generation,
                 };
             }
             byTab.push([tabId, byMcpSnap]);

@@ -69,6 +69,20 @@ export interface RefEntry {
     selector:    string
     /** Allocation timestamp (Date.now()). Used for eviction and TTL policies. */
     allocatedAt: number
+    /**
+     * Generation counter at allocation time (N-05 / H-BC).
+     *
+     * Each fresh `read_page` / `find` walker pass bumps the scope's generation
+     * before allocating any refs, so all refs from one pass share the same
+     * generation. After a subsequent pass bumps the counter again, refs from
+     * the prior pass become stale even if the DOM element they pointed at
+     * survived a pushState transition (no navigation event fires to wipe the
+     * registry, but the model's mental model of the page is out of date).
+     *
+     * The wire-level `ref_<digits>` string format is unchanged — generation
+     * travels in entry metadata, not in the string. See `REF_ID_PATTERN`.
+     */
+    generation:  number
 }
 
 /**
@@ -82,6 +96,15 @@ export interface RefMap {
     allocateBatch(tabId: number, mcpUuid: string, selectors: string[]): RefEntry[]
     /** Resolve a ref_id to its selector for a given (tab, mcpUuid); returns undefined if unknown. */
     resolve(tabId: number, mcpUuid: string, refId: string): RefEntry | undefined
+    /**
+     * Bump the generation counter for a (tab, mcpUuid) scope (N-05 / H-BC).
+     * Called by handlers at the start of every fresh `read_page` / `find`
+     * walker pass, before any refs are allocated. All refs allocated after
+     * the bump share the new generation; refs allocated prior to the bump
+     * are now stale and the cross-world bridge MUST reject lookups against
+     * them with `ref_stale` even if the underlying DOM element survived.
+     */
+    bumpGeneration(tabId: number, mcpUuid: string): number
     /** Drop all refs for a tab (e.g. on navigation, tabs.onRemoved). */
     clearTab(tabId: number): void
     /** Drop all refs for a specific (tab, mcpUuid) scope (e.g. on new find from same MCP). */

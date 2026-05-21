@@ -198,8 +198,9 @@ describe('read_page', () => {
         resetRefMapForTesting();
         let resolveCalls = 0;
         const countingRefMap = {
-            allocate:      refMap.allocate.bind(refMap),
-            allocateBatch: refMap.allocateBatch.bind(refMap),
+            allocate:       refMap.allocate.bind(refMap),
+            allocateBatch:  refMap.allocateBatch.bind(refMap),
+            bumpGeneration: refMap.bumpGeneration.bind(refMap),
             resolve(tabId: number, mcpUuid: string, refId: string) {
                 resolveCalls++;
                 return refMap.resolve(tabId, mcpUuid, refId);

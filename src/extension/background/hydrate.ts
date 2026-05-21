@@ -50,6 +50,11 @@ import { STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1, type Ba
  * Validate and narrow a raw `RefEntry` deserialized from storage (v2 shape).
  * The field is `allocatedAt` (renamed from `t` in v1).
  * Returns `undefined` for any entry that doesn't match the expected shape.
+ *
+ * `generation` (N-05) is optional in storage for forward/backward compat:
+ *   - Pre-N-05 snapshots have no field → restored as 0; the first `bumpGeneration`
+ *     post-restore bumps to 1, which makes pre-N-05 ref ids correctly stale.
+ *   - Post-N-05 snapshots carry the per-entry generation captured at allocation.
  */
 function parseRefEntry(raw: unknown): RefEntry | undefined {
     if(typeof raw !== 'object' || raw === null) {
@@ -63,13 +68,21 @@ function parseRefEntry(raw: unknown): RefEntry | undefined {
     ) {
         return undefined;
     }
-    return { refId: e.refId, selector: e.selector, allocatedAt: e.allocatedAt };
+    const generation = typeof e.generation === 'number' ? e.generation : 0;
+    return { refId: e.refId, selector: e.selector, allocatedAt: e.allocatedAt, generation };
 }
 
 /** Parsed shape for a single MCP scope's ref entries within a snapshot. */
 interface ParsedScopeState {
-    entries: [string, RefEntry][]
-    nextSeq: number
+    entries:    [string, RefEntry][]
+    nextSeq:    number
+    /**
+     * Per-scope generation counter (N-05). Optional in storage for forward
+     * compat: pre-N-05 snapshots default to 0. The hydrator reseeds the
+     * scope's counter to this value so post-restore `bumpGeneration` continues
+     * monotonically.
+     */
+    generation: number
 }
 
 /**
@@ -82,6 +95,7 @@ function parseScopeState(rawState: unknown): ParsedScopeState | undefined {
     }
     const state = rawState as Record<string, unknown>;
     const nextSeq = typeof state.nextSeq === 'number' ? state.nextSeq : 1;
+    const generation = typeof state.generation === 'number' ? state.generation : 0;
     if(!Array.isArray(state.entries)) {
         return undefined;
     }
@@ -100,7 +114,7 @@ function parseScopeState(rawState: unknown): ParsedScopeState | undefined {
         }
         entries.push([refId, entry]);
     }
-    return { entries, nextSeq };
+    return { entries, nextSeq, generation };
 }
 
 /** Parsed shape returned by `parseRefMapSnapshot`. */
@@ -278,8 +292,12 @@ function hydrateTabScopes(
 ): void {
     for(const [mcpUuid, scopeState] of Object.entries(byMcp)) {
         for(const [refId, entry] of scopeState.entries) {
-            refMap.allocateAt(tabId, mcpUuid, refId, entry.selector, entry.allocatedAt);
+            refMap.allocateAt(tabId, mcpUuid, refId, entry.selector, entry.allocatedAt, entry.generation);
         }
+        // Reseed the per-scope generation. allocateAt advances it up to the
+        // max per-entry generation, but the scope may have bumped past all
+        // remaining entries' generations after eviction — restore that too.
+        refMap.seedGeneration(tabId, mcpUuid, scopeState.generation);
     }
 }
 

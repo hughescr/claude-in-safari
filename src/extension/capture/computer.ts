@@ -1457,10 +1457,15 @@ function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
     // the shape in `findInjected` / `readPageInjected` / `formInputInjected`;
     // all four sites must stay in lockstep on the registry shape. See
     // `dom/ref-resolver.ts` for the canonical doc-comment on this pattern.
+    interface RegistryEntry {
+        weakRef:    WeakRef<Element>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<Element, string>
-        idToRef: Map<string, WeakRef<Element>>
-        counter: number
+        elToId:     WeakMap<Element, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        generation: number
     }
     const REGISTRY_KEY = '__csc_ref_registry__v1';
     const gThis = globalThis as Record<string, unknown>;
@@ -1468,13 +1473,19 @@ function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
     if(registry === undefined) {
         return { found: false, reason: 'ref-stale', screenX, screenY };
     }
-    const weakRef = registry.idToRef.get(args.refKey);
-    const el = weakRef?.deref() ?? null;
-    if(el?.isConnected !== true) {
-        if(weakRef !== undefined) {
+    const entry = registry.idToRef.get(args.refKey);
+    const el = entry?.weakRef.deref() ?? null;
+    if(entry === undefined || el?.isConnected !== true) {
+        if(entry !== undefined) {
             registry.idToRef.delete(args.refKey);
         }
         return { found: false, reason: 'ref-stale', screenX, screenY };
+    }
+    // Generation check (N-05 / H-BC): element still attached but superseded
+    // by a newer `read_page` / `find` walker pass (pushState survival case).
+    // `'stale_generation'` distinguishes from physically-detached `'ref-stale'`.
+    if(entry.generation < registry.generation) {
+        return { found: false, reason: 'stale_generation', screenX, screenY };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();

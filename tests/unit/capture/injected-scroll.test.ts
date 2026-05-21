@@ -198,14 +198,23 @@ class FakeDocument {
      * helpers' lookups succeed.
      */
     installRegistry(root: Record<string, unknown>): void {
-        const idToRef = new Map<string, { deref: () => unknown }>();
+        // Post-N-05 registry shape: idToRef maps to `{weakRef, generation}`
+        // entries and the registry carries a `generation` counter. All
+        // seeded entries are stamped at generation 0, matching the registry's
+        // generation 0, so the generation staleness check is a pass-through
+        // unless a test deliberately mutates the counters.
+        const idToRef = new Map<string, { weakRef: { deref: () => unknown }, generation: number }>();
         for(const el of this.elements) {
-            idToRef.set(el.refKey, { deref: () => (el.isConnected ? el : null) });
+            idToRef.set(el.refKey, {
+                weakRef:    { deref: () => (el.isConnected ? el : null) },
+                generation: 0,
+            });
         }
         root.__csc_ref_registry__v1 = {
-            elToId:  new WeakMap(),
+            elToId:     new WeakMap(),
             idToRef,
-            counter: idToRef.size,
+            counter:    idToRef.size,
+            generation: 0,
         };
     }
 }

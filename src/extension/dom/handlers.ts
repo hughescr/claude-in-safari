@@ -422,6 +422,16 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
             maxChars: parsed.maxChars ?? DEFAULT_MAX_CHARS,
             rootRefKey,
         };
+        // N-05 / H-BC: bump the background-side generation counter for this
+        // (tab, mcp) scope so every ref allocated by this `read_page` pass
+        // (via `rewriteTree` → `refMap.allocate`) captures a generation
+        // strictly greater than the prior pass's. This mirrors the
+        // ISOLATED-world registry's own generation bump inside
+        // `readPageInjected`; option (b) from the plan — the background
+        // maintains its own per-scope counter rather than round-tripping
+        // the ISOLATED generation back, because one walker pass deterministically
+        // equals one generation on both sides.
+        deps.refMap.bumpGeneration(parsed.tabId, ctx.mcpUuid);
         let frames: ExecuteScriptFrameResult<InjectedReadPageResult>[];
         try {
             frames = await callExecuteScript(deps, parsed.tabId, readPageInjected, [args]);
@@ -577,6 +587,15 @@ export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: {
         // Clear the previous scope for this (tab, mcp) pair before allocating
         // new refs, so the counter resets to 1 and stale refs are purged.
         deps.refMap.clearScope(tabId, ctx.mcpUuid);
+        // N-05 / H-BC: bump the generation for this scope before allocating.
+        // `clearScope` above dropped the scope entirely, so the background
+        // counter starts fresh at generation 1. The ISOLATED-world registry
+        // is NOT wiped by `clearScope` (it survives until navigation), so its
+        // generation keeps climbing independently — that asymmetry is fine,
+        // each side compares only against its own generation. The bump on the
+        // background side keeps `RefEntry.generation` populated for any
+        // future server-side staleness logic.
+        deps.refMap.bumpGeneration(tabId, ctx.mcpUuid);
         // Allocate all refs in a single batch call so onMutate fires exactly
         // once for the entire find result, rather than once per match.
         const selectors = result.matches.map(m => m.selector);

@@ -55,12 +55,29 @@ export interface ProbeRefArgs {
 /** Result of {@link probeRefInjected}. */
 export interface ProbeRefResult {
     /**
-     * `true` if the registry has a live `Element` for `refKey` and the
-     * element is currently connected to the document (`isConnected`),
-     * `false` otherwise. A `false` result means the ref is stale —
-     * background callers map it to `RefStaleError`.
+     * `true` if the registry has a live `Element` for `refKey`, the element
+     * is currently connected to the document (`isConnected`), AND the
+     * entry's generation matches the current registry generation. `false`
+     * otherwise. A `false` result means the ref is stale — background
+     * callers map it to `RefStaleError`.
      */
     found: boolean
+    /**
+     * When `found` is false, identifies WHY the lookup failed (N-05 / H-BC):
+     *   - `'disconnected'` — element is no longer attached to the document
+     *     (or WeakRef GC'd). This is the original Cluster 1 staleness mode.
+     *   - `'stale_generation'` — the entry exists and the element is still
+     *     attached, but it was registered by a prior walker pass. The page
+     *     survived a pushState transition without firing a navigation event,
+     *     so the registry wasn't wiped. The ref must be re-issued by a fresh
+     *     `read_page` / `find` to be valid again.
+     *
+     * Omitted when `found` is true. Travels through the wire envelope as
+     * `data.reason` on `ref_stale` errors so callers can distinguish the
+     * two failure modes; the top-level error `code` remains `ref_stale` for
+     * backwards compatibility.
+     */
+    reason?: 'disconnected' | 'stale_generation'
     /**
      * Element role (the `role` attribute if present, else `tagName.toLowerCase()`).
      * Used by Swift's HID fast-path to log/diagnose what was being clicked.
@@ -86,25 +103,37 @@ export interface ProbeRefResult {
  * scrolls the element into view, and returns its rect + role.
  *
  * Self-contained for `executeScript({ func })` serialisation: no imports,
- * no captured closures, and the registry-init block is inlined. The block
- * MUST stay in lockstep with the matching blocks in `injected-find.ts` and
- * `injected-read-page.ts` — if a future change alters the registry shape,
- * update ALL THREE sites together.
+ * no captured closures, and the registry-init block is inlined. The
+ * `{elToId, idToRef, counter, generation}` registry shape — and the
+ * `RegistryEntry` (`{weakRef, generation}`) entry shape — MUST stay in
+ * lockstep with the matching inline blocks in `injected-find.ts`,
+ * `injected-read-page.ts`, `input/injected-form-input.ts`,
+ * `capture/injected-scroll.ts` (three sites), and `capture/computer.ts`.
+ * If a future change alters the registry shape, update ALL of those sites
+ * together.
  *
- * Returns `{found:false}` for any of these cases (the handler maps them
- * uniformly to `RefStaleError`):
- *   - registry has never been initialised on this page (no prior `find`
- *     / `read_page` call), so the lookup is `undefined`
- *   - the WeakRef has been GC'd (element was removed from the DOM and
- *     no other reference held it)
- *   - the element is still in the WeakRef but `isConnected === false`
- *     (detached subtree)
+ * Returns `{found:false, reason}` for any of these cases (the handler maps
+ * them uniformly to `RefStaleError`, surfacing `reason` as error data):
+ *   - `'disconnected'` — registry has never been initialised on this page
+ *     (no prior `find` / `read_page`), the WeakRef has been GC'd, or the
+ *     element is detached (`isConnected === false`).
+ *   - `'stale_generation'` (N-05 / H-BC) — the entry exists and the element
+ *     is still attached, but a newer walker pass has bumped the registry
+ *     generation past the entry's captured value. The page survived a
+ *     pushState transition without a navigation event, so the registry was
+ *     never wiped; the old ref still resolves to a live node but represents
+ *     a stale view of the page.
  */
 export function probeRefInjected(args: ProbeRefArgs): ProbeRefResult {
+    interface RegistryEntry {
+        weakRef:    WeakRef<Element>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<Element, string>
-        idToRef: Map<string, WeakRef<Element>>
-        counter: number
+        elToId:     WeakMap<Element, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        generation: number
     }
     const REGISTRY_KEY = '__csc_ref_registry__v1';
     const gThis = globalThis as Record<string, unknown>;
@@ -115,18 +144,30 @@ export function probeRefInjected(args: ProbeRefArgs): ProbeRefResult {
     // with a precise reason.
     const registry = gThis[REGISTRY_KEY] as Registry | undefined;
     if(registry === undefined) {
-        return { found: false };
+        return { found: false, reason: 'disconnected' };
     }
-    const weakRef = registry.idToRef.get(args.refKey);
-    const el = weakRef?.deref() ?? null;
-    if(el?.isConnected !== true) {
+    const entry = registry.idToRef.get(args.refKey);
+    const el = entry?.weakRef.deref() ?? null;
+    if(entry === undefined || el?.isConnected !== true) {
         // Drop the stale entry so the WeakMap can release the element and
         // free memory. (Re-allocations always overwrite, so dropping here
         // is safe even for legitimate races.)
-        if(weakRef !== undefined) {
+        if(entry !== undefined) {
             registry.idToRef.delete(args.refKey);
         }
-        return { found: false };
+        return { found: false, reason: 'disconnected' };
+    }
+    // Generation check (N-05 / H-BC): the element is still attached, but a
+    // later `read_page` / `find` walker pass has bumped the registry's
+    // generation past this entry's captured value. The page survived a
+    // pushState transition without a navigation event, so the registry was
+    // never wiped and the old `inj_<N>` key still resolves to a live node —
+    // but it belongs to a stale view of the page. Treat it as stale so the
+    // model re-issues `read_page` / `find` rather than acting on an outdated
+    // ref. We do NOT prune the entry: a concurrent walker pass may be about
+    // to re-register the same element and refresh its generation.
+    if(entry.generation < registry.generation) {
+        return { found: false, reason: 'stale_generation' };
     }
     // Bring the element on-screen so the rect Swift uses for HID
     // targeting reflects a visible click point, not a clipped one
