@@ -1,6 +1,6 @@
 /**
  * Background-side page-world bundle bootstrap via
- * `chrome.scripting.executeScript({world: 'MAIN'})`.
+ * `chrome.scripting.executeScript({world: 'MAIN', func})`.
  *
  * ## Why this exists
  *
@@ -15,12 +15,32 @@
  *
  * `chrome.scripting.executeScript` runs with extension authority — page CSP
  * does not apply. We listen for `tabs.onUpdated` with
- * `changeInfo.status === 'complete'` and request injection of the page-world
- * bundle into the MAIN world. The empirical finding from the
- * `probe/executescript-bootstrap` worktree: `'complete'` (not `'loading'`)
- * is the trigger that consistently lands in the post-commit document on
- * Safari 26 — a `'loading'`-fire injection sometimes hits the old document
- * which then gets replaced.
+ * `changeInfo.status === 'complete'` and request injection into the MAIN
+ * world. The empirical finding from the `probe/executescript-bootstrap`
+ * worktree: `'complete'` (not `'loading'`) is the trigger that consistently
+ * lands in the post-commit document on Safari 26 — a `'loading'`-fire
+ * injection sometimes hits the old document which then gets replaced.
+ *
+ * ## `func:` form, not `files:`
+ *
+ * `chrome.scripting.executeScript({files: [...]})` triggers a `<script src>`
+ * load from `safari-web-extension://...`, which Safari treats as a normal
+ * page-CSP-bound script fetch on strict sites — the very failure mode this
+ * module exists to bypass. Live-probe verification on GitHub
+ * (`script-src github.githubassets.com`) confirmed: `files:` is blocked,
+ * `func:` is not.
+ *
+ * `func:` runs with extension authority: the runtime serialises the function
+ * via `.toString()`, ships the source string to the renderer, and re-parses +
+ * executes it in the target world. No file fetch, no `<script src>`, no
+ * `web_accessible_resource` lookup against the page's CSP. The injected
+ * function must be self-contained (no closure captures), which is satisfied
+ * because the page-world bundle is a closure-free IIFE.
+ *
+ * The function passed in is produced by the build pipeline (see
+ * `tools/build-extension.ts` and `./_generated/page-world-fn.ts`): the
+ * bundled `page-world.js` IIFE source is pasted verbatim inside
+ * `installPageWorldShim`'s body, so its `.toString()` includes everything.
  *
  * ## AUGMENT, not REPLACE
  *
@@ -50,16 +70,16 @@
 /**
  * Narrow slice of `chrome.scripting.executeScript` used by this module.
  *
- * We use the `files` form (not `func`) because the page-world bundle exists
- * on disk as an IIFE (built by `tools/build-extension.ts`) and is declared
- * as a `web_accessible_resource`. `files` mode lets the runtime resolve
- * the bundle by its in-package path; we don't have to inline its source
- * or wrestle with `toString()` serialization of a closure-free function.
+ * We use the `func:` form (not `files:`) because the `files:` form triggers
+ * a page-CSP-bound `<script src>` load on Safari (blocked by strict sites).
+ * The `func:` form serialises the function with `.toString()` and re-parses
+ * it inside the target world with extension authority — page CSP does not
+ * apply.
  */
 export interface InjectScriptingApi {
     executeScript(details: {
         target: { tabId: number, allFrames?: boolean }
-        files:  readonly string[]
+        func:   () => void
         world:  'MAIN' | 'ISOLATED'
     }): Promise<unknown>
 }
@@ -101,20 +121,27 @@ interface InjectDeps {
      * Browser API surface. The caller (`background/index.ts`) is responsible
      * for resolving `browser ?? chrome` and asserting the shape.
      */
-    browser:     InjectBrowserApi
+    browser: InjectBrowserApi
     /**
-     * Path to the page-world bundle inside the extension package. Defaults
-     * to `'page-world.js'`, which matches `manifest.web_accessible_resources`.
-     * Overridable for tests.
+     * Self-contained function whose `.toString()` body contains the entire
+     * page-world bundle IIFE. Built by `tools/build-extension.ts` from
+     * `page-world.js` and exported from
+     * `./_generated/page-world-fn.ts`. Passed in as a dep so tests can
+     * substitute a fake without importing the build-time-generated module.
+     *
+     * MUST NOT capture any free variables — the runtime serialises only the
+     * function source, not its lexical environment. The page-world bundle is
+     * IIFE-shaped (`(() => { ... })();`) and self-contained, so wrapping it in
+     * a no-arg function preserves correctness.
      */
-    bundlePath?: string
+    func: () => void
     /**
      * Optional error reporter. Defaults to no-op. Production wiring leaves
      * this undefined — the legacy `<script>`-tag path may still succeed on
      * the affected tab, and bg-page noise is worse than a missed report.
      * Tests inject a spy.
      */
-    onError?:    (failure: InjectFailure) => void
+    onError?: (failure: InjectFailure) => void
 }
 
 /**
@@ -140,18 +167,19 @@ function isHttpUrl(url: string | undefined): boolean {
  * Wire the executeScript-based page-world bootstrap.
  *
  * On every `tabs.onUpdated` with `status === 'complete'` and an `http:` /
- * `https:` URL, request `executeScript({world: 'MAIN', files: [bundlePath]})`
- * against the tab. Failures are caught and dispatched to `onError`;
- * rejections do NOT propagate (the legacy `<script>`-tag path in
- * `shims/index.ts` may still have succeeded, and a rejection trace on
- * every navigation would drown out useful bg-page logs).
+ * `https:` URL, request
+ * `executeScript({world: 'MAIN', func: <installPageWorldShim>})` against
+ * the tab. Failures are caught and dispatched to `onError`; rejections do
+ * NOT propagate (the legacy `<script>`-tag path in `shims/index.ts` may
+ * still have succeeded, and a rejection trace on every navigation would
+ * drown out useful bg-page logs).
  *
  * Idempotency: the page-world bundle's `Symbol.for(...)` install markers
  * (`shims/console.ts`, `shims/network.ts`) make repeat injection a no-op.
  * The bundle being IIFE means re-execution doesn't pollute globals either.
  */
 export function wirePageWorldInjection(deps: InjectDeps): void {
-    const { browser, bundlePath = 'page-world.js', onError } = deps;
+    const { browser, func, onError } = deps;
 
     browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
         // Trigger on `'complete'` only. Empirical finding from the probe:
@@ -173,7 +201,7 @@ export function wirePageWorldInjection(deps: InjectDeps): void {
 
         browser.scripting.executeScript({
             target: { tabId },
-            files:  [bundlePath],
+            func,
             world:  'MAIN',
         }).catch((error: unknown) => {
             // Expected failure modes:

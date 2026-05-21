@@ -9,10 +9,14 @@ import {
  * Recorder for `chrome.scripting.executeScript` calls. Each call records its
  * arguments, and the test can dictate whether the resolved promise resolves
  * (default) or rejects per index via the `pending` resolver list.
+ *
+ * The `func:` form (live-probe-verified to bypass page CSP on GitHub) is now
+ * what production uses, so the recorder captures the function reference
+ * rather than a `files:` array.
  */
 interface ExecuteScriptCall {
     target: { tabId: number, allFrames?: boolean }
-    files:  readonly string[]
+    func:   () => void
     world:  'MAIN' | 'ISOLATED'
 }
 
@@ -36,7 +40,7 @@ function makeFakeBrowser(): FakeBrowser {
     const api: InjectBrowserApi = {
         scripting: {
             executeScript(details): Promise<unknown> {
-                calls.push({ target: details.target, files: details.files, world: details.world });
+                calls.push({ target: details.target, func: details.func, world: details.world });
                 return new Promise<unknown>((resolve, reject) => {
                     pending.push({
                         resolve: () => { resolve(undefined); },
@@ -64,6 +68,18 @@ function makeFakeBrowser(): FakeBrowser {
     };
 }
 
+/**
+ * Fake `installPageWorldShim` for tests. Production passes the
+ * build-time-generated function whose body contains the entire
+ * `page-world.js` IIFE; tests don't care about the body — only that the
+ * exact reference is forwarded to `executeScript`.
+ */
+function makeFakeShimFn(): () => void {
+    return function installPageWorldShim(): void {
+        // No-op test fake.
+    };
+}
+
 /** Wait two microtasks so caught `.catch` handlers run. */
 async function flushMicrotasks(): Promise<void> {
     await Promise.resolve();
@@ -73,21 +89,35 @@ async function flushMicrotasks(): Promise<void> {
 describe('wirePageWorldInjection', () => {
     it('triggers executeScript on tabs.onUpdated status=complete for an http URL', () => {
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        const shimFn = makeFakeShimFn();
+        wirePageWorldInjection({ browser: browser.api, func: shimFn });
 
         browser.emit(7, { status: 'complete', url: 'https://github.com/anthropics/anthropic-sdk-python' });
 
         expect(browser.calls).toHaveLength(1);
         expect(browser.calls[0]).toEqual({
             target: { tabId: 7 },
-            files:  ['page-world.js'],
+            func:   shimFn,
             world:  'MAIN',
         });
     });
 
+    it('forwards the exact `func` reference passed in deps (no wrapping)', () => {
+        // The runtime serialises `func` via `.toString()`. Wrapping it in a
+        // bound function would change the serialised source and break the
+        // page-world IIFE. This test pins the no-wrap contract.
+        const browser = makeFakeBrowser();
+        const shimFn = makeFakeShimFn();
+        wirePageWorldInjection({ browser: browser.api, func: shimFn });
+
+        browser.emit(7, { status: 'complete', url: 'https://example.com' });
+
+        expect(browser.calls[0]?.func).toBe(shimFn);
+    });
+
     it('uses tab.url when changeInfo.url is absent (same-URL refresh / bfcache restore)', () => {
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        wirePageWorldInjection({ browser: browser.api, func: makeFakeShimFn() });
 
         browser.emit(11, { status: 'complete' }, { url: 'https://example.com/page' });
 
@@ -97,7 +127,7 @@ describe('wirePageWorldInjection', () => {
 
     it('ignores non-complete status events', () => {
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        wirePageWorldInjection({ browser: browser.api, func: makeFakeShimFn() });
 
         browser.emit(7, { status: 'loading', url: 'https://example.com' });
         browser.emit(7, { status: undefined, url: 'https://example.com' });
@@ -109,7 +139,7 @@ describe('wirePageWorldInjection', () => {
 
     it('skips non-http(s) URLs (about:, safari-web-extension://, data:, blob:, chrome:)', () => {
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        wirePageWorldInjection({ browser: browser.api, func: makeFakeShimFn() });
 
         for(const url of [
             'about:blank',
@@ -128,7 +158,7 @@ describe('wirePageWorldInjection', () => {
 
     it('skips events with no resolvable URL', () => {
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        wirePageWorldInjection({ browser: browser.api, func: makeFakeShimFn() });
 
         browser.emit(7, { status: 'complete' });
         browser.emit(7, { status: 'complete' }, {});
@@ -136,23 +166,12 @@ describe('wirePageWorldInjection', () => {
         expect(browser.calls).toHaveLength(0);
     });
 
-    it('honours bundlePath override', () => {
-        const browser = makeFakeBrowser();
-        wirePageWorldInjection({
-            browser:    browser.api,
-            bundlePath: 'custom/page-world-test.js',
-        });
-
-        browser.emit(7, { status: 'complete', url: 'https://example.com' });
-
-        expect(browser.calls[0]?.files).toEqual(['custom/page-world-test.js']);
-    });
-
     it('reports rejections to onError without throwing', async () => {
         const browser = makeFakeBrowser();
         const failures: InjectFailure[] = [];
         wirePageWorldInjection({
             browser: browser.api,
+            func:    makeFakeShimFn(),
             onError: (failure) => { failures.push(failure); },
         });
 
@@ -174,6 +193,7 @@ describe('wirePageWorldInjection', () => {
         const failures: InjectFailure[] = [];
         wirePageWorldInjection({
             browser: browser.api,
+            func:    makeFakeShimFn(),
             onError: (failure) => { failures.push(failure); },
         });
 
@@ -187,7 +207,7 @@ describe('wirePageWorldInjection', () => {
 
     it('does not throw or surface anything when onError is undefined', async () => {
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        wirePageWorldInjection({ browser: browser.api, func: makeFakeShimFn() });
 
         browser.emit(1, { status: 'complete', url: 'https://example.com' });
         browser.pending[0]?.reject(new Error('boom'));
@@ -203,7 +223,7 @@ describe('wirePageWorldInjection', () => {
         // Verify both calls go through so the bundle gets a chance to short-
         // circuit on the second one.
         const browser = makeFakeBrowser();
-        wirePageWorldInjection({ browser: browser.api });
+        wirePageWorldInjection({ browser: browser.api, func: makeFakeShimFn() });
 
         browser.emit(7, { status: 'complete', url: 'https://example.com' });
         browser.emit(7, { status: 'complete', url: 'https://example.com/next' });
@@ -221,6 +241,7 @@ describe('wirePageWorldInjection', () => {
         const failures: InjectFailure[] = [];
         wirePageWorldInjection({
             browser: browser.api,
+            func:    makeFakeShimFn(),
             onError: (failure) => { failures.push(failure); },
         });
 
