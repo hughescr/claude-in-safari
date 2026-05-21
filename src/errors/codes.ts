@@ -77,6 +77,25 @@ export const ErrorCode = {
      * waste the per-step navigation budget for every subsequent step.
      */
     InvalidUrl:         'invalid_url',
+    /**
+     * Pre-capture screenshot tab activation could not be maintained under
+     * multi-agent contention. The screenshot path does `tabs.update({active:
+     * true})` + `windows.update({focused: true})` then verifies the active
+     * tab via `tabs.query({active: true, windowId})`. If verification fails
+     * after N retries — or if `captureVisibleTab` itself reports an
+     * `activeTab`-permission error after a successful verify — the
+     * dispatcher raises this rather than capturing the wrong tab.
+     *
+     * Distinct from `TabMismatch`: that's the keyboard fast-path's
+     * pre-/post-delivery verify on the native CGEvent bridge. This one is
+     * the screenshot path's `captureVisibleTab` verify-and-retry loop (N-01).
+     *
+     * Carries as `data` extras: `requestedTabId`,
+     * `actuallyActiveTabId` (the tab that won the race, may be undefined).
+     * Recovery: retry — the contending agent will eventually release
+     * foreground.
+     */
+    TabActivationLost:  'tab_activation_lost',
 } as const;
 
 // Pair the runtime `ErrorCode` constant object with a same-named string-literal

@@ -21,7 +21,8 @@ export {
     RefUnknownError,
     RefStaleError,
     InvalidStateError,
-    InvalidUrlError
+    InvalidUrlError,
+    TabActivationLostError
 } from './base';
 export type { SafariConnectorErrorJSON } from './base';
 export { ErrorCode } from './codes';
