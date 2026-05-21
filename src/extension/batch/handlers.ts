@@ -252,6 +252,7 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
                             data:    { reason: 'no_load_event' },
                         },
                     });
+                    stoppedAt = index;
                     break;
                 }
 
