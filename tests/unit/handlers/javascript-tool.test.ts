@@ -85,4 +85,35 @@ describe('javascript_tool', () => {
         const result = await handler({ action: 'javascript_exec', text: exact, tabId: 1 }, TEST_CTX);
         expect(result).toEqual({ result: 1 });
     });
+
+    // ─── H-04: CSP fallback envelope (script-tag path produced result) ────
+    //
+    // The handler doesn't itself care whether the result came from the
+    // primary `eval` path or the script-tag fallback — the unwrapped frame
+    // result carries `{ ok, result }` or `{ ok, error }` either way. These
+    // assertions just confirm the handler's pass-through works when the
+    // injected function reports the fallback was used.
+
+    it('returns the result when the injected fn used the script-tag fallback (H-04)', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { ok: true, result: 'csp-bypassed', via: 'script-tag' } }],
+        });
+        const handler = buildJavascriptHandler({ browser, refMap });
+        const result = await handler({ action: 'javascript_exec', text: '"csp-bypassed"', tabId: 1 }, TEST_CTX);
+        // The wire envelope intentionally does NOT surface `via` to the model
+        // — the upstream `mcp__claude-in-chrome__*` schema for `javascript_tool`
+        // doesn't have that field. Keep the surface identical so the model
+        // doesn't see Safari-specific drift.
+        expect(result).toEqual({ result: 'csp-bypassed' });
+    });
+
+    it('returns the error when the script-tag fallback also failed (H-04)', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { ok: false, error: { name: 'EvalError', message: 'script-tag fallback: CSP blocked the inline script' }, via: 'script-tag' } }],
+        });
+        const handler = buildJavascriptHandler({ browser, refMap });
+        const result = await handler({ action: 'javascript_exec', text: '1', tabId: 1 }, TEST_CTX);
+        expect(result.error?.name).toBe('EvalError');
+        expect(result.error?.message).toContain('CSP');
+    });
 });

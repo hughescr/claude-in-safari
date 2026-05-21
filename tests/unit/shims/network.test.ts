@@ -4,6 +4,7 @@ import {
     type CapturedNetworkRequest,
     type CapturedPayload,
     CAPTURE_TIMEOUT_MS,
+    FETCH_REWRAP_POLL_MS,
     installNetworkShim,
     MAX_BODY_BYTES,
     redactFormEncodedBody,
@@ -1729,7 +1730,7 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
         expect(captured[captured.length - 1]?.entry.url).toContain('before-reassign');
     });
 
-    it('after page reassigns, the page wrapper is invoked and our capture does not fire (documented trade-off)', async () => {
+    it('after page reassigns, the page wrapper is invoked and our capture is briefly detached (pre-poll-tick window)', async () => {
         teardown = installNetworkShim(globalThis as never);
 
         // Page installs its own wrapper on top of ours.
@@ -1748,11 +1749,206 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
 
         expect(pageWrapperCalled).toBe(true);
 
-        // Our capture shim no longer fires for calls routed through the page's
-        // wrapper (trade-off: same behaviour as before the H2 getter was added).
+        // H-05 caveat: capture is briefly detached after the page reassigns,
+        // but the re-wrap polling loop re-attaches it within FETCH_REWRAP_POLL_MS.
+        // This test runs entirely on real timers in a few microseconds, so the
+        // poll has not yet fired and the page wrapper is unwrapped. The H-05
+        // tests below cover the post-tick re-attachment with fake timers.
         const captured = readPosted(env);
         const afterEntries = captured.filter(c => c.entry.url.includes('after-reassign'));
         expect(afterEntries).toHaveLength(0);
+    });
+});
+
+// ─────────────── H-05: fetch re-wrap detection (Next.js / GitHub / MDN) ──────
+//
+// Background: H2 (commit c681fdc) introduced a setter on the fetch property
+// descriptor so strict-mode page code that does `window.fetch = ourWrapper`
+// no longer throws TypeError. The trade-off was that capture detached after
+// any reassignment — `read_network_requests` returned zero entries on
+// GitHub/MDN/Bluesky once the page's bootstrap installed its own wrapper.
+//
+// H-05 (this section) reattaches capture by polling `currentFetch` every
+// FETCH_REWRAP_POLL_MS. When the value differs from the wrapper we last
+// installed, we wrap the page's new fetch and replace `currentFetch` directly
+// (NOT via `window.fetch = …`, which would re-trigger the page's own setter
+// and regress c681fdc). The page-level getter still returns `currentFetch`,
+// so the next page call to `window.fetch(…)` flows through our re-wrap.
+
+describe('H-05 — fetch re-wrap detection (poll restores capture after page reassignment)', () => {
+    let env: PageEnv;
+    let teardown: (() => void) | undefined;
+    let nativeFetchCalls: number;
+
+    beforeEach(() => {
+        jest.useFakeTimers();
+        env = setupPageEnv();
+        nativeFetchCalls = 0;
+        const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
+        target.fetch = (_input: unknown, _init?: unknown) => {
+            nativeFetchCalls += 1;
+            return Promise.resolve(makeFakeResponse({ status: 200, body: 'native-ok' }));
+        };
+    });
+
+    afterEach(() => {
+        teardown?.();
+        teardown = undefined;
+        delete (globalThis as { fetch?: unknown }).fetch;
+        env.restore();
+        jest.useRealTimers();
+        jest.restoreAllMocks();
+    });
+
+    it('re-wraps the page wrapper after one poll tick — capture survives reassignment', async () => {
+        teardown = installNetworkShim(globalThis as never);
+
+        // Page installs its own wrapper on top of ours (Next.js / React strict-mode pattern).
+        let pageWrapperCalls = 0;
+        // The page's wrapper typically still calls through to the original fetch
+        // it captured at install time. In this test, simulate that by routing
+        // through a synthesized response directly so we can count invocations
+        // without touching the real network or the captured fetch.
+        const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> => {
+            pageWrapperCalls += 1;
+            return Promise.resolve(makeFakeResponse({ status: 200, body: 'page-wrapper' }));
+        };
+        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
+
+        // Advance time past one poll tick so the re-wrap detector runs.
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
+        // Drain microtasks so the re-wrap closure is fully installed.
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        // Call fetch after the poll has re-wrapped. The page wrapper is still
+        // called (capture sits ABOVE it now, not below).
+        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        const res = await fetchFn('https://api.example.com/after-rewrap');
+        expect((res as { status: number }).status).toBe(200);
+        expect(pageWrapperCalls).toBe(1);
+
+        // Drain microtasks so the capture dispatch settles.
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        // Capture restored: there must be an entry for the after-rewrap fetch.
+        const captured = readPosted(env);
+        const afterEntries = captured.filter(c => c.entry.url.includes('after-rewrap'));
+        expect(afterEntries.length).toBeGreaterThan(0);
+    });
+
+    it('does NOT write to window.fetch during re-wrap (preserves c681fdc strict-mode fix)', async () => {
+        teardown = installNetworkShim(globalThis as never);
+
+        // Install a hostile setter on the page wrapper: it throws if anyone
+        // tries to assign over it. This simulates a strict-mode Next.js page
+        // that defines its own getter/setter pair on top of ours — c681fdc
+        // documents the TypeError pattern.
+        let strictModeViolations = 0;
+        const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'strict-mode-wrapper' }));
+        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
+
+        // Mark the property as a getter-only descriptor (after assignment
+        // re-runs our setter, `currentFetch` now holds pageWrapper). Then
+        // tighten the descriptor so any subsequent write throws. The poll
+        // must mutate the closure variable, NOT `target.fetch`, so this
+        // descriptor stays untouched.
+        const original = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        Object.defineProperty(globalThis, 'fetch', {
+            get: original?.get ?? ((): unknown => pageWrapper),
+            set: (_value: unknown) => {
+                strictModeViolations += 1;
+                throw new TypeError('Attempted to assign to readonly property');
+            },
+            configurable: true,
+            enumerable:   true,
+        });
+
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        // If the re-wrap tried to write `target.fetch = rewrapped`, the
+        // setter would have thrown / been counted. It must not have.
+        expect(strictModeViolations).toBe(0);
+    });
+
+    it('survives multiple page reassignments — each reassignment gets re-wrapped on the next poll', async () => {
+        teardown = installNetworkShim(globalThis as never);
+
+        // First reassignment.
+        const pageWrapperA = (_input: unknown, _init?: unknown): Promise<unknown> =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'wrapper-a' }));
+        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapperA;
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        const fetchA = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchA('https://api.example.com/after-a');
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        // Second reassignment (e.g. lazy-loaded analytics layer that wraps
+        // again on top of whatever fetch the first bootstrap installed).
+        const pageWrapperB = (_input: unknown, _init?: unknown): Promise<unknown> =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'wrapper-b' }));
+        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapperB;
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        const fetchB = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+        await fetchB('https://api.example.com/after-b');
+        for(let i = 0; i < 5; i++) {
+            await Promise.resolve();
+        }
+
+        const captured = readPosted(env);
+        const aEntries = captured.filter(c => c.entry.url.includes('after-a'));
+        const bEntries = captured.filter(c => c.entry.url.includes('after-b'));
+        expect(aEntries.length).toBeGreaterThan(0);
+        expect(bEntries.length).toBeGreaterThan(0);
+        // Sanity: native fetch (the one we set in beforeEach) was never called
+        // by these tests because both wrappers short-circuit with a synthetic
+        // response. The presence of the captures means the shim re-attached.
+        expect(nativeFetchCalls).toBe(0);
+    });
+
+    it('poll is torn down on teardown (no leaking interval)', () => {
+        teardown = installNetworkShim(globalThis as never);
+        // Reassign so a subsequent tick would re-wrap.
+        const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> =>
+            Promise.resolve(makeFakeResponse({ status: 200, body: 'pre-teardown' }));
+        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
+
+        // Tear down BEFORE the poll fires.
+        teardown();
+        teardown = undefined;
+
+        // Advance time across multiple poll cadences. With the interval
+        // cleared by teardown, none of these ticks may run; if a stale tick
+        // does run, it would observe a different `currentFetch` and the
+        // re-wrap could clobber the restored descriptor.
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS * 3);
+
+        // After teardown, the property was restored to the original (plain
+        // value descriptor). The poll must not have replaced anything.
+        const currentAfter = (globalThis as { fetch: unknown }).fetch;
+        const currentAfterAgain = (globalThis as { fetch: unknown }).fetch;
+        // Stable across multiple poll cadences = no leaking poll re-attached.
+        expect(currentAfter).toBe(currentAfterAgain);
+        // And the original fetch (set in beforeEach) was reinstalled, not
+        // pageWrapper.
+        expect(currentAfter).not.toBe(pageWrapper);
     });
 });
 

@@ -59,6 +59,21 @@ export const MAX_BODY_BYTES = 64 * 1024;
 export const CAPTURE_TIMEOUT_MS = 5000;
 
 /**
+ * H-05: cadence (ms) at which the fetch shim re-checks whether the page has
+ * reassigned `window.fetch` above our wrapper. When a reassignment is detected,
+ * we re-wrap the page's wrapper so capture continues — without writing back to
+ * `window.fetch` (which would retrigger the page's own setter and the
+ * c681fdc-era Next.js TypeError).
+ *
+ * 750 ms is a deliberate balance: long enough that the per-tick overhead is
+ * negligible (one strict-equality check per page per second on average); short
+ * enough that capture is restored before the typical AJAX-heavy SPA bootstrap
+ * (which on GitHub/MDN finishes its initial `fetch` flurry within ~1-2 s of
+ * first paint).
+ */
+export const FETCH_REWRAP_POLL_MS = 750;
+
+/**
  * Header names whose values are replaced with `<redacted>` before capture.
  * Compared case-insensitively (callers normalize via `.toLowerCase()` first).
  * Keep this list in sync with {@link SENSITIVE_QUERY_PARAMS}'s rationale —
@@ -546,14 +561,14 @@ function disguiseWrapper(fn: (...args: any[]) => unknown, name: string, nativeTo
     });
 }
 
-function installFetchShim(target: FetchTarget): () => void {
-    const original = target.fetch;
-    if(typeof original !== 'function') {
-        return noop;
-    }
-    if((target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH] === true) {
-        return noop;
-    }
+/**
+ * Build a capture-wrapping fetch around `inner`. Extracted so the H-05 re-wrap
+ * detector can wrap the page's reassigned `fetch` after install, reusing the
+ * same capture path (`extractFetchMeta` → `startCapture` / `dispatchFetchError`).
+ * The wrapper invokes `inner.call(target, input, init)` so a page wrapper that
+ * relies on `this` being the original host (window / globalThis) keeps working.
+ */
+function wrapFetch(target: FetchTarget, inner: FetchFn): FetchFn {
     const wrapped: FetchFn = (input, init) => {
         const start = Date.now();
         // H3: wrap extractFetchMeta in try/catch so a hostile/exotic Headers
@@ -567,7 +582,7 @@ function installFetchShim(target: FetchTarget): () => void {
         }
         const capturedMeta = meta;
 
-        return original.call(target, input, init)
+        return inner.call(target, input, init)
             .then((res: unknown) => {
                 // Fire-and-forget: kick off capture without gating the caller's
                 // promise on it. cloneAndCapture may block for up to
@@ -585,6 +600,120 @@ function installFetchShim(target: FetchTarget): () => void {
     };
     // H2: disguise the wrapper so fingerprint checks see [native code].
     disguiseWrapper(wrapped, 'fetch', FETCH_NATIVE_TOSTRING);
+    return wrapped;
+}
+
+/**
+ * Minimal `setInterval`/`clearInterval` shape so the polling re-wrap loop can
+ * be installed in any environment that exposes timer-like globals (DOM,
+ * jsdom, Node.js, Bun). Both `setInterval` and `clearInterval` are
+ * standardized on `globalThis` in every runtime we target, so we look them up
+ * lazily off the host.
+ */
+interface TimerHostShape {
+    setInterval?:   (handler: () => void, ms: number) => unknown
+    clearInterval?: (handle: unknown) => void
+}
+
+/**
+ * H-05: install the periodic re-wrap detector. Returns a teardown that clears
+ * the interval handle.
+ *
+ * Background. The fetch property descriptor we install has both a getter and a
+ * setter (see `installFetchShim` for the full rationale). The setter stores
+ * any page-level `window.fetch = newFn` assignment into the closure-private
+ * `currentFetch`. That keeps strict-mode page code from throwing
+ * `TypeError: Attempted to assign to readonly property` (commit c681fdc fix
+ * for Civitai / Next.js), but it also detaches our capture: the getter
+ * returns the page's wrapper, not ours.
+ *
+ * On heavy-AJAX sites (GitHub, MDN, Bluesky) the page reassigns `window.fetch`
+ * once during bootstrap to add its own instrumentation / cache layer. Without
+ * detection, every request after that reassignment bypasses our shim and the
+ * `read_network_requests` tool returns zero entries.
+ *
+ * Fix: every {@link FETCH_REWRAP_POLL_MS}, check whether `currentFetch` still
+ * points to the wrapper we last installed. If not, the page has reassigned —
+ * wrap the page's new fetch and replace `currentFetch` directly. Critically
+ * we DO NOT write to `target.fetch`, because the property descriptor would
+ * invoke our setter, which would re-store the same value and not actually
+ * help anyway; worse, on some pages the page may have re-`Object.defineProperty`d
+ * the slot above ours (rare but seen on bot-detection JS), and writing to
+ * `target.fetch` could throw or trigger the page's own setter that re-detaches.
+ * Mutating `currentFetch` directly via the closure is the surgical move: the
+ * getter still returns whatever `currentFetch` holds, so the next page call
+ * to `window.fetch(…)` goes through our re-wrap.
+ *
+ * Reentrancy. The page may reassign multiple times during its lifetime
+ * (rare but happens on lazy-loaded analytics libs). Each tick of the
+ * polling loop is independent — we don't track history; we just compare the
+ * current closure-private `wrapped` reference against `currentFetch`. After
+ * we set `currentFetch = wrapFetch(target, currentFetch)`, the next tick
+ * sees the new wrapper as `wrapped` and detects only further reassignments.
+ *
+ * Cost. One identity comparison per tick when the page hasn't reassigned.
+ * When it has, one extra closure allocation and one variable write. Both
+ * are O(1) and dominated by the dispatch latency of any actual network
+ * request.
+ */
+function installFetchRewrapPoll(
+    host: TimerHostShape,
+    getCurrent: () => FetchFn,
+    setCurrent: (next: FetchFn) => void,
+    target: FetchTarget,
+    initialWrapper: FetchFn
+): () => void {
+    if(typeof host.setInterval !== 'function' || typeof host.clearInterval !== 'function') {
+        return noop;
+    }
+    let lastInstalledWrapper: FetchFn = initialWrapper;
+    const tick = (): void => {
+        let current: FetchFn;
+        try {
+            current = getCurrent();
+        } catch{
+            // The page may have replaced the property descriptor entirely
+            // (rare; some bot-detection JS does this). If the getter throws,
+            // we have nothing to compare and nothing to fix. Bail this tick.
+            return;
+        }
+        if(typeof current !== 'function') {
+            return;
+        }
+        if(current === lastInstalledWrapper) {
+            return;
+        }
+        // Page (or some layer above us) installed a new fetch. Wrap it so
+        // capture continues. The wrapper invokes the page's fetch via
+        // `.call(target, ...)`, preserving any `this`-dependent behaviour.
+        const rewrapped = wrapFetch(target, current);
+        lastInstalledWrapper = rewrapped;
+        try {
+            setCurrent(rewrapped);
+        } catch{
+            // Closure-private set should never throw; if it does, drop this
+            // tick and let the next attempt re-detect.
+        }
+    };
+    const handle = host.setInterval(tick, FETCH_REWRAP_POLL_MS);
+    return () => {
+        // `host.clearInterval` is type-narrowed by the early-out above, but
+        // TS doesn't carry the narrowing across the closure. Re-check.
+        if(typeof host.clearInterval === 'function') {
+            host.clearInterval(handle);
+        }
+    };
+}
+
+function installFetchShim(target: FetchTarget): () => void {
+    const original = target.fetch;
+    if(typeof original !== 'function') {
+        return noop;
+    }
+    if((target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH] === true) {
+        return noop;
+    }
+    const wrapped = wrapFetch(target, original);
     // H2: install via defineProperty with a getter so
     // `Object.getOwnPropertyDescriptor(window, 'fetch').get` is present,
     // which is a common bot-detector check.
@@ -596,10 +725,11 @@ function installFetchShim(target: FetchTarget): () => void {
     // "Attempted to assign to readonly property". Without the setter, apps like
     // Civitai (Next.js/strict-mode) crash with a React tree error on load.
     //
-    // Trade-off: once the page reassigns, `currentFetch` points to the page's
-    // wrapper rather than our capture wrapper — our shim no longer intercepts
-    // those fetches. This is the same behaviour as before the H2 getter-only
-    // descriptor was introduced and is the accepted cost of compatibility.
+    // Trade-off (without H-05): once the page reassigns, `currentFetch` points
+    // to the page's wrapper rather than our capture wrapper — our shim no
+    // longer intercepts those fetches. H-05 (`installFetchRewrapPoll` below)
+    // re-establishes capture by periodically detecting reassignment and
+    // wrapping the page's wrapper in place.
     let currentFetch: FetchFn = wrapped;
     Object.defineProperty(target, 'fetch', {
         get:          () => currentFetch,
@@ -608,7 +738,22 @@ function installFetchShim(target: FetchTarget): () => void {
         enumerable:   true,
     });
     (target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH] = true;
+
+    // H-05: poll for page reassignment and re-wrap when detected. The
+    // poll reads `currentFetch` from the closure (not `target.fetch`, which
+    // would go through the getter — same value, but the direct read avoids
+    // an extra property-descriptor traversal on every tick).
+    // boundary cast: timer globals live on globalThis at runtime but our FetchTarget type intentionally omits them so installers don't get tempted to reach for unrelated APIs. The host shape is the same object the caller passed in; we just want the timer slots if they happen to be present.
+    const teardownPoll = installFetchRewrapPoll(
+        target as unknown as TimerHostShape,
+        () => currentFetch,
+        (next: FetchFn) => { currentFetch = next; },
+        target,
+        wrapped
+    );
+
     return () => {
+        teardownPoll();
         // Restore original as a plain value (matches how it was before we
         // installed the getter).
         Object.defineProperty(target, 'fetch', {

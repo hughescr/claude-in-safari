@@ -62,6 +62,7 @@ export {
 export type { CapturedNetworkRequest } from './network';
 export {
     CAPTURE_TIMEOUT_MS,
+    FETCH_REWRAP_POLL_MS,
     installNetworkShim,
     MAX_BODY_BYTES,
     redactFormEncodedBody,

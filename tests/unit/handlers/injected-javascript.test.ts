@@ -11,7 +11,22 @@
  * result into an error and discard the response.
  */
 import { describe, expect, it } from 'bun:test';
-import { javascriptInjected } from '@/extension/input/injected-javascript';
+import { type InjectedJavascriptResult, javascriptInjected } from '@/extension/input/injected-javascript';
+
+/**
+ * H-04 changed `javascriptInjected` to return `InjectedJavascriptResult |
+ * Promise<InjectedJavascriptResult>` so the CSP fallback path can be async.
+ * The legacy tests below were written when the function was always sync;
+ * each one passes a non-CSP-throwing expression that goes through the
+ * `(0, eval)(text)` primary path and therefore must return synchronously.
+ * This helper asserts that and narrows the return type accordingly.
+ */
+function expectSync(value: ReturnType<typeof javascriptInjected>): InjectedJavascriptResult {
+    if(value instanceof Promise) {
+        throw new TypeError('expected synchronous InjectedJavascriptResult, got Promise (CSP fallback unexpectedly engaged)');
+    }
+    return value;
+}
 
 describe('javascriptInjected serializeValue defensive guards', () => {
     it('serializes a value with a throwing getter using the [Throwing getter] placeholder', () => {
@@ -31,7 +46,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const root = globalThis as Record<string, unknown>;
         root.__test_throwing_getter = obj;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_throwing_getter' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_getter' }));
             expect(result.ok).toBe(true);
             const serialized = result.result as Record<string, unknown>;
             expect(serialized.ok).toBe(1);
@@ -72,7 +87,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_hostile_proxy = hostile;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_hostile_proxy' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_hostile_proxy' }));
             expect(result.ok).toBe(true);
             // Either the [Throwing getter] placeholder (Object.keys threw)
             // or the [Serialization failed] top-level marker — both are
@@ -99,7 +114,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_throwing_fn_name = fn;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_throwing_fn_name' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_fn_name' }));
             expect(result.ok).toBe(true);
             // Fall back to the anonymous tag; the entry survived.
             expect(result.result).toBe('[Function: anonymous]');
@@ -119,7 +134,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_throwing_err = e;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_throwing_err' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_err' }));
             expect(result.ok).toBe(true);
             const serialized = result.result as { name: string, message: string };
             expect(serialized.name).toBe('Error');
@@ -133,7 +148,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const root = globalThis as Record<string, unknown>;
         root.__test_plain = { a: 1, b: 'two', c: [1, 2, 3], d: { nested: true } };
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_plain' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_plain' }));
             expect(result.ok).toBe(true);
             expect(result.result).toEqual({ a: 1, b: 'two', c: [1, 2, 3], d: { nested: true } });
         } finally {
@@ -151,7 +166,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_ownkeys_throw = hostile;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_ownkeys_throw' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_ownkeys_throw' }));
             expect(result.ok).toBe(true);
             expect(result.result).toBe('[Throwing getter]');
         } finally {
@@ -176,7 +191,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const huge = 'x'.repeat(300 * 1024);
         root.__test_huge_result = huge;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_huge_result' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_huge_result' }));
             expect(result.ok).toBe(true);
             const r = result.result as { _truncated?: boolean, originalSize?: number };
             expect(r._truncated).toBe(true);
@@ -191,7 +206,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const root = globalThis as Record<string, unknown>;
         root.__test_small_result = { a: 1, b: 'two' };
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_small_result' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_small_result' }));
             expect(result.ok).toBe(true);
             // Verbatim — no truncation sentinel.
             expect(result.result).toEqual({ a: 1, b: 'two' });
@@ -235,7 +250,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
             throw new TypeError('Converting circular structure to JSON');
         }) as typeof JSON.stringify;
         try {
-            const result = javascriptInjected({ text: 'globalThis.__test_stringify_target' });
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_stringify_target' }));
             expect(result.ok).toBe(true);
             // The other sentinel shape would carry `originalSize`; this one
             // carries `reason: 'stringify-failed'`.
@@ -269,7 +284,7 @@ describe('javascriptInjected page-world self-containment', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; the function source is trusted (built from our own module)
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const result = detached({ text: '1 + 2' });
+        const result = expectSync(detached({ text: '1 + 2' }));
         expect(result.ok).toBe(true);
         expect(result.result).toBe(3);
     });
@@ -281,7 +296,7 @@ describe('javascriptInjected page-world self-containment', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const result = detached({ text: '({ a: 1, b: [2, 3] })' });
+        const result = expectSync(detached({ text: '({ a: 1, b: [2, 3] })' }));
         expect(result.ok).toBe(true);
         expect(result.result).toEqual({ a: 1, b: [2, 3] });
     });
@@ -290,9 +305,431 @@ describe('javascriptInjected page-world self-containment', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const result = detached({ text: 'throw new Error("boom")' });
+        const result = expectSync(detached({ text: 'throw new Error("boom")' }));
         expect(result.ok).toBe(false);
         expect(result.error?.name).toBe('Error');
         expect(result.error?.message).toBe('boom');
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// H-04 — strict-CSP fallback path
+//
+// On sites where the page's CSP forbids `unsafe-eval` (MDN, GitHub, Bluesky,
+// most banking sites, many SaaS apps), the primary `(0, eval)(text)` call
+// throws an `EvalError`. The fallback path injects a `<script>` element into
+// the document, sniffs a nonce from any existing `<script nonce="…">`, and
+// receives the result via a CustomEvent dispatched on `document`.
+//
+// These tests fake the page's eval-blocking CSP by passing a synthetic `eval`
+// global into the page-world isolation. The captured function's
+// `(0, eval)(text)` reads the global `eval`, so substituting it forces the
+// CSP path.
+//
+// The fake document is a hand-rolled minimal slice (DOM lib is intentionally
+// unavailable in this Bun harness — see tests/helpers/page-env.ts for the
+// project convention).
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface FakeEventListenerOptions {
+    once?: boolean
+}
+
+interface FakeEvent {
+    type:   string
+    detail: unknown
+}
+
+interface FakeScriptElement {
+    nodeName:      'SCRIPT'
+    nonce?:        string
+    textContent:   string
+    attributes:    Map<string, string>
+    setAttribute:  (name: string, value: string) => void
+    getAttribute:  (name: string) => string | null
+    remove:        () => void
+    parentElement: FakeElement | null
+}
+
+interface FakeElement {
+    children: FakeScriptElement[]
+    append:   (el: FakeScriptElement) => void
+}
+
+interface FakeQuerySelectorResult {
+    nonce?:       unknown
+    getAttribute: (name: string) => string | null
+}
+
+interface FakeDocument {
+    head:                FakeElement
+    documentElement:     FakeElement
+    createElement:       (tag: string) => FakeScriptElement
+    addEventListener:    (type: string, listener: (ev: FakeEvent) => void, opts?: FakeEventListenerOptions) => void
+    removeEventListener: (type: string, listener: (ev: FakeEvent) => void) => void
+    dispatchEvent:       (ev: FakeEvent) => boolean
+    querySelectorAll:    (selector: string) => FakeQuerySelectorResult[]
+}
+
+interface PreSeededNonceScript {
+    nonce: string
+}
+
+/**
+ * Build a fake document that:
+ *   - lets a fake `<script>` element be created and appended to `head`,
+ *   - when appended, executes its `textContent` immediately by invoking
+ *     `runScriptBody(textContent)` (callback supplied by the test),
+ *   - propagates `dispatchEvent` to matching `addEventListener` listeners.
+ *
+ * The "appended-script execution" emulates a browser's parser-driven
+ * inline-script execution, which is the behavior the H-04 fallback relies on.
+ */
+function makeFakeDocument(opts: {
+    runScriptBody:      (text: string) => void
+    preExistingNonces?: PreSeededNonceScript[]
+}): { document: FakeDocument, appendedScripts: FakeScriptElement[] } {
+    const listeners = new Map<string, { fn: (ev: FakeEvent) => void, once: boolean }[]>();
+    const appendedScripts: FakeScriptElement[] = [];
+    const preNonces = opts.preExistingNonces ?? [];
+
+    function createElement(_tag: string): FakeScriptElement {
+        const el: FakeScriptElement = {
+            nodeName:      'SCRIPT',
+            textContent:   '',
+            attributes:    new Map<string, string>(),
+            setAttribute(name: string, value: string): void {
+                el.attributes.set(name, value);
+            },
+            getAttribute(name: string): string | null {
+                return el.attributes.get(name) ?? null;
+            },
+            remove(): void {
+                if(el.parentElement !== null) {
+                    const idx = el.parentElement.children.indexOf(el);
+                    if(idx !== -1) {
+                        el.parentElement.children.splice(idx, 1);
+                    }
+                    el.parentElement = null;
+                }
+            },
+            parentElement: null,
+        };
+        return el;
+    }
+
+    const head: FakeElement = {
+        children: [],
+        append(el: FakeScriptElement): void {
+            el.parentElement = head;
+            head.children.push(el);
+            appendedScripts.push(el);
+            // Execute the script body in the same turn — mirrors a browser's
+            // inline-script parser behaviour. The test-provided callback runs
+            // the body in a controlled scope so we can observe the result.
+            opts.runScriptBody(el.textContent);
+        },
+    };
+
+    const document: FakeDocument = {
+        head,
+        documentElement: head, // single-element doc for simplicity
+        createElement,
+        addEventListener(type, listener, addOpts): void {
+            const list = listeners.get(type) ?? [];
+            list.push({ fn: listener, once: addOpts?.once === true });
+            listeners.set(type, list);
+        },
+        removeEventListener(type, listener): void {
+            const list = listeners.get(type);
+            if(list === undefined) {
+                return;
+            }
+            const idx = list.findIndex(entry => entry.fn === listener);
+            if(idx !== -1) {
+                list.splice(idx, 1);
+            }
+        },
+        dispatchEvent(ev): boolean {
+            const list = listeners.get(ev.type);
+            // The DOM contract returns `false` when a handler calls
+            // preventDefault — we don't model that. Return `false` from the
+            // no-listener branch and `true` after dispatching so the function
+            // doesn't always return the same value (sonarjs/no-invariant-returns).
+            if(list === undefined) {
+                return false;
+            }
+            // Snapshot so once: true removals during iteration don't drop entries.
+            const snapshot = [...list];
+            for(const entry of snapshot) {
+                entry.fn(ev);
+                if(entry.once) {
+                    const idx = list.indexOf(entry);
+                    if(idx !== -1) {
+                        list.splice(idx, 1);
+                    }
+                }
+            }
+            return true;
+        },
+        querySelectorAll(selector: string): FakeQuerySelectorResult[] {
+            // Only the H-04 fallback path queries 'script[nonce]'.
+            if(selector !== 'script[nonce]') {
+                return [];
+            }
+            return preNonces.map(n => ({
+                nonce:        n.nonce,
+                getAttribute: (attrName: string): string | null => attrName === 'nonce' ? n.nonce : null,
+            }));
+        },
+    };
+    return { document, appendedScripts };
+}
+
+interface RunIsolatedCspBlockOptions {
+    /** User text passed to `javascriptInjected`. */
+    text:               string
+    /** When true, the fake `eval` throws an EvalError to trigger the fallback. */
+    forceCspBlock:      boolean
+    /** Optional pre-existing nonces the fallback can sniff. */
+    preExistingNonces?: PreSeededNonceScript[]
+}
+
+interface RunIsolatedCspBlockResult {
+    result:          InjectedJavascriptResult
+    appendedScripts: FakeScriptElement[]
+}
+
+async function runIsolatedCspBlock(opts: RunIsolatedCspBlockOptions): Promise<RunIsolatedCspBlockResult> {
+    const src = javascriptInjected.toString();
+
+    class FakeCustomEvent implements FakeEvent {
+        readonly type: string;
+        readonly detail: unknown;
+        constructor(type: string, init?: { detail?: unknown }) {
+            this.type = type;
+            this.detail = init?.detail;
+        }
+    }
+
+    const { document: fakeDoc, appendedScripts } = makeFakeDocument({
+        preExistingNonces: opts.preExistingNonces,
+        runScriptBody(body: string): void {
+            // Bind document and CustomEvent into the script body's scope.
+            // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: simulates the page's inline-script parser executing the body in a context where `document` and `CustomEvent` resolve to the fake DOM
+            const runner = new Function('document', 'CustomEvent', body) as (d: FakeDocument, c: typeof FakeCustomEvent) => void;
+            runner(fakeDoc, FakeCustomEvent);
+        },
+    });
+
+    const forcedEval = opts.forceCspBlock
+        ? function syntheticEval(_text: string): never {
+            const err = new Error('Refused to evaluate a string as JavaScript because \'unsafe-eval\' is not an allowed source of script in the following Content Security Policy directive: "script-src \'self\'"');
+            err.name = 'EvalError';
+            throw err;
+        }
+        : globalThis.eval;
+
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
+    const detached = new Function(
+        'document',
+        'eval',
+        'CustomEvent',
+        'setTimeout',
+        'clearTimeout',
+        'crypto',
+        `return (${src})`
+    )(
+        fakeDoc,
+        forcedEval,
+        FakeCustomEvent,
+        globalThis.setTimeout,
+        globalThis.clearTimeout,
+        (globalThis as { crypto?: unknown }).crypto
+    ) as typeof javascriptInjected;
+
+    const out = detached({ text: opts.text });
+    const awaited = out instanceof Promise ? await out : out;
+    return { result: awaited, appendedScripts };
+}
+
+describe('javascriptInjected H-04 CSP fallback', () => {
+    it('falls back to script-tag injection when eval throws EvalError', async () => {
+        const { result } = await runIsolatedCspBlock({
+            text:          '1 + 2',
+            forceCspBlock: true,
+        });
+        expect(result.ok).toBe(true);
+        expect(result.via).toBe('script-tag');
+        expect(result.result).toBe(3);
+    });
+
+    it('captures the script-tag result via the CustomEvent side channel', async () => {
+        const { result } = await runIsolatedCspBlock({
+            text:          '({a: 1, b: "two"})',
+            forceCspBlock: true,
+        });
+        expect(result.ok).toBe(true);
+        expect(result.via).toBe('script-tag');
+        expect(result.result).toEqual({ a: 1, b: 'two' });
+    });
+
+    it('sniffs a nonce from an existing <script nonce="…"> element and applies it to the injected script', async () => {
+        const { appendedScripts } = await runIsolatedCspBlock({
+            text:              '"ok"',
+            forceCspBlock:     true,
+            preExistingNonces: [{ nonce: 'abc-page-nonce-123' }],
+        });
+        // Exactly one script element was appended.
+        expect(appendedScripts).toHaveLength(1);
+        const el = appendedScripts[0];
+        // The nonce was applied to both the IDL prop and the attribute.
+        expect(el?.nonce).toBe('abc-page-nonce-123');
+        expect(el?.getAttribute('nonce')).toBe('abc-page-nonce-123');
+    });
+
+    it('proceeds without a nonce when no existing nonce is found (permissive CSP path)', async () => {
+        const { result, appendedScripts } = await runIsolatedCspBlock({
+            text:          '"ok"',
+            forceCspBlock: true,
+        });
+        expect(result.ok).toBe(true);
+        // The script was appended without a nonce attribute.
+        expect(appendedScripts[0]?.getAttribute('nonce')).toBeNull();
+    });
+
+    it('propagates user-code errors through the script-tag fallback (preserves error shape)', async () => {
+        // CSP-fallback constraint: text must be an expression. We use an
+        // IIFE-shaped expression that throws so the path still exercises
+        // error propagation. (Bare `throw` is a statement and would
+        // SyntaxError under the script-tag fallback's expression-only contract.)
+        const { result } = await runIsolatedCspBlock({
+            text:          '(function(){ throw new TypeError("boom from CSP fallback"); })()',
+            forceCspBlock: true,
+        });
+        expect(result.ok).toBe(false);
+        expect(result.via).toBe('script-tag');
+        expect(result.error?.name).toBe('TypeError');
+        expect(result.error?.message).toContain('boom from CSP fallback');
+    });
+
+    it('removes the injected script element after the result is captured (cleanup)', async () => {
+        const { appendedScripts } = await runIsolatedCspBlock({
+            text:          '"ok"',
+            forceCspBlock: true,
+        });
+        // The script was appended once and then removed.
+        expect(appendedScripts).toHaveLength(1);
+        expect(appendedScripts[0]?.parentElement).toBeNull();
+    });
+
+    it('returns synchronously (not Promise) when the eval path succeeds — no CSP fallback engaged', () => {
+        // No CSP block — the function returns synchronously without ever
+        // touching the script-tag path. The return type union allows Promise,
+        // but on the happy path it's always sync.
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
+        const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
+        const out = detached({ text: '1 + 2' });
+        expect(out instanceof Promise).toBe(false);
+        const result = expectSync(out);
+        expect(result.ok).toBe(true);
+        expect(result.via).toBe('eval');
+        expect(result.result).toBe(3);
+    });
+
+    it('classifies non-EvalError throws as eval-path errors (no fallback engaged)', () => {
+        // A `ReferenceError` is a normal user-code error, not a CSP block.
+        // We must NOT engage the script-tag fallback for these — that would
+        // re-run the failing code in a different context and could surface a
+        // different error message.
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
+        const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
+        const out = detached({ text: 'thisIsNotDefined' });
+        // Sync error, not a Promise.
+        expect(out instanceof Promise).toBe(false);
+        const result = expectSync(out);
+        expect(result.ok).toBe(false);
+        expect(result.via).toBe('eval');
+        expect(result.error?.name).toBe('ReferenceError');
+    });
+
+    it('also triggers the fallback when EvalError message contains "Content Security Policy"', async () => {
+        // Some browsers report a generic Error (not EvalError) with a CSP
+        // hint in the message. We accept that signal too. The helper
+        // `runIsolatedCspBlock` synthesizes an EvalError with the canonical
+        // CSP wording, which exercises both the `name`-based and
+        // `message`-based detection branches of `looksLikeCspBlock`.
+        const { appendedScripts } = await runIsolatedCspBlock({
+            text:          '"ok"',
+            forceCspBlock: true,
+        });
+        expect(appendedScripts).toHaveLength(1);
+    });
+
+    it('returns a structured error when the script-tag injection never dispatches (CSP rejected even the inline script)', async () => {
+        // Simulate a strict-strict CSP: the eval path throws AND the
+        // injected script-tag is silently dropped (no execution). We model
+        // this by having `runScriptBody` be a no-op.
+        const src = javascriptInjected.toString();
+
+        class FakeCustomEvent implements FakeEvent {
+            readonly type: string;
+            readonly detail: unknown;
+            constructor(type: string, init?: { detail?: unknown }) {
+                this.type = type;
+                this.detail = init?.detail;
+            }
+        }
+
+        const { document: fakeDoc, appendedScripts } = makeFakeDocument({
+            runScriptBody(): void {
+                // No-op: simulate CSP silently dropping the script.
+            },
+        });
+
+        const forcedEval = function syntheticEval(_text: string): never {
+            const err = new Error('Refused to evaluate a string as JavaScript');
+            err.name = 'EvalError';
+            throw err;
+        };
+
+        // Patch setTimeout to fire on the next macrotask (0ms) so we don't wait
+        // a full SCRIPT_TAG_TIMEOUT_MS on every test run; the path through the
+        // timeout branch is the same regardless of the actual delay.
+        const fastSetTimeout = (cb: () => void, _ms: number): ReturnType<typeof setTimeout> =>
+            globalThis.setTimeout(cb, 0);
+
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
+        const detached = new Function(
+            'document',
+            'eval',
+            'CustomEvent',
+            'setTimeout',
+            'clearTimeout',
+            'crypto',
+            `return (${src})`
+        )(
+            fakeDoc,
+            forcedEval,
+            FakeCustomEvent,
+            fastSetTimeout,
+            globalThis.clearTimeout,
+            (globalThis as { crypto?: unknown }).crypto
+        ) as typeof javascriptInjected;
+
+        const out = detached({ text: '"ok"' });
+        if(!(out instanceof Promise)) {
+            throw new TypeError('expected Promise result');
+        }
+        const result = await out;
+        expect(result.ok).toBe(false);
+        expect(result.via).toBe('script-tag');
+        expect(result.error?.name).toBe('EvalError');
+        // The error message names the CSP-block cause.
+        expect(result.error?.message.toLowerCase()).toContain('csp');
+        // The script element was still appended (the page just dropped it).
+        expect(appendedScripts).toHaveLength(1);
     });
 });

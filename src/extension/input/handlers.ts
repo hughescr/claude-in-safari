@@ -188,9 +188,17 @@ export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown
     return async (rawParams: unknown, _ctx: { mcpUuid: string }): Promise<JavascriptToolResult> => {
         const { text, tabId } = parseJavascriptParams(rawParams);
         const args: InjectedJavascriptArgs = { text };
+        // H-04: `javascriptInjected` returns `InjectedJavascriptResult` synchronously
+        // on the primary `(0, eval)(text)` path and `Promise<InjectedJavascriptResult>`
+        // on the CSP-fallback path. `chrome.scripting.executeScript` awaits Promise
+        // returns automatically, so by the time `frames` resolves the frame
+        // `result` is always the awaited `InjectedJavascriptResult`. Annotate
+        // explicitly so downstream `result.ok` / `result.result` narrow correctly.
         let frames: ExecuteScriptFrameResult<InjectedJavascriptResult>[];
         try {
-            frames = await callExecuteScript(deps, tabId, javascriptInjected, [args]);
+            // boundary cast: javascriptInjected returns InjectedJavascriptResult | Promise<…>; executeScript awaits the Promise variant before returning, so the awaited frame result is always InjectedJavascriptResult. The TS-inferred Awaited<…> of the union widens to the union itself, losing the narrowing — re-narrow at the boundary.
+            const inferred = await callExecuteScript(deps, tabId, javascriptInjected, [args]);
+            frames = inferred as ExecuteScriptFrameResult<InjectedJavascriptResult>[];
         } catch (err) {
             if(err instanceof Error && /no tab with id/i.test(err.message)) {
                 throw new TabNotFoundError(`javascript_tool: tab ${tabId.toString()} not found`, { tabId });
