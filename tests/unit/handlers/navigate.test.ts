@@ -196,23 +196,30 @@ describe('navigate', () => {
             // depth for hosts that DO parse but fail our stricter check —
             // see the "exercises InvalidIpLiteral branch" test below.
             try {
+                // eslint-disable-next-line sonarjs/no-clear-text-protocols -- this test deliberately exercises an http:// URL to assert the validator's rejection path; the scheme is the point of the test
                 validateNavigationUrl('http://999.999.999.999/');
                 throw new Error('should have thrown');
             } catch (err) {
                 expect(err).toBeInstanceOf(InvalidUrlError);
                 const reason = ((err as InvalidUrlError).data as { reason: string }).reason;
-                expect([InvalidUrlReason.MalformedUrl, InvalidUrlReason.InvalidIpLiteral]).toContain(reason);
+                // `toContain` narrows its argument to the array's element type;
+                // widen the literal array to `string[]` so `reason` (typed
+                // `string` off the `data` cast above) is an assignable argument.
+                const acceptable: string[] = [InvalidUrlReason.MalformedUrl, InvalidUrlReason.InvalidIpLiteral];
+                expect(acceptable).toContain(reason);
             }
         });
 
         it('accepts valid IPv4 literals', () => {
             expect(validateNavigationUrl('http://127.0.0.1/')).toBe('http://127.0.0.1/');
+            // eslint-disable-next-line sonarjs/no-clear-text-protocols -- this test deliberately exercises an http:// URL to assert the validator accepts IPv4 host:port literals on the http scheme; the scheme is the point of the test
             expect(validateNavigationUrl('http://192.168.1.1:8080/')).toBe('http://192.168.1.1:8080/');
         });
 
         it('accepts bracketed IPv6 literals', () => {
             // URL parser handles IPv6 validity; this just confirms we don't
             // reject the bracketed form via the hostname char check.
+            // eslint-disable-next-line sonarjs/no-clear-text-protocols -- deliberate http:// URL exercising the bracketed IPv6 literal path
             expect(validateNavigationUrl('http://[::1]/')).toBe('http://[::1]/');
         });
     });

@@ -146,6 +146,26 @@ interface GifTabState {
      */
     recording:      boolean
     /**
+     * L-EB stop-after-stop guard. Set `true` the moment `stop_recording`
+     * returns the session's frame count to a caller — whether the session
+     * ended via an explicit `stop_recording` or via an auto-stop whose
+     * frames the first `stop_recording` then drained. A SUBSEQUENT
+     * `stop_recording` against the same (still-in-map, `recording === false`)
+     * state observes this flag and returns the zeroed `notStarted` envelope
+     * instead of re-reporting the already-consumed frame count.
+     *
+     * Why a flag and not just `recording === false`: an *auto-stopped*
+     * session also has `recording === false` but its frames have NOT yet
+     * been reported — the first `stop_recording` after an auto-stop is the
+     * caller's only chance to learn what was captured, so it must return the
+     * real counts. `stoppedConsumed` separates "stopped, counts already
+     * delivered" from "stopped, counts still pending delivery".
+     *
+     * Reset to `false` by `start_recording` (a fresh session is a clean
+     * slate — see the Pass #10 frames/pausedMs reset).
+     */
+    stoppedConsumed: boolean
+    /**
      * Monotonic session counter. Bumped on every `start_recording` (after a
      * teardown). Capture closures capture the session at scheduling time and
      * only push frames if their captured session matches `state.session` —
@@ -350,12 +370,13 @@ function getOrCreateState(tabId: number, timerApi: GifTimerApi): GifTabState {
             }
         }
         state = {
-            frames:    [],
-            recording: false,
-            session:   0,
-            timer:     undefined,
-            startTime: timerApi.now(),
-            pausedMs:  0,
+            frames:          [],
+            recording:       false,
+            stoppedConsumed: false,
+            session:         0,
+            timer:           undefined,
+            startTime:       timerApi.now(),
+            pausedMs:        0,
         };
         stateByTab.set(tabId, state);
     }
@@ -532,6 +553,12 @@ async function startRecording(
     // calling `start_recording` again.
     state.frames = [];
     state.pausedMs = 0;
+    // L-EB: a fresh session has not yet been stopped-and-consumed, so clear
+    // the flag the previous session may have left set. Without this, the
+    // very first `stop_recording` of the NEW session would see a stale
+    // `stoppedConsumed === true` and wrongly return the zeroed `notStarted`
+    // envelope instead of the new session's real frame count.
+    state.stoppedConsumed = false;
     // Claim the recording slot BEFORE the await so a concurrent
     // `start_recording` call can't slip into the await window and start a
     // second interval. Bump the session counter so any in-flight captures
@@ -724,12 +751,23 @@ async function stopRecording(
     timerApi: GifTimerApi
 ): Promise<GifCreatorResult> {
     const state = stateByTab.get(params.tabId);
-    if(state === undefined) {
-        // L-05 stop-without-start: no recording state at all for this tabId.
-        // Distinguish from "stop after an explicit stop already cleared state"
-        // via the `notStarted: true` flag so callers can tell a true no-op
-        // apart from a successful stop that just happened to retain zero
-        // frames.
+    // L-05 stop-without-start: no recording state at all for this tabId.
+    // L-EB stop-after-stop: state exists, isn't recording, AND a prior
+    // `stop_recording` already delivered its frame count to a caller
+    // (`stoppedConsumed === true`). In both cases the call is a no-op —
+    // re-reporting the cached frameCount / durationMs would lie to the
+    // caller (it implies a successful stop just happened). Surface the
+    // no-op explicitly via `notStarted: true` with zeroed counts so callers
+    // can tell a real stop from a redundant one.
+    //
+    // The deliberately-NOT-covered case: an *auto-stopped* session
+    // (`recording === false` but `stoppedConsumed === false`). Its frames
+    // have never been reported, so the first `stop_recording` after an
+    // auto-stop still falls through to the success path below and returns
+    // the real counts — that's the caller's only channel to learn what the
+    // auto-stop captured. The success path then sets `stoppedConsumed` so
+    // the SECOND stop becomes the L-EB no-op.
+    if(state === undefined || (state.recording === false && state.stoppedConsumed)) {
         return {
             tabId:      params.tabId,
             action:     'stop_recording',
@@ -765,6 +803,11 @@ async function stopRecording(
         // in the legitimate session.
         state.session += 1;
     }
+    // Reached when EITHER this call performed the explicit stop above OR
+    // the session was already auto-stopped (recording was false but
+    // stoppedConsumed was false). Mark the frame count as consumed so a
+    // subsequent `stop_recording` takes the L-EB no-op branch above.
+    state.stoppedConsumed = true;
     return {
         tabId:      params.tabId,
         action:     'stop_recording',

@@ -196,6 +196,46 @@ describe('gif_creator', () => {
         expect(timer.cleared.size).toBe(0);
     });
 
+    it('L-EB: stop_recording after a successful stop_recording returns notStarted:true with zeroed counts', async () => {
+        // Pass-2 E2E observation: a caller that issues stop twice (e.g. a
+        // safety belt-and-suspenders sequence, or a retry of a stop that
+        // appeared to time out at the IPC layer) would previously see the
+        // SECOND stop return the FIRST stop's cached `frameCount` and
+        // `durationMs`. That's a lie — the second call is a no-op against
+        // already-stopped state, but the response shape implies a successful
+        // stop just happened. Surface that ambiguity explicitly via
+        // `notStarted: true` so callers can distinguish a real stop from a
+        // redundant one.
+        const browser = makeBrowser();
+        const timer = makeTimer();
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        await handler({ action: 'start_recording', tabId: 1 }, {});
+        // Fire one tick so the first stop reports a non-zero, non-cacheable
+        // frameCount/durationMs.
+        timer.fireOnce();
+        await Promise.resolve();
+        await Promise.resolve();
+        timer.nowValue = 1500;
+        const first = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        // Sanity: first stop is a real stop, not a no-op.
+        expect(first.notStarted).toBeUndefined();
+        expect(first.frameCount).toBeGreaterThan(0);
+        expect(first.durationMs).toBeGreaterThan(0);
+        // Second stop: state slot still exists in the map (frames retained for
+        // a potential export), but `recording === false`. Must NOT return the
+        // first stop's frame/duration counts.
+        const second = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        expect(second.notStarted).toBe(true);
+        expect(second.frameCount).toBe(0);
+        expect(second.durationMs).toBe(0);
+        expect(second.action).toBe('stop_recording');
+        expect(second.tabId).toBe(1);
+        // No additional clearInterval call from the second stop — the timer
+        // was already cleared by the first stop, and the new guard short-
+        // circuits before reaching `clearInterval`.
+        expect(timer.cleared.size).toBe(1);
+    });
+
     it('throws TabNotFoundError when start_recording targets a missing tab', async () => {
         const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
         const timer = makeTimer();
