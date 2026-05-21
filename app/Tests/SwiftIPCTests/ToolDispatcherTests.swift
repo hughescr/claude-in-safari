@@ -93,13 +93,22 @@ final class ToolDispatcherTests: XCTestCase {
 
         /// If non-nil, `keyCode(forName:)` looks the name up here first
         /// before throwing `unsupportedKey`. Defaults cover the keys used
-        /// in tests.
+        /// in tests, including the unshifted punctuation base keys that
+        /// the M-01 shifted-decode tests rely on (`/`, `;`, `,`, `.`, `\\`,
+        /// `'`, `[`, `]`, `` ` ``, `-`, `=`).
         var keyMap: [String: CGKeyCode] = [
             "return": 0x24, "enter": 0x24,
             "tab": 0x30, "space": 0x31,
             "backspace": 0x33, "delete": 0x33, "forwarddelete": 0x75,
             "escape": 0x35, "esc": 0x35,
-            "a": 0x00, "b": 0x0B, "c": 0x08, "v": 0x09, "z": 0x06
+            "a": 0x00, "b": 0x0B, "c": 0x08, "v": 0x09, "z": 0x06,
+            // Unshifted punctuation (mirrors CGEventBridge.keyCodeMap)
+            "/":  0x2C, ";":  0x29, ",":  0x2B, ".":  0x2F,
+            "'":  0x27, "[":  0x21, "]":  0x1E, "\\": 0x2A,
+            "`":  0x32, "-":  0x1B, "=":  0x18,
+            // Digit base keys (mirrors CGEventBridge.keyCodeMap)
+            "0":  0x1D, "1":  0x12, "2":  0x13, "3":  0x14, "4":  0x15,
+            "5":  0x17, "6":  0x16, "7":  0x1A, "8":  0x1C, "9":  0x19
         ]
 
         func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws {
@@ -131,6 +140,33 @@ final class ToolDispatcherTests: XCTestCase {
         }
         func keyCode(forName name: String) throws -> CGKeyCode {
             if let v = keyMap[name.lowercased()] { return v }
+            throw BridgeError.unsupportedKey(name)
+        }
+
+        /// Optional shifted-decode entries. When a name appears here it
+        /// takes priority over `keyMap`. Defaults mirror the production
+        /// `CGEventBridge.keyDecodeMap` so dispatcher tests can exercise
+        /// the implicit-shift logic without redundant per-test setup.
+        var decodeMap: [String: (CGKeyCode, CGEventFlags)] = [
+            // Shifted top-row digits
+            "!":  (0x12, .maskShift), "@":  (0x13, .maskShift),
+            "#":  (0x14, .maskShift), "$":  (0x15, .maskShift),
+            "%":  (0x17, .maskShift), "^":  (0x16, .maskShift),
+            "&":  (0x1A, .maskShift), "*":  (0x1C, .maskShift),
+            "(":  (0x19, .maskShift), ")":  (0x1D, .maskShift),
+            // Shifted punctuation
+            "_":  (0x1B, .maskShift), "+":  (0x18, .maskShift),
+            "{":  (0x21, .maskShift), "}":  (0x1E, .maskShift),
+            "|":  (0x2A, .maskShift), ":":  (0x29, .maskShift),
+            "\"": (0x27, .maskShift), "<":  (0x2B, .maskShift),
+            ">":  (0x2F, .maskShift), "?":  (0x2C, .maskShift),
+            "~":  (0x32, .maskShift)
+        ]
+
+        func decodeKeyName(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
+            let lower = name.lowercased()
+            if let entry = decodeMap[lower] { return entry }
+            if let v = keyMap[lower] { return (v, []) }
             throw BridgeError.unsupportedKey(name)
         }
     }
@@ -261,6 +297,12 @@ final class ToolDispatcherTests: XCTestCase {
         // back as `screenCoordinate` (viewport-origin = screen-origin)
         // and return a stub windowMatchURL. Drag tests get the `start`
         // echo too. Tests that need different geometry overwrite this.
+        //
+        // Verify hops (pre-/post-delivery on type/key) are detected by
+        // `_skipActivate: true` and return `activeTabIdInWindow` equal
+        // to the requested `tabId` so the dispatcher's verify always
+        // succeeds in the default case. Tests that want to exercise the
+        // tab-mismatch path override this closure with a custom one.
         dispatcher.dispatchViaSafariOverride = { _, params in
             guard case let .object(obj) = params else {
                 return .object([
@@ -268,6 +310,18 @@ final class ToolDispatcherTests: XCTestCase {
                     "screenCoordinate": .array([.double(0), .double(0)]),
                     "windowMatchURL":   .string("https://stub.test/")
                 ])
+            }
+            // Verify hop: emit a "matching" active-tab response.
+            if case .bool(true)? = obj["_skipActivate"] {
+                var verifyResp: [String: JSONValue] = [
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string("https://stub.test/")
+                ]
+                if let tabId = obj["tabId"] {
+                    verifyResp["activeTabIdInWindow"] = tabId
+                }
+                verifyResp["activeUrlInWindow"] = .string("https://stub.test/")
+                return .object(verifyResp)
             }
             var resp: [String: JSONValue] = [
                 "ok":             .bool(true),
@@ -404,6 +458,335 @@ final class ToolDispatcherTests: XCTestCase {
             XCTAssertEqual(bridge.keyPresses[i*2].keyCode, 0x30)
             XCTAssertEqual(bridge.keyPresses[i*2 + 1].keyCode, 0x24)
         }
+    }
+
+    // MARK: - M-01: shifted-punctuation key combos
+    //
+    // `computer.key text:"/"` (and other shifted punctuation) was
+    // rejected with `unsupportedKey`. The dispatcher now decomposes
+    // shifted chars into (baseKey, .maskShift) via `decodeKeyName`, and
+    // OR-s the implicit shift into user-specified modifiers — `cmd+?`
+    // resolves to `cmd+shift+/`.
+
+    /// Bare `/` is the slash key with no modifiers.
+    func testKey_bareSlash() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("/"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].keyCode, 0x2C)
+        XCTAssertEqual(bridge.keyPresses[0].modifiers, 0)
+    }
+
+    /// Bare `?` decomposes to slash + implicit shift — neither user
+    /// modifiers nor type-fallback are involved.
+    func testKey_bareQuestionMark_decomposesToShiftSlash() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("?"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].keyCode, 0x2C)
+        XCTAssertEqual(bridge.keyPresses[0].modifiers, CGEventFlags.maskShift.rawValue)
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "? must NOT fall through to type — it's in the decode table")
+    }
+
+    /// Bare `:` decomposes to semicolon + implicit shift.
+    func testKey_bareColon_decomposesToShiftSemicolon() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string(":"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].keyCode, 0x29)
+        XCTAssertEqual(bridge.keyPresses[0].modifiers, CGEventFlags.maskShift.rawValue)
+    }
+
+    /// `cmd+?` cleanly combines into `cmd+shift+/`.
+    func testKey_cmdQuestionMark_combinesShiftAndCommand() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("cmd+?"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].keyCode, 0x2C, "base key = slash")
+        let expected = CGEventFlags.maskCommand.union(.maskShift).rawValue
+        XCTAssertEqual(bridge.keyPresses[0].modifiers, expected,
+                       "cmd+? must combine into cmd+shift+/")
+    }
+
+    /// `cmd+/` is the plain slash + command (no implicit shift since `/` is
+    /// in the unshifted table, not the shift-decode table).
+    func testKey_cmdSlash_noImplicitShift() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("cmd+/"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].keyCode, 0x2C)
+        XCTAssertEqual(bridge.keyPresses[0].modifiers, CGEventFlags.maskCommand.rawValue)
+    }
+
+    // MARK: - M-01 part 2: bare single-char fall-through to type
+    //
+    // When a single-character key name is NOT in the table AND no
+    // modifiers were specified, fall through to `type` synthesis instead
+    // of throwing `unsupportedKey`. `computer.key text:"é"` becomes
+    // equivalent to `computer.type text:"é"`.
+
+    /// Bare non-ASCII char with no modifiers falls through to `type`.
+    func testKey_bareNonAsciiChar_fallsThroughToType() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("é"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.typed.count, 1, "é must fall through to type")
+        XCTAssertEqual(bridge.typed[0].text, "é")
+        XCTAssertTrue(bridge.keyPresses.isEmpty,
+                      "no pressKey calls when char falls through to type")
+    }
+
+    /// Modifiers + bare unknown char does NOT fall through. The schema
+    /// guarantees a single recognised key for modifier combos; an
+    /// unknown char must still surface as `unsupportedKey`.
+    func testKey_modifierPlusUnknownChar_throwsUnsupportedKey() async {
+        let bridge = FakeInputBridge()
+        // We expect parseKeySpec → decodeKeyName → throws unsupportedKey.
+        do {
+            let dispatcher = try makeDispatcher(input: bridge)
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("key"),
+                "text":   .string("cmd+é"),
+                "tabId":  .int(1)
+            ]))
+            XCTFail("expected unsupportedKey for cmd+é")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .toolError(.invalidParams, _, _) = err else {
+                XCTFail("expected invalid_params (unsupportedKey), got \(err)")
+                return
+            }
+        } catch {
+            XCTFail("expected DispatchError, got \(error)")
+        }
+        XCTAssertTrue(bridge.typed.isEmpty)
+        XCTAssertTrue(bridge.keyPresses.isEmpty)
+    }
+
+    /// Multi-char unknown name still throws (the fall-through only
+    /// applies to single-char pieces, not arbitrary names).
+    func testKey_unknownMultiCharName_stillThrows() async {
+        let bridge = FakeInputBridge()
+        do {
+            let dispatcher = try makeDispatcher(input: bridge)
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("key"),
+                "text":   .string("frobnitz"),
+                "tabId":  .int(1)
+            ]))
+            XCTFail("expected unsupportedKey for multi-char unknown")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .toolError(.invalidParams, _, _) = err else {
+                XCTFail("expected invalid_params, got \(err)")
+                return
+            }
+        } catch {
+            XCTFail("expected DispatchError, got \(error)")
+        }
+    }
+
+    /// Mixed sequence: bare unknown char + valid key. The bare unknown
+    /// piece falls through to type; the valid key still presses.
+    func testKey_mixedFallThroughAndPress() async throws {
+        let bridge = FakeInputBridge()
+        let dispatcher = try makeDispatcher(input: bridge)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("key"),
+            "text":   .string("é Return"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertEqual(bridge.typed.count, 1)
+        XCTAssertEqual(bridge.typed[0].text, "é")
+        XCTAssertEqual(bridge.keyPresses.count, 1)
+        XCTAssertEqual(bridge.keyPresses[0].keyCode, 0x24)
+    }
+
+    // MARK: - H-02: pre-/post-delivery verify
+    //
+    // `computer.type` and `computer.key` now perform a mailbox round-trip
+    // back to JS to verify the requested tab is the active tab in its
+    // window before AND after delivery. Pre-mismatch → no keystrokes +
+    // `tab_mismatch`. Post-mismatch → `tab_mismatch` with
+    // `bestEstimateMisdeliveredChars`.
+
+    /// Pre-verify reports a DIFFERENT active tab → no delivery; structured
+    /// tab_mismatch error.
+    func testType_preVerifyMismatch_returnsTabMismatchAndDoesNotType() async {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try? makeDispatcher(input: bridge, window: window)
+        XCTAssertNotNil(dispatcher)
+        // Verify hop returns activeTabIdInWindow = 999 (NOT the requested 2).
+        dispatcher?.dispatchViaSafariOverride = { _, params in
+            guard case let .object(obj) = params else {
+                return .object(["ok": .bool(true), "windowMatchURL": .string("https://t/")])
+            }
+            if case .bool(true)? = obj["_skipActivate"] {
+                return .object([
+                    "ok":                  .bool(true),
+                    "windowMatchURL":      .string("https://requested.example.test/"),
+                    "activeTabIdInWindow": .int(999),
+                    "activeUrlInWindow":   .string("https://other.example.test/")
+                ])
+            }
+            return .object([
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://requested.example.test/")
+            ])
+        }
+        do {
+            _ = try await dispatcher!.call(name: "computer", params: params([
+                "action": .string("type"),
+                "text":   .string("hi"),
+                "tabId":  .int(2)
+            ]))
+            XCTFail("expected tab_mismatch on pre-verify failure")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case let .toolError(code, _, data) = err else {
+                XCTFail("expected DispatchError.toolError, got \(err)")
+                return
+            }
+            XCTAssertEqual(code, .tabMismatch, "code must be tabMismatch")
+            // Verify the payload carries the phase + active tab info.
+            guard case let .object(payload)? = data else {
+                XCTFail("expected data payload with extras")
+                return
+            }
+            XCTAssertEqual(payload["phase"], .string("pre"))
+            XCTAssertEqual(payload["requestedTabId"], .int(2))
+            XCTAssertEqual(payload["activeTabIdInWindow"], .int(999))
+        } catch {
+            XCTFail("expected DispatchError, got \(error)")
+        }
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "no keystrokes when pre-verify reports mismatch")
+    }
+
+    /// Post-verify mismatch → tab_mismatch with bestEstimateMisdeliveredChars.
+    /// Keystrokes WERE delivered (we can't recall them) but the caller
+    /// learns they may have landed in the wrong tab.
+    func testType_postVerifyMismatch_returnsTabMismatchWithEstimate() async {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try? makeDispatcher(input: bridge, window: window)
+        XCTAssertNotNil(dispatcher)
+        var verifyCallCount = 0
+        // Pre-verify succeeds (requested tab is active); post-verify
+        // reports a different tab (focus stolen mid-typing).
+        dispatcher?.dispatchViaSafariOverride = { _, params in
+            guard case let .object(obj) = params else {
+                return .object(["ok": .bool(true)])
+            }
+            if case .bool(true)? = obj["_skipActivate"] {
+                verifyCallCount += 1
+                if verifyCallCount == 1 {
+                    // Pre-verify: tab is active.
+                    return .object([
+                        "ok":                  .bool(true),
+                        "windowMatchURL":      .string("https://t/"),
+                        "activeTabIdInWindow": .int(2)
+                    ])
+                } else {
+                    // Post-verify: focus was stolen.
+                    return .object([
+                        "ok":                  .bool(true),
+                        "windowMatchURL":      .string("https://t/"),
+                        "activeTabIdInWindow": .int(888)
+                    ])
+                }
+            }
+            return .object([
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://t/")
+            ])
+        }
+        do {
+            _ = try await dispatcher!.call(name: "computer", params: params([
+                "action": .string("type"),
+                "text":   .string("hello world"),  // 11 chars
+                "tabId":  .int(2)
+            ]))
+            XCTFail("expected tab_mismatch on post-verify failure")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case let .toolError(code, _, data) = err else {
+                XCTFail("expected DispatchError.toolError, got \(err)")
+                return
+            }
+            XCTAssertEqual(code, .tabMismatch)
+            guard case let .object(payload)? = data else {
+                XCTFail("expected data payload")
+                return
+            }
+            XCTAssertEqual(payload["phase"], .string("post"))
+            XCTAssertEqual(payload["activeTabIdInWindow"], .int(888))
+            XCTAssertEqual(payload["bestEstimateMisdeliveredChars"], .int(11),
+                           "post-verify must carry the upper bound of misdelivered chars")
+        } catch {
+            XCTFail("expected DispatchError, got \(error)")
+        }
+        // The keystrokes WERE delivered — we just couldn't recall them.
+        XCTAssertEqual(bridge.typed.count, 1,
+                       "post-verify mismatch is detected AFTER delivery; bridge was called")
+        XCTAssertEqual(verifyCallCount, 2,
+                       "both pre- and post-verify hops fired")
+    }
+
+    /// `setSafariWindowFront` error in `focusTargetWindow` now propagates
+    /// rather than being swallowed. The dispatcher refuses to type when
+    /// it can't put the target window at index 1.
+    func testType_setSafariWindowFrontError_doesNotType() async {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        window.setFrontError = .appleScriptFailed(message: "AE failed", code: -1728)
+        let dispatcher = try? makeDispatcher(input: bridge, window: window)
+        XCTAssertNotNil(dispatcher)
+        dispatcher?.dispatchViaSafariOverride = makeTypeKeyResolverStub(
+            windowMatchURL: "https://t/"
+        )
+        do {
+            _ = try await dispatcher!.call(name: "computer", params: params([
+                "action": .string("type"),
+                "text":   .string("hi"),
+                "tabId":  .int(2)
+            ]))
+            XCTFail("expected error to propagate (no silent misdelivery)")
+        } catch {
+            // Either a DispatchError (mapped via BridgeError) or the
+            // raw BridgeError is acceptable. The critical invariant is
+            // that NO keystrokes were typed.
+        }
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "AE reorder failure must STOP delivery — no silent misdelivery")
+        XCTAssertEqual(window.setFrontCalls, ["https://t/"])
     }
 
     // MARK: - Mouse click routing (predicate-miss → JS fallback)
@@ -688,6 +1071,39 @@ final class ToolDispatcherTests: XCTestCase {
 
     // MARK: - Multi-window correctness (tab-window affinity via AE reorder)
 
+    /// Build a `dispatchViaSafariOverride` for a type/key test that supplies
+    /// `windowMatchURL` on the resolve hop AND emits a matching
+    /// `activeTabIdInWindow` on every verify hop (paired with
+    /// `_skipActivate: true`). Reused by several type/key tests so each
+    /// doesn't have to re-implement the verify-hop response shape.
+    private func makeTypeKeyResolverStub(
+        windowMatchURL: String
+    ) -> (String, JSONValue) async throws -> JSONValue {
+        return { _, params in
+            guard case let .object(obj) = params else {
+                return .object([
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string(windowMatchURL)
+                ])
+            }
+            if case .bool(true)? = obj["_skipActivate"] {
+                var resp: [String: JSONValue] = [
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string(windowMatchURL)
+                ]
+                if let tabId = obj["tabId"] {
+                    resp["activeTabIdInWindow"] = tabId
+                }
+                resp["activeUrlInWindow"] = .string(windowMatchURL)
+                return .object(resp)
+            }
+            return .object([
+                "ok":             .bool(true),
+                "windowMatchURL": .string(windowMatchURL)
+            ])
+        }
+    }
+
     /// `type` / `key` invoke `setSafariWindowFront(matchingTabURL:)` so
     /// Safari reorders its internal window stack to put the target
     /// tab's window (matched by URL) at index 1. Combined with
@@ -697,12 +1113,9 @@ final class ToolDispatcherTests: XCTestCase {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
-        dispatcher.dispatchViaSafariOverride = { _, _ in
-            return .object([
-                "ok":             .bool(true),
-                "windowMatchURL": .string("https://type.example.test/")
-            ])
-        }
+        dispatcher.dispatchViaSafariOverride = makeTypeKeyResolverStub(
+            windowMatchURL: "https://type.example.test/"
+        )
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("type"),
             "text":   .string("hi"),
@@ -718,12 +1131,9 @@ final class ToolDispatcherTests: XCTestCase {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
-        dispatcher.dispatchViaSafariOverride = { _, _ in
-            return .object([
-                "ok":             .bool(true),
-                "windowMatchURL": .string("https://key.example.test/")
-            ])
-        }
+        dispatcher.dispatchViaSafariOverride = makeTypeKeyResolverStub(
+            windowMatchURL: "https://key.example.test/"
+        )
         _ = try await dispatcher.call(name: "computer", params: params([
             "action": .string("key"),
             "text":   .string("Return"),
@@ -756,40 +1166,79 @@ final class ToolDispatcherTests: XCTestCase {
                       "mouse must never invoke AE window reorder — only type/key need it")
     }
 
-    /// AE reorder failure (e.g. window closed between the JS hop and
-    /// the AE call) is logged but not surfaced — events still reach
-    /// Safari via postToPid, possibly to the wrong window. Same
-    /// user-visible behavior as Safari's default routing.
-    func testType_setSafariWindowFrontError_proceedsAnyway() async throws {
+    /// AE reorder failure now PROPAGATES as a structured error (H-02):
+    /// the previous "log + proceed" policy silently misdelivered keystrokes
+    /// when sibling windows shared focus contention. The new policy raises
+    /// the underlying `BridgeError` as a `permission_denied`/`internal_error`
+    /// — whichever the bridge's error code maps to — before any keystrokes
+    /// are synthesised.
+    func testType_setSafariWindowFrontError_propagates() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         window.setFrontError = .appleScriptFailed(
             message: "URL of current tab failed", code: -1728
         )
         let dispatcher = try makeDispatcher(input: bridge, window: window)
-        dispatcher.dispatchViaSafariOverride = { _, _ in
+        dispatcher.dispatchViaSafariOverride = { _, params in
+            // Default-style response that includes windowMatchURL.
+            if case let .object(obj) = params,
+               case .bool(true)? = obj["_skipActivate"] {
+                var resp: [String: JSONValue] = [
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string("https://error.example.test/")
+                ]
+                if let tabId = obj["tabId"] {
+                    resp["activeTabIdInWindow"] = tabId
+                }
+                return .object(resp)
+            }
             return .object([
                 "ok":             .bool(true),
                 "windowMatchURL": .string("https://error.example.test/")
             ])
         }
-        _ = try await dispatcher.call(name: "computer", params: params([
-            "action": .string("type"),
-            "text":   .string("hi"),
-            "tabId":  .int(2)
-        ]))
-        XCTAssertEqual(bridge.typed.count, 1, "type proceeds even when AE reorder fails")
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("type"),
+                "text":   .string("hi"),
+                "tabId":  .int(2)
+            ]))
+            XCTFail("expected setSafariWindowFront error to propagate")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case .toolError = err else {
+                XCTFail("expected DispatchError.toolError, got \(err)")
+                return
+            }
+        } catch {
+            // The propagated BridgeError reaches the caller via mapBridgeError
+            // (called in tryNativeDispatch's catch). Accept either DispatchError
+            // or the raw BridgeError as long as no keystrokes were typed.
+        }
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "AE reorder failure must STOP delivery — no silent misdelivery")
         XCTAssertEqual(window.setFrontCalls, ["https://error.example.test/"])
     }
 
     /// No windowMatchURL in the resolve response → skip the reorder
-    /// entirely. Equivalent to pre-fix behavior (events still reach
-    /// Safari, just not per-tab-routed).
+    /// entirely. The verify hop still succeeds (because the JS stub
+    /// reports `activeTabIdInWindow == requestedTabId`), so delivery
+    /// proceeds — just not per-tab-routed via AE.
     func testType_noWindowMatchURL_skipsReorder() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
-        dispatcher.dispatchViaSafariOverride = { _, _ in
+        dispatcher.dispatchViaSafariOverride = { _, params in
+            guard case let .object(obj) = params else {
+                return .object(["ok": .bool(true)])
+            }
+            // Verify hop still reports the requested tab is active.
+            if case .bool(true)? = obj["_skipActivate"] {
+                var resp: [String: JSONValue] = ["ok": .bool(true)]
+                if let tabId = obj["tabId"] {
+                    resp["activeTabIdInWindow"] = tabId
+                }
+                return .object(resp)
+            }
             // No windowMatchURL field — resolve hop succeeded but JS
             // couldn't read the target tab's URL.
             return .object([
@@ -1339,10 +1788,12 @@ final class ToolDispatcherTests: XCTestCase {
     }
 
     /// When the resolve hop throws on a `type` (no coordinate), the
-    /// dispatcher must SKIP the window-front hop and proceed with the
-    /// keystrokes — events still go to Safari via `postToPid`, just
-    /// possibly to the wrong window.
-    func testType_resolveHopThrows_proceedsWithoutWindowFocus() async throws {
+    /// dispatcher tolerates the focus-hop failure (per-tab focus is
+    /// best-effort) but the SUBSEQUENT pre-delivery verify hop then has
+    /// no way to confirm the requested tab is active — so it surfaces a
+    /// structured `tab_mismatch` rather than typing into an unknown tab.
+    /// This is the safer-than-silent-misdelivery policy introduced by H-02.
+    func testType_resolveHopThrows_raisesTabMismatch() async throws {
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
         let dispatcher = try makeDispatcher(input: bridge, window: window)
@@ -1351,12 +1802,21 @@ final class ToolDispatcherTests: XCTestCase {
                 "executeScript transient failure (simulated)"
             )
         }
-        _ = try await dispatcher.call(name: "computer", params: params([
-            "action": .string("type"),
-            "text":   .string("hi"),
-            "tabId":  .int(1)
-        ]))
-        XCTAssertEqual(bridge.typed.count, 1)
+        do {
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("type"),
+                "text":   .string("hi"),
+                "tabId":  .int(1)
+            ]))
+            XCTFail("expected tab_mismatch when resolve hop throws")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case let .toolError(code, _, _) = err, code == .tabMismatch else {
+                XCTFail("expected .tabMismatch DispatchError, got \(err)")
+                return
+            }
+        }
+        XCTAssertTrue(bridge.typed.isEmpty,
+                      "no keystrokes when pre-verify cannot confirm active tab")
         XCTAssertTrue(window.setFrontCalls.isEmpty,
                       "no setSafariWindowFront call when resolve throws")
     }

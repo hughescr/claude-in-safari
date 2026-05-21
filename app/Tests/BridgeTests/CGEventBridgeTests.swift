@@ -58,6 +58,131 @@ final class CGEventBridgeTests: XCTestCase {
         }
     }
 
+    // MARK: - M-01: shifted-punctuation decode
+    //
+    // Shifted punctuation like `?`, `:`, `/`, `|` was previously rejected
+    // with `unsupportedKey`. The decode-only path now returns
+    // `(baseKeyCode, .maskShift)` so the dispatcher can OR the implicit
+    // flag into any user-specified modifiers and `cmd+?` cleanly resolves
+    // to `cmd+shift+/`.
+
+    /// Bare slash and other unshifted punctuation no longer throw —
+    /// they decode to a base key with no implicit modifiers.
+    func testDecodeKeyName_unshiftedPunctuation() throws {
+        // No implicit shift required.
+        let (slashKey, slashFlags) = try CGEventBridge.decodeKeyName("/")
+        XCTAssertEqual(slashKey, 0x2C)
+        XCTAssertEqual(slashFlags.rawValue, 0)
+
+        let (semiKey, semiFlags) = try CGEventBridge.decodeKeyName(";")
+        XCTAssertEqual(semiKey, 0x29)
+        XCTAssertEqual(semiFlags.rawValue, 0)
+
+        let (commaKey, commaFlags) = try CGEventBridge.decodeKeyName(",")
+        XCTAssertEqual(commaKey, 0x2B)
+        XCTAssertEqual(commaFlags.rawValue, 0)
+    }
+
+    /// Shifted punctuation decomposes into base key + implicit shift.
+    func testDecodeKeyName_shiftedPunctuation() throws {
+        let (qmKey, qmFlags) = try CGEventBridge.decodeKeyName("?")
+        XCTAssertEqual(qmKey, 0x2C, "question-mark base key = kVK_ANSI_Slash")
+        XCTAssertEqual(qmFlags, .maskShift)
+
+        let (colonKey, colonFlags) = try CGEventBridge.decodeKeyName(":")
+        XCTAssertEqual(colonKey, 0x29, "colon base key = kVK_ANSI_Semicolon")
+        XCTAssertEqual(colonFlags, .maskShift)
+
+        let (pipeKey, pipeFlags) = try CGEventBridge.decodeKeyName("|")
+        XCTAssertEqual(pipeKey, 0x2A, "pipe base key = kVK_ANSI_Backslash")
+        XCTAssertEqual(pipeFlags, .maskShift)
+
+        let (tildeKey, tildeFlags) = try CGEventBridge.decodeKeyName("~")
+        XCTAssertEqual(tildeKey, 0x32, "tilde base key = kVK_ANSI_Grave")
+        XCTAssertEqual(tildeFlags, .maskShift)
+    }
+
+    /// Shifted top-row digits — `!`, `@`, `#`, `$`, `%`, `^`, `&`, `*`,
+    /// `(`, `)` — all map to digit base keys + shift.
+    func testDecodeKeyName_shiftedTopRow() throws {
+        let cases: [(String, CGKeyCode)] = [
+            ("!", 0x12), ("@", 0x13), ("#", 0x14), ("$", 0x15),
+            ("%", 0x17), ("^", 0x16), ("&", 0x1A), ("*", 0x1C),
+            ("(", 0x19), (")", 0x1D)
+        ]
+        for (name, expectedKey) in cases {
+            let (key, flags) = try CGEventBridge.decodeKeyName(name)
+            XCTAssertEqual(key, expectedKey, "\(name) base key")
+            XCTAssertEqual(flags, .maskShift, "\(name) implicit shift")
+        }
+    }
+
+    /// `_`, `+`, `{`, `}`, `"`, `<`, `>` complete the shifted-punctuation
+    /// coverage.
+    func testDecodeKeyName_shiftedExtended() throws {
+        let cases: [(String, CGKeyCode)] = [
+            ("_",  0x1B),
+            ("+",  0x18),
+            ("{",  0x21),
+            ("}",  0x1E),
+            ("\"", 0x27),
+            ("<",  0x2B),
+            (">",  0x2F)
+        ]
+        for (name, expectedKey) in cases {
+            let (key, flags) = try CGEventBridge.decodeKeyName(name)
+            XCTAssertEqual(key, expectedKey, "\(name) base key")
+            XCTAssertEqual(flags, .maskShift, "\(name) implicit shift")
+        }
+    }
+
+    /// Letters and digits decode with no implicit modifier — `A` stays
+    /// equivalent to `a` (case is composed via explicit `shift+` modifier).
+    func testDecodeKeyName_lettersStayUnshifted() throws {
+        let (lower, lowerFlags) = try CGEventBridge.decodeKeyName("a")
+        XCTAssertEqual(lower, 0x00)
+        XCTAssertEqual(lowerFlags.rawValue, 0)
+        let (upper, upperFlags) = try CGEventBridge.decodeKeyName("A")
+        XCTAssertEqual(upper, 0x00)
+        XCTAssertEqual(upperFlags.rawValue, 0)
+    }
+
+    /// Multi-character key names that aren't in the table still throw
+    /// `unsupportedKey` — the fall-through only applies to single-char
+    /// piece + no modifiers in `parseKeySequence` (dispatcher level).
+    func testDecodeKeyName_unknownStillThrows() {
+        XCTAssertThrowsError(try CGEventBridge.decodeKeyName("nonsense")) { error in
+            guard case .unsupportedKey = error as? BridgeError else {
+                XCTFail("expected unsupportedKey, got \(error)")
+                return
+            }
+        }
+    }
+
+    /// `keyCode(forName:)` still throws for shifted-punctuation names
+    /// because the historical API doesn't return implicit modifiers.
+    /// Callers needing shift-aware decoding must use `decodeKeyName`.
+    func testKeyCodeForName_shiftedPunctuationStillThrows() {
+        let bridge = CGEventBridge()
+        XCTAssertThrowsError(try bridge.keyCode(forName: "?")) { error in
+            guard case .unsupportedKey = error as? BridgeError else {
+                XCTFail("expected unsupportedKey from keyCode(forName: \"?\"), got \(error)")
+                return
+            }
+        }
+    }
+
+    /// `keyCode(forName:)` DOES resolve the unshifted base punctuation
+    /// (added in the same pass that introduced `keyDecodeMap`) — `/` and
+    /// `;` are valid base-key names now.
+    func testKeyCodeForName_unshiftedPunctuationResolves() throws {
+        let bridge = CGEventBridge()
+        XCTAssertEqual(try bridge.keyCode(forName: "/"), 0x2C)
+        XCTAssertEqual(try bridge.keyCode(forName: ";"), 0x29)
+        XCTAssertEqual(try bridge.keyCode(forName: ","), 0x2B)
+        XCTAssertEqual(try bridge.keyCode(forName: "."), 0x2F)
+    }
+
     // MARK: - Permission gating
     //
     // The bridge requires a target PID in every method signature (for

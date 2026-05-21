@@ -254,11 +254,46 @@ public final class CGEventBridge: InputEventBridge {
 
     /// Looks up a keycode by its symbolic name (case-insensitive). Throws
     /// `BridgeError.unsupportedKey` if not in `keyCodeMap`.
+    ///
+    /// Returns only the base keycode — does NOT decompose shifted punctuation
+    /// like `?` into `shift+/`. Callers that need shift-aware decoding should
+    /// use ``decodeKeyName(_:)`` instead.
     public func keyCode(forName name: String) throws -> CGKeyCode {
         if let value = Self.keyCodeMap[name.lowercased()] {
             return value
         }
         throw BridgeError.unsupportedKey(name)
+    }
+
+    /// Decode a symbolic key name to its (keycode, implicit-modifier) pair.
+    ///
+    /// Shifted punctuation like `?`, `:`, `/`, `|`, `"`, `{`, etc. decomposes
+    /// into the unshifted base key + an implicit `.maskShift` flag. Callers
+    /// (notably `ToolDispatcher.parseKeySpec`) OR the implicit flags into any
+    /// user-specified modifiers so `Cmd+?` produces `Cmd+Shift+/` (the
+    /// Mac-native composition).
+    ///
+    /// Letters and digits stay as base keys with no implicit modifier — `A`
+    /// resolves to `(kVK_ANSI_A, [])` just like `a`. Case-insensitive lookup,
+    /// matching ``keyCode(forName:)`` behavior.
+    ///
+    /// Throws `BridgeError.unsupportedKey` for names not in the table.
+    public static func decodeKeyName(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
+        let lower = name.lowercased()
+        if let entry = keyDecodeMap[lower] {
+            return entry
+        }
+        if let keyCode = keyCodeMap[lower] {
+            return (keyCode, [])
+        }
+        throw BridgeError.unsupportedKey(name)
+    }
+
+    /// Instance shim around ``decodeKeyName(_:)``. Exists so the bridge
+    /// protocol surface (and test fakes) can override the decode without
+    /// touching the static table directly.
+    public func decodeKeyName(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
+        return try Self.decodeKeyName(name)
     }
 
     // MARK: - Internals
@@ -490,5 +525,61 @@ public final class CGEventBridge: InputEventBridge {
         // Digits
         "0": 0x1D, "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15,
         "5": 0x17, "6": 0x16, "7": 0x1A, "8": 0x1C, "9": 0x19,
+        // Unshifted punctuation. The kVK_ANSI_* keycodes match the US ANSI
+        // layout (the layout HID-emitting WebKit hit-tests against). Shifted
+        // variants of these keys live in `keyDecodeMap` below and decompose
+        // to (baseKey, .maskShift) so `cmd+?` resolves to `cmd+shift+/`.
+        ",":  0x2B,  // comma
+        ".":  0x2F,  // period
+        "/":  0x2C,  // slash
+        ";":  0x29,  // semicolon
+        "'":  0x27,  // apostrophe
+        "[":  0x21,  // left bracket
+        "]":  0x1E,  // right bracket
+        "\\": 0x2A,  // backslash
+        "`":  0x32,  // grave / backtick
+        "-":  0x1B,  // minus
+        "=":  0x18,  // equals
+    ]
+
+    /// Symbolic-name → `(virtualKey, implicitFlags)` map. Used by
+    /// ``decodeKeyName(_:)`` so callers can write `?` / `:` / `Cmd+/`
+    /// instead of `shift+/`.
+    ///
+    /// Each entry pairs the printed character with the (unshifted base
+    /// keycode, `.maskShift`) tuple. Mac-native composition: `?` is shift +
+    /// the `/` key (`kVK_ANSI_Slash` = 0x2C), `:` is shift + `;`, etc. The
+    /// dispatcher ORs the implicit flags into any user-specified modifiers
+    /// in `ToolDispatcher.parseKeySpec`, so `Cmd+?` cleanly produces
+    /// `Cmd+Shift+/`.
+    ///
+    /// Letters and digits are intentionally NOT in this map — `A` resolves
+    /// via `keyCodeMap` (lower-cased) with no implicit shift, preserving the
+    /// existing `Cmd+A` / `Cmd+a` semantics (callers compose case via
+    /// explicit modifiers).
+    public static let keyDecodeMap: [String: (CGKeyCode, CGEventFlags)] = [
+        // Shifted top-row digits
+        "!":  (0x12, .maskShift),  // shift+1
+        "@":  (0x13, .maskShift),  // shift+2
+        "#":  (0x14, .maskShift),  // shift+3
+        "$":  (0x15, .maskShift),  // shift+4
+        "%":  (0x17, .maskShift),  // shift+5
+        "^":  (0x16, .maskShift),  // shift+6
+        "&":  (0x1A, .maskShift),  // shift+7
+        "*":  (0x1C, .maskShift),  // shift+8
+        "(":  (0x19, .maskShift),  // shift+9
+        ")":  (0x1D, .maskShift),  // shift+0
+        // Shifted punctuation
+        "_":  (0x1B, .maskShift),  // shift+- (minus → underscore)
+        "+":  (0x18, .maskShift),  // shift+= (equals → plus)
+        "{":  (0x21, .maskShift),  // shift+[ (left brace)
+        "}":  (0x1E, .maskShift),  // shift+] (right brace)
+        "|":  (0x2A, .maskShift),  // shift+\ (backslash → pipe)
+        ":":  (0x29, .maskShift),  // shift+; (semicolon → colon)
+        "\"": (0x27, .maskShift),  // shift+' (apostrophe → double-quote)
+        "<":  (0x2B, .maskShift),  // shift+, (comma → less-than)
+        ">":  (0x2F, .maskShift),  // shift+. (period → greater-than)
+        "?":  (0x2C, .maskShift),  // shift+/ (slash → question-mark)
+        "~":  (0x32, .maskShift),  // shift+` (grave → tilde)
     ]
 }

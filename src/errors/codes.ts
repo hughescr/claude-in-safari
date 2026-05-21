@@ -21,6 +21,18 @@ export const ErrorCode = {
     TabNotFound:        'tab_not_found',
     InvalidRef:         'invalid_ref',
     InvalidState:       'invalid_state',
+    /**
+     * Pre-/post-verify on the native keyboard fast-path detected that the
+     * requested tab was NOT the active tab in its window (either at the
+     * moment of delivery, or focus was stolen mid-delivery). The dispatcher
+     * raises this rather than silently typing into the wrong tab.
+     *
+     * Carried as `data.extras`: `requestedTabId`, `activeTabIdInWindow`,
+     * `activeUrlInWindow`, `phase` ("pre" | "post"), and on post-mismatch
+     * `bestEstimateMisdeliveredChars` (best-guess of the keystroke count
+     * delivered after focus was stolen).
+     */
+    TabMismatch:        'tab_mismatch',
 } as const;
 
 // Pair the runtime `ErrorCode` constant object with a same-named string-literal

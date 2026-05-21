@@ -204,6 +204,17 @@ interface ComputerParams {
      * dispatcher-internal protocol detail.
      */
     resolveOnly?:     boolean
+    /**
+     * Internal sentinel (H-02): pair with `_resolveOnly: true` to suppress
+     * the `tabs.update({active: true})` side-effect — the JS hop reads the
+     * current active-tab state of the requested tab's window without
+     * touching it. Used by the dispatcher's pre-/post-delivery verify on
+     * the native keyboard fast-path so a successful verify isn't a
+     * self-fulfilling prophecy.
+     *
+     * Like `_resolveOnly`, never set by MCP clients.
+     */
+    skipActivate?:    boolean
 }
 
 const MAX_WAIT_SECONDS = 10;
@@ -223,7 +234,7 @@ function parseParams(raw: unknown): ComputerParams {
         action: action as ComputerAction,
         tabId,
     };
-    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly, modifiers } = raw;
+    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly, _skipActivate: skipActivate, modifiers } = raw;
     if(duration !== undefined) {
         if(typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
             throw new InvalidParamsError('computer: duration must be a non-negative number', { received: duration });
@@ -291,6 +302,16 @@ function parseParams(raw: unknown): ComputerParams {
             throw new InvalidParamsError('computer: _resolveOnly must be a boolean', { received: resolveOnly });
         }
         out.resolveOnly = resolveOnly;
+    }
+    if(skipActivate !== undefined) {
+        // Internal sentinel paired with `_resolveOnly: true` for the
+        // pre-/post-delivery verify hop on the native keyboard fast-path.
+        // Suppresses the `tabs.update({active: true})` side-effect so the
+        // verify reads state without changing it.
+        if(typeof skipActivate !== 'boolean') {
+            throw new InvalidParamsError('computer: _skipActivate must be a boolean', { received: skipActivate });
+        }
+        out.skipActivate = skipActivate;
     }
     return out;
 }
@@ -443,6 +464,22 @@ interface ComputerResult {
      * mitigation if URL collisions prove problematic in practice.
      */
     windowMatchURL?:      string
+    /**
+     * Present on `_resolveOnly` responses when the dispatcher pairs the
+     * resolve with `_skipActivate: true` (the pre-/post-delivery verify
+     * hop on the native keyboard fast-path). The id of the currently-
+     * active tab in the requested tab's window. Compared against the
+     * requested `tabId` to detect focus theft before/after CGEvent
+     * keystroke delivery — a mismatch becomes a `tab_mismatch` error
+     * rather than silent misdelivery (H-02).
+     */
+    activeTabIdInWindow?: number
+    /**
+     * URL of the active tab in the requested tab's window. Carried
+     * alongside {@link activeTabIdInWindow} so the dispatcher can
+     * surface a human-readable error payload on mismatch.
+     */
+    activeUrlInWindow?:   string
 }
 
 export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ComputerResult> {
@@ -924,20 +961,27 @@ async function doResolveOnly(
     // computation later runs in the (now-active) target tab's world.
     // The activation is a no-op when the tab is already active and
     // does NOT bring Safari to the foreground.
-    try {
-        const tabsUpdate = findTabsUpdate(deps.browser);
-        if(tabsUpdate !== undefined) {
-            await tabsUpdate(params.tabId, { active: true });
+    //
+    // The pre-/post-delivery verify hop on the native keyboard fast-path
+    // pairs `_resolveOnly: true` with `_skipActivate: true` to suppress
+    // this side-effect — otherwise the verify would re-activate the
+    // requested tab and always "succeed" even when focus was stolen.
+    if(params.skipActivate !== true) {
+        try {
+            const tabsUpdate = findTabsUpdate(deps.browser);
+            if(tabsUpdate !== undefined) {
+                await tabsUpdate(params.tabId, { active: true });
+            }
+        } catch (err) {
+            if(err instanceof Error && /no tab with id/i.test(err.message)) {
+                throw new TabNotFoundError(
+                    `computer.${params.action}: tab ${params.tabId.toString()} not found`,
+                    { tabId: params.tabId }
+                );
+            }
+            // Other failures are non-fatal — Swift can still post events
+            // to Safari's PID; only per-tab window focus is weaker.
         }
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer.${params.action}: tab ${params.tabId.toString()} not found`,
-                { tabId: params.tabId }
-            );
-        }
-        // Other failures are non-fatal — Swift can still post events
-        // to Safari's PID; only per-tab window focus is weaker.
     }
 
     // Tab URL lookup — used by Swift's AppleEvent window-reorder as
@@ -948,6 +992,37 @@ async function doResolveOnly(
     // Best-effort: failure here doesn't block the resolve, the
     // dispatcher just skips the reorder when no URL comes back.
     const windowMatchURL = await tryLookupTabURL(params.tabId, deps);
+
+    // Verify hop short-circuit (H-02): when paired with `_skipActivate:
+    // true`, the dispatcher is asking "what's the active tab in the
+    // requested tab's window?" — not "translate this viewport to screen".
+    // Skip the executeScript injection entirely; just look up the active
+    // tab via `chrome.tabs.query({active:true, windowId})` and return.
+    // The verify response carries `activeTabIdInWindow`,
+    // `activeUrlInWindow`, and `windowMatchURL` (the requested tab's URL).
+    if(params.skipActivate === true) {
+        const out: ComputerResult = {
+            action:  params.action,
+            tabId:   params.tabId,
+            clicked: true,
+        };
+        if(windowMatchURL !== undefined) {
+            out.windowMatchURL = windowMatchURL;
+        }
+        try {
+            const lookup = await lookupActiveTabInRequestedWindow(params.tabId, deps);
+            if(lookup.activeTabId !== undefined) {
+                out.activeTabIdInWindow = lookup.activeTabId;
+            }
+            if(lookup.activeUrl !== undefined) {
+                out.activeUrlInWindow = lookup.activeUrl;
+            }
+        } catch {
+            // Inconclusive — dispatcher pre-verify will fail-closed,
+            // post-verify will swallow.
+        }
+        return out;
+    }
 
     // Decide the viewport coordinate Swift wants translated:
     //   - ref-based:    look up the selector, take rect-center.
@@ -1061,6 +1136,83 @@ async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promis
             );
         }
         return undefined;
+    }
+}
+
+/**
+ * Look up the active tab in the same window as `tabId`. Used by the
+ * verify hop (H-02) on the native keyboard fast-path.
+ *
+ * Steps:
+ *   1. `chrome.tabs.get(tabId)` → resolves the requested tab's
+ *      `windowId`.
+ *   2. `chrome.tabs.query({active: true, windowId})` → finds the
+ *      single active tab in that window.
+ *
+ * Returns `{ activeTabId, activeUrl }`. Either field may be `undefined`
+ * if the lookup fails (no `tabs.get`/`tabs.query`, tab gone, no active
+ * tab in window). Throws `TabNotFoundError` only when `tabs.get`
+ * explicitly reports the tab is gone — that's a hard failure the
+ * dispatcher surfaces verbatim. All other failure modes return
+ * `undefined` fields and let the dispatcher classify them.
+ */
+interface LookupActiveTabResult {
+    activeTabId?: number
+    activeUrl?:   string
+}
+async function lookupActiveTabInRequestedWindow(
+    tabId: number,
+    deps: ComputerHandlerDeps
+): Promise<LookupActiveTabResult> {
+    interface TabRecord {
+        id?:       number
+        url?:      string
+        windowId?: number
+    }
+    interface TabsAPI {
+        get?:   (tabId: number) => Promise<TabRecord>
+        query?: (info: { active?: boolean, windowId?: number }) => Promise<TabRecord[]>
+    }
+    // boundary cast: ComputerHandlerDeps.browser is a minimal structural type; tabs.get/query exist at runtime
+    const tabs = (deps.browser as unknown as { tabs?: TabsAPI }).tabs;
+    if(tabs === undefined || typeof tabs.get !== 'function' || typeof tabs.query !== 'function') {
+        return {};
+    }
+    let windowId: number | undefined;
+    try {
+        const tab = await tabs.get(tabId);
+        if(typeof tab.windowId === 'number') {
+            windowId = tab.windowId;
+        }
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer: tab ${tabId.toString()} not found`,
+                { tabId }
+            );
+        }
+        // Other failures → inconclusive.
+        return {};
+    }
+    if(windowId === undefined) {
+        return {};
+    }
+    try {
+        const matches = await tabs.query({ active: true, windowId });
+        if(!Array.isArray(matches) || matches.length === 0) {
+            return {};
+        }
+        const top = matches[0];
+        const out: LookupActiveTabResult = {};
+        if(typeof top.id === 'number') {
+            out.activeTabId = top.id;
+        }
+        if(typeof top.url === 'string' && top.url.length > 0) {
+            out.activeUrl = top.url;
+        }
+        return out;
+    } catch {
+        return {};
     }
 }
 

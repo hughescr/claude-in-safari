@@ -567,6 +567,12 @@ final class WireProtocolClarityTests: XCTestCase {
                 throw BridgeError.unsupportedKey(name)
             }
         }
+        func decodeKeyName(_ name: String) throws -> (CGKeyCode, CGEventFlags) {
+            // Reuse the existing keycode map. Tests covering implicit-shift
+            // decoding live elsewhere; this bridge exists only to deny
+            // post calls, not to exercise key-name decoding.
+            return (try keyCode(forName: name), [])
+        }
     }
 
     final class DenyingWindowBridge: WindowControlBridge {
@@ -605,8 +611,24 @@ final class WireProtocolClarityTests: XCTestCase {
         // Mouse clicks (left_click, etc.) no longer use the native bridge;
         // they go to JS via dispatchViaSafari and don't hit DenyingInputBridge.
         // The keyboard denial tests (type/key) need a windowMatchURL so
-        // focusTargetWindow can resolve without hanging on real IPC.
-        dispatcher.dispatchViaSafariOverride = { _, _ in
+        // focusTargetWindow can resolve without hanging on real IPC. The
+        // pre-/post-delivery verify hop (`_skipActivate: true`) is answered
+        // with a matching `activeTabIdInWindow` so verify doesn't surface
+        // `tab_mismatch` ahead of the underlying bridge denial we're
+        // testing for.
+        dispatcher.dispatchViaSafariOverride = { _, params in
+            if case let .object(obj) = params,
+               case .bool(true)? = obj["_skipActivate"] {
+                var resp: [String: JSONValue] = [
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string("https://stub.test/")
+                ]
+                if let tabId = obj["tabId"] {
+                    resp["activeTabIdInWindow"] = tabId
+                }
+                resp["activeUrlInWindow"] = .string("https://stub.test/")
+                return .object(resp)
+            }
             return .object([
                 "ok":             .bool(true),
                 "windowMatchURL": .string("https://stub.test/")
