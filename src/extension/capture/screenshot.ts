@@ -74,11 +74,11 @@ function findWindowsUpdate(browser: CaptureBrowserApi): WindowsUpdateFn | undefi
 }
 
 function findTabsQuery(browser: CaptureBrowserApi): TabsQueryFn | undefined {
-    // boundary cast: tabs.query exists at runtime in the Safari polyfill but
-    // is intentionally omitted from CaptureBrowserApi for the same reasons
-    // tabs.update is — keep the contract-browser surface minimal. The N-01
-    // verify-and-retry loop probes for it at runtime; absence is a non-fatal
-    // fall-through to "no verification" (back to H-01 behaviour).
+    // tabs.query is intentionally omitted from CaptureBrowserApi for the same
+    // reasons tabs.update is — keep the contract-browser surface minimal. The
+    // N-01 verify-and-retry loop probes for it at runtime; absence is a
+    // non-fatal fall-through to "no verification" (back to H-01 behaviour).
+    // boundary cast: tabs.query exists at runtime in the Safari polyfill but is not on the typed CaptureBrowserApi surface.
     const t = (browser as unknown as { tabs?: { query?: unknown } }).tabs;
     if(t && typeof t.query === 'function') {
         return t.query as TabsQueryFn;
