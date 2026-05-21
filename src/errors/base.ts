@@ -348,3 +348,27 @@ export class InvalidUrlError extends SafariConnectorError {
         this.name = 'InvalidUrlError';
     }
 }
+
+/**
+ * Screenshot pre-capture activation (`tabs.update({active:true})` +
+ * `windows.update({focused:true})`) succeeded but a subsequent verify
+ * (`tabs.query({active:true, windowId})`) showed a different tab is active,
+ * even after N retries. Indicates multi-agent foreground contention —
+ * another agent's `tabs.update` is racing ours. Carrying
+ * `requestedTabId` / `actuallyActiveTabId` in `data` lets the caller see
+ * which tab won the race.
+ *
+ * Also raised as a defense-in-depth fallback when verify succeeds but
+ * `captureVisibleTab` itself returns an `activeTab`-permission error (the
+ * activation didn't propagate to the capture path before another agent
+ * stole foreground between verify and capture).
+ *
+ * See N-01 in the E2E re-run logs and `src/extension/capture/screenshot.ts`
+ * for the retry loop.
+ */
+export class TabActivationLostError extends SafariConnectorError {
+    public constructor(message: string, data?: unknown) {
+        super(message, ErrorCode.TabActivationLost, data);
+        this.name = 'TabActivationLostError';
+    }
+}

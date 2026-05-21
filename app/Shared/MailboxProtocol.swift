@@ -85,6 +85,13 @@ public enum MailboxErrorCode: String, Codable, Sendable {
     /// handler aborts the rest of the batch on this code so a typo doesn't
     /// fan out to N stuck mailbox round-trips.
     case invalidUrl          = "invalid_url"
+    /// Screenshot pre-capture activation (`tabs.update({active:true})` +
+    /// `windows.update({focused:true})`) succeeded but a subsequent
+    /// `tabs.query({active:true, windowId})` verify showed a different tab
+    /// is active, even after N retries. Indicates multi-agent foreground
+    /// contention — another agent's `tabs.update` is racing ours.
+    /// See `ErrorCode.TabActivationLost` in `src/errors/codes.ts`.
+    case tabActivationLost   = "tab_activation_lost"
 }
 
 // MARK: - Codable JSON value (we preserve `params`/`result` verbatim)

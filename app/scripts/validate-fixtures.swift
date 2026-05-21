@@ -65,6 +65,7 @@ enum MailboxErrorCode: String, Codable, Sendable {
     case invalidState        = "invalid_state"
     case tabMismatch         = "tab_mismatch"
     case invalidUrl          = "invalid_url"
+    case tabActivationLost   = "tab_activation_lost"
 }
 
 indirect enum JSONValue: Codable, Equatable {

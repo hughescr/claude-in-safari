@@ -219,6 +219,7 @@ describe('ErrorCode constants', () => {
             InvalidState:       'invalid_state',
             TabMismatch:        'tab_mismatch',
             InvalidUrl:         'invalid_url',
+            TabActivationLost:  'tab_activation_lost',
         });
     });
 });

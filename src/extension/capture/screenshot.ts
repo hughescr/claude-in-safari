@@ -20,7 +20,7 @@
  * the data URL in hand.
  */
 
-import { TabNotFoundError } from '../../errors';
+import { TabActivationLostError, TabNotFoundError } from '../../errors';
 
 /**
  * Slice of `browser.tabs` the screenshot primitive uses. Mirrors the
@@ -50,6 +50,11 @@ type TabsUpdateFn = (tabId: number, props: { active?: boolean }) => Promise<unkn
 /** Runtime shape for `browser.windows.update(windowId, {focused: true})`. */
 type WindowsUpdateFn = (windowId: number, props: { focused?: boolean }) => Promise<unknown>;
 
+/** Runtime shape for `browser.tabs.query({active:true, windowId})`. */
+type TabsQueryFn = (
+    info: { active?: boolean, windowId?: number }
+) => Promise<{ id?: number }[]>;
+
 function findTabsUpdateForActivate(browser: CaptureBrowserApi): TabsUpdateFn | undefined {
     // boundary cast: CaptureBrowserApi only declares the minimum static shape; tabs.update exists at runtime in the Safari polyfill but is intentionally omitted from the static interface so test browsers with `{url}`-shaped updates (the contract browser) don't have to widen
     const t = (browser as unknown as { tabs?: { update?: unknown } }).tabs;
@@ -64,6 +69,19 @@ function findWindowsUpdate(browser: CaptureBrowserApi): WindowsUpdateFn | undefi
     const w = (browser as unknown as { windows?: { update?: unknown } }).windows;
     if(w && typeof w.update === 'function') {
         return w.update as WindowsUpdateFn;
+    }
+    return undefined;
+}
+
+function findTabsQuery(browser: CaptureBrowserApi): TabsQueryFn | undefined {
+    // boundary cast: tabs.query exists at runtime in the Safari polyfill but
+    // is intentionally omitted from CaptureBrowserApi for the same reasons
+    // tabs.update is — keep the contract-browser surface minimal. The N-01
+    // verify-and-retry loop probes for it at runtime; absence is a non-fatal
+    // fall-through to "no verification" (back to H-01 behaviour).
+    const t = (browser as unknown as { tabs?: { query?: unknown } }).tabs;
+    if(t && typeof t.query === 'function') {
+        return t.query as TabsQueryFn;
     }
     return undefined;
 }
@@ -83,22 +101,72 @@ interface ScreenshotResult {
 }
 
 /**
+ * Maximum number of activate+verify cycles before we give up and raise
+ * `TabActivationLostError`. Tuned to balance recovery from a transient race
+ * against not delaying a real "tab is gone" failure too long.
+ */
+const ACTIVATE_VERIFY_MAX_ATTEMPTS = 3;
+
+/**
+ * Backoff between activate+verify attempts (ms). Just enough to let a
+ * sibling agent's `tabs.update` complete and (in many cases) for the user or
+ * another tool to release foreground.
+ */
+const ACTIVATE_VERIFY_BACKOFF_MS = 50;
+
+/**
+ * Heuristic: detect Safari's `captureVisibleTab` activeTab-permission error.
+ * Matches the verbatim error text reported in the N-01 E2E re-run:
+ *
+ *   "Invalid call to tabs.captureVisibleTab(). Either the 'activeTab'
+ *    permission or granted host permissions for the current website are
+ *    required."
+ *
+ * Used as a defense-in-depth signal: if our verify-and-retry loop just
+ * reported success but `captureVisibleTab` then fails with this error, a
+ * sibling agent stole foreground between the verify and the capture — same
+ * root cause as the verify-mismatch path, surface it the same way.
+ */
+function isActiveTabPermissionError(err: unknown): boolean {
+    if(!(err instanceof Error)) {
+        return false;
+    }
+    return /activeTab.*permission|tabs\.captureVisibleTab/i.test(err.message);
+}
+
+/**
  * Capture the visible viewport of `tabId` as a PNG data URL.
  *
  * Resolves the tab's `windowId` first via `tabs.get` so the capture is scoped
  * to the right window even when the tab isn't currently focused.
  *
- * ## H-01: pre-capture tab activation (Chrome-parity)
+ * ## H-01 + N-01: pre-capture tab activation with verify-and-retry
  *
- * Before calling `captureVisibleTab` we:
+ * Before calling `captureVisibleTab` we, in a loop of up to
+ * {@link ACTIVATE_VERIFY_MAX_ATTEMPTS} attempts:
  *   1. `browser.tabs.update(tabId, {active: true})` — raise the requested tab
- *      to the front of its window. Without this step, `captureVisibleTab`
- *      captures whichever tab happens to be active in the resolved window,
- *      which is rarely what the model intends when it passes a `tabId`.
+ *      to the front of its window.
  *   2. `browser.windows.update(windowId, {focused: true})` — raise the
- *      window itself so the captured tab is actually the visible one
- *      (when Safari has multiple windows, only the focused one's active
- *      tab is rendered).
+ *      window itself so the captured tab is actually the visible one.
+ *   3. `browser.tabs.query({active: true, windowId})` — **verify** the active
+ *      tab in the resolved window is the one we asked for. If a sibling
+ *      agent's `tabs.update` won the race between (1) and this check, the
+ *      returned `id` will be different.
+ *
+ * On verify mismatch we sleep {@link ACTIVATE_VERIFY_BACKOFF_MS} ms and try
+ * again. If we exhaust attempts we raise {@link TabActivationLostError} —
+ * the canonical envelope shape `{code, message, data: {requestedTabId,
+ * actuallyActiveTabId}}`.
+ *
+ * The original H-01 fix worked under single-agent conditions but races under
+ * multi-agent contention: between the activation completing and the capture
+ * firing, a sibling agent's own `tabs.update` could activate THEIR tab, so we
+ * would `captureVisibleTab` the wrong tab. The E2E re-run (B1-BA) saw this
+ * fail with the explicit:
+ *   "Invalid call to tabs.captureVisibleTab(). Either the 'activeTab'
+ *    permission or granted host permissions for the current website are
+ *    required."
+ * proving the activation didn't propagate before captureVisibleTab fired.
  *
  * This **deliberately** differs from the mouse-path passive stance
  * documented in `CLAUDE.md` ("Mouse fast-path is passively gated — do not
@@ -108,13 +176,21 @@ interface ScreenshotResult {
  * screenshot path is the ONLY place we activate; clicks / hovers / scrolls
  * stay passive.
  *
- * Activation failures are non-fatal — we log nothing (no logger in this
- * module) and proceed with capture. The worst case is the wrong tab gets
- * captured, which is no worse than the pre-fix behaviour.
+ * Activation calls (the inner `tabs.update` / `windows.update`) are still
+ * best-effort within each attempt — a sandbox-quirk failure on one of them
+ * doesn't short-circuit the verify; we let the verify decide whether the
+ * loop made progress. The ONLY hard failure is `tabs.get` (then mapped to
+ * `TabNotFoundError`) and the post-retry verify-mismatch (raising
+ * `TabActivationLostError`).
+ *
+ * If `tabs.query` is unavailable on the runtime (minimal test browser, older
+ * polyfill), the verify step is skipped and we fall back to H-01 behaviour
+ * — a best-effort single-shot activation.
  */
 export async function captureTabScreenshot(
     browser: CaptureBrowserApi,
-    tabId: number
+    tabId: number,
+    options: CaptureOptions = {}
 ): Promise<ScreenshotResult> {
     let windowId: number | undefined;
     try {
@@ -127,42 +203,158 @@ export async function captureTabScreenshot(
         throw err;
     }
 
-    // H-01: pre-capture activation. See docstring above for the rationale.
-    // Both calls are best-effort: a failure here doesn't block the capture.
-    // The `tabs.update`/`windows.update` shapes are intentionally NOT declared
-    // on the static `CaptureBrowserApi` interface (so the contract browser's
-    // `{url}`-shaped tabs.update can coexist); we probe at runtime instead.
     const tabsUpdate = findTabsUpdateForActivate(browser);
+    const windowsUpdate = findWindowsUpdate(browser);
+    const tabsQuery = findTabsQuery(browser);
+
+    // Best-effort activation. When tabs.query (and therefore a real verify)
+    // isn't available, this is the only chance we get; perform it once and
+    // fall through to capture — that's the original H-01 behaviour.
+    if(tabsQuery === undefined) {
+        await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
+        const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+        return {
+            imageId: allocateImageId(),
+            format:  'png',
+            dataUrl,
+        };
+    }
+
+    // N-01 verify-and-retry loop. Drives at least one activation attempt;
+    // on each mismatch we backoff briefly (letting a contending agent's
+    // tabs.update settle) and retry. After ACTIVATE_VERIFY_MAX_ATTEMPTS
+    // mismatches we raise TabActivationLostError.
+    let lastActiveTabId: number | undefined;
+    const sleepFn = options.sleep ?? defaultSleep;
+    for(let attempt = 1; attempt <= ACTIVATE_VERIFY_MAX_ATTEMPTS; attempt += 1) {
+        await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
+
+        const verified = await verifyActive(tabsQuery, windowId, tabId);
+        lastActiveTabId = verified.activeTabId;
+        if(verified.matches) {
+            // Verify succeeded — proceed with capture. Defense in depth: a
+            // sibling agent could still steal foreground between this verify
+            // and the captureVisibleTab call. If captureVisibleTab returns
+            // the canonical activeTab-permission error, treat it as the
+            // same root cause and raise TabActivationLostError.
+            try {
+                const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+                return {
+                    imageId: allocateImageId(),
+                    format:  'png',
+                    dataUrl,
+                };
+            } catch (err) {
+                if(isActiveTabPermissionError(err)) {
+                    throw new TabActivationLostError(
+                        'Could not maintain target tab as active long enough to capture. '
+                        + 'A sibling agent or user may be contending for foreground. Retry.',
+                        { requestedTabId: tabId, actuallyActiveTabId: lastActiveTabId }
+                    );
+                }
+                throw err;
+            }
+        }
+
+        // Mismatch — backoff before the next activate+verify cycle, unless
+        // this was the final attempt (no need to sleep on the way out).
+        if(attempt < ACTIVATE_VERIFY_MAX_ATTEMPTS) {
+            await sleepFn(ACTIVATE_VERIFY_BACKOFF_MS);
+        }
+    }
+
+    throw new TabActivationLostError(
+        'Could not maintain target tab as active long enough to capture. '
+        + 'A sibling agent or user may be contending for foreground. Retry.',
+        { requestedTabId: tabId, actuallyActiveTabId: lastActiveTabId }
+    );
+}
+
+/**
+ * Test seam — lets unit tests inject a deterministic sleep so the retry
+ * backoff doesn't introduce real wall-clock delay. Not used in production
+ * (we always fall through to `defaultSleep`).
+ */
+export interface CaptureOptions {
+    sleep?: (ms: number) => Promise<void>
+}
+
+function defaultSleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
+}
+
+/**
+ * One round of best-effort activation. Failures here don't short-circuit the
+ * verify-and-retry loop — they're observable through the next verify (which
+ * either sees the right tab active or doesn't). A `no tab with id` error on
+ * `tabs.update` is the one exception: it means the tab vanished between the
+ * `tabs.get` probe and this call, so we surface a clean `TabNotFoundError`.
+ */
+async function tryActivate(
+    tabsUpdate: TabsUpdateFn | undefined,
+    windowsUpdate: WindowsUpdateFn | undefined,
+    tabId: number,
+    windowId: number | undefined
+): Promise<void> {
     if(tabsUpdate !== undefined) {
         try {
             await tabsUpdate(tabId, { active: true });
         } catch (err) {
-            // A `no tab with id` error here means the tab was closed between
-            // the `tabs.get` probe above and this update — fall through to
-            // the typed error path so the model sees a clean tab_not_found.
             if(err instanceof Error && /no tab with id/i.test(err.message)) {
                 throw new TabNotFoundError(`screenshot: tab ${tabId.toString()} not found`, { tabId });
             }
             // Other failures (Safari not focused, sandbox quirks) are
-            // non-fatal — capture continues with whatever tab is currently
-            // active in the target window.
+            // non-fatal — let the verify step decide whether the
+            // activation propagated.
         }
     }
-    if(windowId !== undefined) {
-        const windowsUpdate = findWindowsUpdate(browser);
-        if(windowsUpdate !== undefined) {
-            try {
-                await windowsUpdate(windowId, { focused: true });
-            } catch {
-                // Non-fatal — see comment above.
-            }
+    if(windowId !== undefined && windowsUpdate !== undefined) {
+        try {
+            await windowsUpdate(windowId, { focused: true });
+        } catch {
+            // Non-fatal — see comment above.
         }
     }
+}
 
-    const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
-    return {
-        imageId: allocateImageId(),
-        format:  'png',
-        dataUrl,
-    };
+interface VerifyResult {
+    matches:      boolean
+    activeTabId?: number
+}
+
+/**
+ * Query the active tab in `windowId` and compare against `expectedTabId`.
+ * Returns the queried `activeTabId` so the caller can carry it into the
+ * `TabActivationLostError` envelope. A query failure is reported as
+ * `{matches: false}` with `activeTabId: undefined` — same shape as a
+ * mismatch — so the loop will keep retrying rather than silently capturing.
+ */
+async function verifyActive(
+    tabsQuery: TabsQueryFn,
+    windowId: number | undefined,
+    expectedTabId: number
+): Promise<VerifyResult> {
+    if(windowId === undefined) {
+        // Without a windowId we can't scope the query — fall through to
+        // "matches" so the loop doesn't deadlock. This is rare: tabs.get
+        // would have to have returned a tab without a windowId.
+        return { matches: true };
+    }
+    try {
+        const matches = await tabsQuery({ active: true, windowId });
+        if(!Array.isArray(matches) || matches.length === 0) {
+            return { matches: false };
+        }
+        const top = matches[0];
+        const activeTabId = typeof top.id === 'number' ? top.id : undefined;
+        return {
+            matches: activeTabId === expectedTabId,
+            ...(activeTabId === undefined ? {} : { activeTabId }),
+        };
+    } catch {
+        // Query failure → treat as a verify miss; the loop will retry.
+        return { matches: false };
+    }
 }
