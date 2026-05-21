@@ -13,8 +13,9 @@
 
 import {
     InvalidParamsError,
-    InvalidRefError,
     InvariantViolationError,
+    RefStaleError,
+    RefUnknownError,
     TabNotFoundError
 } from '../../errors';
 import { type RefMap, validateRefId } from '../../shared';
@@ -116,17 +117,26 @@ function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tab
     return first.result;
 }
 
+/**
+ * `world` is selectable: `javascript_tool` runs user-supplied code in MAIN
+ * (the page's globals are the whole point), while `form_input` runs in
+ * ISOLATED (it looks up `inj_<N>` registry keys allocated by
+ * `find`/`read_page`, which live in the extension's content-script
+ * `globalThis` — not the page's `window`). See commits a9a3cf4 + b1929ec
+ * for the security rationale behind the ISOLATED registry placement.
+ */
 function callExecuteScript<T, A extends unknown[]>(
     deps: InputHandlerDeps,
     tabId: number,
     func: (...args: A) => T,
-    args: A
+    args: A,
+    world: 'MAIN' | 'ISOLATED' = 'MAIN'
 ): Promise<ExecuteScriptFrameResult<T>[]> {
     return deps.browser.scripting.executeScript<T, A>({
         target: { tabId },
         func,
         args,
-        world:  'MAIN',
+        world,
     });
 }
 
@@ -315,12 +325,28 @@ export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown,
         const { ref, value, tabId } = parseFormInputParams(rawParams);
         const entry = deps.refMap.resolve(tabId, ctx.mcpUuid, ref);
         if(entry === undefined) {
-            throw new InvalidRefError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
+            // The background `RefMap` has no record of this ref. The model
+            // either invented the id, copied it from a different tab/MCP
+            // scope, or the scope was evicted (FIFO / TTL / `find`-reset /
+            // tab-close). Surface as `ref_unknown` so the caller can
+            // distinguish "I made this id up" from "I had it but the DOM
+            // moved" (which is `ref_stale`, raised by the injected helper).
+            throw new RefUnknownError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
         }
-        const args: InjectedFormInputArgs = { selector: entry.selector, value };
+        // `entry.selector` here is the ISOLATED-world registry key
+        // (`inj_<N>`) recorded at allocation time by `findInjected` /
+        // `readPageInjected`. The field name is legacy from before the
+        // registry moved into ISOLATED (commits a9a3cf4 / b1929ec) — we
+        // keep it for snapshot/storage backwards-compatibility but the
+        // injected function strictly treats it as a registry key, never
+        // a CSS selector.
+        const args: InjectedFormInputArgs = { refKey: entry.selector, value };
         let frames: ExecuteScriptFrameResult<InjectedFormInputResult>[];
         try {
-            frames = await callExecuteScript(deps, tabId, formInputInjected, [args]);
+            // ISOLATED world: the `__csc_ref_registry__v1` WeakMap that
+            // resolves `inj_<N>` keys lives on the extension content-script
+            // world's `globalThis`. MAIN world has no visibility into it.
+            frames = await callExecuteScript(deps, tabId, formInputInjected, [args], 'ISOLATED');
         } catch (err) {
             if(err instanceof Error && /no tab with id/i.test(err.message)) {
                 throw new TabNotFoundError(`form_input: tab ${tabId.toString()} not found`, { tabId });
@@ -328,6 +354,18 @@ export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown,
             throw err;
         }
         const result = unwrapFrame(frames, 'form_input', tabId);
+        if(!result.applied && result.reason === 'ref-stale') {
+            // Ref was in the RefMap but the ISOLATED registry no longer
+            // has a live element for it — the page rerendered, the
+            // element was GC'd, or top-frame navigation cleared the
+            // ISOLATED-world `globalThis`. Surface as `ref_stale` so
+            // the model knows the cure is re-issuing `read_page` (not
+            // double-checking the id).
+            throw new RefStaleError(
+                `form_input: ref "${ref}" is stale — the DOM element is no longer attached`,
+                { ref, tabId, reason: result.reason }
+            );
+        }
         const out: FormInputResult = {
             ref,
             value:   result.value,

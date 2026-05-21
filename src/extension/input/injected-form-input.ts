@@ -1,8 +1,8 @@
 /**
- * Page-world injected function for `form_input`.
+ * ISOLATED-world injected function for `form_input`.
  *
- * Locates the element by CSS selector (passed in from the background after
- * resolving the user-supplied `ref_id` through the per-tab ref-map), then sets
+ * Locates the element by ISOLATED-world registry key (`inj_<N>`, allocated by
+ * `find` / `read_page` and recorded in the per-tab `RefMap`), then sets
  * its value:
  *   - HTMLInputElement type=checkbox/radio  → element.checked = !!value
  *   - HTMLSelectElement (single-select)     → match by option.value first,
@@ -38,8 +38,18 @@
  */
 
 export interface InjectedFormInputArgs {
-    selector: string
-    value:    string | number | boolean | string[]
+    /**
+     * Registry key (`inj_<N>`) for the element to update. This is NOT a
+     * CSS selector — it is an opaque ISOLATED-world WeakMap key allocated
+     * by `find` / `read_page` and stored in the background `RefMap`'s
+     * `selector` field (the field name is legacy from before commit b1929ec
+     * moved the registry into ISOLATED). The handler at
+     * `src/extension/input/handlers.ts` forwards the value verbatim and the
+     * lookup happens through `globalThis.__csc_ref_registry__v1.idToRef`
+     * below — never via `document.querySelector`.
+     */
+    refKey: string
+    value:  string | number | boolean | string[]
 }
 
 export interface InjectedFormInputResult {
@@ -98,11 +108,49 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
         return { applied: false, value: echoValue(args.value), reason: 'value-array-too-long' };
     }
 
-    const doc = globalThis.document;
-    const el = doc.querySelector(args.selector);
-    if(el === null) {
-        return { applied: false, value: echoValue(args.value), reason: 'element-not-found' };
+    /**
+     * Inline ISOLATED-world registry lookup.
+     *
+     * This block intentionally duplicates the shape used in `findInjected`
+     * and `readPageInjected` (see those files for the canonical doc-comment
+     * on threat model). It MUST stay in lockstep with them — if the
+     * registry shape ever changes, update all three sites together.
+     *
+     * Why inline (not imported / shared helper): `executeScript({func})`
+     * serialises the function body and re-evaluates it in the target
+     * tab's ISOLATED world. Closures over module-scope helpers do not
+     * survive that round-trip — only the function's own source text
+     * does.
+     *
+     * Why NO `??=` here: the registry MUST already exist by the time we
+     * see a `refKey` — `find` / `read_page` allocated the id. If the
+     * registry is undefined (top-frame navigation cleared the ISOLATED
+     * world, the page was reloaded, etc.) the ref is definitionally
+     * stale. Returning `applied:false, reason:'ref-stale'` lets the
+     * handler emit a precise wire code.
+     */
+    interface Registry {
+        elToId:  WeakMap<Element, string>
+        idToRef: Map<string, WeakRef<Element>>
+        counter: number
     }
+    const REGISTRY_KEY = '__csc_ref_registry__v1';
+    const gThis = globalThis as Record<string, unknown>;
+    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
+    if(registry === undefined) {
+        return { applied: false, value: echoValue(args.value), reason: 'ref-stale' };
+    }
+    const weakRef = registry.idToRef.get(args.refKey);
+    const candidate = weakRef?.deref() ?? null;
+    if(candidate?.isConnected !== true) {
+        if(weakRef !== undefined) {
+            // Drop the dead entry so the WeakMap can release any
+            // remaining references and free memory.
+            registry.idToRef.delete(args.refKey);
+        }
+        return { applied: false, value: echoValue(args.value), reason: 'ref-stale' };
+    }
+    const el: Element = candidate;
 
     // eslint-disable-next-line unicorn/consistent-function-scoping -- nested helper kept inside so the entire body serializes as a single self-contained function for executeScript({ func }).
     function fire(target: Element): void {

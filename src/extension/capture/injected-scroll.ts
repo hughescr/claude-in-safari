@@ -165,30 +165,67 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
 }
 
 export interface InjectedScrollToArgs {
-    selector: string
+    /**
+     * Registry key (`inj_<N>`) allocated by `find` / `read_page`. NOT a CSS
+     * selector — the lookup happens through
+     * `globalThis.__csc_ref_registry__v1.idToRef` in ISOLATED world. The
+     * background handler forwards `refMap.resolve(...).selector` here
+     * verbatim (the field name is legacy from before b1929ec).
+     */
+    refKey: string
 }
 
 export interface InjectedScrollToResult {
     scrolled: boolean
+    /**
+     * `'ref-stale'` when the registry has no live element for `refKey`
+     * (page rerendered, element GC'd, navigation cleared the ISOLATED
+     * `globalThis`). The handler maps this to `RefStaleError`.
+     */
     reason?:  string
 }
 
 /**
- * Scroll the element matching `selector` into view. The element comes from
- * a ref-map lookup performed by the background before injection.
+ * ISOLATED-world: resolve `refKey` through the `__csc_ref_registry__v1`
+ * WeakMap and scroll the element into view.
+ *
+ * Self-contained for `executeScript({func})` serialization. The registry
+ * init block intentionally duplicates the shape used in `findInjected` /
+ * `readPageInjected` / `formInputInjected`; all sites must stay in
+ * lockstep.
  */
 export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToResult {
-    const el = globalThis.document.querySelector(args.selector);
-    if(el === null) {
-        return { scrolled: false, reason: 'element-not-found' };
+    interface Registry {
+        elToId:  WeakMap<Element, string>
+        idToRef: Map<string, WeakRef<Element>>
+        counter: number
+    }
+    const REGISTRY_KEY = '__csc_ref_registry__v1';
+    const gThis = globalThis as Record<string, unknown>;
+    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
+    if(registry === undefined) {
+        return { scrolled: false, reason: 'ref-stale' };
+    }
+    const weakRef = registry.idToRef.get(args.refKey);
+    const el = weakRef?.deref() ?? null;
+    if(el?.isConnected !== true) {
+        if(weakRef !== undefined) {
+            registry.idToRef.delete(args.refKey);
+        }
+        return { scrolled: false, reason: 'ref-stale' };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     return { scrolled: true };
 }
 
 export interface InjectedHoverArgs {
-    /** Optional selector for ref-based hover; falls back to coordinate. */
-    selector?:  string
+    /**
+     * Optional ISOLATED-world registry key (`inj_<N>`) for ref-based hover.
+     * When set, the function runs in ISOLATED to resolve the ref via
+     * `__csc_ref_registry__v1`. When unset, the call runs in MAIN and uses
+     * `(x,y)` + `elementFromPoint` instead.
+     */
+    refKey?:    string
     x?:         number
     y?:         number
     /** Optional modifier keys in "key+key" format, e.g. "cmd+shift". */
@@ -197,6 +234,10 @@ export interface InjectedHoverArgs {
 
 export interface InjectedHoverResult {
     hovered: boolean
+    /**
+     * `'ref-stale'` when the ref-bearing variant's registry lookup
+     * comes back empty. Handler maps to `RefStaleError`.
+     */
     reason?: string
 }
 
@@ -212,14 +253,34 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
     let el: Element | null = null;
     let cx = 0;
     let cy = 0;
-    if(typeof args.selector === 'string') {
-        el = globalThis.document.querySelector(args.selector);
-        if(el !== null) {
-            el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
-            const rect = el.getBoundingClientRect();
-            cx = Math.round(rect.left + rect.width / 2);
-            cy = Math.round(rect.top + rect.height / 2);
+    if(typeof args.refKey === 'string') {
+        // ISOLATED-world registry lookup. The block intentionally duplicates
+        // `findInjected` / `readPageInjected` / `formInputInjected` for
+        // page-world serialization (no shared module helpers).
+        interface Registry {
+            elToId:  WeakMap<Element, string>
+            idToRef: Map<string, WeakRef<Element>>
+            counter: number
         }
+        const REGISTRY_KEY = '__csc_ref_registry__v1';
+        const gThis = globalThis as Record<string, unknown>;
+        const registry = gThis[REGISTRY_KEY] as Registry | undefined;
+        if(registry === undefined) {
+            return { hovered: false, reason: 'ref-stale' };
+        }
+        const weakRef = registry.idToRef.get(args.refKey);
+        const candidate = weakRef?.deref() ?? null;
+        if(candidate?.isConnected !== true) {
+            if(weakRef !== undefined) {
+                registry.idToRef.delete(args.refKey);
+            }
+            return { hovered: false, reason: 'ref-stale' };
+        }
+        el = candidate;
+        el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+        const rect = el.getBoundingClientRect();
+        cx = Math.round(rect.left + rect.width / 2);
+        cy = Math.round(rect.top + rect.height / 2);
     } else if(typeof args.x === 'number' && typeof args.y === 'number') {
         cx = args.x;
         cy = args.y;
@@ -310,8 +371,13 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
 export interface InjectedClickArgs {
     /** Click variant. Maps to a specific MouseEvent type / detail count. */
     kind:       'left' | 'right' | 'double' | 'triple'
-    /** CSS selector resolved from a ref-map entry (set by the BG worker). */
-    selector:   string
+    /**
+     * ISOLATED-world registry key (`inj_<N>`) for the click target. The
+     * background `RefMap`'s `selector` field stores it (legacy field name
+     * predates b1929ec moving the registry into ISOLATED). Lookup happens
+     * via `__csc_ref_registry__v1.idToRef`, never `querySelector`.
+     */
+    refKey:     string
     /** Optional modifier keys in "key+key" format, e.g. "cmd+shift". */
     modifiers?: string
 }
@@ -390,10 +456,30 @@ export interface InjectedClickResult {
  * Events have `isTrusted: false`. Sites gating on `isTrusted` may not respond.
  */
 export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
-    const el = globalThis.document.querySelector(args.selector);
-    if(el === null) {
-        return { clicked: false, reason: 'element-not-found' };
+    // ISOLATED-world registry lookup; mirrors `findInjected` etc. The block
+    // is inlined because `executeScript({func})` serialization cannot
+    // follow imports — every site that needs the registry duplicates the
+    // shape verbatim.
+    interface Registry {
+        elToId:  WeakMap<Element, string>
+        idToRef: Map<string, WeakRef<Element>>
+        counter: number
     }
+    const REGISTRY_KEY = '__csc_ref_registry__v1';
+    const gThis = globalThis as Record<string, unknown>;
+    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
+    if(registry === undefined) {
+        return { clicked: false, reason: 'ref-stale' };
+    }
+    const weakRef = registry.idToRef.get(args.refKey);
+    const candidate = weakRef?.deref() ?? null;
+    if(candidate?.isConnected !== true) {
+        if(weakRef !== undefined) {
+            registry.idToRef.delete(args.refKey);
+        }
+        return { clicked: false, reason: 'ref-stale' };
+    }
+    const el = candidate;
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
     const x = Math.round(rect.left + rect.width / 2);
