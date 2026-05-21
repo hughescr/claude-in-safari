@@ -332,7 +332,7 @@ so they are not mistaken for accidental:
 | `computer.*click*.result.defaults`   | Whether page handlers called `preventDefault()` on each step of a synthetic click sequence.                                            | Low      | Functionally equivalent to the model running `el.addEventListener('click', e => console.log(e.defaultPrevented))` itself via `javascript_tool`; the field just surfaces it without an explicit eval. |
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches.                                                    | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
-| `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `InvalidRefError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts`. |
+| `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `RefStaleError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts` and `src/extension/dom/ref-resolver.ts`. |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
 If a future surface adds a higher-severity leak (e.g. cross-origin DOM
@@ -352,7 +352,7 @@ graceful failures or partial results rather than wire-level errors.
 
 | Limitation                                          | Affected tools                                          | Behavior |
 |-----------------------------------------------------|---------------------------------------------------------|----------|
-| **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `InvalidRefError` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. |
+| **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `code: "ref_stale"` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors) for the full taxonomy. |
 | **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
 | **`read_network_requests` buffer persists across navigation; `limit` returns newest** | `read_network_requests` | **Safari divergence from Chrome connector.** The per-tab network capture buffer is **not** cleared on navigation, including cross-domain navigation. Entries from before a navigate remain readable until the caller passes `clear: true` or the tab closes. The Chrome connector auto-clears on cross-domain navigation; this connector intentionally does not, since agents typically benefit from seeing pre-navigation requests alongside post-navigation ones. `limit: N` returns the **N most recent** requests (the tail of the FIFO buffer — equivalent to `slice(-N)`), not the N oldest. To get the oldest N entries, drain without a limit and slice client-side. |
 | **`read_network_requests` saturation on ad-heavy sites** | `read_network_requests` | **L-06 (2026-05-20 E2E pass).** Pages that issue dozens of tracker/analytics requests per page-load can saturate both the per-tab buffer (`maxNetworkBufferPerTab`, default 2000) and the per-call `limit` (default 250). Mitigations baked in: (1) the FIFO buffer cap was raised from 500→2000 to extend the visible window; (2) the default per-call `limit` was raised from 100→250; (3) `read_network_requests` accepts an `excludeHosts: string[]` param to drop noisy hosts at filter time (BEFORE the limit slice) so the visible budget is spent on requests the caller actually wants. Entries are case-insensitive literal hostnames (`"foo.com"`) or left-anchored wildcards (`"*.foo.com"`). Match cost is bounded by `MAX_EXCLUDE_HOSTS = 64` entries of ≤253 chars each. Composes with `urlPattern` (intersection — both must allow the entry through). |
@@ -387,6 +387,70 @@ test pass. They are documented here so callers don't have to rediscover them.
 `id` is a UUID v4 string (`crypto.randomUUID()` in TS, `UUID().uuidString` in
 Swift). For request/response pairs the value correlates the two; for `hello`
 and `heartbeat` it is informational.
+
+### `ref_id` namespace
+
+`read_page` and `find` allocate stable wire-level identifiers shaped
+`ref_<digits>` (e.g. `ref_1`, `ref_2`, …) that ref-consuming tools
+(`form_input`, `computer.left_click(ref:)`, `computer.scroll_to`,
+`computer.hover(ref:)`, etc.) use to point back at a DOM element. The
+counter has two non-obvious properties worth pinning down (L-07):
+
+- **Per-tab, per-MCP-scope.** The same `ref_1` minted in tab A is
+  unrelated to the `ref_1` minted in tab B, and the same `ref_1` minted
+  by MCP session X is unrelated to MCP session Y's `ref_1` on the same
+  tab. The background `RefMap` is keyed by `(tabId, mcpUuid)`; cross-tab
+  / cross-MCP id reuse silently routes to a different scope and almost
+  always produces a `ref_unknown` error at use-time. See
+  `src/extension/dom/ref-map.ts`.
+- **Monotonic within a scope; reset by `find`, not by `read_page`.**
+  Inside a single `(tabId, mcpUuid)` scope, the counter is monotonically
+  increasing across `read_page` calls — successive `read_page` calls
+  on the same tab observe the next id (`ref_5`, `ref_6`, …), they do
+  NOT reset to `ref_1`. `find`, by contrast, clears the scope (and
+  therefore resets the counter to `1`) before allocating a fresh batch
+  — that's why `find` results always start at `ref_1` and the previous
+  call's refs become `ref_unknown`. Eviction (FIFO past 4096 refs per
+  scope, TTL sweep at 1 hour, tab-close, scope-cap eviction past 16 MCP
+  scopes per tab) also clears refs out of band — the counter does NOT
+  rewind on eviction (it would risk re-issuing an id the model has
+  already cached against a different element).
+
+The page-world half of the namespace lives in
+`globalThis.__csc_ref_registry__v1` on the **ISOLATED** content-script
+world (see the "Known information leaks" table above for the security
+rationale). The keys there are shaped `inj_<N>` — a separate counter
+allocated by `findInjected` / `readPageInjected`. The background
+`RefMap` stores the `inj_<N>` key as the `selector` field of each
+`ref_<N>` entry (legacy field name predates the move into ISOLATED).
+End consumers should NEVER see `inj_<N>` on the wire — it's an
+implementation detail of the cross-world bridge in
+`src/extension/dom/ref-resolver.ts`.
+
+### Ref-resolution errors
+
+Tools that consume `ref_id`s emit two narrowly-scoped error codes
+(plus the parse-time `invalid_ref` for malformed inputs):
+
+- **`ref_unknown`**: the supplied `ref_id` is well-formed
+  (`/^ref_\d+$/`) but the background `RefMap` has no entry for it in
+  the current `(tabId, mcpUuid)` scope. Causes: the model invented the
+  id, copied it across tab/MCP scopes, or the scope was evicted
+  (FIFO / TTL / `find`-reset / tab-close).
+- **`ref_stale`**: the `RefMap` had the entry but the ISOLATED-world
+  registry no longer has a live `Element` for the corresponding
+  `inj_<N>` key. Causes: the page rerendered between the originating
+  `read_page` / `find` and this call; the element was removed from the
+  DOM and garbage-collected; top-frame navigation cleared the ISOLATED
+  `globalThis` (taking the registry with it).
+- **`invalid_ref`** (legacy umbrella): parse-time rejection by
+  `validateRefId` — the value didn't match `/^ref_\d+$/`. Retained for
+  back-compat with wire consumers that switch on `invalid_ref`; new
+  code should prefer the narrower codes above.
+
+The recovery in all three cases is the same — re-issue `read_page` /
+`find` on the target tab — but the narrower codes let the model
+diagnose what went wrong on its own behalf.
 
 ## Framing
 

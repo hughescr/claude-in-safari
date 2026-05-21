@@ -18,6 +18,8 @@ export {
     PermissionDeniedError,
     TabNotFoundError,
     InvalidRefError,
+    RefUnknownError,
+    RefStaleError,
     InvalidStateError,
     InvalidUrlError
 } from './base';

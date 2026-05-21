@@ -57,7 +57,19 @@ public enum MailboxErrorCode: String, Codable, Sendable {
     case internalError       = "internal_error"
     case permissionDenied    = "permission_denied"
     case tabNotFound         = "tab_not_found"
+    // Legacy umbrella for ref-resolution failures. `validateRefId`
+    // (parse-time allowlist rejection of malformed `ref_<digits>`)
+    // continues to throw this. New code prefers `refUnknown` / `refStale`.
     case invalidRef          = "invalid_ref"
+    // L-02 (cluster 1 / B-01 follow-up): the supplied `ref_id` is
+    // well-formed but the background `RefMap` has no entry for it under
+    // the current (tabId, mcpUuid) scope. See `docs/PROTOCOL.md`
+    // "Ref-resolution errors".
+    case refUnknown          = "ref_unknown"
+    // L-02: the RefMap had the entry but the ISOLATED-world registry
+    // no longer has a live element for the corresponding `inj_<N>` key
+    // (the page rerendered between `read_page`/`find` and this call).
+    case refStale            = "ref_stale"
     case invalidState        = "invalid_state"
     /// Pre-/post-verify on the native keyboard fast-path detected that the
     /// requested tab was NOT the active tab in its window (either at the

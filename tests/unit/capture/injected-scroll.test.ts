@@ -92,8 +92,13 @@ interface FakeRectOpts {
 }
 
 class FakeElement {
-    /** Map of "data-claude-ref" attribute to selector resolution. Read-only. */
-    refAttr:             string;
+    /**
+     * Registry key (`inj_<N>`) the element is registered under in the
+     * test's fake `__csc_ref_registry__v1`. Production code looks elements
+     * up via the registry, not via `querySelector` — see
+     * `src/extension/dom/ref-resolver.ts`.
+     */
+    refKey:              string;
     rectOpts:            FakeRectOpts;
     received:            CapturedEvent[];
     listeners:           Map<string, ((ev: FakeEvent) => void)[]>;
@@ -101,8 +106,16 @@ class FakeElement {
     /** Always null — FakeElement has no DOM parent; stops tryFocus upward walk. */
     parentElement = null;
 
-    constructor(refAttr: string, rectOpts: FakeRectOpts) {
-        this.refAttr = refAttr;
+    /**
+     * `Node.isConnected` proxy. The injected click helper rejects refs
+     * whose elements have `isConnected === false`, matching the real DOM
+     * "detached subtree" case. Tests can toggle this to drive the
+     * `ref-stale` branch.
+     */
+    isConnected = true;
+
+    constructor(refKey: string, rectOpts: FakeRectOpts) {
+        this.refKey = refKey;
         this.rectOpts = rectOpts;
         this.received = [];
         this.listeners = new Map<string, ((ev: FakeEvent) => void)[]>();
@@ -167,24 +180,46 @@ class FakeDocument {
         this.elements.push(el);
     }
 
-    querySelector(selector: string): FakeElement | null {
-        // Recognize `[data-claude-ref="X"]` patterns only — that's the ref-map
-        // selector shape used by the production code. The `]` inside a
-        // character class needs to be escaped to keep `regexp/strict` happy.
-        const match = /^\[data-claude-ref="([^"]+)"\]$/.exec(selector);
-        if(match === null) {
-            return null;
+    /**
+     * Retained for legacy callers (e.g. coordinate-based hover via
+     * `elementFromPoint`). Ref-based actions no longer go through
+     * querySelector — they look up via the registry in
+     * `installRegistry()` below. Returns null because no production
+     * code path passes CSS selectors to the ref-bearing helpers.
+     */
+    querySelector(_selector: string): FakeElement | null {
+        return null;
+    }
+
+    /**
+     * Build a fake `__csc_ref_registry__v1` populated with the registered
+     * elements. Production code in the ISOLATED world consults this
+     * registry; tests must install it on `globalThis` so the injected
+     * helpers' lookups succeed.
+     */
+    installRegistry(root: Record<string, unknown>): void {
+        const idToRef = new Map<string, { deref: () => unknown }>();
+        for(const el of this.elements) {
+            idToRef.set(el.refKey, { deref: () => (el.isConnected ? el : null) });
         }
-        const ref = match[1];
-        return this.elements.find(e => e.refAttr === ref) ?? null;
+        root.__csc_ref_registry__v1 = {
+            elToId:  new WeakMap(),
+            idToRef,
+            counter: idToRef.size,
+        };
     }
 }
 
 interface InstalledGlobals {
     document:           FakeDocument
     restore:            () => void
-    /** Convenience: install a fresh element with the given ref + rect. */
-    addElement:         (ref: string, rect: FakeRectOpts) => FakeElement
+    /**
+     * Install a fresh element registered under `refKey` (an ISOLATED-world
+     * registry key, shape `inj_<N>`). The element is automatically pushed
+     * into `globalThis.__csc_ref_registry__v1.idToRef` so the injected
+     * helpers can resolve it.
+     */
+    addElement:         (refKey: string, rect: FakeRectOpts) => FakeElement
     /** Remove `globalThis.PointerEvent` to exercise the legacy fallback path. */
     removePointerEvent: () => void
 }
@@ -204,18 +239,26 @@ function installPageGlobals(): InstalledGlobals {
     remember('MouseEvent');
     remember('PointerEvent');
     remember('Event');
+    remember('__csc_ref_registry__v1');
 
     const document = new FakeDocument();
     root.document = document;
     root.MouseEvent = FakeMouseEvent;
     root.PointerEvent = FakePointerEvent;
     root.Event = FakeEvent;
+    // Empty registry up front; addElement re-installs after each new element
+    // so the registry stays in sync with the document's element list.
+    document.installRegistry(root);
 
     return {
         document,
-        addElement: (ref, rect) => {
-            const el = new FakeElement(ref, rect);
+        addElement: (refKey, rect) => {
+            const el = new FakeElement(refKey, rect);
             document.register(el);
+            // Re-install: registry is keyed by refKey; the new element
+            // needs to be discoverable for the production helpers to
+            // resolve it.
+            document.installRegistry(root);
             return el;
         },
         removePointerEvent: () => {
@@ -244,16 +287,20 @@ describe('clickInjected', () => {
         env.restore();
     });
 
-    it('returns element-not-found when the selector matches nothing', () => {
-        const result = clickInjected({ selector: '[data-claude-ref="missing"]', kind: 'left' });
+    it('returns ref-stale when the registry has no element for the refKey (cluster 1)', () => {
+        // Post-cluster-1: the lookup happens via the ISOLATED-world
+        // `__csc_ref_registry__v1` WeakMap, not querySelector. A missing
+        // key is reported as `ref-stale` so the handler can map it to
+        // `RefStaleError` for the wire.
+        const result = clickInjected({ refKey: 'inj_missing', kind: 'left' });
         expect(result.clicked).toBe(false);
-        expect(result.reason).toBe('element-not-found');
+        expect(result.reason).toBe('ref-stale');
         expect(result.coordinate).toBeUndefined();
     });
 
     it('left click dispatches hover-entry then pointerdown -> mousedown -> pointerup -> mouseup -> click with composed:true', () => {
         const el = env.addElement('ref_1', { left: 100, top: 50, width: 80, height: 40 });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_1"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_1', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.visible).toBe(true);
         // Bounding-rect center is (140, 70).
@@ -308,7 +355,7 @@ describe('clickInjected', () => {
 
     it('right click ends with contextmenu and uses button:2', () => {
         const el = env.addElement('ref_r', DEFAULT_RECT);
-        const result = clickInjected({ selector: '[data-claude-ref="ref_r"]', kind: 'right' });
+        const result = clickInjected({ refKey: 'ref_r', kind: 'right' });
         expect(result.clicked).toBe(true);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
         // Hover-entry events precede down/up/contextmenu.
@@ -340,7 +387,7 @@ describe('clickInjected', () => {
 
     it('double click dispatches two full sequences and a final dblclick', () => {
         const el = env.addElement('ref_d', DEFAULT_RECT);
-        const result = clickInjected({ selector: '[data-claude-ref="ref_d"]', kind: 'double' });
+        const result = clickInjected({ refKey: 'ref_d', kind: 'double' });
         expect(result.clicked).toBe(true);
         const summary = el.received.map(e => `${e.type}:${e.detail.toString()}`);
         // Hover-entry events (detail:0) precede two click cycles followed by dblclick.
@@ -367,7 +414,7 @@ describe('clickInjected', () => {
 
     it('triple click dispatches three full sequences plus a dblclick after the second click', () => {
         const el = env.addElement('ref_t', DEFAULT_RECT);
-        const result = clickInjected({ selector: '[data-claude-ref="ref_t"]', kind: 'triple' });
+        const result = clickInjected({ refKey: 'ref_t', kind: 'triple' });
         expect(result.clicked).toBe(true);
         const summary = el.received.map(e => `${e.type}:${e.detail.toString()}`);
         // Hover-entry events (detail:0) precede three click cycles.
@@ -409,7 +456,7 @@ describe('clickInjected', () => {
         el.addEventListener('pointerover', () => {
             seen.push('pointerover');
         });
-        clickInjected({ selector: '[data-claude-ref="ref_listen"]', kind: 'left' });
+        clickInjected({ refKey: 'ref_listen', kind: 'left' });
         // pointerover fires before pointerdown; click fires last.
         expect(seen).toEqual(['pointerover', 'pointerdown', 'click:1:true']);
     });
@@ -417,7 +464,7 @@ describe('clickInjected', () => {
     it('falls back to the mouse-only sequence when PointerEvent is unavailable', () => {
         const el = env.addElement('ref_legacy', DEFAULT_RECT);
         env.removePointerEvent();
-        const result = clickInjected({ selector: '[data-claude-ref="ref_legacy"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_legacy', kind: 'left' });
         expect(result.clicked).toBe(true);
         const types = el.received.map(e => `${e.ctorName}:${e.type}`);
         // No PointerEvents — hover-entry events are mouse-only, then mousedown/mouseup/click.
@@ -433,7 +480,7 @@ describe('clickInjected', () => {
 
     it('marks visible:false when the element has a zero-area rect (e.g. display:none) but still dispatches events', () => {
         const el = env.addElement('ref_hidden', { left: 0, top: 0, width: 0, height: 0 });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_hidden"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_hidden', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.visible).toBe(false);
         // Rect center is (0, 0) — events still fire so listeners run.
@@ -446,13 +493,13 @@ describe('clickInjected', () => {
     it('marks visible:false when the rect has nonzero width but zero height (AND semantics)', () => {
         // The spec for "occupies area" requires BOTH dimensions to be nonzero.
         env.addElement('ref_thin', { left: 10, top: 20, width: 200, height: 0 });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_thin"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_thin', kind: 'left' });
         expect(result.visible).toBe(false);
     });
 
     it('marks visible:true when the rect has nonzero width AND height', () => {
         env.addElement('ref_visible', { left: 10, top: 20, width: 200, height: 40 });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_visible"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_visible', kind: 'left' });
         expect(result.visible).toBe(true);
     });
 
@@ -461,7 +508,7 @@ describe('clickInjected', () => {
         el.addEventListener('pointerdown', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_pdcancel"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_pdcancel', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.defaults).toBeDefined();
         expect(result.defaults?.pointerdown).toBe(true);
@@ -492,7 +539,7 @@ describe('clickInjected', () => {
         el.addEventListener('click', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_clickcancel"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_clickcancel', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.click).toBe(true);
         expect(result.defaults?.pointerdown).toBe(false);
@@ -503,7 +550,7 @@ describe('clickInjected', () => {
         el.addEventListener('contextmenu', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_ctxcancel"]', kind: 'right' });
+        const result = clickInjected({ refKey: 'ref_ctxcancel', kind: 'right' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.contextmenu).toBe(true);
     });
@@ -513,7 +560,7 @@ describe('clickInjected', () => {
         el.addEventListener('dblclick', (ev) => {
             ev.preventDefault();
         });
-        const result = clickInjected({ selector: '[data-claude-ref="ref_dblcancel"]', kind: 'double' });
+        const result = clickInjected({ refKey: 'ref_dblcancel', kind: 'double' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.dblclick).toBe(true);
     });
@@ -524,7 +571,7 @@ describe('clickInjected', () => {
             ev.preventDefault();
         });
         env.removePointerEvent();
-        const result = clickInjected({ selector: '[data-claude-ref="ref_legacy_def"]', kind: 'left' });
+        const result = clickInjected({ refKey: 'ref_legacy_def', kind: 'left' });
         expect(result.clicked).toBe(true);
         expect(result.defaults?.pointerdown).toBeUndefined();
         expect(result.defaults?.pointerup).toBeUndefined();

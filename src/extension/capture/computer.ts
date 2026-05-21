@@ -74,9 +74,10 @@
 
 import {
     InvalidParamsError,
-    InvalidRefError,
     InvariantViolationError,
     NotSupportedError,
+    RefStaleError,
+    RefUnknownError,
     TabNotFoundError
 } from '../../errors';
 import { type RefMap, validateRefId } from '../../shared';
@@ -359,17 +360,28 @@ function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], action: string, t
     return first.result;
 }
 
+/**
+ * `world` is selectable per call: coordinate-based actions (no ref) run
+ * in MAIN since they hit-test via `elementFromPoint` and don't need the
+ * ISOLATED-world registry. Ref-bearing actions (left_click(ref:),
+ * hover(ref:), scroll_to, _resolveOnly with ref) run in ISOLATED because
+ * the `__csc_ref_registry__v1` WeakMap that resolves `inj_<N>` keys lives
+ * on the extension content-script global — MAIN has no visibility into
+ * it. See commits a9a3cf4 + b1929ec for the security rationale behind
+ * placing the registry in ISOLATED.
+ */
 function callExecuteScript<T, A extends unknown[]>(
     deps: ComputerHandlerDeps,
     tabId: number,
     func: (...args: A) => T,
-    args: A
+    args: A,
+    world: 'MAIN' | 'ISOLATED' = 'MAIN'
 ): Promise<ExecuteScriptFrameResult<T>[]> {
     return deps.browser.scripting.executeScript<T, A>({
         target: { tabId },
         func,
         args,
-        world:  'MAIN',
+        world,
     });
 }
 
@@ -634,22 +646,26 @@ async function doScrollTo(
     }
     const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if(entry === undefined) {
-        // Distinct from `InvalidParamsError`: the ref is well-formed (it
-        // passed `validateRefId` at parse time) but no longer present in the
-        // per-tab ref-map — typically because the tab was reloaded/navigated
-        // since `read_page` last allocated it. `InvalidRefError` signals
-        // "re-issue read_page", whereas `InvalidParamsError` would imply the
-        // caller sent garbage. Mirrors `doRefClick`'s behavior so the model
-        // sees a consistent error code across all ref-accepting actions.
-        throw new InvalidRefError(
+        // L-02: the ref passed `validateRefId` (well-formed `ref_<digits>`)
+        // but the background `RefMap` has no record of it for this
+        // (tab, mcp) scope — the model invented it, copied across scopes,
+        // or the scope was evicted. Distinct from `RefStaleError` which
+        // means the entry existed but the live DOM is gone. The model
+        // recovers in both cases by re-issuing `read_page` / `find`, but
+        // the precise code lets it surface a better diagnostic.
+        throw new RefUnknownError(
             `computer.scroll_to: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
             { ref: params.ref, tabId: params.tabId }
         );
     }
-    const args: InjectedScrollToArgs = { selector: entry.selector };
+    // `entry.selector` is the ISOLATED-world registry key (`inj_<N>`),
+    // not a CSS selector (field name is legacy from before b1929ec moved
+    // the registry into ISOLATED).
+    const args: InjectedScrollToArgs = { refKey: entry.selector };
     let frames: ExecuteScriptFrameResult<InjectedScrollToResult>[];
     try {
-        frames = await callExecuteScript(deps, params.tabId, scrollToInjected, [args]);
+        // ISOLATED world: `__csc_ref_registry__v1` resolution lives there.
+        frames = await callExecuteScript(deps, params.tabId, scrollToInjected, [args], 'ISOLATED');
     } catch (err) {
         if(err instanceof Error && /no tab with id/i.test(err.message)) {
             throw new TabNotFoundError(`computer.scroll_to: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
@@ -658,12 +674,13 @@ async function doScrollTo(
     }
     const result = unwrapFrame(frames, 'scroll_to', params.tabId);
     if(!result.scrolled) {
-        // Ref was in the map but the element vanished from the live DOM
-        // between `read_page` and now (page rerendered). Same semantic as
-        // `doRefClick`: throw `InvalidRefError` so the caller knows to
-        // re-issue `read_page` rather than re-trying with the stale ref.
-        throw new InvalidRefError(
-            `computer.scroll_to: ref "${params.ref}" did not resolve to an element on the live page`,
+        // L-02: the RefMap entry existed but the ISOLATED registry lookup
+        // came back empty — the page rerendered between `read_page` /
+        // `find` and now. Distinct from `ref_unknown` (no map entry); the
+        // model can use the difference to decide whether to re-read the
+        // page or double-check the id it sent.
+        throw new RefStaleError(
+            `computer.scroll_to: ref "${params.ref}" is stale — the DOM element is no longer attached`,
             { ref: params.ref, tabId: params.tabId, reason: result.reason }
         );
     }
@@ -689,15 +706,16 @@ async function doHover(
     if(usingRef) {
         const entry = deps.refMap.resolve(params.tabId, mcpUuid, ref);
         if(entry === undefined) {
-            // See doScrollTo / doRefClick: ref well-formed but absent from
-            // the per-tab map — escalate to `InvalidRefError` so the model
-            // gets a uniform "re-issue read_page" signal.
-            throw new InvalidRefError(
+            // L-02: well-formed but no RefMap entry — emit `ref_unknown`
+            // so the model can distinguish "id never existed" from
+            // "id existed but DOM moved" (`ref_stale`, below).
+            throw new RefUnknownError(
                 `computer.hover: ref "${ref}" not found for tab ${params.tabId.toString()}`,
                 { ref, tabId: params.tabId }
             );
         }
-        args.selector = entry.selector;
+        // Registry key (`inj_<N>`), not CSS — field name is legacy.
+        args.refKey = entry.selector;
     } else if(params.coordinate === undefined) {
         throw new InvalidParamsError('computer.hover: either ref or coordinate is required');
     } else {
@@ -709,7 +727,10 @@ async function doHover(
     }
     let frames: ExecuteScriptFrameResult<InjectedHoverResult>[];
     try {
-        frames = await callExecuteScript(deps, params.tabId, hoverInjected, [args]);
+        // Ref path runs in ISOLATED (registry lookup); coordinate path
+        // runs in MAIN (uses `elementFromPoint`, doesn't touch registry).
+        const world: 'MAIN' | 'ISOLATED' = usingRef ? 'ISOLATED' : 'MAIN';
+        frames = await callExecuteScript(deps, params.tabId, hoverInjected, [args], world);
     } catch (err) {
         if(err instanceof Error && /no tab with id/i.test(err.message)) {
             throw new TabNotFoundError(`computer.hover: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
@@ -724,8 +745,8 @@ async function doHover(
         // legitimate user query, not a stale ref. Refs, by contrast, were
         // earned via `read_page` and silent failure would leave the model
         // with no recovery path other than refetching anyway.
-        throw new InvalidRefError(
-            `computer.hover: ref "${ref}" did not resolve to an element on the live page`,
+        throw new RefStaleError(
+            `computer.hover: ref "${ref}" is stale — the DOM element is no longer attached`,
             { ref, tabId: params.tabId, reason: result.reason }
         );
     }
@@ -859,7 +880,7 @@ async function doClick(
         return out;
     }
 
-    // Ref-based click: resolve selector, scroll into view, dispatch.
+    // Ref-based click: resolve registry key, scroll into view, dispatch.
     if(typeof params.ref !== 'string') {
         throw new InvalidParamsError(
             `computer.${action}: ref or coordinate is required`,
@@ -868,19 +889,25 @@ async function doClick(
     }
     const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if(entry === undefined) {
-        throw new InvalidRefError(
+        // L-02: no RefMap entry → `ref_unknown`. See doScrollTo / doHover.
+        throw new RefUnknownError(
             `computer.${action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
             { ref: params.ref, tabId: params.tabId }
         );
     }
+    // entry.selector is an ISOLATED registry key (`inj_<N>`); the legacy
+    // field name predates the registry's move into ISOLATED.
     const args: InjectedClickArgs = {
         kind,
-        selector:  entry.selector,
+        refKey:    entry.selector,
         modifiers: params.modifiers,
     };
     let frames: ExecuteScriptFrameResult<InjectedClickResult>[];
     try {
-        frames = await callExecuteScript(deps, params.tabId, clickInjected, [args]);
+        // ISOLATED: clickInjected resolves the ref via the registry; the
+        // synthetic event dispatch reaches all listeners regardless of
+        // world because both worlds share the same live DOM.
+        frames = await callExecuteScript(deps, params.tabId, clickInjected, [args], 'ISOLATED');
     } catch (err) {
         if(err instanceof Error && /no tab with id/i.test(err.message)) {
             throw new TabNotFoundError(
@@ -892,8 +919,11 @@ async function doClick(
     }
     const result = unwrapFrame(frames, action, params.tabId);
     if(!result.clicked) {
-        throw new InvalidRefError(
-            `computer.${action}: ref "${params.ref}" did not resolve to an element on the live page`,
+        // L-02: RefMap had the entry but the ISOLATED registry no longer
+        // has a live element for that key — page rerendered / element
+        // GC'd. `ref_stale` so the model knows to re-read.
+        throw new RefStaleError(
+            `computer.${action}: ref "${params.ref}" is stale — the DOM element is no longer attached`,
             { ref: params.ref, tabId: params.tabId, reason: result.reason }
         );
     }
@@ -1038,15 +1068,14 @@ async function doResolveOnly(
     if(typeof params.ref === 'string') {
         const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
         if(entry === undefined) {
-            throw new InvalidRefError(
+            // L-02: well-formed ref but no RefMap entry → `ref_unknown`.
+            throw new RefUnknownError(
                 `computer.${params.action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
                 { ref: params.ref, tabId: params.tabId }
             );
         }
-        // Inject and read back: rect-center + `window.screenX/Y` in a
-        // single hop. The result also carries `screenX/Y` so we can
-        // translate the OTHER drag endpoint with the same window
-        // offsets without a second injection.
+        // entry.selector is the ISOLATED registry key (`inj_<N>`); the
+        // injectRefCoordinate hop runs in ISOLATED to resolve it.
         const refResult = await injectRefCoordinate(entry.selector, params, deps);
         const out: ComputerResult = {
             action:     params.action,
@@ -1265,13 +1294,17 @@ interface RefCoordinateResult {
  * re-issue `read_page`; maps "no tab" to `TabNotFoundError`.
  */
 async function injectRefCoordinate(
-    selector: string,
+    refKey: string,
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<{ x: number, y: number, visible: boolean, screenX?: number, screenY?: number }> {
     let frames: ExecuteScriptFrameResult<RefCoordinateResult>[];
     try {
-        frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ selector }]);
+        // ISOLATED: refCoordinateInjected resolves `inj_<N>` via the
+        // `__csc_ref_registry__v1` WeakMap, which only exists in the
+        // extension's ISOLATED world. window.screenX/Y are equally
+        // readable from ISOLATED.
+        frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ refKey }], 'ISOLATED');
     } catch (err) {
         if(err instanceof Error && /no tab with id/i.test(err.message)) {
             throw new TabNotFoundError(
@@ -1283,8 +1316,10 @@ async function injectRefCoordinate(
     }
     const result = unwrapFrame(frames, params.action, params.tabId);
     if(!result.found || result.x === undefined || result.y === undefined) {
-        throw new InvalidRefError(
-            `computer.${params.action}: ref "${params.ref ?? ''}" did not resolve to an element on the live page`,
+        // L-02: RefMap had the entry but the registry lookup came back
+        // empty → page rerendered / element GC'd. `ref_stale`.
+        throw new RefStaleError(
+            `computer.${params.action}: ref "${params.ref ?? ''}" is stale — the DOM element is no longer attached`,
             { ref: params.ref, tabId: params.tabId, reason: result.reason }
         );
     }
@@ -1396,9 +1431,9 @@ function windowScreenOriginInjected(): RefCoordinateResult {
  * coordinate. No `devicePixelRatio` scaling: all these properties and
  * `CGEvent` operate in logical CSS px / points.
  */
-function refCoordinateInjected(args: { selector: string }): RefCoordinateResult {
+function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
     // Geometry computation is inlined because `executeScript` serializes
-    // this function and runs it in the page world; captured closures
+    // this function and runs it in the ISOLATED world; captured closures
     // would NOT be available across that boundary.
     const w = globalThis.window;
     let screenX: number | undefined;
@@ -1418,9 +1453,28 @@ function refCoordinateInjected(args: { selector: string }): RefCoordinateResult 
         screenX = w.screenX + (w.outerWidth - w.innerWidth);
         screenY = w.screenY + (w.outerHeight - w.innerHeight);
     }
-    const el = globalThis.document.querySelector(args.selector);
-    if(el === null) {
-        return { found: false, reason: 'element-not-found', screenX, screenY };
+    // ISOLATED-world registry lookup. The block intentionally duplicates
+    // the shape in `findInjected` / `readPageInjected` / `formInputInjected`;
+    // all four sites must stay in lockstep on the registry shape. See
+    // `dom/ref-resolver.ts` for the canonical doc-comment on this pattern.
+    interface Registry {
+        elToId:  WeakMap<Element, string>
+        idToRef: Map<string, WeakRef<Element>>
+        counter: number
+    }
+    const REGISTRY_KEY = '__csc_ref_registry__v1';
+    const gThis = globalThis as Record<string, unknown>;
+    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
+    if(registry === undefined) {
+        return { found: false, reason: 'ref-stale', screenX, screenY };
+    }
+    const weakRef = registry.idToRef.get(args.refKey);
+    const el = weakRef?.deref() ?? null;
+    if(el?.isConnected !== true) {
+        if(weakRef !== undefined) {
+            registry.idToRef.delete(args.refKey);
+        }
+        return { found: false, reason: 'ref-stale', screenX, screenY };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();

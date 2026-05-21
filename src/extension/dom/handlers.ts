@@ -18,7 +18,7 @@
  * before our `??=` runs) and post-tamper attacks (page writing to `idToRef`).
  */
 
-import { InvalidParamsError, InvalidRefError, InvariantViolationError, TabNotFoundError } from '../../errors';
+import { InvalidParamsError, InvariantViolationError, RefStaleError, RefUnknownError, TabNotFoundError } from '../../errors';
 import { type RefMap, validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 import {
@@ -405,7 +405,11 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
         if(parsed.refId !== undefined) {
             const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid, parsed.refId);
             if(entry === undefined) {
-                throw new InvalidRefError(
+                // L-02: well-formed ref but no RefMap entry → ref_unknown.
+                // The model invented the id, sent a cross-scope id, or
+                // the scope was evicted. Distinct from ref_stale (entry
+                // existed but DOM moved).
+                throw new RefUnknownError(
                     `read_page: ref_id "${parsed.refId}" not found for tab ${parsed.tabId.toString()}`,
                     { ref: parsed.refId, tabId: parsed.tabId }
                 );
@@ -429,15 +433,16 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
         }
         const result = unwrapFrame(frames, 'read_page', parsed.tabId);
         if(result.error === 'element-not-found') {
-            // The wire-level `ref_<N>` resolved through the ref-map but the
-            // referenced element is no longer attached to the live DOM (the
-            // page rerendered between the originating `read_page`/`find` and
-            // this call). The injected function deliberately refused to fall
-            // back to `document.body` — that would silently widen the read
-            // scope. Surface the failure as an `InvalidRefError` so callers
-            // get a clear signal to re-issue `read_page`/`find`.
-            throw new InvalidRefError(
-                `read_page: ref_id "${parsed.refId ?? '<unknown>'}" resolved but element no longer in DOM — page may have rerendered`,
+            // L-02: the wire-level `ref_<N>` resolved through the ref-map
+            // but the referenced element is no longer attached to the live
+            // DOM (the page rerendered between the originating
+            // `read_page`/`find` and this call). The injected function
+            // deliberately refused to fall back to `document.body` — that
+            // would silently widen the read scope. Surface the failure as
+            // `RefStaleError` so callers get a clear signal to re-issue
+            // `read_page`/`find`.
+            throw new RefStaleError(
+                `read_page: ref_id "${parsed.refId ?? '<unknown>'}" is stale — the DOM element is no longer attached`,
                 { ref: parsed.refId, tabId: parsed.tabId, reason: 'element-not-found' }
             );
         }
