@@ -18,7 +18,8 @@ export {
     PermissionDeniedError,
     TabNotFoundError,
     InvalidRefError,
-    InvalidStateError
+    InvalidStateError,
+    InvalidUrlError
 } from './base';
 export type { SafariConnectorErrorJSON } from './base';
 export { ErrorCode } from './codes';

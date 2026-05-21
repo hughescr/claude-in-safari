@@ -59,6 +59,14 @@ public enum MailboxErrorCode: String, Codable, Sendable {
     case tabNotFound         = "tab_not_found"
     case invalidRef          = "invalid_ref"
     case invalidState        = "invalid_state"
+    /// Returned by the `navigate` tool (directly, or inside a `browser_batch`
+    /// step) when URL pre-validation rejects the input, or when the
+    /// post-navigation short-timeout (`no_load_event`) fires. Carries a
+    /// `data.reason` string naming which check failed. Mirrors
+    /// `ErrorCode.InvalidUrl` in `src/errors/codes.ts`. The TS `browser_batch`
+    /// handler aborts the rest of the batch on this code so a typo doesn't
+    /// fan out to N stuck mailbox round-trips.
+    case invalidUrl          = "invalid_url"
 }
 
 // MARK: - Codable JSON value (we preserve `params`/`result` verbatim)

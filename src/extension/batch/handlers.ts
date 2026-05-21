@@ -20,7 +20,7 @@
  * from a top-level dispatch.
  */
 
-import { InvalidParamsError, SafariConnectorError } from '../../errors';
+import { ErrorCode, InvalidParamsError, SafariConnectorError } from '../../errors';
 import { isObject } from '../../utils';
 
 /**
@@ -32,7 +32,16 @@ import { isObject } from '../../utils';
  * The composition root (`ext-bg/dispatch.ts`) passes the real
  * {@link waitForTabComplete} from `ext-tabs`.
  */
-export type NavWaitFn = (tabId: number, options?: { timeoutMs?: number }) => Promise<{ ok: boolean, reason?: string }>;
+/**
+ * Shape returned by the injected post-navigate waiter. The optional `code`
+ * field carries the `invalid_url` discriminator when `wait-for-complete`
+ * detected a "no event of any kind" timeout (Safari accepted the URL but
+ * never started loading it — the H-03 failure mode). The batch handler
+ * uses `code === 'invalid_url'` to abort the rest of the batch so a single
+ * bad URL doesn't waste the per-step navigation budget for every subsequent
+ * step.
+ */
+export type NavWaitFn = (tabId: number, options?: { timeoutMs?: number }) => Promise<{ ok: boolean, reason?: string, code?: string }>;
 
 /**
  * Adapter the composition root passes in. Returns the handler for a tool name
@@ -120,20 +129,34 @@ function parseParams(raw: unknown): BatchParams {
 }
 
 /**
- * After a successful `navigate` step, wait for the tab to finish loading.
- * Returns `false` when the wait did not complete (timeout or tab gone), which
- * the caller uses to annotate the step result with `waitedForLoad: false`.
+ * Outcome of {@link maybeWaitForLoad}. The `code` discriminator is the
+ * canonical envelope error code (currently only set to `'invalid_url'`
+ * by the H-03 short-no-event path) and is what {@link buildBrowserBatchHandler}
+ * checks to decide whether to abort the rest of the batch.
  */
-async function maybeWaitForLoad(action: BatchAction, navWait: NavWaitFn): Promise<boolean> {
+interface WaitOutcome {
+    ok:    boolean
+    code?: string
+    reason?: string
+}
+
+/**
+ * After a successful `navigate` step, wait for the tab to finish loading.
+ * Returns `ok: false` when the wait did not complete (timeout, tab gone, or
+ * invalid_url no-event). The caller uses `ok` to annotate the step result
+ * with `waitedForLoad: false`, and uses `code === 'invalid_url'` to abort
+ * the rest of the batch.
+ */
+async function maybeWaitForLoad(action: BatchAction, navWait: NavWaitFn): Promise<WaitOutcome> {
     if(!isObject(action.input)) {
-        return true; // defensive: no input object, skip the wait
+        return { ok: true }; // defensive: no input object, skip the wait
     }
     const { tabId } = action.input;
     if(typeof tabId !== 'number') {
-        return true; // tabId absent or malformed, skip the wait
+        return { ok: true }; // tabId absent or malformed, skip the wait
     }
     const waitResult = await navWait(tabId);
-    return waitResult.ok;
+    return { ok: waitResult.ok, code: waitResult.code, reason: waitResult.reason };
 }
 
 function shapeError(name: string, err: unknown): BatchErr {
@@ -179,12 +202,37 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
 
                 // After a navigate step, wait for the tab to finish loading so
                 // subsequent batch steps see the new page's DOM.
+                let invalidUrlWait = false;
                 if(action.name === 'navigate' && navWait !== undefined) {
                     // eslint-disable-next-line no-await-in-loop -- sequential by design; must await before next step.
-                    const loaded = await maybeWaitForLoad(action, navWait);
-                    if(!loaded) {
+                    const waitOutcome = await maybeWaitForLoad(action, navWait);
+                    if(!waitOutcome.ok) {
                         entry.waitedForLoad = false;
                     }
+                    // H-03: if the post-navigate wait reports `invalid_url`
+                    // (no `tabs.onUpdated` event within the short window),
+                    // convert the navigate step result into a typed error and
+                    // abort the rest of the batch. The wait fires this when
+                    // Safari accepted the URL syntactically but never started
+                    // loading — e.g. `chrome://bogus`. Continuing the batch
+                    // would burn ~10 s of mailbox time on every subsequent
+                    // step against a tab that never finished loading.
+                    if(waitOutcome.code === ErrorCode.InvalidUrl) {
+                        invalidUrlWait = true;
+                    }
+                }
+
+                if(invalidUrlWait) {
+                    results.push({
+                        ok:    false,
+                        name:  action.name,
+                        error: {
+                            code:    ErrorCode.InvalidUrl,
+                            message: 'navigate: tab did not begin loading within the short pre-check window; URL is likely invalid',
+                            data:    { reason: 'no_load_event' },
+                        },
+                    });
+                    break;
                 }
 
                 results.push(entry);

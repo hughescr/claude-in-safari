@@ -21,6 +21,19 @@ export const ErrorCode = {
     TabNotFound:        'tab_not_found',
     InvalidRef:         'invalid_ref',
     InvalidState:       'invalid_state',
+    /**
+     * The URL handed to `navigate` (or to a `navigate` step inside a
+     * `browser_batch`) failed pre-validation. Returned without contacting the
+     * browser, so the mailbox round-trip is sub-millisecond — the model never
+     * pays the 30 s mailbox-timeout on a typo / unreachable scheme.
+     *
+     * Carries a `data.reason` discriminator naming which check failed
+     * (`malformed_url`, `disallowed_scheme`, `reserved_tld`, `invalid_hostname`,
+     * `invalid_ip_literal`, `no_load_event`). The batch handler aborts the
+     * rest of the batch when it sees this code so a single bad URL doesn't
+     * waste the per-step navigation budget for every subsequent step.
+     */
+    InvalidUrl:         'invalid_url',
 } as const;
 
 // Pair the runtime `ErrorCode` constant object with a same-named string-literal

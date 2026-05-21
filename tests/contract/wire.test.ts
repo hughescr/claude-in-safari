@@ -402,6 +402,19 @@ const CONTRACTS: ToolContract[] = [
                 request: { tool: 'navigate', params: { url: 'https://x.com', tabId: 999 } },
                 expect:  { ok: false, errorCode: ErrorCode.TabNotFound },
             },
+            {
+                // H-03: pre-validation rejects chrome:// schemes BEFORE touching
+                // browser.tabs.update so the mailbox doesn't hang for ~30 s.
+                name:    'invalid-url-disallowed-scheme',
+                request: { tool: 'navigate', params: { url: 'chrome://settings/', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidUrl },
+            },
+            {
+                // H-03: pre-validation rejects RFC 6761 reserved TLDs.
+                name:    'invalid-url-reserved-tld',
+                request: { tool: 'navigate', params: { url: 'https://foo.invalid', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidUrl },
+            },
         ],
     },
     {

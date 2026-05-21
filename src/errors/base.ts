@@ -211,3 +211,27 @@ export class InvalidStateError extends SafariConnectorError {
         this.name = 'InvalidStateError';
     }
 }
+
+/**
+ * The URL supplied to `navigate` (directly, or as part of a `browser_batch`
+ * `navigate` step) failed pre-validation in {@link validateNavigationUrl} OR
+ * the post-navigation tab failed to produce any `tabs.onUpdated` event within
+ * the short-load-wait window (`no_load_event`).
+ *
+ * The {@link data} bag MUST carry a `reason` string drawn from the closed set
+ * documented under {@link ErrorCode.InvalidUrl}; downstream code (the batch
+ * abort logic, and any future client-side recovery) discriminates on
+ * `error.data.reason`.
+ *
+ * This is a *fast-fail* error: the navigate handler returns it without
+ * touching the browser, so the round-trip cost is the mailbox latency, not
+ * a full navigation timeout. That's the entire point of the H-03 fix —
+ * prior to it a bogus URL silently sat at "navigation queued" until the
+ * 30 s mailbox timeout fired.
+ */
+export class InvalidUrlError extends SafariConnectorError {
+    public constructor(message: string, data?: unknown) {
+        super(message, ErrorCode.InvalidUrl, data);
+        this.name = 'InvalidUrlError';
+    }
+}

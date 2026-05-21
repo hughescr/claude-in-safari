@@ -60,6 +60,7 @@ enum MailboxErrorCode: String, Codable, Sendable {
     case tabNotFound         = "tab_not_found"
     case invalidRef          = "invalid_ref"
     case invalidState        = "invalid_state"
+    case invalidUrl          = "invalid_url"
 }
 
 indirect enum JSONValue: Codable, Equatable {

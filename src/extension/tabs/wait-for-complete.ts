@@ -40,21 +40,66 @@ export interface WaitForCompleteBrowserApi {
     }
 }
 
+/**
+ * Result of `waitForTabComplete`.
+ *
+ * - `{ ok: true }` — the tab reached `status === 'complete'`.
+ * - `{ ok: false, reason: 'tab_gone' }` — the tab was removed mid-wait.
+ * - `{ ok: false, reason: 'timeout' }` — `complete` did not fire within the
+ *   long timeout window (default 10 s; used for slow networks where SOME
+ *   activity was observed but the load never finished).
+ * - `{ ok: false, code: 'invalid_url', reason: 'no_load_event' }` — no
+ *   `tabs.onUpdated` event whatsoever fired within the short pre-check
+ *   window (~1.5 s). Set by the H-03 path: a typo / unreachable scheme that
+ *   slipped past the synchronous pre-validator (Safari accepts the URL
+ *   format but never starts loading it). The matching `code` field — the
+ *   canonical envelope discriminator — lets the batch-handler abort
+ *   without sniffing the `reason` string.
+ *
+ * The `code` field uses the bare string `'invalid_url'` rather than
+ * importing `ErrorCode.InvalidUrl` to avoid pulling `src/errors` into this
+ * leaf-level utility (`src/extension/tabs/` sits below `errors` in the
+ * boundary graph; importing the constant either direction risks a cycle).
+ * The string literal MUST stay in lockstep with `ErrorCode.InvalidUrl` in
+ * `src/errors/codes.ts`.
+ */
 export type WaitForCompleteResult
     = | { ok: true }
-      | { ok: false, reason: 'timeout' | 'tab_gone' };
+      | { ok: false, reason: 'timeout' | 'tab_gone' }
+      | { ok: false, code: 'invalid_url', reason: 'no_load_event' };
 
 /**
  * Wait until the given tab reports `status === 'complete'`.
  *
+ * Two-stage timeout (H-03):
+ *
+ * 1. **`noEventTimeoutMs`** (default 1 500 ms): if no `tabs.onUpdated`
+ *    event of ANY kind fires within this window, resolve
+ *    `{ok: false, code: 'invalid_url', reason: 'no_load_event'}`. Catches
+ *    the H-03 failure mode — a URL that parsed cleanly (so the synchronous
+ *    pre-validator in `navigate.ts` passed) but that Safari silently refuses
+ *    to load (e.g. `chrome://bogus`). Pre-fix this hung for the full 10 s.
+ *
+ * 2. **`timeoutMs`** (default 10 000 ms): if the page produced at least one
+ *    `tabs.onUpdated` event (`loading`, `complete`, title change, etc.) but
+ *    `complete` never fired, resolve `{ok: false, reason: 'timeout'}`.
+ *    Standard slow-network case.
+ *
+ * The two stages share a single `Promise` and listener set; the short timer
+ * is cancelled the moment ANY `onUpdated` event arrives for the target tab,
+ * even if the status isn't yet `complete`. That way a slow site that
+ * dribbles out a `loading` event still gets the full 10 s budget rather
+ * than being killed at 1.5 s.
+ *
  * @param tabId     - The tab to watch.
  * @param options   - Optional overrides.
- * @param options.timeoutMs - How long to wait before giving up (default 10 000 ms).
+ * @param options.timeoutMs - Long timeout for stalled-but-active loads (default 10 000 ms).
+ * @param options.noEventTimeoutMs - Short timeout for "no event of any kind" (default 1 500 ms).
  * @param api       - Injected browser API; defaults to the ambient `chrome` global.
  */
 export function waitForTabComplete(
     tabId:    number,
-    options?: { timeoutMs?: number },
+    options?: { timeoutMs?: number, noEventTimeoutMs?: number },
     api?:     WaitForCompleteBrowserApi
 ): Promise<WaitForCompleteResult> {
     // Resolve the browser API: prefer explicit injection, then the `chrome`
@@ -67,17 +112,28 @@ export function waitForTabComplete(
     // programming error — we let it fail naturally at `.tabs.get` time.
     const resolved: WaitForCompleteBrowserApi = api ?? chromeGlobal!;
     const timeoutMs = options?.timeoutMs ?? 10_000;
+    const noEventTimeoutMs = options?.noEventTimeoutMs ?? 1500;
 
     return new Promise<WaitForCompleteResult>((resolve) => {
         let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
+        let longTimer: ReturnType<typeof setTimeout> | undefined;
+        let noEventTimer: ReturnType<typeof setTimeout> | undefined;
+        // Tracks whether ANY `onUpdated` event has fired for the target tab.
+        // The short `noEventTimer` is cancelled on the first such event, even
+        // if its status isn't `complete` — see the "two-stage timeout"
+        // docstring above for why.
+        let observedAnyEvent = false;
 
         function cleanup(): void {
             resolved.tabs.onUpdated.removeListener(onUpdated);
             resolved.tabs.onRemoved.removeListener(onRemoved);
-            if(timer !== undefined) {
-                clearTimeout(timer);
-                timer = undefined;
+            if(longTimer !== undefined) {
+                clearTimeout(longTimer);
+                longTimer = undefined;
+            }
+            if(noEventTimer !== undefined) {
+                clearTimeout(noEventTimer);
+                noEventTimer = undefined;
             }
         }
 
@@ -91,7 +147,18 @@ export function waitForTabComplete(
         }
 
         function onUpdated(updatedTabId: number, changeInfo: { status?: string }): void {
-            if(updatedTabId === tabId && changeInfo.status === 'complete') {
+            if(updatedTabId !== tabId) {
+                return;
+            }
+            // ANY event for the target tab is a sign that Safari is actually
+            // processing the navigation — cancel the short "no event" timer
+            // so the load gets the full 10 s budget.
+            observedAnyEvent = true;
+            if(noEventTimer !== undefined) {
+                clearTimeout(noEventTimer);
+                noEventTimer = undefined;
+            }
+            if(changeInfo.status === 'complete') {
                 settle({ ok: true });
             }
         }
@@ -113,7 +180,20 @@ export function waitForTabComplete(
         resolved.tabs.onUpdated.addListener(onUpdated);
         resolved.tabs.onRemoved.addListener(onRemoved);
 
-        timer = setTimeout(() => {
+        // Short "no event of any kind" timer — fires the invalid_url result
+        // when Safari accepted the URL syntactically but never actually
+        // started loading (the H-03 failure mode).
+        noEventTimer = setTimeout(() => {
+            // Defensive: if we somehow saw an event between the timer being
+            // scheduled and it firing (extremely unlikely given the
+            // cancellation in `onUpdated`, but cheap to check), skip the
+            // invalid_url result and let the long timer take over.
+            if(!observedAnyEvent) {
+                settle({ ok: false, code: 'invalid_url', reason: 'no_load_event' });
+            }
+        }, noEventTimeoutMs);
+
+        longTimer = setTimeout(() => {
             settle({ ok: false, reason: 'timeout' });
         }, timeoutMs);
 
