@@ -59,6 +59,12 @@ public enum MailboxErrorCode: String, Codable, Sendable {
     case tabNotFound         = "tab_not_found"
     case invalidRef          = "invalid_ref"
     case invalidState        = "invalid_state"
+    /// Pre-/post-verify on the native keyboard fast-path detected that the
+    /// requested tab was NOT the active tab in its window (either at the
+    /// moment of delivery, or focus was stolen mid-delivery). The dispatcher
+    /// raises this rather than silently typing into the wrong tab.
+    /// See `ErrorCode.TabMismatch` in `src/errors/codes.ts`.
+    case tabMismatch         = "tab_mismatch"
 }
 
 // MARK: - Codable JSON value (we preserve `params`/`result` verbatim)

@@ -45,6 +45,12 @@ protocol InputEventBridge: AnyObject {
     func type(text: String, targetPid: pid_t) throws
     func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws
     func keyCode(forName name: String) throws -> CGKeyCode
+    /// Like ``keyCode(forName:)`` but returns an `(keyCode, implicitFlags)`
+    /// tuple so shifted punctuation (`?`, `:`, `/`, …) can decompose into a
+    /// base key plus an implicit `.maskShift`. Callers OR the implicit flags
+    /// into any user-specified modifiers — `cmd+?` resolves to `cmd+shift+/`.
+    /// See `CGEventBridge.decodeKeyName(_:)`.
+    func decodeKeyName(_ name: String) throws -> (CGKeyCode, CGEventFlags)
 }
 
 /// Manipulates the front Safari window. The dispatcher routes
@@ -764,25 +770,26 @@ final class ToolDispatcher: @unchecked Sendable {
             }
             let pid = try requireSafariPid()
             try requireAccessibility()
-            // Type with no coordinate still needs to make the target
-            // tab's window the front-most Safari window — otherwise
-            // keystrokes land in whatever tab was previously focused in
-            // some other Safari window. JS activates the tab and
-            // returns the target tab's URL; Swift asks Safari (via
-            // AppleEvents) to find the window whose current tab matches
-            // that URL and reorder it to index 1. Both steps are
-            // sandbox-compatible.
-            //
-            // Best-effort: if the resolve hop fails (transient
-            // executeScript error, tab gone, etc.) or the AE reorder
-            // throws, we proceed with the input synthesis anyway —
-            // events still reach Safari via postToPid, just possibly
-            // the wrong window.
+            // Type/key keyboard delivery uses CGEvent.postToPid which targets
+            // Safari's process regardless of which window is frontmost in
+            // Safari. To route keystrokes to the requested tab we (1) activate
+            // the tab in its window via the JS resolve hop, (2) reorder
+            // Safari's window stack via Apple Events so the target tab's
+            // window is at index 1, and (3) verify pre-/post-delivery that
+            // the target tab is still active. Any verify mismatch returns a
+            // `tab_mismatch` error rather than silently misdelivering.
             logger.debug(
                 "type dispatch: length=\(text.count) targetPid=\(pid) tabId=\(String(describing: obj["tabId"]), privacy: .public)"
             )
             try await focusTargetWindow(action: action, tabId: obj["tabId"])
+            try await verifyActiveTab(action: action, tabId: obj["tabId"], phase: .pre)
             try bridge.type(text: text, targetPid: pid)
+            try await verifyActiveTab(
+                action: action,
+                tabId: obj["tabId"],
+                phase: .post,
+                bestEstimateMisdeliveredChars: text.count
+            )
             return successPayload(obj: obj, action: action, extra: [
                 "typed":  .bool(true),
                 "method": .string("native")
@@ -807,11 +814,33 @@ final class ToolDispatcher: @unchecked Sendable {
                 "key dispatch: text=\(text, privacy: .public) times=\(times) targetPid=\(pid) tabId=\(String(describing: obj["tabId"]), privacy: .public)"
             )
             try await focusTargetWindow(action: action, tabId: obj["tabId"])
+            try await verifyActiveTab(action: action, tabId: obj["tabId"], phase: .pre)
+            // Total key/type events emitted, for the post-verify
+            // best-estimate when focus is stolen mid-sequence.
+            var emittedEvents = 0
             for _ in 0..<times {
-                for (keyCode, modifiers) in tokens {
-                    try bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
+                for token in tokens {
+                    switch token {
+                    case .press(let keyCode, let modifiers):
+                        try bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
+                        emittedEvents += 1
+                    case .typeChars(let chars):
+                        // Bare-single-char fall-through (M-01 part 2): the
+                        // piece isn't in the symbolic-key table AND has no
+                        // modifiers, so we synthesise it as a Unicode `type`
+                        // burst. Equivalent ergonomically to
+                        // `computer.type text: chars`.
+                        try bridge.type(text: chars, targetPid: pid)
+                        emittedEvents += chars.count
+                    }
                 }
             }
+            try await verifyActiveTab(
+                action: action,
+                tabId: obj["tabId"],
+                phase: .post,
+                bestEstimateMisdeliveredChars: emittedEvents
+            )
             return successPayload(obj: obj, action: action, extra: [
                 "pressed": .string(text),
                 "repeat":  .int(Int64(times))
@@ -995,17 +1024,21 @@ final class ToolDispatcher: @unchecked Sendable {
         return match
     }
 
-    /// Best-effort: resolve the target tab's URL and ask Safari (via
-    /// Apple Events) to make the window whose current tab matches that
-    /// URL the front-most one. Used by `type` / `key` (no coordinate
-    /// input) where the resolve hop is only there to (1) activate the
-    /// tab in its window and (2) tell us which Safari window to reorder.
+    /// Resolve the target tab's URL and ask Safari (via Apple Events) to
+    /// make the window whose current tab matches that URL the front-most
+    /// one. Used by `type` / `key` (no coordinate input) where the
+    /// resolve hop is only there to (1) activate the tab in its window
+    /// and (2) tell us which Safari window to reorder.
     ///
-    /// Failures (resolve hop throws, JS returns no URL, AE reorder
-    /// fails) are logged and tolerated. The user-visible worst case is
-    /// the same as the pre-fix behavior: keystrokes still reach Safari
-    /// via postToPid, just possibly to a different Safari window than
-    /// the one hosting the target tab.
+    /// Error policy (H-02): the AE window reorder is REQUIRED for safe
+    /// keyboard delivery — without it, keystrokes may land in a different
+    /// Safari window than the one hosting the target tab. We therefore
+    /// propagate `bringTargetWindowFront` failures up to the dispatcher
+    /// rather than swallowing them (a previous "log + proceed" policy was
+    /// promoted to "raise" as part of the silent-misdelivery fix). The
+    /// resolve hop itself is still best-effort — if JS returns no URL
+    /// (e.g. about:blank during load) we proceed without reorder; the
+    /// follow-up verify step catches any resulting mismatch.
     private func focusTargetWindow(action: String, tabId: JSONValue?) async throws {
         let resolved: ResolveOnlyResult
         do {
@@ -1019,25 +1052,35 @@ final class ToolDispatcher: @unchecked Sendable {
         guard let matchingTabURL = resolved.windowMatchURL else {
             // JS couldn't supply a URL (tab queried in a state where
             // chrome.tabs.get returned no url, e.g. about:blank during
-            // load). Proceed without window-focus correction.
+            // load). Proceed without window-focus correction — the verify
+            // step still catches any active-tab mismatch.
             return
         }
-        do {
-            try bringTargetWindowFront(matchingTabURL: matchingTabURL, action: action)
-        } catch {
-            // Swallow: `bringTargetWindowFront` already logged the cause.
-        }
+        // Propagate AE reorder errors: the post-verify hop catches focus
+        // theft AFTER delivery, but a reorder failure BEFORE delivery
+        // means the wrong window is at index 1 and keystrokes will land
+        // in some other tab. Surface as a structured `tab_mismatch`
+        // rather than blindly typing.
+        try bringTargetWindowFront(matchingTabURL: matchingTabURL, action: action)
     }
 
     /// Wrapper around `WindowControlBridge.setSafariWindowFront` that
-    /// converts the call into a no-op (with a warning log) when the
-    /// window bridge isn't wired or the AE reorder throws. The dispatcher
-    /// prefers "events reach the wrong Safari window" over "fail the
-    /// tool call entirely" — the user-visible degradation is the same
-    /// as Safari's default routing behavior.
+    /// (H-02) propagates Apple Events reorder failures up to the
+    /// dispatcher instead of swallowing them.
+    ///
+    /// Previously this method logged + continued ("events reach Safari,
+    /// possibly the wrong window" was deemed acceptable). That policy
+    /// silently misdelivered keystrokes when a sibling window's tab
+    /// shared focus contention. The new policy surfaces the failure so
+    /// the caller can return a structured error to the MCP client.
     private func bringTargetWindowFront(matchingTabURL: String?, action: String) throws {
         guard let matchingTabURL = matchingTabURL else { return }
         guard let bridge = windowBridge else {
+            // No bridge wired (e.g. unit tests injecting a stub) — leave
+            // the window stack alone but don't fail; the verify step
+            // catches any resulting mismatch in production. Logged at
+            // warning so test setups that genuinely WANT to exercise the
+            // AE path notice the missing bridge.
             logger.warning(
                 "bringTargetWindowFront: no windowBridge wired (testing without AE); skipping reorder for \(action)"
             )
@@ -1050,9 +1093,214 @@ final class ToolDispatcher: @unchecked Sendable {
             )
         } catch {
             logger.warning(
-                "bringTargetWindowFront: AE reorder failed for \(action); proceeding anyway: \(String(describing: error), privacy: .public)"
+                "bringTargetWindowFront: AE reorder failed for \(action); propagating: \(String(describing: error), privacy: .public)"
+            )
+            throw error
+        }
+    }
+
+    /// Verification phase for `verifyActiveTab`. `pre` runs after the AE
+    /// reorder but before any keystrokes; `post` runs after delivery to
+    /// catch focus theft mid-typing.
+    enum VerifyPhase: String {
+        case pre
+        case post
+    }
+
+    /// Pre-/post-verify hop for the native keyboard fast-path. Issues a
+    /// non-activating mailbox round-trip back to JS asking for the
+    /// `(activeTabIdInWindow, activeUrlInWindow)` pair of the requested
+    /// tab's window. If the active tab is NOT the requested tab, throws
+    /// `DispatchError.toolError(.tabMismatch, …)`.
+    ///
+    /// `phase: .pre` runs after `focusTargetWindow` but before any
+    /// keystrokes are synthesised; a mismatch means the requested tab
+    /// failed to become active (e.g. window was closed, tab was moved,
+    /// another agent stole focus between resolve and verify). No
+    /// keystrokes are delivered when pre-verify fails.
+    ///
+    /// `phase: .post` runs after delivery. A mismatch means focus was
+    /// stolen mid-typing; the dispatcher returns `tab_mismatch` with the
+    /// supplied `bestEstimateMisdeliveredChars` so the caller knows the
+    /// upper bound on keystrokes that may have landed elsewhere.
+    ///
+    /// The JS hop uses `_resolveOnly: true` + `_skipActivate: true` so
+    /// the verify itself does NOT activate the tab — only reads state.
+    /// If the resolve hop itself fails (transient executeScript error,
+    /// tab gone), the verify is treated as INCONCLUSIVE: pre-verify
+    /// throws `tab_mismatch` (safe default — no delivery happens);
+    /// post-verify swallows the error since delivery already occurred
+    /// and there's no way to recover.
+    private func verifyActiveTab(
+        action: String,
+        tabId: JSONValue?,
+        phase: VerifyPhase,
+        bestEstimateMisdeliveredChars: Int? = nil
+    ) async throws {
+        // No tabId to verify against → nothing to do (legacy paths that
+        // pre-date per-tab routing). This shouldn't happen for `type`/`key`
+        // in production (MCPServer enforces the schema), but we don't want
+        // to throw on a path that historically didn't verify.
+        guard let tabId = tabId else { return }
+        let verify: VerifyOnlyResult
+        do {
+            verify = try await verifyOnly(action: action, tabId: tabId)
+        } catch {
+            // Resolve hop itself failed (e.g. tab closed between resolve
+            // and verify). Pre-verify treats as a mismatch (safer to not
+            // type than to type into an unknown tab); post-verify
+            // swallows.
+            switch phase {
+            case .pre:
+                logger.warning(
+                    "verifyActiveTab(pre): verify hop threw — treating as mismatch: \(String(describing: error), privacy: .public)"
+                )
+                let requestedTabId = jsonNumberToInt64(tabId)
+                throw DispatchError.toolError(
+                    .tabMismatch,
+                    "computer.\(action): pre-delivery verify hop failed; refusing to type into an unknown tab",
+                    .object([
+                        "code":           .string(MailboxErrorCode.tabMismatch.rawValue),
+                        "message":        .string("pre-delivery verify hop failed"),
+                        "phase":          .string(phase.rawValue),
+                        "requestedTabId": requestedTabId.map { .int($0) } ?? .null,
+                        "reason":         .string("verify_hop_failed"),
+                        "hint":           .string("computer.\(action): JS verify path threw; check that the requested tab is still alive")
+                    ])
+                )
+            case .post:
+                logger.warning(
+                    "verifyActiveTab(post): verify hop threw — leaving result as ok (delivery already happened): \(String(describing: error), privacy: .public)"
+                )
+                return
+            }
+        }
+        // Decide whether the active tab matches the requested one.
+        let requestedTabId = jsonNumberToInt64(tabId)
+        let isMatch: Bool
+        if let active = verify.activeTabIdInWindow, let requested = requestedTabId {
+            isMatch = active == requested
+        } else if verify.activeTabIdInWindow == nil {
+            // JS couldn't determine the active tab in the target window
+            // (e.g. tab not found, query failed). Treat the same as a
+            // resolve-hop failure: pre throws, post swallows.
+            switch phase {
+            case .pre:
+                logger.warning(
+                    "verifyActiveTab(pre): JS reported no activeTabIdInWindow — treating as mismatch"
+                )
+                throw DispatchError.toolError(
+                    .tabMismatch,
+                    "computer.\(action): cannot verify active tab; refusing to type",
+                    .object([
+                        "code":           .string(MailboxErrorCode.tabMismatch.rawValue),
+                        "message":        .string("cannot verify active tab"),
+                        "phase":          .string(phase.rawValue),
+                        "requestedTabId": requestedTabId.map { .int($0) } ?? .null,
+                        "reason":         .string("active_tab_unavailable")
+                    ])
+                )
+            case .post:
+                logger.warning(
+                    "verifyActiveTab(post): JS reported no activeTabIdInWindow — leaving result as ok"
+                )
+                return
+            }
+        } else {
+            // requestedTabId was unparseable (shouldn't happen) — treat
+            // as inconclusive.
+            isMatch = true
+        }
+        if isMatch { return }
+        // Mismatch — raise `tab_mismatch`.
+        var extras: [String: JSONValue] = [
+            "code":           .string(MailboxErrorCode.tabMismatch.rawValue),
+            "message":        .string("requested tab is not the active tab in its window"),
+            "phase":          .string(phase.rawValue),
+            "requestedTabId": requestedTabId.map { .int($0) } ?? .null
+        ]
+        if let active = verify.activeTabIdInWindow {
+            extras["activeTabIdInWindow"] = .int(active)
+        }
+        if let activeUrl = verify.activeUrlInWindow {
+            extras["activeUrlInWindow"] = .string(activeUrl)
+        }
+        if let requestedUrl = verify.requestedUrl {
+            extras["requestedUrl"] = .string(requestedUrl)
+        }
+        if phase == .post, let estimate = bestEstimateMisdeliveredChars {
+            extras["bestEstimateMisdeliveredChars"] = .int(Int64(estimate))
+        }
+        let phaseDesc = phase == .pre ? "before" : "after"
+        logger.warning(
+            "verifyActiveTab(\(phase.rawValue, privacy: .public)): tab_mismatch for \(action, privacy: .public) — requested=\(String(describing: requestedTabId), privacy: .public) active=\(String(describing: verify.activeTabIdInWindow), privacy: .public)"
+        )
+        throw DispatchError.toolError(
+            .tabMismatch,
+            "computer.\(action): requested tab \(requestedTabId.map(String.init) ?? "?") is not the active tab in its window \(phaseDesc) delivery",
+            .object(extras)
+        )
+    }
+
+    /// Coerce a JSONValue carrying a numeric (int|double) tabId to Int64.
+    /// Returns nil for non-numeric inputs.
+    private func jsonNumberToInt64(_ value: JSONValue?) -> Int64? {
+        switch value {
+        case .int(let v)?:    return v
+        case .double(let v)?: return Int64(v)
+        default:              return nil
+        }
+    }
+
+    /// Result of a `_verifyOnly` JS hop. Mirrors the keys returned by
+    /// `doResolveOnly` when invoked with `_skipActivate: true`.
+    struct VerifyOnlyResult {
+        let activeTabIdInWindow: Int64?
+        let activeUrlInWindow: String?
+        let requestedUrl: String?
+    }
+
+    /// Ask the JS-side `computer` handler to report `(activeTabIdInWindow,
+    /// activeUrlInWindow, requestedUrl)` for the target tab WITHOUT
+    /// activating the tab. The dispatcher uses this for the pre-/post-
+    /// delivery verify on the native keyboard fast-path.
+    ///
+    /// The `_skipActivate: true` flag suppresses the `tabs.update({active:
+    /// true})` side-effect that `_resolveOnly` would otherwise perform —
+    /// otherwise the verify would itself re-activate the requested tab and
+    /// always "succeed".
+    private func verifyOnly(action: String, tabId: JSONValue) async throws -> VerifyOnlyResult {
+        let verifyParams: [String: JSONValue] = [
+            "action":        .string(action),
+            "tabId":         tabId,
+            "_resolveOnly":  .bool(true),
+            "_skipActivate": .bool(true)
+        ]
+        let result = try await dispatchViaSafari(name: "computer", params: .object(verifyParams))
+        guard case let .object(resp) = result else {
+            throw DispatchError.internalError(
+                "verifyOnly: JS returned non-object for action \(action)"
             )
         }
+        var activeTabId: Int64?
+        switch resp["activeTabIdInWindow"] {
+        case .int(let v)?:    activeTabId = v
+        case .double(let v)?: activeTabId = Int64(v)
+        default:              break
+        }
+        var activeUrl: String?
+        if case let .string(v)? = resp["activeUrlInWindow"], !v.isEmpty {
+            activeUrl = v
+        }
+        var requestedUrl: String?
+        if case let .string(v)? = resp["windowMatchURL"], !v.isEmpty {
+            requestedUrl = v
+        }
+        return VerifyOnlyResult(
+            activeTabIdInWindow: activeTabId,
+            activeUrlInWindow: activeUrl,
+            requestedUrl: requestedUrl
+        )
     }
 
     /// Payload returned by the JS `_resolveOnly` short-circuit.
@@ -1359,17 +1607,46 @@ final class ToolDispatcher: @unchecked Sendable {
     /// tokens (if any) are modifiers. This is the per-token parser used
     /// by `parseKeySequence` below — by itself it does *not* split on
     /// whitespace.
+    ///
+    /// Shifted punctuation (`?`, `:`, `/`, …) decomposes via
+    /// `bridge.decodeKeyName(_:)` into a base key plus implicit `.maskShift`,
+    /// which is OR-ed into any user-specified modifiers. `cmd+?` resolves to
+    /// `cmd+shift+/` (i.e. the Mac-native composition).
     private func parseKeySpec(_ raw: String, bridge: InputEventBridge) throws -> (CGKeyCode, CGEventFlags) {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
             throw BridgeError.invalidInput("key text is empty")
         }
-        let parts = trimmed.split(separator: "+").map { String($0) }
-        guard let last = parts.last else {
+        // Don't split on a literal "+" key — `parseSplitKeySpec` looks for
+        // modifier tokens before each "+". A bare "+" or a single trailing
+        // "+" (e.g. `shift++`) is handled there.
+        let parts = trimmed.split(separator: "+", omittingEmptySubsequences: false).map { String($0) }
+        // Edge case: trimmed value IS literally "+" — that's just the plus
+        // key with no modifiers.
+        if trimmed == "+" {
+            let (key, impl) = try bridge.decodeKeyName("+")
+            return (key, impl)
+        }
+        // Drop the trailing empty piece if `trimmed` ended with "+" (i.e.
+        // the last token is the literal "+" key, e.g. `shift++`). split
+        // with omittingEmptySubsequences:false yields ["shift", "", ""]
+        // for "shift++"; we want ["shift", "+"].
+        var workingParts = parts
+        if workingParts.last == "", workingParts.count >= 2 {
+            workingParts.removeLast()
+            if let lastIdx = workingParts.indices.last, workingParts[lastIdx] == "" {
+                workingParts[lastIdx] = "+"
+            }
+        }
+        // Also drop leading empties from a bare "+".
+        while workingParts.first == "" && workingParts.count > 1 {
+            workingParts.removeFirst()
+        }
+        guard let last = workingParts.last else {
             throw BridgeError.invalidInput("key text has no key name")
         }
         var flags: CGEventFlags = []
-        for token in parts.dropLast().map({ $0.lowercased() }) {
+        for token in workingParts.dropLast().map({ $0.lowercased() }) {
             switch token {
             case "ctrl", "control":              flags.insert(.maskControl)
             case "shift":                        flags.insert(.maskShift)
@@ -1380,8 +1657,21 @@ final class ToolDispatcher: @unchecked Sendable {
                 throw BridgeError.invalidInput("unknown modifier in key spec: \(token)")
             }
         }
-        let keyCode = try bridge.keyCode(forName: last)
-        return (keyCode, flags)
+        let (keyCode, implicitFlags) = try bridge.decodeKeyName(last)
+        return (keyCode, flags.union(implicitFlags))
+    }
+
+    /// One token of a `key` action sequence after parsing. Either a
+    /// (keycode, modifiers) keypress or a fall-through `type` synthesis
+    /// for a bare single-character that has no symbolic mapping.
+    ///
+    /// The fall-through path makes `computer.key text:"é"` equivalent to
+    /// `computer.type text:"é"` instead of throwing `unsupportedKey` —
+    /// matches the Chrome-connector ergonomics where models reach for the
+    /// `key` tool when they want "press exactly this character".
+    enum KeyToken {
+        case press(CGKeyCode, CGEventFlags)
+        case typeChars(String)
     }
 
     /// Parse a `key` action's `text` field. The schema explicitly allows
@@ -1389,17 +1679,40 @@ final class ToolDispatcher: @unchecked Sendable {
     /// addition to single keys ("Return") and modifier+key combos
     /// ("cmd+a"). Splits on whitespace first, then parses each token via
     /// `parseKeySpec`. Returns at least one entry; throws on empty input.
-    private func parseKeySequence(_ raw: String, bridge: InputEventBridge) throws -> [(CGKeyCode, CGEventFlags)] {
+    ///
+    /// **Fall-through rule (M-01 part 2):** when a piece is a single
+    /// non-whitespace character that's NOT in the keycode table AND has no
+    /// modifiers ("é", "ü", "中", etc.), emit `.typeChars(piece)` instead of
+    /// throwing `unsupportedKey`. Bare-char `computer.key` becomes
+    /// equivalent to `computer.type` for that character. Anything with
+    /// modifiers (`cmd+é`) or multi-char names (`Frobnitz`) still throws
+    /// `unsupportedKey` — those are user typos, not "press this glyph".
+    private func parseKeySequence(_ raw: String, bridge: InputEventBridge) throws -> [KeyToken] {
         // Split on any run of whitespace, then drop empty pieces (handles
         // leading/trailing/double spaces gracefully).
         let pieces = raw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard !pieces.isEmpty else {
             throw BridgeError.invalidInput("computer.key: text is empty")
         }
-        var out: [(CGKeyCode, CGEventFlags)] = []
+        var out: [KeyToken] = []
         out.reserveCapacity(pieces.count)
         for piece in pieces {
-            out.append(try parseKeySpec(piece, bridge: bridge))
+            // Try the symbolic parse first. If it throws and the piece is a
+            // bare single-character with no modifiers, fall through to
+            // `type` synthesis.
+            do {
+                let (keyCode, modifiers) = try parseKeySpec(piece, bridge: bridge)
+                out.append(.press(keyCode, modifiers))
+            } catch let bridgeErr as BridgeError {
+                let isBareSingleChar = piece.count == 1
+                    && !piece.contains("+")
+                if isBareSingleChar, case .unsupportedKey = bridgeErr {
+                    // Fall-through: treat as `type` synthesis for that char.
+                    out.append(.typeChars(piece))
+                } else {
+                    throw bridgeErr
+                }
+            }
         }
         return out
     }

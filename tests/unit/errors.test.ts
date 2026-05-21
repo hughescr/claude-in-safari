@@ -205,6 +205,7 @@ describe('ErrorCode constants', () => {
             TabNotFound:        'tab_not_found',
             InvalidRef:         'invalid_ref',
             InvalidState:       'invalid_state',
+            TabMismatch:        'tab_mismatch',
         });
     });
 });
