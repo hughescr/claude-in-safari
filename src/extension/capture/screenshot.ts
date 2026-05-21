@@ -348,6 +348,9 @@ async function verifyActive(
             return { matches: false };
         }
         const top = matches[0];
+        if(top === undefined) {
+            return { matches: false };
+        }
         const activeTabId = typeof top.id === 'number' ? top.id : undefined;
         return {
             matches: activeTabId === expectedTabId,

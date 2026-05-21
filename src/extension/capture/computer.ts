@@ -1238,6 +1238,9 @@ async function lookupActiveTabInRequestedWindow(
             return {};
         }
         const top = matches[0];
+        if(top === undefined) {
+            return {};
+        }
         const out: LookupActiveTabResult = {};
         if(typeof top.id === 'number') {
             out.activeTabId = top.id;
