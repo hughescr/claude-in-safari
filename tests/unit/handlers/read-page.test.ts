@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { InvalidParamsError, InvalidRefError, TabNotFoundError } from '@/errors';
+import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
 
 const MCP_A   = 'test-mcp-a';
@@ -100,14 +100,18 @@ describe('read_page', () => {
         });
     });
 
-    it('throws InvalidRefError when ref_id is well-formed but not in the map', async () => {
+    it('throws RefUnknownError when ref_id is well-formed but not in the map (L-02)', async () => {
+        // L-02: split the legacy `InvalidRefError` umbrella. Well-formed
+        // ref (passes `validateRefId`) but absent from the RefMap →
+        // `RefUnknownError` so the model can distinguish "id never
+        // existed in my scope" from "id existed but DOM moved".
         resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => makeFakeInjectedResult(),
         });
         const handler = buildReadPageHandler({ browser, refMap });
         await expect(handler({ tabId: 1, ref_id: 'ref_999' }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+            .rejects.toBeInstanceOf(RefUnknownError);
         // Injection MUST NOT happen when the ref doesn't resolve.
         expect(browser.calls.executeScript).toHaveLength(0);
     });
@@ -234,17 +238,20 @@ describe('read_page', () => {
 
     it('validateRefId boundary: well-formed `ref_<digits>` passes the validator', async () => {
         // Positive control for the boundary test above. A `ref_42` that
-        // isn't in the map still throws InvalidRefError, but at the
-        // refMap.resolve lane (covered by the "well-formed but not in the
-        // map" test earlier in this file), not at validateRefId. That's the
-        // contract we're pinning: format-passing refs reach refMap.resolve.
+        // isn't in the map now throws `RefUnknownError` (L-02 split),
+        // but at the refMap.resolve lane — not at validateRefId. That's
+        // the contract we're pinning: format-passing refs reach
+        // refMap.resolve where the not-in-map condition is detected and
+        // narrowed.
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildReadPageHandler({ browser, refMap });
         // ref_42 is well-formed by validateRefId but not in the (just-reset)
-        // map. The handler must fail at refMap.resolve, not earlier.
+        // map. The handler must fail at refMap.resolve, not earlier. Note
+        // `RefUnknownError extends SafariConnectorError` (not
+        // `InvalidRefError`) — the codes are siblings post-L-02.
         await expect(handler({ tabId: 1, ref_id: 'ref_42' }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+            .rejects.toBeInstanceOf(RefUnknownError);
         // Same proof point: executeScript still doesn't run when the ref
         // doesn't resolve — but the failure path is refMap.resolve, not
         // validateRefId. The test above already pins the validator lane.
@@ -341,7 +348,10 @@ describe('read_page', () => {
     // whole document. The fix surfaces an explicit `error: 'element-not-found'`
     // from the page world, which the handler maps to InvalidRefError.
 
-    it('throws InvalidRefError when ref_id resolves but element is gone (R6 fix)', async () => {
+    it('throws RefStaleError when ref_id resolves but element is gone (R6 fix + L-02)', async () => {
+        // L-02 cluster-1: the legacy code was `InvalidRefError`. After
+        // splitting the umbrella, this case maps to `RefStaleError`
+        // (RefMap had the entry, but the live DOM no longer has it).
         resetRefMapForTesting();
         const entry = refMap.allocate(1, MCP_A, 'inj_3');
         const browser = createMockBrowserApi({
@@ -358,7 +368,7 @@ describe('read_page', () => {
         });
         const handler = buildReadPageHandler({ browser, refMap });
         await expect(handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+            .rejects.toBeInstanceOf(RefStaleError);
     });
 
     it('still walks subtree when ref_id resolves and element is present', async () => {

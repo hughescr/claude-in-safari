@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { InvalidParamsError, InvalidRefError, TabNotFoundError } from '@/errors';
+import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
 
@@ -10,7 +10,11 @@ const TEST_CTX = { mcpUuid: MCP_A };
 describe('form_input', () => {
     it('resolves the ref via the ref-map and applies the value', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="x_0"]');
+        // RefMap.selector stores the ISOLATED-world registry key (`inj_<N>`)
+        // produced by `findInjected` / `readPageInjected` — NOT a CSS
+        // selector. The field name is legacy from before commit b1929ec
+        // moved the registry into ISOLATED.
+        const entry = refMap.allocate(1, MCP_A, 'inj_0');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: 'hello' } }],
         });
@@ -19,13 +23,19 @@ describe('form_input', () => {
         expect(result.applied).toBe(true);
         expect(result.ref).toBe(entry.refId);
         expect(result.value).toBe('hello');
-        const args = browser.calls.executeScript[0]?.args[0] as { selector: string, value: unknown } | undefined;
-        expect(args?.selector).toBe('[data-claude-ref="x_0"]');
+        // The handler forwards the registry key verbatim as `refKey` to the
+        // ISOLATED-world injected helper. (Pre-cluster-1 the field was
+        // `selector` and the helper ran in MAIN — both have changed.)
+        const args = browser.calls.executeScript[0]?.args[0] as { refKey: string, value: unknown } | undefined;
+        expect(args?.refKey).toBe('inj_0');
+        // ISOLATED is mandatory: MAIN world has no visibility into the
+        // `__csc_ref_registry__v1` WeakMap that resolves `inj_<N>` keys.
+        expect(browser.calls.executeScript[0]?.world).toBe('ISOLATED');
     });
 
     it('handles boolean values for checkboxes', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="cb"]');
+        const entry = refMap.allocate(1, MCP_A, 'inj_3');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: true } }],
         });
@@ -34,19 +44,42 @@ describe('form_input', () => {
         expect(result.value).toBe(true);
     });
 
-    it('throws InvalidRefError when the ref is not in the map', async () => {
+    it('throws RefUnknownError when the ref is not in the map (L-02)', async () => {
+        // L-02: `RefMap.resolve` returned undefined — the model either
+        // invented the id, copied it across tab/MCP scopes, or the scope
+        // was evicted. Distinct from `RefStaleError` (the entry was
+        // present but the live DOM element is gone).
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
         await expect(handler({ ref: 'ref_999', value: 'x', tabId: 1 }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+            .rejects.toBeInstanceOf(RefUnknownError);
+    });
+
+    it('throws RefStaleError when the page-world registry no longer has the element (L-02)', async () => {
+        // L-02: the RefMap entry exists (background-side) but the
+        // ISOLATED-world `__csc_ref_registry__v1` lookup returns no
+        // connected element. The injected helper signals this via
+        // `reason: 'ref-stale'`, and the handler escalates to a wire-level
+        // `RefStaleError` (`code: ref_stale`).
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, MCP_A, 'inj_42');
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'ref-stale' } }],
+        });
+        const handler = buildFormInputHandler({ browser, refMap });
+        await expect(handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX))
+            .rejects.toBeInstanceOf(RefStaleError);
     });
 
     it('rejects ref that does not match the allowlist (selector-injection guard)', async () => {
-        // CSS-selector-injection payload: would close the attribute selector
-        // in `[data-claude-ref="..."]` and re-root the lookup at any element
-        // on the page. validateRefId must reject before the ref is ever
-        // forwarded to refMap.resolve.
+        // Allowlist enforcement at the parse boundary: even though the
+        // page-world helper never uses `args.refKey` as a CSS selector
+        // any more (it's a registry key, not a selector), the allowlist
+        // still rejects non-`ref_<digits>` values so a future regression
+        // that re-introduced a selector path can't sneak through. The
+        // boundary throws the legacy `InvalidRefError` (parse-time
+        // rejection — the value never reached the RefMap or registry).
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
@@ -59,8 +92,8 @@ describe('form_input', () => {
     });
 
     it('throws InvalidRefError for missing ref', async () => {
-        // Post-validateRefId rollout: an absent or non-string ref is rejected
-        // by the allowlist, not by the broader InvalidParamsError lane.
+        // Post-validateRefId rollout: an absent or non-string ref is
+        // rejected by the allowlist (parse-time, before RefMap lookup).
         resetRefMapForTesting();
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
@@ -93,7 +126,7 @@ describe('form_input', () => {
 
     it('accepts string[] for <select multiple> REPLACE semantics (fix-up #14 fix #2)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
+        const entry = refMap.allocate(1, MCP_A, 'inj_1');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: true, value: 'a,c' } }],
         });
@@ -106,7 +139,7 @@ describe('form_input', () => {
         // The handler MUST forward the array shape verbatim to the page-
         // world helper. Pre-fix the validation rejected the array before
         // it could reach executeScript.
-        const args = browser.calls.executeScript[0]?.args[0] as { selector: string, value: unknown };
+        const args = browser.calls.executeScript[0]?.args[0] as { refKey: string, value: unknown };
         expect(args.value).toEqual(['a', 'c']);
     });
 
@@ -136,7 +169,7 @@ describe('form_input', () => {
         // 'no-matching-option'`. This pins that the boundary doesn't
         // reject empty arrays — the page-world helper handles them.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
+        const entry = refMap.allocate(1, MCP_A, 'inj_1');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option' } }],
         });
@@ -153,7 +186,7 @@ describe('form_input', () => {
         // cap rejects anything above 64 with a clear InvalidParamsError so
         // the caller can fall back to per-option calls.
         resetRefMapForTesting();
-        refMap.allocate(1, MCP_A, '[data-claude-ref="multi"]');
+        refMap.allocate(1, MCP_A, 'inj_1');
         const browser = createMockBrowserApi();
         const handler = buildFormInputHandler({ browser, refMap });
         const oversized = Array.from({ length: 65 }, (_, i) => `opt-${i.toString()}`);
@@ -174,7 +207,7 @@ describe('form_input', () => {
 
     it('reports applied=false when the page reports no-matching-option', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="sel"]');
+        const entry = refMap.allocate(1, MCP_A, 'inj_7');
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'no-matching-option' } }],
         });
@@ -186,7 +219,7 @@ describe('form_input', () => {
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(99, MCP_A, '[data-claude-ref="x"]');
+        const entry = refMap.allocate(99, MCP_A, 'inj_99');
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });

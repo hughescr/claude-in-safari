@@ -276,3 +276,85 @@ describe('refMap.snapshot', () => {
         expect(tabIds).toEqual([5, 1, 10]);
     });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M-05: concurrent ref allocation pressure (cluster 1)
+//
+// The E2E failure mode that motivated M-05 was concurrent `find` /
+// `read_page` calls under interleaving MCP scopes producing
+// indistinguishable wire ids. Now that refs are per-(tabId, mcpUuid)
+// scoped and the cross-world bridge looks elements up via the ISOLATED
+// registry, two concurrent allocators inside the same scope produce
+// monotonically increasing ids and two concurrent allocators across
+// scopes produce independent counters. These tests pin both invariants
+// so a future regression that re-merges scopes is caught here.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('refMap concurrent allocation (M-05)', () => {
+    afterEach(() => {
+        resetRefMapForTesting();
+    });
+
+    it('parallel allocate calls within one (tab, mcp) scope produce unique monotonic ids', () => {
+        // `RefMapImpl.allocate` is synchronous from the JS engine's POV —
+        // there's no Promise involved, so a true OS-level race is
+        // impossible. But the contract still needs to be pinned: every
+        // call MUST mint a unique id, and the sequence MUST be strictly
+        // increasing. Pre-cluster-1 a single counter shared across MCPs
+        // would have made this contract awkward to express; post-Phase-1
+        // it's straightforward.
+        const ids = new Set<string>();
+        for(let i = 0; i < 100; i++) {
+            const entry = refMap.allocate(1, MCP_A, `inj_${i.toString()}`);
+            ids.add(entry.refId);
+        }
+        expect(ids.size).toBe(100);
+        // First and last id are deterministic given the empty-scope start.
+        expect(refMap.allocate(1, MCP_A, 'inj_last').refId).toBe('ref_101');
+    });
+
+    it('parallel allocations across two MCP scopes on the same tab produce independent counters', () => {
+        // Pre-Phase-1 the counter was global per-tab; MCP A and MCP B
+        // saw an interleaved sequence and couldn't safely coexist.
+        // Post-Phase-1 the counter is per-(tab, mcp), so the two scopes
+        // independently start at `ref_1`. This is the foundational
+        // invariant the cross-world bridge relies on — without scope
+        // isolation, MCP A's `ref_5` could resolve to MCP B's element
+        // and trigger a security-relevant action.
+        const aEntries: string[] = [];
+        const bEntries: string[] = [];
+        for(let i = 0; i < 10; i++) {
+            aEntries.push(refMap.allocate(1, MCP_A, `inj_a_${i.toString()}`).refId);
+            bEntries.push(refMap.allocate(1, MCP_B, `inj_b_${i.toString()}`).refId);
+        }
+        // Both scopes started fresh at ref_1 and counted up independently.
+        expect(aEntries).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4', 'ref_5', 'ref_6', 'ref_7', 'ref_8', 'ref_9', 'ref_10']);
+        expect(bEntries).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4', 'ref_5', 'ref_6', 'ref_7', 'ref_8', 'ref_9', 'ref_10']);
+        // The crucial isolation invariant: even though both scopes
+        // happen to share id strings (both started at `ref_1`), each
+        // scope resolves only to its own selector. A's `ref_1` →
+        // `inj_a_0`; B's `ref_1` → `inj_b_0`. The id is scoped, not
+        // global.
+        expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('inj_a_0');
+        expect(refMap.resolve(1, MCP_B, 'ref_1')?.selector).toBe('inj_b_0');
+        // Cross-scope leak guard: looking up an id in a scope where it
+        // was NEVER allocated (e.g. `ref_999` which neither MCP minted)
+        // must return undefined — the cross-world bridge will map that
+        // to `RefUnknownError`.
+        expect(refMap.resolve(1, MCP_A, 'ref_999')).toBeUndefined();
+        expect(refMap.resolve(1, MCP_B, 'ref_999')).toBeUndefined();
+    });
+
+    it('allocateBatch and allocate produce non-overlapping ids in the same scope', () => {
+        // `find` uses allocateBatch (one onMutate fire per call);
+        // `read_page` uses allocate. A scope hit by both must never see
+        // a duplicate id — the counter is single-threaded JS, but the
+        // contract is the part that matters under E2E pressure.
+        const batch = refMap.allocateBatch(1, MCP_A, ['inj_b1', 'inj_b2', 'inj_b3']);
+        const single = refMap.allocate(1, MCP_A, 'inj_s');
+        const all = [...batch.map(e => e.refId), single.refId];
+        expect(new Set(all).size).toBe(all.length);
+        // Ordering: batch first, then single → ref_1..3, then ref_4.
+        expect(all).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4']);
+    });
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { InvalidParamsError, InvalidRefError, NotSupportedError, TabNotFoundError } from '@/errors';
+import { InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler } from '@/extension/capture';
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
 
@@ -12,6 +12,13 @@ interface ExecuteScriptCall {
     tabId:  number
     args:   unknown[]
     fnName: string
+    /**
+     * Cluster-1: ref-bearing handlers must request the ISOLATED world so
+     * the page-world helper can look up `inj_<N>` keys in
+     * `__csc_ref_registry__v1`. Captured here so tests can assert the
+     * routing decision.
+     */
+    world?: 'MAIN' | 'ISOLATED'
 }
 
 interface FakeBrowserOpts {
@@ -65,6 +72,7 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
                     tabId:  details.target.tabId,
                     args:   details.args,
                     fnName: details.func.name,
+                    world:  details.world,
                 };
                 executeCalls.push(call);
                 const stub = opts.executeScriptStub;
@@ -119,89 +127,116 @@ describe('computer', () => {
         expect(browser.executeCalls).toHaveLength(1);
     });
 
-    it('scroll_to resolves the ref via the ref-map', async () => {
+    it('scroll_to resolves the ref via the ref-map and runs in ISOLATED (cluster 1)', async () => {
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="x"]');
+        // RefMap.selector stores the ISOLATED registry key (`inj_<N>`) —
+        // field name predates the b1929ec move into ISOLATED.
+        const entry = refMap.allocate(1, MCP_A, 'inj_0');
         const browser = makeBrowser({
             executeScriptStub: () => ({ scrolled: true }),
         });
         const handler = buildComputerHandler({ browser, refMap });
         const result = await handler({ action: 'scroll_to', tabId: 1, ref: entry.refId }, TEST_CTX);
         expect(result.scrolled).toBe(true);
+        // Cluster-1: ref-bearing path runs in ISOLATED so the registry
+        // lookup hits `__csc_ref_registry__v1`.
+        expect(browser.executeCalls[0]?.world).toBe('ISOLATED');
+        // Args[0] is the InjectedScrollToArgs payload; the registry
+        // key is forwarded as `refKey`, not the legacy `selector`.
+        const [injectedArgs] = browser.executeCalls[0]?.args as [{ refKey: string }];
+        expect(injectedArgs.refKey).toBe('inj_0');
     });
 
-    it('scroll_to throws InvalidRefError when the ref is not in the ref-map', async () => {
-        // Pass #7 unification: `doScrollTo` previously threw
-        // `InvalidParamsError` for a missing ref — same code as truly
-        // malformed inputs. `doRefClick` already used `InvalidRefError`
-        // for this. Now the three ref-accepting paths agree, so the model
-        // can react to "your ref is gone, re-issue read_page" via the
-        // error code alone.
+    it('scroll_to throws RefUnknownError when the ref is not in the ref-map (L-02)', async () => {
+        // L-02: split the old single `InvalidRefError` umbrella into
+        // `RefUnknownError` (well-formed id not in the RefMap) and
+        // `RefStaleError` (entry existed but DOM moved). This case is the
+        // former — well-formed (`ref_<digits>`), survives `validateRefId`,
+        // but the per-(tab, mcp) scope has no record of it.
         resetRefMapForTesting();
         const browser = makeBrowser();
         const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'scroll_to', tabId: 1, ref: 'ref_missing' }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+        await expect(handler({ action: 'scroll_to', tabId: 1, ref: 'ref_999' }, TEST_CTX))
+            .rejects.toBeInstanceOf(RefUnknownError);
         // Injection must NOT have fired when the ref didn't resolve.
         expect(browser.executeCalls).toHaveLength(0);
     });
 
-    it('scroll_to throws InvalidRefError when the page reports element-not-found', async () => {
-        // Pass #7: stale-ref escalation. The ref WAS in the map but the
-        // injected scrollTo couldn't find the element on the live page
-        // (page rerendered between read_page and scroll_to). Mirrors the
-        // existing doRefClick behavior so the model gets a single
-        // recovery code (re-issue read_page) regardless of which tool
-        // detected the staleness.
+    it('scroll_to throws RefStaleError when the page reports the ref no longer resolves (L-02)', async () => {
+        // L-02: the RefMap had the entry but the ISOLATED registry
+        // lookup returned nothing — the page rerendered between
+        // `read_page`/`find` and this call.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+        const entry = refMap.allocate(1, MCP_A, 'inj_5');
         const browser = makeBrowser({
-            executeScriptStub: () => ({ scrolled: false, reason: 'element-not-found' }),
+            executeScriptStub: () => ({ scrolled: false, reason: 'ref-stale' }),
         });
         const handler = buildComputerHandler({ browser, refMap });
         await expect(handler({ action: 'scroll_to', tabId: 1, ref: entry.refId }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+            .rejects.toBeInstanceOf(RefStaleError);
     });
 
-    it('hover with coordinate dispatches synthetic events', async () => {
+    it('hover with coordinate dispatches synthetic events (MAIN world — no registry needed)', async () => {
+        // Coordinate-only path uses `elementFromPoint` in the page world;
+        // there's no `inj_<N>` to resolve, so the call stays in MAIN
+        // where pre-cluster-1 it always ran. The ISOLATED routing is
+        // reserved for the ref-bearing path.
         const browser = makeBrowser({
             executeScriptStub: () => ({ hovered: true }),
         });
         const handler = buildComputerHandler({ browser, refMap });
         const result = await handler({ action: 'hover', tabId: 1, coordinate: [10, 20] }, TEST_CTX);
         expect(result.hovered).toBe(true);
+        expect(browser.executeCalls[0]?.world).toBe('MAIN');
     });
 
-    it('hover throws InvalidRefError when the ref is not in the ref-map', async () => {
-        // Pass #7 unification — see scroll_to counterpart above. The
-        // missing-ref code is now `InvalidRefError`, not `InvalidParamsError`.
+    it('hover with ref runs in ISOLATED and forwards refKey (cluster 1)', async () => {
+        // Counterpart of the coordinate-path test above: ref-based hover
+        // MUST run in ISOLATED so `__csc_ref_registry__v1` is reachable.
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, MCP_A, 'inj_hov');
+        const browser = makeBrowser({
+            executeScriptStub: () => ({ hovered: true }),
+        });
+        const handler = buildComputerHandler({ browser, refMap });
+        const result = await handler({ action: 'hover', tabId: 1, ref: entry.refId }, TEST_CTX);
+        expect(result.hovered).toBe(true);
+        expect(browser.executeCalls[0]?.world).toBe('ISOLATED');
+        const [injectedArgs] = browser.executeCalls[0]?.args as [{ refKey?: string }];
+        expect(injectedArgs.refKey).toBe('inj_hov');
+    });
+
+    it('hover throws RefUnknownError when the ref is not in the ref-map (L-02)', async () => {
+        // L-02: well-formed but no RefMap entry → `RefUnknownError`. `ref_999`
+        // matches the `/^ref_\d+$/` allowlist so validateRefId lets it
+        // through; the per-tab map then has no record of it.
         resetRefMapForTesting();
         const browser = makeBrowser();
         const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'hover', tabId: 1, ref: 'ref_missing' }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+        await expect(handler({ action: 'hover', tabId: 1, ref: 'ref_999' }, TEST_CTX))
+            .rejects.toBeInstanceOf(RefUnknownError);
         expect(browser.executeCalls).toHaveLength(0);
     });
 
-    it('hover throws InvalidRefError when ref is in the map but the page reports element-not-found', async () => {
-        // Pass #7: stale-ref escalation for hover, same as scroll_to and
-        // ref-clicks. Note the asymmetry — coordinate-based hover keeps
-        // the soft {hovered:false} path because hovering on whitespace is
-        // a legitimate query, but a ref earned via read_page should never
-        // silently no-op.
+    it('hover throws RefStaleError when ref is in the map but the registry no longer has it (L-02)', async () => {
+        // L-02: RefMap entry existed but ISOLATED registry came back
+        // empty (page rerendered) → `RefStaleError`. Note the asymmetry
+        // — coordinate-based hover keeps the soft {hovered:false} path
+        // because hovering on whitespace is a legitimate query, but a
+        // ref earned via read_page should never silently no-op.
         resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+        const entry = refMap.allocate(1, MCP_A, 'inj_8');
         const browser = makeBrowser({
-            executeScriptStub: () => ({ hovered: false, reason: 'element-not-found' }),
+            executeScriptStub: () => ({ hovered: false, reason: 'ref-stale' }),
         });
         const handler = buildComputerHandler({ browser, refMap });
         await expect(handler({ action: 'hover', tabId: 1, ref: entry.refId }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+            .rejects.toBeInstanceOf(RefStaleError);
     });
 
     it('hover with coordinate keeps the soft {hovered:false} path on element-not-found', async () => {
         // Coordinate-based callers can legitimately hit empty viewport
-        // areas; we shouldn't spam them with InvalidRefError because there
+        // areas; we shouldn't spam them with RefStaleError because there
         // is no ref to invalidate. Confirm the soft return is preserved.
         const browser = makeBrowser({
             executeScriptStub: () => ({ hovered: false, reason: 'element-not-found' }),
@@ -281,7 +316,10 @@ describe('computer', () => {
         for(const { action, kind } of variants) {
             it(`${action} resolves the ref and echoes the bounding-rect center`, async () => {
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-1"]');
+                // RefMap.selector stores the ISOLATED registry key (`inj_<N>`)
+                // — the cross-world bridge looks the element up via
+                // `__csc_ref_registry__v1.idToRef`, not via querySelector.
+                const entry = refMap.allocate(1, MCP_A, 'inj_4');
                 const browser = makeBrowser({
                     executeScriptStub: () => ({ clicked: true, coordinate: [42, 99] }),
                 });
@@ -295,11 +333,16 @@ describe('computer', () => {
                 const [call] = browser.executeCalls as [ExecuteScriptCall];
                 expect(call.fnName).toBe('clickInjected');
                 // Args[0] is the InjectedClickArgs payload; verify the
-                // selector was resolved via ref-map (not passed through
-                // raw) and the kind discriminator matches the action.
-                const [injectedArgs] = call.args as [{ kind: string, selector: string }];
-                expect(injectedArgs.selector).toBe('[data-claude-ref="btn-1"]');
+                // registry key was resolved via the per-tab RefMap and
+                // the kind discriminator matches the action.
+                const [injectedArgs] = call.args as [{ kind: string, refKey: string }];
+                expect(injectedArgs.refKey).toBe('inj_4');
                 expect(injectedArgs.kind).toBe(kind);
+                // Cluster-1 cross-world bridge: ref-bearing click MUST
+                // run in ISOLATED so the registry lookup hits the
+                // extension's content-script `__csc_ref_registry__v1`,
+                // not the page's main world (which has no visibility).
+                expect(call.world).toBe('ISOLATED');
             });
         }
 
@@ -312,7 +355,7 @@ describe('computer', () => {
             // result simulates a page that calls preventDefault on
             // pointerdown only; the handler must echo every flag verbatim.
             resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-2"]');
+            const entry = refMap.allocate(1, MCP_A, 'inj_btn2');
             const fakeDefaults = {
                 pointerdown: true,
                 mousedown:   false,
@@ -344,7 +387,7 @@ describe('computer', () => {
             // the injected return doesn't include one (older injected code
             // path or a non-click variant added later).
             resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-3"]');
+            const entry = refMap.allocate(1, MCP_A, 'inj_btn3');
             const browser = makeBrowser({
                 executeScriptStub: () => ({ clicked: true, coordinate: [1, 2] }),
             });
@@ -353,12 +396,14 @@ describe('computer', () => {
             expect(result.defaults).toBeUndefined();
         });
 
-        it('throws InvalidRefError when the ref is not in the ref-map', async () => {
+        it('throws RefUnknownError when the ref is not in the ref-map (L-02)', async () => {
             resetRefMapForTesting();
             const browser = makeBrowser();
             const handler = buildComputerHandler({ browser, refMap });
-            await expect(handler({ action: 'left_click', tabId: 1, ref: 'ref_does_not_exist' }, TEST_CTX))
-                .rejects.toBeInstanceOf(InvalidRefError);
+            // `ref_999` is well-formed (passes validateRefId) but absent
+            // from the empty RefMap → RefUnknownError.
+            await expect(handler({ action: 'left_click', tabId: 1, ref: 'ref_999' }, TEST_CTX))
+                .rejects.toBeInstanceOf(RefUnknownError);
             // The injected script must NOT have been called when the ref
             // resolution failed up front.
             expect(browser.executeCalls).toHaveLength(0);
@@ -374,7 +419,7 @@ describe('computer', () => {
 
             it('returns rect-center coordinate without dispatching synthetic events', async () => {
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-resolve"]');
+                const entry = refMap.allocate(1, MCP_A, 'inj_resolve');
                 let injectedName = '';
                 const browser = makeBrowser({
                     executeScriptStub: (call) => {
@@ -421,7 +466,7 @@ describe('computer', () => {
                 // screenX=0, screenY=39 (outer window origin), which would
                 // give screenCoordinate (42, 138) — off by 52 px (=outerHeight−innerHeight).
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="btn-screen"]');
+                const entry = refMap.allocate(1, MCP_A, 'inj_screen');
                 const browser = makeBrowser({
                     executeScriptStub: () => ({
                         // Mimic what refCoordinateInjected returns AFTER the fix:
@@ -526,11 +571,13 @@ describe('computer', () => {
                 expect(result.screenEndCoordinate).toEqual([50, 191]); // 0+50,  91+100
             });
 
-            it('throws InvalidRefError when resolve-only returns found:false', async () => {
+            it('throws RefStaleError when resolve-only returns found:false (L-02)', async () => {
+                // L-02: RefMap had the entry but the ISOLATED registry
+                // lookup came back empty → `ref_stale`.
                 resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
+                const entry = refMap.allocate(1, MCP_A, 'inj_gone');
                 const browser = makeBrowser({
-                    executeScriptStub: () => ({ found: false, reason: 'element-not-found' }),
+                    executeScriptStub: () => ({ found: false, reason: 'ref-stale' }),
                 });
                 const handler = buildComputerHandler({ browser, refMap });
                 await expect(handler({
@@ -538,10 +585,11 @@ describe('computer', () => {
                     tabId:        1,
                     ref:          entry.refId,
                     _resolveOnly: true,
-                }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
+                }, TEST_CTX)).rejects.toBeInstanceOf(RefStaleError);
             });
 
-            it('throws InvalidRefError when resolve-only ref is missing from the map', async () => {
+            it('throws RefUnknownError when resolve-only ref is missing from the map (L-02)', async () => {
+                // L-02: no RefMap entry → `ref_unknown`.
                 resetRefMapForTesting();
                 const browser = makeBrowser();
                 const handler = buildComputerHandler({ browser, refMap });
@@ -550,26 +598,27 @@ describe('computer', () => {
                     tabId:        1,
                     ref:          'ref_404',
                     _resolveOnly: true,
-                }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
+                }, TEST_CTX)).rejects.toBeInstanceOf(RefUnknownError);
                 // No script call should have happened — we fail at
                 // ref-map resolution before injection.
                 expect(browser.executeCalls).toHaveLength(0);
             });
         });
 
-        it('throws InvalidRefError when the page reports element-not-found', async () => {
+        it('throws RefStaleError when the page reports the ref no longer resolves (L-02)', async () => {
+            // L-02: ref was in the RefMap but the ISOLATED registry lookup
+            // came back empty — the page rerendered between read_page and
+            // this call. The injected click returns clicked:false with
+            // `reason:'ref-stale'`, and the handler escalates to
+            // `RefStaleError` so the model can re-read.
             resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, '[data-claude-ref="gone"]');
-            // Ref exists in the map but the element was removed before
-            // we could click it (page DOM mutated). The injected script
-            // returns clicked:false with a reason, and we wrap that as
-            // InvalidRefError so the model can re-read_page.
+            const entry = refMap.allocate(1, MCP_A, 'inj_gone2');
             const browser = makeBrowser({
-                executeScriptStub: () => ({ clicked: false, reason: 'element-not-found' }),
+                executeScriptStub: () => ({ clicked: false, reason: 'ref-stale' }),
             });
             const handler = buildComputerHandler({ browser, refMap });
             await expect(handler({ action: 'left_click', tabId: 1, ref: entry.refId }, TEST_CTX))
-                .rejects.toBeInstanceOf(InvalidRefError);
+                .rejects.toBeInstanceOf(RefStaleError);
         });
 
         it('left_click_drag with a ref endpoint is rejected as InvalidParamsError (v1 narrowing)', async () => {
