@@ -129,6 +129,10 @@ describe('SafariConnectorError direct', () => {
 
 describe('ErrorCode constants', () => {
     it('matches the documented wire values', () => {
+        // L-02 cluster-1 additions: `RefUnknown` + `RefStale` split the
+        // legacy `InvalidRef` umbrella into "no map entry" vs "map entry
+        // but DOM gone" — see `src/errors/codes.ts` doc-comments for the
+        // recovery semantics.
         expect(ErrorCode).toEqual({
             EnvelopeParseError: 'envelope_parse_error',
             UnknownTool:        'unknown_tool',
@@ -141,6 +145,8 @@ describe('ErrorCode constants', () => {
             PermissionDenied:   'permission_denied',
             TabNotFound:        'tab_not_found',
             InvalidRef:         'invalid_ref',
+            RefUnknown:         'ref_unknown',
+            RefStale:           'ref_stale',
             InvalidState:       'invalid_state',
         });
     });

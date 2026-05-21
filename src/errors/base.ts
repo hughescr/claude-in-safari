@@ -187,11 +187,69 @@ export class TabNotFoundError extends SafariConnectorError {
 /**
  * Tool params referenced a `ref_id` (or similar element handle) that doesn't
  * match a live element.
+ *
+ * Cluster-1 L-02 split this into two narrower subclasses for cases the
+ * model can recover from differently:
+ *   - {@link RefUnknownError} — the background `RefMap` has no record of
+ *     the id (the model invented it, the scope was evicted, or it came
+ *     from a different tab/MCP scope).
+ *   - {@link RefStaleError} — the RefMap had the id but the ISOLATED
+ *     registry no longer has a live element for the corresponding key
+ *     (the page rerendered between the originating `read_page`/`find`
+ *     and this call).
+ *
+ * `InvalidRefError` is retained for parse-time allowlist rejections
+ * (`validateRefId` throws this when the value doesn't match
+ * `/^ref_\d+$/`) — that's neither "unknown" nor "stale", it's "this
+ * value was never a valid ref id". New code should pick the narrowest
+ * subclass that applies.
  */
 export class InvalidRefError extends SafariConnectorError {
     public constructor(message: string, data?: unknown) {
         super(message, ErrorCode.InvalidRef, data);
         this.name = 'InvalidRefError';
+    }
+}
+
+/**
+ * The supplied `ref_id` is well-formed (passed `validateRefId`) but the
+ * background `RefMap` has no entry for it under the current
+ * `(tabId, mcpUuid)` scope.
+ *
+ * Distinct from {@link RefStaleError}: this is the "I have no record of this
+ * id" case — the model either invented the ref, copied it from a different
+ * tab/MCP scope, or the scope was cleared (FIFO eviction, TTL sweep, a
+ * subsequent `find` call that reset the scope counter, or the tab closed
+ * and reopened). The recovery is the same in both cases — re-issue
+ * `read_page` / `find` — but the distinct code lets the model surface a
+ * more accurate diagnostic to its own caller.
+ *
+ * Wire code: `ref_unknown`.
+ */
+export class RefUnknownError extends SafariConnectorError {
+    public constructor(message: string, data?: unknown) {
+        super(message, ErrorCode.RefUnknown, data);
+        this.name = 'RefUnknownError';
+    }
+}
+
+/**
+ * The supplied `ref_id` resolved through the background `RefMap` to an
+ * ISOLATED-world registry key, but the registry no longer has a live element
+ * for that key — typically because the page rerendered between the
+ * originating `read_page` / `find` and this call, the element was removed
+ * from the DOM and garbage-collected, or top-frame navigation cleared the
+ * ISOLATED-world `globalThis` (taking the registry with it).
+ *
+ * Distinct from {@link RefUnknownError}: the model DID observe this ref
+ * from a prior tool response. The data was just stale.
+ *
+ * Wire code: `ref_stale`.
+ */
+export class RefStaleError extends SafariConnectorError {
+    public constructor(message: string, data?: unknown) {
+        super(message, ErrorCode.RefStale, data);
+        this.name = 'RefStaleError';
     }
 }
 

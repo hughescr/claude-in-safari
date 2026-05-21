@@ -59,6 +59,9 @@ enum MailboxErrorCode: String, Codable, Sendable {
     case permissionDenied    = "permission_denied"
     case tabNotFound         = "tab_not_found"
     case invalidRef          = "invalid_ref"
+    // L-02 (cluster 1) — see MailboxProtocol.swift for the full doc.
+    case refUnknown          = "ref_unknown"
+    case refStale            = "ref_stale"
     case invalidState        = "invalid_state"
 }
 
