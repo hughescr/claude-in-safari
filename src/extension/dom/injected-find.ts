@@ -155,6 +155,49 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
         return id;
     }
 
+    /**
+     * Concatenate descendant text node values while skipping the contents of
+     * `<script>`, `<style>`, `<noscript>`, and `<template>` elements (L-FA / M-BB fix).
+     *
+     * `Element.textContent` includes ALL descendant text — including the source
+     * code of any `<script>` or `<style>` child. That's why `match.text` on
+     * chatgpt.com began with the page's `__oai_logHTML` bootstrap blob: the
+     * candidate `<div>` had a script-child whose source contained the needle.
+     * This helper walks the descendants explicitly and stops at any element
+     * whose tagName is in the skip-set, so only visible text-node values reach
+     * the scoring function.
+     *
+     * The candidate filter at the call site (`if(skipTags.has(el.tagName))
+     * continue;`) already prevents `<script>` / `<style>` elements from being
+     * scored as candidates themselves; this helper closes the second leak —
+     * an ancestor's text aggregation pulling in descendant script/style
+     * source.
+     *
+     * Duplicated verbatim in `injected-read-page.ts` because both functions are
+     * stringified via `func.toString()` and re-evaluated in the page world —
+     * cross-function imports do not survive that round-trip.
+     */
+    function textContentSkippingScripts(el: Element): string {
+        const parts: string[] = [];
+        function walkText(node: Node): void {
+            if(node.nodeType === 3 /* Node.TEXT_NODE */) {
+                parts.push(node.nodeValue ?? '');
+                return;
+            }
+            if(node.nodeType !== 1 /* Node.ELEMENT_NODE */) {
+                return;
+            }
+            if(skipTags.has((node as Element).tagName)) {
+                return;
+            }
+            for(const child of (node as Element).childNodes) {
+                walkText(child);
+            }
+        }
+        walkText(el);
+        return parts.join('');
+    }
+
     function scoreString(haystack: string): number {
         const h = haystack.toLowerCase().trim();
         if(h === '') {
@@ -174,7 +217,12 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
 
     function scoreElement(el: Element): { score: number, text: string } {
         const candidates: string[] = [];
-        const text = (el.textContent ?? '').trim();
+        // Use the script/style-skipping helper so an ancestor's text doesn't
+        // pull in inline `<script>` or `<style>` source from descendants
+        // (L-FA / M-BB fix). The candidate-filter at the call site already
+        // prevents `<script>` / `<style>` from being scored as candidates
+        // themselves; this guards the aggregation path.
+        const text = textContentSkippingScripts(el).trim();
         candidates.push(text);
         const aria = el.getAttribute('aria-label');
         if(aria !== null) {

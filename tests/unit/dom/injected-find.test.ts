@@ -14,7 +14,19 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { findInjected } from '@/extension/dom/injected-find';
 
+/**
+ * Minimal text-node fake. `textContentSkippingScripts` walks `Node.childNodes`
+ * and inspects `nodeType` / `nodeValue` — text nodes are nodeType 3.
+ */
+class FakeTextNode {
+    public readonly nodeType = 3;
+
+    public constructor(public readonly nodeValue: string) {}
+}
+
 class FakeElement {
+    public readonly nodeType = 1;
+
     public readonly tagName: string;
 
     /** Tracks every setAttribute call made on this element. */
@@ -45,8 +57,31 @@ class FakeElement {
         this.attrs.set(name, value);
     }
 
+    /**
+     * Mirror of `Node.childNodes`: when this element has `inheritedTextContent`
+     * set we expose it as a leading text-node child (nodeType 3), followed by
+     * the element children (nodeType 1). This matches real DOM behaviour and
+     * lets `textContentSkippingScripts` walk descendants by node type.
+     */
+    public get childNodes(): (FakeElement | FakeTextNode)[] {
+        const out: (FakeElement | FakeTextNode)[] = [];
+        if(this.inheritedTextContent !== '') {
+            out.push(new FakeTextNode(this.inheritedTextContent));
+        }
+        for(const c of this.children) {
+            out.push(c);
+        }
+        return out;
+    }
+
     public get textContent(): string {
-        return this.inheritedTextContent;
+        // Mirror the DOM: textContent concatenates *all* descendant text, even
+        // the source of `<script>` / `<style>` children. The fix under test
+        // is that the walker no longer calls this getter directly; it uses
+        // `textContentSkippingScripts` which respects skipTags. We keep this
+        // getter polluting to make the regression observable.
+        const childText = this.children.map(c => c.textContent).join('');
+        return this.inheritedTextContent + childText;
     }
 }
 
@@ -458,9 +493,15 @@ describe('findInjected page-world self-containment', () => {
         const detached = new Function(`return (${src})`)() as typeof findInjected;
 
         // Minimal fake document: a single <button> whose textContent matches.
+        // `textContentSkippingScripts` walks `childNodes` rather than reading
+        // `.textContent`, so we expose the visible text as a single text-node
+        // child (nodeType 3, nodeValue 'submit form'). nodeType 1 marks the
+        // button itself.
         const fakeEl = {
+            nodeType:    1,
             tagName:     'BUTTON',
             children:    [],
+            childNodes:  [{ nodeType: 3, nodeValue: 'submit form' }],
             textContent: 'submit form',
             getAttribute(_name: string): string | null {
                 return null;
@@ -507,5 +548,160 @@ describe('findInjected page-world self-containment', () => {
                 delete root[REGISTRY_KEY];
             }
         }
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// L-FA / M-BB: descendant script/style text must not leak into match.text
+//
+// The candidate filter at `skipTags.has(el.tagName)` (existing) prevents
+// `<script>` / `<style>` from being scored as candidates themselves. The
+// remaining leak was `scoreElement` reading `el.textContent`, which
+// concatenates ALL descendants — including the source of inline script /
+// style children. The fix routes that read through `textContentSkippingScripts`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('findInjected — descendant script/style text discipline (L-FA / M-BB)', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    /**
+     * Build a flat-querySelectorAll document where the supplied element list
+     * is the search universe. The fake walker doesn't recurse on its own;
+     * test fixtures must pass every walked descendant in the elements array.
+     */
+    function makeNestedDoc(elements: FakeElement[]): FakeDocument {
+        const body: FakeBody = {
+            children: elements,
+            querySelectorAll(selector: string): Iterable<FakeElement> {
+                if(selector !== '*') {
+                    return [];
+                }
+                return elements;
+            },
+        };
+        return { body };
+    }
+
+    it('match.text on a div with an inline <script> child is the visible text only (chatgpt M-BB)', () => {
+        // Reproduces the chatgpt.com pattern: a candidate <div> whose
+        // visible text is "Drop images to upload" followed by an inline
+        // script that includes the needle. Pre-fix match.text was
+        // `"Drop images to uploadImageswindow.__oai_logHTML?..."`. Now
+        // only the visible text contributes.
+        const needle = 'Drop images';
+        const script = new FakeElement('script', {
+            textContent: 'window.__oai_logHTML?window.__oai_logHTML():window.__oai_SSR_HTML=Date.now();',
+        });
+        const target = new FakeElement('div', { textContent: 'Drop images to upload' });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test fixture mutates readonly children for nested tree setup
+        (target as any).children = [script];
+
+        // The flat universe: both the script and the target div. (The
+        // candidate filter drops the script; the div is the one we score.)
+        const doc = makeNestedDoc([target, script]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, limit: 20 });
+        const match = result.matches.find(m => m.tagName === 'div');
+        expect(match).toBeDefined();
+        expect(match?.text).toBe('Drop images to upload');
+        // Negative assertions — pin the leak class.
+        expect(match?.text).not.toContain('__oai_logHTML');
+        expect(match?.text).not.toContain('window.');
+    });
+
+    it('match.text on a div with an inline <style> child is the visible text only', () => {
+        const needle = 'masthead';
+        const style = new FakeElement('style', {
+            textContent: '#masthead-section-label, .masthead-foo { display: none }',
+        });
+        const target = new FakeElement('div', { textContent: 'masthead is hidden' });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test fixture mutates readonly children for nested tree setup
+        (target as any).children = [style];
+
+        const doc = makeNestedDoc([target, style]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, limit: 20 });
+        const match = result.matches.find(m => m.tagName === 'div');
+        expect(match).toBeDefined();
+        expect(match?.text).toBe('masthead is hidden');
+        expect(match?.text).not.toContain('display:');
+        expect(match?.text).not.toContain('section-label');
+    });
+
+    it('match.text on a custom element with <style> child is the visible text only (MDN pattern)', () => {
+        // `<mdn-button><style>:host{display:contents}</style>Click me</mdn-button>`
+        const needle = 'Click me';
+        const style = new FakeElement('style', {
+            textContent: ':host{display:contents}',
+        });
+        const target = new FakeElement('mdn-button', { textContent: 'Click me' });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test fixture mutates readonly children for nested tree setup
+        (target as any).children = [style];
+
+        const doc = makeNestedDoc([target, style]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, limit: 20 });
+        const match = result.matches.find(m => m.tagName === 'mdn-button');
+        expect(match).toBeDefined();
+        expect(match?.text).toBe('Click me');
+        expect(match?.text).not.toContain(':host');
+    });
+
+    it('score is computed against visible text — script needle alone does not score the ancestor', () => {
+        // Pre-fix, an ancestor of a <script> whose source contained the
+        // needle would score positive via `el.textContent`. Now the score
+        // comes from visible-text only.
+        const needle = 'secret_token_42';
+        const script = new FakeElement('script', {
+            textContent: 'const apiKey = "secret_token_42";',
+        });
+        const target = new FakeElement('div', { textContent: 'unrelated visible text' });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test fixture mutates readonly children for nested tree setup
+        (target as any).children = [script];
+
+        const doc = makeNestedDoc([target, script]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, limit: 20 });
+        // No match — the needle only appears inside the <script> child.
+        expect(result.matches).toHaveLength(0);
+        expect(result.total).toBe(0);
+    });
+
+    it('preserves visible text from non-script/style descendants (regression guard)', () => {
+        // Sanity: nested non-script elements still aggregate normally.
+        const needle = 'inner-outer';
+        const inner = new FakeElement('span', { textContent: 'inner-' });
+        const target = new FakeElement('div', { textContent: '' });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test fixture mutates readonly children for nested tree setup
+        (target as any).children = [inner];
+        // Stage descendant text so the aggregated visible text includes both
+        // pieces. We push the suffix as a second text node by piggybacking on
+        // a second span with inheritedTextContent.
+        const outerSuffix = new FakeElement('span', { textContent: 'outer' });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test fixture mutates readonly children for nested tree setup
+        (target as any).children = [inner, outerSuffix];
+
+        const doc = makeNestedDoc([target, inner, outerSuffix]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: needle, limit: 20 });
+        const match = result.matches.find(m => m.tagName === 'div');
+        expect(match).toBeDefined();
+        // Visible aggregated text contains both descendant text nodes.
+        expect(match?.text).toContain('inner-');
+        expect(match?.text).toContain('outer');
     });
 });

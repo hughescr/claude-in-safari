@@ -24,7 +24,19 @@ import { readPageInjected } from '@/extension/dom/injected-read-page';
  */
 const REGISTRY_KEY = '__csc_ref_registry__v1';
 
+/**
+ * Minimal text-node fake. `textContentSkippingScripts` walks `Node.childNodes`
+ * and inspects `nodeType` / `nodeValue` — text nodes are nodeType 3.
+ */
+class FakeTextNode {
+    public readonly nodeType = 3;
+
+    public constructor(public readonly nodeValue: string) {}
+}
+
 class FakeElement {
+    public readonly nodeType = 1;
+
     public readonly tagName: string;
 
     /** Tracks every setAttribute call made on this element. */
@@ -91,7 +103,28 @@ class FakeElement {
             return this.inheritedTextContent;
         }
         // Concat self text + children text in tree order, mirroring the DOM.
+        // Critically: this aggregates EVERY descendant's text — including the
+        // source of any `<script>` / `<style>` child. The fix under test is
+        // that the walker no longer calls this directly; it uses
+        // `textContentSkippingScripts` which respects skipTags.
         return this.inheritedTextContent + this.children.map(c => c.textContent).join('');
+    }
+
+    /**
+     * Mirror of `Node.childNodes`: when this element has inheritedTextContent
+     * we expose it as a leading text-node child (nodeType 3), followed by the
+     * element children (nodeType 1). The walker's helper relies on this to
+     * skip descendant script/style source without descending into them.
+     */
+    public get childNodes(): (FakeElement | FakeTextNode)[] {
+        const out: (FakeElement | FakeTextNode)[] = [];
+        if(this.inheritedTextContent !== '') {
+            out.push(new FakeTextNode(this.inheritedTextContent));
+        }
+        for(const c of this.children) {
+            out.push(c);
+        }
+        return out;
     }
 }
 
@@ -850,5 +883,194 @@ describe('readPageInjected — M-03 hard cap', () => {
             rootRefKey: undefined,
         });
         expect(result.truncated).toBe(false);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// L-FA / M-BB: script/style text-content discipline
+//
+// `Element.textContent` includes ALL descendant text — including the source
+// of inline `<script>` and `<style>` children. Without the fix the AT-tree's
+// `name` strings carried entire CSS rules (MDN `:host{display:contents}`,
+// NYT masthead `#masthead-section-label, ... { display: none }`) and JS
+// bootstrap blobs (Reddit `window.hasTabBeenBackgrounded=...`, chatgpt.com
+// `window.__oai_logHTML?window.__oai_logHTML():window.__oai_SSR_HTML=...`).
+// The walker now uses `textContentSkippingScripts` for the text fallback in
+// `getName` (and for `aria-labelledby` IDREFS), and additionally drops
+// SCRIPT/STYLE/NOSCRIPT/TEMPLATE elements from being walked at all.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — L-FA script/style text cleanliness', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('does not include <script> source in the name fallback', () => {
+        // The chatgpt.com M-BB pattern: a div whose first visible text is
+        // "Drop images to upload" followed by an inline <script> that
+        // assigns `window.__oai_logHTML`. The pre-fix name was
+        // "Drop images to uploadImageswindow.__oai_logHTML?...". Now only
+        // the visible text survives.
+        const script = new FakeElement('script', {
+            textContent: 'window.__oai_logHTML?window.__oai_logHTML():window.__oai_SSR_HTML=Date.now();',
+        });
+        const target = new FakeElement('div', { textContent: 'Drop images to upload' });
+        target.children = [script];
+
+        const body = new FakeElement('body');
+        body.children = [target];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const targetNode = result.root?.children.find(c => c.tagName === 'div');
+        expect(targetNode?.name).toBe('Drop images to upload');
+        // Negative assertion: the script payload must not leak in.
+        expect(targetNode?.name).not.toContain('__oai_logHTML');
+        expect(targetNode?.name).not.toContain('window.');
+    });
+
+    it('does not include <style> CSS rules in the name fallback', () => {
+        // MDN web-component pattern: a custom element with an inline style.
+        // `<mdn-button><style>:host{display:contents}</style>Click me</mdn-button>`
+        // Pre-fix name was ":host{display:contents}Click me". Now just
+        // "Click me".
+        const style = new FakeElement('style', {
+            textContent: ':host{display:contents}',
+        });
+        const target = new FakeElement('mdn-button', { textContent: 'Click me' });
+        // Order matters in the DOM — the inheritedTextContent comes first as
+        // a leading text-node child, so the style is the second child element.
+        target.children = [style];
+
+        const body = new FakeElement('body');
+        body.children = [target];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const targetNode = result.root?.children.find(c => c.tagName === 'mdn-button');
+        expect(targetNode?.name).toBe('Click me');
+        expect(targetNode?.name).not.toContain(':host');
+        expect(targetNode?.name).not.toContain('display:');
+    });
+
+    it('does not enumerate a top-level <style> element as a walked node', () => {
+        // Element-level skipTags filter: SCRIPT/STYLE/NOSCRIPT/TEMPLATE
+        // should never appear as walk candidates. Pre-fix, a <style> in
+        // the body was walked and its CSS source became the `name`.
+        const style = new FakeElement('style', {
+            textContent: '#masthead-section-label, ... { display: none }',
+        });
+        const button = new FakeElement('button', { textContent: 'click me' });
+        const body = new FakeElement('body');
+        body.children = [style, button];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        // Style must not be in the tree.
+        expect(result.root?.children.find(c => c.tagName === 'style')).toBeUndefined();
+        // Button must still be there.
+        expect(result.root?.children.find(c => c.tagName === 'button')).toBeDefined();
+    });
+
+    it('does not enumerate <script> / <noscript> / <template> as walked nodes', () => {
+        const script = new FakeElement('script', { textContent: 'var x = 1;' });
+        const noscript = new FakeElement('noscript', { textContent: 'fallback' });
+        const tpl = new FakeElement('template', { textContent: '<div>x</div>' });
+        const button = new FakeElement('button', { textContent: 'click' });
+        const body = new FakeElement('body');
+        body.children = [script, noscript, tpl, button];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const tags = (result.root?.children ?? []).map(c => c.tagName);
+        expect(tags).not.toContain('script');
+        expect(tags).not.toContain('noscript');
+        expect(tags).not.toContain('template');
+        expect(tags).toContain('button');
+    });
+
+    it('aria-labelledby resolution also skips descendant script/style text', () => {
+        // A label element with `<style>` and `<script>` children plus visible
+        // text. The accessible name must be the visible text only.
+        const innerStyle = new FakeElement('style', { textContent: '.x { color: red; }' });
+        const innerScript = new FakeElement('script', { textContent: 'alert(1);' });
+        const label = new FakeElement('span', { id: 'lbl1', textContent: 'Save changes' });
+        label.children = [innerStyle, innerScript];
+
+        const target = new FakeElement('div', { attrs: { 'aria-labelledby': 'lbl1' } });
+        const body = new FakeElement('body');
+        body.children = [label, target];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      2,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const targetNode = result.root?.children.find(c => c.tagName === 'div');
+        expect(targetNode?.name).toBe('Save changes');
+        expect(targetNode?.name).not.toContain('color:');
+        expect(targetNode?.name).not.toContain('alert');
+    });
+
+    it('preserves visible text from non-skipped descendants (regression guard)', () => {
+        // An element with NO script/style children: behaviour must be
+        // identical to the pre-fix baseline.
+        const inner = new FakeElement('span', { textContent: 'inner ' });
+        const outer = new FakeElement('div', { textContent: 'outer ' });
+        outer.children = [inner];
+
+        const body = new FakeElement('body');
+        body.children = [outer];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const outerNode = result.root?.children.find(c => c.tagName === 'div');
+        expect(outerNode?.name).toBe('outer inner');
     });
 });

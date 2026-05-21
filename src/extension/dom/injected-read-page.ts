@@ -105,6 +105,11 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION',
         'LABEL', 'SUMMARY', 'DETAILS',
     ]);
+    // Element-level skip-tags: these never appear as accessibility-tree nodes
+    // and their descendant text is never aggregated into an ancestor's name
+    // (L-FA / M-BB fix). Mirror of `injected-find.ts`'s `skipTags` so both
+    // walkers agree on which tag names carry no surface-relevant content.
+    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
     // ARIA-role allow-list for the `interactive` filter (M-04 expansion).
     // Includes the WAI-ARIA roles that imply user interaction. `div`/`span`/etc.
     // that carry one of these roles are picked up as interactive even though
@@ -205,6 +210,44 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     const charsRef = { value: 0 };
     const truncatedRef = { value: false };
 
+    /**
+     * Concatenate descendant text node values while skipping the contents of
+     * `<script>`, `<style>`, `<noscript>`, and `<template>` elements (L-FA / M-BB fix).
+     *
+     * `Element.textContent` includes ALL descendant text — including the source
+     * code of any `<script>` or `<style>` child. On real pages this meant the
+     * accessibility tree's `name` strings carried entire CSS rules (MDN, NYT
+     * masthead) and JS bootstrap blobs (Reddit, chatgpt.com). On logged-in
+     * accounts with bootstrap JSON in `<script type="application/json">` this
+     * could leak account state. This helper walks the descendants explicitly and
+     * stops at any element whose tagName is in the skip-set, so only visible
+     * text-node values reach the caller.
+     *
+     * Duplicated verbatim in `injected-find.ts` because both functions are
+     * stringified via `func.toString()` and re-evaluated in the page world —
+     * cross-function imports do not survive that round-trip.
+     */
+    function textContentSkippingScripts(el: Element): string {
+        const parts: string[] = [];
+        function walkText(node: Node): void {
+            if(node.nodeType === 3 /* Node.TEXT_NODE */) {
+                parts.push(node.nodeValue ?? '');
+                return;
+            }
+            if(node.nodeType !== 1 /* Node.ELEMENT_NODE */) {
+                return;
+            }
+            if(skipTags.has((node as Element).tagName)) {
+                return;
+            }
+            for(const child of (node as Element).childNodes) {
+                walkText(child);
+            }
+        }
+        walkText(el);
+        return parts.join('');
+    }
+
     function getRole(el: Element): string {
         const explicit = el.getAttribute('role');
         if(explicit !== null && explicit !== '') {
@@ -234,7 +277,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 }
                 const ref = doc.querySelector(`#${CSS.escape(id)}`);
                 if(ref !== null) {
-                    const text = (ref.textContent ?? '').trim();
+                    const text = textContentSkippingScripts(ref).trim();
                     if(text !== '') {
                         parts.push(text);
                     }
@@ -258,8 +301,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         if(title !== null && title !== '') {
             return title;
         }
-        // Fall back to direct text content (first 80 chars).
-        const text = (el.textContent ?? '').trim();
+        // Fall back to direct text content (first 80 chars). Use the
+        // script/style-skipping helper so we don't bake inline CSS or JS
+        // source into the accessibility tree name (L-FA / M-BB fix).
+        const text = textContentSkippingScripts(el).trim();
         return text.length > 80 ? `${text.slice(0, 80)}…` : text;
     }
 
@@ -374,6 +419,13 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
 
     function walk(el: Element, depthLeft: number): InjectedReadPageNode | null {
         if(truncatedRef.value) {
+            return null;
+        }
+        // Drop SCRIPT / STYLE / NOSCRIPT / TEMPLATE elements from the walk
+        // entirely (L-FA fix): these are not part of the accessibility tree
+        // surface and their text content is never user-visible. Mirrors the
+        // candidate-filter in `injected-find.ts` (line 245).
+        if(skipTags.has(el.tagName)) {
             return null;
         }
         // Pre-estimate: if even the most optimistic projection of this element
