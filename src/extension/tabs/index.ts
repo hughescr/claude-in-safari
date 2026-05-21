@@ -8,7 +8,7 @@
  */
 
 export type { NavigateBrowserApi } from './navigate';
-export { buildNavigateHandler, resolveUrl } from './navigate';
+export { buildNavigateHandler, InvalidUrlReason, resolveUrl, validateNavigationUrl } from './navigate';
 export type { TabsBrowserApi } from './tabs';
 export {
     buildTabsCloseHandler,

@@ -80,6 +80,67 @@
       }
     },
     {
+      "name": "invalid-url-disallowed-scheme",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "tool_request",
+        "tool": "navigate",
+        "params": {
+          "url": "chrome://bogus",
+          "tabId": 42
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000005",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "invalid_url",
+          "message": "navigate: scheme \"chrome\" is not allowed (must be one of: about, data, file, http, https)",
+          "data": {
+            "url": "chrome://bogus",
+            "reason": "disallowed_scheme",
+            "scheme": "chrome"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "invalid-url-reserved-tld",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000006",
+        "kind": "tool_request",
+        "tool": "navigate",
+        "params": {
+          "url": "https://foo.invalid",
+          "tabId": 42
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000006",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "invalid_url",
+          "message": "navigate: hostname \"foo.invalid\" uses the reserved TLD \".invalid\" (RFC 6761)",
+          "data": {
+            "url": "https://foo.invalid",
+            "reason": "reserved_tld",
+            "hostname": "foo.invalid",
+            "tld": ".invalid"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
       "name": "browser-unavailable",
       "request": {
         "v": 2,

@@ -7,6 +7,7 @@ import {
     InvalidParamsError,
     InvalidRefError,
     InvalidStateError,
+    InvalidUrlError,
     InvariantViolationError,
     MailboxTimeoutError,
     NotSupportedError,
@@ -37,6 +38,11 @@ const SIMPLE_CASES: ErrorCase[] = [
     // Pass #8 addition; per-class behavior (toJSON, name, instanceof,
     // wire-shape round-trip) must match the other 10 subclasses.
     { cls: InvalidStateError,        name: 'InvalidStateError',        code: ErrorCode.InvalidState },
+    // H-03 addition (Cluster 3 E2E-findings fix). Same per-class contract:
+    // toJSON/name/instanceof/wire-shape. The error is thrown by the
+    // navigate handler's URL pre-validator and by the post-navigate
+    // `wait-for-complete` short-no-event timer.
+    { cls: InvalidUrlError,          name: 'InvalidUrlError',          code: ErrorCode.InvalidUrl },
 ];
 
 describe.each(SIMPLE_CASES)('$name', (cse) => {
@@ -206,6 +212,7 @@ describe('ErrorCode constants', () => {
             InvalidRef:         'invalid_ref',
             InvalidState:       'invalid_state',
             TabMismatch:        'tab_mismatch',
+            InvalidUrl:         'invalid_url',
         });
     });
 });

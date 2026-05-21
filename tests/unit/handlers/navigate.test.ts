@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { ErrorCode, InvalidParamsError, TabNotFoundError } from '@/errors';
-import { buildNavigateHandler, resolveUrl } from '@/extension/tabs';
+import { ErrorCode, InvalidParamsError, InvalidUrlError, TabNotFoundError } from '@/errors';
+import { buildNavigateHandler, InvalidUrlReason, resolveUrl, validateNavigationUrl } from '@/extension/tabs';
 import { PROTOCOL_VERSION, parseEnvelope, type ToolResponseOk } from '@/shared';
 
 describe('navigate', () => {
@@ -102,6 +102,149 @@ describe('navigate', () => {
             const ok = round as ToolResponseOk;
             expect(ok.result).toEqual(result);
             expect(ErrorCode.TabNotFound).toBe('tab_not_found');
+        });
+    });
+
+    // ── H-03: URL pre-validation ─────────────────────────────────────────────
+
+    describe('validateNavigationUrl (H-03 pre-validation)', () => {
+        // Direct exercises of the pre-validator. The handler-level "throws
+        // InvalidUrlError" tests below assert the integration; these assert
+        // the function-level contract per check.
+
+        it('passes ordinary http/https URLs through unchanged', () => {
+            expect(validateNavigationUrl('https://example.com')).toBe('https://example.com');
+            expect(validateNavigationUrl('http://example.com/path?q=1#frag')).toBe('http://example.com/path?q=1#frag');
+        });
+
+        it('passes relative paths through unchanged (no parse)', () => {
+            expect(validateNavigationUrl('/path')).toBe('/path');
+            expect(validateNavigationUrl('./local')).toBe('./local');
+            expect(validateNavigationUrl('../up')).toBe('../up');
+            expect(validateNavigationUrl('#frag')).toBe('#frag');
+            expect(validateNavigationUrl('?q=1')).toBe('?q=1');
+        });
+
+        it('accepts about:blank, data:, and file:', () => {
+            expect(validateNavigationUrl('about:blank')).toBe('about:blank');
+            expect(validateNavigationUrl('data:text/plain,hello')).toBe('data:text/plain,hello');
+            expect(validateNavigationUrl('file:///tmp/foo.html')).toBe('file:///tmp/foo.html');
+        });
+
+        it('rejects malformed URLs', () => {
+            try {
+                validateNavigationUrl('https://[not-valid');
+                throw new Error('should have thrown');
+            } catch (err) {
+                expect(err).toBeInstanceOf(InvalidUrlError);
+                expect((err as InvalidUrlError).code).toBe(ErrorCode.InvalidUrl);
+                expect(((err as InvalidUrlError).data as { reason: string }).reason).toBe(InvalidUrlReason.MalformedUrl);
+            }
+        });
+
+        it('rejects disallowed schemes', () => {
+            const cases = ['chrome://settings/', 'javascript:alert(1)', 'safari-web-extension://foo', 'custom-scheme://x'];
+            for(const url of cases) {
+                try {
+                    validateNavigationUrl(url);
+                    throw new Error(`should have thrown for ${url}`);
+                } catch (err) {
+                    expect(err).toBeInstanceOf(InvalidUrlError);
+                    expect(((err as InvalidUrlError).data as { reason: string }).reason).toBe(InvalidUrlReason.DisallowedScheme);
+                }
+            }
+        });
+
+        it('rejects non-blank about: URLs', () => {
+            try {
+                validateNavigationUrl('about:config');
+                throw new Error('should have thrown');
+            } catch (err) {
+                expect(err).toBeInstanceOf(InvalidUrlError);
+                expect(((err as InvalidUrlError).data as { reason: string }).reason).toBe(InvalidUrlReason.DisallowedScheme);
+            }
+        });
+
+        it('rejects RFC 6761 reserved TLDs (.invalid, .test, .example, .localhost)', () => {
+            const cases = [
+                'https://foo.invalid',
+                'https://something.test',
+                'http://www.example/',
+                'https://my.localhost',
+            ];
+            for(const url of cases) {
+                try {
+                    validateNavigationUrl(url);
+                    throw new Error(`should have thrown for ${url}`);
+                } catch (err) {
+                    expect(err).toBeInstanceOf(InvalidUrlError);
+                    expect(((err as InvalidUrlError).data as { reason: string }).reason).toBe(InvalidUrlReason.ReservedTld);
+                }
+            }
+        });
+
+        it('allows .local (mDNS / LAN — NOT in RFC 6761)', () => {
+            // Regression guard: .local is for Bonjour / multicast DNS; if we
+            // accidentally rejected it we'd break a lot of local dev.
+            expect(validateNavigationUrl('https://server.local')).toBe('https://server.local');
+        });
+
+        it('rejects invalid IPv4 literals (octet > 255 via URL-parse failure)', () => {
+            // Note: WHATWG URL already rejects `999.999.999.999` at the parse
+            // step, so the failure mode is `MalformedUrl`, not
+            // `InvalidIpLiteral`. The InvalidIpLiteral branch is a defense in
+            // depth for hosts that DO parse but fail our stricter check —
+            // see the "exercises InvalidIpLiteral branch" test below.
+            try {
+                validateNavigationUrl('http://999.999.999.999/');
+                throw new Error('should have thrown');
+            } catch (err) {
+                expect(err).toBeInstanceOf(InvalidUrlError);
+                const reason = ((err as InvalidUrlError).data as { reason: string }).reason;
+                expect([InvalidUrlReason.MalformedUrl, InvalidUrlReason.InvalidIpLiteral]).toContain(reason);
+            }
+        });
+
+        it('accepts valid IPv4 literals', () => {
+            expect(validateNavigationUrl('http://127.0.0.1/')).toBe('http://127.0.0.1/');
+            expect(validateNavigationUrl('http://192.168.1.1:8080/')).toBe('http://192.168.1.1:8080/');
+        });
+
+        it('accepts bracketed IPv6 literals', () => {
+            // URL parser handles IPv6 validity; this just confirms we don't
+            // reject the bracketed form via the hostname char check.
+            expect(validateNavigationUrl('http://[::1]/')).toBe('http://[::1]/');
+        });
+    });
+
+    describe('handler integration with validateNavigationUrl', () => {
+        const baseTab = { id: 1, windowId: 1, index: 0, url: 'about:blank', title: 'x', active: true };
+
+        it('throws InvalidUrlError for disallowed scheme (chrome://...)', async () => {
+            const browser = createMockBrowserApi({ tabs: [baseTab] });
+            const handler = buildNavigateHandler(browser);
+            await expect(handler({ url: 'chrome://bogus', tabId: 1 }, {}))
+                .rejects.toBeInstanceOf(InvalidUrlError);
+            // Critical: we must NOT have called browser.tabs.update, otherwise
+            // the whole point of the H-03 fix (avoid hanging the mailbox on a
+            // bad URL) is defeated.
+            expect(browser.calls.update).toEqual([]);
+        });
+
+        it('throws InvalidUrlError for malformed URLs', async () => {
+            const browser = createMockBrowserApi({ tabs: [baseTab] });
+            const handler = buildNavigateHandler(browser);
+            await expect(handler({ url: 'https://[not-valid', tabId: 1 }, {}))
+                .rejects.toBeInstanceOf(InvalidUrlError);
+            expect(browser.calls.update).toEqual([]);
+        });
+
+        it('throws InvalidUrlError for reserved TLDs', async () => {
+            const browser = createMockBrowserApi({ tabs: [baseTab] });
+            const handler = buildNavigateHandler(browser);
+            await expect(handler({ url: 'https://foo.invalid', tabId: 1 }, {}))
+                .rejects.toBeInstanceOf(InvalidUrlError);
+            expect(browser.calls.update).toEqual([]);
         });
     });
 });

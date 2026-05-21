@@ -183,12 +183,22 @@ describe('waitForTabComplete', () => {
 
     // ── timeout path ─────────────────────────────────────────────────────────
 
-    it('resolves { ok: false, reason: timeout } after the timeout elapses', async () => {
+    it('resolves { ok: false, reason: timeout } after the long timeout elapses (when an event fired earlier)', async () => {
+        // Updated for H-03 two-stage timeout: simulate a slow-but-active load
+        // by firing a `loading` event before the short no-event timer would
+        // fire, then advance to the long timeout. Without the early `loading`
+        // event the short timer would fire first and return `invalid_url`
+        // instead of `timeout`.
         const api = makeMockApi();
         const promise = waitForTabComplete(1, { timeoutMs: 5000 }, api);
         await Promise.resolve(); // probe settles
 
-        // Advance fake timer past the timeout.
+        // Fire a non-complete `loading` event so the short no-event timer
+        // is cancelled and we fall through to the long-timeout path.
+        api._updateTab(1, 'loading');
+        await Promise.resolve();
+
+        // Advance fake timer past the long timeout.
         jest.advanceTimersByTime(5000);
 
         const result = await promise;
@@ -199,7 +209,10 @@ describe('waitForTabComplete', () => {
         expect(api.tabs.onRemoved._size()).toBe(0);
     });
 
-    it('uses the default 10 000 ms timeout', async () => {
+    it('uses the default 10 000 ms long timeout (when an event fired earlier)', async () => {
+        // H-03: same as above — the short no-event timer defaults to 1500 ms,
+        // so to exercise the 10 s long timeout we must fire at least one
+        // `tabs.onUpdated` event to cancel the short timer.
         const api = makeMockApi();
         let settled = false;
         const promise = waitForTabComplete(1, undefined, api).then((r) => {
@@ -208,15 +221,104 @@ describe('waitForTabComplete', () => {
         });
         await Promise.resolve();
 
-        // Not settled before timeout.
+        // Fire a `loading` event so the short timer is cancelled.
+        api._updateTab(1, 'loading');
+        await Promise.resolve();
+
+        // Not settled before long timeout.
         jest.advanceTimersByTime(9999);
         await Promise.resolve();
         expect(settled).toBe(false);
 
-        // Settled at/after timeout.
+        // Settled at/after long timeout.
         jest.advanceTimersByTime(1);
         const result = await promise;
         expect(result).toEqual({ ok: false, reason: 'timeout' });
+    });
+
+    // ── H-03 short no-event timeout (invalid_url path) ───────────────────────
+
+    it('resolves invalid_url/no_load_event when no onUpdated fires within the short window', async () => {
+        // H-03: bogus URL handed to navigate parses cleanly (so the
+        // synchronous pre-validator in navigate.ts didn't catch it) and
+        // Safari silently refuses to load it — no `tabs.onUpdated` event
+        // ever fires. Pre-fix this hung for 10 s; now it returns within
+        // 1.5 s with `invalid_url/no_load_event`.
+        const api = makeMockApi();
+        const promise = waitForTabComplete(1, undefined, api);
+        await Promise.resolve(); // probe settles (still 'loading', no fast-path)
+
+        // Advance just past the default 1500 ms short-window threshold.
+        jest.advanceTimersByTime(1500);
+
+        const result = await promise;
+        expect(result).toEqual({ ok: false, code: 'invalid_url', reason: 'no_load_event' });
+
+        // Listeners cleaned up.
+        expect(api.tabs.onUpdated._size()).toBe(0);
+        expect(api.tabs.onRemoved._size()).toBe(0);
+    });
+
+    it('honours the noEventTimeoutMs override', async () => {
+        const api = makeMockApi();
+        const promise = waitForTabComplete(1, { noEventTimeoutMs: 250 }, api);
+        await Promise.resolve();
+
+        jest.advanceTimersByTime(250);
+
+        const result = await promise;
+        expect(result).toEqual({ ok: false, code: 'invalid_url', reason: 'no_load_event' });
+    });
+
+    it('does NOT fire the short invalid_url path when any onUpdated event arrives first', async () => {
+        // Slow-network case: a `loading` event arrives within the short
+        // window, the short timer is cancelled, we fall through to the
+        // 10 s long timeout. This is the path the renamed
+        // "resolves { ok: false, reason: timeout }" test above also covers,
+        // but here we verify the short window's *cancellation* explicitly.
+        const api = makeMockApi();
+        const promise = waitForTabComplete(1, { timeoutMs: 5000, noEventTimeoutMs: 1500 }, api);
+        await Promise.resolve();
+
+        // Fire a non-complete event at t=500.
+        jest.advanceTimersByTime(500);
+        api._updateTab(1, 'loading');
+        await Promise.resolve();
+
+        // Advance past the original short window — must NOT settle.
+        jest.advanceTimersByTime(2000); // t=2500, past the 1500 ms short window
+        let settled = false;
+        const racing = promise.then((r) => {
+            settled = true;
+            return r;
+        });
+        await Promise.resolve();
+        expect(settled).toBe(false);
+
+        // Advance to the long timeout.
+        jest.advanceTimersByTime(2500); // t=5000, hits long timeout
+        const result = await racing;
+        expect(result).toEqual({ ok: false, reason: 'timeout' });
+    });
+
+    it('still resolves { ok: true } if onUpdated fires complete within the short window', async () => {
+        // Fast load: the `complete` event itself arrives within the short
+        // window. The short timer's cancellation is irrelevant — we settle
+        // via the listener and never hit either timer.
+        const api = makeMockApi();
+        const promise = waitForTabComplete(1, { noEventTimeoutMs: 1500 }, api);
+        await Promise.resolve();
+
+        // Fire complete at t=200, well inside the 1500 ms window.
+        jest.advanceTimersByTime(200);
+        api._updateTab(1, 'complete');
+
+        const result = await promise;
+        expect(result).toEqual({ ok: true });
+
+        // No leaks.
+        expect(api.tabs.onUpdated._size()).toBe(0);
+        expect(api.tabs.onRemoved._size()).toBe(0);
     });
 
     // ── no double-settle ─────────────────────────────────────────────────────
