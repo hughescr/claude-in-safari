@@ -362,15 +362,20 @@ export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown,
             throw err;
         }
         const result = unwrapFrame(frames, 'form_input', tabId);
-        if(!result.applied && result.reason === 'ref-stale') {
-            // Ref was in the RefMap but the ISOLATED registry no longer
-            // has a live element for it — the page rerendered, the
-            // element was GC'd, or top-frame navigation cleared the
-            // ISOLATED-world `globalThis`. Surface as `ref_stale` so
-            // the model knows the cure is re-issuing `read_page` (not
-            // double-checking the id).
+        // Two staleness signals from the page world, both mapped to the wire
+        // `ref_stale` code (N-05 / H-BC):
+        //   - `'ref-stale'`        — ref was in the RefMap but the ISOLATED
+        //     registry no longer has a live element for it (the page
+        //     rerendered, the element was GC'd, or top-frame navigation
+        //     cleared the ISOLATED-world `globalThis`).
+        //   - `'stale_generation'` — the element is still attached but a
+        //     newer `read_page` / `find` walker pass superseded the ref (the
+        //     page survived a pushState transition without a nav event).
+        // The `data.reason` field carries the discriminator through to the
+        // caller; the top-level `code` stays `ref_stale` for compatibility.
+        if(!result.applied && (result.reason === 'ref-stale' || result.reason === 'stale_generation')) {
             throw new RefStaleError(
-                `form_input: ref "${ref}" is stale — the DOM element is no longer attached`,
+                `form_input: ref "${ref}" is stale — re-issue read_page/find to get a fresh ref`,
                 { ref, tabId, reason: result.reason }
             );
         }

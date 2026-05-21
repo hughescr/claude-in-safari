@@ -247,16 +247,27 @@ function installDocument(doc: FakeDocument): () => void {
  * run a full `find` or `read_page` call first.
  */
 function seedRegistry(el: FakeElement): string {
+    // Mirrors the post-N-05 registry shape: idToRef maps to
+    // `{weakRef, generation}` entries and the registry carries a `generation`
+    // counter. Seeded entries are stamped at generation 0; the subsequent
+    // `readPageInjected` call bumps the registry generation AFTER resolving
+    // its rootRefKey, so a seeded rootRefKey still re-roots correctly.
+    interface RegistryEntry {
+        weakRef:    WeakRef<object>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<object, string>
-        idToRef: Map<string, WeakRef<object>>
-        counter: number
+        elToId:     WeakMap<object, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        generation: number
     }
     const gThis = globalThis as Record<string, unknown>;
     gThis[REGISTRY_KEY] ??= {
-        elToId:  new WeakMap(),
-        idToRef: new Map(),
-        counter: 0,
+        elToId:     new WeakMap(),
+        idToRef:    new Map(),
+        counter:    0,
+        generation: 0,
     };
     const registry = gThis[REGISTRY_KEY] as Registry;
     const existing = registry.elToId.get(el);
@@ -266,7 +277,7 @@ function seedRegistry(el: FakeElement): string {
     const id = `inj_${registry.counter.toString()}`;
     registry.counter += 1;
     registry.elToId.set(el, id);
-    registry.idToRef.set(id, new WeakRef(el));
+    registry.idToRef.set(id, { weakRef: new WeakRef(el), generation: registry.generation });
     return id;
 }
 

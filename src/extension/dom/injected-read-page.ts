@@ -141,41 +141,51 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
      * Kept inside the function body so the entire payload is self-contained
      * under `.toString()` serialization.
      */
+    interface RegistryEntry {
+        weakRef:    WeakRef<Element>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<Element, string>
-        idToRef: Map<string, WeakRef<Element>>
-        counter: number
+        elToId:     WeakMap<Element, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        /**
+         * Per-page generation counter (N-05 / H-BC). Bumped at the start of
+         * every fresh `read_page` / `find` invocation. Entries capture the
+         * current generation at allocation; resolvers reject lookups whose
+         * captured generation is less than the current generation, even if
+         * the underlying DOM element is still attached (the SPA-pushState
+         * case where the element survives but the model's mental map of
+         * the page is stale).
+         */
+        generation: number
     }
     const REGISTRY_KEY = '__csc_ref_registry__v1';
     const gThis = globalThis as Record<string, unknown>;
     gThis[REGISTRY_KEY] ??= {
-        elToId:  new WeakMap<Element, string>(),
-        idToRef: new Map<string, WeakRef<Element>>(),
-        counter: 0,
+        elToId:     new WeakMap<Element, string>(),
+        idToRef:    new Map<string, RegistryEntry>(),
+        counter:    0,
+        generation: 0,
     };
     const registry = gThis[REGISTRY_KEY] as Registry;
-
-    /**
-     * Register `el` in the page-world WeakMap registry and return its `inj_<N>`
-     * key. If already registered, return the existing key (element identity).
-     * No DOM mutation of any kind.
-     */
-    function registerElement(el: Element): string {
-        const existing = registry.elToId.get(el);
-        if(existing !== undefined) {
-            return existing;
-        }
-        const id = `inj_${registry.counter.toString()}`;
-        registry.counter += 1;
-        registry.elToId.set(el, id);
-        registry.idToRef.set(id, new WeakRef(el));
-        return id;
-    }
 
     // Resolve the rootRefKey through the page-world registry. The key was
     // originally produced by this function or `findInjected`'s registerElement,
     // so its shape is `inj_<N>`. Because we control the key format end-to-end
     // — it's never user-controlled — we use it directly.
+    //
+    // IMPORTANT (N-05 / H-BC): the rootRefKey was allocated by a PRIOR walker
+    // pass, so its captured generation is necessarily less than the new
+    // generation we're about to bump to. Re-rooting via a prior ref is a
+    // legitimate use (the model says "drill into this subtree"), NOT staleness.
+    // So we resolve the rootRefKey FIRST against the pre-bump generation, and
+    // only then bump. This way:
+    //   - `read_page(ref_id=X)` re-roots correctly (X belongs to the
+    //     previous generation, which is still considered valid here).
+    //   - Subsequent ref consumers (form_input, click, …) go through
+    //     `probeRefInjected` which sees the post-bump generation and
+    //     correctly rejects refs from passes older than the current one.
     //
     // When `rootRefKey` is provided but the element is no longer attached
     // (page rerendered between the originating `read_page`/`find` and this
@@ -188,8 +198,8 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     if(args.rootRefKey === undefined) {
         seedRoot = doc.body;
     } else {
-        const weakRef = registry.idToRef.get(args.rootRefKey);
-        const resolved = weakRef?.deref() ?? null;
+        const entry = registry.idToRef.get(args.rootRefKey);
+        const resolved = entry?.weakRef.deref() ?? null;
         if(!resolved?.isConnected) {
             // Drop the stale entry from the id→ref map so the WeakMap can
             // release the element and free memory. args.rootRefKey is always
@@ -205,6 +215,46 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             };
         }
         seedRoot = resolved;
+    }
+
+    // Bump generation AFTER the rootRefKey resolution but BEFORE any new
+    // allocations. New entries minted by `registerElement` below capture the
+    // bumped value; refs from prior passes retain their old generation and
+    // become stale to downstream consumers (form_input, click, etc.) that
+    // resolve via `probeRefInjected`.
+    registry.generation += 1;
+
+    /**
+     * Register `el` in the page-world WeakMap registry and return its `inj_<N>`
+     * key. If already registered, refresh its generation to the current page
+     * generation and return the existing key (element identity preserved).
+     * No DOM mutation of any kind.
+     *
+     * Refreshing the generation on a re-register is correct: this walker pass
+     * just discovered the element in the DOM, so by definition it's part of
+     * the current model-visible page. The element's prior generation is
+     * superseded.
+     */
+    function registerElement(el: Element): string {
+        const existing = registry.elToId.get(el);
+        if(existing !== undefined) {
+            // Refresh the generation: the element is part of THIS pass's
+            // discovered DOM, so it's valid for the current generation.
+            const prior = registry.idToRef.get(existing);
+            if(prior === undefined) {
+                // elToId still had the mapping but idToRef's entry was
+                // pruned (a prior staleness check dropped it). Re-create it.
+                registry.idToRef.set(existing, { weakRef: new WeakRef(el), generation: registry.generation });
+            } else {
+                prior.generation = registry.generation;
+            }
+            return existing;
+        }
+        const id = `inj_${registry.counter.toString()}`;
+        registry.counter += 1;
+        registry.elToId.set(el, id);
+        registry.idToRef.set(id, { weakRef: new WeakRef(el), generation: registry.generation });
+        return id;
     }
 
     const charsRef = { value: 0 };

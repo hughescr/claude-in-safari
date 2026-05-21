@@ -129,10 +129,15 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
      * stale. Returning `applied:false, reason:'ref-stale'` lets the
      * handler emit a precise wire code.
      */
+    interface RegistryEntry {
+        weakRef:    WeakRef<Element>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<Element, string>
-        idToRef: Map<string, WeakRef<Element>>
-        counter: number
+        elToId:     WeakMap<Element, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        generation: number
     }
     const REGISTRY_KEY = '__csc_ref_registry__v1';
     const gThis = globalThis as Record<string, unknown>;
@@ -140,15 +145,25 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
     if(registry === undefined) {
         return { applied: false, value: echoValue(args.value), reason: 'ref-stale' };
     }
-    const weakRef = registry.idToRef.get(args.refKey);
-    const candidate = weakRef?.deref() ?? null;
-    if(candidate?.isConnected !== true) {
-        if(weakRef !== undefined) {
+    const entry = registry.idToRef.get(args.refKey);
+    const candidate = entry?.weakRef.deref() ?? null;
+    if(entry === undefined || candidate?.isConnected !== true) {
+        if(entry !== undefined) {
             // Drop the dead entry so the WeakMap can release any
             // remaining references and free memory.
             registry.idToRef.delete(args.refKey);
         }
         return { applied: false, value: echoValue(args.value), reason: 'ref-stale' };
+    }
+    // Generation check (N-05 / H-BC): the element is still attached but a
+    // newer `read_page` / `find` pass superseded this entry. The page
+    // survived a pushState transition without firing a navigation event so
+    // the registry was never wiped — but acting on a stale ref is wrong.
+    // `reason: 'stale_generation'` distinguishes this from the
+    // physically-detached `'ref-stale'` case; the handler maps both to the
+    // wire `ref_stale` code but surfaces the reason in `data.reason`.
+    if(entry.generation < registry.generation) {
+        return { applied: false, value: echoValue(args.value), reason: 'stale_generation' };
     }
     const el: Element = candidate;
 

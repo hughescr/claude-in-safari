@@ -7,7 +7,8 @@
  * storage APIs (onMutate, wireOnMutate, allocateAt, snapshot).
  *
  * Every `allocate(tabId, mcpUuid, selector)` and `resolve(tabId, mcpUuid, refId)`
- * call requires three arguments. `allocateAt` requires five.
+ * call requires three arguments. `allocateAt` requires six (the last being
+ * the per-entry `generation`, added in N-05 / H-BC).
  */
 
 import { afterEach, describe, expect, it } from 'bun:test';
@@ -117,7 +118,7 @@ describe('refMap onMutate', () => {
         refMap.wireOnMutate(() => {
             calls += 1;
         });
-        refMap.allocateAt(1, MCP_A, 'ref_1', '#btn', Date.now());
+        refMap.allocateAt(1, MCP_A, 'ref_1', '#btn', Date.now(), 0);
         expect(calls).toBe(0);
     });
 
@@ -145,7 +146,7 @@ describe('refMap.allocateAt', () => {
 
     it('inserts the entry and resolves via resolve()', () => {
         const t = Date.now();
-        refMap.allocateAt(1, MCP_A, 'ref_5', '#specific', t);
+        refMap.allocateAt(1, MCP_A, 'ref_5', '#specific', t, 0);
         const entry = refMap.resolve(1, MCP_A, 'ref_5');
         expect(entry).toBeDefined();
         expect(entry?.refId).toBe('ref_5');
@@ -154,7 +155,7 @@ describe('refMap.allocateAt', () => {
     });
 
     it('reseeds nextSeq so future allocate() ids do not collide', () => {
-        refMap.allocateAt(1, MCP_A, 'ref_10', '#a', Date.now());
+        refMap.allocateAt(1, MCP_A, 'ref_10', '#a', Date.now(), 0);
         const fresh = refMap.allocate(1, MCP_A, '#b');
         // nextSeq should have been set to 11 after allocateAt('ref_10').
         expect(fresh.refId).toBe('ref_11');
@@ -166,7 +167,7 @@ describe('refMap.allocateAt', () => {
             refMap.allocate(1, MCP_A, sel);
         }
         // allocateAt with a lower ref number should not regress nextSeq.
-        refMap.allocateAt(1, MCP_A, 'ref_2', '#old', Date.now());
+        refMap.allocateAt(1, MCP_A, 'ref_2', '#old', Date.now(), 0);
         const next = refMap.allocate(1, MCP_A, '#e');
         // nextSeq should still be 5 (not regressed to 3).
         expect(next.refId).toBe('ref_5');
@@ -175,17 +176,27 @@ describe('refMap.allocateAt', () => {
     it('handles non-standard refId formats without crashing', () => {
         // Non-ref_N format: nextSeq should remain unchanged.
         expect(() => {
-            refMap.allocateAt(1, MCP_A, 'custom-id', '#x', Date.now());
+            refMap.allocateAt(1, MCP_A, 'custom-id', '#x', Date.now(), 0);
         }).not.toThrow();
         const entry = refMap.resolve(1, MCP_A, 'custom-id');
         expect(entry).toBeDefined();
     });
 
     it('entries from different MCPs do not interfere with each other', () => {
-        refMap.allocateAt(1, MCP_A, 'ref_3', '#a', Date.now());
-        refMap.allocateAt(1, MCP_B, 'ref_3', '#b', Date.now());
+        refMap.allocateAt(1, MCP_A, 'ref_3', '#a', Date.now(), 0);
+        refMap.allocateAt(1, MCP_B, 'ref_3', '#b', Date.now(), 0);
         expect(refMap.resolve(1, MCP_A, 'ref_3')?.selector).toBe('#a');
         expect(refMap.resolve(1, MCP_B, 'ref_3')?.selector).toBe('#b');
+    });
+
+    it('restores the per-entry generation and reseeds the scope counter', () => {
+        // N-05 / H-BC: allocateAt preserves the per-entry generation captured
+        // pre-unload, and advances the scope's current generation up to the
+        // max restored value so post-hydration bumpGeneration is monotonic.
+        refMap.allocateAt(1, MCP_A, 'ref_4', '#a', Date.now(), 7);
+        expect(refMap.resolve(1, MCP_A, 'ref_4')?.generation).toBe(7);
+        // A subsequent bump must continue ABOVE the restored generation.
+        expect(refMap.bumpGeneration(1, MCP_A)).toBe(8);
     });
 });
 
@@ -236,7 +247,7 @@ describe('refMap.snapshot', () => {
         const tab1Entry = snap.byTab.find(([id]) => id === 1);
         tab1Entry?.[1][MCP_A]?.entries.push([
             'ref_fake',
-            { refId: 'ref_fake', selector: '#fake', allocatedAt: 0 },
+            { refId: 'ref_fake', selector: '#fake', allocatedAt: 0, generation: 0 },
         ]);
         // The live map should still have only one entry.
         expect(refMap.size(1, MCP_A)).toBe(1);
@@ -244,7 +255,7 @@ describe('refMap.snapshot', () => {
 
     it('snapshot reflects allocateAt entries', () => {
         const t = 12_345;
-        refMap.allocateAt(1, MCP_A, 'ref_7', '#form', t);
+        refMap.allocateAt(1, MCP_A, 'ref_7', '#form', t, 0);
         const snap = refMap.snapshot();
         const tab1Entry = snap.byTab.find(([id]) => id === 1);
         const scopeA = tab1Entry?.[1][MCP_A];
@@ -356,5 +367,79 @@ describe('refMap concurrent allocation (M-05)', () => {
         expect(new Set(all).size).toBe(all.length);
         // Ordering: batch first, then single → ref_1..3, then ref_4.
         expect(all).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4']);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// N-05 / H-BC: background-side generation mirror
+//
+// Option (b) from the plan: the background RefMap maintains its own per-scope
+// generation counter, bumped once per `read_page` / `find` walker pass by the
+// handler. Every ref allocated after the bump captures the new generation.
+// This keeps `RefEntry.generation` populated so the snapshot/hydration path
+// round-trips it and a future server-side staleness check has the data it
+// needs. The authoritative staleness rejection still happens in the ISOLATED
+// world (`probeRefInjected` etc.), which has its own independent counter.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('refMap.bumpGeneration (N-05 / H-BC)', () => {
+    afterEach(() => {
+        resetRefMapForTesting();
+    });
+
+    it('starts a fresh scope at generation 0 and bumps to 1 on first call', () => {
+        // A scope created by bumpGeneration starts at 0; the bump returns 1.
+        expect(refMap.bumpGeneration(1, MCP_A)).toBe(1);
+    });
+
+    it('refs allocated before any bump capture generation 0', () => {
+        const entry = refMap.allocate(1, MCP_A, 'inj_0');
+        expect(entry.generation).toBe(0);
+    });
+
+    it('refs allocated after a bump capture the bumped generation', () => {
+        refMap.bumpGeneration(1, MCP_A);
+        const a = refMap.allocate(1, MCP_A, 'inj_0');
+        expect(a.generation).toBe(1);
+        refMap.bumpGeneration(1, MCP_A);
+        const b = refMap.allocate(1, MCP_A, 'inj_1');
+        expect(b.generation).toBe(2);
+    });
+
+    it('two consecutive read_page passes allocate refs with different generations', () => {
+        // Simulates the handler flow: bump → allocate (pass 1), bump →
+        // allocate (pass 2). The two passes' refs carry distinct generations
+        // — which is exactly what lets a downstream resolver tell them apart.
+        refMap.bumpGeneration(1, MCP_A);
+        const pass1 = refMap.allocate(1, MCP_A, 'inj_p1');
+        refMap.bumpGeneration(1, MCP_A);
+        const pass2 = refMap.allocate(1, MCP_A, 'inj_p2');
+        expect(pass1.generation).toBe(1);
+        expect(pass2.generation).toBe(2);
+        expect(pass2.generation).toBeGreaterThan(pass1.generation);
+    });
+
+    it('allocateBatch stamps every entry with the current scope generation', () => {
+        refMap.bumpGeneration(1, MCP_A);
+        refMap.bumpGeneration(1, MCP_A); // generation now 2
+        const batch = refMap.allocateBatch(1, MCP_A, ['inj_a', 'inj_b', 'inj_c']);
+        expect(batch.map(e => e.generation)).toEqual([2, 2, 2]);
+    });
+
+    it('generation counters are independent per (tab, mcp) scope', () => {
+        refMap.bumpGeneration(1, MCP_A);
+        refMap.bumpGeneration(1, MCP_A); // tab1/A → 2
+        refMap.bumpGeneration(1, MCP_B); // tab1/B → 1
+        expect(refMap.allocate(1, MCP_A, 'inj_a').generation).toBe(2);
+        expect(refMap.allocate(1, MCP_B, 'inj_b').generation).toBe(1);
+    });
+
+    it('snapshot round-trips both per-entry and per-scope generation', () => {
+        refMap.bumpGeneration(1, MCP_A); // generation 1
+        const entry = refMap.allocate(1, MCP_A, 'inj_0');
+        expect(entry.generation).toBe(1);
+        const snap = refMap.snapshot();
+        const tab1 = snap.byTab.find(([id]) => id === 1)?.[1][MCP_A];
+        expect(tab1?.generation).toBe(1);
+        expect(tab1?.entries[0]?.[1].generation).toBe(1);
     });
 });

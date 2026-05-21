@@ -101,16 +101,21 @@ function makeDoc(target: FakeSelect | null): FakeDocument {
  */
 function installRegistry(elements: Record<string, unknown>): void {
     const root = globalThis as Record<string, unknown>;
-    const idToRef = new Map<string, { deref: () => unknown }>();
+    // Post-N-05 registry shape: idToRef maps to `{weakRef, generation}`
+    // entries and the registry carries a `generation` counter. Seeded
+    // entries are stamped at generation 0 (== the registry's generation),
+    // so the generation staleness check is a pass-through here.
+    const idToRef = new Map<string, { weakRef: { deref: () => unknown }, generation: number }>();
     for(const [refKey, el] of Object.entries(elements)) {
         // Inline a fake WeakRef — bun's WeakRef requires an object, and we
         // want the test to support `null` (stale GC'd element).
-        idToRef.set(refKey, { deref: () => el ?? null });
+        idToRef.set(refKey, { weakRef: { deref: () => el ?? null }, generation: 0 });
     }
     root.__csc_ref_registry__v1 = {
-        elToId:  new WeakMap(),
+        elToId:     new WeakMap(),
         idToRef,
-        counter: idToRef.size,
+        counter:    idToRef.size,
+        generation: 0,
     };
 }
 

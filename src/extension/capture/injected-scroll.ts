@@ -195,10 +195,15 @@ export interface InjectedScrollToResult {
  * lockstep.
  */
 export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToResult {
+    interface RegistryEntry {
+        weakRef:    WeakRef<Element>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<Element, string>
-        idToRef: Map<string, WeakRef<Element>>
-        counter: number
+        elToId:     WeakMap<Element, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        generation: number
     }
     const REGISTRY_KEY = '__csc_ref_registry__v1';
     const gThis = globalThis as Record<string, unknown>;
@@ -206,13 +211,19 @@ export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToRe
     if(registry === undefined) {
         return { scrolled: false, reason: 'ref-stale' };
     }
-    const weakRef = registry.idToRef.get(args.refKey);
-    const el = weakRef?.deref() ?? null;
-    if(el?.isConnected !== true) {
-        if(weakRef !== undefined) {
+    const entry = registry.idToRef.get(args.refKey);
+    const el = entry?.weakRef.deref() ?? null;
+    if(entry === undefined || el?.isConnected !== true) {
+        if(entry !== undefined) {
             registry.idToRef.delete(args.refKey);
         }
         return { scrolled: false, reason: 'ref-stale' };
+    }
+    // Generation check (N-05 / H-BC): element still attached but superseded
+    // by a newer walker pass (pushState survival case). `'stale_generation'`
+    // distinguishes this from physically-detached `'ref-stale'`.
+    if(entry.generation < registry.generation) {
+        return { scrolled: false, reason: 'stale_generation' };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     return { scrolled: true };
@@ -257,10 +268,15 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         // ISOLATED-world registry lookup. The block intentionally duplicates
         // `findInjected` / `readPageInjected` / `formInputInjected` for
         // page-world serialization (no shared module helpers).
+        interface RegistryEntry {
+            weakRef:    WeakRef<Element>
+            generation: number
+        }
         interface Registry {
-            elToId:  WeakMap<Element, string>
-            idToRef: Map<string, WeakRef<Element>>
-            counter: number
+            elToId:     WeakMap<Element, string>
+            idToRef:    Map<string, RegistryEntry>
+            counter:    number
+            generation: number
         }
         const REGISTRY_KEY = '__csc_ref_registry__v1';
         const gThis = globalThis as Record<string, unknown>;
@@ -268,13 +284,19 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         if(registry === undefined) {
             return { hovered: false, reason: 'ref-stale' };
         }
-        const weakRef = registry.idToRef.get(args.refKey);
-        const candidate = weakRef?.deref() ?? null;
-        if(candidate?.isConnected !== true) {
-            if(weakRef !== undefined) {
+        const entry = registry.idToRef.get(args.refKey);
+        const candidate = entry?.weakRef.deref() ?? null;
+        if(entry === undefined || candidate?.isConnected !== true) {
+            if(entry !== undefined) {
                 registry.idToRef.delete(args.refKey);
             }
             return { hovered: false, reason: 'ref-stale' };
+        }
+        // Generation check (N-05 / H-BC): element still attached but
+        // superseded by a newer walker pass (pushState survival case).
+        // `'stale_generation'` distinguishes from physically-detached.
+        if(entry.generation < registry.generation) {
+            return { hovered: false, reason: 'stale_generation' };
         }
         el = candidate;
         el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
@@ -460,10 +482,15 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     // is inlined because `executeScript({func})` serialization cannot
     // follow imports — every site that needs the registry duplicates the
     // shape verbatim.
+    interface RegistryEntry {
+        weakRef:    WeakRef<Element>
+        generation: number
+    }
     interface Registry {
-        elToId:  WeakMap<Element, string>
-        idToRef: Map<string, WeakRef<Element>>
-        counter: number
+        elToId:     WeakMap<Element, string>
+        idToRef:    Map<string, RegistryEntry>
+        counter:    number
+        generation: number
     }
     const REGISTRY_KEY = '__csc_ref_registry__v1';
     const gThis = globalThis as Record<string, unknown>;
@@ -471,13 +498,19 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     if(registry === undefined) {
         return { clicked: false, reason: 'ref-stale' };
     }
-    const weakRef = registry.idToRef.get(args.refKey);
-    const candidate = weakRef?.deref() ?? null;
-    if(candidate?.isConnected !== true) {
-        if(weakRef !== undefined) {
+    const entry = registry.idToRef.get(args.refKey);
+    const candidate = entry?.weakRef.deref() ?? null;
+    if(entry === undefined || candidate?.isConnected !== true) {
+        if(entry !== undefined) {
             registry.idToRef.delete(args.refKey);
         }
         return { clicked: false, reason: 'ref-stale' };
+    }
+    // Generation check (N-05 / H-BC): element still attached but superseded
+    // by a newer walker pass (pushState survival case). `'stale_generation'`
+    // distinguishes from physically-detached `'ref-stale'`.
+    if(entry.generation < registry.generation) {
+        return { clicked: false, reason: 'stale_generation' };
     }
     const el = candidate;
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
