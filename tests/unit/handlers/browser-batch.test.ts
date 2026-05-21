@@ -46,6 +46,25 @@ describe('browser_batch', () => {
         const errEntry = result.results[1] as { ok: false, error: { code: string, message: string } };
         expect(errEntry.error.code).toBe('not_supported');
         expect(errEntry.error.message).toBe('nope');
+        // M-02: stoppedAt reports the 0-indexed action where execution halted.
+        expect(result.stoppedAt).toBe(1);
+    });
+
+    it('M-02: omits stoppedAt when every action runs to completion', async () => {
+        const lookup = makeLookup({
+            a: (_p, _ctx) => Promise.resolve({ ok: 'a' }),
+            b: (_p, _ctx) => Promise.resolve({ ok: 'b' }),
+        });
+        const handler = buildBrowserBatchHandler(lookup);
+        const result = await handler({
+            actions: [
+                { name: 'a', input: {} },
+                { name: 'b', input: {} },
+            ],
+        }, TEST_CTX);
+        expect(result.results).toHaveLength(2);
+        expect(result.results.every(r => r.ok)).toBe(true);
+        expect(result.stoppedAt).toBeUndefined();
     });
 
     it('records unknown_tool when a name does not resolve', async () => {
@@ -57,6 +76,8 @@ describe('browser_batch', () => {
         const entry = result.results[0] as { ok: false, error: { code: string } };
         expect(entry.ok).toBe(false);
         expect(entry.error.code).toBe('unknown_tool');
+        // M-02: unknown_tool also halts the batch at the offending action.
+        expect(result.stoppedAt).toBe(0);
     });
 
     it('rejects nested browser_batch calls', async () => {

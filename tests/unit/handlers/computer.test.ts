@@ -602,11 +602,18 @@ describe('computer', () => {
         });
     });
 
-    it('zoom throws NotSupportedError', async () => {
+    it('zoom throws NotSupportedError with requires: "native_bridge"', async () => {
         const browser = makeBrowser();
         const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'zoom', tabId: 1, region: [0, 0, 100, 100] }, TEST_CTX))
-            .rejects.toBeInstanceOf(NotSupportedError);
+        try {
+            await handler({ action: 'zoom', tabId: 1, region: [0, 0, 100, 100] }, TEST_CTX);
+            throw new Error('expected handler to reject');
+        } catch (err) {
+            expect(err).toBeInstanceOf(NotSupportedError);
+            const e = err as NotSupportedError;
+            // L-01: every NotSupported envelope carries a `requires` token.
+            expect(e.data).toMatchObject({ tool: 'computer', action: 'zoom', requires: 'native_bridge' });
+        }
     });
 
     it('throws InvalidParamsError for unknown action', async () => {

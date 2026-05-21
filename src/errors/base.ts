@@ -19,11 +19,19 @@ import { ErrorCode } from './codes';
  * Wire shape produced by {@link SafariConnectorError.toJSON}.
  *
  * Mirrors the `error` field of `ToolResponseErr` in `src/shared/envelope.ts`.
+ *
+ * The `requires` field is a top-level promoted sibling of `code`/`message` —
+ * see the canonical envelope shape `{code, message, requires?, ...extras}` in
+ * `docs/PROTOCOL.md`. {@link SafariConnectorError.toJSON} lifts
+ * `data.requires` (string) here automatically so callers can write
+ * `new NotSupportedError(msg, { requires: 'native_bridge', ...extras })`
+ * without worrying about the wire layout.
  */
 export interface SafariConnectorErrorJSON {
-    code:    ErrorCode
-    message: string
-    data?:   unknown
+    code:      ErrorCode
+    message:   string
+    requires?: string
+    data?:     unknown
 }
 
 /**
@@ -59,17 +67,64 @@ export class SafariConnectorError extends Error {
      * Produce the wire shape for `ToolResponseErr.error`.
      *
      * The `data` field is omitted when undefined to keep responses compact.
+     *
+     * `requires` (string) is **promoted** out of `data` to the top-level
+     * envelope so the wire shape matches the canonical
+     * `{code, message, requires?, ...extras}` documented in
+     * `docs/PROTOCOL.md`. Constructors throughout the codebase still pass
+     * `requires` inside `data` (e.g. `new NotSupportedError(msg, { requires:
+     * 'native_bridge', tool: 'file_upload' })`); the lift is a wire-layer
+     * concern, not a callsite concern. The remaining `data` keys stay nested.
      */
     public toJSON(): SafariConnectorErrorJSON {
         const json: SafariConnectorErrorJSON = {
             code:    this.code,
             message: this.message,
         };
-        if(this.data !== undefined) {
-            json.data = this.data;
+        const promoted = promoteRequires(this.data);
+        if(promoted.requires !== undefined) {
+            json.requires = promoted.requires;
+        }
+        if(promoted.data !== undefined) {
+            json.data = promoted.data;
         }
         return json;
     }
+}
+
+/**
+ * Lift a string-valued `requires` field out of `data` onto the top-level
+ * error envelope. Returns the (possibly-trimmed) `data` plus the promoted
+ * `requires` (when present).
+ *
+ * - If `data` is not a plain object, returns `{ data }` unchanged.
+ * - If `data.requires` exists but isn't a string, leaves it inside `data`
+ *   untouched (the wire schema's `requires` is `z.string().optional()`; a
+ *   non-string would fail validation if promoted).
+ * - If, after promoting `requires`, the object has no remaining keys we drop
+ *   `data` entirely so responses stay compact.
+ */
+function promoteRequires(data: unknown): { requires?: string, data?: unknown } {
+    if(!isPlainObject(data)) {
+        return { data };
+    }
+    const { requires, ...rest } = data;
+    const out: { requires?: string, data?: unknown } = {};
+    if(typeof requires === 'string') {
+        out.requires = requires;
+    } else if(requires !== undefined) {
+        // Non-string `requires` is unusual; leave it inside `data` untouched
+        // to surface the bug rather than silently dropping it.
+        return { data };
+    }
+    if(Object.keys(rest).length > 0) {
+        out.data = rest;
+    }
+    return out;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 /**

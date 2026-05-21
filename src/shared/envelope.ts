@@ -56,9 +56,22 @@ export interface ToolResponseErr {
     mcpUuid: string
     ok:      false
     error: {
-        code:    (typeof ErrorCode)[keyof typeof ErrorCode]
-        message: string
-        data?:   unknown
+        code:      (typeof ErrorCode)[keyof typeof ErrorCode]
+        message:   string
+        /**
+         * Promoted top-level token identifying *why* the tool is unavailable.
+         * Mirrors the canonical envelope shape `{code, message, requires?, ...extras}`
+         * documented in `docs/PROTOCOL.md`. Always one of the documented tokens
+         * (`native_bridge`, `platform_specific_capability`, `gif_encoder_bundle`,
+         * `accessibility_grant`, `apple_events_grant`).
+         *
+         * Historically callers read this from `error.data.requires`. The
+         * dispatcher's `SafariConnectorError.toJSON()` now lifts any
+         * `data.requires` (string) up to this field and strips it from `data`
+         * so the top-level field is the single source of truth on the wire.
+         */
+        requires?: string
+        data?:     unknown
     }
 }
 
@@ -141,9 +154,11 @@ export const zodToolResponseErr = z.object({
     mcpUuid: zodMcpUuid,
     ok:      z.literal(false),
     error:   z.object({
-        code:    zodErrorCode,
-        message: z.string(),
-        data:    z.unknown().optional(),
+        code:     zodErrorCode,
+        message:  z.string(),
+        // Promoted top-level token; see {@link ToolResponseErr.error.requires}.
+        requires: z.string().optional(),
+        data:     z.unknown().optional(),
     }),
 });
 

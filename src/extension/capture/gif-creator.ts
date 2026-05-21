@@ -261,13 +261,30 @@ interface GifCreatorParams {
 }
 
 interface GifCreatorResult {
-    tabId:       number
-    action:      GifCreatorParams['action']
-    frameCount:  number
-    durationMs:  number
-    gifSize?:    number
-    downloadId?: number
-    filename?:   string
+    tabId:             number
+    action:            GifCreatorParams['action']
+    frameCount:        number
+    durationMs:        number
+    gifSize?:          number
+    downloadId?:       number
+    filename?:         string
+    /**
+     * L-05: set to `true` when `start_recording` is called against a tab that
+     * already has a recording in progress (timer already scheduled, slot
+     * already claimed). The existing recording continues uninterrupted; the
+     * call is treated as an idempotent echo so callers don't have to
+     * pre-check state. Always absent on a "fresh start" outcome.
+     */
+    alreadyRecording?: boolean
+    /**
+     * L-05: set to `true` when `stop_recording` is called against a tab that
+     * has no recording state at all (no `start_recording` was ever issued
+     * against this tabId, or the state was already cleared). `frameCount` and
+     * `durationMs` are both `0` in this case. Callers can distinguish "stop
+     * with frames retained" from "stop was a no-op" via this flag rather than
+     * inferring from `frameCount === 0`.
+     */
+    notStarted?:       boolean
 }
 
 function parseParams(raw: unknown): GifCreatorParams {
@@ -488,12 +505,18 @@ async function startRecording(
         if(state.inFlightStart !== undefined) {
             return state.inFlightStart;
         }
-        // Already recording — return current state without restarting.
+        // L-05 double-start: already recording — return current state without
+        // restarting, with `alreadyRecording: true` so the caller can
+        // distinguish "I just started a new recording" from "I called start
+        // against a tab that was already recording". Counts/timestamps reflect
+        // the pre-existing session's state, which is what the caller cares
+        // about (since their start is idempotent against that session).
         return {
-            tabId:      params.tabId,
-            action:     'start_recording',
-            frameCount: state.frames.length,
-            durationMs: elapsedMs(state, timerApi),
+            tabId:            params.tabId,
+            action:           'start_recording',
+            frameCount:       state.frames.length,
+            durationMs:       elapsedMs(state, timerApi),
+            alreadyRecording: true,
         };
     }
     // Pass #10 fix: each fresh `start_recording` is a clean slate. If we're
@@ -702,11 +725,17 @@ async function stopRecording(
 ): Promise<GifCreatorResult> {
     const state = stateByTab.get(params.tabId);
     if(state === undefined) {
+        // L-05 stop-without-start: no recording state at all for this tabId.
+        // Distinguish from "stop after an explicit stop already cleared state"
+        // via the `notStarted: true` flag so callers can tell a true no-op
+        // apart from a successful stop that just happened to retain zero
+        // frames.
         return {
             tabId:      params.tabId,
             action:     'stop_recording',
             frameCount: 0,
             durationMs: 0,
+            notStarted: true,
         };
     }
     if(state.recording) {

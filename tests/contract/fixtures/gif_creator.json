@@ -77,9 +77,9 @@
         "error": {
           "code": "not_supported",
           "message": "gif_creator: export action requires the GIF encoder bundle. Frames captured so far are retained — call action=\"clear\" to drop them.",
+          "requires": "gif_encoder_bundle",
           "data": {
             "tool": "gif_creator",
-            "requires": "gif_encoder_bundle",
             "action": "export",
             "frameCount": 0,
             "durationMs": 0

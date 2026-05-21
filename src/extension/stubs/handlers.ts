@@ -7,10 +7,15 @@
  * response instead of `unknown_tool`, which they can interpret as
  * "intentionally absent on this platform" and surface a clearer message.
  *
- * The error payload's `data.requires` field names the missing capability so
- * external MCP clients can reason about whether a future release might add
- * support: `native_bridge` (needs the Swift host process to mediate), or
+ * The error envelope's `requires` field (top-level sibling of `code`/`message`
+ * per `docs/PROTOCOL.md`) names the missing capability so external MCP
+ * clients can reason about whether a future release might add support:
+ * `native_bridge` (needs the Swift host process to mediate), or
  * `platform_specific_capability` (concept doesn't translate to Safari at all).
+ *
+ * Constructors here pass `requires` inside the `data` bag for ergonomic
+ * reasons; `SafariConnectorError.toJSON()` lifts it to the top level on the
+ * wire. See `docs/PROTOCOL.md` "Error data: the `requires` field".
  */
 
 import { NotSupportedError } from '../../errors';
@@ -115,11 +120,17 @@ export function buildUploadImageHandler(): StubHandler {
  * the WebExtension level: there is one Safari instance and one extension. The
  * stub documents this divergence so callers see a clear message rather than
  * a generic `unknown_tool`.
+ *
+ * L-08 wording fix: the prior message described the tool as a "no-op", but the
+ * handler actually rejects with `not_supported`. The new wording matches the
+ * `not_supported` reality so callers don't read "no-op" and conclude the call
+ * silently succeeded.
  */
 export function buildSwitchBrowserHandler(): StubHandler {
     return buildNotSupportedHandler(
-        'Safari does not support multiple browser instances; '
-        + 'switch_browser is a no-op.',
+        'switch_browser is not supported on Safari: there is a single Safari '
+        + 'instance and a single extension, so there is no other browser to '
+        + 'switch to.',
         { tool: 'switch_browser', requires: 'platform_specific_capability' }
     );
 }

@@ -190,11 +190,23 @@ public struct ToolRequest: Codable, Sendable, Equatable {
 public struct ToolResponseError: Codable, Sendable, Equatable {
     public let code: MailboxErrorCode
     public let message: String
+    /// Promoted top-level token identifying *why* the tool is unavailable.
+    /// Mirrors the canonical envelope shape `{code, message, requires?, ...extras}`
+    /// documented in `docs/PROTOCOL.md`. Always one of the documented tokens
+    /// (`native_bridge`, `platform_specific_capability`, `gif_encoder_bundle`,
+    /// `accessibility_grant`, `apple_events_grant`).
+    ///
+    /// Historically callers read this from `error.data.requires`. The TS-side
+    /// dispatcher's `SafariConnectorError.toJSON()` lifts `data.requires`
+    /// (string) up to this field and strips it from `data`, so the top-level
+    /// field is the single source of truth on the wire.
+    public let requires: String?
     public let data: JSONValue?
 
-    public init(code: MailboxErrorCode, message: String, data: JSONValue? = nil) {
+    public init(code: MailboxErrorCode, message: String, requires: String? = nil, data: JSONValue? = nil) {
         self.code = code
         self.message = message
+        self.requires = requires
         self.data = data
     }
 }

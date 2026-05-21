@@ -19,9 +19,9 @@
         "error": {
           "code": "not_supported",
           "message": "shortcuts_list is not supported on Safari. A future release may surface macOS Shortcuts.app integration via the native bridge.",
+          "requires": "native_bridge",
           "data": {
-            "tool": "shortcuts_list",
-            "requires": "native_bridge"
+            "tool": "shortcuts_list"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"

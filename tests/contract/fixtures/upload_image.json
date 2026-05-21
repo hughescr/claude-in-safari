@@ -23,9 +23,9 @@
         "error": {
           "code": "not_supported",
           "message": "upload_image requires the native bridge to synthesize a DataTransfer with file bytes.",
+          "requires": "native_bridge",
           "data": {
-            "tool": "upload_image",
-            "requires": "native_bridge"
+            "tool": "upload_image"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"

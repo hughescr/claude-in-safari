@@ -76,7 +76,22 @@ interface BatchErr {
 }
 
 interface BatchResult {
-    results: (BatchOk | BatchErr)[]
+    results:    (BatchOk | BatchErr)[]
+    /**
+     * M-02: 0-indexed position of the action where execution halted, when the
+     * batch did NOT run all actions to completion. Absent when every action
+     * in `actions` was attempted (i.e. `results.length === actions.length`
+     * AND the final entry is `ok: true`). The action at this index is the
+     * one whose result is the last entry in `results` and whose `ok: false`
+     * (or unknown_tool) is the reason the batch stopped.
+     *
+     * Backward compatible: pre-M-02 callers reading only `results` see the
+     * same array they always did; the new field is additive.
+     *
+     * Example: `actions: [navigate, click, screenshot]` — if `click` errors,
+     * `results` has 2 entries and `stoppedAt: 1` (the `click` index).
+     */
+    stoppedAt?: number
 }
 
 function parseParams(raw: unknown): BatchParams {
@@ -162,7 +177,11 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
     return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
-        for(const action of actions) {
+        // M-02: track the 0-indexed position where execution halted (set when
+        // any code path below breaks the loop early). Left `undefined` when
+        // every action completes successfully.
+        let stoppedAt: number | undefined;
+        for(const [index, action] of actions.entries()) {
             const handler = lookup(action.name);
             if(handler === undefined) {
                 results.push({
@@ -170,6 +189,7 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
                     name:  action.name,
                     error: { code: 'unknown_tool', message: `Unknown tool: ${action.name}` },
                 });
+                stoppedAt = index;
                 break;
             }
             try {
@@ -190,9 +210,14 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
                 results.push(entry);
             } catch (err) {
                 results.push(shapeError(action.name, err));
+                stoppedAt = index;
                 break;
             }
         }
-        return { results };
+        const out: BatchResult = { results };
+        if(stoppedAt !== undefined) {
+            out.stoppedAt = stoppedAt;
+        }
+        return out;
     };
 }

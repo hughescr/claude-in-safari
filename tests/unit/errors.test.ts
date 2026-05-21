@@ -127,6 +127,69 @@ describe('SafariConnectorError direct', () => {
     });
 });
 
+describe('L-01: toJSON promotes string-valued `data.requires` to a top-level sibling', () => {
+    it('lifts requires out of data and strips it from data when other keys remain', () => {
+        const err = new SafariConnectorError('msg', ErrorCode.NotSupported, {
+            tool:     'file_upload',
+            requires: 'native_bridge',
+        });
+        expect(err.toJSON()).toEqual({
+            code:     ErrorCode.NotSupported,
+            message:  'msg',
+            requires: 'native_bridge',
+            data:     { tool: 'file_upload' },
+        });
+    });
+
+    it('drops the empty data bag entirely when requires was the only key', () => {
+        const err = new SafariConnectorError('msg', ErrorCode.NotSupported, { requires: 'native_bridge' });
+        expect(err.toJSON()).toEqual({
+            code:     ErrorCode.NotSupported,
+            message:  'msg',
+            requires: 'native_bridge',
+        });
+    });
+
+    it('leaves non-string `requires` nested in data untouched (schema strictness)', () => {
+        // A non-string `requires` shouldn't silently disappear from `data` —
+        // the wire schema for the top-level `requires` is `z.string().optional()`
+        // so promoting a non-string would corrupt the envelope. We keep it
+        // inside `data` so the validation error surfaces the bug.
+        const err = new SafariConnectorError('msg', ErrorCode.NotSupported, { requires: 42 });
+        expect(err.toJSON()).toEqual({
+            code:    ErrorCode.NotSupported,
+            message: 'msg',
+            data:    { requires: 42 },
+        });
+    });
+
+    it('passes data through unchanged when no requires key is present', () => {
+        const err = new SafariConnectorError('msg', ErrorCode.NotSupported, { tool: 'x' });
+        expect(err.toJSON()).toEqual({
+            code:    ErrorCode.NotSupported,
+            message: 'msg',
+            data:    { tool: 'x' },
+        });
+    });
+
+    it('does not lift requires from non-object data (string, array, primitive)', () => {
+        // The lift only inspects plain objects; everything else passes
+        // through untouched.
+        const arrErr = new SafariConnectorError('msg', ErrorCode.InternalError, ['requires', 'native_bridge']);
+        expect(arrErr.toJSON()).toEqual({
+            code:    ErrorCode.InternalError,
+            message: 'msg',
+            data:    ['requires', 'native_bridge'],
+        });
+        const strErr = new SafariConnectorError('msg', ErrorCode.InternalError, 'opaque');
+        expect(strErr.toJSON()).toEqual({
+            code:    ErrorCode.InternalError,
+            message: 'msg',
+            data:    'opaque',
+        });
+    });
+});
+
 describe('ErrorCode constants', () => {
     it('matches the documented wire values', () => {
         expect(ErrorCode).toEqual({
