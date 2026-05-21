@@ -2125,7 +2125,7 @@ describe('H5 — XHR retry does not double-dispatch via stale loadend listener',
         (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = ThrowingXhrCtor;
         teardown = installNetworkShim(globalThis as never);
 
-        const XhrCtor = (globalThis as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest;
+        const XhrCtor = (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest;
         const xhr = new XhrCtor();
 
         // First cycle: open + send (throws).

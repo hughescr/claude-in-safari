@@ -170,8 +170,8 @@ describe('installShims — Trusted Types policy creation', () => {
         // textContent should be the TrustedScript-like object, not the raw string.
         const textContent = env.document._scripts[0]?.textContent;
         expect(typeof textContent).toBe('object');
-        expect((textContent as Record<string, unknown>)._trustedScript).toBe(true);
-        expect((textContent as Record<string, unknown>)._value).toBe(FAKE_BUNDLE);
+        expect((textContent as unknown as Record<string, unknown>)._trustedScript).toBe(true);
+        expect((textContent as unknown as Record<string, unknown>)._value).toBe(FAKE_BUNDLE);
     });
 
     it('falls back to src= when createPolicy throws (policy name on blocked allowlist)', async () => {
