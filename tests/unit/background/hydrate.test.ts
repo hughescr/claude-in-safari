@@ -31,6 +31,14 @@ function makeStore(): BufferStore {
 // ─────────────────────────── refMap hydration ────────────────────────────────
 
 describe('hydrateBackgroundState — refMap', () => {
+    // refMap is a module singleton shared across every test file. Reset in
+    // beforeEach (not just afterEach) so a test shuffled to run first in this
+    // block starts clean even if an upstream file left the singleton dirty.
+    beforeEach(() => {
+        refMap.wireOnMutate(() => { /* no-op */ });
+        resetRefMapForTesting();
+    });
+
     afterEach(() => {
         refMap.wireOnMutate(() => { /* no-op */ });
         resetRefMapForTesting();
@@ -506,6 +514,13 @@ describe('hydrateBackgroundState — buffers', () => {
 // ─────────────────────────── combined hydration ──────────────────────────────
 
 describe('hydrateBackgroundState — combined', () => {
+    // See the refMap block above: reset in beforeEach so a first-shuffled
+    // test is not contaminated by an upstream file's singleton residue.
+    beforeEach(() => {
+        refMap.wireOnMutate(() => { /* no-op */ });
+        resetRefMapForTesting();
+    });
+
     afterEach(() => {
         refMap.wireOnMutate(() => { /* no-op */ });
         resetRefMapForTesting();
@@ -558,6 +573,8 @@ describe('hydrateBackgroundState — combined', () => {
 describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
     beforeEach(() => {
         jest.useFakeTimers();
+        refMap.wireOnMutate(() => { /* no-op */ });
+        resetRefMapForTesting();
     });
 
     afterEach(() => {
