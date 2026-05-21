@@ -248,5 +248,207 @@ describe('read_network_requests', () => {
             await expect(handler({ tabId: 1, excludeHosts: [huge] }, {}))
                 .rejects.toBeInstanceOf(InvalidParamsError);
         });
+
+        describe('M-EC: bare-`*` everything-wildcard', () => {
+            it('drops every captured request when excludeHosts is ["*"]', async () => {
+                const store = makeStore({
+                    '7': [
+                        req('https://api.example.com/things'),
+                        req('https://cdn.example.com/img.png'),
+                        req('https://anything.tld/blah'),
+                        req('https://localhost:8080/foo'),
+                    ],
+                });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const result = await handler({ tabId: 7, excludeHosts: ['*'] }, {});
+                expect(result.requests).toEqual([]);
+            });
+
+            it('composes ["*"] with urlPattern: filter intersection still empties the result', async () => {
+                const store = makeStore({
+                    '7': [
+                        req('https://api.example.com/foo'),
+                        req('https://api.example.com/bar'),
+                    ],
+                });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const result = await handler({
+                    tabId:        7,
+                    urlPattern:   'foo',
+                    excludeHosts: ['*'],
+                }, {});
+                expect(result.requests).toEqual([]);
+            });
+
+            it('drops malformed-URL entries too (whole-buffer kill switch)', async () => {
+                // L-06's malformed-URL path normally falls through to "not
+                // excluded" so a single bad URL can't silently lose entries.
+                // The bare-`*` everything-wildcard is the documented exception:
+                // the caller's intent is "drop everything", so we honor it.
+                const store = makeStore({
+                    '7': [
+                        { t: 1, type: 'fetch', method: 'GET', url: 'not-a-valid-url' },
+                        req('https://api.example.com/things'),
+                    ],
+                });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const result = await handler({ tabId: 7, excludeHosts: ['*'] }, {});
+                expect(result.requests).toEqual([]);
+            });
+        });
+
+        describe('L-AB: details parameter', () => {
+            function makeRich(url: string): DrainNetworkEntry {
+                return {
+                    t:                 1,
+                    type:              'fetch',
+                    method:            'GET',
+                    url,
+                    requestHeaders:    { 'x-req': 'r' },
+                    requestBody:       null,
+                    status:            200,
+                    responseHeaders:   { 'content-type': 'application/json' },
+                    responseBody:      JSON.stringify({ payload: 'x'.repeat(500) }),
+                    responseTruncated: false,
+                };
+            }
+
+            /** Pull the sole entry out of a result, failing loudly if absent. */
+            function only(result: { requests: DrainNetworkEntry[] }): DrainNetworkEntry {
+                expect(result.requests).toHaveLength(1);
+                return result.requests[0];
+            }
+
+            it('defaults to "all" when details is omitted (backward compatibility)', async () => {
+                const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const entry = only(await handler({ tabId: 8 }, {}));
+                expect(entry.responseHeaders).toEqual({ 'content-type': 'application/json' });
+                expect(typeof entry.responseBody).toBe('string');
+                // responseTruncated metadata still rides along on the default path.
+                expect(entry.responseTruncated).toBe(false);
+            });
+
+            it('details: "all" matches the default (explicit opt-in to today\'s shape)', async () => {
+                const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const entry = only(await handler({ tabId: 8, details: 'all' }, {}));
+                expect(entry.responseHeaders).toBeDefined();
+                expect(entry.responseBody).toBeDefined();
+            });
+
+            it('details: "headers" keeps responseHeaders but drops responseBody', async () => {
+                const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const entry = only(await handler({ tabId: 8, details: 'headers' }, {}));
+                expect(entry.responseHeaders).toEqual({ 'content-type': 'application/json' });
+                expect('responseBody' in entry).toBe(false);
+                // body metadata is meaningless without the body itself; drop it.
+                expect('responseTruncated' in entry).toBe(false);
+                // Request side is untouched.
+                expect(entry.requestHeaders).toEqual({ 'x-req': 'r' });
+            });
+
+            it('details: "none" drops both responseHeaders AND responseBody', async () => {
+                const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const entry = only(await handler({ tabId: 8, details: 'none' }, {}));
+                expect('responseHeaders' in entry).toBe(false);
+                expect('responseBody' in entry).toBe(false);
+                expect('responseTruncated' in entry).toBe(false);
+                // Request side is still kept — small fields the caller usually
+                // wants to correlate the entry with the call they made.
+                expect(entry.requestHeaders).toEqual({ 'x-req': 'r' });
+                expect(entry.url).toBe('https://api.example.com/x');
+                expect(entry.method).toBe('GET');
+                expect(entry.status).toBe(200);
+            });
+
+            it('does not mutate the underlying buffer entries (defensive copy)', async () => {
+                // If we mutated buffer entries in-place, a subsequent
+                // non-clear call with details:"all" would see a stripped
+                // entry. Verify the buffer keeps the full record.
+                const rich = makeRich('https://api.example.com/x');
+                const store = makeStore({ '8': [rich] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const stripped = only(await handler({ tabId: 8, details: 'none' }, {}));
+                expect('responseBody' in stripped).toBe(false);
+                const back = only(await handler({ tabId: 8 }, {}));
+                expect(back.responseHeaders).toEqual({ 'content-type': 'application/json' });
+                expect(typeof back.responseBody).toBe('string');
+            });
+
+            it('reduces JSON envelope size by >=80% on details: "none" with bodies+headers', async () => {
+                // Acceptance gate: synthetic test of payload reduction. Make
+                // a batch of rich entries with sizeable bodies and confirm
+                // the serialized "none" projection is at least 80% smaller
+                // than the "all" projection of the same buffer.
+                const list = Array.from({ length: 20 }, (_, i) =>
+                    makeRich(`https://api.example.com/entry-${i.toString()}`)
+                );
+                const store = makeStore({ '9': list });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                const all = await handler({ tabId: 9, details: 'all' }, {});
+                const none = await handler({ tabId: 9, details: 'none' }, {});
+                const allBytes = JSON.stringify(all.requests).length;
+                const noneBytes = JSON.stringify(none.requests).length;
+                expect(noneBytes).toBeLessThan(allBytes * 0.2);
+            });
+
+            it('rejects an invalid details literal', async () => {
+                const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                await expect(handler({ tabId: 8, details: 'partial' }, {}))
+                    .rejects.toBeInstanceOf(InvalidParamsError);
+            });
+
+            it('rejects a non-string details value', async () => {
+                const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                await expect(handler({ tabId: 8, details: 0 }, {}))
+                    .rejects.toBeInstanceOf(InvalidParamsError);
+            });
+        });
+    });
+
+    describe('matchHost: bare-`*` wildcard (M-EC unit cases)', () => {
+        // matchHost is module-private, but its observable behavior on
+        // edge-case hosts can be smoke-tested through the public handler by
+        // crafting URLs whose hostnames match the cases the task spec calls
+        // out: `foo.com`, `any.host.tld`, and the empty host (defensive).
+        // The empty-host case is reached via an opaque URL whose `URL`
+        // constructor still yields an empty `hostname` (e.g. `file:///...`).
+        it('matches "foo.com" via the everything-wildcard', async () => {
+            const store = makeStore({
+                '11': [req('https://foo.com/')],
+            });
+            const handler = buildReadNetworkRequestsHandler(store.source);
+            const result = await handler({ tabId: 11, excludeHosts: ['*'] }, {});
+            expect(result.requests).toEqual([]);
+        });
+
+        it('matches "any.host.tld" via the everything-wildcard', async () => {
+            const store = makeStore({
+                '11': [req('https://any.host.tld/path')],
+            });
+            const handler = buildReadNetworkRequestsHandler(store.source);
+            const result = await handler({ tabId: 11, excludeHosts: ['*'] }, {});
+            expect(result.requests).toEqual([]);
+        });
+
+        it('matches even when extractHost returns the empty string', async () => {
+            // file:// URLs parse but expose an empty hostname; the bare-*
+            // wildcard must still drop them (defensive: any well-formed URL
+            // with a zero-length host should be excludable by "*").
+            const store = makeStore({
+                '11': [
+                    { t: 1, type: 'fetch', method: 'GET', url: 'file:///local/path' },
+                    req('https://api.example.com/x'),
+                ],
+            });
+            const handler = buildReadNetworkRequestsHandler(store.source);
+            const result = await handler({ tabId: 11, excludeHosts: ['*'] }, {});
+            expect(result.requests).toEqual([]);
+        });
     });
 });

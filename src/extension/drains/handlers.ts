@@ -231,22 +231,53 @@ export function buildReadConsoleMessagesHandler(
 
 // ─────────────────── read_network_requests ───────────────────
 
+/**
+ * L-AB: payload-shaping for `read_network_requests` responses. Each captured
+ * entry may carry full `responseHeaders` + `responseBody`, which on real-world
+ * pages (Linear, Cloudflare dashboards, etc.) inflates the envelope to
+ * hundreds of KB even after `excludeHosts` filtering. `details` lets the
+ * caller trade payload completeness for envelope size:
+ *
+ *   - `"all"` (default) — emit the entry untouched. Backward-compatible.
+ *   - `"headers"`       — drop `responseBody`, keep `responseHeaders`.
+ *   - `"none"`          — drop both `responseHeaders` AND `responseBody`.
+ *
+ * Request-side fields (`requestHeaders`, `requestBody`) are unaffected: they
+ * are typically small (auth headers + a JSON payload the caller already
+ * knows) and the model usually needs them to correlate the entry with the
+ * call it just made. The response-side fields are the giants.
+ *
+ * Choosing the type alias instead of a union literal lets the same string
+ * literal flow through `parseReadNetworkParams` and the projection helper
+ * without a second type definition. Module-local: the wire shape is opaque
+ * (`params: unknown` on the envelope), so no consumer outside this file
+ * needs the type.
+ */
+type ReadNetworkDetails = 'none' | 'headers' | 'all';
+
 interface ReadNetworkParams {
     tabId:         number
     urlPattern?:   string
     /**
      * L-06: optional host-block list. Each entry is a literal hostname
-     * (`"foo.com"`) or a left-anchored wildcard (`"*.foo.com"`). A request
-     * is excluded when its URL's hostname matches **any** entry. Wildcards
-     * only support a single leading `*.` segment — multi-segment globs and
-     * regexes are intentionally out of scope to keep the match cost O(N×K)
-     * with K small.
+     * (`"foo.com"`), the everything-wildcard `"*"`, or a left-anchored
+     * wildcard (`"*.foo.com"`). A request is excluded when its URL's
+     * hostname matches **any** entry. Wildcards only support the bare-`*`
+     * everything form or a single leading `*.` segment — multi-segment
+     * globs and regexes are intentionally out of scope to keep the match
+     * cost O(N×K) with K small.
      *
      * Empty array / undefined → no filtering. Compose with `urlPattern`:
      * both apply (intersection — entry passes only if `urlPattern` matches
      * AND `excludeHosts` does NOT match).
      */
     excludeHosts?: readonly string[]
+    /**
+     * L-AB: response payload projection (see {@link ReadNetworkDetails}).
+     * Defaults to `"all"` if omitted to preserve the historical envelope
+     * shape for callers that haven't opted in.
+     */
+    details:       ReadNetworkDetails
     limit:         number
     clear:         boolean
 }
@@ -312,11 +343,30 @@ function parseExcludeHosts(raw: unknown): readonly string[] | undefined {
     return raw as readonly string[];
 }
 
+/**
+ * L-AB: validated `details` literal. Accepts `undefined` (→ default `"all"`),
+ * one of the three literals, or throws `InvalidParamsError` for anything else.
+ * Returning the resolved literal (never `undefined`) lets the caller assign
+ * unconditionally without a second default lookup.
+ */
+function parseDetails(raw: unknown): ReadNetworkDetails {
+    if(raw === undefined) {
+        return 'all';
+    }
+    if(raw === 'none' || raw === 'headers' || raw === 'all') {
+        return raw;
+    }
+    throw new InvalidParamsError(
+        'read_network_requests: details must be "none", "headers", or "all"',
+        { received: raw }
+    );
+}
+
 function parseReadNetworkParams(raw: unknown): ReadNetworkParams {
     if(!isObject(raw)) {
         throw new InvalidParamsError('read_network_requests: params must be an object');
     }
-    const { tabId, urlPattern, excludeHosts, limit, clear } = raw;
+    const { tabId, urlPattern, excludeHosts, details, limit, clear } = raw;
     if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
         throw new InvalidParamsError('read_network_requests: tabId must be an integer', { received: tabId });
     }
@@ -330,10 +380,12 @@ function parseReadNetworkParams(raw: unknown): ReadNetworkParams {
         throw new InvalidParamsError('read_network_requests: clear must be a boolean', { received: clear });
     }
     const parsedExcludeHosts = parseExcludeHosts(excludeHosts);
+    const parsedDetails = parseDetails(details);
     const out: ReadNetworkParams = {
         tabId,
-        limit: typeof limit === 'number' ? Math.floor(limit) : DEFAULT_NETWORK_LIMIT,
-        clear: clear === true,
+        details: parsedDetails,
+        limit:   typeof limit === 'number' ? Math.floor(limit) : DEFAULT_NETWORK_LIMIT,
+        clear:   clear === true,
     };
     if(typeof urlPattern === 'string') {
         out.urlPattern = urlPattern;
@@ -361,16 +413,27 @@ function extractHost(url: string): string | undefined {
  * L-06: match a hostname against a single `excludeHosts` pattern.
  *
  * Patterns are case-insensitive. Supported forms:
+ *   - `"*"` — everything-wildcard: matches every (well-formed) host, including
+ *     the empty string. Lets callers pass `excludeHosts: ["*"]` as a
+ *     "drop all network entries" sentinel (M-EC: pass-2 E2E found the bare
+ *     `*` was previously parsed as a literal hostname, so the filter was a
+ *     no-op).
  *   - `"foo.com"` — exact match (only `host === "foo.com"`)
  *   - `"*.foo.com"` — single leading-wildcard, matches any subdomain
  *     (`"a.foo.com"`, `"b.c.foo.com"`) but NOT the apex (`"foo.com"`)
  *
  * Anything else (e.g. mid-string `*`, regex characters) is treated as a
  * literal string for compare — `matchHost` does NOT compile patterns to
- * regex, so wildcard semantics are precisely the two cases above.
+ * regex, so wildcard semantics are precisely the three cases above.
  */
 function matchHost(host: string, pattern: string): boolean {
     const p = pattern.toLowerCase();
+    // M-EC: bare-`*` matches everything. Must be checked BEFORE the
+    // `startsWith('*.')` branch so the lone `*` doesn't fall through to the
+    // exact-match arm (where it'd never match a real hostname).
+    if(p === '*') {
+        return true;
+    }
     if(p.startsWith('*.')) {
         const suffix = p.slice(2);
         // Subdomain match: host must end with `.<suffix>` AND have at least
@@ -384,11 +447,19 @@ function matchHost(host: string, pattern: string): boolean {
  * L-06: returns `true` iff `url`'s hostname matches any entry in
  * `excludeHosts`. Used to drop requests from known-noisy hosts (analytics,
  * ads, telemetry) so the caller's envelope shows the signal they care about.
+ *
+ * M-EC: when the pattern list contains the everything-wildcard `"*"`, we
+ * exclude the entry even if `extractHost` could not parse a hostname — the
+ * caller's intent is "drop every captured request", and slipping malformed
+ * URLs through would partially defeat that. For all other patterns we keep
+ * the historical "no host → not excluded" behavior so a single bad URL can't
+ * silently drop entries the caller wanted to keep.
  */
 function isExcludedHost(url: string, excludeHosts: readonly string[]): boolean {
     const host = extractHost(url);
     if(host === undefined) {
-        return false;
+        // Only the bare-`*` everything-wildcard reaches malformed-URL entries.
+        return excludeHosts.some(p => p.toLowerCase() === '*');
     }
     for(const pattern of excludeHosts) {
         if(matchHost(host, pattern)) {
@@ -396,6 +467,30 @@ function isExcludedHost(url: string, excludeHosts: readonly string[]): boolean {
         }
     }
     return false;
+}
+
+/**
+ * L-AB: project a `DrainNetworkEntry` per the caller's `details` choice.
+ * Returns the entry unchanged for `"all"` (the hot path / default) so we
+ * don't churn allocations on backward-compatible calls.
+ *
+ * For `"none"` / `"headers"` we shallow-copy and delete the response-side
+ * fields. The copy avoids mutating the underlying buffer (the BufferStore
+ * is positional; clobbering its entries would corrupt future drains for
+ * the same tab when `clear` is left false).
+ */
+function projectByDetails(entry: DrainNetworkEntry, details: ReadNetworkDetails): DrainNetworkEntry {
+    if(details === 'all') {
+        return entry;
+    }
+    const out: DrainNetworkEntry = { ...entry };
+    // `"none"` and `"headers"` both drop the body.
+    delete out.responseBody;
+    delete out.responseTruncated;
+    if(details === 'none') {
+        delete out.responseHeaders;
+    }
+    return out;
 }
 
 export function buildReadNetworkRequestsHandler(
@@ -420,6 +515,11 @@ export function buildReadNetworkRequestsHandler(
         }
         if(filtered.length > parsed.limit) {
             filtered = filtered.slice(-parsed.limit);
+        }
+        // L-AB: project AFTER filter + limit so we only allocate copies for the
+        // entries we're actually returning. Skipped on the default `"all"` path.
+        if(parsed.details !== 'all') {
+            filtered = filtered.map(e => projectByDetails(e, parsed.details));
         }
         if(parsed.clear) {
             source.drainNetwork(parsed.tabId, { clear: true });
