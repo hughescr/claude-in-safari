@@ -43,7 +43,11 @@ export interface BufferCapacities {
 
 export const DEFAULT_CAPACITIES: BufferCapacities = {
     console: 1000,
-    network: 500,
+    // L-06: raised from 500 to 2000 — matches `Config.maxNetworkBufferPerTab`.
+    // Production callers always pass an explicit cap from `loadConfig()` so
+    // this default is only exercised by tests; keeping it in lockstep with
+    // the config default avoids surprising-divergence in dev builds.
+    network: 2000,
 };
 
 /**

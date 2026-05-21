@@ -112,6 +112,11 @@ struct ToolRequest: Codable, Equatable {
 struct ToolResponseError: Codable, Equatable {
     let code: MailboxErrorCode
     let message: String
+    /// L-01: top-level promoted token mirroring `MailboxProtocol.swift`'s
+    /// `ToolResponseError.requires`. The wire dispatcher lifts a string-valued
+    /// `data.requires` here so the canonical envelope shape
+    /// `{code, message, requires?, ...extras}` round-trips losslessly.
+    let requires: String?
     let data: JSONValue?
 }
 

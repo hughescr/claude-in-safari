@@ -498,10 +498,16 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
                 return doDrag(parsed, deps);
             }
             case 'zoom': {
+                // L-01: every NotSupported envelope carries a `requires` token
+                // so callers can distinguish "needs platform integration we
+                // haven't built yet" from "concept doesn't exist on Safari".
+                // `zoom` falls in the former bucket — the build pipeline that
+                // owns OffscreenCanvas/cropping work is the same one that owns
+                // other native-bridge-adjacent capture surfaces.
                 throw new NotSupportedError(
                     'computer.zoom: viewport-region capture (capture + canvas crop) is '
                     + 'deferred to a follow-up phase.',
-                    { tool: 'computer', action: 'zoom' }
+                    { tool: 'computer', action: 'zoom', requires: 'native_bridge' }
                 );
             }
         }

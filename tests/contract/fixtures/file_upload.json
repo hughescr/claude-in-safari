@@ -25,9 +25,9 @@
         "error": {
           "code": "not_supported",
           "message": "file_upload requires the native bridge to read host filesystem paths. For now, please use Safari's standard file picker UI.",
+          "requires": "native_bridge",
           "data": {
-            "tool": "file_upload",
-            "requires": "native_bridge"
+            "tool": "file_upload"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"

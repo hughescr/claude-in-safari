@@ -81,14 +81,15 @@
               "name": "switch_browser",
               "error": {
                 "code": "not_supported",
-                "message": "Safari does not support multiple browser instances; switch_browser is a no-op.",
+                "message": "switch_browser is not supported on Safari: there is a single Safari instance and a single extension, so there is no other browser to switch to.",
+                "requires": "platform_specific_capability",
                 "data": {
-                  "tool": "switch_browser",
-                  "requires": "platform_specific_capability"
+                  "tool": "switch_browser"
                 }
               }
             }
-          ]
+          ],
+          "stoppedAt": 0
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }

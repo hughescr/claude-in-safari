@@ -157,6 +157,45 @@ describe('gif_creator', () => {
         expect(cleared.frameCount).toBe(0);
     });
 
+    it('L-05: double start_recording returns alreadyRecording:true with prior session state', async () => {
+        const browser = makeBrowser();
+        const timer = makeTimer();
+        // Lock the clock at 0 BEFORE the first start so durationMs math is
+        // monotonic — makeTimer's default is 1000, which makes a follow-up
+        // `nowValue = …` look like a clock rewind unless we anchor it.
+        timer.nowValue = 0;
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const first = await handler({ action: 'start_recording', tabId: 1 }, {});
+        // First call kicks off the recording; alreadyRecording is absent.
+        expect(first.alreadyRecording).toBeUndefined();
+        // Advance the clock so the second call's durationMs reflects the
+        // pre-existing session's wall-clock progress, not a fresh 0.
+        timer.nowValue = 750;
+        const second = await handler({ action: 'start_recording', tabId: 1 }, {});
+        expect(second.alreadyRecording).toBe(true);
+        expect(second.action).toBe('start_recording');
+        // Counts mirror the in-flight recording, not a fresh start.
+        expect(second.frameCount).toBe(first.frameCount);
+        // durationMs moved forward (start was at t=0; now=750 → 750ms elapsed).
+        expect(second.durationMs).toBeGreaterThanOrEqual(750);
+        // No second interval was scheduled — the existing one continues.
+        expect(timer.callbacks).toHaveLength(1);
+    });
+
+    it('L-05: stop_recording without a prior start returns notStarted:true', async () => {
+        const browser = makeBrowser();
+        const timer = makeTimer();
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        // No start_recording yet — straight to stop.
+        const stopped = await handler({ action: 'stop_recording', tabId: 999 }, {});
+        expect(stopped.notStarted).toBe(true);
+        expect(stopped.frameCount).toBe(0);
+        expect(stopped.durationMs).toBe(0);
+        // No timer was scheduled or cleared.
+        expect(timer.callbacks).toHaveLength(0);
+        expect(timer.cleared.size).toBe(0);
+    });
+
     it('throws TabNotFoundError when start_recording targets a missing tab', async () => {
         const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
         const timer = makeTimer();

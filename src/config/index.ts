@@ -79,7 +79,12 @@ const DEFAULTS = {
     reconnectBackoffMs:      [500, 1000, 2000, 5000, 10_000] as readonly number[],
     logLevel:                'info' as LogLevel,
     maxConsoleBufferPerTab:  1000,
-    maxNetworkBufferPerTab:  500,
+    // L-06: raised from 500 to 2000. The previous cap routinely hit FIFO
+    // eviction on ad-heavy sites and long-running pages where the model
+    // wanted to inspect requests issued early in the session. 2000 buys
+    // ~4x the headroom at a per-entry cost capped by MAX_BODY_BYTES so
+    // worst-case heap growth stays bounded.
+    maxNetworkBufferPerTab:  2000,
 } as const;
 
 const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'] as const;

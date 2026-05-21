@@ -16,7 +16,9 @@
  *     `level === 'error'`.
  *   - `read_network_requests.urlPattern` is a substring (NOT regex) matched
  *     against `entry.url`.
- *   - `limit` defaults to 100 for both.
+ *   - `limit` defaults to 100 for `read_console_messages` and 250 for
+ *     `read_network_requests` (L-06: bumped from 100 to outpace ad-heavy
+ *     sites where the original default saturated on tracker noise alone).
  *   - `clear=true` discards all matching entries from the underlying buffer
  *     after the snapshot is returned.
  *
@@ -75,7 +77,24 @@ export interface DrainSource {
     drainNetwork: (tabId: number, options: { clear?: boolean }) => DrainNetworkEntry[]
 }
 
-const DEFAULT_LIMIT = 100;
+/** Default per-call limit for `read_console_messages`. */
+const DEFAULT_CONSOLE_LIMIT = 100;
+
+/**
+ * L-06: raised from 100 to 250 for the **network** path only. Ad-heavy sites
+ * (search results, news, social feeds) generate dozens of analytics/tracker
+ * requests per page-load alongside the actual API calls the model is trying to
+ * debug. The original 100-limit default frequently saturated before any
+ * meaningful payload reached the caller. 250 is generous enough to clear the
+ * typical ad-tech noise floor without inviting unbounded envelope sizes;
+ * combined with the new `excludeHosts` parameter callers can dial
+ * signal-to-noise themselves.
+ *
+ * Console drain (`read_console_messages`) is unchanged at 100 — console
+ * volume on typical pages is closer to 5-20 lines per page-load, not the
+ * hundreds of network entries that motivated the network bump.
+ */
+const DEFAULT_NETWORK_LIMIT = 250;
 
 /**
  * Cap on the model-supplied `pattern` string length for
@@ -153,7 +172,7 @@ function parseReadConsoleParams(raw: unknown): ReadConsoleParams {
     }
     const out: ReadConsoleParams = {
         tabId,
-        limit: typeof limit === 'number' ? Math.floor(limit) : DEFAULT_LIMIT,
+        limit: typeof limit === 'number' ? Math.floor(limit) : DEFAULT_CONSOLE_LIMIT,
         clear: clear === true,
     };
     if(typeof pattern === 'string') {
@@ -213,10 +232,23 @@ export function buildReadConsoleMessagesHandler(
 // ─────────────────── read_network_requests ───────────────────
 
 interface ReadNetworkParams {
-    tabId:       number
-    urlPattern?: string
-    limit:       number
-    clear:       boolean
+    tabId:         number
+    urlPattern?:   string
+    /**
+     * L-06: optional host-block list. Each entry is a literal hostname
+     * (`"foo.com"`) or a left-anchored wildcard (`"*.foo.com"`). A request
+     * is excluded when its URL's hostname matches **any** entry. Wildcards
+     * only support a single leading `*.` segment — multi-segment globs and
+     * regexes are intentionally out of scope to keep the match cost O(N×K)
+     * with K small.
+     *
+     * Empty array / undefined → no filtering. Compose with `urlPattern`:
+     * both apply (intersection — entry passes only if `urlPattern` matches
+     * AND `excludeHosts` does NOT match).
+     */
+    excludeHosts?: readonly string[]
+    limit:         number
+    clear:         boolean
 }
 
 interface ReadNetworkResult {
@@ -224,11 +256,67 @@ interface ReadNetworkResult {
     cleared:  boolean
 }
 
+/**
+ * L-06: hard cap on the number of entries in the `excludeHosts` list. Without
+ * a cap an adversarial caller could pass millions of patterns and burn
+ * service-worker CPU per drain. 64 is well above any legitimate use case
+ * (the typical "kill ads + analytics" list is ~10–20 hostnames).
+ */
+const MAX_EXCLUDE_HOSTS = 64;
+
+/**
+ * L-06: hard cap on each `excludeHosts` entry's length. Same reasoning as
+ * MAX_EXCLUDE_HOSTS — bounds the per-entry cost of `matchHost`.
+ */
+const MAX_EXCLUDE_HOST_LENGTH = 253;
+
+/**
+ * L-06: hoisted out of `parseReadNetworkParams` to keep that function below
+ * the project's cognitive-complexity cap. Validates the `excludeHosts` param
+ * end-to-end: must be an array (or absent), each entry must be a non-empty
+ * string ≤ {@link MAX_EXCLUDE_HOST_LENGTH} chars, total entries
+ * ≤ {@link MAX_EXCLUDE_HOSTS}. Returns the validated array (or `undefined`
+ * for absent input).
+ */
+function parseExcludeHosts(raw: unknown): readonly string[] | undefined {
+    if(raw === undefined) {
+        return undefined;
+    }
+    if(!Array.isArray(raw)) {
+        throw new InvalidParamsError(
+            'read_network_requests: excludeHosts must be an array of strings',
+            { received: raw }
+        );
+    }
+    if(raw.length > MAX_EXCLUDE_HOSTS) {
+        throw new InvalidParamsError(
+            `read_network_requests: excludeHosts exceeds maximum length (${MAX_EXCLUDE_HOSTS.toString()} entries). `
+            + 'Reduce the list and re-call; the cap bounds per-drain match cost.',
+            { length: raw.length, max: MAX_EXCLUDE_HOSTS }
+        );
+    }
+    for(const [idx, entry] of (raw as readonly unknown[]).entries()) {
+        if(typeof entry !== 'string' || entry === '') {
+            throw new InvalidParamsError(
+                `read_network_requests: excludeHosts[${idx.toString()}] must be a non-empty string`,
+                { index: idx, received: entry }
+            );
+        }
+        if(entry.length > MAX_EXCLUDE_HOST_LENGTH) {
+            throw new InvalidParamsError(
+                `read_network_requests: excludeHosts[${idx.toString()}] exceeds maximum length (${MAX_EXCLUDE_HOST_LENGTH.toString()} chars)`,
+                { index: idx, length: entry.length, max: MAX_EXCLUDE_HOST_LENGTH }
+            );
+        }
+    }
+    return raw as readonly string[];
+}
+
 function parseReadNetworkParams(raw: unknown): ReadNetworkParams {
     if(!isObject(raw)) {
         throw new InvalidParamsError('read_network_requests: params must be an object');
     }
-    const { tabId, urlPattern, limit, clear } = raw;
+    const { tabId, urlPattern, excludeHosts, limit, clear } = raw;
     if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
         throw new InvalidParamsError('read_network_requests: tabId must be an integer', { received: tabId });
     }
@@ -241,15 +329,73 @@ function parseReadNetworkParams(raw: unknown): ReadNetworkParams {
     if(clear !== undefined && typeof clear !== 'boolean') {
         throw new InvalidParamsError('read_network_requests: clear must be a boolean', { received: clear });
     }
+    const parsedExcludeHosts = parseExcludeHosts(excludeHosts);
     const out: ReadNetworkParams = {
         tabId,
-        limit: typeof limit === 'number' ? Math.floor(limit) : DEFAULT_LIMIT,
+        limit: typeof limit === 'number' ? Math.floor(limit) : DEFAULT_NETWORK_LIMIT,
         clear: clear === true,
     };
     if(typeof urlPattern === 'string') {
         out.urlPattern = urlPattern;
     }
+    if(parsedExcludeHosts !== undefined) {
+        out.excludeHosts = parsedExcludeHosts;
+    }
     return out;
+}
+
+/**
+ * L-06: extract the hostname from a captured request URL. Returns `undefined`
+ * for malformed URLs so the filter degrades to "include" rather than throwing.
+ * Lowercased to match RFC 1035: hostnames are case-insensitive on the wire.
+ */
+function extractHost(url: string): string | undefined {
+    try {
+        return new URL(url).hostname.toLowerCase();
+    } catch{
+        return undefined;
+    }
+}
+
+/**
+ * L-06: match a hostname against a single `excludeHosts` pattern.
+ *
+ * Patterns are case-insensitive. Supported forms:
+ *   - `"foo.com"` — exact match (only `host === "foo.com"`)
+ *   - `"*.foo.com"` — single leading-wildcard, matches any subdomain
+ *     (`"a.foo.com"`, `"b.c.foo.com"`) but NOT the apex (`"foo.com"`)
+ *
+ * Anything else (e.g. mid-string `*`, regex characters) is treated as a
+ * literal string for compare — `matchHost` does NOT compile patterns to
+ * regex, so wildcard semantics are precisely the two cases above.
+ */
+function matchHost(host: string, pattern: string): boolean {
+    const p = pattern.toLowerCase();
+    if(p.startsWith('*.')) {
+        const suffix = p.slice(2);
+        // Subdomain match: host must end with `.<suffix>` AND have at least
+        // one label before it (i.e. not equal to the suffix on its own).
+        return host !== suffix && host.endsWith(`.${suffix}`);
+    }
+    return host === p;
+}
+
+/**
+ * L-06: returns `true` iff `url`'s hostname matches any entry in
+ * `excludeHosts`. Used to drop requests from known-noisy hosts (analytics,
+ * ads, telemetry) so the caller's envelope shows the signal they care about.
+ */
+function isExcludedHost(url: string, excludeHosts: readonly string[]): boolean {
+    const host = extractHost(url);
+    if(host === undefined) {
+        return false;
+    }
+    for(const pattern of excludeHosts) {
+        if(matchHost(host, pattern)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export function buildReadNetworkRequestsHandler(
@@ -262,6 +408,15 @@ export function buildReadNetworkRequestsHandler(
         if(parsed.urlPattern !== undefined) {
             const needle = parsed.urlPattern;
             filtered = filtered.filter(e => e.url.includes(needle));
+        }
+        // L-06: drop requests whose hostname matches any `excludeHosts` entry.
+        // Run BEFORE the limit slice so the limit budget is spent on entries
+        // the caller actually wants — otherwise on an ad-heavy page the FIFO
+        // tail could be 90% trackers and the caller's API call would never
+        // appear within the limit.
+        if(parsed.excludeHosts !== undefined && parsed.excludeHosts.length > 0) {
+            const list = parsed.excludeHosts;
+            filtered = filtered.filter(e => !isExcludedHost(e.url, list));
         }
         if(filtered.length > parsed.limit) {
             filtered = filtered.slice(-parsed.limit);
