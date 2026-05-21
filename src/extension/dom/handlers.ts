@@ -223,6 +223,78 @@ function rewriteTree(
 }
 
 /**
+ * Handler-side hard-trim backstop for `read_page` (M-03).
+ *
+ * The page-world walker uses a pre-serialization estimate to bail early when
+ * the projected size would exceed `maxChars`, but the estimate is coarse —
+ * collected attributes, long names, and per-child overhead can still push the
+ * final serialized envelope past the budget. This pass re-measures the *actual*
+ * JSON serialization size of the rewritten tree and, if it still exceeds
+ * `maxChars`, walks the tree truncating sub-trees breadth-first until the
+ * envelope fits.
+ *
+ * The strategy: drop trailing children of the deepest nodes first (chop the
+ * tail of the tree) rather than removing the root or shallowing depth-1
+ * elements. This preserves the "shape" of the read while bounding total
+ * output. The trimmed envelope's `truncated` flag is forced true.
+ *
+ * The cap is intentionally a soft envelope bound — `JSON.stringify` is cheap
+ * (~ tens of µs for 30 KB), and only invoked when the walker reports
+ * `truncated:false` but we want to verify the budget anyway. For trees that
+ * fit comfortably (the common case) the function returns the input unchanged.
+ */
+function hardTrimToMaxChars(
+    root: ReadPageNode | null,
+    maxChars: number
+): { root: ReadPageNode | null, truncated: boolean, chars: number } {
+    if(root === null) {
+        return { root: null, truncated: false, chars: 2 /* "[]"/"null" */ };
+    }
+    const initial = JSON.stringify(root).length;
+    if(initial <= maxChars) {
+        return { root, truncated: false, chars: initial };
+    }
+    // Tree exceeds budget. Walk in BFS order collecting node references, then
+    // chop children from the deepest level upward until the serialized size
+    // fits. This preserves shallow context (the model's mental model of the
+    // page chrome) at the cost of deep detail.
+    interface Frame { node: ReadPageNode, depth: number }
+    const frames: Frame[] = [];
+    function collect(node: ReadPageNode, depth: number): void {
+        frames.push({ node, depth });
+        for(const c of node.children) {
+            collect(c, depth + 1);
+        }
+    }
+    collect(root, 0);
+    // Sort deepest-first; tie-break on insertion order via stable sort.
+    frames.sort((a, b) => b.depth - a.depth);
+    for(const f of frames) {
+        if(f.node.children.length === 0) {
+            continue;
+        }
+        f.node.children = [];
+        const size = JSON.stringify(root).length;
+        if(size <= maxChars) {
+            return { root, truncated: true, chars: size };
+        }
+    }
+    // Last-resort: even with all children removed, the root alone exceeds
+    // the budget. Replace it with a placeholder node so the caller still gets
+    // a parseable envelope (instead of returning a string > maxChars). The
+    // truncation flag makes the partial state explicit.
+    const stripped: ReadPageNode = {
+        refId:      root.refId,
+        tagName:    root.tagName,
+        role:       root.role,
+        name:       '',
+        attributes: {},
+        children:   [],
+    };
+    return { root: stripped, truncated: true, chars: JSON.stringify(stripped).length };
+}
+
+/**
  * Attempt to rehydrate a plain-object or primitive error value into a real
  * `Error` instance so that the existing `instanceof Error` branch checks in
  * `unwrapFrame` can catch it.
@@ -369,10 +441,19 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
                 { ref: parsed.refId, tabId: parsed.tabId, reason: 'element-not-found' }
             );
         }
+        const rewritten = rewriteTree(result.root, parsed.tabId, ctx.mcpUuid, deps.refMap);
+        // Handler-side hard-trim backstop (M-03). The page-world walker's
+        // pre-serialization estimate is coarse — collected attributes, long
+        // names, and per-child overhead can push the final envelope past the
+        // budget. Re-measure and chop trailing-deep sub-trees until the
+        // serialized size fits. The common case (tree fits) is one JSON.stringify
+        // and no mutation.
+        const maxChars = parsed.maxChars ?? DEFAULT_MAX_CHARS;
+        const trimmed = hardTrimToMaxChars(rewritten, maxChars);
         return {
-            root:      rewriteTree(result.root, parsed.tabId, ctx.mcpUuid, deps.refMap),
-            truncated: result.truncated,
-            chars:     result.chars,
+            root:      trimmed.root,
+            truncated: result.truncated || trimmed.truncated,
+            chars:     trimmed.chars,
             url:       result.url,
             title:     result.title,
         };

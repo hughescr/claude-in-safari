@@ -45,6 +45,20 @@ class FakeElement {
      */
     public isConnected = true;
 
+    /**
+     * Open shadow root (M-04 shadow DOM descent test surface). When set, the
+     * walker should descend into `shadowRoot.children` exactly as it would
+     * for `el.children`. Default null (no shadow tree).
+     */
+    public shadowRoot: { children: FakeElement[] } | null = null;
+
+    /**
+     * JS-property onclick handler (M-04 interactive detection — the property
+     * form, not the HTML attribute). Default null; tests set this to a
+     * function to simulate `el.onclick = fn` assigned imperatively at runtime.
+     */
+    public onclick: ((ev: unknown) => void) | null = null;
+
     private readonly attrs: Map<string, string>;
 
     private readonly inheritedTextContent: string;
@@ -474,5 +488,367 @@ describe('readPageInjected — rootRefKey WeakMap resolution', () => {
         expect(result.error).toBe('element-not-found');
         // Root MUST be null — not the body.
         expect(result.root).toBeNull();
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M-04: interactive filter expansion
+//
+// The pre-fix filter accepted `<button>`, `<a>`, etc. and any element with a
+// role on the small allow-list. It missed common click patterns: div/span
+// with explicit ARIA role, div/span with imperative onclick handlers (the
+// React/Vue pattern where the handler is attached via `el.onclick = fn`
+// rather than the inline `onclick="..."` attribute), and elements inside
+// open shadow trees (Lit / Stencil / FAST / web components).
+//
+// Acceptance: each of the three new surfaces should be picked up by
+// `filter:'interactive'` without false positives on truly inert elements.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — M-04 interactive filter expansion', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    /**
+     * Helper: collect every refId reachable from the tree (depth-first).
+     * Used to assert that a specific div / span actually got walked under
+     * `filter:'interactive'`.
+     */
+    function collectRefIds(node: { refId: string, children: { refId: string, children: unknown[] }[] } | null): string[] {
+        if(node === null) {
+            return [];
+        }
+        const out = [node.refId];
+        for(const c of node.children) {
+            out.push(...collectRefIds(c as { refId: string, children: { refId: string, children: unknown[] }[] }));
+        }
+        return out;
+    }
+
+    it('picks up a div with explicit role="button" under filter:"interactive"', () => {
+        // Common pattern in design systems (Material UI, Chakra) — semantic
+        // tag is div, accessibility role is button.
+        const button = new FakeElement('div', {
+            attrs:       { role: 'button' },
+            textContent: 'Save',
+        });
+        const body = new FakeElement('body');
+        body.children = [button];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'interactive',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        // The body wrapper has no role, so it's the wrapper; the div-button
+        // is its first interactive descendant. With our filter expansion,
+        // it must appear in the tree.
+        const button_node = result.root?.children.find(c => c.tagName === 'div');
+        expect(button_node).toBeDefined();
+        expect(button_node?.role).toBe('button');
+    });
+
+    it('picks up a div with role="link" / "menuitem" / "tab" / "switch"', () => {
+        // Spot-check a few interactive roles from the expanded allow-list.
+        const roles = ['link', 'menuitem', 'tab', 'switch', 'checkbox', 'radio'];
+        for(const role of roles) {
+            const el = new FakeElement('div', {
+                attrs:       { role },
+                textContent: `r-${role}`,
+            });
+            const body = new FakeElement('body');
+            body.children = [el];
+
+            const doc = makeDoc(body);
+            restore?.();
+            restore = installDocument(doc);
+
+            const result = readPageInjected({
+                depth:      5,
+                filter:     'interactive',
+                maxChars:   10_000,
+                rootRefKey: undefined,
+            });
+            const refs = collectRefIds(result.root);
+            // We expect the body wrapper plus the div (2 refs at minimum).
+            // Most importantly: the div role must appear in the tree.
+            const found = result.root?.children.find(c => c.role === role);
+            expect(found, `role ${role} should be picked up by interactive filter`).toBeDefined();
+            expect(refs.length).toBeGreaterThanOrEqual(2);
+        }
+    });
+
+    it('picks up a div with imperative el.onclick handler (no HTML attribute)', () => {
+        // React / Vue pattern: handler attached via property, not via
+        // inline HTML attribute. The pre-fix filter only checked the
+        // attribute (`hasAttribute('onclick')`); this catches the property
+        // form too.
+        const tile = new FakeElement('div', { textContent: 'Tile' });
+        // No `onclick` attribute…
+        expect(tile.hasAttribute('onclick')).toBe(false);
+        // …but el.onclick is set imperatively. We deliberately use the
+        // property form (not addEventListener) because the injected filter
+        // checks `el.onclick !== null` as the React/Vue handler pattern.
+        // eslint-disable-next-line unicorn/prefer-add-event-listener -- intentional: testing imperative `el.onclick = fn` detection in M-04
+        tile.onclick = () => { /* no-op */ };
+
+        const body = new FakeElement('body');
+        body.children = [tile];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'interactive',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const tileNode = result.root?.children.find(c => c.tagName === 'div');
+        expect(tileNode).toBeDefined();
+    });
+
+    it('does NOT pick up a plain div (no role, no handler) under filter:"interactive"', () => {
+        // Negative control: a totally inert div should NOT appear in
+        // the interactive tree.
+        const inert = new FakeElement('div', { textContent: 'just text' });
+        const body = new FakeElement('body');
+        body.children = [inert];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'interactive',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        // No interactive descendants → the entire branch (including body
+        // wrapper) drops out, leaving root null.
+        expect(result.root).toBeNull();
+    });
+
+    it('keeps bare <a> without href as interactive (regression guard)', () => {
+        // `<a>` without href is still interactive — JS-driven anchor links
+        // (Bluesky, Vercel, etc.) attach click handlers to bare anchors.
+        const anchor = new FakeElement('a', { textContent: 'Click' });
+        const body = new FakeElement('body');
+        body.children = [anchor];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'interactive',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const anchorNode = result.root?.children.find(c => c.tagName === 'a');
+        expect(anchorNode).toBeDefined();
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M-04: shadow DOM descent
+//
+// Open shadow roots (Lit / Stencil / FAST / web components frameworks) host
+// their internal tree on `el.shadowRoot.children`. The walker must descend
+// into those children so refs into shadow trees are allocated and resolvable
+// via the ISOLATED-world WeakMap registry (which keys by element identity).
+//
+// Closed shadow roots (where `shadowRoot` is null) are inaccessible by
+// design — we don't fight that; we just respect it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — shadow DOM descent (M-04)', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('descends into open shadowRoot.children', () => {
+        // Host element with a button inside its shadow root.
+        const shadowButton = new FakeElement('button', { textContent: 'in-shadow' });
+        const host = new FakeElement('my-widget');
+        host.shadowRoot = { children: [shadowButton] };
+
+        const body = new FakeElement('body');
+        body.children = [host];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        // The host's children should include the shadow-tree button.
+        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
+        expect(hostNode).toBeDefined();
+        const shadowChild = hostNode?.children.find(c => c.tagName === 'button');
+        expect(shadowChild).toBeDefined();
+        expect(shadowChild?.name).toBe('in-shadow');
+    });
+
+    it('picks up interactive elements inside open shadow trees under filter:"interactive"', () => {
+        const shadowButton = new FakeElement('button', { textContent: 'shadow-click' });
+        const host = new FakeElement('my-widget');
+        host.shadowRoot = { children: [shadowButton] };
+
+        const body = new FakeElement('body');
+        body.children = [host];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'interactive',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        // The host wrapper is non-interactive but contains an interactive
+        // descendant, so it's surfaced as a wrapper with the shadow button
+        // as its child.
+        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
+        expect(hostNode).toBeDefined();
+        const button = hostNode?.children.find(c => c.tagName === 'button');
+        expect(button).toBeDefined();
+    });
+
+    it('allocates a ref for the shadow-tree element so cross-world bridge can resolve it', () => {
+        // The ref namespace must be uniform — refs minted for shadow-tree
+        // elements must look identical to refs for light-DOM elements
+        // (`inj_<N>`). The Cluster 1 cross-world bridge resolves these via
+        // element identity in the WeakMap, which doesn't care about
+        // light-vs-shadow.
+        const shadowEl = new FakeElement('button', { textContent: 'x' });
+        const host = new FakeElement('my-widget');
+        host.shadowRoot = { children: [shadowEl] };
+
+        const body = new FakeElement('body');
+        body.children = [host];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
+        const button = hostNode?.children.find(c => c.tagName === 'button');
+        expect(button?.refId).toMatch(/^inj_\d+$/);
+    });
+
+    it('does NOT descend when shadowRoot is null (closed shadow tree)', () => {
+        // No shadowRoot → walk only the light-DOM children. (Closed shadow
+        // trees appear this way in our test fakes.)
+        const host = new FakeElement('my-widget');
+        host.shadowRoot = null;
+        // Light-DOM child only.
+        host.children = [new FakeElement('span', { textContent: 'light' })];
+
+        const body = new FakeElement('body');
+        body.children = [host];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
+        expect(hostNode?.children.find(c => c.tagName === 'span')).toBeDefined();
+        // No buttons / shadow elements should appear.
+        expect(hostNode?.children.find(c => c.tagName === 'button')).toBeUndefined();
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M-03: hard cap pre-estimation
+//
+// The pre-fix walker checked `charsRef.value > maxChars` AFTER pushing each
+// node — by the time it noticed the overage we'd already serialized far past
+// the budget (E2E findings showed read_page returning 70k chars for a 30k
+// budget). The fix adds a pre-serialization projection: before walking each
+// element, estimate its subtree size and bail if it would exceed the budget.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — M-03 hard cap', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('marks truncated and stops walking when maxChars projection is exceeded', () => {
+        // Make a wide body with many siblings so the projection check fires.
+        const body = new FakeElement('body');
+        for(let i = 0; i < 200; i += 1) {
+            body.children.push(new FakeElement('div', { textContent: `child-${i.toString()}` }));
+        }
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   500,  // small enough to trigger truncation
+            rootRefKey: undefined,
+        });
+        expect(result.truncated).toBe(true);
+        // Even with 200 children the chars estimate must stay close to the budget.
+        // Allow some slop for the per-node overhead but it should not be 10x over.
+        expect(result.chars).toBeLessThan(2000);
+    });
+
+    it('does not mark truncated when the tree fits comfortably under maxChars', () => {
+        const body = new FakeElement('body');
+        body.children = [new FakeElement('span', { textContent: 'hi' })];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   50_000,
+            rootRefKey: undefined,
+        });
+        expect(result.truncated).toBe(false);
     });
 });

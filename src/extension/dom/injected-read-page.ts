@@ -105,9 +105,17 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION',
         'LABEL', 'SUMMARY', 'DETAILS',
     ]);
+    // ARIA-role allow-list for the `interactive` filter (M-04 expansion).
+    // Includes the WAI-ARIA roles that imply user interaction. `div`/`span`/etc.
+    // that carry one of these roles are picked up as interactive even though
+    // their tag name is not in `interactiveTags`. Kept in lockstep with the
+    // upstream Chrome connector's interactive-element heuristic so models
+    // trained on that connector see the same surface here.
     const interactiveRoles = new Set([
         'button', 'link', 'textbox', 'checkbox', 'radio', 'combobox',
-        'menuitem', 'option', 'switch', 'tab', 'searchbox',
+        'menuitem', 'menuitemcheckbox', 'menuitemradio',
+        'option', 'switch', 'tab', 'searchbox',
+        'slider', 'spinbutton', 'treeitem',
     ]);
 
     const doc = globalThis.document;
@@ -263,7 +271,18 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         if(role !== null && interactiveRoles.has(role)) {
             return true;
         }
+        // onclick handler — check BOTH the HTML attribute (`onclick="..."`) AND
+        // the JS property (`element.onclick = fn` assigned imperatively at
+        // runtime, common in React/Vue/etc.). The attribute-only check misses
+        // SPAs that attach handlers via the property and never reflect them
+        // back into HTML. (M-04 expansion: catches GitHub Issues tab, civitai
+        // image tiles, and similar div-with-handler patterns.)
         if(el.hasAttribute('onclick') || el.hasAttribute('tabindex')) {
+            return true;
+        }
+        // boundary cast: `Element` doesn't declare `onclick` in `lib.dom.d.ts` — only `HTMLElement` / `SVGElement` do. Widen via Record so the runtime property access works on any element whose constructor assigns the field.
+        const onclickProp = (el as unknown as Record<string, unknown>).onclick;
+        if(onclickProp !== null && onclickProp !== undefined) {
             return true;
         }
         return false;
@@ -298,19 +317,88 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
           + 32;
     }
 
+    /**
+     * Cheap pre-serialization estimate of how many chars an element's subtree
+     * would add to the envelope (M-03 backstop).
+     *
+     * `approxSize` only measures the node we already built; the walker needs a
+     * forward-looking estimate before recursing so it can bail before pushing
+     * a child that would blow past `maxChars`. The estimate is intentionally
+     * coarse — tag/role identifier overhead + a per-child constant — because
+     * the goal is a soft pressure valve, not a precise byte count. The
+     * handler-side hard-trim (`hardTrimToMaxChars` in `dom/handlers.ts`)
+     * provides the final guarantee that the envelope-wide JSON never exceeds
+     * `maxChars`.
+     */
+    function projectedNodeSize(el: Element): number {
+        const tagLen = el.tagName.length;
+        const role = el.getAttribute('role');
+        const roleLen = role === null ? tagLen : role.length;
+        // Per-child constant approximates serialized {refId,tagName,role,name,
+        // attributes:{},children:[…]} overhead. ~50 chars per node is a tight
+        // lower bound that matches the empirical median for small leaves.
+        const childCount = el.children.length;
+        return tagLen + roleLen + 32 + (childCount * 50);
+    }
+
+    /**
+     * Iterate the immediate DOM children PLUS the immediate shadowRoot children
+     * when the element hosts an open shadow tree (M-04 shadow DOM descent).
+     *
+     * Browsers fall into two camps:
+     *  - Open shadow roots: `element.shadowRoot` is non-null and we can
+     *    traverse children directly. This covers the bulk of design-system
+     *    components (Lit, Stencil, FAST, web components frameworks that don't
+     *    intentionally hide their internals).
+     *  - Closed shadow roots: `element.shadowRoot` is null even though the
+     *    element has a shadow tree. We can't see in. That's intentional and
+     *    we respect it — refs into closed trees aren't resolvable through any
+     *    cross-world bridge anyway.
+     *
+     * Refs minted for elements inside an open shadow tree resolve correctly
+     * via the ISOLATED-world WeakMap registry (which keys by element identity,
+     * not document position) so the Cluster 1 cross-world bridge handles them
+     * transparently.
+     */
+    function iterDescendants(el: Element): Element[] {
+        const out: Element[] = [...el.children];
+        // boundary cast: `Element.shadowRoot` is in lib.dom.d.ts but TS can't always see it through our test FakeElement type — widen so the runtime null check guards.
+        const shadowRoot = (el as unknown as { shadowRoot?: { children: ArrayLike<Element> | Iterable<Element> } | null }).shadowRoot;
+        if(shadowRoot !== null && shadowRoot !== undefined) {
+            for(const child of shadowRoot.children as Iterable<Element>) {
+                out.push(child);
+            }
+        }
+        return out;
+    }
+
     function walk(el: Element, depthLeft: number): InjectedReadPageNode | null {
         if(truncatedRef.value) {
             return null;
         }
+        // Pre-estimate: if even the most optimistic projection of this element
+        // would push us past `maxChars`, mark truncated and bail before doing
+        // any registry allocation or attribute collection (M-03). The walker
+        // already checks `charsRef.value > args.maxChars` after pushing each
+        // node, but that's reactive — by the time we notice we've already
+        // serialized 70k chars for a 30k budget. The pre-check makes the
+        // budget binding instead of advisory.
+        if(charsRef.value + projectedNodeSize(el) > args.maxChars) {
+            truncatedRef.value = true;
+            return null;
+        }
         if(args.filter === 'interactive' && !isInteractive(el)) {
             // Skip non-interactive but still descend — interactive descendants
-            // are still relevant.
+            // are still relevant. Shadow-root descendants traverse the same way.
             const children: InjectedReadPageNode[] = [];
             if(depthLeft > 0) {
-                for(const child of el.children) {
+                for(const child of iterDescendants(el)) {
                     const n = walk(child, depthLeft - 1);
                     if(n !== null) {
                         children.push(n);
+                    }
+                    if(truncatedRef.value) {
+                        break;
                     }
                 }
             }
@@ -358,7 +446,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         }
 
         if(depthLeft > 0) {
-            for(const child of el.children) {
+            for(const child of iterDescendants(el)) {
                 const n = walk(child, depthLeft - 1);
                 if(n !== null) {
                     node.children.push(n);

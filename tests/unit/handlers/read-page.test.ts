@@ -505,3 +505,118 @@ describe('read_page', () => {
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// M-03: handler-side hard-trim backstop
+//
+// The 2026-05-20 E2E test pass found `read_page max_chars:30000` returning 70k
+// chars envelope-wide. The page-world walker's pre-serialization estimate is
+// coarse — collected attributes, long names, and per-child overhead can push
+// the final serialized envelope past the budget even when the walker reported
+// no truncation. The handler-side hard-trim re-measures the actual
+// `JSON.stringify` size and chops trailing-deep sub-trees until it fits.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('read_page — M-03 handler-side hard-trim', () => {
+    function makeOversizedTree(): unknown {
+        // Build a tree whose serialized form is well over 30 000 chars even
+        // though the walker would have reported `chars: 200`. Simulates the
+        // E2E regression: the walker's coarse pre-estimate massively
+        // undercounted real-world envelopes.
+        const children: unknown[] = [];
+        // Fat children: long names, many attributes.
+        const fatAttrs: Record<string, string> = {
+            id:           'a-very-very-very-long-id-that-takes-up-many-bytes',
+            'aria-label': 'a verbose accessibility label '.repeat(20),
+            href:         'https://example.com/some/very/long/url/path?with=many&query=params',
+            title:        'tooltip text that is also quite long indeed',
+        };
+        for(let i = 0; i < 200; i += 1) {
+            children.push({
+                refId:      `inj_${(i + 1).toString()}`,
+                tagName:    'button',
+                role:       'button',
+                name:       `Click me number ${i.toString()} with a verbose description`,
+                selector:   `inj_${(i + 1).toString()}`,
+                attributes: fatAttrs,
+                children:   [],
+            });
+        }
+        return [{
+            result: {
+                root: {
+                    refId:      'inj_0',
+                    tagName:    'body',
+                    role:       'body',
+                    name:       'body-name',
+                    selector:   'inj_0',
+                    attributes: {},
+                    children,
+                },
+                // The walker UNDER-reported chars — that's the regression
+                // surface this backstop guards against.
+                truncated: false,
+                chars:     200,
+                url:       'https://example.com/',
+                title:     'Example',
+            },
+        }];
+    }
+
+    it('hard-trims the envelope when serialized size exceeds max_chars', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => makeOversizedTree(),
+        });
+        const handler = buildReadPageHandler({ browser, refMap });
+        const result = await handler({ tabId: 1, max_chars: 5000 }, TEST_CTX);
+        // The serialized envelope (specifically: the root subtree) must be
+        // ≤ max_chars after trimming.
+        const serialized = JSON.stringify(result.root);
+        expect(serialized.length).toBeLessThanOrEqual(5000);
+        // And we must report the truncation.
+        expect(result.truncated).toBe(true);
+    });
+
+    it('hard-trims when caller asked for 30 000 chars (the E2E regression case)', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => makeOversizedTree(),
+        });
+        const handler = buildReadPageHandler({ browser, refMap });
+        const result = await handler({ tabId: 1, max_chars: 30_000 }, TEST_CTX);
+        const serialized = JSON.stringify(result.root);
+        // 30 000-char budget MUST be honored envelope-wide. The pre-fix bug
+        // surfaced ~70 000 chars here.
+        expect(serialized.length).toBeLessThanOrEqual(30_000);
+        expect(result.truncated).toBe(true);
+    });
+
+    it('passes through when the tree comfortably fits under max_chars', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{
+                result: {
+                    root: {
+                        refId:      'inj_0',
+                        tagName:    'body',
+                        role:       'body',
+                        name:       'small',
+                        selector:   'inj_0',
+                        attributes: {},
+                        children:   [],
+                    },
+                    truncated: false,
+                    chars:     50,
+                    url:       'https://x.com',
+                    title:     'X',
+                },
+            }],
+        });
+        const handler = buildReadPageHandler({ browser, refMap });
+        const result = await handler({ tabId: 1, max_chars: 10_000 }, TEST_CTX);
+        // Small tree → no trim, no truncation flag.
+        expect(result.truncated).toBe(false);
+        expect(result.root).not.toBeNull();
+    });
+});
