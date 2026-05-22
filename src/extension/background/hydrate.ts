@@ -264,7 +264,7 @@ function parseBufferSnapshot(raw: unknown): ParsedBufferSnapshot | undefined {
  * Minimal slice of the tabs.query API used for startup sweepClosedTabs.
  * Injected via the `host` parameter so callers (tests) can stub it.
  */
-export interface TabsQueryLike {
+interface TabsQueryLike {
     query(queryInfo: Record<string, unknown>): Promise<{ id?: number }[]>
 }
 

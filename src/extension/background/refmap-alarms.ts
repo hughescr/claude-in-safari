@@ -44,11 +44,11 @@ export interface RefMapAlarmsLike {
 /**
  * Minimal flusher surface consumed by this module.
  */
-export interface RefMapFlusherLike {
+interface RefMapFlusherLike {
     schedule(): void
 }
 
-export interface InstallRefMapAlarmsOptions {
+interface InstallRefMapAlarmsOptions {
     alarms:         RefMapAlarmsLike
     refMap:         ExtendedRefMap
     refMapFlusher?: RefMapFlusherLike

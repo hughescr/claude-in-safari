@@ -48,12 +48,12 @@
  * `refKey` is a registry key produced by `findInjected` /
  * `readPageInjected` (shape `inj_<N>`); it is never user-controlled input.
  */
-export interface ProbeRefArgs {
+interface ProbeRefArgs {
     refKey: string
 }
 
 /** Result of {@link probeRefInjected}. */
-export interface ProbeRefResult {
+interface ProbeRefResult {
     /**
      * `true` if the registry has a live `Element` for `refKey`, the element
      * is currently connected to the document (`isConnected`), AND the

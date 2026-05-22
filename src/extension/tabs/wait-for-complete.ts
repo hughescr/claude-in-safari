@@ -32,7 +32,7 @@ interface TabsOnRemovedLike {
 type TabsGetLike = (tabId: number) => Promise<{ status?: string }>;
 
 /** Injected browser API surface. Defaults to the global `chrome` object. */
-export interface WaitForCompleteBrowserApi {
+interface WaitForCompleteBrowserApi {
     tabs: {
         get:       TabsGetLike
         onUpdated: TabsOnUpdatedLike
@@ -63,7 +63,7 @@ export interface WaitForCompleteBrowserApi {
  * The string literal MUST stay in lockstep with `ErrorCode.InvalidUrl` in
  * `src/errors/codes.ts`.
  */
-export type WaitForCompleteResult
+type WaitForCompleteResult
     = | { ok: true }
       | { ok: false, reason: 'timeout' | 'tab_gone' }
       | { ok: false, code: 'invalid_url', reason: 'no_load_event' };

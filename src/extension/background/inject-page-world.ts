@@ -76,7 +76,7 @@
  * it inside the target world with extension authority — page CSP does not
  * apply.
  */
-export interface InjectScriptingApi {
+interface InjectScriptingApi {
     executeScript(details: {
         target: { tabId: number, allFrames?: boolean }
         func:   () => void
@@ -91,7 +91,7 @@ export interface InjectScriptingApi {
  * `'complete'` events for which the URL didn't change in that tick (back-
  * forward cache restore, same-URL refresh).
  */
-export interface InjectTabsApi {
+interface InjectTabsApi {
     onUpdated: {
         addListener(callback: (
             tabId:      number,

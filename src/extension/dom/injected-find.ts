@@ -36,7 +36,7 @@ export interface InjectedFindArgs {
     limit: number
 }
 
-export interface InjectedFindMatch {
+interface InjectedFindMatch {
     /**
      * Registry key produced by the page-world WeakMap registry (`inj_<N>`).
      * Used by the handler to store in the background ref-map; never a

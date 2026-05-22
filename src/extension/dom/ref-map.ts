@@ -47,13 +47,13 @@ export const MAX_REF_MAP_TABS = 64;
  * Hard cap on the number of distinct MCP scopes per tab. When this is
  * exceeded the oldest scope (insertion order) is FIFO-evicted.
  */
-export const MAX_REF_MAP_MCPS_PER_TAB = 16;
+const MAX_REF_MAP_MCPS_PER_TAB = 16;
 
 /**
  * TTL for ref entries. Refs older than this (in ms) are swept by
  * `sweepExpired`. Default: 1 hour.
  */
-export const REFMAP_TTL_MS = 3_600_000;
+const REFMAP_TTL_MS = 3_600_000;
 
 /**
  * State for a single (tabId, mcpUuid) scope.
@@ -109,7 +109,7 @@ type SnapshotScopeMap = Record<string /* mcpUuid */, { entries: [string, ScopedR
  * An array has no such reordering — `JSON.stringify` / `JSON.parse` preserve
  * element order exactly.
  */
-export interface RefMapSnapshot {
+interface RefMapSnapshot {
     byTab:   [number, SnapshotScopeMap][]
     savedAt: number
 }

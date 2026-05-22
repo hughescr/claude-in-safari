@@ -16,7 +16,7 @@
 export type { ComputerBrowserApi } from './computer';
 export { buildComputerHandler } from './computer';
 
-export type { CaptureBrowserApi } from './screenshot';
+;
 export { captureTabScreenshot } from './screenshot';
 
 export type { GifTimerApi } from './gif-creator';

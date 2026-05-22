@@ -13,7 +13,7 @@ export {
     installBridgeAlarms,
     makeRecoverAlarmTrigger
 } from './alarms';
-export type { AlarmsLike, BridgeLike, InstallBridgeAlarmsOptions } from './alarms';
+export type { AlarmsLike, BridgeLike,  } from './alarms';
 
 export { NativePort } from './native-port';
 export type {

@@ -73,7 +73,7 @@ export interface DrainOptions {
 /**
  * Options accepted by the {@link BufferStore} constructor.
  */
-export interface BufferStoreOptions extends BufferCapacities {
+interface BufferStoreOptions extends BufferCapacities {
     /**
      * Optional callback invoked synchronously after any mutation
      * (push, drain-with-clear, dropTab). Used by the background page to

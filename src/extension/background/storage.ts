@@ -327,7 +327,7 @@ function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unk
 
 const DEFAULT_DEBOUNCE_MS = 1500;
 
-export interface DebouncedFlusherOptions {
+interface DebouncedFlusherOptions {
     /** Debounce window in milliseconds. Default: 1500. */
     debounceMs?: number
     /** Storage backend. If absent the flusher is a no-op (test environments). */

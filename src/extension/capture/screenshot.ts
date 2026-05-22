@@ -275,7 +275,7 @@ export async function captureTabScreenshot(
  * backoff doesn't introduce real wall-clock delay. Not used in production
  * (we always fall through to `defaultSleep`).
  */
-export interface CaptureOptions {
+interface CaptureOptions {
     sleep?: (ms: number) => Promise<void>
 }
 

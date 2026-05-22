@@ -94,7 +94,7 @@ import {
  * as of Phase 2 (wire protocol v=2): the field is now mandatory on every
  * `tool_request` envelope and validated by the Zod schema before dispatch.
  */
-export interface ToolHandlerContext {
+interface ToolHandlerContext {
     mcpUuid: string
 }
 
@@ -203,7 +203,7 @@ export type SendFn = (response: ToolResponse) => void;
  * The background entry-point passes `bridge.postMessage.bind(bridge)` here;
  * tests pass a spy.
  */
-export type SendHelloFn = (hello: Hello) => void;
+type SendHelloFn = (hello: Hello) => void;
 
 /**
  * Greeted-set interface. Tracks which `mcpUuid`s have already received a

@@ -64,7 +64,7 @@ export interface BridgeLike {
     sendHeartbeatTick?(): void
 }
 
-export interface InstallBridgeAlarmsOptions {
+interface InstallBridgeAlarmsOptions {
     alarms: AlarmsLike
     bridge: BridgeLike
 }
