@@ -1,0 +1,130 @@
+/* eslint-disable sonarjs/no-hardcoded-ip -- version strings like "1.2.3.4" are MV3 version numbers, not IP addresses */
+import { describe, expect, it } from 'bun:test';
+import { sanitizeGitDescribe } from '../../tools/build-manifest';
+
+describe('sanitizeGitDescribe', () => {
+    describe('clean tags (no commit distance)', () => {
+        it('returns the tag as-is for a simple clean tag', () => {
+            expect(sanitizeGitDescribe('2.1.0')).toBe('2.1.0');
+        });
+
+        it('strips a leading v from a clean tag', () => {
+            expect(sanitizeGitDescribe('v2.1.0')).toBe('2.1.0');
+        });
+
+        it('handles a single-component version', () => {
+            expect(sanitizeGitDescribe('3')).toBe('3');
+        });
+
+        it('handles a two-component version', () => {
+            expect(sanitizeGitDescribe('1.0')).toBe('1.0');
+        });
+
+        it('handles a four-component version', () => {
+            expect(sanitizeGitDescribe('1.2.3.4')).toBe('1.2.3.4');
+        });
+    });
+
+    describe('dirty suffix (no commit distance)', () => {
+        it('drops -dirty suffix from a clean tag', () => {
+            expect(sanitizeGitDescribe('2.1.0-dirty')).toBe('2.1.0');
+        });
+
+        it('drops -dirty from a v-prefixed clean tag', () => {
+            expect(sanitizeGitDescribe('v2.1.0-dirty')).toBe('2.1.0');
+        });
+    });
+
+    describe('commit distance (N commits past tag)', () => {
+        it('converts commits-since-tag to a 4th numeric component', () => {
+            expect(sanitizeGitDescribe('2.1.0-3-g8267cae')).toBe('2.1.0.3');
+        });
+
+        it('handles a v-prefixed tag with commit distance', () => {
+            expect(sanitizeGitDescribe('v2.1.0-3-g8267cae')).toBe('2.1.0.3');
+        });
+
+        it('uses the exact commit count as the 4th component', () => {
+            expect(sanitizeGitDescribe('1.0.0-100-gabcdef0')).toBe('1.0.0.100');
+        });
+
+        it('uses commit distance 1 as the 4th component', () => {
+            expect(sanitizeGitDescribe('0.0.1-1-g0000001')).toBe('0.0.1.1');
+        });
+    });
+
+    describe('dirty suffix with commit distance', () => {
+        it('drops -dirty from a tag with commit distance', () => {
+            expect(sanitizeGitDescribe('2.1.0-3-g8267cae-dirty')).toBe('2.1.0.3');
+        });
+
+        it('drops -dirty from a v-prefixed tag with commit distance', () => {
+            expect(sanitizeGitDescribe('v2.1.0-3-g8267cae-dirty')).toBe('2.1.0.3');
+        });
+    });
+
+    describe('pre-release suffix', () => {
+        it('reduces a pre-release tag to numeric components only', () => {
+            expect(sanitizeGitDescribe('2.1.0-rc1')).toBe('2.1.0');
+        });
+
+        it('reduces a v-prefixed pre-release tag to numeric components only', () => {
+            expect(sanitizeGitDescribe('v2.1.0-rc1')).toBe('2.1.0');
+        });
+
+        it('reduces a pre-release tag with dirty suffix', () => {
+            expect(sanitizeGitDescribe('2.1.0-rc1-dirty')).toBe('2.1.0');
+        });
+    });
+
+    describe('clamping', () => {
+        it('clamps commits-since-tag to 65535', () => {
+            expect(sanitizeGitDescribe('1.0.0-70000-gabcdef0')).toBe('1.0.0.65535');
+        });
+
+        it('passes through a component exactly at 65535', () => {
+            expect(sanitizeGitDescribe('65535.65535.65535')).toBe('65535.65535.65535');
+        });
+
+        it('returns undefined when a base component exceeds 65535', () => {
+            expect(sanitizeGitDescribe('65536.0.0')).toBeUndefined();
+        });
+
+        it('caps to 4 components even when tag already has 4 and there is commit distance', () => {
+            // With 4 base components there is no room for the 5th; distance is dropped.
+            expect(sanitizeGitDescribe('1.2.3.4-5-gabcdef0')).toBe('1.2.3.4');
+        });
+    });
+
+    describe('unparseable input → undefined', () => {
+        it('returns undefined for a non-numeric tag', () => {
+            expect(sanitizeGitDescribe('nightly-build')).toBeUndefined();
+        });
+
+        it('returns undefined for an empty string', () => {
+            expect(sanitizeGitDescribe('')).toBeUndefined();
+        });
+
+        it('returns undefined for a bare v with no numbers', () => {
+            expect(sanitizeGitDescribe('v')).toBeUndefined();
+        });
+
+        it('returns undefined for a tag whose first component exceeds 65535', () => {
+            expect(sanitizeGitDescribe('100000.0.0')).toBeUndefined();
+        });
+    });
+
+    describe('boundary values', () => {
+        it('accepts 0.0.0', () => {
+            expect(sanitizeGitDescribe('0.0.0')).toBe('0.0.0');
+        });
+
+        it('accepts 65535.65535.65535.65535', () => {
+            expect(sanitizeGitDescribe('65535.65535.65535.65535')).toBe('65535.65535.65535.65535');
+        });
+
+        it('returns undefined when second component exceeds 65535', () => {
+            expect(sanitizeGitDescribe('1.65536.0')).toBeUndefined();
+        });
+    });
+});
