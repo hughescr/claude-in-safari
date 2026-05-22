@@ -411,10 +411,52 @@ struct ClaudeSafariConnectorApp {
     }
 }
 
+// MARK: - Deep-link routing
+
+/// Maps a `claude-safari-connector://` URL to a target `Tab`.
+///
+/// Pure function — no side effects — so it can be tested without
+/// launching the app.
+///
+/// Recognised paths:
+///   - `claude-safari-connector://settings` → `.settings`
+///
+/// Returns `nil` for unknown hosts/paths or malformed URLs.
+internal func parseDeepLink(_ url: URL) -> Tab? {
+    guard url.scheme?.lowercased() == "claude-safari-connector" else { return nil }
+    // LaunchServices delivers custom-scheme URLs with the destination
+    // encoded as the host component: `claude-safari-connector://settings`
+    // → host = "settings", path = "".
+    switch url.host?.lowercased() {
+    case "settings": return .settings
+    default: return nil
+    }
+}
+
+/// Notification posted (on the main thread) when a deep-link URL is received.
+/// The object is the `Tab` value to navigate to (boxed as an `AnyObject` via
+/// `TabBox`).
+///
+/// `AppState` subscribes to this notification so the SwiftUI layer never needs
+/// to know about the URL handler.
+extension Notification.Name {
+    static let deepLinkTabRequested = Notification.Name("com.rungie.claude-in-safari.deepLinkTabRequested")
+}
+
+/// Lightweight box so `Tab` (a non-class enum) can travel as `object:` in an
+/// `NSNotification`.
+final class TabBox {
+    let tab: Tab
+    init(_ tab: Tab) { self.tab = tab }
+}
+
 /// Minimal app delegate: build a single window and host the placeholder
 /// SwiftUI view.
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
+    /// Deep-link URL that arrived before `applicationDidFinishLaunching`.
+    /// Applied once the window exists (cold-launch race).
+    private var pendingTab: Tab?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Install the standard macOS main menu so Cmd-Q, Cmd-H, Cmd-W,
@@ -448,6 +490,47 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.window = win
+
+        // Apply any tab requested via a deep-link URL that arrived before
+        // the window was ready (cold-launch race: `application(_:open:)`
+        // can fire before `applicationDidFinishLaunching`).
+        if let tab = pendingTab {
+            pendingTab = nil
+            navigateTo(tab: tab)
+        }
+    }
+
+    // MARK: - URL-scheme handling
+
+    /// Called by LaunchServices when a `claude-safari-connector://` URL is
+    /// opened — both for cold launches and for already-running instances
+    /// (the latter is the common case from the toolbar button).
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            if let tab = parseDeepLink(url) {
+                navigateTo(tab: tab)
+                return
+            }
+        }
+    }
+
+    /// Navigate to `tab`, raising the window. If the window hasn't been
+    /// created yet (cold-launch race), buffers the request for
+    /// `applicationDidFinishLaunching`. Otherwise, posts
+    /// `deepLinkTabRequested` which `AppState` observes, and raises the window.
+    private func navigateTo(tab: Tab) {
+        guard window != nil else {
+            // Window not ready yet — buffer and apply after finishing launch.
+            pendingTab = tab
+            return
+        }
+        // Post to the SwiftUI layer (AppState observes this).
+        NotificationCenter.default.post(
+            name: .deepLinkTabRequested,
+            object: TabBox(tab)
+        )
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     // MARK: - Main menu

@@ -99,13 +99,7 @@ export interface ManifestIcons {
 }
 
 export interface ManifestAction {
-    default_icon:   ManifestIcons
-    /**
-     * Popup HTML shown when the user clicks the toolbar button. Provides the
-     * user visible feedback that the extension is installed and active. The
-     * popup itself is intentionally inert — see `assets/popup.html`.
-     */
-    default_popup?: string
+    default_icon: ManifestIcons
 }
 
 export interface ManifestBackground {
@@ -214,13 +208,12 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         // rendering; the larger sizes future-proof against pinned-
         // tab / popup / high-DPI changes.
         //
-        // `default_popup` provides the user with visible feedback when
-        // clicking the toolbar icon. The popup itself is intentionally
-        // inert (see `assets/popup.html`); it exists purely so the toolbar
-        // button has somewhere to land.
+        // No `default_popup`: clicking the toolbar button fires
+        // `chrome.action.onClicked`, which `toolbar-action.ts` handles
+        // by opening `claude-safari-connector://settings` so LaunchServices
+        // activates the companion app. A popup would suppress `onClicked`.
         action: {
-            default_icon:  iconSet,
-            default_popup: 'popup.html',
+            default_icon: iconSet,
         },
         content_scripts: [
             {

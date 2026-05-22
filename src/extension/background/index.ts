@@ -39,15 +39,16 @@ import { type AlarmsLike, type BridgeStatus, installBridgeAlarms, makeRecoverAla
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
+import { installPageWorldShim } from './_generated/page-world-fn';
 import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type GreetedSet, type ProductionBrowserApi } from './dispatch';
 import { hydrateBackgroundState } from './hydrate';
-import { installPageWorldShim } from './_generated/page-world-fn';
 import { type InjectBrowserApi, wirePageWorldInjection } from './inject-page-world';
 import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
 import { installRefMapAlarms, type RefMapAlarmsLike } from './refmap-alarms';
 import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
+import { type ToolbarActionBrowserApi, wireToolbarAction } from './toolbar-action';
 
 // ─────────────────────────── storage.session type ────────────────────────────
 
@@ -456,6 +457,17 @@ if(browserApi !== undefined) {
         browser: browserApi as unknown as InjectBrowserApi,
         func:    installPageWorldShim,
     });
+}
+
+// ─────────────────────────── toolbar-action wiring ───────────────────────────
+// Registers the `action.onClicked` listener so clicking the Safari toolbar
+// button opens the companion app via `claude-safari-connector://settings`.
+// The listener must be registered synchronously (top-level, before any await)
+// so Safari can wake the non-persistent background page on click.
+// `action` is available on the same API surface as the rest of `browserApi`.
+if(browserApi !== undefined) {
+    // boundary cast: ProductionBrowserApi → narrower ToolbarActionBrowserApi slice; underlying object is the real browser API.
+    wireToolbarAction(browserApi as unknown as ToolbarActionBrowserApi);
 }
 
 // ─────────────────────────── commit-now triggers ──────────────────────────────

@@ -12,10 +12,8 @@ struct ContentView: View {
     /// state survives tab switches.
     @StateObject private var state = AppState()
 
-    @State private var selectedTab: Tab = .status
-
     var body: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $state.selectedTab) {
             StatusView()
                 .tabItem { Label("Status", systemImage: "circle.dashed") }
                 .tag(Tab.status)
@@ -35,8 +33,6 @@ struct ContentView: View {
         .environmentObject(state)
         .frame(minWidth: 700, minHeight: 500)
     }
-
-    enum Tab: Hashable { case status, permissions, logs, settings }
 }
 
 #if DEBUG

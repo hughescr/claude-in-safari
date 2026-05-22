@@ -251,7 +251,6 @@ targets:
           - $(SRCROOT)/Extension/Resources/content.js
           - $(SRCROOT)/Extension/Resources/page-world.js
           - $(SRCROOT)/Extension/Resources/manifest.json
-          - $(SRCROOT)/Extension/Resources/popup.html
           - $(SRCROOT)/Extension/Resources/icons/icon-16.png
           - $(SRCROOT)/Extension/Resources/icons/icon-32.png
           - $(SRCROOT)/Extension/Resources/icons/icon-48.png

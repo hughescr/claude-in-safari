@@ -1,5 +1,6 @@
 /* eslint-disable sonarjs/no-hardcoded-ip -- version strings like "1.2.3.4" are MV3 version numbers, not IP addresses */
 import { describe, expect, it } from 'bun:test';
+import { buildManifest } from '../../src/extension/manifest';
 import { sanitizeGitDescribe } from '../../tools/build-manifest';
 
 describe('sanitizeGitDescribe', () => {
@@ -125,6 +126,31 @@ describe('sanitizeGitDescribe', () => {
 
         it('returns undefined when second component exceeds 65535', () => {
             expect(sanitizeGitDescribe('1.65536.0')).toBeUndefined();
+        });
+    });
+});
+
+// ─────────────────────────── buildManifest ───────────────────────────────────
+
+describe('buildManifest', () => {
+    describe('action field', () => {
+        it('has no default_popup — clicking the button triggers action.onClicked', () => {
+            const manifest = buildManifest();
+            // Cast through unknown to inspect the raw shape; the TypeScript
+            // type already forbids `default_popup` after the interface update,
+            // but we also want a runtime assertion in case of future drift.
+            const action = manifest.action as unknown as Record<string, unknown>;
+            expect(action.default_popup).toBeUndefined();
+        });
+
+        it('retains default_icon so the toolbar renders the correct artwork', () => {
+            const manifest = buildManifest();
+            expect(manifest.action.default_icon).toEqual({
+                '16':  'icons/icon-16.png',
+                '32':  'icons/icon-32.png',
+                '48':  'icons/icon-48.png',
+                '128': 'icons/icon-128.png',
+            });
         });
     });
 });

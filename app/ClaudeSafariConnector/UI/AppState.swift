@@ -3,6 +3,13 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// The tabs available in the main window. Defined here so `AppState` can own
+/// the selected-tab state, making it driveable from outside the SwiftUI view
+/// hierarchy (e.g. from a deep-link URL handler in `AppDelegate`).
+enum Tab: Hashable {
+    case status, permissions, logs, settings
+}
+
 /// Cross-tab observable state for the SwiftUI UI.
 ///
 /// We keep this purposefully small in v1: the .app's process is sandboxed and
@@ -22,6 +29,10 @@ import SwiftUI
 final class AppState: ObservableObject {
 
     // MARK: Published state (what the views observe)
+
+    /// The currently-selected tab. Writable from outside the view hierarchy so
+    /// the deep-link URL handler in `AppDelegate` can drive navigation.
+    @Published var selectedTab: Tab = .status
 
     @Published var safariRunning: Bool = false
     @Published var appGroupAvailable: Bool = false
@@ -69,15 +80,20 @@ final class AppState: ObservableObject {
     // MARK: Lifecycle
 
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var deepLinkObserver: NSObjectProtocol?
 
     init() {
         refreshAll()
         observeSafariLifecycle()
+        observeDeepLinks()
     }
 
     deinit {
         for token in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        if let token = deepLinkObserver {
+            NotificationCenter.default.removeObserver(token)
         }
     }
 
@@ -183,6 +199,21 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.safariRunning = false }
         }
         workspaceObservers = [launchToken, terminateToken]
+    }
+
+    // MARK: Deep-link observer
+
+    /// Subscribe to `deepLinkTabRequested` notifications posted by
+    /// `AppDelegate` when a `claude-safari-connector://` URL is opened.
+    private func observeDeepLinks() {
+        deepLinkObserver = NotificationCenter.default.addObserver(
+            forName: .deepLinkTabRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let box = note.object as? TabBox else { return }
+            Task { @MainActor in self?.selectedTab = box.tab }
+        }
     }
 
     // MARK: Actions wired to views
