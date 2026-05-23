@@ -16,8 +16,9 @@ import os.log
 /// These tests are in `ExtensionTests/` because they need `@testable import Extension`
 /// to call `SafariWebExtensionHandler.broadcastLifecycleEnvelope`. Like the other
 /// files in this directory, they are NOT wired into the `ConnectorTests` bundle
-/// (see `project.yml`: `ExtensionTests/**` is excluded). They are included here
-/// for completeness and future wiring.
+/// (see `project.yml`: `ExtensionTests/**` is excluded). See the top-of-file
+/// comment in `SafariWebExtensionHandlerTests.swift` for the full rationale and
+/// instructions for enabling these suites.
 final class BroadcastLifecycleEnvelopeTests: XCTestCase {
 
     // MARK: - Helpers

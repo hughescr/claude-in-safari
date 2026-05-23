@@ -1,3 +1,36 @@
+// MARK: - Why this suite is not wired into ConnectorTests
+//
+// All three files in ExtensionTests/ use `@testable import Extension`.
+// Linking a test bundle against an `Extension` target that has
+// `PRODUCT_TYPE = bundle.app-extension` requires XCTest's BUNDLE_LOADER /
+// TEST_HOST mechanism to point at the .appex's executable — but that
+// conflicts with the App Group container and sandbox entitlements the
+// .appex relies on at runtime. In practice the test binary either fails
+// codesign or loses access to the shared App Group, making the tests
+// unreliable even if they build.
+//
+// The wired suites (BridgeTests/, SwiftIPCTests/, UITests/) already cover
+// the shared MailboxFraming round-trip and the bridge / first-launch paths.
+// The gap here is the .appex-side adapter only (SafariWebExtensionHandler,
+// MailboxClient, and the lifecycle-broadcast helper).
+//
+// To wire this suite later, add a second xctest target to project.yml
+// following the ConnectorTests shape, but with:
+//
+//   dependencies:
+//     - target: Extension
+//   settings:
+//     base:
+//       BUNDLE_LOADER: "$(TEST_HOST)"
+//       TEST_HOST: "$(BUILT_PRODUCTS_DIR)/.../Extension.appex/Contents/MacOS/Extension"
+//       MACH_O_TYPE: mh_dylib   # required for BUNDLE_LOADER to work on .appex
+//
+// Then add the new target to the scheme's test.targets list and re-run
+// `xcodegen generate`. This is meaningful refactoring; an alternative that
+// avoids the TEST_HOST complexity is to lift the unit-testable surface
+// (MailboxClient, decodeEnvelope/encodeToolResponseAsAny) into a plain
+// framework that both Extension and the test target can link against.
+
 import XCTest
 @testable import Extension
 @testable import ClaudeSafariConnector
@@ -7,9 +40,8 @@ import XCTest
 /// without spinning up a real `NSExtensionContext` (which the test
 /// runner can't fabricate cleanly outside an actual extension host).
 ///
-/// Like `MailboxClientTests`, these are NOT yet wired into a target.
-/// They live next to the other deferred test files until P13 stands
-/// up the test bundle wire-up.
+/// This suite is not wired into `ConnectorTests` — see the comment at
+/// the top of this file for why and how to enable it.
 final class SafariWebExtensionHandlerTests: XCTestCase {
 
     // MARK: - decodeEnvelope

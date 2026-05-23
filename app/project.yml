@@ -279,8 +279,8 @@ targets:
     # target requires test-host plumbing (BUNDLE_LOADER /
     # TEST_HOST against a mach-o-bundle that the loader can resolve)
     # that doesn't fit the App Group / sandbox model cleanly. Wiring
-    # the .appex tests is tracked as a follow-up — see
-    # `app/Tests/ExtensionTests/README.md`.
+    # the .appex tests is a follow-up; see the top-of-file comment in
+    # `Tests/ExtensionTests/SafariWebExtensionHandlerTests.swift`.
     sources:
       - path: Tests
         excludes:

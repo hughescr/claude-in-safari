@@ -12,10 +12,9 @@ import Darwin
 /// Accessibility / Apple Events grant. They can run on any CI host
 /// that has a writable temp directory.
 ///
-/// The test target is currently *not* wired into `project.yml` for the
-/// same reason `BridgeTests/` aren't: enabling an `xctest` bundle
-/// here changes the dependency graph in ways that touch P9/P11
-/// turf. P13 is the natural home for the wire-up.
+/// Not wired into `ConnectorTests` — see the top-of-file comment in
+/// `SafariWebExtensionHandlerTests.swift` for the full rationale and
+/// instructions for enabling this suite.
 final class MailboxClientTests: XCTestCase {
 
     // MARK: - Tiny in-test server
@@ -357,8 +356,8 @@ final class MailboxClientTests: XCTestCase {
     /// NB: this test bundle is currently NOT wired into the XCTest
     /// target (`project.yml` excludes `ExtensionTests/**`). The test is
     /// written against the live API and will run as soon as the
-    /// .appex test-host plumbing lands. See
-    /// `app/Tests/ExtensionTests/README.md`.
+    /// .appex test-host plumbing lands. See the top-of-file comment in
+    /// `SafariWebExtensionHandlerTests.swift` for the wiring rationale.
     func testConnectRefusesNonSocketFileAtPath() throws {
         // Plant a regular file at the path the client would connect to.
         let url = FileManager.default.temporaryDirectory

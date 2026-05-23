@@ -106,15 +106,16 @@ public entry-point per module; deeper paths are private.
 3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
    CLI Swift script that decodes/re-encodes the same fixtures via the
    Swift `Envelope` Codable. This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test` — see `app/Tests/README.md`
-   for the current suite list and count) — sources live under
-   `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`, wired into the
-   `ConnectorTests` xctest target via `project.yml` and the
+4. **Swift unit tests** (`xcodebuild test`, ~271 tests across 17 suites) —
+   sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
+   wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
    `app/Tests/ExtensionTests/` suite remains deferred — unit-testing a
    `bundle.app-extension` target requires test-host plumbing that conflicts
    with the App Group / sandbox model. See [`app/README.md`](app/README.md)
-   and `app/Tests/README.md` for the per-suite breakdown.
+   for the per-suite breakdown, and the top-of-file comment in
+   `app/Tests/ExtensionTests/SafariWebExtensionHandlerTests.swift` for the
+   deferred-suite rationale and wiring instructions.
 
 `bun run test:full` runs everything on the TS side; the Swift XCTest
 suites run separately via `cd app && xcodebuild test …`.

@@ -380,7 +380,9 @@ are wired into the `ConnectorTests` xctest bundle in `project.yml` and
 run as part of the scheme's `test` action (see "Testing" below).
 `ExtensionTests/` is deferred because unit-testing a
 `bundle.app-extension` target requires meaningful test-host
-refactoring; see `app/Tests/ExtensionTests/README.md`.
+refactoring; see the top-of-file comment in
+`app/Tests/ExtensionTests/SafariWebExtensionHandlerTests.swift`
+for the rationale and wiring instructions.
 
 ## Generated Xcode project
 
@@ -429,14 +431,15 @@ Two layers of Swift-side gates:
    pick the host Mac, which is what the CI invocation expects.
 
    For the current test count and suite listing, run the command above
-   and look for the `Executed N tests` summary line, or see
-   `app/Tests/README.md` for the suite breakdown.
+   and look for the `Executed N tests` summary line, or run
+   `git ls-files 'app/Tests/**/*.swift' | grep -v ExtensionTests`
+   for the authoritative file list.
 
    The .appex-side `ExtensionTests/` suite is **deferred** — unit-
    testing a `bundle.app-extension` target requires test-host plumbing
-   that conflicts with the App Group / sandbox model. See
-   `app/Tests/ExtensionTests/README.md` for the rationale and the
-   pattern for wiring it later.
+   that conflicts with the App Group / sandbox model. See the top-of-file
+   comment in `app/Tests/ExtensionTests/SafariWebExtensionHandlerTests.swift`
+   for the rationale and the pattern for wiring it later.
 
 ## Native bridges
 
