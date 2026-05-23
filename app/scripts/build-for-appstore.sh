@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # build-for-appstore.sh — Mac App Store build: sign with Apple Distribution,
-# embed an App Store provisioning profile, and export a `.pkg` ready for
-# upload to App Store Connect.
+# embed an App Store provisioning profile (auto-fetched by Xcode), and export
+# a `.pkg` ready for upload to App Store Connect.
 #
 # Unlike `build-and-install.sh` (which produces a Developer ID notarized
 # `.app` for direct download), this script targets the Mac App Store
 # pipeline:
 #   - Signing identity:    "Apple Distribution: Craig Hughes (GVYZ6YPF25)"
-#   - Provisioning style:  App Store provisioning profile (manual or
-#                          automatic; auto requires App Store Connect API key)
+#   - Provisioning style:  Automatic (xcodebuild + App Store Connect API key
+#                          auto-creates / fetches / installs profiles for
+#                          both bundle IDs)
 #   - Export method:       app-store-connect (Xcode 15+) / app-store (older)
 #   - Output:              ${BUILD_DIR}/Export/ClaudeSafariConnector.pkg
 #
@@ -22,25 +23,48 @@
 # Prerequisites (one-time, must be set up by the maintainer):
 #   1. "Apple Distribution: Craig Hughes (GVYZ6YPF25)" cert in the login
 #      keychain (downloaded from developer.apple.com or created via Xcode).
-#   2. App Store provisioning profile(s) created at developer.apple.com:
-#        - One for the host app  (com.rungie.claude-in-safari)
-#        - One for the .appex    (com.rungie.claude-in-safari.Extension)
-#      Both profiles must authorize the App Group capability for
-#      group.com.rungie.claude-in-safari.
+#      Automatic signing handles the *profile*, not the cert — the cert
+#      must already be in the keychain.
+#   2. App Store Connect API key configured in Xcode → Settings → Accounts.
+#      With this in place, `xcodebuild -allowProvisioningUpdates` auto-creates,
+#      fetches, and installs App Store provisioning profiles for both the
+#      host .app and the embedded .appex on demand. No manual profile
+#      creation at developer.apple.com is required. See the "One-time API
+#      key setup" section below.
 #   3. App record created in App Store Connect for bundle ID
 #      com.rungie.claude-in-safari with SKU, primary locale, and pricing.
+#      Apple needs the app record to exist before profiles can be resolved.
 #   4. bun on PATH (https://bun.sh) and xcodegen (`brew install xcodegen`).
+#
+# One-time API key setup (Xcode + App Store Connect):
+#   a. Sign in to https://appstoreconnect.apple.com → Users and Access → Keys
+#      (the Integrations / Team Keys tab — requires Admin role on the team).
+#   b. Click "Generate API Key" (or the "+" button). Give it a name, choose
+#      access role "Developer" (or "App Manager" — both can fetch profiles),
+#      and click Generate. Download the resulting `.p8` file IMMEDIATELY —
+#      Apple only lets you download it once. Save it somewhere safe
+#      (e.g. ~/Library/MobileDevice/Keys/ or a password manager).
+#   c. On the same Keys page, note the Key ID (10-char string next to the
+#      key) and the Issuer ID (UUID shown at the top of the page).
+#   d. In Xcode → Settings → Accounts, click the "+" button at the bottom
+#      left → choose "App Store Connect" → paste the Key ID, paste the
+#      Issuer ID, and select the .p8 file you downloaded. Click Add.
+#   e. Once added, `xcodebuild -allowProvisioningUpdates` in this script
+#      can auto-create, fetch, and install profiles via Apple's API.
 #
 # Usage (from any directory):
 #   app/scripts/build-for-appstore.sh
 #
-# Environment overrides:
+# Environment overrides (optional — only needed if you want manual signing):
 #   MAS_PROFILE          App Store provisioning profile NAME for the host
-#                        app (default: "ClaudeSafariConnector-AppStore").
+#                        app. Only used if you flip CODE_SIGN_STYLE back to
+#                        Manual in the xcodebuild invocation below.
 #   MAS_PROFILE_EXT      App Store provisioning profile NAME for the .appex
-#                        (default: "ClaudeSafariConnectorExtension-AppStore").
-#   MAS_SIGNING_IDENTITY Signing identity (default:
+#                        (manual-signing only — see above).
+#   MAS_SIGNING_IDENTITY Signing identity override (default:
 #                        "Apple Distribution: Craig Hughes (GVYZ6YPF25)").
+#                        Automatic signing picks the cert on its own; this
+#                        variable is reserved for the manual-signing path.
 #
 # After this script succeeds, upload the resulting .pkg with:
 #
@@ -63,11 +87,14 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 # ---------------------------------------------------------------------------
-# Configuration (overridable via env).
+# Configuration.
+#
+# With automatic signing, the only knob we need is the team ID — xcodebuild
+# + the App Store Connect API key handle profile selection. The MAS_PROFILE*
+# and MAS_SIGNING_IDENTITY env vars from the manual-signing era are
+# documented in the header above as optional overrides for users who want
+# to switch CODE_SIGN_STYLE back to Manual, but are not consumed here.
 # ---------------------------------------------------------------------------
-MAS_PROFILE="${MAS_PROFILE:-ClaudeSafariConnector-AppStore}"
-MAS_PROFILE_EXT="${MAS_PROFILE_EXT:-ClaudeSafariConnectorExtension-AppStore}"
-MAS_SIGNING_IDENTITY="${MAS_SIGNING_IDENTITY:-Apple Distribution: Craig Hughes (GVYZ6YPF25)}"
 TEAM_ID="GVYZ6YPF25"
 HOST_BUNDLE_ID="com.rungie.claude-in-safari"
 EXT_BUNDLE_ID="com.rungie.claude-in-safari.Extension"
@@ -115,14 +142,20 @@ fi
 echo "Xcode major version: ${XCODE_MAJOR} → export method: ${EXPORT_METHOD}"
 
 # ---------------------------------------------------------------------------
-# 4. Archive + export with Apple Distribution.
+# 4. Archive + export with Apple Distribution via Xcode's automatic signing.
 #
 # We use the archive + exportArchive flow because distribution signing is
 # only wired up by Xcode in the archive context. `-allowProvisioningUpdates`
-# lets xcodebuild fetch / refresh provisioning profiles from Apple's API
-# when an App Store Connect API key is configured in Xcode → Settings →
-# Accounts. If no API key is configured, the named profiles below must
-# already be installed in ~/Library/MobileDevice/Provisioning Profiles/.
+# lets xcodebuild talk to Apple's API (via the App Store Connect API key
+# configured in Xcode → Settings → Accounts) to auto-create the App Group
+# identifier, App ID capability links, and App Store provisioning profiles
+# for both bundle IDs (${HOST_BUNDLE_ID} and ${EXT_BUNDLE_ID}) on demand.
+#
+# CODE_SIGN_STYLE=Automatic is explicit (it's the project default too) to
+# make the intent obvious. We deliberately do NOT pass
+# CODE_SIGN_IDENTITY / PROVISIONING_PROFILE_SPECIFIER — those would apply
+# globally to every target in the archive, which is wrong for a host + .appex
+# pair where each target needs its own profile.
 # ---------------------------------------------------------------------------
 BUILD_DIR="${TMPDIR%/}/claude-safari-build"
 ARCHIVE_PATH="${BUILD_DIR}/ClaudeSafariConnector-AppStore.xcarchive"
@@ -139,16 +172,17 @@ xcodebuild archive \
     -derivedDataPath "${BUILD_DIR}" \
     -archivePath "${ARCHIVE_PATH}" \
     -allowProvisioningUpdates \
-    CODE_SIGN_STYLE=Manual \
-    "CODE_SIGN_IDENTITY=${MAS_SIGNING_IDENTITY}" \
-    "PROVISIONING_PROFILE_SPECIFIER=${MAS_PROFILE}" \
+    CODE_SIGN_STYLE=Automatic \
     DEVELOPMENT_TEAM="${TEAM_ID}" \
     || die "xcodebuild archive failed — check the output above for details. \
-Common cause: the named provisioning profiles do not exist yet. Create them at \
-developer.apple.com → Profiles for bundle IDs ${HOST_BUNDLE_ID} (name: ${MAS_PROFILE}) \
-and ${EXT_BUNDLE_ID} (name: ${MAS_PROFILE_EXT}), download, and double-click to install."
+Most common cause: no App Store Connect API key is configured in \
+Xcode → Settings → Accounts, so -allowProvisioningUpdates cannot auto-create \
+or fetch App Store profiles for ${HOST_BUNDLE_ID} and ${EXT_BUNDLE_ID}. \
+See the 'One-time API key setup' section at the top of this script. \
+The 'Apple Distribution: Craig Hughes (GVYZ6YPF25)' cert must also be in \
+your login keychain (automatic signing picks the cert but does not install it)."
 
-step "Writing ExportOptions.plist (method=${EXPORT_METHOD})"
+step "Writing ExportOptions.plist (method=${EXPORT_METHOD}, signingStyle=automatic)"
 cat > "${EXPORT_OPTIONS_PLIST}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -157,18 +191,9 @@ cat > "${EXPORT_OPTIONS_PLIST}" <<EOF
     <key>method</key>
     <string>${EXPORT_METHOD}</string>
     <key>signingStyle</key>
-    <string>manual</string>
+    <string>automatic</string>
     <key>teamID</key>
     <string>${TEAM_ID}</string>
-    <key>signingCertificate</key>
-    <string>${MAS_SIGNING_IDENTITY}</string>
-    <key>provisioningProfiles</key>
-    <dict>
-        <key>${HOST_BUNDLE_ID}</key>
-        <string>${MAS_PROFILE}</string>
-        <key>${EXT_BUNDLE_ID}</key>
-        <string>${MAS_PROFILE_EXT}</string>
-    </dict>
 </dict>
 </plist>
 EOF
