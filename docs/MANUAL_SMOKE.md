@@ -472,15 +472,19 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 ```
 
 Expected:
-- The response includes **12 tools with a "Safari note" addendum**
-  appended to their description: `computer`, `file_upload`, `find`,
-  `get_page_text`, `gif_creator`, `read_network_requests`, `read_page`,
-  `shortcuts_execute`, `shortcuts_list`, `switch_browser`,
-  `tabs_context`, `upload_image`.
+- The response includes tools with a "Safari note" addendum appended to
+  their description. The authoritative list is
+  `ToolRegistry.safariDescriptionAddenda` in
+  `app/ClaudeSafariConnector/ToolRegistry.swift`; currently that covers
+  15 tools: `computer`, `file_upload`, `find`, `get_page_text`,
+  `gif_creator`, `javascript_tool`, `navigate`, `read_network_requests`,
+  `read_page`, `resize_window`, `shortcuts_execute`, `shortcuts_list`,
+  `switch_browser`, `tabs_context`, `upload_image`.
 - Each addendum is separated from the upstream description by a blank
   line and begins with `**Safari note**:`.
-- No addendum text appears on tools that don't have one (e.g.
-  `navigate`, `javascript_tool`).
+- Tools not listed in `safariDescriptionAddenda` carry no addendum text
+  (currently: `browser_batch`, `form_input`, and the six stub/batch tools
+  not in the list above). Check the registry for the up-to-date set.
 
 If a tool is missing its addendum, `ToolRegistry.safariDescriptionAddenda`
 was not populated for that entry or `applyAddendum` is failing silently.

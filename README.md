@@ -184,7 +184,7 @@ Categories at a glance:
   route via `history.pushState` / `replaceState` don't fire
   `tabs.onUpdated` with a URL change, so refs allocated against the
   pre-route DOM stay in the per-tab map. They fail gracefully at use
-  time with `InvalidRefError`; re-call `read_page` or `find` after a
+  time with `RefStaleError`; re-call `read_page` or `find` after a
   client-side route change. See
   [`docs/PROTOCOL.md`](docs/PROTOCOL.md#limitations) for the full list.
 
@@ -226,6 +226,15 @@ between Swift and TypeScript.
   re-grant Accessibility / Automation. Open the Permissions pane in the
   .app to re-trigger the prompts, or use System Settings → Privacy &
   Security.
+- **Toolbar button.** Clicking the extension's toolbar button in Safari
+  raises the connector's UI window. It sends a fire-and-forget native
+  message (`csc:show-ui`) to the app; the app broadcasts a Darwin
+  notification and the running MCP-server process opens the window via
+  `UIWindowClaim` flock arbitration (so only one window opens even when
+  multiple Claude sessions are active). If no MCP-server process is
+  running, the click is a silent no-op. See
+  `src/extension/background/toolbar-action.ts` for the TS side and
+  `docs/MANUAL_SMOKE.md §4` for the smoke-test step.
 
 ## Privacy
 

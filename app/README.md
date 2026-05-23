@@ -372,6 +372,7 @@ with P8 have been replaced; per-phase ownership:
 | **P12** (UI) | `ClaudeSafariConnector/FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift` | done |
 | **P13** (contract tests) | `scripts/validate-fixtures.swift`, fixture corpus under repo's `tests/contract/fixtures/` | done — runs as `bun run validate:swift-fixtures` |
 | **P14** (docs / release prep) | this file, repo `README.md`, `CLAUDE.md`, `docs/PROTOCOL.md`, `docs/MANUAL_SMOKE.md` | done |
+| **post-P14** | `DisclaimRelaunch.swift`, `McpInstanceId.swift`, `MCPServerCleanup.swift`, `SchemaValidator.swift`, `UIWindowClaim.swift`, toolbar-button integration, multi-MCP session support | done — see `test/smoke-multi-mcp.sh`, `test/smoke-toolbar.sh` |
 
 XCTest sources live under `app/Tests/`. Three of the four
 subdirectories — `BridgeTests/`, `SwiftIPCTests/`, and `UITests/` —
@@ -427,10 +428,9 @@ Two layers of Swift-side gates:
    xctest target itself. Omitting `-destination` lets `xcodebuild`
    pick the host Mac, which is what the CI invocation expects.
 
-   ~271 test methods across 17 suites covering bridges,
-   framing, schema validation, dispatcher routing, IPC FIFO ordering,
-   MCP-server JSON-RPC, wire-protocol clarity, and first-launch JSON merge
-   / bookmark handling. See `app/Tests/README.md` for the breakdown.
+   For the current test count and suite listing, run the command above
+   and look for the `Executed N tests` summary line, or see
+   `app/Tests/README.md` for the suite breakdown.
 
    The .appex-side `ExtensionTests/` suite is **deferred** — unit-
    testing a `bundle.app-extension` target requires test-host plumbing
@@ -461,6 +461,20 @@ events (`isTrusted: false`) — they still work, just without the HID
 trust level. See `docs/ENTITLEMENTS.md §8` for the full rationale and
 sandbox-vs-AX constraint.
 
+## Toolbar button
+
+Clicking the extension's toolbar button in Safari raises the connector's
+UI window. The flow: the TS background page sends a fire-and-forget
+native message `{ type: "csc:show-ui" }` → the `.appex` handler detects
+it via `isShowUISignal` (bypassing the normal Envelope codec) and calls
+`notify_post(AppConstants.showUINotificationName)` → every live
+MCP-server process receives the Darwin notification and calls
+`UIWindowClaim.tryAcquire()` → the first process to win the `flock`
+calls `navigateTo(.status)` to build and raise the UI window; all others
+stand down silently. If no MCP-server process is running, the native
+message silently fails (cold launch; the URL-scheme path in `App.swift`
+handles that case). See `test/smoke-toolbar.sh` for the smoke step.
+
 ## Layout
 
 ```
@@ -473,7 +487,9 @@ app/
 ├── scripts/
 │   └── validate-fixtures.swift          # Cross-language fixture validator (P13)
 ├── test/
-│   └── smoke-mcp.sh                     # End-to-end MCP smoke driver
+│   ├── smoke-mcp.sh                     # End-to-end MCP smoke driver
+│   ├── smoke-multi-mcp.sh               # Multi-session MCP smoke driver
+│   └── smoke-toolbar.sh                 # Toolbar button smoke driver
 ├── ClaudeSafariConnector/
 │   ├── Info.plist
 │   ├── ClaudeSafariConnector.entitlements
@@ -483,6 +499,11 @@ app/
 │   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
 │   ├── IPCMailbox.swift                 # Unix-socket server (P9)
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
+│   ├── DisclaimRelaunch.swift           # Relaunch-disclaimer flow
+│   ├── McpInstanceId.swift              # Per-process MCP instance identity
+│   ├── MCPServerCleanup.swift           # Graceful shutdown / cleanup helpers
+│   ├── SchemaValidator.swift            # Runtime JSON-Schema validation
+│   ├── UIWindowClaim.swift              # Flock-based single-window arbitration
 │   ├── Bridges/
 │   │   ├── CGEventBridge.swift          # Accessibility-gated input via CGEvent.postToPid (P11)
 │   │   ├── SafariUIQueries.swift        # Safari PID + WebArea screen-frame lookup (P11)

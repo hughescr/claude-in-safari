@@ -260,7 +260,7 @@ Open System Settings → Privacy & Security → Automation →
 ClaudeSafariConnector and toggle **Safari** on.
 
 **Underlying entitlements rationale:** Native bridges
-(`resize_window`, AppleScript-backed fallbacks for the `javascript`
+(`resize_window`, AppleScript-backed fallbacks for the `javascript_tool`
 tool) require the main app to ship with both
 `com.apple.security.automation.apple-events` and
 `com.apple.security.temporary-exception.apple-events` for
@@ -680,9 +680,7 @@ Three layers keep the protocol from drifting:
 
    The script duplicates the Codable types from `MailboxProtocol.swift` for
    ease of execution outside the Xcode build graph. When `MailboxProtocol.swift`
-   changes shape, this script must be updated to match. The XCTest target
-   `app/Tests/ContractTests/` is the long-term home for this check; the script
-   is a CI-friendly stop-gap.
+   changes shape, this script must be updated to match.
 
 Running locally:
 
@@ -726,7 +724,7 @@ should follow them so callers see consistent shapes.
   platform-specific concept); do not invent new values without updating
   the table.
 - **`defaults`** (on `computer` click results) — see
-  [Result data: the `defaults` field on `computer` clicks](#result-data-the-defaults-field-on-computer-clicks).
+  [Result data: `computer` click responses — dual-path shapes](#result-data-computer-click-responses--dual-path-shapes).
   New event-dispatching actions should surface `defaultPrevented` the
   same way; do not silently drop the signal.
 - **`ok` discriminator** — `tool_response` is a discriminated union on

@@ -13,7 +13,7 @@ registration layer.
 ## Two-language layout
 
 - `src/` — TypeScript. Builds the Safari Web Extension JavaScript
-  bundle (background service worker + content scripts).
+  bundle (non-persistent background page + content scripts).
 - `app/` — Swift / Xcode. Two targets:
   - `ClaudeSafariConnector` (`application`) — the main `.app`. Hosts
     the SwiftUI onboarding/settings/logs UI **and** the stdio MCP
@@ -87,7 +87,7 @@ The TS side enforces an architectural hierarchy via
 1. `shared`, `utils`, `errors`, `config` (independent).
 2. Per-subsystem modules under `src/extension/{bridge,tabs,dom,input,capture,shims,drains,batch,stubs}`.
 3. `ext-content` (orchestration), `ext-bg` (composition root for the
-   service worker), `app` (final entry-points: the service-worker
+   background page), `app` (final entry-points: the background-page
    composition root `src/extension/background/index.ts`, the
    content-script composition root `src/extension/content/index.ts`,
    and the build-time `src/extension/manifest.ts`).
@@ -98,16 +98,18 @@ public entry-point per module; deeper paths are private.
 
 ## Testing pyramid
 
-1. **TS unit tests** (`bun test`, ~953 tests as of T12) — per-module behaviour.
+1. **TS unit tests** (`bun test`) — per-module behaviour (run `bun test`
+   for the current count).
 2. **TS contract tests** (`bun run test:contract`) — every tool
    round-trips through `dispatch()` and the parsed envelopes must match
    the fixtures.
 3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
    CLI Swift script that decodes/re-encodes the same fixtures via the
    Swift `Envelope` Codable. This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, ~271 tests across 17 suites) —
-   sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
-   wired into the `ConnectorTests` xctest target via `project.yml` and the
+4. **Swift unit tests** (`xcodebuild test` — see `app/Tests/README.md`
+   for the current suite list and count) — sources live under
+   `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`, wired into the
+   `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
    `app/Tests/ExtensionTests/` suite remains deferred — unit-testing a
    `bundle.app-extension` target requires test-host plumbing that conflicts
@@ -201,7 +203,7 @@ sandboxed-TCC permission model are documented in
   `app/Shared/MailboxProtocol.swift`, then refresh fixtures and run
   the validator.
 - **Debug the Safari side** — `src/extension/background/index.ts` is
-  the service-worker composition root; logs surface in Safari's
+  the background-page composition root; logs surface in Safari's
   Develop → Web Extension Background Pages inspector.
 - **Storage persistence** — `src/extension/background/storage.ts`
   (`BackgroundStorage`, `DebouncedFlusher`, key constants) and
@@ -217,3 +219,7 @@ sandboxed-TCC permission model are documented in
   needs.
 - **First-launch / onboarding** — `app/ClaudeSafariConnector/FirstLaunch.swift`
   and the SwiftUI views under `UI/`.
+- **Toolbar button (show-UI)** — `src/extension/background/toolbar-action.ts`
+  (TS side: fires the `csc:show-ui` native message on toolbar click) and
+  `app/ClaudeSafariConnector/UIWindowClaim.swift` (Swift side: flock-based
+  single-window arbitration so only one process opens the window).

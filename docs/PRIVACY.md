@@ -75,7 +75,7 @@ nothing is collected proactively.
 | --- | --- | --- |
 | **Open tabs** | URL, title, and tab id of every tab in the current Safari profile. | On `tabs_context` calls. |
 | **Page DOM** | Rendered HTML of the active document, including text content, attribute values, and any `data-*` attributes. | On `read_page`, `get_page_text`, `find`, and `javascript_tool` calls. |
-| **Page console output** | `console.log` / `info` / `warn` / `error` / `debug` from the active page after the content script attaches. Stored per-tab in a bounded ring buffer in the extension's service worker. Cleared on tab close. | On `read_console_messages` calls. |
+| **Page console output** | `console.log` / `info` / `warn` / `error` / `debug` from the active page after the content script attaches. Stored per-tab in a bounded ring buffer in the extension's background page. Cleared on tab close. | On `read_console_messages` calls. |
 | **Network activity (in-page)** | Page-initiated `fetch` and `XMLHttpRequest` calls — URL, method, status, and a truncated body. **Not** intercepted: navigation, image / CSS / font loads, `WebSocket`, `EventSource`, `navigator.sendBeacon`. Same per-tab ring-buffer pattern as console messages. | On `read_network_requests` calls. |
 | **Screenshots** | Visible-viewport pixels of the current Safari tab. Frames are collected only while a `gif_creator` recording is active or for an explicit `computer.screenshot` call; nothing is captured passively. | On `gif_creator` (`start_recording` / `stop_recording` / `export` / `clear`) and `computer.screenshot` calls. |
 | **Synthetic input** | Mouse and keyboard events delivered to the active page. **Trusted CGEvent path** (keyboard `type`/`key` always; mouse fast-path when Safari is the key window and URL matches): OS-level events synthesized via the Accessibility API (`isTrusted: true`). **JS synthetic DOM path** (mouse fallback when the fast-path predicate misses): events injected into the page content world by the extension content script (`isTrusted: false`). The connector synthesizes — it does **not** observe — these events. | On `computer` calls. The trusted CGEvent path additionally requires Accessibility to be granted; the JS fallback runs regardless of Accessibility status. |
@@ -122,9 +122,9 @@ below.
   count tool calls, log usage, or report crashes to any service.
 - **No persistent storage of captured content.** Tab snapshots, console
   buffers, network buffers, and screenshot frames live only in the
-  extension service worker's process memory. They are cleared when the
+  extension background page's process memory. They are cleared when the
   tab closes, when the buffer's bounded capacity is exceeded, or when
-  Safari restarts the service worker.
+  Safari restarts the background page.
 - **No transmission to any server other than via Claude.** The connector
   is a local IPC bridge — Safari ↔ macOS app ↔ Claude (over stdio). The
   human-talking-to-Claude end of that chain is governed by the user's
@@ -133,7 +133,7 @@ below.
 - **No access to other apps.** The Apple Events entitlement is scoped
   to Safari and System Settings; the connector cannot drive Mail,
   Notes, your password manager, or any other app.
-- **No background activity.** The extension's service worker is
+- **No background activity.** The extension's background page is
   spawned only when Safari has the extension enabled and a tool call
   arrives; it idles between calls.
 
@@ -162,7 +162,7 @@ The user retains direct, immediate control at every level:
 - **Reset onboarding** via the SwiftUI Settings → Reset button to
   forget the saved bookmark and re-prompt next launch.
 - **Inspect what is captured** via Safari → Develop → Web Extension
-  Background Pages to see the live ring buffers in the service-worker
+  Background Pages to see the live ring buffers in the background-page
   inspector.
 
 ## Data retention
