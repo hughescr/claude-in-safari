@@ -1,21 +1,27 @@
 /**
- * Toolbar-action wiring: clicking the extension's toolbar button opens the
- * native Claude Safari Connector settings UI via a custom URL scheme.
+ * Toolbar-action wiring: clicking the extension's toolbar button raises the
+ * native Claude Safari Connector UI window via a native-message signal.
  *
- * ## Why a custom URL scheme instead of a popup?
+ * ## Mechanism
  *
- * The `.appex` sandbox forbids launching the companion app directly from
- * JavaScript. The only reliable path is to open a tab with the custom URL
- * `claude-safari-connector://settings`; LaunchServices recognises the scheme
- * and activates the registered app. Safari may leave a stray blank tab behind
- * after the scheme handoff (the OS takes over the tab's navigation), so we
- * schedule a `tabs.remove` ~400 ms later to defensively clean it up.
+ * Rather than opening a custom-scheme tab (which proved unreliable in Safari —
+ * the tab opens but the app handoff is not triggered), the toolbar button
+ * sends a fire-and-forget native message `{ type: "csc:show-ui" }` to the
+ * native host. The `.appex`'s `SafariWebExtensionHandler.beginRequest` detects
+ * this payload via `isShowUISignal` (NOT routed through the Envelope codec)
+ * and calls `notify_post(AppConstants.showUINotificationName)`. Every running
+ * MCP-server process receives the Darwin notification via
+ * `notify_register_dispatch` and calls `navigateTo(.status)` to lazily build
+ * and raise the UI window.
  *
- * ## Why `active: false`?
+ * Contract: the payload shape `{ type: "csc:show-ui" }` and the string
+ * `"csc:show-ui"` are shared with the Swift side. Any change here must be
+ * mirrored in `app/Extension/SafariWebExtensionHandler.isShowUISignal`.
  *
- * We do not want to surface the intermediate tab to the user — it is purely a
- * delivery vehicle for the URL scheme. Opening with `active: false` keeps the
- * user's current tab focused while LaunchServices processes the scheme.
+ * If no MCP server process is running (cold launch / no active Claude session)
+ * the native message silently fails (no host to receive it) — this is a
+ * deliberate silent no-op; the URL-scheme path (`App.swift` `application(_:open:)`)
+ * remains in place for cold launches triggered via other means.
  *
  * ## Synchronous listener registration requirement
  *
@@ -25,9 +31,6 @@
  * evaluation time in `background/index.ts` — before any `await` or
  * asynchronous branching.
  */
-
-/** Custom URL scheme string shared with the Swift companion app. */
-export const TOOLBAR_ACTION_URL = 'claude-safari-connector://settings';
 
 /**
  * Narrow slice of `browser.action.onClicked` consumed by this module.
@@ -42,84 +45,51 @@ interface ActionApi {
 }
 
 /**
- * Narrow slice of `browser.tabs` consumed by this module.
+ * Narrow slice of `browser.runtime` consumed by this module.
  */
-interface TabsApi {
-    create(props: { url: string, active: boolean }): Promise<{ id?: number }>
-    remove(tabId: number): Promise<void>
+interface RuntimeApi {
+    sendNativeMessage(
+        hostName: string,
+        message:  object,
+        callback?: (response: unknown) => void
+    ): void
 }
 
 /** Aggregate browser API shape consumed by {@link wireToolbarAction}. */
 export interface ToolbarActionBrowserApi {
-    action: ActionApi
-    tabs:   TabsApi
-}
-
-/** Delay before the cleanup `tabs.remove` call, in milliseconds. */
-const CLEANUP_DELAY_MS = 400;
-
-/**
- * Schedule a deferred `tabs.remove` for the given tab id. Swallows any
- * rejection from `tabs.remove` so a tab that is already gone (navigated away
- * or closed by the user within the delay window) is not treated as an error.
- *
- * Extracted as a named function to stay within the sonarjs/no-nested-functions
- * depth limit (max 4 nesting levels).
- */
-function scheduleTabCleanup(
-    tabs:        TabsApi,
-    tabId:       number,
-    scheduleFn:  (callback: () => void, ms: number) => unknown
-): void {
-    scheduleFn(() => {
-        void tabs.remove(tabId).catch(() => {
-            // Ignore: tab was already closed or navigated away.
-        });
-    }, CLEANUP_DELAY_MS);
+    action:  ActionApi
+    runtime: RuntimeApi
 }
 
 /**
  * Register the toolbar-button click handler.
  *
- * On click, opens a tab navigating to {@link TOOLBAR_ACTION_URL}. After
- * {@link CLEANUP_DELAY_MS} ms, attempts to remove the tab so the stray
- * blank/redirected tab Safari may leave behind is cleaned up. The remove is
- * wrapped in a try/catch so it is a harmless no-op if the tab was already
- * closed or never created.
+ * On click, sends a fire-and-forget native message `{ type: "csc:show-ui" }`
+ * to `hostName`. The native host (`SafariWebExtensionHandler`) detects this
+ * payload and broadcasts a Darwin notification to all running MCP-server
+ * processes, which raise the UI window via `navigateTo(.status)`.
+ *
+ * If `sendNativeMessage` rejects (no host registered, extension not connected)
+ * the error is silently swallowed — there is nothing useful the user can do
+ * about it from the toolbar button.
  *
  * @param browserApi - Resolved `browser` / `chrome` surface. Must expose
- * `action.onClicked` and `tabs.{create,remove}`. The production caller
- * (`background/index.ts`) passes the `ProductionBrowserApi` cast through the
- * narrower `ToolbarActionBrowserApi` slice.
- * @param scheduleFn - Injectable timer used by `setTimeout`. Defaults to
- * the global `setTimeout`. Tests inject a synchronous stub so they can
- * advance time without real delays.
+ *   `action.onClicked` and `runtime.sendNativeMessage`.
+ * @param hostName - Native messaging host identifier. Defaults to the
+ *   production value `'com.rungie.claude-in-safari'`. Tests pass a stub.
  */
 export function wireToolbarAction(
     browserApi: ToolbarActionBrowserApi,
-    scheduleFn: (callback: () => void, ms: number) => unknown = setTimeout
+    hostName = 'com.rungie.claude-in-safari'
 ): void {
     browserApi.action.onClicked.addListener(() => {
-        void (async () => {
-            let tabId: number | undefined;
-            try {
-                const tab = await browserApi.tabs.create({
-                    url:    TOOLBAR_ACTION_URL,
-                    active: false,
-                });
-                tabId = tab.id;
-            } catch{
-                // Tab creation failed — nothing to clean up.
-                return;
-            }
-
-            if(tabId === undefined) {
-                // Safari returned a tab without an id (should not happen in
-                // practice; treated as a no-op for cleanup).
-                return;
-            }
-
-            scheduleTabCleanup(browserApi.tabs, tabId, scheduleFn);
-        })();
+        // Fire-and-forget: send the show-UI signal to the native host.
+        // The payload shape is a contract with Swift's isShowUISignal:
+        //   app/Extension/SafariWebExtensionHandler.swift
+        browserApi.runtime.sendNativeMessage(
+            hostName,
+            { type: 'csc:show-ui' }
+        );
+        // Ignore any response / error — the listener is fire-and-forget.
     });
 }

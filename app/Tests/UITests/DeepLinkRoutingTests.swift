@@ -25,6 +25,17 @@ final class DeepLinkRoutingTests: XCTestCase {
         XCTAssertEqual(parseDeepLink(url), .settings)
     }
 
+    func testStatusURLReturnsStatusTab() {
+        let url = URL(string: "claude-safari-connector://status")!
+        XCTAssertEqual(parseDeepLink(url), .status)
+    }
+
+    func testStatusURLWithUppercaseHostReturnsStatusTab() {
+        // LaunchServices normalises schemes to lowercase, but be defensive.
+        let url = URL(string: "claude-safari-connector://STATUS")!
+        XCTAssertEqual(parseDeepLink(url), .status)
+    }
+
     // MARK: - Unknown / unrecognised URLs
 
     func testUnknownHostReturnsNil() {

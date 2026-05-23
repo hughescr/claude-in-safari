@@ -143,6 +143,26 @@ with the **Status** / **Permissions** / **Logs** / **Settings** tabs;
 the Status tab is the entry point, there's no separate first-launch
 flow.
 
+**Toolbar button (surfacing the UI from a live Claude session):** Once the
+extension is enabled and Claude Code is running with `claude-in-safari` as an
+MCP server, clicking the toolbar button in Safari raises the connector window.
+The mechanism is a native-message signal, not a URL-scheme tab:
+
+- **With a live Claude session (MCP-server process running):** The toolbar click
+  sends `{ type: "csc:show-ui" }` to the native host via `sendNativeMessage`.
+  The `.appex` handler detects this signal and calls `notify_post` to broadcast
+  a Darwin notification across the App Group sandbox boundary. Every running
+  MCP-server process receives the notification and calls `navigateTo(.status)`,
+  which lazily builds the UI window and raises it. The JSON-RPC loop continues
+  uninterrupted on its background thread.
+- **No active Claude session (no MCP process running):** The `sendNativeMessage`
+  call finds no running host and is a silent no-op. No window appears. This is
+  expected — the toolbar button is only useful during an active session.
+
+If the window does not appear when clicking the toolbar button while a Claude
+session is active, run `app/test/smoke-toolbar.sh` to reproduce and diagnose
+the regression.
+
 The **Settings** tab's `Version` row should show the git-tag
 revision and a 17-char build timestamp — e.g. `1.0.0 (2026.05.071230188)`
 for a clean Release tag, `1.0.0-dirty-Debug (...)` for a dirty Debug

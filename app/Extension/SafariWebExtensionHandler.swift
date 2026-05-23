@@ -1,5 +1,6 @@
 import Foundation
 import SafariServices
+import notify
 import os.log
 
 // MARK: - SafariWebExtensionHandler (P10)
@@ -35,6 +36,33 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
     // MARK: - NSExtensionRequestHandling
 
+    // MARK: - Show-UI signal recognizer
+
+    /// Returns `true` iff `raw` is a `csc:show-ui` signal from the toolbar button.
+    ///
+    /// The toolbar-button click path posts `{ type: "csc:show-ui" }` via
+    /// `chrome.runtime.sendNativeMessage` rather than an Envelope. We detect
+    /// it here — before the `decodeEnvelope` step — so the Envelope codec is
+    /// never involved and the wire protocol remains untouched.
+    ///
+    /// Detection criteria (all must hold):
+    ///  - `raw` is a `[String: Any]` dict.
+    ///  - `type` key equals `"csc:show-ui"` (the contract with the TS toolbar-action
+    ///    module — see `src/extension/background/toolbar-action.ts`).
+    ///  - The dict does NOT contain `v` or `kind` keys (Envelope discriminators),
+    ///    ruling out a coincidentally-shaped real Envelope.
+    ///
+    /// Pure static function — no side effects — so it is unit-testable without
+    /// instantiating the handler or touching the extension context.
+    static func isShowUISignal(_ raw: Any) -> Bool {
+        guard let dict = raw as? [String: Any] else { return false }
+        guard (dict["type"] as? String) == "csc:show-ui" else { return false }
+        // Confirm this is NOT an Envelope (defensive: an Envelope always has
+        // both `v` and `kind`; a show-ui signal has neither).
+        guard dict["v"] == nil, dict["kind"] == nil else { return false }
+        return true
+    }
+
     func beginRequest(with context: NSExtensionContext) {
         // 1) Pull the JSON message the JS side posted.
         guard
@@ -50,6 +78,34 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     mcpUuid: "000000000000",
                     code: .envelopeParseError,
                     message: "Native handler did not receive a SFExtensionMessageKey payload."
+                )
+            )
+            return
+        }
+
+        // 1a) Check for a toolbar-button show-UI signal BEFORE decoding as an
+        //     Envelope. `{ type: "csc:show-ui" }` is not an Envelope — routing
+        //     it through the Envelope codec would produce a parse error.
+        //
+        //     On signal: broadcast the Darwin notification to every running MCP
+        //     server process (they listen via notify_register_dispatch), then ack
+        //     the extension immediately. The notification name is in the shared
+        //     App Group namespace so it crosses sandbox boundaries cleanly.
+        //
+        //     Contract with the TS side: src/extension/background/toolbar-action.ts
+        //     posts `{ type: "csc:show-ui" }` and the payload shape is validated
+        //     by `isShowUISignal` above.
+        if Self.isShowUISignal(raw) {
+            logger.info("beginRequest: received csc:show-ui signal — posting Darwin notification")
+            notify_post(AppConstants.showUINotificationName)
+            // Ack the extension with a minimal well-formed response. We fabricate
+            // a zero-UUID response because there is no envelope id or mcpUuid to
+            // echo back; the JS side fire-and-forgets and ignores the reply.
+            complete(
+                context: context,
+                response: makeAck(
+                    id: "00000000-0000-0000-0000-000000000000",
+                    mcpUuid: "000000000000"
                 )
             )
             return

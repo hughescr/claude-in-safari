@@ -461,13 +461,17 @@ if(browserApi !== undefined) {
 
 // ─────────────────────────── toolbar-action wiring ───────────────────────────
 // Registers the `action.onClicked` listener so clicking the Safari toolbar
-// button opens the companion app via `claude-safari-connector://settings`.
-// The listener must be registered synchronously (top-level, before any await)
-// so Safari can wake the non-persistent background page on click.
-// `action` is available on the same API surface as the rest of `browserApi`.
+// button signals the native host to raise the UI window via a Darwin
+// notification. The listener must be registered synchronously (top-level,
+// before any await) so Safari can wake the non-persistent background page on
+// click. `action` and `runtime` are available on the same API surface as the
+// rest of `browserApi`.
 if(browserApi !== undefined) {
     // boundary cast: ProductionBrowserApi → narrower ToolbarActionBrowserApi slice; underlying object is the real browser API.
-    wireToolbarAction(browserApi as unknown as ToolbarActionBrowserApi);
+    wireToolbarAction(
+        browserApi as unknown as ToolbarActionBrowserApi,
+        config.nativeMessagingHostName
+    );
 }
 
 // ─────────────────────────── commit-now triggers ──────────────────────────────

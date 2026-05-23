@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import notify
 import os.log
 import AppKit
 import SwiftUI
@@ -11,8 +12,9 @@ import SwiftUI
 /// 1. **MCP-server mode (stdio):** When Claude Code spawns us with
 ///    `claude mcp add ... ClaudeSafariConnector`, our stdin is wired to
 ///    the parent process. `stdinSuggestsMCPMode()` detects this. We then
-///    run the JSON-RPC server on stdin/stdout and never bring up an
-///    NSApplication.
+///    run the JSON-RPC server on stdin/stdout while running the AppKit event
+///    loop on the main thread so deep-link URLs (e.g. from the toolbar button)
+///    can raise the UI window in-process.
 ///
 /// 2. **UI mode:** When the user opens the .app from /Applications or via
 ///    the Finder, stdin is /dev/null (a character device), and from a
@@ -227,11 +229,76 @@ struct ClaudeSafariConnectorApp {
         )
 
         let server = MCPServer(registry: registry, dispatcher: dispatcher)
-        server.run()
-        // run() returns on stdin EOF.
-        mailbox.stop()
-        // Best-effort own-socket cleanup (also handled by atexit).
-        MCPServerCleanup.cleanupNow()
+
+        // ── Step 8: Construct the MCP-mode AppDelegate + start event loop ─────
+        // The AppDelegate is constructed before the reader thread starts so
+        // the NSApp delegate is set before any deep-link event could arrive.
+        let delegate = AppDelegate(isMCPMode: true)
+        NSApp.delegate = delegate
+
+        // ── Step 9: Register Darwin notification listener for show-UI signal ──
+        // The Safari Web Extension posts `notify_post(showUINotificationName)`
+        // when the toolbar button is clicked. We receive it here and call
+        // `navigateTo(.status)` to lazily build and raise the UI window.
+        //
+        // The handler runs on DispatchQueue.main so it can call navigateTo
+        // directly without any additional thread-hopping.
+        //
+        // The token is retained for the entire process lifetime via the var
+        // below — never cancelled, never torn down. The process exits when
+        // the MCP session ends (or when the user closes the window), at which
+        // point the kernel reclaims all notify tokens automatically.
+        //
+        // This registration must happen AFTER DisclaimRelaunch so we are in
+        // the disclaimed child process (the one TCC attributes to our bundle);
+        // registering in the parent before re-exec would register on the wrong
+        // PID and the notification would never arrive.
+        var showUIToken: Int32 = NOTIFY_TOKEN_INVALID
+        notify_register_dispatch(
+            AppConstants.showUINotificationName,
+            &showUIToken,
+            DispatchQueue.main
+        ) { _ in
+            logger.info("Received show-UI Darwin notification — entering window-claim arbitration")
+            delegate.handleShowUIRequest()
+        }
+
+        // Launch the blocking JSON-RPC reader on a dedicated non-GCD thread.
+        // We use Thread.detachNewThread rather than DispatchQueue.global().async
+        // because FileHandle.standardInput.availableData is a blocking read(2)
+        // call and must not occupy a shared GCD worker thread indefinitely.
+        Thread.detachNewThread {
+            // This call blocks until stdin EOF (or Darwin.exit on overflow).
+            server.run()
+
+            // ── EOF teardown — Step 1: clean up MCP resources (always) ───────
+            // These must run regardless of whether a window is open.
+            mailbox.stop()
+            MCPServerCleanup.cleanupNow()
+
+            // ── EOF teardown — Step 2: decide window fate on main thread ─────
+            DispatchQueue.main.async {
+                delegate.mcpSessionEnded = true
+                if delegate.window != nil {
+                    // A connector window is open. Keep the process alive so
+                    // the user can read the status. The process will exit when
+                    // the user closes the window (applicationShouldTerminate
+                    // AfterLastWindowClosed returns true because mcpSessionEnded
+                    // is now true).
+                    logger.info("MCP session ended — window open, staying alive until window closes")
+                } else {
+                    // No window open and no MCP session — nothing to do.
+                    logger.info("MCP session ended — no window, exiting")
+                    exit(0)
+                }
+            }
+        }
+
+        // Run the AppKit event loop on the main thread. This is what services
+        // deep-link Apple Events (application(_:open:)) and allows the delegate
+        // to raise a window when claude-safari-connector:// URLs arrive.
+        // This call blocks until NSApp.terminate() or exit().
+        NSApp.run()
     }
 
     // MARK: - Startup reaper
@@ -404,11 +471,56 @@ struct ClaudeSafariConnectorApp {
     private static func runUIMode() {
         // Bring up a vanilla NSApplication hosting the SwiftUI ContentView.
         let app = NSApplication.shared
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(isMCPMode: false)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         app.run()
     }
+}
+
+// MARK: - Lifecycle predicate helpers
+
+/// Returns whether the process is permitted to terminate right now.
+///
+/// Used by two `NSApplicationDelegate` hooks that share identical logic:
+/// - `applicationShouldTerminateAfterLastWindowClosed` — last window closed.
+/// - `applicationShouldTerminate` — explicit quit (Cmd-Q, Dock menu, etc.).
+///
+/// - UI mode (`isMCPMode == false`): always returns `true` — the process may
+///   terminate freely.
+/// - MCP mode (`isMCPMode == true`): returns `true` only after the MCP
+///   session has ended (`mcpSessionEnded == true`). While the session is live
+///   the process must keep running headlessly to continue serving the
+///   JSON-RPC stream; termination is suppressed until stdin EOF.
+///
+/// Pure function — no side effects — exposed at module level so
+/// `@testable import` tests can exercise it without launching the app.
+internal func mayTerminateProcess(
+    isMCPMode: Bool,
+    mcpSessionEnded: Bool
+) -> Bool {
+    !isMCPMode || mcpSessionEnded
+}
+
+/// Returns the `NSApplication.ActivationPolicy` appropriate for the current
+/// process state.
+///
+/// - UI mode (`isMCPMode == false`): always `.regular` — the app appears in
+///   the Dock and app switcher.
+/// - MCP mode (`isMCPMode == true`): `.regular` when a window is visible
+///   (so the user can interact with the window normally), `.accessory` when
+///   no window is visible (headless servant process; no Dock icon needed).
+///
+/// Pure function — no side effects — exposed at module level so
+/// `@testable import` tests can exercise it without launching the app.
+internal func activationPolicy(
+    forWindowVisible: Bool,
+    isMCPMode: Bool
+) -> NSApplication.ActivationPolicy {
+    if !isMCPMode {
+        return .regular
+    }
+    return forWindowVisible ? .regular : .accessory
 }
 
 // MARK: - Deep-link routing
@@ -420,6 +532,7 @@ struct ClaudeSafariConnectorApp {
 ///
 /// Recognised paths:
 ///   - `claude-safari-connector://settings` → `.settings`
+///   - `claude-safari-connector://status`   → `.status`
 ///
 /// Returns `nil` for unknown hosts/paths or malformed URLs.
 internal func parseDeepLink(_ url: URL) -> Tab? {
@@ -429,6 +542,7 @@ internal func parseDeepLink(_ url: URL) -> Tab? {
     // → host = "settings", path = "".
     switch url.host?.lowercased() {
     case "settings": return .settings
+    case "status":   return .status
     default: return nil
     }
 }
@@ -450,15 +564,63 @@ final class TabBox {
     init(_ tab: Tab) { self.tab = tab }
 }
 
-/// Minimal app delegate: build a single window and host the placeholder
-/// SwiftUI view.
-final class AppDelegate: NSObject, NSApplicationDelegate {
+/// Mode-aware app delegate: handles deep-link URL routing, window lifecycle,
+/// and activation-policy transitions.
+///
+/// In **UI mode** (`isMCPMode == false`) the window is built eagerly at
+/// `applicationDidFinishLaunching` — identical to the previous single-mode
+/// behaviour.
+///
+/// In **MCP mode** (`isMCPMode == true`) no window is created at launch. A
+/// window is built lazily by `navigateTo(tab:)` when a `claude-safari-connector://`
+/// deep-link arrives. When the last window closes the activation policy
+/// reverts to `.accessory` (headless) and, once the MCP session has ended,
+/// the process terminates.
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    // MARK: - Configuration
+
+    /// Whether this process was started as an MCP stdio server.
+    let isMCPMode: Bool
+
+    // MARK: - State
+
     var window: NSWindow?
+
+    /// Set to `true` on the main thread after `server.run()` returns (stdin
+    /// EOF). Controls `shouldTerminateAfterLastWindowClosed` and the EOF
+    /// teardown window-fate decision.
+    var mcpSessionEnded: Bool = false
+
     /// Deep-link URL that arrived before `applicationDidFinishLaunching`.
     /// Applied once the window exists (cold-launch race).
     private var pendingTab: Tab?
 
+    /// Whether `applicationDidFinishLaunching` has been called. Guards the
+    /// `makeWindowIfNeeded` early-return in the UI-mode cold-launch race.
+    private var didFinishLaunching: Bool = false
+
+    /// Shared advisory lock for MCP mode that ensures exactly one process
+    /// shows a window in response to the show-UI Darwin notification.
+    ///
+    /// Nil in UI mode (no claim needed — UI mode starts with a window
+    /// and never receives the notification broadcast).
+    let windowClaim: UIWindowClaim?
+
+    // MARK: - Init
+
+    init(isMCPMode: Bool) {
+        self.isMCPMode = isMCPMode
+        self.windowClaim = isMCPMode
+            ? UIWindowClaim.makeForAppGroup(appGroupId: AppConstants.appGroupId)
+            : nil
+        super.init()
+    }
+
+    // MARK: - NSApplicationDelegate
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        didFinishLaunching = true
+
         // Install the standard macOS main menu so Cmd-Q, Cmd-H, Cmd-W,
         // Cmd-M, Cmd-C, Cmd-A, etc. all work. NSApplication doesn't
         // synthesize a default menu bar — without an `NSApp.mainMenu`
@@ -468,6 +630,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // dual-mode entry needs our own `static func main()` that branches
         // on stdin (MCP-server vs. UI), so we build the menu by hand.
         installMainMenu()
+
+        if !isMCPMode {
+            // UI mode: build the window and bring it front, exactly as before.
+            // `makeWindowIfNeeded` only constructs; raising must be explicit here
+            // because `navigateTo` is not called on a plain cold launch.
+            if let win = makeWindowIfNeeded() {
+                win.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        // MCP mode: stay headless. A window will be created lazily when
+        // the first deep-link URL arrives via navigateTo(tab:).
+
+        // Apply any tab requested via a deep-link URL that arrived before
+        // the window was ready (cold-launch race: `application(_:open:)`
+        // can fire before `applicationDidFinishLaunching`).
+        if let tab = pendingTab {
+            pendingTab = nil
+            navigateTo(tab: tab)
+        }
+    }
+
+    // MARK: - Window construction
+
+    /// Build the connector window if it doesn't already exist.
+    ///
+    /// - Returns: the existing window if already created, a newly-built
+    ///   `NSWindow` if this is the first call, or `nil` only when called
+    ///   in UI mode before `applicationDidFinishLaunching` (the cold-launch
+    ///   race window — `navigateTo` buffers to `pendingTab` in that case).
+    ///
+    /// The guard `window == nil` makes this idempotent: a second deep-link
+    /// with the window already open returns the existing window rather than
+    /// creating a second one.
+    @discardableResult
+    func makeWindowIfNeeded() -> NSWindow? {
+        if let existing = window {
+            return existing
+        }
+
+        // In UI mode, if we're called before applicationDidFinishLaunching
+        // (cold-launch race), we can't safely create the window yet — the
+        // application hasn't finished setting up. Return nil so the caller
+        // can buffer to pendingTab.
+        if !isMCPMode && !didFinishLaunching {
+            return nil
+        }
 
         let contentView = ContentView()
         let host = NSHostingController(rootView: contentView)
@@ -484,20 +693,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // try to invoke a (non-existent) NSWindowRestoration class on the
         // next launch and log "Unable to find className=(null)".
         win.isRestorable = false
+        // We own the window's lifetime exclusively via the strong `self.window`
+        // reference; nilling it in `windowWillClose` is the sole release.
+        // If isReleasedWhenClosed (default: true) were left set, the window
+        // would also release itself on close — a second release of the same
+        // object — causing a use-after-free in AppKit's in-flight close
+        // animation (`_NSWindowTransformAnimation`) → EXC_BAD_ACCESS/SIGSEGV.
+        win.isReleasedWhenClosed = false
         win.setContentSize(NSSize(width: 700, height: 500))
         win.minSize = NSSize(width: 600, height: 400)
         win.center()
-        win.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // Delegate back to self so windowWillClose fires.
+        win.delegate = self
         self.window = win
+        return win
+    }
 
-        // Apply any tab requested via a deep-link URL that arrived before
-        // the window was ready (cold-launch race: `application(_:open:)`
-        // can fire before `applicationDidFinishLaunching`).
-        if let tab = pendingTab {
-            pendingTab = nil
-            navigateTo(tab: tab)
+    // MARK: - Show-UI arbitration (MCP mode)
+
+    /// Handle a show-UI Darwin notification, ensuring exactly one process
+    /// surfaces the connector window.
+    ///
+    /// Three cases:
+    /// 1. **This process already owns the window** (`window != nil`): just
+    ///    raise it. The lock is already held from when we first opened the
+    ///    window; no re-claim needed.
+    /// 2. **Window claim acquired** (`windowClaim.tryAcquire() == true`):
+    ///    this process won the race — build and raise the window and hold the
+    ///    claim for its lifetime.
+    /// 3. **Claim denied** (another process holds the lock): stand down
+    ///    silently. The other process is already showing (or about to show) the
+    ///    window.
+    ///
+    /// Must be called on the main thread (all AppKit access is main-thread-only).
+    func handleShowUIRequest() {
+        // Case 1: this instance already owns the visible window — just raise it.
+        if window != nil {
+            navigateTo(tab: .status)
+            return
         }
+
+        // Cases 2 & 3: race to claim the window right.
+        let acquired = windowClaim?.tryAcquire() ?? true  // nil claim (fallback) → always proceed
+        guard acquired else {
+            // Another process holds the claim — it will handle the window.
+            return
+        }
+
+        navigateTo(tab: .status)
+
+        // Defensive: if navigateTo somehow didn't build a window (e.g. called
+        // before applicationDidFinishLaunching), release the claim immediately
+        // so the next click can re-try.
+        if window == nil {
+            windowClaim?.release()
+        }
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillClose(_ notification: Notification) {
+        // Release the advisory lock so the next toolbar click can be claimed
+        // by any process (including this one if it's still running).
+        windowClaim?.release()
+
+        self.window = nil
+        if isMCPMode && !mcpSessionEnded {
+            // MCP session is still live — revert to headless accessory mode
+            // so we don't linger in the Dock while serving the JSON-RPC stream.
+            NSApp.setActivationPolicy(.accessory)
+        }
+        // If mcpSessionEnded is true, applicationShouldTerminateAfterLastWindowClosed
+        // returned true, so NSApp will terminate normally after this.
     }
 
     // MARK: - URL-scheme handling
@@ -514,23 +781,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Navigate to `tab`, raising the window. If the window hasn't been
-    /// created yet (cold-launch race), buffers the request for
-    /// `applicationDidFinishLaunching`. Otherwise, posts
-    /// `deepLinkTabRequested` which `AppState` observes, and raises the window.
-    private func navigateTo(tab: Tab) {
-        guard window != nil else {
-            // Window not ready yet — buffer and apply after finishing launch.
+    /// Navigate to `tab`, building the window lazily if needed and raising it.
+    ///
+    /// - In MCP mode, if no window exists yet, `makeWindowIfNeeded()` builds
+    ///   one, promotes activation policy to `.regular`, posts the tab
+    ///   notification, then makes the window key and activates the app.
+    /// - Idempotency: if the window is already open, `makeWindowIfNeeded()`'s
+    ///   `guard window == nil` ensures no second window is created — the
+    ///   existing window is simply raised.
+    /// - Cold-launch race (UI mode, pre-`applicationDidFinishLaunching`):
+    ///   `makeWindowIfNeeded()` returns `nil`; the tab is buffered to
+    ///   `pendingTab` and applied once the window is ready.
+    func navigateTo(tab: Tab) {
+        let win = makeWindowIfNeeded()
+        guard let win else {
+            // Window not ready yet (UI-mode cold-launch race) — buffer and
+            // apply after applicationDidFinishLaunching.
             pendingTab = tab
             return
         }
+
+        // In MCP mode, promote to .regular so the window appears in the
+        // Dock and app-switcher (and so NSApp.activate works correctly).
+        if isMCPMode && !mcpSessionEnded {
+            NSApp.setActivationPolicy(.regular)
+        }
+
         // Post to the SwiftUI layer (AppState observes this).
         NotificationCenter.default.post(
             name: .deepLinkTabRequested,
             object: TabBox(tab)
         )
-        window?.makeKeyAndOrderFront(nil)
+        win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - NSApplicationDelegate — termination policy
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        mayTerminateProcess(isMCPMode: isMCPMode, mcpSessionEnded: mcpSessionEnded)
+    }
+
+    /// Intercepts every quit path: Cmd-Q, the App-menu "Quit" item, and the
+    /// Dock right-click "Quit". `applicationShouldTerminateAfterLastWindowClosed`
+    /// only fires on window-close; it does NOT intercept an explicit terminate.
+    ///
+    /// In MCP mode with a live session, "Quit" is re-interpreted as
+    /// "dismiss the UI and return to headless mode": we close the window
+    /// (which triggers `windowWillClose` → nils `self.window` and reverts
+    /// the activation policy to `.accessory`) and cancel the termination.
+    /// The JSON-RPC loop on the background thread continues uninterrupted.
+    ///
+    /// In UI mode, or once the MCP session has ended, we allow the termination
+    /// to proceed normally.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if mayTerminateProcess(isMCPMode: isMCPMode, mcpSessionEnded: mcpSessionEnded) {
+            return .terminateNow
+        }
+        // MCP mode, live session — hide the UI rather than killing the server.
+        // Defer the close to the next run-loop turn so it executes outside the
+        // terminate state machine. Calling window.close() synchronously here
+        // could re-enter AppKit's termination path before .terminateCancel
+        // unwinds, producing unexpected delegate callbacks.
+        DispatchQueue.main.async { [weak self] in
+            self?.window?.close()
+        }
+        return .terminateCancel
+    }
+
+    /// Opt into secure coding for restorable state. Required on macOS 14+
+    /// (otherwise NSApplication logs a runtime warning). We don't actually
+    /// persist or restore window state — the placeholder window is rebuilt
+    /// from scratch on each launch — so the only behaviour change is
+    /// silencing the warning.
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
+        true
     }
 
     // MARK: - Main menu
@@ -711,18 +1036,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ))
 
         return menu
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
-    }
-
-    /// Opt into secure coding for restorable state. Required on macOS 14+
-    /// (otherwise NSApplication logs a runtime warning). We don't actually
-    /// persist or restore window state — the placeholder window is rebuilt
-    /// from scratch on each launch — so the only behaviour change is
-    /// silencing the warning.
-    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
-        true
     }
 }
