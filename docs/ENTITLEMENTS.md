@@ -58,9 +58,10 @@ processes can't share files.
 
 ### `com.apple.security.network.client` (true)
 
-Needed for the local Unix-domain mailbox (`AF_UNIX` sockets are
-counted as a network capability by the sandbox) and reserved for any
-future telemetry / update channel. We do NOT need
+Required because the macOS sandbox treats Unix sockets — including the
+IPC socket between the `.appex` Safari Web Extension and the host app —
+as network operations. No outbound network access is ever performed; the
+entitlement is consumed solely by local Unix-socket IPC. We do NOT need
 `network.server` — we never accept inbound TCP/UDP.
 
 ### `com.apple.security.automation.apple-events` (true)

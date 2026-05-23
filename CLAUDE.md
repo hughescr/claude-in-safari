@@ -169,19 +169,26 @@ sandboxed-TCC permission model are documented in
   and `scroll` use a key-window predicate: (1) `CGWindowList` owner-PID
   check (session-independent, no Screen Recording needed) — no Apple Events,
   (2) AppleScript read of front window's current-tab URL (already-granted
-  channel). On a match, mouse events are delivered via the HID event tap
-  (`event.post(tap: .cghidEventTap)`, `isTrusted: true`) to the frontmost
-  Safari window. The HID tap is required because `CGEvent.postToPid` does
-  not reliably deliver mouse events into WebKit's hit-testing path. The
-  cursor is warped to the target coordinate (`CGWarpMouseCursorPosition`)
-  before posting, then restored ~10 ms later (a brief pointer jump). Keyboard
-  still uses `postToPid` (background delivery to Safari's pid; HID tap would
-  send to whichever app is frontmost). ANY predicate miss silently falls back
-  to JS synthetic DOM events (`isTrusted: false`). The dispatcher MUST NEVER
-  call `setSafariWindowFront`, `activate`, or any other foreground-raising
+  channel; the only AppleEvents call on the hot path, bounded by a 200 ms
+  timeout via `AppleScriptBridge.frontWindowURLProbeTimeout` — the probe
+  runs on a background queue and a timeout throws `appleScriptFailed`,
+  which the dispatcher `try?`s into a predicate miss so a wedged AE
+  round-trip falls through to the JS synthetic fallback instead of
+  freezing the mouse path). On a match, mouse events are delivered via
+  the HID event tap (`event.post(tap: .cghidEventTap)`, `isTrusted: true`)
+  to the frontmost Safari window. The HID tap is required because
+  `CGEvent.postToPid` does not reliably deliver mouse events into WebKit's
+  hit-testing path. The cursor is warped to the target coordinate
+  (`CGWarpMouseCursorPosition`) before posting, then restored ~10 ms later
+  (a brief pointer jump). Keyboard still uses `postToPid` (background
+  delivery to Safari's pid; HID tap would send to whichever app is
+  frontmost). ANY predicate miss silently falls back to JS synthetic DOM
+  events (`isTrusted: false`). The dispatcher MUST NEVER call
+  `setSafariWindowFront`, `activate`, or any other foreground-raising
   mechanism on the mouse path. Residual risks: chrome/sheet first-responder
-  stealing, check→post TOCTOU race, identical-URL window collision — all
-  accepted as best-effort (worst case: a swallowed click the model can retry).
+  stealing, check→post TOCTOU race, identical-URL window collision, and
+  rare AE-probe timeout under system stress — all accepted as best-effort
+  (worst case: a swallowed click the model can retry).
 
 ## Out of scope for v1
 

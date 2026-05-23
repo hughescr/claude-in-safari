@@ -4,6 +4,9 @@ import SwiftUI
 struct StatusView: View {
     @EnvironmentObject var state: AppState
 
+    /// MCP heartbeat reader — created once, polled while the view is visible.
+    @StateObject private var heartbeatReader = MCPHeartbeatReaderViewModel()
+
     /// Used to disambiguate when there are 0 vs. multiple Claude installs
     /// detected. We prefer an install we already have a registration for
     /// (so the prominent "Connect to Claude" button targets the one the
@@ -23,6 +26,11 @@ struct StatusView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                // Safari extension reachability banner (shown above detail card
+                // when extension is confirmed unreachable).
+                if state.extensionReachable == false {
+                    extensionNotEnabledBanner
+                }
                 headline
                 detailCard
                 Divider()
@@ -33,26 +41,94 @@ struct StatusView: View {
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .onAppear { state.refreshAll() }
+        .onAppear {
+            state.refreshAll()
+            heartbeatReader.start()
+        }
+        .onDisappear {
+            heartbeatReader.stop()
+        }
     }
 
     // MARK: Sections
 
+    /// Yellow banner shown when `SFSafariApplication.getActiveTab` confirms
+    /// the extension is not enabled.
+    private var extensionNotEnabledBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.yellow)
+                Text("Safari extension not enabled")
+                    .fontWeight(.semibold)
+                Spacer()
+            }
+            Text("The Safari extension that powers this connector hasn't been enabled yet. To enable it:\n  1. Open Safari\n  2. Choose Safari \u{2192} Settings\u{2026} \u{2192} Extensions\n  3. Tick Claude Safari Connector")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button {
+                    state.openSafari()
+                } label: {
+                    Label("Open Safari", systemImage: "safari")
+                }
+
+                Button {
+                    let url = URL(string: "x-apple.systempreferences:com.apple.Safari.extension")!
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Label("Open Safari Settings", systemImage: "gearshape")
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.yellow.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
     private var headline: some View {
-        HStack(spacing: 12) {
-            statusDot
-            Text(state.headlineStatus)
-                .font(.title2)
-                .fontWeight(.semibold)
-            Spacer()
+        VStack(alignment: .leading, spacing: 6) {
+            // Line 1: Registration status
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(state.isRegistered ? Color.green : Color.red)
+                    .frame(width: 10, height: 10)
+                    .accessibilityHidden(true)
+                if state.isRegistered {
+                    Text("Registration: Registered with Claude \u{2713}")
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.green)
+                } else {
+                    Text("Registration: Not registered")
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.red)
+                }
+                Spacer()
+            }
+            // Line 2: MCP live session (from heartbeat file)
+            if state.appGroupAvailable {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(mcpSessionDotColor)
+                        .frame(width: 10, height: 10)
+                        .accessibilityHidden(true)
+                    Text(heartbeatReader.sessionStatus.displayText)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
         }
     }
 
-    private var statusDot: some View {
-        Circle()
-            .fill(state.isConnected ? Color.green : Color.gray)
-            .frame(width: 12, height: 12)
-            .accessibilityHidden(true)
+    private var mcpSessionDotColor: Color {
+        switch heartbeatReader.sessionStatus {
+        case .idle: return .gray
+        case .activeIdle: return .yellow
+        case .activeCalls: return .green
+        }
     }
 
     private var detailCard: some View {
@@ -219,12 +295,32 @@ struct StatusView: View {
     private func resultBanner(_ result: RegistrationResult) -> some View {
         switch result {
         case .wroteConfig(let path):
-            banner(
-                color: .green,
-                icon: "checkmark.circle.fill",
-                title: "Registered",
-                detail: path.path
-            )
+            VStack(alignment: .leading, spacing: 6) {
+                banner(
+                    color: .green,
+                    icon: "checkmark.circle.fill",
+                    title: "Registered",
+                    detail: path.path
+                )
+                // Restart reminder — Claude caches its MCP config on startup.
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.yellow)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Restart Claude Code (or Claude Desktop) to pick up the new MCP server.")
+                            .fontWeight(.semibold)
+                        Text("Claude caches its config on startup.")
+                            .foregroundStyle(.secondary)
+                        Text("Tip: After restarting, run /mcp in Claude Code to verify the new server is loaded.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(Color.yellow.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
         case .copiedCommandToClipboard(let cmd):
             banner(
                 color: .yellow,

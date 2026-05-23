@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import SafariServices
 import SwiftUI
 
 /// The tabs available in the main window. Defined here so `AppState` can own
@@ -41,6 +42,11 @@ final class AppState: ObservableObject {
     @Published var accessibilityGranted: Bool = false
     @Published var appleEventsStatus: AppleEventsAuthStatus = .notDetermined
 
+    /// Reachability of the Safari extension, probed via
+    /// `SFSafariApplication.getActiveTab`. `nil` = not yet probed,
+    /// `true` = reachable, `false` = not reachable / disabled.
+    @Published var extensionReachable: Bool? = nil
+
     @Published var claudeInstalls: [ClaudeInstall] = []
 
     /// Per-install registration state, keyed by `ClaudeInstall.Kind`.
@@ -71,6 +77,11 @@ final class AppState: ObservableObject {
         appGroupAvailable && registrationStatuses.values.contains(where: {
             $0 == .alreadyInstalledHere
         })
+    }
+
+    /// True when at least one Claude install has our MCP server registered.
+    var isRegistered: Bool {
+        registrationStatuses.values.contains(where: { $0 == .alreadyInstalledHere })
     }
 
     var headlineStatus: String {
@@ -107,6 +118,49 @@ final class AppState: ObservableObject {
         refreshPermissions()
         Task { await refreshInstalls() }
         Task { await refreshRegistrationStatus() }
+        Task { await probeExtensionReachability() }
+    }
+
+    /// Probe whether the Safari extension is currently enabled and reachable.
+    ///
+    /// Sends a lightweight "probe" dispatch to the extension bundle identifier.
+    /// If the extension is not enabled in Safari's Extensions settings,
+    /// `dispatchMessage` returns an error immediately (NSError code 1 / 2 in
+    /// SFExtensionErrorDomain). If the extension is enabled (even if Safari
+    /// is not running), the call either succeeds or fails with a different
+    /// error — in both cases we treat the extension as reachable to avoid
+    /// false-positive banners.
+    ///
+    /// Uses the `"csc:probe"` message name (unknown messages are silently
+    /// dropped by the extension's background page, so there are no side
+    /// effects).
+    ///
+    /// Always sets `extensionReachable` — callers should reset to `nil`
+    /// only when the probe is genuinely unknown (e.g. before first refresh).
+    func probeExtensionReachability() async {
+        await withCheckedContinuation { continuation in
+            SFSafariApplication.dispatchMessage(
+                withName: "csc:probe",
+                toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                userInfo: nil
+            ) { error in
+                Task { @MainActor [weak self] in
+                    guard let self else { continuation.resume(); return }
+                    if let nsErr = error as NSError?, nsErr.code == 1 {
+                        // Error code 1 is the canonical "extension not found /
+                        // not enabled" sentinel from Safari. Show the banner.
+                        self.extensionReachable = false
+                    } else {
+                        // No error means the extension received the message.
+                        // Any other error (e.g. Safari not running, timed out,
+                        // etc.) is ambiguous — don't show a false-positive
+                        // banner; treat as reachable.
+                        self.extensionReachable = true
+                    }
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     func refreshSafariRunning() {

@@ -164,13 +164,23 @@ public final class AppleScriptBridge: WindowControlBridge {
         _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
     }
 
+    /// Maximum wall time to wait for the front-window URL probe before
+    /// declaring a gate miss. Bounded so a wedged AppleEvents round-trip
+    /// (Safari beachballing, system-wide AE daemon stall, etc.) can't
+    /// freeze the mouse hot path indefinitely. 200ms is well over typical
+    /// AE latency (single-digit ms) but short enough that a user-visible
+    /// click can still fall through to the JS synthetic fallback before
+    /// the MCP client gives up. Exposed as a constant for testability /
+    /// future tuning.
+    public static let frontWindowURLProbeTimeout: DispatchTimeInterval = .milliseconds(200)
+
     /// Returns the URL of the current tab of Safari's front window.
     ///
     /// Used by the mouse fast-path predicate in `ToolDispatcher` to check
     /// whether the target tab's window is already the key window, without
     /// any active foreground activation. The caller treats any thrown error
-    /// as a predicate miss (→ JS fallback); errors are never surfaced to the
-    /// MCP client on the mouse path.
+    /// (or nil URL) as a predicate miss (→ JS fallback); errors are never
+    /// surfaced to the MCP client on the mouse path.
     ///
     /// Script does NOT call `activate` — the strict no-activate invariant
     /// applies here as everywhere else. This is the same Apple Events
@@ -178,12 +188,89 @@ public final class AppleScriptBridge: WindowControlBridge {
     /// of which are already granted. `isJavaScriptCall: false` ensures
     /// that a transient `1002` is surfaced as a generic script failure
     /// rather than a spurious "Develop menu" permission denial.
+    ///
+    /// ## Bounded timeout (Task H-5)
+    ///
+    /// `NSAppleScript.executeAndReturnError` blocks the calling thread for
+    /// the full duration of the Apple Event round-trip. On the mouse fast
+    /// path this runs synchronously per click, so an unbounded wait would
+    /// let a single wedged probe freeze every subsequent gesture. We
+    /// dispatch the AppleScript execution onto a background queue and
+    /// wait on a `DispatchSemaphore` with `frontWindowURLProbeTimeout` —
+    /// on timeout we throw `BridgeError.appleScriptFailed`, which the
+    /// dispatcher's `try?` converts into a predicate miss (→ JS fallback).
+    ///
+    /// The dispatched closure is allowed to keep running after a timeout
+    /// (we cannot cancel a synchronous AppleScript call); its eventual
+    /// result is simply discarded. The cost is one orphan background
+    /// thread per stalled probe, which is acceptable given the failure
+    /// is itself a degraded state the user/host should already be aware of.
     public func frontWindowCurrentTabURL() throws -> String {
         let source = """
         tell application "Safari" to return URL of current tab of front window
         """
-        let descriptor = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
-        return descriptor.stringValue ?? ""
+
+        // Box the result so the background closure can hand it back.
+        // We use a final class because Swift closures can't mutate a
+        // captured `var` of a value type across threads safely.
+        final class ProbeBox {
+            var result: Result<String, Error>?
+        }
+        let box = ProbeBox()
+        let semaphore = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // `self` may be released if the bridge is torn down while the
+            // probe is in flight. Treat that as a benign cancel — the
+            // foreground caller has already timed out and moved on.
+            guard let self else {
+                box.result = .failure(BridgeError.appleScriptFailed(
+                    message: "AppleScriptBridge deallocated during front-window URL probe",
+                    code: 0
+                ))
+                semaphore.signal()
+                return
+            }
+            do {
+                let descriptor = try self.executeAppleScript(
+                    source,
+                    target: Self.safariBundleId,
+                    isJavaScriptCall: false
+                )
+                box.result = .success(descriptor.stringValue ?? "")
+            } catch {
+                box.result = .failure(error)
+            }
+            semaphore.signal()
+        }
+
+        if semaphore.wait(timeout: .now() + Self.frontWindowURLProbeTimeout) == .timedOut {
+            // The probe is still running on the background queue. Its
+            // eventual completion will write into `box.result` and signal
+            // a semaphore nobody is waiting on — both are harmless. From
+            // the caller's perspective we report a script failure; the
+            // dispatcher swallows it via `try?` and falls through to the
+            // JS synthetic-event path.
+            throw BridgeError.appleScriptFailed(
+                message: "front-window URL probe exceeded \(Self.frontWindowURLProbeTimeout) timeout",
+                code: 0
+            )
+        }
+
+        switch box.result {
+        case .success(let url):
+            return url
+        case .failure(let error):
+            throw error
+        case .none:
+            // Should be unreachable: the semaphore can only be signalled
+            // after `box.result` is set. Guard against a future refactor
+            // by surfacing a recognizable script failure.
+            throw BridgeError.appleScriptFailed(
+                message: "front-window URL probe signalled without result",
+                code: 0
+            )
+        }
     }
 
     /// Runs `js` inside Safari's active tab via `do JavaScript`. The user

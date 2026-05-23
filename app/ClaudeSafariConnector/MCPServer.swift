@@ -78,6 +78,24 @@ final class MCPServer {
     /// Sole writer hops onto this queue before emitting.
     private let writeQueue = DispatchQueue(label: "com.rungie.claude-in-safari.mcp.write")
 
+    /// Cap on concurrent in-flight `tools/call` handlers (Task H-4).
+    ///
+    /// Without a cap, each incoming `tools/call` spawns an unbounded
+    /// `Task.detached` — a misbehaving or overzealous client can fan out
+    /// thousands of in-flight invocations, each holding an IPC slot, a
+    /// heartbeat write, and potentially an Apple-Events probe. Beyond
+    /// memory pressure this starves the mailbox of useful work and can
+    /// queue responses indefinitely.
+    ///
+    /// 32 is a deliberate ceiling: well above realistic concurrency for a
+    /// human-driven session (typically 1–4) and high enough that automated
+    /// agents using parallel tool batches (computer_batch, browser_batch)
+    /// stay below the cap, but low enough that a runaway loop is bounded.
+    /// Excess calls queue automatically — the AsyncSemaphore awaits a slot
+    /// before doing work, so callers see backpressure rather than rejection.
+    static let toolsCallConcurrencyLimit = 32
+    private let toolsCallLimiter = AsyncSemaphore(value: MCPServer.toolsCallConcurrencyLimit)
+
     init(registry: ToolRegistry, dispatcher: ToolDispatcher) {
         self.registry = registry
         self.dispatcher = dispatcher
@@ -187,6 +205,11 @@ final class MCPServer {
             handleToolsList(req)
         case "tools/call":
             // Async — we return the response when the dispatcher resolves.
+            // Concurrency is bounded by `toolsCallLimiter` inside the
+            // handler itself (acquire-on-entry, release-on-exit). The
+            // detached Task still launches immediately so the await on
+            // the limiter does not block stdin parsing — excess calls
+            // queue inside the semaphore rather than the dispatch loop.
             Task.detached { [weak self] in
                 await self?.handleToolsCall(req)
             }
@@ -253,6 +276,22 @@ final class MCPServer {
     }
 
     private func handleToolsCall(_ req: RPCRequest) async {
+        // H-4: cap concurrent in-flight invocations. Acquire BEFORE we
+        // start any work; release in a defer so every exit path (early
+        // validation failure, dispatcher throw, normal success) returns
+        // the slot. The await is the only place an excess call parks —
+        // backpressure is naturally surfaced as queueing.
+        await toolsCallLimiter.wait()
+        defer { Task { await toolsCallLimiter.signal() } }
+
+        // Task #6: write a heartbeat file on every tools/call so the
+        // SwiftUI status view can show a live "MCP session active"
+        // indicator. Best-effort — errors are swallowed inside the
+        // helper; if the App Group container is unavailable or a write
+        // races, the UI just shows "idle". Fire-and-forget on a detached
+        // Task so the heartbeat write never blocks the tool dispatch.
+        Task.detached { MCPHeartbeatWriter.recordCall() }
+
         guard case let .object(params)? = req.params else {
             sendError(id: req.id, code: -32602, message: "Invalid params: expected object")
             return
@@ -465,6 +504,15 @@ final class MCPServer {
     /// log to stderr and exit non-zero so the host can distinguish an
     /// honest EOF (exit 0) from an aborted run (exit 1) and the process
     /// is reaped cleanly so the host can relaunch us on the next request.
+    ///
+    /// Before any forced `Darwin.exit(1)` we call `MCPServerCleanup.cleanupNow()`
+    /// to unlink the per-server socket and lockfile. `atexit` handlers do NOT
+    /// run on a hard `exit(3)` call after a fatal stdout failure (well, they
+    /// do — but only after main returns; the cleanup here is belt-and-braces
+    /// to avoid relying on atexit semantics under unusual signal/state). Skipping
+    /// this would leave stale `<uuid>.sock` and `<uuid>.sock.lock` files in the
+    /// App Group container until the startup reaper sweeps them on the next
+    /// launch (Task M-4).
     private func emit(_ value: JSONValue) {
         let line = jsonString(from: value) + "\n"
         guard let data = line.data(using: .utf8) else { return }
@@ -479,12 +527,14 @@ final class MCPServer {
                         let e = errno
                         let msg = "MCPServer: stdout write failed (errno=\(e)); shutting down\n"
                         FileHandle.standardError.write(Data(msg.utf8))
+                        MCPServerCleanup.cleanupNow()
                         Darwin.exit(1)
                     }
                     if n == 0 {
                         FileHandle.standardError.write(
                             Data("MCPServer: stdout returned 0 bytes; shutting down\n".utf8)
                         )
+                        MCPServerCleanup.cleanupNow()
                         Darwin.exit(1)
                     }
                     written += n
@@ -501,6 +551,52 @@ final class MCPServer {
             return String(data: data, encoding: .utf8) ?? "null"
         } catch {
             return "null"
+        }
+    }
+}
+
+/// Async-friendly counting semaphore. Backed by an actor so the count and
+/// waiter queue are mutated under serial isolation; `wait()` suspends
+/// (rather than blocking a thread) when no permits are available, and
+/// `signal()` resumes the longest-waiting awaiter in FIFO order.
+///
+/// Used by `MCPServer` to cap concurrent `tools/call` handlers (H-4). The
+/// semantics match `DispatchSemaphore` for the non-contended case
+/// (`wait` decrements, `signal` increments) but cooperate with Swift
+/// concurrency so a parked awaiter does not occupy an actor thread.
+///
+/// Not generally reusable as a library: there is no `wait(timeout:)`
+/// because no caller in this codebase needs one — H-4 wants pure
+/// backpressure, not timeout-and-drop semantics.
+actor AsyncSemaphore {
+    private var permits: Int
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(value: Int) {
+        precondition(value >= 0, "AsyncSemaphore initial value must be non-negative")
+        self.permits = value
+    }
+
+    /// Acquire one permit, suspending until one is available. FIFO order.
+    func wait() async {
+        if permits > 0 {
+            permits -= 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    /// Release one permit. If any awaiter is parked, resume the
+    /// longest-waiting one instead of incrementing the count (avoids a
+    /// brief permits++ → permits-- round-trip).
+    func signal() {
+        if waiters.isEmpty {
+            permits += 1
+        } else {
+            let next = waiters.removeFirst()
+            next.resume()
         }
     }
 }
