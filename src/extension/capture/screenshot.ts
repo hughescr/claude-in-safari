@@ -59,7 +59,7 @@ function findTabsUpdateForActivate(browser: CaptureBrowserApi): TabsUpdateFn | u
     // boundary cast: CaptureBrowserApi only declares the minimum static shape; tabs.update exists at runtime in the Safari polyfill but is intentionally omitted from the static interface so test browsers with `{url}`-shaped updates (the contract browser) don't have to widen
     const t = (browser as unknown as { tabs?: { update?: unknown } }).tabs;
     if(t && typeof t.update === 'function') {
-        return t.update as TabsUpdateFn;
+        return t.update.bind(t) as TabsUpdateFn;
     }
     return undefined;
 }
@@ -68,7 +68,7 @@ function findWindowsUpdate(browser: CaptureBrowserApi): WindowsUpdateFn | undefi
     // boundary cast: same reasoning as findTabsUpdateForActivate — minimum declared surface; runtime probe for the optional capability
     const w = (browser as unknown as { windows?: { update?: unknown } }).windows;
     if(w && typeof w.update === 'function') {
-        return w.update as WindowsUpdateFn;
+        return w.update.bind(w) as WindowsUpdateFn;
     }
     return undefined;
 }
@@ -81,7 +81,7 @@ function findTabsQuery(browser: CaptureBrowserApi): TabsQueryFn | undefined {
     // boundary cast: tabs.query exists at runtime in the Safari polyfill but is not on the typed CaptureBrowserApi surface.
     const t = (browser as unknown as { tabs?: { query?: unknown } }).tabs;
     if(t && typeof t.query === 'function') {
-        return t.query as TabsQueryFn;
+        return t.query.bind(t) as TabsQueryFn;
     }
     return undefined;
 }
