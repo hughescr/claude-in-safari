@@ -711,13 +711,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - Show-UI arbitration (MCP mode)
 
-    /// Handle a show-UI Darwin notification, ensuring exactly one process
-    /// surfaces the connector window.
+    /// Handle a show-UI request (Darwin notification or deep-link URL), ensuring
+    /// exactly one process surfaces the connector window.
+    ///
+    /// - Parameter tab: The tab to navigate to once the window is raised.
+    ///   Defaults to `.status` for the Darwin-notification path (toolbar button).
+    ///   The deep-link URL path passes `.settings` when the URL is
+    ///   `claude-safari-connector://settings`.
     ///
     /// Three cases:
     /// 1. **This process already owns the window** (`window != nil`): just
-    ///    raise it. The lock is already held from when we first opened the
-    ///    window; no re-claim needed.
+    ///    raise it to the requested tab. The lock is already held from when we
+    ///    first opened the window; no re-claim needed.
     /// 2. **Window claim acquired** (`windowClaim.tryAcquire() == true`):
     ///    this process won the race — build and raise the window and hold the
     ///    claim for its lifetime.
@@ -726,10 +731,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     ///    window.
     ///
     /// Must be called on the main thread (all AppKit access is main-thread-only).
-    func handleShowUIRequest() {
+    func handleShowUIRequest(tab: Tab = .status) {
         // Case 1: this instance already owns the visible window — just raise it.
         if window != nil {
-            navigateTo(tab: .status)
+            navigateTo(tab: tab)
             return
         }
 
@@ -740,7 +745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        navigateTo(tab: .status)
+        navigateTo(tab: tab)
 
         // Defensive: if navigateTo somehow didn't build a window (e.g. called
         // before applicationDidFinishLaunching), release the claim immediately
@@ -770,12 +775,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - URL-scheme handling
 
     /// Called by LaunchServices when a `claude-safari-connector://` URL is
-    /// opened — both for cold launches and for already-running instances
-    /// (the latter is the common case from the toolbar button).
+    /// opened — both for cold launches and for already-running instances.
+    ///
+    /// Routes through `handleShowUIRequest(tab:)` rather than `navigateTo`
+    /// directly so that MCP-mode processes participate in the flock-protected
+    /// window-claim arbitration (UIWindowClaim). This ensures exactly one
+    /// window surfaces even when the .appex fires both a Darwin notification
+    /// (fast-path for alive processes) and an `NSWorkspace.open` URL (zero-
+    /// instance launch path) simultaneously.
+    ///
+    /// In UI mode `windowClaim` is `nil`, so `handleShowUIRequest` falls
+    /// through to `navigateTo` immediately — behaviour is unchanged.
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
             if let tab = parseDeepLink(url) {
-                navigateTo(tab: tab)
+                handleShowUIRequest(tab: tab)
                 return
             }
         }

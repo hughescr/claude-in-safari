@@ -128,4 +128,23 @@ final class SafariWebExtensionHandlerTests: XCTestCase {
         XCTAssertEqual(resp.id, "rt-1")
         XCTAssertEqual(resp.ok, true)
     }
+
+    // MARK: - showUILaunchURL
+
+    func testShowUILaunchURLHasCorrectSchemeAndHost() {
+        let url = SafariWebExtensionHandler.showUILaunchURL()
+        XCTAssertEqual(url.scheme, "claude-safari-connector",
+                       "show-UI URL must use the app's custom URL scheme")
+        XCTAssertEqual(url.host, "status",
+                       "show-UI URL must target the status tab (zero-instance launch path)")
+    }
+
+    func testShowUILaunchURLIsConsistentWithParseDeepLink() {
+        // The URL the .appex fires must round-trip through parseDeepLink to
+        // .status so the UI app navigates to the right place.
+        let url = SafariWebExtensionHandler.showUILaunchURL()
+        let tab = parseDeepLink(url)
+        XCTAssertEqual(tab, .status,
+                       "showUILaunchURL must parse to .status via parseDeepLink")
+    }
 }

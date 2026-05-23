@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SafariServices
 import notify
@@ -37,6 +38,17 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     // MARK: - NSExtensionRequestHandling
 
     // MARK: - Show-UI signal recognizer
+
+    /// The URL opened via LaunchServices when the toolbar button signals show-UI.
+    ///
+    /// Extracted as a pure static function so unit tests can assert the correct
+    /// scheme and host without importing or mocking `NSWorkspace`.
+    static func showUILaunchURL() -> URL {
+        // Force-unwrap is safe: the literal is a compile-time constant that
+        // will always produce a valid URL.
+        // swiftlint:disable:next force_unwrapping
+        URL(string: "claude-safari-connector://status")!
+    }
 
     /// Returns `true` iff `raw` is a `csc:show-ui` signal from the toolbar button.
     ///
@@ -98,6 +110,30 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         if Self.isShowUISignal(raw) {
             logger.info("beginRequest: received csc:show-ui signal — posting Darwin notification")
             notify_post(AppConstants.showUINotificationName)
+
+            // Belt-and-suspenders zero-instance launch: open the custom URL
+            // scheme via LaunchServices so that, when no MCP-server process is
+            // alive to receive the Darwin notification above, LaunchServices
+            // launches a fresh ClaudeSafariConnector.app UI instance.
+            //
+            // When one or more MCP-server processes ARE alive the Darwin
+            // notification already woke them; this open() call is a harmless
+            // no-op for them (an already-running process receives
+            // application(_:open:) and the flock ensures exactly one window
+            // appears). Either way, the flock in UIWindowClaim arbitrates.
+            //
+            // NSWorkspace.shared.open(_:) is permitted from a sandboxed .appex:
+            // it routes through LaunchServices (an IPC call) and does not touch
+            // the filesystem. Any failure (sandbox denial, misconfigured LS
+            // registration) is non-fatal — the Darwin notification is the
+            // fast-path for alive processes.
+            let launchURL = Self.showUILaunchURL()
+            if !NSWorkspace.shared.open(launchURL) {
+                logger.warning(
+                    "beginRequest: NSWorkspace.open(\(launchURL.absoluteString, privacy: .public)) returned false — LaunchServices could not find a handler"
+                )
+            }
+
             // Ack the extension with a minimal well-formed response. We fabricate
             // a zero-UUID response because there is no envelope id or mcpUuid to
             // echo back; the JS side fire-and-forgets and ignores the reply.
