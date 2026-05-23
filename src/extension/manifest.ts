@@ -184,8 +184,8 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         manifest_version: 3,
         name:             'Claude Safari Connector',
         description:
-            'Bridges Safari to the Claude Code MCP-style tool dispatcher, '
-            + 'mirroring the upstream Claude in Chrome connector surface.',
+            'Browser automation for Claude Code and Claude Desktop. '
+            + 'Same MCP tool surface as Claude in Chrome.',
         version,
         icons:      iconSet,
         background: {
