@@ -48,7 +48,7 @@ interface RuntimeMessageBus {
     }
 }
 
-installShims();
+void installShims();
 
 const browserApi = (globalThis as { browser?: RuntimeMessageBus, chrome?: RuntimeMessageBus })
     .browser
