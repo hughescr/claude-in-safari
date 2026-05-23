@@ -7,6 +7,14 @@ struct StatusView: View {
     /// MCP heartbeat reader — created once, polled while the view is visible.
     @StateObject private var heartbeatReader = MCPHeartbeatReaderViewModel()
 
+    /// Tracks whether the user has dismissed the "all set" success banner
+    /// for this session. Intentionally not persisted — the banner is a
+    /// lightweight celebration anchor, not a permanent UI element.
+    @State private var dismissedSuccessBanner = false
+
+    /// Tracks the transient "Copied!" label on the /mcp clipboard button.
+    @State private var mcpCommandCopied = false
+
     /// Used to disambiguate when there are 0 vs. multiple Claude installs
     /// detected. We prefer an install we already have a registration for
     /// (so the prominent "Connect to Claude" button targets the one the
@@ -26,6 +34,12 @@ struct StatusView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                // "All set" success banner — only shown when fully onboarded
+                // and not yet dismissed this session. Placed first so it's
+                // the highest-salience element when everything is working.
+                if state.isFullyOnboarded && !dismissedSuccessBanner {
+                    fullyOnboardedBanner
+                }
                 // Safari extension reachability banner (shown above detail card
                 // when extension is confirmed unreachable).
                 if state.extensionReachable == false {
@@ -51,6 +65,39 @@ struct StatusView: View {
     }
 
     // MARK: Sections
+
+    /// Green banner shown when all four onboarding prerequisites are met.
+    /// Dismissible for this session only — no UserDefaults persistence.
+    private var fullyOnboardedBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(.green)
+                Text("All set! Claude Safari Connector is ready.")
+                    .fontWeight(.semibold)
+                Spacer()
+                Button {
+                    dismissedSuccessBanner = true
+                } label: {
+                    Image(systemName: "xmark")
+                        .foregroundStyle(.secondary)
+                        .imageScale(.small)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+            Text("Open Claude Code or Claude Desktop and ask Claude to do something in Safari — e.g., \"list my open Safari tabs.\"")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(Color.green.opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.green.opacity(0.5), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
 
     /// Yellow banner shown when `SFSafariApplication.getActiveTab` confirms
     /// the extension is not enabled.
@@ -303,19 +350,34 @@ struct StatusView: View {
                     detail: path.path
                 )
                 // Restart reminder — Claude caches its MCP config on startup.
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Restart Claude Code (or Claude Desktop) to pick up the new MCP server.")
-                            .fontWeight(.semibold)
-                        Text("Claude caches its config on startup.")
-                            .foregroundStyle(.secondary)
-                        Text("Tip: After restarting, run /mcp in Claude Code to verify the new server is loaded.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Restart Claude Code (or Claude Desktop) to pick up the new MCP server.")
+                                .fontWeight(.semibold)
+                            Text("Claude caches its config on startup.")
+                                .foregroundStyle(.secondary)
+                            Text("Tip: After restarting, run /mcp in Claude Code to verify the new server is loaded.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
                     }
-                    Spacer()
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("/mcp", forType: .string)
+                        mcpCommandCopied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            mcpCommandCopied = false
+                        }
+                    } label: {
+                        Text(mcpCommandCopied ? "Copied!" : "Copy `/mcp` command")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(10)
                 .background(Color.yellow.opacity(0.12))

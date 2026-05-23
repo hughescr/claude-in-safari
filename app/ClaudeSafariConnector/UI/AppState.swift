@@ -84,6 +84,16 @@ final class AppState: ObservableObject {
         registrationStatuses.values.contains(where: { $0 == .alreadyInstalledHere })
     }
 
+    /// True when all four prerequisites for a working setup are met:
+    /// registered, Accessibility granted, Apple Events granted, extension reachable.
+    /// Used by StatusView to surface an explicit "you're done" anchor.
+    var isFullyOnboarded: Bool {
+        isRegistered
+            && accessibilityGranted
+            && appleEventsStatus == .granted
+            && extensionReachable == true
+    }
+
     var headlineStatus: String {
         return isConnected ? "Status: Connected to Claude" : "Status: Not connected"
     }
