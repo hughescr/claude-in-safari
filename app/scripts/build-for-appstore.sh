@@ -25,7 +25,8 @@
 #      keychain (downloaded from developer.apple.com or created via Xcode).
 #      Automatic signing handles the *profile*, not the cert — the cert
 #      must already be in the keychain.
-#   2. App Store Connect API key configured in Xcode → Settings → Accounts.
+#   2. App Store Connect API key installed at the path xcodebuild
+#      auto-discovers: ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8.
 #      With this in place, `xcodebuild -allowProvisioningUpdates` auto-creates,
 #      fetches, and installs App Store provisioning profiles for both the
 #      host .app and the embedded .appex on demand. No manual profile
@@ -36,21 +37,35 @@
 #      Apple needs the app record to exist before profiles can be resolved.
 #   4. bun on PATH (https://bun.sh) and xcodegen (`brew install xcodegen`).
 #
-# One-time API key setup (Xcode + App Store Connect):
-#   a. Sign in to https://appstoreconnect.apple.com → Users and Access → Keys
-#      (the Integrations / Team Keys tab — requires Admin role on the team).
-#   b. Click "Generate API Key" (or the "+" button). Give it a name, choose
-#      access role "Developer" (or "App Manager" — both can fetch profiles),
-#      and click Generate. Download the resulting `.p8` file IMMEDIATELY —
-#      Apple only lets you download it once. Save it somewhere safe
-#      (e.g. ~/Library/MobileDevice/Keys/ or a password manager).
-#   c. On the same Keys page, note the Key ID (10-char string next to the
-#      key) and the Issuer ID (UUID shown at the top of the page).
-#   d. In Xcode → Settings → Accounts, click the "+" button at the bottom
-#      left → choose "App Store Connect" → paste the Key ID, paste the
-#      Issuer ID, and select the .p8 file you downloaded. Click Add.
-#   e. Once added, `xcodebuild -allowProvisioningUpdates` in this script
-#      can auto-create, fetch, and install profiles via Apple's API.
+# One-time API key setup (filesystem auto-discovery):
+#   a. Sign in to https://appstoreconnect.apple.com → Users and Access →
+#      Keys tab (requires Admin role on the team).
+#   b. Click the "+" button (labelled "Generate API Key" if the list is
+#      empty). Name the key (e.g. "MAS distribution"); pick access role
+#      "App Manager" (or "Developer" for minimum privilege — both can
+#      fetch profiles). Click Generate.
+#   c. The Keys page now lists the new key with a Key ID (10-character
+#      string, e.g. 2X9R4HXF34) and shows the Issuer ID (UUID) at the
+#      top of the page.
+#   d. Click "Download API Key" — Apple only lets you download a given
+#      .p8 ONCE. The downloaded filename is already AuthKey_<KEY_ID>.p8;
+#      keep that exact name.
+#   e. Install it at the path xcodebuild auto-discovers:
+#        mkdir -p ~/.appstoreconnect/private_keys
+#        mv ~/Downloads/AuthKey_<KEY_ID>.p8 ~/.appstoreconnect/private_keys/
+#   f. Done. `xcodebuild -allowProvisioningUpdates` in this script will
+#      auto-discover the key at that path and use it to create/fetch/install
+#      profiles via Apple's API. No Xcode UI configuration is required.
+#
+# Alternative: explicit CLI flags (useful for CI / non-interactive contexts).
+# This script relies on the auto-discovery path above, but you can also pass
+# the key info directly to xcodebuild:
+#       xcodebuild ... -allowProvisioningUpdates \
+#           -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8 \
+#           -authenticationKeyID <KEY_ID> \
+#           -authenticationKeyIssuerID <ISSUER_UUID>
+# The IssuerID is the UUID at the top of the Keys page (shared across all
+# keys on the team); the KeyID is the 10-character ID of the specific .p8.
 #
 # Usage (from any directory):
 #   app/scripts/build-for-appstore.sh
@@ -68,7 +83,7 @@
 #
 # After this script succeeds, upload the resulting .pkg with:
 #
-#   # Modern (requires API key set up in Xcode → Settings → Accounts):
+#   # Modern (uses an app-specific password tied to your Apple ID):
 #   xcrun altool --upload-app -f <pkg> --type osx \
 #       --apple-id <APPLE_ID> --password <APP_SPECIFIC_PASSWORD>
 #
@@ -147,9 +162,10 @@ echo "Xcode major version: ${XCODE_MAJOR} → export method: ${EXPORT_METHOD}"
 # We use the archive + exportArchive flow because distribution signing is
 # only wired up by Xcode in the archive context. `-allowProvisioningUpdates`
 # lets xcodebuild talk to Apple's API (via the App Store Connect API key
-# configured in Xcode → Settings → Accounts) to auto-create the App Group
-# identifier, App ID capability links, and App Store provisioning profiles
-# for both bundle IDs (${HOST_BUNDLE_ID} and ${EXT_BUNDLE_ID}) on demand.
+# auto-discovered at ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8)
+# to auto-create the App Group identifier, App ID capability links, and
+# App Store provisioning profiles for both bundle IDs (${HOST_BUNDLE_ID}
+# and ${EXT_BUNDLE_ID}) on demand.
 #
 # CODE_SIGN_STYLE=Automatic is explicit (it's the project default too) to
 # make the intent obvious. We deliberately do NOT pass
@@ -175,12 +191,13 @@ xcodebuild archive \
     CODE_SIGN_STYLE=Automatic \
     DEVELOPMENT_TEAM="${TEAM_ID}" \
     || die "xcodebuild archive failed — check the output above for details. \
-Most common cause: no App Store Connect API key is configured in \
-Xcode → Settings → Accounts, so -allowProvisioningUpdates cannot auto-create \
-or fetch App Store profiles for ${HOST_BUNDLE_ID} and ${EXT_BUNDLE_ID}. \
-See the 'One-time API key setup' section at the top of this script. \
-The 'Apple Distribution: Craig Hughes (GVYZ6YPF25)' cert must also be in \
-your login keychain (automatic signing picks the cert but does not install it)."
+Most common cause: no App Store Connect API key is installed at \
+~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8, so \
+-allowProvisioningUpdates cannot auto-create or fetch App Store profiles \
+for ${HOST_BUNDLE_ID} and ${EXT_BUNDLE_ID}. See the 'One-time API key \
+setup' section at the top of this script. The 'Apple Distribution: Craig \
+Hughes (GVYZ6YPF25)' cert must also be in your login keychain (automatic \
+signing picks the cert but does not install it)."
 
 step "Writing ExportOptions.plist (method=${EXPORT_METHOD}, signingStyle=automatic)"
 cat > "${EXPORT_OPTIONS_PLIST}" <<EOF
