@@ -11,7 +11,9 @@
 #                          auto-creates / fetches / installs profiles for
 #                          both bundle IDs)
 #   - Export method:       app-store-connect (Xcode 15+) / app-store (older)
-#   - Output:              ${BUILD_DIR}/Export/ClaudeSafariConnector.pkg
+#   - Output:              ${BUILD_DIR}/Export-AppStore/*.pkg
+#                          (Xcode derives the basename from CFBundleName,
+#                          i.e. "Claude Safari Connector.pkg" with spaces)
 #
 # This script does NOT:
 #   - Install to /Applications (the App Store installs the user copy)
@@ -26,7 +28,7 @@
 #      Automatic signing handles the *profile*, not the cert — the cert
 #      must already be in the keychain.
 #   2. App Store Connect API key installed at the path xcodebuild
-#      auto-discovers: ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8.
+#      auto-discovers: ~/.appstoreconnect/private_keys/ApiKey_<KEY_ID>.p8.
 #      With this in place, `xcodebuild -allowProvisioningUpdates` auto-creates,
 #      fetches, and installs App Store provisioning profiles for both the
 #      host .app and the embedded .appex on demand. No manual profile
@@ -48,11 +50,11 @@
 #      string, e.g. 2X9R4HXF34) and shows the Issuer ID (UUID) at the
 #      top of the page.
 #   d. Click "Download API Key" — Apple only lets you download a given
-#      .p8 ONCE. The downloaded filename is already AuthKey_<KEY_ID>.p8;
+#      .p8 ONCE. The downloaded filename is already ApiKey_<KEY_ID>.p8;
 #      keep that exact name.
 #   e. Install it at the path xcodebuild auto-discovers:
 #        mkdir -p ~/.appstoreconnect/private_keys
-#        mv ~/Downloads/AuthKey_<KEY_ID>.p8 ~/.appstoreconnect/private_keys/
+#        mv ~/Downloads/ApiKey_<KEY_ID>.p8 ~/.appstoreconnect/private_keys/
 #   f. Done. `xcodebuild -allowProvisioningUpdates` in this script will
 #      auto-discover the key at that path and use it to create/fetch/install
 #      profiles via Apple's API. No Xcode UI configuration is required.
@@ -61,7 +63,7 @@
 # This script relies on the auto-discovery path above, but you can also pass
 # the key info directly to xcodebuild:
 #       xcodebuild ... -allowProvisioningUpdates \
-#           -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8 \
+#           -authenticationKeyPath ~/.appstoreconnect/private_keys/ApiKey_<KEY_ID>.p8 \
 #           -authenticationKeyID <KEY_ID> \
 #           -authenticationKeyIssuerID <ISSUER_UUID>
 # The IssuerID is the UUID at the top of the Keys page (shared across all
@@ -162,7 +164,7 @@ echo "Xcode major version: ${XCODE_MAJOR} → export method: ${EXPORT_METHOD}"
 # We use the archive + exportArchive flow because distribution signing is
 # only wired up by Xcode in the archive context. `-allowProvisioningUpdates`
 # lets xcodebuild talk to Apple's API (via the App Store Connect API key
-# auto-discovered at ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8)
+# auto-discovered at ~/.appstoreconnect/private_keys/ApiKey_<KEY_ID>.p8)
 # to auto-create the App Group identifier, App ID capability links, and
 # App Store provisioning profiles for both bundle IDs (${HOST_BUNDLE_ID}
 # and ${EXT_BUNDLE_ID}) on demand.
@@ -177,7 +179,6 @@ BUILD_DIR="${TMPDIR%/}/claude-safari-build"
 ARCHIVE_PATH="${BUILD_DIR}/ClaudeSafariConnector-AppStore.xcarchive"
 EXPORT_DIR="${BUILD_DIR}/Export-AppStore"
 EXPORT_OPTIONS_PLIST="${BUILD_DIR}/ExportOptions-AppStore.plist"
-PKG_PATH="${EXPORT_DIR}/ClaudeSafariConnector.pkg"
 
 step "Archiving Release configuration (xcodebuild archive)"
 rm -rf "${ARCHIVE_PATH}"
@@ -192,7 +193,7 @@ xcodebuild archive \
     DEVELOPMENT_TEAM="${TEAM_ID}" \
     || die "xcodebuild archive failed — check the output above for details. \
 Most common cause: no App Store Connect API key is installed at \
-~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8, so \
+~/.appstoreconnect/private_keys/ApiKey_<KEY_ID>.p8, so \
 -allowProvisioningUpdates cannot auto-create or fetch App Store profiles \
 for ${HOST_BUNDLE_ID} and ${EXT_BUNDLE_ID}. See the 'One-time API key \
 setup' section at the top of this script. The 'Apple Distribution: Craig \
@@ -226,10 +227,15 @@ xcodebuild -exportArchive \
 
 # ---------------------------------------------------------------------------
 # 5. Verify the .pkg exists.
+#
+# Xcode derives the .pkg basename from CFBundleName (currently "Claude Safari
+# Connector", with spaces), so don't hard-code it — glob for any .pkg in the
+# export dir and pick the first one (there should only be one).
 # ---------------------------------------------------------------------------
 step "Verifying exported .pkg"
-[[ -f "${PKG_PATH}" ]] \
-    || die "Expected .pkg not found at: ${PKG_PATH}"
+PKG_PATH="$(find "${EXPORT_DIR}" -maxdepth 1 -name '*.pkg' -print -quit)"
+[[ -n "${PKG_PATH}" && -f "${PKG_PATH}" ]] \
+    || die "No .pkg found in ${EXPORT_DIR}. Expected Xcode to produce one. Check the exportArchive output above."
 echo "Found: ${PKG_PATH}"
 
 # Show signing metadata for quick sanity check.
