@@ -1,4 +1,4 @@
-# Claude Safari Connector — Native macOS App
+# MCP Connector — Native macOS App
 
 This directory contains the Swift / Xcode side of the project: a Mac App Store
 `.app` that bundles a Safari Web Extension (`.appex`) and doubles as the MCP

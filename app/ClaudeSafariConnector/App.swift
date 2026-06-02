@@ -687,7 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defer: false
         )
         win.contentViewController = host
-        win.title = "Claude Safari Connector"
+        win.title = "MCP Connector"
         // We don't persist any window state — the window is rebuilt from
         // scratch on each launch. Mark it non-restorable so macOS doesn't
         // try to invoke a (non-existent) NSWindowRestoration class on the
@@ -880,7 +880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func appDisplayName() -> String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
             ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
-            ?? "Claude Safari Connector"
+            ?? "MCP Connector"
     }
 
     /// Build a standard macOS menu bar (App / Edit / Window) and wire it

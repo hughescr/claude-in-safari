@@ -1,6 +1,6 @@
 /**
  * Toolbar-action wiring: clicking the extension's toolbar button raises the
- * native Claude Safari Connector UI window via a native-message signal.
+ * native MCP Connector UI window via a native-message signal.
  *
  * ## Mechanism
  *

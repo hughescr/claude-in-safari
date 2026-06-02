@@ -182,7 +182,7 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
     };
     return {
         manifest_version: 3,
-        name:             'Claude Safari Connector',
+        name:             'MCP Connector',
         description:
             'Browser automation for Claude Code and Claude Desktop. '
             + 'Same MCP tool surface as Claude in Chrome.',

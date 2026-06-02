@@ -73,7 +73,7 @@ struct StatusView: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.seal.fill")
                     .foregroundStyle(.green)
-                Text("All set! Claude Safari Connector is ready.")
+                Text("All set! MCP Connector is ready.")
                     .fontWeight(.semibold)
                 Spacer()
                 Button {
@@ -110,7 +110,7 @@ struct StatusView: View {
                     .fontWeight(.semibold)
                 Spacer()
             }
-            Text("The Safari extension that powers this connector hasn't been enabled yet. To enable it:\n  1. Open Safari\n  2. Choose Safari \u{2192} Settings\u{2026} \u{2192} Extensions\n  3. Tick Claude Safari Connector")
+            Text("The Safari extension that powers this connector hasn't been enabled yet. To enable it:\n  1. Open Safari\n  2. Choose Safari \u{2192} Settings\u{2026} \u{2192} Extensions\n  3. Tick MCP Connector")
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 8) {

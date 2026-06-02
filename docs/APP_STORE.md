@@ -8,7 +8,7 @@ This document captures the human-authored copy and assets for the App Store Conn
 
 ## App identity
 
-- **App Name** (30 char max): Claude Safari Connector
+- **App Name** (30 char max): MCP Connector
 - **Subtitle** (30 char max): Browser automation for Claude
 - **Bundle ID**: com.rungie.claude-in-safari
 - **Primary Category**: Developer Tools
@@ -31,7 +31,7 @@ Character count: 155 (under 170 limit).
 
 ## Full description
 
-Claude Safari Connector brings Safari into Claude's tool surface. It exposes 20 browser-automation tools — navigate, click, type, screenshot, read DOM, capture console output, inspect network activity — over a local MCP (Model Context Protocol) stdio channel. Any Claude Code or Claude Desktop session that registers the connector gains the same browser-control capabilities that Claude in Chrome provides, but targeting Safari instead.
+MCP Connector brings Safari into Claude's tool surface. It exposes 20 browser-automation tools — navigate, click, type, screenshot, read DOM, capture console output, inspect network activity — over a local MCP (Model Context Protocol) stdio channel. Any Claude Code or Claude Desktop session that registers the connector gains the same browser-control capabilities that Claude in Chrome provides, but targeting Safari instead.
 
 The connector ships as a single Mac app. That app embeds a Safari Web Extension that bridges the browser side and a SwiftUI interface for first-launch setup and permissions management. The app's binary doubles as the MCP server that Claude Code spawns; no separate daemon is required.
 
@@ -47,7 +47,7 @@ The connector ships as a single Mac app. That app embeds a Safari Web Extension 
 **Setup in three steps**
 
 1. Launch the app and click "Connect to Claude" to register the MCP server in your Claude config file automatically.
-2. In Safari → Settings → Extensions, enable the Claude Safari Connector extension.
+2. In Safari → Settings → Extensions, enable the MCP Connector extension.
 3. Restart your Claude Code or Claude Desktop session. The `mcp__claude-in-safari__*` tools appear immediately.
 
 **Designed for Claude Code developers**
@@ -176,7 +176,7 @@ All screenshots are for the **Mac** platform, 16:10 aspect ratio. Capture at 256
 
 1. **(0–5 s) Setup.** The app's first-launch window is open. The user clicks "Connect to Claude". A file picker appears; the user selects `claude_desktop_config.json`. The Status tab updates to show a green checkmark. Text overlay: "One-click MCP setup."
 
-2. **(5–10 s) Enable extension.** Cut to Safari → Settings → Extensions. The Claude Safari Connector row is ticked on. Text overlay: "Enable the Safari extension."
+2. **(5–10 s) Enable extension.** Cut to Safari → Settings → Extensions. The MCP Connector row is ticked on. Text overlay: "Enable the Safari extension."
 
 3. **(10–15 s) First tool call.** Cut to a Claude Code terminal. The user types `Take a screenshot of my current Safari tab.` and presses Return. The cursor blinks. A screenshot thumbnail appears in the response. The visible tab in Safari is MDN or GitHub. Text overlay: "Claude sees your browser."
 
@@ -184,7 +184,7 @@ All screenshots are for the **Mac** platform, 16:10 aspect ratio. Capture at 256
 
 5. **(20–25 s) Tab visibility.** The user types `What tabs do I currently have open?` Claude responds with a structured list of 5 tab titles and URLs. Safari is visible in the background with those tabs. Text overlay: "Sees every open tab."
 
-6. **(25–30 s) End card.** Cut to the app icon centered on a dark background. Text: "Claude Safari Connector" + "Available on the Mac App Store." Hold 3 s; fade out to the opening frame so the loop is seamless.
+6. **(25–30 s) End card.** Cut to the app icon centered on a dark background. Text: "MCP Connector" + "Available on the Mac App Store." Hold 3 s; fade out to the opening frame so the loop is seamless.
 
 **Production notes:**
 
@@ -203,16 +203,16 @@ _This section maps to App Store Connect → App Review Information → Notes. Co
 
 ### What this app does
 
-Claude Safari Connector is a local bridge that exposes Safari browser-automation capabilities to Anthropic's Claude AI client (Claude Code and Claude Desktop) via the Model Context Protocol (MCP) over stdio. It has two parts: a SwiftUI Mac app (which doubles as the MCP server binary) and an embedded Safari Web Extension. When Claude Code spawns the binary as a child process, the binary starts an MCP server. Tool calls from Claude Code flow over stdio → into the Swift MCP server → over a Unix-domain socket to the Safari Web Extension → into Safari's tabs and DOM → back through the same path as a response.
+MCP Connector is a local bridge that exposes Safari browser-automation capabilities to Anthropic's Claude AI client (Claude Code and Claude Desktop) via the Model Context Protocol (MCP) over stdio. It has two parts: a SwiftUI Mac app (which doubles as the MCP server binary) and an embedded Safari Web Extension. When Claude Code spawns the binary as a child process, the binary starts an MCP server. Tool calls from Claude Code flow over stdio → into the Swift MCP server → over a Unix-domain socket to the Safari Web Extension → into Safari's tabs and DOM → back through the same path as a response.
 
 No data is transmitted to any server other than through the user's own Claude client. The connector has no network calls, no analytics, no telemetry, and no account system. It is MIT-licensed and open-source: https://github.com/hughescr/claude-safari-connector.
 
 ### How to test it
 
 1. Install Claude Desktop from https://claude.ai/download (free account sufficient for testing).
-2. Launch Claude Safari Connector from /Applications.
+2. Launch MCP Connector from /Applications.
 3. Click "Connect to Claude" in the app's first-launch window. When the file picker appears, navigate to `~/Library/Application Support/Claude/` and select `claude_desktop_config.json`. The Status tab should show a green checkmark next to the config path.
-4. Open Safari → Settings → Extensions and enable the Claude Safari Connector extension. Ensure at least one tab is open (e.g. https://example.com).
+4. Open Safari → Settings → Extensions and enable the MCP Connector extension. Ensure at least one tab is open (e.g. https://example.com).
 5. Quit and relaunch Claude Desktop so it picks up the new MCP server entry.
 6. In Claude Desktop, start a new conversation and type: `Take a screenshot of my current Safari tab.`
 7. Claude issues a `computer` tool call and returns a screenshot of the visible Safari tab. The screenshot appears inline in the Claude Desktop conversation.

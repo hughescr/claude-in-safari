@@ -32,7 +32,7 @@
 #     These are structural smoke (no crash, no AE error -600 from the handler).
 #
 #   CATEGORY C — requires manual visual inspection:
-#     - A "Claude Safari Connector" window appeared after the first `open`.
+#     - A "MCP Connector" window appeared after the first `open`.
 #     This assertion requires Accessibility APIs and cannot be automated here.
 #     If a /Applications build is registered, the window should appear on that
 #     copy. If no registered copy exists, `open` will report "no application
@@ -146,7 +146,7 @@ sleep 1
 
 # *** MANUAL VISUAL CHECK (CATEGORY C) ***
 echo ""
-echo "  >>> VISUAL CHECK: Did a 'Claude Safari Connector' window appear? <<<"
+echo "  >>> VISUAL CHECK: Did a 'MCP Connector' window appear? <<<"
 echo "  >>> (Only if a /Applications copy is registered with LaunchServices)  <<<"
 echo "  >>> If NOT when one IS installed, the deep-link routing fix regressed. <<<"
 echo ""

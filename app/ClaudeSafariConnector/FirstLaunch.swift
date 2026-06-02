@@ -253,7 +253,7 @@ public final class FirstLaunchManager {
         // 2) Ask the user to grant access via NSOpenPanel.
         let panel = NSOpenPanel()
         panel.title = "Grant access to Claude config"
-        panel.message = "Pick \(install.configPath.lastPathComponent) so Claude Safari Connector can register itself."
+        panel.message = "Pick \(install.configPath.lastPathComponent) so MCP Connector can register itself."
         panel.directoryURL = install.configPath.deletingLastPathComponent()
         // `nameFieldStringValue` is an `NSSavePanel`-only property; setting it
         // on `NSOpenPanel` logs "Ignoring NSSavePanel method sent to

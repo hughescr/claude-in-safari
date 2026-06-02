@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Claude Safari Connector Extension</string>
+    <string>MCP Connector</string>
     <key>CFBundleDisplayName</key>
-    <string>Claude Safari Connector Extension</string>
+    <string>MCP Connector</string>
     <key>CFBundleShortVersionString</key>
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>

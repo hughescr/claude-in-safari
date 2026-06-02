@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Claude Safari Connector</string>
+    <string>MCP Connector</string>
     <key>CFBundleDisplayName</key>
-    <string>Claude Safari Connector</string>
+    <string>MCP Connector</string>
     <key>CFBundleShortVersionString</key>
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
@@ -31,9 +31,9 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>Claude Safari Connector controls Safari to perform browser automation tasks on your behalf.</string>
+    <string>MCP Connector controls Safari to perform browser automation tasks on your behalf.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Claude Safari Connector synthesizes mouse and keyboard events to perform browser automation tasks on your behalf, so you can ask Claude to click, type, or scroll inside Safari pages.</string>
+    <string>MCP Connector synthesizes mouse and keyboard events to perform browser automation tasks on your behalf, so you can ask Claude to click, type, or scroll inside Safari pages.</string>
     <key>NSAppleScriptEnabled</key>
     <false/>
     <key>NSSupportsAutomaticTermination</key>

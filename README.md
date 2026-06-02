@@ -1,10 +1,10 @@
-# Claude Safari Connector
+# MCP Connector
 
 > Port of Anthropic's Claude in Chrome to Safari, distributed as a single Mac App Store `.app`.
 
 ## What it is
 
-Claude Safari Connector exposes 20 MCP tools that mirror Anthropic's
+MCP Connector exposes 20 MCP tools that mirror Anthropic's
 `mcp__claude-in-chrome__*` connector, but drives Safari instead of Chrome.
 The tools are registered under the prefix `mcp__claude-in-safari__*` and
 have **character-for-character identical** names, descriptions, and JSON
@@ -212,7 +212,7 @@ between Swift and TypeScript.
 ## Troubleshooting
 
 - **"Safari extension not loading."** First, in Safari → Settings →
-  Extensions, tick the Claude Safari Connector Extension. If you built
+  Extensions, tick the MCP Connector extension. If you built
   ad-hoc or with a free personal team (so the .appex isn't signed by a
   paid Apple Developer cert), you'll also need
   **Develop → Allow Unsigned Extensions** — see
@@ -238,7 +238,7 @@ between Swift and TypeScript.
 
 ## Privacy
 
-Claude Safari Connector accesses tabs, page DOM, console output, and
+MCP Connector accesses tabs, page DOM, console output, and
 in-page network calls only on explicit tool invocation, forwards the
 results to the user's local Claude client, and stores nothing
 persistently except the user-selected MCP server registration. See

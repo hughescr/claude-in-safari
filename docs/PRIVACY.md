@@ -1,8 +1,8 @@
-# Privacy Policy — Claude Safari Connector
+# Privacy Policy — MCP Connector
 
 _Last updated: see `git log docs/PRIVACY.md` for the authoritative timestamp._
 
-This document describes what data Claude Safari Connector accesses, how it
+This document describes what data MCP Connector accesses, how it
 is used, and what controls the user retains. It is the human-readable
 companion to the technical "Known information leaks" table in
 [`docs/PROTOCOL.md`](PROTOCOL.md#known-information-leaks). When the App

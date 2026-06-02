@@ -209,7 +209,7 @@ targets:
         PRODUCT_NAME: Extension
         INFOPLIST_FILE: Extension/Info.plist
         CODE_SIGN_ENTITLEMENTS: Extension/Extension.entitlements
-        INFOPLIST_KEY_CFBundleDisplayName: "Claude Safari Connector Extension"
+        INFOPLIST_KEY_CFBundleDisplayName: "MCP Connector"
         # Modern build-setting form of the existing app-sandbox
         # entitlement in Extension.entitlements.
         ENABLE_APP_SANDBOX: YES
