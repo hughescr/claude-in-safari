@@ -44,7 +44,7 @@ If the tools still don't appear, open the app's Status tab. The "Claude installs
 Yes. MCP Connector is a standard MCP stdio server, so any MCP client can use it — not just Claude. The one-click "Connect to Claude" button only writes Claude Code and Claude Desktop config files, but other clients work just as well. Add the app's binary to that client's MCP server configuration as a `stdio` server with no arguments. The binary lives at:
 
 ```
-/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector
+/Applications/MCP Connector.app/Contents/MacOS/MCP Connector
 ```
 
 After adding it, restart your client. The `mcp__claude-in-safari__*` tools appear the same way they do in Claude.

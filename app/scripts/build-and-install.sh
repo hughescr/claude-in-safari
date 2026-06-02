@@ -80,7 +80,7 @@ die()  { echo "error: $*" >&2; exit 1; }
 # clean_stale_registrations — remove all LaunchServices entries for the
 # bundle IDs com.rungie.claude-in-safari and
 # com.rungie.claude-in-safari.Extension except the canonical
-# /Applications/ClaudeSafariConnector.app install.
+# /Applications/MCP Connector.app install.
 #
 # Two mechanisms are needed (see docs/ENTITLEMENTS.md §7):
 #   - Non-TMPDIR paths (DerivedData, app/build/): lsregister -u <path>
@@ -147,7 +147,7 @@ BUILD_DIR="${TMPDIR%/}/claude-safari-build"
 ARCHIVE_PATH="${BUILD_DIR}/ClaudeSafariConnector.xcarchive"
 EXPORT_DIR="${BUILD_DIR}/Export"
 EXPORT_OPTIONS_PLIST="${BUILD_DIR}/ExportOptions.plist"
-APP_PATH="${EXPORT_DIR}/ClaudeSafariConnector.app"
+APP_PATH="${EXPORT_DIR}/MCP Connector.app"
 APPEX_PATH="${APP_PATH}/Contents/PlugIns/Extension.appex"
 
 step "Archiving Release configuration (xcodebuild archive)"
@@ -303,14 +303,14 @@ echo "(TMPDIR-based; LS registration will be superseded by /Applications install
 # ---------------------------------------------------------------------------
 # 11. Check whether the app is currently running; bail if so.
 # ---------------------------------------------------------------------------
-step "Checking for running ClaudeSafariConnector instance"
-if pgrep -f "ClaudeSafariConnector" &>/dev/null; then
+step "Checking for running MCP Connector instance"
+if pgrep -f "MCP Connector" &>/dev/null; then
     echo >&2
-    echo "ClaudeSafariConnector is currently running." >&2
+    echo "MCP Connector is currently running." >&2
     echo "Please quit the app before installing the new version." >&2
     echo >&2
     echo "  To quit from the command line:" >&2
-    echo "    osascript -e 'quit app \"ClaudeSafariConnector\"'" >&2
+    echo "    osascript -e 'quit app \"MCP Connector\"'" >&2
     echo >&2
     echo "Re-run this script after quitting." >&2
     exit 1
@@ -319,7 +319,7 @@ fi
 # ---------------------------------------------------------------------------
 # 12. Install to /Applications.
 # ---------------------------------------------------------------------------
-INSTALL_PATH="/Applications/ClaudeSafariConnector.app"
+INSTALL_PATH="/Applications/MCP Connector.app"
 step "Installing to ${INSTALL_PATH}"
 # Remove any existing /Applications copy first — ditto is additive (it
 # overwrites existing files but does not delete files in dst that are
@@ -356,7 +356,7 @@ fi
 # 13a. Optional: reset TCC consent for Apple Events and Accessibility.
 #      Use --reset-tcc if consent was attributed to a stale build artifact
 #      (detectable when System Settings → Privacy → Automation shows an entry
-#      pointing at a path other than /Applications/ClaudeSafariConnector.app).
+#      pointing at a path other than /Applications/MCP Connector.app).
 # ---------------------------------------------------------------------------
 if [[ "${RESET_TCC}" -eq 1 ]]; then
     step "Resetting TCC consent for Apple Events and Accessibility (--reset-tcc)"
@@ -380,14 +380,14 @@ VERSION="$(/usr/libexec/PlistBuddy \
 
 echo
 echo "================================================================"
-echo "  ClaudeSafariConnector ${VERSION} installed to /Applications"
+echo "  MCP Connector ${VERSION} installed to /Applications"
 echo "================================================================"
 echo
 echo "Next steps:"
 echo "  1. Quit Safari if it is running."
-echo "  2. Open Safari — the ClaudeSafariConnector extension should be"
+echo "  2. Open Safari — the MCP Connector extension should be"
 echo "     listed in Safari Settings → Extensions WITHOUT needing the"
 echo "     'Develop → Allow Unsigned Extensions' toggle."
-echo "  3. Launch ClaudeSafariConnector from /Applications to complete"
+echo "  3. Launch MCP Connector from /Applications to complete"
 echo "     the onboarding / MCP registration if not already done."
 echo

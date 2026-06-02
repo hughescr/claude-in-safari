@@ -1744,7 +1744,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // human-readable `hint` stays so existing UI that surfaces it
             // verbatim doesn't regress.
             data["requires"] = .string("accessibility_grant")
-            data["hint"] = .string("Open System Settings > Privacy & Security > Accessibility and grant access to ClaudeSafariConnector.")
+            data["hint"] = .string("Open System Settings > Privacy & Security > Accessibility and grant access to MCP Connector.")
         case .appleEventsDenied(let bundleId, let overrideHint):
             data["requires"] = .string("apple_events_grant")
             // `overrideHint` (set on the 1002 path inside
@@ -1753,7 +1753,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // instructions when the failure was Develop-menu-related, not a
             // TCC denial. The default covers -1743 and -10005.
             let hint = overrideHint
-                ?? "Open System Settings > Privacy & Security > Automation and allow ClaudeSafariConnector to control \(bundleId)."
+                ?? "Open System Settings > Privacy & Security > Automation and allow MCP Connector to control \(bundleId)."
             data["hint"] = .string(hint)
             data["bundleId"] = .string(bundleId)
         case .appleScriptFailed(_, let osCode):

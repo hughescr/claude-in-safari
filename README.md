@@ -97,12 +97,12 @@ with Claude Code or Claude Desktop:
 Manual fallback (no UI required):
 
 ```bash
-claude mcp add claude-in-safari "/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector"
+claude mcp add claude-in-safari "/Applications/MCP Connector.app/Contents/MacOS/MCP Connector"
 ```
 
 **Other MCP clients (Codex, opencode, Cursor, …).** Point the client's
 MCP server config at the same binary path — `type: stdio`, no args:
-`/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector`.
+`/Applications/MCP Connector.app/Contents/MacOS/MCP Connector`.
 The connector behaves identically regardless of which client launches it.
 
 The merged entry has three installer-owned keys: `type: "stdio"`

@@ -194,7 +194,7 @@ public final class FirstLaunchManager {
     public func makeMcpServerEntry() -> McpServerEntry {
         // Bundle.main.executablePath gives us the absolute path to *this*
         // running binary. When the .app is in /Applications this resolves to
-        // `/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector`
+        // `/Applications/MCP Connector.app/Contents/MacOS/MCP Connector`
         // which is exactly what we want Claude Code to spawn.
         let exePath = Bundle.main.executablePath
             ?? Self.fallbackExecutablePath()
@@ -208,9 +208,9 @@ public final class FirstLaunchManager {
     /// The shell command users can paste into Terminal as a fallback. Quotes
     /// are added defensively so that any path containing spaces or shell
     /// metacharacters survives shell interpretation. (The default install
-    /// path `/Applications/ClaudeSafariConnector.app/...` has no space, but
-    /// the user may have moved the .app somewhere that does — quoting makes
-    /// the emitted command robust regardless.)
+    /// path `/Applications/MCP Connector.app/...` contains a space, and the
+    /// user may also have moved the .app somewhere with other shell
+    /// metacharacters — quoting makes the emitted command robust regardless.)
     ///
     /// Uses Bash single-quote escaping: wrap the path in `'…'` and escape any
     /// internal `'` as `'\''` (close-quote, escaped-quote, re-open-quote).
@@ -241,7 +241,7 @@ public final class FirstLaunchManager {
     /// its Mach-O executable.
     static func fallbackExecutablePath() -> String {
         let name = Bundle.main.infoDictionary?["CFBundleExecutable"] as? String
-            ?? "ClaudeSafariConnector"
+            ?? "MCP Connector"
         return "/Applications/\(name).app/Contents/MacOS/\(name)"
     }
 

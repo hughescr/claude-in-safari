@@ -16,7 +16,7 @@ final class FirstLaunchTests: XCTestCase {
 
     private let entry = McpServerEntry(
         name: "claude-in-safari",
-        command: "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector",
+        command: "/Applications/MCP Connector.app/Contents/MacOS/MCP Connector",
         args: []
     )
 
@@ -219,7 +219,7 @@ final class FirstLaunchTests: XCTestCase {
     // MARK: - registrationStatus() pure helper
 
     private let currentExePath =
-        "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+        "/Applications/MCP Connector.app/Contents/MacOS/MCP Connector"
 
     func testRegistrationStatusNilExistingReturnsNotInstalled() {
         let status = FirstLaunchManager.registrationStatus(
@@ -343,7 +343,7 @@ final class FirstLaunchTests: XCTestCase {
     }
 
     func testRegistrationStatusMismatchedPathReturnsInstalledElsewhere() {
-        let oldPath = "/Users/dev/Build/Debug/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+        let oldPath = "/Users/dev/Build/Debug/MCP Connector.app/Contents/MacOS/MCP Connector"
         let existing: [String: Any] = [
             "mcpServers": [
                 "claude-in-safari": [

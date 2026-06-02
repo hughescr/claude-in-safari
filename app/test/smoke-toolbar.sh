@@ -48,9 +48,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
 BUILD_DIR="${TMPDIR%/}/claude-safari-build"
-APP="${BUILD_DIR}/Build/Products/Debug/ClaudeSafariConnector.app"
+APP="${BUILD_DIR}/Build/Products/Debug/MCP Connector.app"
 APPEX="${APP}/Contents/PlugIns/Extension.appex"
-BIN="$APP/Contents/MacOS/ClaudeSafariConnector"
+BIN="$APP/Contents/MacOS/MCP Connector"
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 
@@ -196,7 +196,7 @@ echo "smoke-toolbar: launched binary still alive after second open (CATEGORY A) 
 # pgrep check below is unambiguous.
 # ---------------------------------------------------------------------------
 echo "smoke-toolbar: killing any other connector instances for clean Quit test ..."
-pkill -9 -x ClaudeSafariConnector 2>/dev/null || true
+pkill -9 -x "MCP Connector" 2>/dev/null || true
 # Re-check MCP_PID is still our process (pkill above should not have hit it
 # because we targeted by name and our process was launched with the same binary
 # name; if it did, detect that now).
@@ -207,7 +207,7 @@ fi
 
 # Snapshot crash-report count before the Quit attempt.
 CRASH_DIR="${HOME}/Library/Logs/DiagnosticReports"
-crash_count_before=$(find "${CRASH_DIR}" -name "ClaudeSafariConnector-*.ips" 2>/dev/null | wc -l | tr -d ' ')
+crash_count_before=$(find "${CRASH_DIR}" -name "MCP Connector-*.ips" 2>/dev/null | wc -l | tr -d ' ')
 echo "smoke-toolbar: crash reports before Quit: ${crash_count_before}"
 
 echo "smoke-toolbar: sending Quit via AppleScript (applicationShouldTerminate veto check) ..."
@@ -225,11 +225,11 @@ fi
 echo "smoke-toolbar: process alive after Quit (veto worked) — OK"
 
 # CATEGORY A assertion 2: no new crash report appeared.
-crash_count_after=$(find "${CRASH_DIR}" -name "ClaudeSafariConnector-*.ips" 2>/dev/null | wc -l | tr -d ' ')
+crash_count_after=$(find "${CRASH_DIR}" -name "MCP Connector-*.ips" 2>/dev/null | wc -l | tr -d ' ')
 if [[ "${crash_count_after}" -gt "${crash_count_before}" ]]; then
     echo "FAIL: new crash report appeared after Quit (double-free / use-after-free bug)" >&2
     echo "  Before: ${crash_count_before}  After: ${crash_count_after}" >&2
-    find "${CRASH_DIR}" -name "ClaudeSafariConnector-*.ips" -newer "${CRASH_DIR}" 2>/dev/null \
+    find "${CRASH_DIR}" -name "MCP Connector-*.ips" -newer "${CRASH_DIR}" 2>/dev/null \
         | head -3 | while read -r f; do echo "  ${f}"; done
     exit 1
 fi

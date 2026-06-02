@@ -151,7 +151,7 @@ All screenshots are for the **Mac** platform, 16:10 aspect ratio. Capture at 256
 
 ### Shot 5 — Permissions pane
 
-**What's shown:** The app's Permissions tab with three status rows: Accessibility (granted, green), Apple Events for Safari (granted, green), and Extension Enabled (green). System Settings → Privacy & Security → Accessibility is visible behind the app window with ClaudeSafariConnector listed.
+**What's shown:** The app's Permissions tab with three status rows: Accessibility (granted, green), Apple Events for Safari (granted, green), and Extension Enabled (green). System Settings → Privacy & Security → Accessibility is visible behind the app window with MCP Connector listed.
 
 **Caption:** "Clear permission status. Grant each capability once from the in-app Permissions pane."
 
@@ -229,7 +229,7 @@ If the Accessibility permission prompt appears during step 7, click Allow. This 
 
 **`com.apple.security.temporary-exception.apple-events` for `com.apple.Safari`**
 
-This entitlement is required because Safari does not publish a `com.apple.security.scripting-targets` access group, which is the modern mechanism for sandboxed Apple Events. Apple's own guidance (TQA QA1888, archived at https://developer.apple.com/library/archive/qa/qa1888/_index.html) documents `temporary-exception.apple-events` as the correct path for sandboxed apps targeting bundles that do not expose a scripting-targets group. This is a sandbox-layer entitlement that allows bundle-ID resolution to pass before TCC is consulted; runtime user consent is still required via the standard TCC automation prompt ("ClaudeSafariConnector would like to control Safari"). The entitlement is scoped solely to `com.apple.Safari`. It is used by two code paths: `resize_window` (sets the Safari window frame via AppleScript) and the keyboard-input window-ordering path in the `computer` tool (reorders Safari's internal window stack WITHOUT activating Safari at the macOS app level, so keystrokes reach the correct window regardless of which app is frontmost). Full justification and source references: `docs/ENTITLEMENTS.md` in the project repository.
+This entitlement is required because Safari does not publish a `com.apple.security.scripting-targets` access group, which is the modern mechanism for sandboxed Apple Events. Apple's own guidance (TQA QA1888, archived at https://developer.apple.com/library/archive/qa/qa1888/_index.html) documents `temporary-exception.apple-events` as the correct path for sandboxed apps targeting bundles that do not expose a scripting-targets group. This is a sandbox-layer entitlement that allows bundle-ID resolution to pass before TCC is consulted; runtime user consent is still required via the standard TCC automation prompt ("MCP Connector would like to control Safari"). The entitlement is scoped solely to `com.apple.Safari`. It is used by two code paths: `resize_window` (sets the Safari window frame via AppleScript) and the keyboard-input window-ordering path in the `computer` tool (reorders Safari's internal window stack WITHOUT activating Safari at the macOS app level, so keystrokes reach the correct window regardless of which app is frontmost). Full justification and source references: `docs/ENTITLEMENTS.md` in the project repository.
 
 **`com.apple.security.automation.apple-events`**
 

@@ -13,7 +13,7 @@
 #   - Export method:       app-store-connect (Xcode 15+) / app-store (older)
 #   - Output:              ${BUILD_DIR}/Export-AppStore/*.pkg
 #                          (Xcode derives the basename from CFBundleName,
-#                          i.e. "Claude Safari Connector.pkg" with spaces)
+#                          i.e. "MCP Connector.pkg" with spaces)
 #
 # This script does NOT:
 #   - Install to /Applications (the App Store installs the user copy)
@@ -228,7 +228,7 @@ xcodebuild -exportArchive \
 # ---------------------------------------------------------------------------
 # 5. Verify the .pkg exists.
 #
-# Xcode derives the .pkg basename from CFBundleName (currently "Claude Safari
+# Xcode derives the .pkg basename from CFBundleName (currently "MCP
 # Connector", with spaces), so don't hard-code it — glob for any .pkg in the
 # export dir and pick the first one (there should only be one).
 # ---------------------------------------------------------------------------

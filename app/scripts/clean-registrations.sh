@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unregister stray copies of ClaudeSafariConnector.app from macOS
+# Unregister stray copies of MCP Connector.app from macOS
 # LaunchServices.
 #
 # Why this exists: macOS LaunchServices auto-indexes user-space project
@@ -89,7 +89,7 @@ unregister_bundle() {
 }
 
 # ---------------------------------------------------------------------------
-# Scan a directory for ClaudeSafariConnector.app bundles and unregister each.
+# Scan a directory for MCP Connector.app bundles and unregister each.
 # Usage: scan_dir <base_dir>
 # ---------------------------------------------------------------------------
 scan_dir() {
@@ -103,7 +103,7 @@ scan_dir() {
             unregister_bundle "$appex"
         fi
         unregister_bundle "$app"
-    done < <(find "$base" -name "ClaudeSafariConnector.app" -type d -prune 2>/dev/null)
+    done < <(find "$base" -name "MCP Connector.app" -type d -prune 2>/dev/null)
 }
 
 # ---------------------------------------------------------------------------
@@ -121,8 +121,8 @@ scan_ls_dump() {
             bundle_path="${BASH_REMATCH[1]}"
             bundle_path="${bundle_path%"${bundle_path##*[![:space:]]}"}"  # rtrim
             # Skip the canonical /Applications install.
-            if [[ "$bundle_path" == "/Applications/ClaudeSafariConnector.app" \
-               || "$bundle_path" == "/Applications/ClaudeSafariConnector.app/Contents/PlugIns/Extension.appex" ]]; then
+            if [[ "$bundle_path" == "/Applications/MCP Connector.app" \
+               || "$bundle_path" == "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]]; then
                 continue
             fi
             # Only act on paths that are related to our bundle IDs and are
@@ -134,8 +134,8 @@ scan_ls_dump() {
         # Look for identifier lines that match our bundle IDs.
         if [[ "$line" =~ identifier:[[:space:]]*com\.rungie\.claude-in-safari ]]; then
             if [[ -n "$bundle_path" \
-               && "$bundle_path" != "/Applications/ClaudeSafariConnector.app" \
-               && "$bundle_path" != "/Applications/ClaudeSafariConnector.app/Contents/PlugIns/Extension.appex" ]]; then
+               && "$bundle_path" != "/Applications/MCP Connector.app" \
+               && "$bundle_path" != "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]]; then
                 echo "  Found stale LS entry: $bundle_path"
                 unregister_bundle "$bundle_path"
                 bundle_path=""
@@ -188,7 +188,7 @@ if [[ "$need_gc" -eq 1 ]] || [[ "$found_any" -eq 0 ]]; then
 fi
 
 if [[ "$found_any" -eq 0 ]]; then
-    echo "No stray ClaudeSafariConnector.app registrations found."
+    echo "No stray MCP Connector.app registrations found."
 fi
 
 # Verify what's left registered (informational).

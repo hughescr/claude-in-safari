@@ -170,7 +170,7 @@ decision applies. We translate the result:
 > (e.g. `count windows`, `name of front window`,
 > `URL of current tab of front window`). This false-positive was
 > confirmed empirically: clicking "Request Apple Events access" returned
-> a green checkmark, but `ClaudeSafariConnector` never appeared in
+> a green checkmark, but `MCP Connector` never appeared in
 > System Settings → Privacy & Security → Automation and no TCC prompt
 > was ever displayed.
 
@@ -322,7 +322,7 @@ tccutil reset Accessibility com.rungie.claude-in-safari
 After the reset, the next tool call that exercises Apple Events
 (e.g. `resize_window`) or Accessibility (e.g. `computer`) will
 re-trigger the system consent prompt, this time attributed to the
-canonical `/Applications/ClaudeSafariConnector.app`.
+canonical `/Applications/MCP Connector.app`.
 
 You can also run `tccutil reset ...` directly without rebuilding.
 No `sudo` is required on standard macOS developer machines; the command
@@ -342,7 +342,7 @@ The correct pattern for TMPDIR-based bundles is:
 
 ```bash
 # 1. Delete the bundle so LS has no anchor.
-rm -rf /path/to/TMPDIR/Build/Products/Debug/ClaudeSafariConnector.app
+rm -rf /path/to/TMPDIR/Build/Products/Debug/MCP Connector.app
 
 # 2. Garbage-collect the now-pathless LS record.
 lsregister -gc
@@ -363,14 +363,14 @@ both can independently anchor a stale TCC attribution. The cleanup
 scripts explicitly unregister both:
 
 ```
-com.rungie.claude-in-safari          (ClaudeSafariConnector.app)
+com.rungie.claude-in-safari          (MCP Connector.app)
 com.rungie.claude-in-safari.Extension  (Extension.appex)
 ```
 
 ### If you see "User denied" after a clean install
 
 1. Run `app/scripts/clean-registrations.sh` to verify only
-   `/Applications/ClaudeSafariConnector.app` is registered.
+   `/Applications/MCP Connector.app` is registered.
 2. Check `pluginkit -mAvvv -p com.apple.Safari.web-extension` —
    output should show exactly one entry with path under `/Applications`.
 3. Run `app/scripts/build-and-install.sh --reset-tcc` to reset TCC

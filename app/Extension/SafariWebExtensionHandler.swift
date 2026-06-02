@@ -114,7 +114,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             // Belt-and-suspenders zero-instance launch: open the custom URL
             // scheme via LaunchServices so that, when no MCP-server process is
             // alive to receive the Darwin notification above, LaunchServices
-            // launches a fresh ClaudeSafariConnector.app UI instance.
+            // launches a fresh MCP Connector.app UI instance.
             //
             // When one or more MCP-server processes ARE alive the Darwin
             // notification already woke them; this open() call is a harmless
@@ -253,7 +253,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                         id: envelopeId,
                         mcpUuid: mcpUuid,
                         code: .browserUnavailable,
-                        message: "ClaudeSafariConnector.app is not running. Start the app or the MCP server, then try again."
+                        message: "MCP Connector.app is not running. Start the app or the MCP server, then try again."
                     )
                 )
                 return
@@ -268,7 +268,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     id: envelopeId,
                     mcpUuid: mcpUuid,
                     code: .browserUnavailable,
-                    message: "ClaudeSafariConnector.app is not running. Start the app or the MCP server, then try again."
+                    message: "MCP Connector.app is not running. Start the app or the MCP server, then try again."
                 )
             )
             return

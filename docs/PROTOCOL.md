@@ -227,7 +227,7 @@ from "this concept doesn't exist on Safari, ever") instead of treating every
 
 ## TCC attribution: Automation permission prompt
 
-When `ClaudeSafariConnector` is launched as an MCP server (a stdio child of
+When `MCP Connector` is launched as an MCP server (a stdio child of
 Claude Code or a terminal), macOS must decide which app is "responsible" for
 TCC permission requests — specifically the Apple Events / Automation permission
 required by tools like `resize_window` that drive Safari via AppleScript.
@@ -235,7 +235,7 @@ required by tools like `resize_window` that drive Safari via AppleScript.
 Without intervention, macOS walks the parent process chain and attributes Apple
 Event requests to the upstream terminal (e.g. iTerm, Claude Code's Node.js host).
 The user then sees "iTerm would like to control Safari" rather than
-"ClaudeSafariConnector would like to control Safari", and the app never appears
+"MCP Connector would like to control Safari", and the app never appears
 in System Settings → Privacy & Security → Automation.
 
 **The fix — disclaim relaunch:** At MCP-mode startup, the app checks for a
@@ -249,15 +249,15 @@ See `app/ClaudeSafariConnector/DisclaimRelaunch.swift`.
 **User-facing experience on first use:**
 
 1. Fire any tool that drives Safari (e.g. `resize_window`).
-2. macOS shows a dialog: "ClaudeSafariConnector would like to control Safari."
+2. macOS shows a dialog: "MCP Connector would like to control Safari."
    Click **Allow**.
-3. `ClaudeSafariConnector` now appears in System Settings → Privacy & Security →
-   Automation → ClaudeSafariConnector with a **Safari** toggle.
+3. `MCP Connector` now appears in System Settings → Privacy & Security →
+   Automation → MCP Connector with a **Safari** toggle.
 
 **If permission was previously denied:**
 
 Open System Settings → Privacy & Security → Automation →
-ClaudeSafariConnector and toggle **Safari** on.
+MCP Connector and toggle **Safari** on.
 
 **Underlying entitlements rationale:** Native bridges
 (`resize_window`, AppleScript-backed fallbacks for the `javascript_tool`

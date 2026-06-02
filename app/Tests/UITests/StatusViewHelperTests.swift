@@ -48,7 +48,7 @@ final class StatusViewHelperTests: XCTestCase {
     }
 
     func testRegistrationDetailRowInstalledElsewhereSurfacesOldPath() {
-        let oldPath = "/Users/dev/Build/Debug/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+        let oldPath = "/Users/dev/Build/Debug/MCP Connector.app/Contents/MacOS/MCP Connector"
         let row = StatusView.registrationDetailRow(
             for: claudeCodeInstall,
             status: .installedElsewhere(commandPath: oldPath)

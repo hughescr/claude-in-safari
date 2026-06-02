@@ -22,7 +22,7 @@ The two communicate over an **App Group** container
 
 ### MCP-server startup: disclaim relaunch
 
-When `ClaudeSafariConnector` runs as an MCP server (stdin is a pipe or socket),
+When `MCP Connector` runs as an MCP server (stdin is a pipe or socket),
 `runMCPServerMode()` immediately calls `DisclaimRelaunch.disclaimAndRelaunchIfNeeded()`
 before any IPC setup. This function checks for a `CSC_DISCLAIMED=1` environment
 variable. If absent, it re-execs the binary using `posix_spawn` with the
@@ -32,10 +32,10 @@ pipe to Claude Code is preserved) and becomes its own TCC-responsible process.
 
 **Why this matters:** Without disclaiming, macOS attributes Apple Event (TCC
 Automation) permission requests to the upstream terminal app (iTerm, Claude
-Code's Node.js host, etc.) rather than to `ClaudeSafariConnector`. The user
+Code's Node.js host, etc.) rather than to `MCP Connector`. The user
 never sees a permission prompt for our app, and we never appear in System
 Settings → Privacy & Security → Automation. The disclaim relaunch fixes the
-attribution so the user is prompted for `ClaudeSafariConnector` and we enter
+attribution so the user is prompted for `MCP Connector` and we enter
 the Automation list correctly.
 
 The sentinel `CSC_DISCLAIMED=1` prevents infinite re-exec loops. See

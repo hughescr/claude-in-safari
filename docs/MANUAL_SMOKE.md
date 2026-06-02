@@ -31,7 +31,7 @@ day-to-day use. The script:
    finishes — typically **30 seconds to 5 minutes**.
 5. Staples the notarization ticket and validates it.
 6. Unregisters stale build artifacts from LaunchServices.
-7. Installs to `/Applications/ClaudeSafariConnector.app`.
+7. Installs to `/Applications/MCP Connector.app`.
 8. Refreshes the LaunchServices registration for the new copy.
 
 After this completes, Safari loads the extension **WITHOUT** the
@@ -67,7 +67,7 @@ xcodebuild \
 This uses the team configured in `project.yml` (`GVYZ6YPF25` for the
 maintainer's keychain) and produces a signed .app + signed embedded
 .appex. Setting `-derivedDataPath "${TMPDIR}/claude-safari-build"` puts
-the output at `${TMPDIR}/claude-safari-build/Build/Products/Debug/ClaudeSafariConnector.app`.
+the output at `${TMPDIR}/claude-safari-build/Build/Products/Debug/MCP Connector.app`.
 Note: despite being under `${TMPDIR}`, macOS LaunchServices **does**
 auto-index this location — run `app/scripts/clean-registrations.sh`
 if Safari shows phantom or duplicate extension entries.
@@ -78,8 +78,8 @@ Gatekeeper friction) and **not** `mv` (that removes the build artifact
 so a re-install means a re-build):
 
 ```bash
-ditto "${TMPDIR}/claude-safari-build/Build/Products/Debug/ClaudeSafariConnector.app" \
-      "/Applications/ClaudeSafariConnector.app"
+ditto "${TMPDIR}/claude-safari-build/Build/Products/Debug/MCP Connector.app" \
+      "/Applications/MCP Connector.app"
 ```
 
 `ditto` is the right tool here because it copies and preserves macOS
@@ -93,7 +93,7 @@ clean up any stale LaunchServices registration before proceeding:
 app/scripts/clean-registrations.sh
 ```
 
-This unregisters any `ClaudeSafariConnector.app` found under `app/build/`,
+This unregisters any `MCP Connector.app` found under `app/build/`,
 `${TMPDIR}/claude-safari-build/`, and
 `~/Library/Developer/Xcode/DerivedData/ClaudeSafariConnector-*`.
 Run it any time Safari shows a wrong-path extension or lists the
@@ -138,7 +138,7 @@ This is required for the AppleScript-driven back-channel
 
 ## 4. Open the .app — UI appears [OK]
 
-Launch `ClaudeSafariConnector` from Applications. The window appears
+Launch `MCP Connector` from Applications. The window appears
 with the **Status** / **Permissions** / **Logs** / **Settings** tabs;
 the Status tab is the entry point, there's no separate first-launch
 flow.
@@ -194,7 +194,7 @@ Expected output:
 ```json
 {
   "type": "stdio",
-  "command": "/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector",
+  "command": "/Applications/MCP Connector.app/Contents/MacOS/MCP Connector",
   "args": []
 }
 ```
@@ -309,7 +309,7 @@ Use mcp__claude-in-safari__computer { "action": "type", "text": "hi" }
 
 First call: macOS shows the **Accessibility** prompt. Open System
 Settings → Privacy & Security → Accessibility and tick
-`ClaudeSafariConnector`. Re-run the tool.
+`MCP Connector`. Re-run the tool.
 
 **After granting, quit and relaunch the .app** so the Permissions tab
 and the bridges pick up the new TCC state — `AXIsProcessTrusted()` is
@@ -363,7 +363,7 @@ Expected:
 
 ### Regression guard — no permission_denied on accessibility-denied machine
 
-7. Revoke the Accessibility permission for `ClaudeSafariConnector` in
+7. Revoke the Accessibility permission for `MCP Connector` in
    System Settings → Privacy & Security → Accessibility.
 8. Call `left_click` with Safari frontmost.
 
@@ -468,7 +468,7 @@ Or query the MCP server directly:
 
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | /Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector
+  | /Applications/MCP Connector.app/Contents/MacOS/MCP Connector
 ```
 
 Expected:

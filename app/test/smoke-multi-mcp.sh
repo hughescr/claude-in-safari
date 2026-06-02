@@ -26,8 +26,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BUILD_DIR="${TMPDIR}/claude-safari-build"
-APP="${BUILD_DIR}/Build/Products/Debug/ClaudeSafariConnector.app"
-BIN="$APP/Contents/MacOS/ClaudeSafariConnector"
+APP="${BUILD_DIR}/Build/Products/Debug/MCP Connector.app"
+BIN="$APP/Contents/MacOS/MCP Connector"
 
 if [[ ! -x "$BIN" ]]; then
     echo "Binary not found at $BIN — run smoke-mcp.sh first to build."
@@ -143,8 +143,8 @@ echo "       app/scripts/build-and-install.sh"
 echo ""
 echo "  2. Add two MCP server entries to Claude Desktop config:"
 echo "       {\"mcpServers\": {"
-echo "           \"safari-A\": {\"command\": \"/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector\"},"
-echo "           \"safari-B\": {\"command\": \"/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector\"}"
+echo "           \"safari-A\": {\"command\": \"/Applications/MCP Connector.app/Contents/MacOS/MCP Connector\"},"
+echo "           \"safari-B\": {\"command\": \"/Applications/MCP Connector.app/Contents/MacOS/MCP Connector\"}"
 echo "       }}"
 echo ""
 echo "  3. Restart Claude Desktop. Both 'safari-A' and 'safari-B' servers should"

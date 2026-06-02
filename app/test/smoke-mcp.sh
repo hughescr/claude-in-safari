@@ -20,9 +20,9 @@ cd "${SCRIPT_DIR}/.."
 # LaunchServices auto-indexes — a ./build path would register a phantom
 # copy of the .appex alongside any /Applications install.
 BUILD_DIR="${TMPDIR%/}/claude-safari-build"
-APP="${BUILD_DIR}/Build/Products/Debug/ClaudeSafariConnector.app"
+APP="${BUILD_DIR}/Build/Products/Debug/MCP Connector.app"
 APPEX="${APP}/Contents/PlugIns/Extension.appex"
-BIN="$APP/Contents/MacOS/ClaudeSafariConnector"
+BIN="$APP/Contents/MacOS/MCP Connector"
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 
