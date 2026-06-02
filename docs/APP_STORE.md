@@ -23,17 +23,17 @@ The **Developer Tools** primary category is appropriate because the connector's 
 
 _This field is updatable without resubmission._
 
-> Let Claude Code drive Safari. 20 MCP tools — navigate, click, type, screenshot, read DOM, capture console + network — same surface as Claude in Chrome.
+> Let Claude, Codex & other MCP clients drive Safari. 20 tools — navigate, click, type, screenshot, read DOM, capture console + network — same surface as Claude in Chrome.
 
-Character count: 155 (under 170 limit).
+Character count: 169 (under 170 limit).
 
 ---
 
 ## Full description
 
-MCP Connector brings Safari into Claude's tool surface. It exposes 20 browser-automation tools — navigate, click, type, screenshot, read DOM, capture console output, inspect network activity — over a local MCP (Model Context Protocol) stdio channel. Any Claude Code or Claude Desktop session that registers the connector gains the same browser-control capabilities that Claude in Chrome provides, but targeting Safari instead.
+MCP Connector brings Safari into the tool surface of any MCP-compatible AI client. It exposes 20 browser-automation tools — navigate, click, type, screenshot, read DOM, capture console output, inspect network activity — over a local MCP (Model Context Protocol) stdio channel. Any MCP client — Claude Code, Claude Desktop, Codex, opencode, and others — that registers the connector gains the same browser-control capabilities that Claude in Chrome provides, but targeting Safari instead.
 
-The connector ships as a single Mac app. That app embeds a Safari Web Extension that bridges the browser side and a SwiftUI interface for first-launch setup and permissions management. The app's binary doubles as the MCP server that Claude Code spawns; no separate daemon is required.
+The connector ships as a single Mac app. That app embeds a Safari Web Extension that bridges the browser side and a SwiftUI interface for first-launch setup and permissions management. The app's binary doubles as the MCP server that your client spawns; no separate daemon is required.
 
 **What you can do with it**
 
@@ -46,35 +46,35 @@ The connector ships as a single Mac app. That app embeds a Safari Web Extension 
 
 **Setup in three steps**
 
-1. Launch the app and click "Connect to Claude" to register the MCP server in your Claude config file automatically.
+1. Launch the app. For Claude Code or Claude Desktop, click "Connect to Claude" to register the MCP server automatically; any other MCP client (Codex, opencode, and more) connects by pointing its MCP config at the app's binary — the app shows the full path.
 2. In Safari → Settings → Extensions, enable the MCP Connector extension.
-3. Restart your Claude Code or Claude Desktop session. The `mcp__claude-in-safari__*` tools appear immediately.
+3. Restart your MCP client session. The `mcp__claude-in-safari__*` tools appear immediately.
 
-**Designed for Claude Code developers**
+**Works with any MCP client**
 
-Tool names, descriptions, and parameter shapes are character-for-character identical to the upstream `mcp__claude-in-chrome__*` connector. Any model or prompt already tuned for Claude in Chrome works without changes — only the prefix switches from `mcp__claude-in-chrome__` to `mcp__claude-in-safari__`. Claude also auto-launches Safari if it is not already running, and sees every open tab rather than only connector-managed ones.
+MCP Connector is a standard MCP stdio server, so any client that speaks MCP can drive it — Claude Code, Claude Desktop, Codex, opencode, Cursor, and more. Tool names, descriptions, and parameter shapes are character-for-character identical to the upstream `mcp__claude-in-chrome__*` connector, so any model or prompt already tuned for Claude in Chrome works without changes — only the prefix switches from `mcp__claude-in-chrome__` to `mcp__claude-in-safari__`. The connector also auto-launches Safari if it is not already running, and sees every open tab rather than only connector-managed ones.
 
 **Privacy**
 
-No analytics, no telemetry, and no outbound network calls. The connector is a local IPC bridge: Safari → the app → Claude (over stdio). Data flows only through the user's locally-installed Claude client. Nothing is stored on disk beyond the MCP server registration and a security-scoped bookmark for the config file. See the full privacy policy at the URL listed in this submission.
+No analytics, no telemetry, and no outbound network calls. The connector is a local IPC bridge: Safari → the app → your MCP client (over stdio). Data flows only through the user's locally-installed MCP client. Nothing is stored on disk beyond the MCP server registration and a security-scoped bookmark for the config file. See the full privacy policy at the URL listed in this submission.
 
 **Source**
 
 MIT-licensed and open-source. Source available at https://github.com/hughescr/claude-safari-connector.
 
-Not affiliated with Anthropic. Claude is a trademark of Anthropic, PBC, used here to describe interoperability.
+Not affiliated with Anthropic, OpenAI, or any other client vendor. Claude, Codex, Cursor, and other product names are trademarks of their respective owners, referenced here only to describe interoperability.
 
 ---
 
 ## Keywords (100 char, comma-separated)
 
 ```
-mcp,claude,anthropic,safari,automation,browser,developer,llm,ai,scripting,webextension,agent
+claude,anthropic,codex,opencode,cursor,cline,browser,developer,scripting,webextension,llm,ai,agent
 ```
 
-Character count: 92 (under 100 limit).
+Character count: 98 (under 100 limit).
 
-**Keyword rationale:** `mcp` and `claude` capture the core identity. `anthropic` catches brand searches. `safari`, `automation`, `browser`, and `scripting` cover the functional category. `developer`, `llm`, `ai`, and `agent` target the developer-tooling and AI-workflow audience. `webextension` covers technical searches for Safari extension automation tools.
+**Keyword rationale:** The app name (MCP Connector) and subtitle (MCP automation for Safari) already cover `mcp`, `automation`, and `safari` — Apple indexes name and subtitle separately, so repeating them here would waste characters. The freed space goes to specific MCP-client names the connector works with: `claude`, `anthropic`, `codex`, `opencode`, `cursor`, and `cline`. `browser`, `developer`, and `scripting` cover the functional category; `llm`, `ai`, and `agent` target the AI-workflow audience; `webextension` covers Safari-extension-automation searches.
 
 ---
 
@@ -90,7 +90,8 @@ Initial release.
 - `browser_batch`: execute multiple tool calls in a single round-trip.
 - Auto-launches Safari on first tool call if Safari is not running.
 - First-launch UI registers the MCP server in your Claude config file automatically (Claude Code and Claude Desktop supported).
-- Multi-session support: Claude Code and Claude Desktop can share the same Safari instance simultaneously.
+- Works as a standard MCP server with any MCP client — Codex, opencode, Cursor, and more — by adding the app's binary to that client's MCP config.
+- Multi-session support: multiple MCP clients can share the same Safari instance simultaneously.
 
 ---
 
@@ -256,7 +257,7 @@ Full source is available for reviewer audit at https://github.com/hughescr/claud
 
 ### Trademark
 
-"Claude" is used solely to describe interoperability with Anthropic's Claude product. The listing description includes the not-affiliated disclaimer: "Not affiliated with Anthropic. Claude is a trademark of Anthropic, PBC, used here to describe interoperability."
+Third-party product names ("Claude", "Codex", "Cursor", and others) are used solely to describe interoperability with those MCP clients. The listing description includes the not-affiliated disclaimer: "Not affiliated with Anthropic, OpenAI, or any other client vendor. Claude, Codex, Cursor, and other product names are trademarks of their respective owners, referenced here only to describe interoperability."
 
 ### Contact
 
