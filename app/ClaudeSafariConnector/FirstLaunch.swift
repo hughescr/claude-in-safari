@@ -194,10 +194,10 @@ public final class FirstLaunchManager {
     public func makeMcpServerEntry() -> McpServerEntry {
         // Bundle.main.executablePath gives us the absolute path to *this*
         // running binary. When the .app is in /Applications this resolves to
-        // `/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector`
+        // `/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector`
         // which is exactly what we want Claude Code to spawn.
         let exePath = Bundle.main.executablePath
-            ?? "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+            ?? Self.fallbackExecutablePath()
         return McpServerEntry(
             name: AppConstants.mcpServerName,
             command: exePath,
@@ -206,8 +206,11 @@ public final class FirstLaunchManager {
     }
 
     /// The shell command users can paste into Terminal as a fallback. Quotes
-    /// are added defensively so paths with spaces (the .app name has one!)
-    /// survive shell interpretation.
+    /// are added defensively so that any path containing spaces or shell
+    /// metacharacters survives shell interpretation. (The default install
+    /// path `/Applications/ClaudeSafariConnector.app/...` has no space, but
+    /// the user may have moved the .app somewhere that does — quoting makes
+    /// the emitted command robust regardless.)
     ///
     /// Uses Bash single-quote escaping: wrap the path in `'…'` and escape any
     /// internal `'` as `'\''` (close-quote, escaped-quote, re-open-quote).
@@ -228,6 +231,18 @@ public final class FirstLaunchManager {
     static func shellSingleQuote(_ s: String) -> String {
         let escaped = s.replacingOccurrences(of: "'", with: "'\\''")
         return "'\(escaped)'"
+    }
+
+    /// Filesystem fallback for the running binary, used only when
+    /// `Bundle.main.executablePath` is nil. Built from the bundle's
+    /// executable name (`CFBundleExecutable`, which Xcode derives from
+    /// `PRODUCT_NAME`) so it stays correct across product renames: the
+    /// installed bundle is `<PRODUCT_NAME>.app` with `<PRODUCT_NAME>` as
+    /// its Mach-O executable.
+    static func fallbackExecutablePath() -> String {
+        let name = Bundle.main.infoDictionary?["CFBundleExecutable"] as? String
+            ?? "ClaudeSafariConnector"
+        return "/Applications/\(name).app/Contents/MacOS/\(name)"
     }
 
     // MARK: Registration
@@ -447,7 +462,7 @@ public final class FirstLaunchManager {
         // registration agree on what "current path" means even in the
         // unlikely case where `Bundle.main.executablePath` returns nil.
         let currentExePath = Bundle.main.executablePath
-            ?? "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+            ?? Self.fallbackExecutablePath()
         return Self.registrationStatus(
             in: parsed,
             serverName: AppConstants.mcpServerName,

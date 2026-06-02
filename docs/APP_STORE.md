@@ -9,7 +9,7 @@ This document captures the human-authored copy and assets for the App Store Conn
 ## App identity
 
 - **App Name** (30 char max): MCP Connector
-- **Subtitle** (30 char max): Browser automation for Claude
+- **Subtitle** (30 char max): MCP automation for Safari
 - **Bundle ID**: com.rungie.claude-in-safari
 - **Primary Category**: Developer Tools
 - **Secondary Category**: Utilities
