@@ -589,6 +589,39 @@ For `type` and `key`, the CGEvent path is still used:
 Safari stays in the background throughout; the user's terminal never
 receives the keyboard input.
 
+#### Keyboard caveats (verified empirically 2026-06-02 via live MCP exercise)
+
+The Post-Event-access fix (above) was confirmed working end-to-end: `type`,
+`key`, and the mouse fast-path all returned `method: "native"` with the grant
+in place. While exercising them, two behaviors are worth recording so callers
+don't mistake them for failures:
+
+- **`type` and PLAIN `key` presses work regardless of focus.** Because they
+  post raw events via `postToPid(safariPid)`, ordinary characters, `Backspace`,
+  arrows, `Enter`, `Tab`, etc. (and the `repeat` count) deliver to Safari's
+  focused element whether or not Safari is the active app.
+
+- **Cmd-modified menu key-equivalents only fire when Safari is the ACTIVE app.**
+  Shortcuts like `cmd+a` (select-all), `cmd+c`/`cmd+v`, etc. are resolved through
+  the app's key-equivalent / responder chain, which macOS only runs for the
+  *active* application. The keyboard flow reorders the target Safari *window* to
+  front (step 3) but deliberately does NOT `activate` Safari at the app level —
+  so when Safari is backgrounded a posted `cmd+a` is delivered but NOT
+  interpreted as select-all (it no-ops). Confirmed: `cmd+a` was a no-op with
+  Safari backgrounded and worked once Safari was frontmost. Implication: don't
+  rely on Cmd-based editing shortcuts unless Safari is frontmost — prefer
+  explicit selection (`triple_click` to select a field's contents) or
+  character-level edits (`Backspace` with `repeat`), which work regardless.
+
+- **Pre-delivery tab-verify guard.** Before posting keystrokes the dispatcher
+  runs a verify hop to confirm the target tab is still the resolvable front tab.
+  If it cannot — e.g. a native context menu from a prior `right_click` is open,
+  or focus moved to a non-web surface — it REFUSES with
+  `[tab_mismatch] computer.key: pre-delivery verify hop failed; refusing to type
+  into an unknown tab` rather than blindly delivering input somewhere unintended.
+  This is intentional safety, not a bug. Dismiss the intercepting UI (click
+  elsewhere, or let Safari background so a native menu closes) and retry.
+
 ### AppleEvents: the sandbox-compatible window-focus escape hatch
 
 `com.apple.security.temporary-exception.apple-events` (see §2) is

@@ -312,8 +312,9 @@ Settings → Privacy & Security → Accessibility and tick
 `MCP Connector`. Re-run the tool.
 
 **After granting, quit and relaunch the .app** so the Permissions tab
-and the bridges pick up the new TCC state — `AXIsProcessTrusted()` is
-cached per process and the in-app status won't refresh otherwise (the
+and the bridges pick up the new TCC state — the Post-Event-access grant
+(`CGPreflightPostEventAccess()`) is cached per process and the in-app
+status won't refresh otherwise (the
 Refresh button can't bypass the cache).
 
 Subsequent calls succeed and synthesize real CGEvents delivered via
