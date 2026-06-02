@@ -1,6 +1,6 @@
 # MCP Connector — Support & FAQ
 
-This page covers common setup questions and troubleshooting steps for MCP Connector. If you ran into a problem installing the app, enabling the extension, or getting Claude to see your Safari tabs, you're in the right place. If you've found a bug or want to request a feature, the best place to report it is [GitHub Issues](https://github.com/hughescr/claude-safari-connector/issues).
+This page covers common setup questions and troubleshooting steps for MCP Connector. If you ran into a problem installing the app, enabling the extension, or getting your MCP client to see your Safari tabs, you're in the right place. If you've found a bug or want to request a feature, the best place to report it is [GitHub Issues](https://github.com/hughescr/claude-safari-connector/issues).
 
 ---
 
@@ -38,6 +38,16 @@ The most common cause is that Claude Code or Claude Desktop wasn't restarted aft
 3. In Claude Code, run `/mcp` to see the list of connected tools. You should see tools with names starting with `mcp__claude-in-safari__`. If they appear, you're all set.
 
 If the tools still don't appear, open the app's Status tab. The "Claude installs" section shows whether the config file was updated correctly. If it shows "Path mismatch", click the "Update path…" button and restart Claude again.
+
+### Can I use a different MCP client (Codex, opencode, Cursor, …)?
+
+Yes. MCP Connector is a standard MCP stdio server, so any MCP client can use it — not just Claude. The one-click "Connect to Claude" button only writes Claude Code and Claude Desktop config files, but other clients work just as well. Add the app's binary to that client's MCP server configuration as a `stdio` server with no arguments. The binary lives at:
+
+```
+/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector
+```
+
+After adding it, restart your client. The `mcp__claude-in-safari__*` tools appear the same way they do in Claude.
 
 ### The toolbar button in Safari doesn't open the app
 
@@ -125,7 +135,7 @@ To help diagnose the problem, please include:
 
 ## Privacy & security
 
-MCP Connector has no analytics, no telemetry, and no account of its own. When Claude asks it to do something — read your tabs, click a link, take a screenshot — the result goes directly to your local Claude Code or Claude Desktop client over a private local connection, and nowhere else. The app stores nothing from your browsing sessions; all captured data lives only in memory and is discarded when the tab closes or Safari restarts.
+MCP Connector has no analytics, no telemetry, and no account of its own. When your MCP client asks it to do something — read your tabs, click a link, take a screenshot — the result goes directly to that local client over a private local connection, and nowhere else. The app stores nothing from your browsing sessions; all captured data lives only in memory and is discarded when the tab closes or Safari restarts.
 
 For the complete privacy policy — including a full table of what data each tool accesses and when — see [docs/PRIVACY.md](PRIVACY.md).
 
@@ -134,7 +144,7 @@ For the complete privacy policy — including a full table of what data each too
 ## What this app does NOT do
 
 - **Does not control any app other than Safari.** The Apple Events permission granted to this app is scoped only to Safari. It cannot drive Mail, Notes, your password manager, or any other application.
-- **Does not read files on your computer** beyond the Claude config file you explicitly selected when you clicked "Connect to Claude".
-- **Does not send any data to external servers.** The app is a local bridge between Safari and your Claude client. Whatever Claude does with the information is governed by your Claude client's settings and Anthropic's privacy policy — not by this app.
-- **Does not run in the background when Claude isn't using it.** The extension's background process is only active when a tool call arrives from Claude. Between calls it is idle.
+- **Does not read files on your computer** beyond the MCP client config file you explicitly selected when you clicked "Connect to Claude" (or that you edited yourself for another client).
+- **Does not send any data to external servers.** The app is a local bridge between Safari and your MCP client. Whatever that client does with the information is governed by its own settings and its vendor's privacy policy — not by this app.
+- **Does not run in the background when your client isn't using it.** The extension's background process is only active when a tool call arrives. Between calls it is idle.
 - **Does not collect crash reports or usage statistics.** There is no phone-home mechanism of any kind.

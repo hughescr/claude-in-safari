@@ -9,13 +9,15 @@ MCP Connector exposes 20 MCP tools that mirror Anthropic's
 The tools are registered under the prefix `mcp__claude-in-safari__*` and
 have **character-for-character identical** names, descriptions, and JSON
 schemas — so any model that already knows Claude in Chrome can drive this
-connector without prompt changes.
+connector without prompt changes. Because it's a standard MCP stdio
+server, any MCP client — Claude Code, Claude Desktop, Codex, opencode,
+Cursor, and others — can drive it.
 
 The whole thing ships as one Mac App Store-style `.app`. That bundle
 embeds a Safari Web Extension (`.appex`) and the .app's main binary
 doubles as both the SwiftUI settings/onboarding UI **and** the stdio MCP
-server that Claude Code spawns. Switching modes happens at launch based
-on whether stdin is a TTY.
+server that your MCP client spawns. Switching modes happens at launch
+based on whether stdin is a TTY.
 
 Wins over the Chrome connector:
 
@@ -77,10 +79,11 @@ toggle resets on each Safari restart. See
 [`app/README.md#code-signing`](app/README.md#code-signing) for the
 full explanation and the distribution paths that skip the toggle.
 
-## Configure Claude
+## Configure your MCP client
 
-The .app's first-launch UI offers two automatic ways to register the
-MCP server:
+The connector is a standard MCP stdio server, so any MCP client can use
+it. The .app's first-launch UI offers two automatic ways to register it
+with Claude Code or Claude Desktop:
 
 1. **Security-scoped picker.** Click "Connect to Claude", pick your
    `~/.claude.json` (Claude Code) or
@@ -94,8 +97,13 @@ MCP server:
 Manual fallback (no UI required):
 
 ```bash
-claude mcp add claude-in-safari "/Applications/Claude Safari Connector.app/Contents/MacOS/ClaudeSafariConnector"
+claude mcp add claude-in-safari "/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector"
 ```
+
+**Other MCP clients (Codex, opencode, Cursor, …).** Point the client's
+MCP server config at the same binary path — `type: stdio`, no args:
+`/Applications/ClaudeSafariConnector.app/Contents/MacOS/ClaudeSafariConnector`.
+The connector behaves identically regardless of which client launches it.
 
 The merged entry has three installer-owned keys: `type: "stdio"`
 (transport discriminator required by Claude Code), `command`
@@ -109,8 +117,8 @@ already present and points at the running binary. If the .app moves
 mismatch" and clicking the now-relabelled "Update path…" button
 re-runs the merge so `command` updates to the new location.
 
-After registering, restart any running Claude Code session — the new
-tools appear under the `mcp__claude-in-safari__*` prefix.
+After registering, restart your MCP client session — the new tools
+appear under the `mcp__claude-in-safari__*` prefix.
 
 ## Tools
 
@@ -218,8 +226,8 @@ between Swift and TypeScript.
   **Develop → Allow Unsigned Extensions** — see
   [`app/README.md#code-signing`](app/README.md#code-signing). Safari
   resets that flag every time it quits.
-- **MCP server not appearing in Claude.** Restart Claude Code after
-  registering the server. Verify the entry is present:
+- **MCP server not appearing.** Restart your MCP client after
+  registering the server. For Claude Code, verify the entry is present:
   `cat ~/.claude.json | jq '.mcpServers."claude-in-safari"'`.
 - **Permissions not taking effect.** macOS caches TCC decisions
   per-binary. After moving the .app between locations, you may need to
@@ -231,7 +239,7 @@ between Swift and TypeScript.
   message (`csc:show-ui`) to the app; the app broadcasts a Darwin
   notification and the running MCP-server process opens the window via
   `UIWindowClaim` flock arbitration (so only one window opens even when
-  multiple Claude sessions are active). If no MCP-server process is
+  multiple client sessions are active). If no MCP-server process is
   running, the click is a silent no-op. See
   `src/extension/background/toolbar-action.ts` for the TS side and
   `docs/MANUAL_SMOKE.md §4` for the smoke-test step.
@@ -240,7 +248,7 @@ between Swift and TypeScript.
 
 MCP Connector accesses tabs, page DOM, console output, and
 in-page network calls only on explicit tool invocation, forwards the
-results to the user's local Claude client, and stores nothing
+results to the user's local MCP client, and stores nothing
 persistently except the user-selected MCP server registration. See
 [`docs/PRIVACY.md`](docs/PRIVACY.md) for the full policy and
 [`docs/PROTOCOL.md#known-information-leaks`](docs/PROTOCOL.md#known-information-leaks)
