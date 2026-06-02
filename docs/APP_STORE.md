@@ -97,10 +97,10 @@ Initial release.
 
 ## URLs
 
-- **Privacy Policy URL**: https://rungie.com/apple-apps/claude-safari-connector/privacy.txt
-  (rendered from `docs/PRIVACY.md` by user's website project — must be live before submission)
-- **Support URL**: https://rungie.com/apple-apps/claude-safari-connector/support.txt
-  (rendered from `docs/SUPPORT.md` by user's website project — must be live before submission)
+- **Privacy Policy URL**: https://rungie.com/apps/claude-safari-connector/privacy
+  (Hugo page in the `misc.rungie.com` site project — must be live before submission. No trailing slash: CloudFront normalizes it.)
+- **Support URL**: https://rungie.com/apps/claude-safari-connector/support
+  (Hugo page in the `misc.rungie.com` site project — must be live before submission. No trailing slash: CloudFront normalizes it.)
 - **Marketing URL** (optional): https://rungie.com/apps#claude-safari-connector
 
 ---
@@ -249,7 +249,7 @@ The `<all_urls>` host permission is required because the connector's tool surfac
 
 ### Privacy
 
-The connector contains no analytics, no telemetry, and no outbound network calls of its own. Data flows exclusively through the user's locally-installed Claude client (Claude Code or Claude Desktop) over stdio. The MCP server delivers tool responses to the same Claude process that spawned it; from there, the data is subject to Anthropic's privacy policy for the Claude API (https://www.anthropic.com/legal/privacy). The connector persists nothing on disk beyond the user-selected MCP server registration and a security-scoped bookmark for the config file (`UserDefaults`). All tab snapshots, console buffers, network buffers, and screenshot frames live only in process memory and are cleared when the tab closes or Safari restarts the background page. Full policy: https://rungie.com/apple-apps/claude-safari-connector/privacy.txt (mirrors `docs/PRIVACY.md` in the repository).
+The connector contains no analytics, no telemetry, and no outbound network calls of its own. Data flows exclusively through the user's locally-installed Claude client (Claude Code or Claude Desktop) over stdio. The MCP server delivers tool responses to the same Claude process that spawned it; from there, the data is subject to Anthropic's privacy policy for the Claude API (https://www.anthropic.com/legal/privacy). The connector persists nothing on disk beyond the user-selected MCP server registration and a security-scoped bookmark for the config file (`UserDefaults`). All tab snapshots, console buffers, network buffers, and screenshot frames live only in process memory and are cleared when the tab closes or Safari restarts the background page. Full policy: https://rungie.com/apps/claude-safari-connector/privacy (mirrors `docs/PRIVACY.md` in the repository).
 
 ### Source code
 
