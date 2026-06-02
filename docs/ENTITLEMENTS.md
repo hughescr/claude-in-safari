@@ -380,8 +380,41 @@ com.rungie.claude-in-safari.Extension  (Extension.appex)
 
 The CGEvent path (`computer` tool) is gated by **Accessibility**, not
 Apple-Events. There is no entitlement for Accessibility access; it is granted
-by the user via System Settings → Privacy & Security → Accessibility and
-queried at runtime via `AXIsProcessTrusted()`.
+by the user via System Settings → Privacy & Security → Accessibility.
+
+### Two permissions, one Settings pane: Full AX vs. Post Event access
+
+macOS surfaces **two distinct privileges** under the **same** System Settings
+pane (Privacy & Security → Accessibility). Conflating them was a real bug,
+fixed on **2026-06-02**:
+
+| | Full Accessibility | **Post Event access (what we use)** |
+|---|---|---|
+| Purpose | READ / control other apps' UI (`AX*` element trees) | POST synthesized `CGEvent`s to other apps |
+| Query | `AXIsProcessTrusted()` | `CGPreflightPostEventAccess()` |
+| Request / prompt | `AXIsProcessTrustedWithOptions(prompt:true)` + `kAXTrustedCheckOptionPrompt` | `CGRequestPostEventAccess()` |
+| Sandbox / Mac App Store | **BLOCKED** — prompt never fires, app never added to the list | **Compatible** (since macOS 10.15) |
+| Used by this app | NO — must not be reintroduced | YES — gate is `PermissionsHelper.isAccessibilityGranted()` |
+
+This app is **sandboxed** (bundle id `com.rungie.claude-in-safari`) and ONLY
+posts events — keyboard via `CGEvent.postToPid`, mouse via the HID tap — and
+never reads another app's AX tree. Therefore it MUST use **Post Event access**,
+not Full Accessibility.
+
+**Diagnostic signature of the old bug:** Automation/Apple-Events worked fine,
+but the app **never appeared in the Accessibility list** even after a clean
+`tccutil reset Accessibility com.rungie.claude-in-safari`, and the
+"Request Accessibility access" button did nothing visible. That is the
+fingerprint of calling the sandbox-blocked `AXIsProcessTrusted*` APIs instead
+of the Post-Event APIs. The runtime gate now uses
+`CGPreflightPostEventAccess()` (silent check) and `CGRequestPostEventAccess()`
+(prompts AND lists the app) in `PermissionsHelper`.
+
+⚠️ **Do NOT reintroduce `AXIsProcessTrusted` /
+`AXIsProcessTrustedWithOptions` / `kAXTrustedCheckOptionPrompt` for the grant.**
+They request Full Accessibility, which the sandbox blocks. (The separate
+constraint on cross-app AX *reads* failing under the sandbox — even when the
+grant is shown — is documented below and remains accurate.)
 
 **Keyboard actions (`type`, `key`) always require Accessibility.** Without the
 grant, `requireAccessibility()` throws `BridgeError.accessibilityDenied`, which
@@ -423,12 +456,12 @@ A critical constraint discovered empirically and confirmed by Apple DTS
 **A sandboxed macOS app cannot use cross-app Accessibility APIs, even
 with TCC granted.**
 
-`AXIsProcessTrusted()` returns `true` from a sandboxed process as a
-legacy artifact, but `AXUIElementCopyAttributeValue` on *another*
-process silently fails at the sandbox-IPC layer below TCC. No error is
-returned; the call simply produces no data. This is not a TCC denial
-(System Settings shows the permission as granted); it is a fundamental
-sandbox boundary.
+`AXUIElementCopyAttributeValue` on *another* process silently fails at the
+sandbox-IPC layer below TCC. No error is returned; the call simply produces no
+data. This is not a TCC denial (System Settings may show the permission as
+granted); it is a fundamental sandbox boundary. (This is why we never query
+`AXIsProcessTrusted()` either — see the two-permissions table above — and gate
+on `CGPreflightPostEventAccess()` instead.)
 
 In practice: even if the user grants Accessibility access, `computer`
 tool click dispatch cannot use AX to:
@@ -578,12 +611,14 @@ Why `set index of w to 1` instead of `activate`:
 
 Practical notes:
 
-- `AXIsProcessTrustedWithOptions(prompt: true)` only fires its system
-  prompt the **first time** it is called for a given `(uid, app)`
-  pair. After that — even after deny — subsequent calls are silent
-  no-ops. The "Request Accessibility access" UI button therefore
-  ALWAYS opens System Settings as a fallback, so the user has a
-  reliable next step. See `AppState.requestAccessibilityAccess`.
+- `CGRequestPostEventAccess()` shows the system prompt AND adds this
+  sandboxed app to the Accessibility (Post-Event) list, then returns the
+  current grant. The "Request Accessibility access" UI button calls it and
+  ALSO opens System Settings as a fallback, so a user who already dismissed
+  the prompt (or wants to re-toggle the grant) has a reliable next step. See
+  `AppState.requestAccessibilityAccess`. (Do NOT revert to
+  `AXIsProcessTrustedWithOptions` — under the sandbox its prompt never fires
+  and the app is never listed; see the two-permissions table in §8.)
 - `PermissionsHelper.accessibilityOverride` is a test seam that lets
   XCTest force a known result without granting real Accessibility
   access to the xctest binary. Used heavily by `CGEventBridgeTests`.

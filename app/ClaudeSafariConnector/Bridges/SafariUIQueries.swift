@@ -17,11 +17,12 @@ import os.log
 /// What we DO NOT do here: any Accessibility (`AX*`) calls.
 ///
 /// A sandboxed macOS app — which this connector is — cannot use cross-app
-/// Accessibility APIs even after the user grants Accessibility in System
-/// Settings. `AXIsProcessTrusted()` may return `true` (a legacy artifact),
-/// but `AXUIElementCopyAttributeValue(_:_:_:)` on another app silently
-/// fails at the sandbox-IPC layer below TCC. Apple DTS has confirmed this
-/// in multiple forum threads:
+/// Accessibility APIs (the `AX*` read/control framework) even after the user
+/// grants Accessibility in System Settings: `AXUIElementCopyAttributeValue(_:_:_:)`
+/// on another app silently fails at the sandbox-IPC layer below TCC. (Note this
+/// is distinct from Post-Event access — `CGPreflightPostEventAccess()` — which
+/// this app DOES use to gate event posting; see `PermissionsHelper`.) Apple DTS
+/// has confirmed the AX-read limitation in multiple forum threads:
 ///
 ///   - https://developer.apple.com/forums/thread/794253
 ///   - https://developer.apple.com/forums/thread/805556

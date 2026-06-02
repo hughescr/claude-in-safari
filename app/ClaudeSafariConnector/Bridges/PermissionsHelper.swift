@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 /// Tri-state result of an Apple-Events permission probe.
@@ -46,33 +47,74 @@ public enum PermissionsHelper {
     // MARK: - Test seam
 
     /// When non-nil, `isAccessibilityGranted()` returns this value instead
-    /// of querying `AXIsProcessTrusted()`. Tests set/clear this to drive
-    /// the bridges through their permission-denied branches.
+    /// of querying the system. Tests set/clear this to drive the bridges
+    /// through their permission-denied branches.
     public static var accessibilityOverride: Bool?
 
-    // MARK: - Accessibility (CGEvent)
+    // MARK: - Accessibility (CGEvent / Post Event access)
 
-    /// True if the host process is currently trusted to post synthetic
-    /// input events. Reads `AXIsProcessTrusted()` (no system prompt).
+    /// True if the host process is currently allowed to POST synthetic
+    /// input events to other applications. Reads `CGPreflightPostEventAccess()`
+    /// (no system prompt).
+    ///
+    /// ### Why Post-Event access, NOT `AXIsProcessTrusted()`
+    ///
+    /// macOS surfaces TWO distinct privileges under the SAME System Settings
+    /// pane (Privacy & Security → Accessibility):
+    ///
+    ///   1. **Full Accessibility** — the `AX*` framework for READING and
+    ///      controlling other apps' UI trees. Requested via
+    ///      `AXIsProcessTrustedWithOptions(prompt:true)`, queried via
+    ///      `AXIsProcessTrusted()`. This is **BLOCKED by the App Sandbox**:
+    ///      the prompt never fires and the app is NEVER added to the
+    ///      Accessibility list (while Apple Events / Automation works fine).
+    ///   2. **Post Event access** — the privilege to POST synthesized
+    ///      `CGEvent`s to other apps. Queried via `CGPreflightPostEventAccess()`,
+    ///      requested via `CGRequestPostEventAccess()` (which prompts AND adds
+    ///      the app to the list). This **IS sandbox- and App-Store-compatible**
+    ///      and lives in the same Accessibility pane (since macOS 10.15).
+    ///
+    /// This app is sandboxed and ONLY posts events (keyboard via `postToPid`,
+    /// mouse via the HID tap); it never reads another app's AX tree. So it
+    /// MUST use privilege (2).
+    ///
+    /// ⚠️ Do NOT reintroduce `AXIsProcessTrusted` /
+    /// `AXIsProcessTrustedWithOptions` / `kAXTrustedCheckOptionPrompt` here.
+    /// Under the sandbox they silently fail to prompt or list the app — the
+    /// exact bug this code path was fixed (2026-06-02) to avoid. See
+    /// `docs/ENTITLEMENTS.md §8`.
     public static func isAccessibilityGranted() -> Bool {
         if let override = accessibilityOverride {
             return override
         }
-        return AXIsProcessTrusted()
+        return CGPreflightPostEventAccess()
     }
 
-    /// Calls `AXIsProcessTrustedWithOptions` so the OS may show its
-    /// permission prompt. Returns the current state.
+    /// Queries — and optionally requests — Post-Event access. Returns the
+    /// current grant state.
+    ///
+    /// - `promptUser: true`  → `CGRequestPostEventAccess()`, which shows the
+    ///   system prompt AND adds this app to the Accessibility list, then
+    ///   returns the current grant.
+    /// - `promptUser: false` → `CGPreflightPostEventAccess()`, a silent status
+    ///   check with no dialog.
     ///
     /// Defaults to `promptUser: false` so accidental calls from tool paths
     /// never fire the system dialog mid-tool-call. UI flows that want to
     /// surface the prompt (e.g. the "Request Accessibility access" button
     /// in `PermissionsView`) pass `promptUser: true` explicitly.
+    ///
+    /// ⚠️ Do NOT reintroduce `AXIsProcessTrustedWithOptions` /
+    /// `kAXTrustedCheckOptionPrompt` here. Those request FULL Accessibility,
+    /// which the App Sandbox blocks (no prompt, app never listed). This app
+    /// only POSTS events, so the Post-Event APIs are the correct,
+    /// sandbox-compatible request. See `docs/ENTITLEMENTS.md §8`.
     @discardableResult
     public static func requestAccessibility(promptUser: Bool = false) -> Bool {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        let options = [key: promptUser] as CFDictionary
-        return AXIsProcessTrustedWithOptions(options)
+        if promptUser {
+            return CGRequestPostEventAccess()
+        }
+        return CGPreflightPostEventAccess()
     }
 
     /// Opens System Settings on the Privacy & Security > Accessibility

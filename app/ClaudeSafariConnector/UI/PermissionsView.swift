@@ -2,13 +2,14 @@ import SwiftUI
 
 /// Lists the two macOS privacy grants the connector needs and provides
 /// deep-links into System Settings for each. The two queries
-/// (`AXIsProcessTrusted` and `AEDeterminePermissionToAutomateTarget`) are
-/// non-notifying — the system doesn't tell us when grants change — so we
-/// expose an explicit Refresh button.
+/// (`CGPreflightPostEventAccess` for Post-Event access and the AppleScript
+/// natural-trigger probe for Automation) are non-notifying — the system
+/// doesn't tell us when grants change — so we expose an explicit Refresh
+/// button.
 struct PermissionsView: View {
     @EnvironmentObject var state: AppState
 
-    /// True while the Accessibility request action is running (AXIsProcessTrustedWithOptions).
+    /// True while the Accessibility request action is running (CGRequestPostEventAccess).
     @State private var isProbingAccessibility: Bool = false
     /// True while the Apple Events probe script is running (async NSAppleScript).
     @State private var isProbingAppleEvents: Bool = false

@@ -341,39 +341,36 @@ final class AppState: ObservableObject {
     /// trust state (still likely false until they grant + relaunch),
     /// hence the explicit refresh.
     ///
-    /// `AXIsProcessTrustedWithOptions` only shows its system prompt the
-    /// first time it's called for a given (uid, app) pair — once the
-    /// user has dismissed or denied, subsequent calls are silent
-    /// no-ops. For a sandboxed .app this means the button often does
-    /// nothing visible. As a fallback, when the call returns false
-    /// (i.e. we're still not trusted), open the Privacy &
-    /// Security > Accessibility pane in System Settings so the user
-    /// has an obvious next step. This mirrors the symmetry users
-    /// expect with the Apple Events button (which prompts reliably
-    /// via `AEDeterminePermissionToAutomateTarget`).
+    /// The grant we need is **Post Event access** (`CGRequestPostEventAccess()`),
+    /// NOT full Accessibility (`AXIsProcessTrusted*`). Both live in the same
+    /// System Settings pane (Privacy & Security → Accessibility), but only
+    /// Post-Event access is sandbox- and App-Store-compatible — this app only
+    /// POSTS synthetic CGEvents and never reads another app's AX tree.
+    /// `CGRequestPostEventAccess()` reliably shows the system prompt AND adds
+    /// this sandboxed app to the Accessibility list, then returns the current
+    /// grant state. (The old `AXIsProcessTrustedWithOptions` path was the bug:
+    /// under the sandbox its prompt never fired and the app was never listed.)
+    ///
+    /// We still ALSO open the Accessibility pane as a helpful fallback, so a
+    /// user who has already been prompted (or who wants to toggle the grant)
+    /// has an obvious next step. This mirrors the Apple Events button.
     func requestAccessibilityAccess() {
         if PermissionsHelper.isAccessibilityGranted() {
-            // Already trusted; just refresh state.
+            // Already granted (CGPreflightPostEventAccess reports real state);
+            // just refresh.
             refreshPermissions()
             return
         }
-        // `AXIsProcessTrustedWithOptions(prompt: true)` only fires its system
-        // prompt the first time it's called for a given (uid, app) pair.
-        // Once the user has been asked once (granted or denied), the call is
-        // a silent no-op — leaving the user with no obvious next step.
-        // Opening the Privacy & Security > Accessibility pane in System
-        // Settings is the reliable cross-state action: the user can grant
-        // (or revoke) from there regardless of TCC's prior state.
-        //
-        // We call `requestAccessibility(promptUser: true)` ALSO (best-effort)
-        // so a literal first-time user still sees the system prompt. If the
-        // prompt is shown, Settings will open behind it — Cmd-Tab brings the
-        // user to either window. If the prompt doesn't fire (already-asked),
-        // Settings is the only thing visible, which is what we want.
+        // `CGRequestPostEventAccess()` (via promptUser: true) shows the system
+        // prompt and adds this app to the Accessibility list. We also open the
+        // Privacy & Security > Accessibility pane as a fallback so a user who
+        // dismissed the prompt — or who needs to re-toggle the grant — still
+        // has a visible next step. If the prompt is shown, Settings opens
+        // behind it; Cmd-Tab reaches either window.
         _ = PermissionsHelper.requestAccessibility(promptUser: true)
         _ = PermissionsHelper.openAccessibilitySettings()
         refreshPermissions()
-        LogStore.shared.info("Requested Accessibility access", category: "Permissions")
+        LogStore.shared.info("Requested Accessibility (Post Event) access", category: "Permissions")
     }
 
     /// Trigger the macOS Apple Events consent prompt for Safari.
