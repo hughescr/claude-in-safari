@@ -122,7 +122,8 @@ final class ToolDispatcher: @unchecked Sendable {
     ///
     /// `inputBridge` and `windowBridge` are optional so tests can inject
     /// fakes (or omit them entirely to force the mailbox path). In
-    /// production both are wired by `App.runMCPServerMode()`.
+    /// production both are wired by `App.runWorkerMode()` (per-session) and
+    /// `App.runDirectStdioMCP()` (single-session smoke seam).
     ///
     /// `mcpUuid` defaults to a freshly generated Crockford base-32 identifier
     /// so tests that don't exercise multi-server routing don't need to supply

@@ -9,9 +9,11 @@ that got the app rejected from the Mac App Store under Guideline 2.5.1.
 
 The disclaim mechanism is documented here in full for posterity, along
 with **why** it was removed, the **App-Store-compliant replacement that
-has been chosen** (status: PROPOSED / approved-for-research, not yet
-built), the alternatives that were weighed against it, and the concrete
-next steps that gate the replacement.
+has been chosen and BUILT** (status: IMPLEMENTED on
+`feat/smappservice-worker`; the load-bearing attribution spike has
+passed on-device — see §4 and §6), the alternatives that were weighed
+against it, and the on-device validation gate that remains before
+release sign-off.
 
 > **Companion doc:** see [`ENTITLEMENTS.md`](ENTITLEMENTS.md) for the
 > three-layer (Hardened Runtime / App Sandbox / TCC) permission model
@@ -172,8 +174,9 @@ attribution spike passes (§4):
 **Unaffected.** The Safari extension (`.appex`) path is untouched —
 verification confirmed it was never disclaimed and is already correctly
 attributed under its own bundle id. No data, IPC, or build wiring depends
-on `DisclaimRelaunch`. The `CSC_DISCLAIMED` sentinel and its single test
-are the only other references to clean up.
+on `DisclaimRelaunch`. The `CSC_DISCLAIMED` sentinel, its single test, and
+the `DisclaimRelaunch.swift` file have all been removed — a repo-wide grep
+finds the symbol names only in this posterity document.
 
 **Added verification check (do not skip).** After removal, confirm
 **empirically** — via `nm -u` / `strings` / `otool -L` on the **final
@@ -184,10 +187,20 @@ alone; a transitively-linked flagged symbol could still trip 2.5.1.
 
 ---
 
-## 4. Recommended compliant replacement (PROPOSED — not yet built)
+## 4. Compliant replacement (BUILT — implemented on `feat/smappservice-worker`)
 
-**Status:** approved-for-research, not yet implemented. A mandatory
-on-device spike (step 1 below) gates the full refactor.
+**Status:** IMPLEMENTED. The mandatory on-device attribution spike
+(step 1 below) has **passed** — `spike/tcc-attribution` proved that
+`SMAppService.agent` + `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`
+re-homes **both** Apple Events **and** Post-Event TCC attribution to our
+bundle for a sandboxed launchd worker (`ppid==1`). The full refactor
+(shim + **demand-launched** multiplex worker + transport seam + symbol scan) is
+landed in the working tree. The worker is **MachServices demand-launched**
+and **idle-exits** (NOT a resident `KeepAlive` agent — see §4.2 and the
+lifecycle note below). The only remaining gate is the non-hermetic on-device
+end-to-end validation in [`MANUAL_SMOKE.md`](MANUAL_SMOKE.md) §21
+(demand-launch + idle-exit/re-activation + grant-persists-across-re-launch),
+required for release sign-off.
 
 **Name.** SMAppService-registered launchd worker
 (`AssociatedBundleIdentifiers`) + a thin stdio shim, bridged over the
@@ -251,10 +264,35 @@ Selected at launch in `App.swift` `main()`:
    under launchd with `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`,
    TCC attributes its Apple Events (Safari) and PostEvent (`CGEvent`)
    prompts to our bundle. Keeps `.accessory` activation policy so TCC
-   consent dialogs can render. Multiplexes per-`mcpUuid` sockets exactly
-   as the appex already targets them, ref-counts active shim sessions,
-   and tears down when the last shim disconnects (or stays resident per
-   the agent lifecycle — whichever the spike shows is cleaner).
+   consent dialogs can render. **As built:** the worker is **demand-launched
+   via MachServices and idle-exits** — NOT resident. The plist sets
+   `RunAtLoad=false` / `KeepAlive=false` and declares a `MachServices` entry
+   (`group.com.rungie.claude-in-safari.worker.xpc` — the app-group prefix is
+   REQUIRED so the sandboxed shim may `bootstrap_look_up` it with no extra
+   entitlement; a bare `com.rungie.…` name is silently lookup-denied and the
+   worker never demand-launches; the LaunchAgent `Label` stays
+   `com.rungie.claude-in-safari.worker`); launchd arms that Mach port at
+   load and spawns the worker on the shim's first XPC `wake` message
+   (`WorkerXPCListener` vends it; `MCPShim.sendWorkerWakeup` triggers it). XPC
+   carries ONLY the wakeup/ready signal — no JSON-RPC. Once awake the worker
+   **self-binds** the in-container rendezvous (`worker.accept.sock`) and
+   multiplexes per-`mcpUuid` sessions — one accept loop on that single
+   well-known socket, and one per-session quartet (`IPCMailbox` on
+   `<mcpUuid>.sock`, an `MCPSocketListener` on `<mcpUuid>.mcp.sock`, a
+   `ToolDispatcher` keyed on that same `mcpUuid`, and an `MCPServer` over a
+   `MailboxTransport`) built per shim session. After its **last** session
+   drops, the worker **idle-exits** (`exit(0)`, ~5 s grace via
+   `WorkerSessionManager`) so launchd reclaims it; the next XPC wakeup
+   demand-relaunches a fresh process that re-binds the rendezvous. Grant
+   persistence does NOT depend on residency: a re-launched worker carries the
+   same `AssociatedBundleIdentifiers`, so prior Apple-Events / Post-Event TCC
+   grants apply unchanged (this supersedes the earlier resident-`KeepAlive`
+   plan and its "resident-grant-persistence" gate). The earlier
+   socket-activation (`Sockets`/`SockPathName`) idea was rejected — the
+   App-Group socket path is per-user and the plist is signed read-only inside
+   the bundle, so a baked `SockPathName` is unshippable; `MachServices` (a
+   path-free Mach service name) is Apple-DTS's documented on-demand mechanism
+   for SMAppService agents and is what this build uses.
 
    **Agent vs daemon (resolve in spike): use `.agent`.** An
    `SMAppService.agent` runs in the **user session** (can show TCC UI,
@@ -312,8 +350,22 @@ attributed; no work needed there).
 
 ### 4.4 Steps
 
-1. **MANDATORY ATTRIBUTION SPIKE FIRST (hard blocker — gates the whole
-   refactor).** Build a minimal `SMAppService.agent` whose plist sets
+> **Build status (all IMPLEMENTED on `feat/smappservice-worker`):**
+> steps 1–10 are landed in the working tree. Step 1 (spike) passed
+> on-device. Steps 2–7 are the shim + **demand-launched** multiplex worker
+> (MachServices wakeup + idle-exit) + transport seam + per-session quartet +
+> reaper split. Step 8's
+> `app/scripts/verify-no-private-symbols.sh` exists and is wired into
+> `build-and-install.sh` + a CI note. Step 9 (`ENTITLEMENTS.md`,
+> `CLAUDE.md`, `app/README.md`, `smoke-mcp.sh`) and step 10 (no
+> `DisclaimRelaunch.swift` / `CSC_DISCLAIMED` anywhere — verified by
+> grep) are done. The remaining gate is the non-hermetic on-device
+> validation in [`MANUAL_SMOKE.md`](MANUAL_SMOKE.md).
+
+1. **MANDATORY ATTRIBUTION SPIKE — DONE, PASSED.** (Branch
+   `spike/tcc-attribution`: `SpikeAttribution.swift`,
+   `com.rungie.claude-in-safari.spike-worker.plist`,
+   `run-spike-attribution.sh`.) Built a minimal `SMAppService.agent` whose plist sets
    `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`, register it
    from the sandboxed app, and have the agent send one
    `tell application "Safari" to count windows` (Apple Events) **and** one
@@ -322,9 +374,10 @@ attributed; no work needed there).
    that **both** the Automation prompt **and** the Accessibility/Post-Event
    grant name "MCP Connector" and persist under
    `com.rungie.claude-in-safari` (NOT iTerm), and that the agent's `ppid`
-   is launchd (1). This validates the single remaining load-bearing
-   assumption. If SMAppService re-homes only **one** of the two services,
-   or neither, **stop** and fall back (see risks).
+   is launchd (1). **RESULT: PASSED** — both services re-homed to our
+   bundle for the sandboxed worker; `ppid==1` confirmed. The single
+   remaining load-bearing assumption is validated, so the full refactor
+   below was built.
 
 2. Add a launch-role discriminator in `App.swift` `main()`: if
    `stdinSuggestsMCPMode()` → `runShim()`; the worker is started not by an
@@ -365,10 +418,16 @@ attributed; no work needed there).
    Group container.
 
 7. Worker lifecycle: ref-count active shim sessions (one per `mcpUuid`).
-   Either keep the agent resident (launchd-managed) or tear down on
-   last-disconnect — pick whichever the spike shows yields cleaner TCC
-   persistence and re-launch behavior. Reuse `UIWindowClaim`-style `flock`
-   so concurrent shims coalesce onto one worker.
+   **As built:** demand-launch via `MachServices` (`RunAtLoad=false` /
+   `KeepAlive=false`) + **idle-exit** after the last session drops (~5 s
+   grace), with launchd re-launching on the next XPC wakeup. This replaced
+   the resident-`KeepAlive` shape: grant persistence is bundle-attributed,
+   not residency-dependent, so a re-launched worker keeps prior grants, and
+   idle-exit avoids a permanently-resident login agent for an on-demand stdio
+   server. The shim hardens the narrow idle-exit/mid-handshake race with a
+   bounded XPC-wakeup-then-handshake retry (`MCPShim.handshakeMaxAttempts`).
+   Reuse `UIWindowClaim`-style `flock` so concurrent shims coalesce onto one
+   demand-launched worker.
 
 8. **Empirical private-symbol verification in CI.** After removing
    `DisclaimRelaunch.swift` and the `CSC_DISCLAIMED` sentinel, run
@@ -522,26 +581,63 @@ the wrong move.
 
 ## 6. Status & next steps
 
-- **Current state (as of 2026-06-02):** `DisclaimRelaunch` is removed.
-  The stdio MCP server runs **non-disclaimed**. TCC works and tools
-  function, but the stdio path's first consent prompt and grant are
-  attributed to the launching terminal, not to
-  `com.rungie.claude-in-safari` (the §3 user-visible consequence, which is
-  also alternative §5.3). The appex path is unaffected and correctly
-  attributed.
+- **Current state:** `DisclaimRelaunch` is removed AND the §4 compliant
+  replacement is **BUILT** on `feat/smappservice-worker`. The
+  terminal-spawned binary is now a thin **shim** (owns stdin/stdout
+  JSON-RPC, does zero TCC-protected work, answers `initialize` locally),
+  and all Apple Events + `CGEvent` work runs in a **demand-launched
+  SMAppService launchd worker** (`com.rungie.claude-in-safari.worker`,
+  `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`,
+  `RunAtLoad=false` / `KeepAlive=false`, MachServices
+  `group.com.rungie.claude-in-safari.worker.xpc` — app-group-prefixed so the
+  sandboxed shim may look it up with no extra entitlement) that multiplexes
+  per-`mcpUuid`
+  sessions over the App-Group Unix-domain socket mailbox and **idle-exits**
+  ~5 s after its last session drops. launchd re-launches it on the next
+  shim XPC wakeup; grants persist across re-launch (bundle-attributed). The
+  appex path is unchanged and was always correctly attributed.
 
 - **Chosen replacement:** §4 — SMAppService-registered launchd worker +
-  thin stdio shim over the App-Group mailbox. Status: **PROPOSED /
-  approved-for-research, not yet implemented.**
+  thin stdio shim over the App-Group mailbox, **MachServices demand-launch +
+  idle-exit** (NOT resident). Status: **IMPLEMENTED.**
+  Files: `App.swift` (4-way launch discriminator: `--mcp-stdio` /
+  `--worker` / shim / UI; resumes the worker's `WorkerXPCListener` before
+  `NSApp.run()`), `MCPShim.swift` (XPC wakeup + bounded handshake retry),
+  `WorkerXPCListener.swift` (the MachServices wakeup seam / `WorkerWakeProtocol`),
+  `WorkerService.swift` (`machServiceName` constant + idempotent
+  registration — `.enabled` is a no-op, no plist migration) +
+  `com.rungie.claude-in-safari.worker.plist` (RunAtLoad/KeepAlive false,
+  MachServices), `WorkerSessionManager.swift` (per-session quartet + idle-exit),
+  `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`),
+  `app/Shared/MCPSocketChannel.swift`, plus the background-helper
+  onboarding surface in `UI/{AppState,PermissionsView,StatusView}.swift`
+  (SMAppService `.status` read off the main thread, §41 UI-hang fix).
 
-- **Immediate gating action:** run the **mandatory attribution spike**
-  (§4.4 step 1). It is a hard blocker: it confirms — or refutes — the one
-  load-bearing claim no public source settles, namely that SMAppService +
-  `AssociatedBundleIdentifiers` re-homes **both** Automation **and**
-  Post-Event to our bundle for a **sandboxed** worker. If the spike
-  passes, the rest of §4 is mechanical reuse. If it fails partially or
-  fully, fall back to the open-variant spike (§5.1) or escalate.
+- **Attribution spike:** **PASSED** (`spike/tcc-attribution`). SMAppService
+  + `AssociatedBundleIdentifiers` re-homes **both** Automation **and**
+  Post-Event to our bundle for the sandboxed worker (`ppid==1`).
 
-- **Do not forget at the end:** the empirical CI symbol scan (§3, §4.4
-  step 8) on the final Release MAS binary **and** the embedded
-  `Extension.appex`.
+- **Empirical symbol scan:** `app/scripts/verify-no-private-symbols.sh`
+  (`nm -u` / `strings` / `otool -L` on the final Release `.app` binary
+  **and** the embedded `Extension.appex`) is built and wired into
+  `build-and-install.sh` + CI.
+
+- **Remaining gate (release sign-off, NOT CI):** the non-hermetic
+  on-device end-to-end validation in [`MANUAL_SMOKE.md`](MANUAL_SMOKE.md) §21
+  — register + approve the Login Item, drive a real `tools/call` through
+  shim → worker → appex and confirm the prompt attributes to "MCP
+  Connector" (task #37 re-run through the XPC demand-launch path), run two
+  concurrent shims with distinct `mcpUuid`s, confirm the worker **idle-exits**
+  ~5 s after the last session and **re-activates** on the next connect with
+  the TCC grant **persisting across the re-launch** (task #40 superseded —
+  persistence is bundle-attributed, not residency-dependent). If a re-launched
+  worker re-prompts, the bundle-stable-grant assumption is broken — escalate
+  (it invalidates the demand-launch model).
+
+  There is intentionally NO upgrade/plist-migration step.
+  `WorkerService.ensureRegistered()` treats `.enabled` as a no-op rather than
+  force-unregistering+re-registering: this is a single-installer, pre-App-Store
+  tool with no fleet of old resident-plist installs to migrate, and
+  re-registering a Login Item DROPS its "Allow in Background" approval —
+  bouncing the agent back to `.requiresApproval` on every shim startup, which
+  blocks demand-launch and hangs the shim at "Preparing session".

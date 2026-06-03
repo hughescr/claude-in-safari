@@ -67,6 +67,11 @@ targets:
         excludes:
           - "Info.plist"
           - "ClaudeSafariConnector.entitlements"
+          # The SMAppService LaunchAgent plist is NOT a compiled source and
+          # must NOT be swept into Contents/Resources/. The copy-phase
+          # postBuildScript below lands it at Contents/Library/LaunchAgents/
+          # (where SMAppService.agent(plistName:) looks) before Code Sign.
+          - "com.rungie.claude-in-safari.worker.plist"
       - path: Shared
       - path: ../tests/fixtures/tool-schemas.snapshot.json
         buildPhase: resources
@@ -159,6 +164,28 @@ targets:
       - script: |
           source "${PROJECT_DIR}/Build Scripts/Set-Bundle-Version.zsh"
         name: "Set Bundle Version from Git Tag"
+        runOnlyWhenInstalling: false
+        basedOnDependencyAnalysis: false
+        shell: /bin/zsh
+      # Land the SMAppService LaunchAgent plist at
+      # Contents/Library/LaunchAgents/ where SMAppService.agent(plistName:)
+      # resolves it. Ordered AFTER the version stamp and BEFORE Code Sign so
+      # the inside-out app signature covers the plist (a tampered LaunchAgent
+      # plist would otherwise invalidate the signature / fail Gatekeeper).
+      # `basedOnDependencyAnalysis: false` keeps it firing every build (no
+      # inputs/outputs declared). The stray-plist guard fails the build if the
+      # source-sweep exclude ever regresses and a copy lands in Resources/.
+      - script: |
+          DST_DIR="${CODESIGNING_FOLDER_PATH}/Contents/Library/LaunchAgents"
+          mkdir -p "${DST_DIR}"
+          cp -f "${PROJECT_DIR}/ClaudeSafariConnector/com.rungie.claude-in-safari.worker.plist" \
+                "${DST_DIR}/com.rungie.claude-in-safari.worker.plist"
+          STRAY=$(find "${CODESIGNING_FOLDER_PATH}/Contents/Resources" -name '*.worker.plist' 2>/dev/null)
+          if [[ -n "${STRAY}" ]]; then
+            echo "error: stray worker plist in Resources: ${STRAY}" >&2
+            exit 1
+          fi
+        name: "Copy SMAppService LaunchAgent plist"
         runOnlyWhenInstalling: false
         basedOnDependencyAnalysis: false
         shell: /bin/zsh

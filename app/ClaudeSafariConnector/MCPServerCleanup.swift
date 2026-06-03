@@ -35,7 +35,7 @@ enum MCPServerCleanup {
     // MARK: - Public API
 
     /// Register the paths and install cleanup hooks. Call once from
-    /// `runMCPServerMode()` after the mailbox's socket file is created.
+    /// `runDirectStdioMCP()` after the mailbox's socket file is created.
     ///
     /// - Parameters:
     ///   - socketPath: Absolute path to `<uuid>.sock`.
@@ -108,7 +108,7 @@ enum MCPServerCleanup {
         _ = withUnsafePointer(to: &intAction) { sigaction(SIGINT, $0, nil) }
     }
 
-    /// Imperatively run the cleanup now (called at the end of `runMCPServerMode`
+    /// Imperatively run the cleanup now (called at the end of `runDirectStdioMCP`
     /// after `mailbox.stop()` so the paths are gone before the process exits).
     /// Idempotent — `unlink` on an already-gone path returns `ENOENT`, which
     /// we ignore.

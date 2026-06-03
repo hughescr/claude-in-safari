@@ -1,0 +1,508 @@
+import Foundation
+import Darwin
+import os.log
+
+// MARK: - MCPSocketChannel — raw length-prefixed byte channel (Swift↔Swift)
+//
+// This is the shim↔worker JSON-RPC transport for the SMAppService-worker /
+// stdio-shim split (docs/TCC_RESPONSIBILITY.md §4, plan §7). It is a SECOND
+// socket family, distinct from the appex `Envelope` channel that `IPCMailbox`
+// / `MailboxClient` own:
+//
+//   - `<mcpUuid>.sock`      — appex traffic, `Envelope`-typed (IPCMailbox).
+//   - `<mcpUuid>.mcp.sock`  — shim↔worker raw MCP JSON-RPC bytes (this file).
+//   - `worker.accept.sock`  — worker accept-listener; control JSON `{mcpUuid}`
+//                             / `{ready}` (this file).
+//
+// Wire format on BOTH the accept-listener and the per-session channel is the
+// SAME `[u32-BE length][bytes]` framing as `MailboxFraming`. We deliberately
+// carry RAW bytes (a JSON-RPC line, or a small control JSON object) rather
+// than the TS `Envelope` union, so the Swift↔Swift concern never drags the
+// `tests/contract/fixtures/` corpus into scope (plan §7 decision).
+//
+// ## Factoring note (flagged per plan §7)
+//
+// The plan preferred factoring the shared socket/bind/flock/listen/accept
+// bring-up out of `IPCMailbox`. That was NOT done: `IPCMailbox`'s bring-up is
+// interleaved with `Envelope`-decode, single-active-peer promotion, and the
+// `pendingResponses`/`bgPageReady` waiter machinery — extracting it cleanly
+// would be a larger, riskier change than this part's "minimal + idiomatic"
+// bar allows. This file therefore reimplements the SAME flock-guarded
+// listener discipline (open `<path>.lock` O_NOFOLLOW|O_CLOEXEC, LOCK_EX|LOCK_NB,
+// lstat type-guard + unlink stale, bind, chmod 0600, listen) standalone. If a
+// future pass factors the bring-up, both sites should converge on it.
+
+/// Errors surfaced by the raw socket channel. Distinct from
+/// `MailboxClientError` / `MailboxFraming.FramingError` so callers see one
+/// stable vocabulary for the shim↔worker channel.
+public enum MCPSocketChannelError: Error, Equatable, Sendable {
+    /// `bind`/`listen` failed, or the path could not be resolved.
+    case bindFailed(errno: Int32)
+    /// Another holder owns the path's flock (a live binder).
+    case addressInUse
+    /// An attack-tell was detected at the socket or lockfile path
+    /// (symlink / directory). Refused.
+    case unsafePath
+    /// `connect(2)` failed with the carried `errno`.
+    case connectFailed(errno: Int32)
+    /// Raw POSIX I/O error during read/write.
+    case io(errno: Int32)
+    /// Operation attempted on a channel whose peer has gone (EOF / mid-write
+    /// close). Mirrors `MailboxClientError.disconnected`.
+    case closed
+    /// A frame exceeded `MailboxFraming.maxFrameBytes`.
+    case frameTooLarge
+    /// `receive(timeout:)` waited the full timeout without a frame.
+    case timeout
+}
+
+// MARK: - flock(2) resolved via dlsym (same trick as IPCMailbox)
+
+/// `flock(2)` resolved via dlsym so its name can't collide with the
+/// `struct flock` C type. Resolved once at process load (`RTLD_DEFAULT == -2`).
+private let mcpFlockSyscall: @convention(c) (Int32, Int32) -> Int32 = {
+    let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
+    return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
+}()
+
+// MARK: - Shared blocking frame I/O
+
+/// Blocking length-prefixed frame read/write over a connected fd. Used by
+/// both the connection (server-accepted) and the client. The fds here are
+/// BLOCKING (unlike the appex `IPCMailbox`, which uses dispatch-source
+/// non-blocking I/O): the shim/worker relay each run a dedicated reader
+/// thread that may block on `read(2)`, mirroring `MCPServer.run()`'s
+/// blocking-stdin model.
+enum MCPSocketFrameIO {
+
+    /// Write one `[u32-BE length][bytes]` frame, looping over partial writes
+    /// and EINTR. Throws `.frameTooLarge` if `body` exceeds the cap, `.closed`
+    /// on EPIPE / zero-byte write, `.io` on other errno.
+    static func writeFrame(fd: Int32, body: Data) throws {
+        guard body.count <= MailboxFraming.maxFrameBytes else {
+            throw MCPSocketChannelError.frameTooLarge
+        }
+        var prefix = UInt32(body.count).bigEndian
+        var frame = Data(capacity: 4 + body.count)
+        withUnsafeBytes(of: &prefix) { frame.append(contentsOf: $0) }
+        frame.append(body)
+
+        var remaining = frame
+        while !remaining.isEmpty {
+            let n = remaining.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return Darwin.write(fd, base, remaining.count)
+            }
+            if n < 0 {
+                let e = errno
+                if e == EINTR { continue }
+                if e == EPIPE { throw MCPSocketChannelError.closed }
+                throw MCPSocketChannelError.io(errno: e)
+            }
+            if n == 0 {
+                throw MCPSocketChannelError.closed
+            }
+            remaining = remaining.advanced(by: n)
+        }
+    }
+
+    /// Read exactly `count` bytes (blocking), or throw `.closed` on EOF before
+    /// `count` is satisfied. `.io` on a hard read error.
+    private static func readExactly(fd: Int32, count: Int) throws -> Data {
+        guard count > 0 else { return Data() }
+        var out = Data(capacity: count)
+        var buf = [UInt8](repeating: 0, count: min(count, 65_536))
+        while out.count < count {
+            let want = min(buf.count, count - out.count)
+            let n = buf.withUnsafeMutableBufferPointer { p -> Int in
+                guard let base = p.baseAddress else { return 0 }
+                return Darwin.read(fd, base, want)
+            }
+            if n > 0 {
+                out.append(contentsOf: buf.prefix(n))
+                continue
+            }
+            if n == 0 {
+                throw MCPSocketChannelError.closed   // EOF
+            }
+            let e = errno
+            if e == EINTR { continue }
+            throw MCPSocketChannelError.io(errno: e)
+        }
+        return out
+    }
+
+    /// Read one full frame body (blocking). Returns the raw body bytes
+    /// (the length prefix is consumed and discarded). Throws `.closed` on a
+    /// clean EOF at a frame boundary, `.frameTooLarge` on an oversized prefix.
+    static func readFrame(fd: Int32) throws -> Data {
+        let prefixData = try readExactly(fd: fd, count: 4)
+        let length = prefixData.withUnsafeBytes { ptr -> UInt32 in
+            ptr.loadUnaligned(as: UInt32.self).bigEndian
+        }
+        let len = Int(length)
+        guard len <= MailboxFraming.maxFrameBytes else {
+            throw MCPSocketChannelError.frameTooLarge
+        }
+        return try readExactly(fd: fd, count: len)
+    }
+}
+
+// MARK: - Listener bring-up (shared by accept.sock + <uuid>.mcp.sock)
+
+/// Flock-guarded AF_UNIX listener bring-up, factored so both the
+/// accept-listener and the per-session `.mcp.sock` listener share identical
+/// path-safety discipline. Returns `(listenFd, lockFd)` on success; the caller
+/// owns both fds for the listener's lifetime and closes them on teardown
+/// (closing `lockFd` releases the flock).
+enum MCPSocketListenerBringup {
+
+    static func bind(
+        socketURL: URL,
+        backlog: Int32,
+        logger: Logger
+    ) throws -> (listenFd: Int32, lockFd: Int32) {
+        let lockPath = socketURL.path + ".lock"
+        let lFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard lFd >= 0 else {
+            let e = errno
+            if e == ELOOP {
+                logger.error("MCPSocket: symlink at lockfile \(lockPath, privacy: .public) (refusing)")
+                throw MCPSocketChannelError.unsafePath
+            }
+            throw MCPSocketChannelError.bindFailed(errno: e)
+        }
+        if mcpFlockSyscall(lFd, LOCK_EX | LOCK_NB) != 0 {
+            let e = errno
+            close(lFd)
+            if e == EWOULDBLOCK { throw MCPSocketChannelError.addressInUse }
+            throw MCPSocketChannelError.bindFailed(errno: e)
+        }
+        // From here, we hold the lock; any throw must close lFd to release it.
+        var committed = false
+        defer { if !committed { close(lFd) } }
+
+        // lstat type-guard: refuse symlink / directory at the socket path.
+        var st = stat()
+        if lstat(socketURL.path, &st) == 0 {
+            let mode = st.st_mode & S_IFMT
+            switch mode {
+            case S_IFSOCK, S_IFREG, S_IFIFO:
+                try? FileManager.default.removeItem(at: socketURL)
+            case S_IFLNK, S_IFDIR:
+                logger.error("MCPSocket: attack-tell at socket path \(socketURL.path, privacy: .public)")
+                throw MCPSocketChannelError.unsafePath
+            default:
+                logger.error("MCPSocket: unexpected type at \(socketURL.path, privacy: .public)")
+                throw MCPSocketChannelError.unsafePath
+            }
+        }
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw MCPSocketChannelError.bindFailed(errno: errno) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let path = socketURL.path
+        guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            close(fd)
+            throw MCPSocketChannelError.bindFailed(errno: ENAMETOOLONG)
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: path.utf8.count + 1) { cptr in
+                _ = strcpy(cptr, path)
+            }
+        }
+        let sunLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bindResult = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, sunLen)
+            }
+        }
+        guard bindResult == 0 else {
+            let e = errno
+            close(fd)
+            try? FileManager.default.removeItem(at: socketURL)
+            logger.error("MCPSocket: bind failed \(e, privacy: .public) at \(path, privacy: .public)")
+            throw MCPSocketChannelError.bindFailed(errno: e)
+        }
+        if Darwin.chmod(path, 0o600) != 0 {
+            logger.error("MCPSocket: chmod(0o600) failed \(errno, privacy: .public) at \(path, privacy: .public)")
+        }
+        guard listen(fd, backlog) == 0 else {
+            let e = errno
+            close(fd)
+            try? FileManager.default.removeItem(at: socketURL)
+            throw MCPSocketChannelError.bindFailed(errno: e)
+        }
+
+        committed = true
+        return (listenFd: fd, lockFd: lFd)
+    }
+}
+
+// MARK: - MCPSocketConnection (one accepted peer)
+
+/// A single accepted (or client-side connected) peer. Blocking frame I/O.
+/// Thread-safe for one reader + one writer (the relay model: a dedicated
+/// reader thread plus the caller's writes). `close()` is idempotent.
+public final class MCPSocketConnection: @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    /// Send one raw frame body. Throws `.closed` if the peer has gone.
+    public func send(_ body: Data) throws {
+        try MCPSocketFrameIO.writeFrame(fd: fd, body: body)
+    }
+
+    /// Blocking-read the next frame body. Throws `.closed` at EOF.
+    public func receive() throws -> Data {
+        try MCPSocketFrameIO.readFrame(fd: fd)
+    }
+
+    /// Idempotent close of the underlying fd.
+    public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        Darwin.close(fd)
+    }
+
+    deinit { close() }
+}
+
+// MARK: - MCPSocketListener (worker binds; accepts N peers)
+
+/// AF_UNIX listener. Used by the worker for BOTH:
+///   - `worker.accept.sock` — many shim connections over the worker lifetime.
+///   - `<mcpUuid>.mcp.sock`  — exactly one shim per session (still modelled as
+///                             an accept-once listener for symmetry).
+///
+/// `accept()` blocks until a peer connects and returns an `MCPSocketConnection`.
+/// The caller runs the accept loop on a dedicated thread.
+public final class MCPSocketListener: @unchecked Sendable {
+    private let socketURL: URL
+    private let logger: Logger
+    private var listenFd: Int32 = -1
+    private var lockFd: Int32 = -1
+    private let lock = NSLock()
+    private var started = false
+
+    public init(socketURL: URL,
+                logger: Logger = Logger(subsystem: "com.rungie.claude-in-safari",
+                                        category: "MCPSocketListener")) {
+        self.socketURL = socketURL
+        self.logger = logger
+    }
+
+    /// The path this listener owns. Exposed for cleanup wiring.
+    public var path: String { socketURL.path }
+
+    /// Bind + listen. Backlog default 8 (matches `IPCMailbox`). Throws
+    /// `.addressInUse` if a live binder already owns the path.
+    public func start(backlog: Int32 = 8) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !started else { return }
+        let (lfd, lkfd) = try MCPSocketListenerBringup.bind(
+            socketURL: socketURL, backlog: backlog, logger: logger
+        )
+        listenFd = lfd
+        lockFd = lkfd
+        started = true
+        logger.info("MCPSocketListener listening at \(self.socketURL.path, privacy: .public)")
+    }
+
+    /// Block (up to `timeoutSeconds`, if given) until a peer connects; return
+    /// the accepted connection. With `timeoutSeconds == nil` this blocks
+    /// forever (the `worker.accept.sock` model: wait for the next shim across
+    /// the worker lifetime). With a finite timeout it `poll(2)`s the listen fd
+    /// first and throws `.timeout` if no peer arrives in the window — used by
+    /// the per-session `.mcp.sock` relay accept, which must NOT leak its thread
+    /// + bound socket + flock if the shim dies or gives up after binding.
+    /// Throws `.closed` if the listener was stopped, `.io` on a fatal accept
+    /// error.
+    public func accept(timeoutSeconds: Double? = nil) throws -> MCPSocketConnection {
+        while true {
+            let lfd = lock.withLock { listenFd }
+            guard lfd >= 0 else { throw MCPSocketChannelError.closed }
+
+            if let timeoutSeconds {
+                // poll(2) the listen fd for readability (a pending connection)
+                // before the blocking accept(2). A 0 return means the window
+                // elapsed with no peer; surface `.timeout` so the caller can
+                // tear the half-built session down rather than block forever.
+                var pfd = pollfd(fd: lfd, events: Int16(POLLIN), revents: 0)
+                let ms = Int32((timeoutSeconds * 1000).rounded())
+                let pr = poll(&pfd, 1, ms)
+                if pr == 0 {
+                    throw MCPSocketChannelError.timeout
+                }
+                if pr < 0 {
+                    let e = errno
+                    if e == EINTR { continue }
+                    logger.error("MCPSocketListener poll fatal: \(e, privacy: .public)")
+                    throw MCPSocketChannelError.io(errno: e)
+                }
+                // POLLNVAL means the fd was closed under us by stop().
+                if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                    throw MCPSocketChannelError.closed
+                }
+            }
+
+            var addr = sockaddr_un()
+            var len = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let cfd = withUnsafeMutablePointer(to: &addr) { ptr -> Int32 in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(lfd, saPtr, &len)
+                }
+            }
+            if cfd >= 0 {
+                return MCPSocketConnection(fd: cfd)
+            }
+            let e = errno
+            switch e {
+            case EINTR, ECONNABORTED:
+                continue
+            case EBADF, EINVAL:
+                // Listener was closed under us by stop().
+                throw MCPSocketChannelError.closed
+            default:
+                logger.error("MCPSocketListener accept fatal: \(e, privacy: .public)")
+                throw MCPSocketChannelError.io(errno: e)
+            }
+        }
+    }
+
+    /// Stop listening, unlink the socket file, and release the flock.
+    /// Idempotent. Leaves the `.lock` PATH on disk (same policy as
+    /// `IPCMailbox.stop()` — a racing peer must contend on the same inode).
+    public func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard started else { return }
+        started = false
+        if listenFd >= 0 {
+            Darwin.close(listenFd)
+            listenFd = -1
+        }
+        try? FileManager.default.removeItem(at: socketURL)
+        if lockFd >= 0 {
+            Darwin.close(lockFd)   // releases the flock
+            lockFd = -1
+        }
+    }
+
+    deinit { stop() }
+}
+
+// MARK: - MCPSocketClient (shim connects)
+
+/// Client side: connects to a worker-owned AF_UNIX socket (the accept
+/// listener or a per-session `.mcp.sock`) and exchanges raw length-prefixed
+/// frames. Blocking I/O, mirroring `MCPSocketConnection`.
+public final class MCPSocketClient: @unchecked Sendable {
+    private let socketURL: URL
+    private let logger: Logger
+    private var fd: Int32 = -1
+    private let lock = NSLock()
+
+    public init(socketURL: URL,
+                logger: Logger = Logger(subsystem: "com.rungie.claude-in-safari",
+                                        category: "MCPSocketClient")) {
+        self.socketURL = socketURL
+        self.logger = logger
+    }
+
+    /// Connect to the socket. Throws `.connectFailed(ENOENT)` when the
+    /// socket file isn't there yet (worker not up), so callers can back off
+    /// and retry during cold launch. Idempotent.
+    public func connect() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if fd >= 0 { return }
+
+        let path = socketURL.path
+
+        // lstat type-guard mirroring MailboxClient: refuse non-socket files.
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            if (st.st_mode & S_IFMT) != S_IFSOCK {
+                logger.error("MCPSocketClient: non-socket at \(path, privacy: .public)")
+                throw MCPSocketChannelError.connectFailed(errno: EACCES)
+            }
+        } else if errno == ENOENT {
+            throw MCPSocketChannelError.connectFailed(errno: ENOENT)
+        }
+
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { throw MCPSocketChannelError.io(errno: errno) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
+            close(s)
+            throw MCPSocketChannelError.connectFailed(errno: ENAMETOOLONG)
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: path.utf8.count + 1) { cptr in
+                _ = strcpy(cptr, path)
+            }
+        }
+        let sunLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let result = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.connect(s, saPtr, sunLen)
+            }
+        }
+        guard result == 0 else {
+            let e = errno
+            close(s)
+            throw MCPSocketChannelError.connectFailed(errno: e)
+        }
+        fd = s
+        logger.info("MCPSocketClient connected to \(path, privacy: .public)")
+    }
+
+    /// Send one raw frame body.
+    public func send(_ body: Data) throws {
+        let f = lock.withLock { fd }
+        guard f >= 0 else { throw MCPSocketChannelError.closed }
+        try MCPSocketFrameIO.writeFrame(fd: f, body: body)
+    }
+
+    /// Blocking-read the next frame body. Throws `.closed` at EOF.
+    public func receive() throws -> Data {
+        let f = lock.withLock { fd }
+        guard f >= 0 else { throw MCPSocketChannelError.closed }
+        return try MCPSocketFrameIO.readFrame(fd: f)
+    }
+
+    /// Idempotent close.
+    public func disconnect() {
+        lock.lock()
+        defer { lock.unlock() }
+        if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    deinit { disconnect() }
+}
+
+// MARK: - NSLock convenience
+
+private extension NSLock {
+    func withLock<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
+    }
+}

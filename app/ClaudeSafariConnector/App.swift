@@ -33,12 +33,39 @@ import SwiftUI
 /// FIFO or Unix socket on stdin.
 @main
 struct ClaudeSafariConnectorApp {
+    /// Process-lifetime retain for the worker's MachServices wakeup listener
+    /// (WorkerXPCListener). Held statically so the NSXPCListener and its Mach
+    /// service survive for as long as the worker runs; dropping it would tear
+    /// down the demand-launch service and break the next re-launch wakeup. Only
+    /// set in `runWorkerMode()`.
+    static var retainedWorkerXPCListener: WorkerXPCListener?
+
     static func main() {
-        if stdinSuggestsMCPMode() {
-            runMCPServerMode()
-        } else {
-            runUIMode()
+        // Four roles in one binary (docs/TCC_RESPONSIBILITY.md §4, plan §8).
+        // Arg checks come BEFORE stdin sniffing: a launchd-spawned worker must
+        // never misroute by stdin shape (mirrors the spike's --worker-first
+        // ordering).
+        let args = CommandLine.arguments
+        if args.contains("--mcp-stdio") {
+            // Hermetic smoke-test / direct-stdio seam: a single MCP session
+            // served over real stdin/stdout, no shim, no launchd, no worker.
+            runDirectStdioMCP()
+            return
         }
+        if args.contains(WorkerService.workerArg) {
+            // launchd demand-spawned worker (ppid == 1). Does ALL the
+            // TCC-protected work; attribution re-homes to our bundle.
+            runWorkerMode()
+            return
+        }
+        if stdinSuggestsMCPMode() {
+            // Terminal/node child: the stdio shim. Owns fds 0/1/2, relays MCP
+            // JSON-RPC to the demand-launched worker, does ZERO TCC-protected work.
+            runShim()
+            return
+        }
+        // Finder / Terminal launch with no pipe → the SwiftUI UI.
+        runUIMode()
     }
 
     /// Returns true iff stdin looks like a parent-process pipe, indicating
@@ -70,9 +97,16 @@ struct ClaudeSafariConnectorApp {
         return fileType == S_IFIFO || fileType == S_IFSOCK
     }
 
-    // MARK: - MCP-server mode
+    // MARK: - Direct stdio MCP mode (hermetic smoke seam)
 
-    private static func runMCPServerMode() {
+    /// Single-session MCP server over real stdin/stdout (the `--mcp-stdio`
+    /// seam, plan §8). This is the OLD `runMCPServerMode()` body, unchanged
+    /// except for the rename: it builds one `IPCMailbox(<mcpUuid>.sock)`, one
+    /// `ToolDispatcher`, and one `MCPServer(transport: StdioTransport())`, and
+    /// owns the whole process — so it KEEPS the `cleanupNow()` + `exit(1)`
+    /// on-stdout-fault behavior (`MCPServer.onWriteFault` left nil). Used by
+    /// `app/test/smoke-mcp.sh`; the production terminal path is `runShim()`.
+    private static func runDirectStdioMCP() {
         // Use .accessory (no Dock icon, no app-switcher entry) rather than
         // .prohibited for the MCP-server process. .prohibited prevents the
         // process from creating any windows or being activated, which means
@@ -289,6 +323,238 @@ struct ClaudeSafariConnectorApp {
         NSApp.run()
     }
 
+    // MARK: - Shim mode (terminal/node child; relays to the demand-launched worker)
+
+    /// The stdio shim (plan §2 + §8 step `runShim`). Runs in the terminal/node
+    /// child context that Claude Code spawns. It does ZERO TCC-protected work —
+    /// no bridges, no AppleScript, no CGEvent — so it never triggers a consent
+    /// prompt under the terminal's responsibility. Its job:
+    ///
+    ///  1. Generate an `mcpUuid` (the appex→worker routing key).
+    ///  2. Ensure the SMAppService worker is registered + running (idempotent).
+    ///  3. Answer the MCP `initialize` request LOCALLY from the static
+    ///     `serverInfo`/`protocolVersion` constants so cold-start latency is
+    ///     fully decoupled from the `initialize` timeout (plan §2 / G2).
+    ///  4. On the first non-initialize frame, connect to `worker.accept.sock`,
+    ///     send `{mcpUuid}`, await `{ready}`, then connect a relay to
+    ///     `<mcpUuid>.mcp.sock` with bounded backoff (absorbs worker cold launch).
+    ///  5. Pump bidirectionally: stdin lines → worker; worker frames → fd 1.
+    ///  6. On stdin/socket EOF tear down (closing the relay → worker drops this
+    ///     mcpUuid session) and exit 0; on transport fault exit 1.
+    private static func runShim() {
+        // .accessory: headless, no Dock icon. Does no protected work, so this
+        // never triggers TCC under the terminal's responsibility.
+        NSApplication.shared.setActivationPolicy(.accessory)
+
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Shim")
+        logger.info("Starting in shim mode (terminal/node child)")
+
+        let mcpUuid = McpInstanceId.generate()
+        logger.info("[shim] mcpUuid=\(mcpUuid, privacy: .public)")
+
+        // Ensure the worker is registered (idempotent). On .requiresApproval
+        // this opens Login Items for the one-time "Allow in Background" grant;
+        // the shim continues regardless and logs a clear line if not enabled.
+        let status = WorkerService.ensureRegistered()
+        if status != .enabled {
+            let msg = "MCP Connector: background helper status is \(WorkerService.describe(status)). " +
+                "Approve it in System Settings → General → Login Items (\"Allow in Background\") " +
+                "so Safari control works.\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+
+        let shim = MCPShim(mcpUuid: mcpUuid, logger: logger)
+        shim.run()  // blocks until stdin/socket EOF; calls exit() itself.
+    }
+
+    // MARK: - Worker mode (SMAppService launchd agent)
+
+    /// Demand-launched SMAppService worker entry point (launchd-spawned,
+    /// `--worker`, ppid == 1). This is the body of `runMCPServerMode()` re-shaped
+    /// per the TCC re-attribution plan (docs/TCC_RESPONSIBILITY.md §4): instead of
+    /// one stdio-bound `MCPServer`, the worker binds a single well-known
+    /// `worker.accept.sock` and multiplexes per-`mcpUuid` shim sessions, each
+    /// driving its own `MCPServer` over a `MailboxTransport`.
+    ///
+    /// Lifecycle: the worker is no longer resident. launchd registers the
+    /// `WorkerService.machServiceName` Mach service (plist `MachServices`,
+    /// RunAtLoad=false / KeepAlive=false) and DEMAND-LAUNCHES this process on the
+    /// first shim XPC wakeup. The worker self-binds the rendezvous on first start,
+    /// serves its sessions, then idle-exits (`exit(0)`) ~5 s after the last
+    /// session drops (WorkerSessionManager); launchd re-launches on the next
+    /// wakeup. AssociatedBundleIdentifiers attribution is unchanged by the trigger
+    /// mechanism — a fresh demand-launched process carries the same bundle id, so
+    /// prior Apple-Events / Post-Event TCC grants persist (bundle-attributed, not
+    /// residency-dependent).
+    ///
+    /// The worker side end-to-end (accept loop + per-session quartet +
+    /// `MCPServer` over the mailbox transport, MachServices wakeup listener,
+    /// `.accessory` + `NSApp.run()`). Reached from `main()`'s `--worker`
+    /// discriminator; the stdio shim (`runShim()`) sends the XPC wakeup then
+    /// connects here, and `WorkerService` handles the SMAppService registration
+    /// that launchd uses to demand-spawn this mode.
+    private static func runWorkerMode() {
+        // .accessory FIRST (mirrors the spike worker + runMCPServerMode): keep
+        // the agent headless but able to host system-mediated TCC dialogs.
+        NSApplication.shared.setActivationPolicy(.accessory)
+
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Worker")
+        logger.info("Starting in worker mode (SMAppService launchd agent)")
+
+        // --- Identity diagnostics (logged before any work) -------------------
+        logger.info("[worker] getppid()=\(getppid(), privacy: .public) (expect 1 == launchd)")
+        let bundleId = Bundle.main.bundleIdentifier
+        if bundleId != "com.rungie.claude-in-safari" {
+            // DISTINCT from "attribution went to the terminal": under
+            // BundleProgram a launchd-spawned instance that fails to resolve a
+            // bundle identity would make Safari AE return -600 before tccd. The
+            // App-Group container also keys off bundle identity, so without it
+            // the worker cannot reach the appex sockets — fail loudly.
+            logger.error("[worker] bundle-identity-unresolved-under-BundleProgram: bundleIdentifier=\(bundleId ?? "<nil>", privacy: .public) (expected com.rungie.claude-in-safari); exiting")
+            FileHandle.standardError.write(
+                Data("Fatal: worker bundle identity \(bundleId ?? "<nil>") != com.rungie.claude-in-safari\n".utf8)
+            )
+            exit(2)
+        }
+        logger.info("[worker] bundleIdentifier=\(bundleId!, privacy: .public) (OK)")
+
+        // ── Shared (process-global) registry ─────────────────────────────────
+        // The registry is stateless w.r.t. routing and MAY be shared across
+        // sessions (plan §0). The InputEventBridge / WindowControlBridge are
+        // likewise shared. The IPCMailbox, ToolDispatcher, MailboxTransport,
+        // and MCPServer are PER-SESSION.
+        let registry: ToolRegistry
+        do {
+            registry = try ToolRegistry()
+        } catch {
+            logger.error("[worker] Failed to load ToolRegistry: \(String(describing: error), privacy: .public)")
+            FileHandle.standardError.write(Data("Fatal: \(error)\n".utf8))
+            exit(1)
+        }
+
+        // ── Hard gate: App-Group container MUST resolve in the worker ────────
+        // A sandboxed agent with resolved bundle identity always has the
+        // container. nil means an identity/entitlement failure; the worker MUST
+        // NOT take the ${TMPDIR} fallback that runMCPServerMode uses — /tmp
+        // would break appex routing silently (the appex resolves sockets under
+        // the App-Group container, not /tmp).
+        guard let mailboxesDir = MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId) else {
+            logger.error("[worker] App Group container unavailable; refusing /tmp fallback; exiting")
+            FileHandle.standardError.write(
+                Data("Fatal: worker App Group container unavailable (identity/entitlement failure)\n".utf8)
+            )
+            exit(3)
+        }
+        do {
+            try FileManager.default.createDirectory(
+                at: mailboxesDir, withIntermediateDirectories: true, attributes: nil
+            )
+        } catch {
+            logger.error("[worker] Failed to create mailboxes dir: \(String(describing: error), privacy: .public)")
+            FileHandle.standardError.write(Data("Fatal: \(error)\n".utf8))
+            exit(3)
+        }
+
+        // ── Legacy single-client mailbox.sock cleanup (one-shot) ─────────────
+        if let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: AppConstants.appGroupId
+        ) {
+            let legacyURL = containerURL.appendingPathComponent(MailboxLocation.legacySocketFileName)
+            try? FileManager.default.removeItem(at: legacyURL)
+            try? FileManager.default.removeItem(at: legacyURL.appendingPathExtension("lock"))
+        }
+
+        // ── Startup reapers — BOTH families (§7) ─────────────────────────────
+        // Appex `<uuid>.sock` stragglers (from dead MCP servers / prior worker
+        // sessions) AND worker-owned `<uuid>.mcp.sock` + `worker.accept.sock`
+        // stragglers (from a SIGKILL'd prior worker). The two predicates never
+        // overlap, so neither sweep can cross-unlink the other's live sockets.
+        // Under demand-launch these sweeps run on EVERY launchd re-launch (a new
+        // process per wakeup), which is desirable: a worker that idle-exits
+        // cleanly self-unlinks its rendezvous, but a SIGKILL'd prior worker
+        // leaves stragglers that this fresh process reaps before re-binding. The
+        // predicates are UNCHANGED from the pre-demand-launch design — a live worker holds
+        // its rendezvous flock for its (now idle-bounded) process lifetime, so the
+        // connect-probe leaves a live accept socket alone; only a truly dead
+        // peer's socket is reclaimed. No wake-probe hazard exists because the
+        // worker self-owns `worker.accept.sock` (not launchd-owned).
+        reaperSweep(mailboxesDir: mailboxesDir, logger: logger,
+                    filter: ClaudeSafariConnectorApp.appexSockPredicate)
+        reaperSweep(mailboxesDir: mailboxesDir, logger: logger,
+                    filter: ClaudeSafariConnectorApp.workerSockPredicate)
+
+        // ── Shared native bridges (stateless w.r.t. routing) ─────────────────
+        let inputBridge: InputEventBridge = CGEventBridge()
+        let windowBridge: WindowControlBridge = AppleScriptBridge()
+
+        // ── AppKit delegate + show-UI Darwin listener (process-global) ───────
+        let delegate = AppDelegate(isMCPMode: true)
+        NSApp.delegate = delegate
+        var showUIToken: Int32 = NOTIFY_TOKEN_INVALID
+        notify_register_dispatch(
+            AppConstants.showUINotificationName,
+            &showUIToken,
+            DispatchQueue.main
+        ) { _ in
+            logger.info("[worker] Received show-UI Darwin notification — entering window-claim arbitration")
+            delegate.handleShowUIRequest()
+        }
+
+        // ── Demand-launched multiplex accept loop ────────────────────────────
+        // Bind the single well-known rendezvous listener. Self-bound by the
+        // worker inside the App-Group container (never launchd-owned); its flock
+        // is held for the worker's process lifetime — but that lifetime is now
+        // BOUNDED by idle-exit: this is a fresh process per demand-launch that
+        // re-binds the rendezvous, and WorkerSessionManager.exit(0)s ~5 s after
+        // its last session drops, after which launchd re-launches on the next XPC
+        // wakeup and a fresh process re-binds. The shim connects, sends
+        // `{mcpUuid}`, awaits `{ready:true}`, then connects its JSON-RPC relay to
+        // `<mcpUuid>.mcp.sock`. The rendezvous + per-session quartet stay self-
+        // bound exactly as before; MachServices only changes WHEN this process
+        // exists, not how it binds.
+        let acceptURL = mailboxesDir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
+        let manager = WorkerSessionManager(
+            registry: registry,
+            inputBridge: inputBridge,
+            windowBridge: windowBridge,
+            mailboxesDir: mailboxesDir,
+            logger: logger
+        )
+        do {
+            try manager.startAcceptLoop(acceptURL: acceptURL)
+        } catch {
+            logger.error("[worker] Failed to bind accept listener: \(String(describing: error), privacy: .public)")
+            FileHandle.standardError.write(
+                Data("Fatal: worker accept listener bind failed: \(error)\n".utf8)
+            )
+            exit(4)
+        }
+
+        logger.info("[worker] accept loop running at \(acceptURL.path, privacy: .public)")
+
+        // ── Demand-launch wakeup seam (MachServices) ─────────────────────────
+        // Vend the Mach service launchd registered for us (File 1's MachServices
+        // dict) so launchd's demand-launch check-in has a delegate to hand the
+        // first XPC connection to. MUST be resumed AFTER startAcceptLoop above so
+        // any wakeup that arrives finds the rendezvous already bound — the XPC
+        // ack tells the shim "rendezvous is up; connect to it." XPC carries ONLY
+        // the wakeup signal; no JSON-RPC rides it (see WorkerXPCListener). Retain
+        // for the worker's process lifetime: dropping it tears down the Mach
+        // service and breaks the next re-launch wakeup.
+        let xpcListener = WorkerXPCListener(
+            rendezvousIsBound: { [weak manager] in manager?.isAcceptListenerBound ?? false },
+            logger: logger
+        )
+        xpcListener.resume()
+        ClaudeSafariConnectorApp.retainedWorkerXPCListener = xpcListener
+
+        // Run the AppKit event loop on the main thread so tccd has a UI session
+        // for Apple-Events / Post-Event consent dialogs, and so the show-UI
+        // deep-link path works. Blocks until NSApp.terminate() / exit() — the
+        // latter fired by WorkerSessionManager's idle-exit timer.
+        NSApp.run()
+    }
+
     // MARK: - Startup reaper
 
     /// Connect-probe reaper: scans `<mailboxesDir>/*.sock` and unlinks any
@@ -299,14 +565,42 @@ struct ClaudeSafariConnectorApp {
     /// - Successful connect → peer alive; close immediately, leave alone.
     /// - Other errors → log and leave alone (conservative).
     /// Internal visibility so tests can call this directly via `@testable import`.
-    static func reaperSweep(mailboxesDir: URL, logger: Logger) {
+    /// Default appex-channel file predicate: owns ONLY the `<uuid>.sock`
+    /// family (Envelope traffic). `URL("X.mcp.sock").pathExtension == "sock"`
+    /// is TRUE, so the old `pathExtension == "sock"` predicate would
+    /// cross-unlink the worker-owned `<uuid>.mcp.sock` channels (§7). This
+    /// matches "ends `.sock` but NOT `.mcp.sock`" — which still includes the
+    /// legacy `mailbox.sock` and `worker.accept.sock` (both end `.sock`, not
+    /// `.mcp.sock`); a live worker holds its flock so the probe leaves the
+    /// accept socket alone.
+    static func appexSockPredicate(_ url: URL) -> Bool {
+        url.lastPathComponent.hasSuffix(".sock")
+            && !url.lastPathComponent.hasSuffix(".mcp.sock")
+    }
+
+    /// Worker-channel file predicate: the per-session `<uuid>.mcp.sock`
+    /// JSON-RPC channels and the well-known `worker.accept.sock`. Used by the
+    /// worker's startup sweep (§7) to reap stragglers from a
+    /// SIGKILL'd prior worker without the appex sweep ever touching them.
+    static func workerSockPredicate(_ url: URL) -> Bool {
+        url.lastPathComponent.hasSuffix(".mcp.sock")
+            || url.lastPathComponent == MailboxLocation.acceptSocketFileName
+    }
+
+    /// - Parameter filter: which directory entries this sweep owns. Defaults to
+    ///   `appexSockPredicate` so the existing MCP-server call site is unchanged.
+    static func reaperSweep(
+        mailboxesDir: URL,
+        logger: Logger,
+        filter: (URL) -> Bool = ClaudeSafariConnectorApp.appexSockPredicate
+    ) {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
             at: mailboxesDir,
             includingPropertiesForKeys: nil
         ) else { return }
 
-        let sockFiles = contents.filter { $0.pathExtension == "sock" }
+        let sockFiles = contents.filter(filter)
         for sockURL in sockFiles {
             let path = sockURL.path
             let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)

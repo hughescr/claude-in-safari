@@ -238,13 +238,18 @@ The user then sees "iTerm would like to control Safari" rather than
 "MCP Connector would like to control Safari", and the app never appears
 in System Settings → Privacy & Security → Automation.
 
-**The fix — disclaim relaunch:** At MCP-mode startup, the app checks for a
-`CSC_DISCLAIMED=1` environment variable. If absent, it re-execs itself using
-`responsibility_spawnattrs_setdisclaim` (from `libSystem`) so the new process
-becomes its own responsible process. The disclaimed child inherits stdin/stdout/
-stderr (preserving the JSON-RPC pipe to Claude Code) and the parent exits.
-`CSC_DISCLAIMED=1` is set in the child's env to prevent re-exec loops.
-See `app/ClaudeSafariConnector/DisclaimRelaunch.swift`.
+**The fix — shim + SMAppService worker:** the terminal-spawned process runs as
+a thin **shim** that owns the stdin/stdout JSON-RPC pipes, answers `initialize`
+locally, and relays every other frame over the App-Group socket to a separate
+**worker**. The shim does zero TCC-protected work, so its terminal-attributed
+responsibility is harmless. All Apple Events / `CGEvent` work runs in the
+worker — a direct launchd child registered via `SMAppService.agent(plistName:)`
+whose plist sets `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`, so
+TCC files both the Automation prompt and the Post-Event grant under our bundle.
+This replaced the removed `responsibility_spawnattrs_setdisclaim` ("disclaim")
+re-exec trick (a private symbol that got the app rejected under App Store
+2.5.1). See `app/ClaudeSafariConnector/MCPShim.swift` /
+`WorkerService.swift`, and `docs/TCC_RESPONSIBILITY.md` for the full design.
 
 **User-facing experience on first use:**
 

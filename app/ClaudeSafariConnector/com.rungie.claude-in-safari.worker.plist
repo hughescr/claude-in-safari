@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Label MUST equal this file's name without `.plist`, and equal
+         WorkerService.jobLabel + the plistName passed to
+         SMAppService.agent(plistName:). A drift makes .agent() return
+         .notFound. -->
+    <key>Label</key>
+    <string>com.rungie.claude-in-safari.worker</string>
+    <!-- BundleProgram: app-bundle-RELATIVE path to the executable. Supported
+         ONLY for SMAppService-installed plists (launchd.plist(5)). Points at
+         the SAME signed main binary so the worker inherits the host's
+         automation.apple-events + temporary-exception.apple-events[Safari]
+         entitlements bundle-statically, and resolves Bundle.main.bundleIdentifier
+         to com.rungie.claude-in-safari. The on-disk binary is "MCP Connector"
+         (PRODUCT_NAME in project.yml; the rename commit d2e2e54). BundleProgram
+         and ProgramArguments[0] must match this name EXACTLY. The worker logs
+         Bundle.main.bundleIdentifier on entry; if it does NOT resolve, that is a
+         DISTINCT failure mode (Safari AE -600 before tccd). -->
+    <key>BundleProgram</key>
+    <string>Contents/MacOS/MCP Connector</string>
+    <!-- With BundleProgram set, ProgramArguments supplies the argv vector;
+         index 0 is argv0, so the worker flag goes at index 1. The worker
+         detects --worker via CommandLine.arguments (NOT stdin shape, which
+         would misroute a launchd-spawned process to UI mode). -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>Contents/MacOS/MCP Connector</string>
+        <string>--worker</string>
+    </array>
+    <!-- RunAtLoad=false: the worker is DEMAND-LAUNCHED via MachServices on the
+         first shim XPC connect; RunAtLoad would defeat idle-exit (the worker
+         would respawn at every launchd load instead of only on demand). Unlike
+         the Unix-`Sockets` case, MachServices demand-launch with RunAtLoad=false
+         is the documented, Apple-blessed path — there is NO "registers but never
+         executes" risk here (Quinn/DTS 722932 applied to a plain agent with
+         neither RunAtLoad nor an on-demand trigger). With MachServices present,
+         launchd arms the Mach port at load and spawns the worker on the first
+         message to the service. ppid==1 attribution is unchanged. -->
+    <key>RunAtLoad</key>
+    <false/>
+    <!-- KeepAlive=false: demand-only. The worker idle-exits a few seconds after
+         its last per-mcpUuid session drops (WorkerSessionManager idle timer);
+         launchd re-launches it on the next XPC message to the Mach service.
+         A freshly demand-launched worker carries the same
+         AssociatedBundleIdentifiers, so prior Apple-Events / Post-Event TCC
+         grants persist across idle-exit/re-launch (grants are bundle-attributed,
+         not residency-dependent). -->
+    <key>KeepAlive</key>
+    <false/>
+    <!-- DEMAND-LAUNCH trigger. launchd registers this Mach service name (a
+         string, NOT a filesystem path — so no sun_path budget, no per-user path,
+         no signed-bundle-rewrite problem that defeats the Unix `Sockets` /
+         SockPathName approach) and arms its port at load. When the shim opens an
+         NSXPCConnection(machServiceName:) to it and sends the wakeup, launchd
+         demand-spawns the worker, which vends the service via an
+         NSXPCListener(machServiceName:) on the SAME literal. The literal MUST
+         match WorkerService.machServiceName exactly (static-text invariant, same
+         class as the Label-must-match invariant above). The name is prefixed by
+         the app-group id (group.com.rungie.claude-in-safari) so the sandboxed
+         shim is ALLOWED to bootstrap_look_up it with no extra entitlement; a bare
+         com.rungie.… name is silently lookup-denied. Do NOT drop the prefix. -->
+    <key>MachServices</key>
+    <dict>
+        <key>group.com.rungie.claude-in-safari.worker.xpc</key>
+        <true/>
+    </dict>
+    <!-- THE LOAD-BEARING KEY. Associates this launchd job with our app bundle
+         id so TCC attributes the Apple Events AND Post-Event protected actions
+         to com.rungie.claude-in-safari instead of the launching terminal/node.
+         launchd.plist(5) + Quinn/DTS 732291. Single-element array form. -->
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.rungie.claude-in-safari</string>
+    </array>
+</dict>
+</plist>

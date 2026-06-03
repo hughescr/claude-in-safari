@@ -588,4 +588,50 @@ public enum MailboxLocation {
         }
         return dir.appendingPathComponent("\(mcpUUID).sock")
     }
+
+    /// File name of the worker's well-known accept listener:
+    /// `worker.accept.sock`. The SMAppService worker binds this single
+    /// socket and the stdio shim connects to it to request a per-`mcpUuid`
+    /// session (sending `{mcpUuid}`, awaiting `{ready}`). One binder per
+    /// launchd `jobLabel`, so the flock on `<path>.lock` is held for the
+    /// worker's process lifetime.
+    ///
+    /// Note: ends `.sock` but is NOT a per-MCP `<uuid>.sock` — the reaper's
+    /// `.sock`/`.mcp.sock` sweeps must treat this as worker-owned (see the
+    /// dedicated `worker.accept.sock` sweep clause in `App.reaperSweep`).
+    public static let acceptSocketFileName = "worker.accept.sock"
+
+    /// Resolve the worker's accept-listener path:
+    /// `<App Group>/mailboxes/worker.accept.sock`.
+    ///
+    /// Returns `nil` if the App Group container is unreachable.
+    public static func acceptSocketURL(appGroupId: String) -> URL? {
+        guard let dir = mailboxesDir(appGroupId: appGroupId) else {
+            return nil
+        }
+        return dir.appendingPathComponent(acceptSocketFileName)
+    }
+
+    /// Resolve the per-session shim↔worker JSON-RPC channel path:
+    /// `<App Group>/mailboxes/<mcpUUID>.mcp.sock`.
+    ///
+    /// This socket carries raw MCP JSON-RPC bytes (framed by
+    /// `MailboxFraming`'s 4-byte BE length prefix) between the stdio shim
+    /// and the worker — distinct from `<mcpUUID>.sock`, which
+    /// carries `Envelope`-typed appex traffic. Gated by the SAME Crockford
+    /// regex as `socketURL`.
+    ///
+    /// Returns `nil` if:
+    ///   - the App Group container is unreachable, or
+    ///   - `mcpUUID` does not match the Crockford base-32 pattern.
+    public static func mcpSocketURL(appGroupId: String, mcpUUID: String) -> URL? {
+        let range = NSRange(mcpUUID.startIndex..., in: mcpUUID)
+        guard mcpUuidRegex.firstMatch(in: mcpUUID, range: range) != nil else {
+            return nil
+        }
+        guard let dir = mailboxesDir(appGroupId: appGroupId) else {
+            return nil
+        }
+        return dir.appendingPathComponent("\(mcpUUID).mcp.sock")
+    }
 }

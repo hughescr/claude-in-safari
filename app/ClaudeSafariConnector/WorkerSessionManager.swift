@@ -1,0 +1,444 @@
+import Foundation
+import Darwin
+import os.log
+
+// MARK: - WorkerSessionManager
+//
+// Owns the demand-launched worker's accept loop and the per-`mcpUuid` session
+// map (docs/TCC_RESPONSIBILITY.md §4, plan §0 + §5). The worker binds ONE
+// well-known `worker.accept.sock`; each shim connection requests a session by
+// sending `{ "mcpUuid": "<crockford>" }`. The manager then atomically brings
+// up the §0 quartet — all four objects keyed on the SAME `mcpUuid`:
+//
+//   1. IPCMailbox        bound at <mcpUuid>.sock        (appex channel)
+//   2. MCPSocketListener bound at <mcpUuid>.mcp.sock    (shim JSON-RPC channel)
+//   3. ToolDispatcher    constructed with mcpUuid: <thatSameUuid>
+//   4. MCPServer         over MailboxTransport(<mcpUuid>.mcp.sock connection)
+//
+// and replies `{ "ready": true }` on the accept connection. The shim then
+// connects its relay to <mcpUuid>.mcp.sock; the manager accepts that one
+// connection and runs MCPServer.run() on a detached thread.
+//
+// The registry / InputEventBridge / WindowControlBridge are shared singletons
+// (stateless w.r.t. routing). Everything in the quartet is PER-SESSION.
+//
+// ## Idle-exit (plan §5 — the heart of the demand-launch refactor)
+//
+// The worker is no longer resident (plist RunAtLoad=false / KeepAlive=false,
+// File 1). A ref-counted idle timer arms when the LAST session drops and fires
+// `onIdleExit` (production: `exit(0)`) after `idleGracePeriod` (default 5 s) if
+// `sessions` is still empty. A clean `exit(0)` lets launchd reclaim the job;
+// the next shim XPC wakeup demand-relaunches a fresh process that re-binds the
+// rendezvous. The timer is DISARMED whenever a new session inserts during the
+// grace window. Both knobs are init parameters so idle-exit is unit-testable
+// (inject a flag-flipping `onIdleExit`) while production uses real `exit(0)`.
+// The grace interacts intentionally with the per-session 10 s relay-accept
+// bound: a half-built session keeps `sessions` non-empty up to 10 s, correctly
+// deferring idle-exit until that session completes or times out.
+//
+// This file is the worker side only. The stdio shim that connects here lives in
+// `MCPShim.swift`; the SMAppService registration that launches the worker lives
+// in `WorkerService.swift`; the MachServices XPC wakeup seam that triggers the
+// demand-launch lives in `WorkerXPCListener.swift`.
+
+// MARK: - Accept-listener control frames
+
+/// Shim → worker request on the accept connection: which `mcpUuid` to host.
+private struct WorkerSessionRequest: Codable {
+    let mcpUuid: String
+}
+
+/// Worker → shim reply on the accept connection once the quartet is up.
+private struct WorkerSessionReady: Codable {
+    let ready: Bool
+}
+
+// MARK: - SessionHandle
+
+/// Per-session resources. Owns its four paths and tears them down on its own
+/// EOF/fault — NOT routed through the process-global `MCPServerCleanup` (whose
+/// single `strdup` pair is for the direct-stdio path). Crash-safety for
+/// orphaned session sockets is the startup reaper's job (plan §9).
+private final class SessionHandle {
+    let mcpUuid: String
+    let mailbox: IPCMailbox
+    let mcpListener: MCPSocketListener
+    // dispatcher + server are retained for the session lifetime via the
+    // detached run thread's closure; not referenced after construction here.
+
+    init(mcpUuid: String, mailbox: IPCMailbox, mcpListener: MCPSocketListener) {
+        self.mcpUuid = mcpUuid
+        self.mailbox = mailbox
+        self.mcpListener = mcpListener
+    }
+
+    /// Tear down ONLY this session. Stops the appex mailbox (unlinks
+    /// `<uuid>.sock` + leaves `.sock.lock` per IPCMailbox policy) and stops the
+    /// `.mcp.sock` listener (unlinks it, releases its flock). The startup
+    /// reaper sweeps any straggler `.lock` files on the next worker launch.
+    func teardown() {
+        mailbox.stop()
+        mcpListener.stop()
+    }
+
+    #if DEBUG
+    /// A sentinel handle for the WorkerSessionManager idle-exit test seam. Holds
+    /// UNBOUND mailbox/listener objects (constructed from a placeholder URL, never
+    /// `start()`ed), so it occupies a `sessions[mcpUuid]` slot for the
+    /// insert/disarm + drop/arm transitions without binding any socket. The test
+    /// hooks remove it directly from the map (never calling `teardown()`), so the
+    /// unbound `stop()`s are never invoked.
+    static func testSentinel(mcpUuid: String) -> SessionHandle {
+        let placeholder = URL(fileURLWithPath: "/dev/null/csc-test-sentinel-\(mcpUuid).sock")
+        return SessionHandle(
+            mcpUuid: mcpUuid,
+            mailbox: IPCMailbox(socketURL: placeholder),
+            mcpListener: MCPSocketListener(
+                socketURL: placeholder,
+                logger: Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "Sentinel")
+            )
+        )
+    }
+    #endif
+}
+
+// MARK: - WorkerSessionManager
+
+final class WorkerSessionManager: @unchecked Sendable {
+    private let registry: ToolRegistry
+    private let inputBridge: InputEventBridge
+    private let windowBridge: WindowControlBridge
+    private let mailboxesDir: URL
+    private let logger: Logger
+
+    /// Live sessions keyed by `mcpUuid`, guarded by `sessionsLock`.
+    private var sessions: [String: SessionHandle] = [:]
+    private let sessionsLock = NSLock()
+
+    private var acceptListener: MCPSocketListener?
+
+    // ── Idle-exit state (plan §5) ────────────────────────────────────────────
+    /// Pending idle-exit timer; armed when `sessions` empties, cancelled when a
+    /// new session inserts. Mutated only under `sessionsLock`.
+    private var idleWorkItem: DispatchWorkItem?
+    /// Dedicated serial queue the idle timer fires on (off the accept threads).
+    private let idleQueue = DispatchQueue(label: "com.rungie.claude-in-safari.worker.idle")
+    /// Grace period after the last session drops before exiting. Init param so
+    /// tests can shrink it; production default 5 s.
+    private let idleGracePeriod: TimeInterval
+    /// What to do when idle-exit fires. Init param so tests inject a flag-flipper
+    /// instead of killing the XCTest host; production default `exit(0)`.
+    private let onIdleExit: () -> Void
+
+    init(
+        registry: ToolRegistry,
+        inputBridge: InputEventBridge,
+        windowBridge: WindowControlBridge,
+        mailboxesDir: URL,
+        logger: Logger,
+        idleGracePeriod: TimeInterval = 5.0,
+        onIdleExit: @escaping () -> Void = { exit(0) }
+    ) {
+        self.registry = registry
+        self.inputBridge = inputBridge
+        self.windowBridge = windowBridge
+        self.mailboxesDir = mailboxesDir
+        self.logger = logger
+        self.idleGracePeriod = idleGracePeriod
+        self.onIdleExit = onIdleExit
+    }
+
+    /// Whether the rendezvous accept listener is currently bound. Read by the
+    /// MachServices wakeup seam (WorkerXPCListener via runWorkerMode) to ack the
+    /// shim only once the rendezvous is up. `startAcceptLoop` sets this on a
+    /// successful bind; it throws (and aborts the worker) otherwise, so in
+    /// practice this is `true` for the worker's whole lifetime.
+    var isAcceptListenerBound: Bool {
+        acceptListener != nil
+    }
+
+    /// Bind the accept listener and run its accept loop on a detached thread.
+    /// Throws synchronously if the bind fails (so the caller can exit).
+    func startAcceptLoop(acceptURL: URL) throws {
+        let listener = MCPSocketListener(
+            socketURL: acceptURL,
+            logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerAccept")
+        )
+        try listener.start()
+        acceptListener = listener
+
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            self.acceptLoop(listener: listener)
+        }
+    }
+
+    /// Blocking accept loop. Each accepted connection is a shim asking for a
+    /// session; handle it on its own detached thread so a slow handshake never
+    /// stalls the next shim.
+    private func acceptLoop(listener: MCPSocketListener) {
+        while true {
+            let conn: MCPSocketConnection
+            do {
+                conn = try listener.accept()
+            } catch {
+                logger.error("[worker] accept loop ended: \(String(describing: error), privacy: .public)")
+                return
+            }
+            Thread.detachNewThread { [weak self] in
+                self?.handleAcceptConnection(conn)
+            }
+        }
+    }
+
+    /// Read the `{mcpUuid}` request, bring up the quartet, reply `{ready:true}`,
+    /// then close the accept connection (its job is done; the JSON-RPC relay
+    /// rides the separate `<mcpUuid>.mcp.sock`).
+    private func handleAcceptConnection(_ conn: MCPSocketConnection) {
+        defer { conn.close() }
+
+        let requestBody: Data
+        do {
+            requestBody = try conn.receive()
+        } catch {
+            logger.error("[worker] accept-conn read failed: \(String(describing: error), privacy: .public)")
+            return
+        }
+
+        guard let request = try? JSONDecoder().decode(WorkerSessionRequest.self, from: requestBody) else {
+            logger.error("[worker] malformed session request; rejecting")
+            return
+        }
+        let mcpUuid = request.mcpUuid
+
+        // Crockford-validate via the canonical resolvers: a bad uuid yields
+        // nil socket URLs and we reject without binding anything.
+        guard
+            let sockURL = MailboxLocation.socketURL(appGroupId: AppConstants.appGroupId, mcpUUID: mcpUuid),
+            let mcpSockURL = MailboxLocation.mcpSocketURL(appGroupId: AppConstants.appGroupId, mcpUUID: mcpUuid)
+        else {
+            logger.error("[worker] invalid mcpUuid in session request; rejecting")
+            return
+        }
+
+        // Idempotency: if a session for this uuid already exists (a shim
+        // reconnect before teardown completed), reject this duplicate rather
+        // than double-bind. The shim treats a closed accept conn as a retry.
+        let isDuplicate: Bool = sessionsLock.withLock { sessions[mcpUuid] != nil }
+        if isDuplicate {
+            logger.error("[worker] session already live for \(mcpUuid, privacy: .public); rejecting duplicate")
+            return
+        }
+
+        // ── Bring up the §0 quartet, all keyed on the SAME mcpUuid ──────────
+        // 1. appex mailbox at <mcpUuid>.sock
+        let mailbox = IPCMailbox(socketURL: sockURL)
+        do {
+            try mailbox.start()
+        } catch {
+            logger.error("[worker] mailbox.start() failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
+            return
+        }
+
+        // 2. shim JSON-RPC listener at <mcpUuid>.mcp.sock — bound BEFORE we
+        //    reply {ready:true} so the shim's connect cannot race an
+        //    unbound socket.
+        let mcpListener = MCPSocketListener(
+            socketURL: mcpSockURL,
+            logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerMcpChannel")
+        )
+        do {
+            try mcpListener.start(backlog: 1)   // exactly one shim relay per session
+        } catch {
+            logger.error("[worker] mcp listener bind failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
+            mailbox.stop()
+            return
+        }
+
+        let handle = SessionHandle(mcpUuid: mcpUuid, mailbox: mailbox, mcpListener: mcpListener)
+        // Insert AND disarm any pending idle-exit atomically under the lock: a
+        // new session means the worker is no longer idle, so cancel the timer
+        // armed by a prior last-session drop (plan §5).
+        sessionsLock.withLock {
+            sessions[mcpUuid] = handle
+            idleWorkItem?.cancel()
+            idleWorkItem = nil
+        }
+
+        // Reply {ready:true} on the accept connection.
+        do {
+            let readyBody = try JSONEncoder().encode(WorkerSessionReady(ready: true))
+            try conn.send(readyBody)
+        } catch {
+            logger.error("[worker] failed to send ready for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
+            removeAndTeardown(mcpUuid: mcpUuid)
+            return
+        }
+
+        logger.info("[worker] session \(mcpUuid, privacy: .public) ready; awaiting relay connection")
+
+        // ── Accept the shim's JSON-RPC relay on <mcpUuid>.mcp.sock ──────────
+        // The shim connects immediately after reading {ready:true}, so this
+        // normally returns at once. But it is BOUNDED (not a forever-block): if
+        // the shim dies between reading {ready} and connecting, or its relay
+        // backoff (MCPShim.connectRelayWithBackoff, ~3 s) gives up, an unbounded
+        // accept() would leak this detached thread plus the bound `.mcp.sock`
+        // listener fd, its flock, and the on-disk socket — the session would
+        // count as non-empty forever, so the worker would never idle-exit and
+        // reclaim them. Bounding the accept caps that leak: a dead/slow shim
+        // tears down its session, sessions drain, and the worker idle-exits.
+        // 10 s sits comfortably above the shim's ~3 s relay backoff, so the
+        // happy path is never affected; on timeout we tear the session down. We
+        // are already on a detached thread, so blocking up to the timeout is
+        // fine — one thread per session.
+        //
+        // INTERACTION WITH IDLE-EXIT (plan §5, M3): this 10 s relay-accept bound
+        // intentionally dominates the 5 s idle grace. A half-built session is
+        // already in `sessions` (inserted above before {ready}), so it keeps the
+        // map non-empty for up to 10 s — correctly DEFERRING idle-exit until the
+        // session either completes (relay connects, runs, then drains) or times
+        // out here (removeAndTeardown arms the timer on the now-empty map). The
+        // worker never idle-exits out from under a session that is still settling.
+        let relayConn: MCPSocketConnection
+        do {
+            relayConn = try mcpListener.accept(timeoutSeconds: 10)
+        } catch MCPSocketChannelError.timeout {
+            logger.error("[worker] relay accept timed out for \(mcpUuid, privacy: .public); tearing down orphaned session")
+            removeAndTeardown(mcpUuid: mcpUuid)
+            return
+        } catch {
+            logger.error("[worker] relay accept failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
+            removeAndTeardown(mcpUuid: mcpUuid)
+            return
+        }
+
+        runSession(handle: handle, relayConn: relayConn)
+    }
+
+    /// Construct the dispatcher + server for the session and drive
+    /// `MCPServer.run()` to completion (blocks on this thread). On return
+    /// (EOF/fault) tear down the session; the worker process stays alive.
+    private func runSession(handle: SessionHandle, relayConn: MCPSocketConnection) {
+        let mcpUuid = handle.mcpUuid
+
+        // 3. dispatcher keyed on the SAME mcpUuid (load-bearing: appex routes
+        //    responses to <mcpUuid>.sock and the dispatcher hard-rejects a
+        //    mismatched mcpUuid).
+        let dispatcher = ToolDispatcher(
+            mailbox: handle.mailbox,
+            registry: registry,
+            inputBridge: inputBridge,
+            windowBridge: windowBridge,
+            mcpUuid: mcpUuid
+        )
+
+        // 4. MCPServer over the mailbox transport.
+        let transport = MailboxTransport(connection: relayConn)
+        let server = MCPServer(registry: registry, dispatcher: dispatcher, transport: transport)
+
+        // Per-session (NOT fatal) write-fault handling: closing the relay makes
+        // the next transport.read() return EOF, unwinding run() — the worker
+        // process is untouched.
+        server.onWriteFault = { [weak self] _ in
+            self?.logger.error("[worker] session \(mcpUuid, privacy: .public) write fault; tearing down session")
+            relayConn.close()
+        }
+
+        logger.info("[worker] session \(mcpUuid, privacy: .public) MCPServer running")
+
+        // Blocks until relay EOF / fault. extractLines/overflow guards inside
+        // run() are untouched; the overflow guard breaks the loop (not exit)
+        // because onWriteFault is set.
+        server.run()
+
+        // EOF teardown — close the relay and unlink this session's sockets. If
+        // this was the last live session, removeAndTeardown arms the idle-exit
+        // timer (plan §5): the worker stays alive for the grace period to serve
+        // any imminent reconnect, then exit(0)s for launchd to reclaim.
+        relayConn.close()
+        removeAndTeardown(mcpUuid: mcpUuid)
+        logger.info("[worker] session \(mcpUuid, privacy: .public) ended; worker alive pending idle-exit")
+    }
+
+    /// Remove a session from the map and tear down its resources. Idempotent.
+    /// When this drains the LAST session, arm the idle-exit timer (plan §5) so
+    /// the demand-launched worker exits cleanly and launchd reclaims it.
+    private func removeAndTeardown(mcpUuid: String) {
+        let handle: SessionHandle? = sessionsLock.withLock {
+            let h = sessions[mcpUuid]
+            sessions[mcpUuid] = nil
+            if sessions.isEmpty { armIdleExitLocked() }
+            return h
+        }
+        handle?.teardown()
+    }
+
+    /// Arm (or re-arm) the idle-exit timer. CALLER MUST HOLD `sessionsLock`.
+    /// After `idleGracePeriod`, if `sessions` is STILL empty, fire `onIdleExit`
+    /// (production `exit(0)`; launchd re-launches on the next XPC wakeup, and a
+    /// fresh process re-binds the rendezvous). The re-check under the lock closes
+    /// the race where a session inserted during the grace window without
+    /// cancelling cleanly. The narrow accept→insert TOCTOU window (idle-exit
+    /// firing while a new accept is post-`accept()`, pre-`sessions[]=`) is
+    /// defended primarily in the SHIM (MCPShim's bounded handshake retry
+    /// re-launches the worker on a mid-handshake EOF, plan §4c); the 5 s grace
+    /// makes this window — vs a sub-millisecond handshake — extremely unlikely.
+    private func armIdleExitLocked() {
+        idleWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let stillEmpty = self.sessionsLock.withLock { self.sessions.isEmpty }
+            if stillEmpty {
+                self.logger.info("[worker] idle \(self.idleGracePeriod, privacy: .public)s; exiting for launchd re-launch")
+                self.onIdleExit()
+            }
+        }
+        idleWorkItem = item
+        idleQueue.asyncAfter(deadline: .now() + idleGracePeriod, execute: item)
+    }
+
+    // MARK: - Test seam (idle-exit transitions)
+    //
+    // The idle-exit arm/disarm logic (`armIdleExitLocked`, the
+    // insert-under-lock disarm) is normally driven only through the full
+    // App-Group socket quartet in `handleAcceptConnection` / `removeAndTeardown`,
+    // which a unit test cannot stand up (the worker resolves `<uuid>.sock` /
+    // `<uuid>.mcp.sock` through the real App-Group container, not a tmp dir, and
+    // the test host has no App-Group entitlement). These two seams reproduce the
+    // EXACT session-map transitions — a `mcpUuid` insert disarms any pending
+    // timer; the matching drop re-arms it when the map empties — using a sentinel
+    // handle, so idle-exit is deterministically testable against the production
+    // `armIdleExitLocked` (plan §5 / File 10, critique H3). Not used in
+    // production; only `@testable` callers reach them.
+    #if DEBUG
+    /// Simulate a session insert (mirrors the `sessions[mcpUuid] = handle`
+    /// disarm-under-lock in `handleAcceptConnection`). Uses a nil-bearing
+    /// sentinel handle so no sockets are bound.
+    func testHookInsertSession(mcpUuid: String) {
+        sessionsLock.withLock {
+            sessions[mcpUuid] = SessionHandle.testSentinel(mcpUuid: mcpUuid)
+            idleWorkItem?.cancel()
+            idleWorkItem = nil
+        }
+    }
+
+    /// Simulate a session drop (mirrors `removeAndTeardown`'s arm-on-empty),
+    /// without the real teardown (the sentinel owns no resources).
+    func testHookDropSession(mcpUuid: String) {
+        sessionsLock.withLock {
+            sessions[mcpUuid] = nil
+            if sessions.isEmpty { armIdleExitLocked() }
+        }
+    }
+    #endif
+}
+
+// MARK: - NSLock convenience
+
+private extension NSLock {
+    func withLock<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
+    }
+}

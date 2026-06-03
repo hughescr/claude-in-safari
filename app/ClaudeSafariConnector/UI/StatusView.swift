@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 /// Default tab — at-a-glance view of "is the connector wired up?".
@@ -189,6 +190,11 @@ struct StatusView: View {
                 label: "App Group container",
                 value: state.appGroupAvailable ? "Available" : "Unavailable",
                 ok: state.appGroupAvailable
+            )
+            DetailRow(
+                label: "Background helper",
+                value: backgroundHelperLabel,
+                ok: state.backgroundHelperStatus == .enabled
             )
             ForEach(state.claudeInstalls) { install in
                 // The previous file-exists check was unreliable under
@@ -434,6 +440,15 @@ struct StatusView: View {
         case .granted: return "Granted"
         case .denied: return "Denied"
         case .notDetermined: return "Not determined"
+        }
+    }
+
+    private var backgroundHelperLabel: String {
+        switch state.backgroundHelperStatus {
+        case .enabled:          return "Enabled"
+        case .requiresApproval: return "Needs approval"
+        case .notRegistered, .notFound: return "Not registered"
+        @unknown default:       return "Unknown"
         }
     }
 

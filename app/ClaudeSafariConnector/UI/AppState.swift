@@ -1,7 +1,9 @@
 import AppKit
 import Combine
 import Foundation
+import os.log
 import SafariServices
+import ServiceManagement
 import SwiftUI
 
 /// The tabs available in the main window. Defined here so `AppState` can own
@@ -41,6 +43,12 @@ final class AppState: ObservableObject {
 
     @Published var accessibilityGranted: Bool = false
     @Published var appleEventsStatus: AppleEventsAuthStatus = .notDetermined
+
+    /// Registration status of the SMAppService background helper (the launchd
+    /// agent that re-homes Safari TCC attribution to this app — see
+    /// `WorkerService` / docs/TCC_RESPONSIBILITY.md §4). `.enabled` means the
+    /// agent is registered AND approved in Login Items.
+    @Published var backgroundHelperStatus: SMAppService.Status = .notRegistered
 
     /// Reachability of the Safari extension, probed via
     /// `SFSafariApplication.getActiveTab`. `nil` = not yet probed,
@@ -92,6 +100,7 @@ final class AppState: ObservableObject {
             && accessibilityGranted
             && appleEventsStatus == .granted
             && extensionReachable == true
+            && backgroundHelperStatus == .enabled
     }
 
     var headlineStatus: String {
@@ -126,9 +135,79 @@ final class AppState: ObservableObject {
         refreshSafariRunning()
         refreshAppGroup()
         refreshPermissions()
+        refreshBackgroundHelper()
         Task { await refreshInstalls() }
         Task { await refreshRegistrationStatus() }
         Task { await probeExtensionReachability() }
+    }
+
+    /// Read the SMAppService background-helper status live from launchd.
+    /// Non-notifying (like the permission grants), so it's pulled on every
+    /// `refreshAll()` and after `registerBackgroundHelper()`.
+    ///
+    /// STATUS-ONLY — never registers. The shim (`runShim()` →
+    /// `WorkerService.ensureRegistered()`) is the sole registrar; the UI just
+    /// displays whatever launchd reports. This keeps onboarding from racing the
+    /// shim to register the worker.
+    ///
+    /// Off the main thread (#41 fix A): `SMAppService.agent(plistName:).status`
+    /// is a synchronous launchd round-trip. Run on launch (`init` → `refreshAll`),
+    /// on the main actor, it blocks the window's first draw and can wedge the
+    /// process so Cmd-Q is ignored. `AppState` is `@MainActor`, so a bare `Task {}`
+    /// would inherit the main actor and NOT move off it — we must use
+    /// `Task.detached` to escape the actor, read `.status` on a utility queue,
+    /// then hop back to `@MainActor` to publish. The `@Published`
+    /// `.notRegistered` default is the correct pre-resolution value; the window
+    /// draws immediately and self-corrects within a frame.
+    ///
+    /// Skipped under XCTest: the test host launches the unregistered,
+    /// ad-hoc-signed `${TMPDIR}` app bundle through this same UI path, and
+    /// `SMAppService.agent(plistName:).status` blocks/EINVALs (error 22) on a
+    /// bundle launchd has never seen — which wedges the XCTest host before it
+    /// can connect (`hung before establishing connection`). Production launches
+    /// are always the installed, registered bundle, so the live query is fine
+    /// there; only the harness needs the guard (see
+    /// `AppConstants.isRunningUnderXCTest`). Leaves `backgroundHelperStatus` at
+    /// its `.notRegistered` default, which is correct for the test bundle.
+    func refreshBackgroundHelper() {
+        guard !AppConstants.isRunningUnderXCTest else { return }
+        Task.detached(priority: .utility) {
+            let status = WorkerService.service().status
+            await MainActor.run { [weak self] in
+                self?.backgroundHelperStatus = status
+            }
+        }
+    }
+
+    /// Idempotently register the background helper (and open Login Items on
+    /// `.requiresApproval`), then refresh the displayed status. Converges on
+    /// the SAME `WorkerService.ensureRegistered()` the shim uses, so the UI is
+    /// never the sole registrant.
+    ///
+    /// Off the main thread (mirrors `refreshBackgroundHelper`):
+    /// `WorkerService.ensureRegistered()` is a synchronous launchd round-trip —
+    /// and on the `.enabled` upgrade branch it is TWO (unregister + register, the
+    /// B2 re-home logic), which can briefly beachball the UI when the user clicks
+    /// the button. `AppState` is `@MainActor`, so a bare `Task {}` would inherit
+    /// the main actor; we must use `Task.detached` to escape it, run the register
+    /// on a utility queue, then hop back to `@MainActor` to publish the status.
+    func registerBackgroundHelper() {
+        Task.detached(priority: .utility) {
+            let status = WorkerService.ensureRegistered()
+            await MainActor.run { [weak self] in
+                self?.backgroundHelperStatus = status
+                LogStore.shared.info(
+                    "Background helper registration: \(WorkerService.describe(status))",
+                    category: "Permissions"
+                )
+            }
+        }
+    }
+
+    /// Open System Settings → General → Login Items so the user can toggle
+    /// "Allow in Background" for the helper.
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     /// Probe whether the Safari extension is currently enabled and reachable.

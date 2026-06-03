@@ -17,7 +17,15 @@ registration layer.
 - `app/` — Swift / Xcode. Two targets:
   - `ClaudeSafariConnector` (`application`) — the main `.app`. Hosts
     the SwiftUI onboarding/settings/logs UI **and** the stdio MCP
-    server. Mode is selected at launch in `App.swift`.
+    server. The single binary selects one of **four** roles at launch
+    in `App.swift main()` (arg checks BEFORE stdin sniffing):
+    `--mcp-stdio` (hermetic direct-stdio smoke seam), `--worker`
+    (the launchd-parented SMAppService worker that does all
+    TCC-protected work — MachServices demand-launched, idle-exits),
+    terminal-pipe stdin (the thin **shim** that XPC-wakes then
+    relays JSON-RPC to the worker over the App-Group socket), else the
+    SwiftUI UI. See "Permissions & entitlements" below and
+    `docs/TCC_RESPONSIBILITY.md` for why the shim/worker split exists.
   - `Extension` (`app-extension`) — the Safari Web Extension `.appex`.
     Its JavaScript payload is built from `src/extension/` by `bun run
     build` and lands in `app/Extension/Resources/`.
@@ -155,6 +163,50 @@ Apple-Events + Accessibility entitlement requirements and the
 sandboxed-TCC permission model are documented in
 [`docs/ENTITLEMENTS.md`](docs/ENTITLEMENTS.md). Non-obvious rules:
 
+- **TCC attribution: shim does NO protected work; the SMAppService
+  worker does ALL of it.** The terminal-spawned stdio process is a thin
+  **shim** (`MCPShim.swift`) that only relays JSON-RPC over the App-Group
+  socket and answers `initialize` locally — it never sends an Apple Event
+  or posts a `CGEvent`, so its terminal-attributed TCC responsibility is
+  harmless. All Apple Events + `CGEvent` work runs in a launchd-parented
+  **worker** (`--worker`, registered via
+  `SMAppService.agent(plistName:)` with
+  `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`), which
+  re-homes BOTH the Automation prompt AND the Post-Event grant to our
+  bundle (proven on-device, `spike/tcc-attribution`). The worker is
+  **MachServices demand-launched, NOT resident**: the plist sets
+  `RunAtLoad=false` / `KeepAlive=false` and declares a `MachServices` entry
+  (`group.com.rungie.claude-in-safari.worker.xpc` — the app-group prefix is
+  REQUIRED so the sandboxed shim is allowed to `bootstrap_look_up` the service
+  with no extra entitlement; a bare `com.rungie.…` name is silently lookup-denied
+  and the worker never demand-launches; the LaunchAgent `Label` stays
+  `com.rungie.claude-in-safari.worker`); the shim's first XPC `wake`
+  (`MCPShim.sendWorkerWakeup` → `WorkerXPCListener`) demand-launches it, and
+  the worker **idle-exits** (`exit(0)`, ~5 s grace in `WorkerSessionManager`)
+  after its last session drops, with launchd re-launching on the next wakeup.
+  Grants persist across re-launch (bundle-attributed, not residency-dependent),
+  so the old resident-`KeepAlive` grant-persistence concern is moot. The
+  shim hardens the idle-exit/mid-handshake race with a bounded
+  XPC-wakeup-then-handshake retry (`MCPShim.handshakeMaxAttempts`), and keeps
+  a generous (~30 s) accept backoff for worker cold-launch. SMAppService
+  `.status`/registration and the heartbeat read run OFF the main thread (the
+  shim, not the UI, is the registrar) to avoid the first-launch UI hang. This
+  replaced the
+  removed `responsibility_spawnattrs_setdisclaim` ("disclaim") trick that
+  got the app rejected under App Store 2.5.1. **Never reintroduce any
+  private symbol** — `app/scripts/verify-no-private-symbols.sh` gates
+  this whole-binary (app + appex) in CI. The **appex was always
+  correctly attributed** (launchd/Safari-parented, never a terminal
+  child) and needs no change. See `docs/TCC_RESPONSIBILITY.md` §4 + §6
+  and `docs/ENTITLEMENTS.md` §9.
+- **App-Group socket is a HARD sandbox constraint — never `/tmp`.** The
+  shim↔worker channel (`<mcpUuid>.mcp.sock`) and the accept rendezvous
+  (`worker.accept.sock`) MUST live in the App-Group container
+  (`/Library/Group Containers/group.com.rungie.claude-in-safari/mailboxes/`),
+  beside the appex `<mcpUuid>.sock`. A socket bridging the non-sandboxed
+  shim to the sandboxed worker is only sandbox-permitted inside the
+  shared App-Group container. The worker hard-gates on this: nil
+  App-Group container → exit non-zero, NEVER a `$TMPDIR` fallback.
 - **Do not remove `com.apple.security.temporary-exception.apple-events`
   from the main app's entitlements.** Both `automation.apple-events`
   AND `temporary-exception.apple-events` are required for sandboxed
@@ -220,8 +272,23 @@ sandboxed-TCC permission model are documented in
   on disconnect, tab-close, and `runtime.onSuspend`. See
   `docs/PROTOCOL.md` Limitations for the known unload-loss surface.
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
-  `ToolDispatcher.swift`, `IPCMailbox.swift`. Use
-  `app/test/smoke-mcp.sh` to drive the binary in MCP mode end-to-end.
+  `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an
+  injected seam: `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`).
+  Use `app/test/smoke-mcp.sh` (drives the hermetic `--mcp-stdio` direct
+  path over `StdioTransport`) to exercise the server end-to-end without a
+  worker/launchd.
+- **Shim / SMAppService worker (TCC attribution)** — the launch
+  discriminator is `App.swift main()`; the shim is `MCPShim.swift`; the
+  demand-launched multiplex worker + per-session quartet + idle-exit is
+  `runWorkerMode()` + `WorkerSessionManager.swift`; the MachServices wakeup
+  seam (`WorkerWakeProtocol`, demand-launch ack) is `WorkerXPCListener.swift`;
+  SMAppService registration + the `machServiceName` constant + upgrade
+  re-registration are `WorkerService.swift` + `com.rungie.claude-in-safari.worker.plist`
+  (`RunAtLoad=false` / `KeepAlive=false` / `MachServices`); the
+  Swift↔Swift JSON-RPC channel is `app/Shared/MCPSocketChannel.swift`. The
+  background-helper onboarding surface lives in
+  `UI/{AppState,PermissionsView,StatusView}.swift`. See
+  `docs/TCC_RESPONSIBILITY.md` and `docs/ENTITLEMENTS.md` §9.
 - **Native input / AppleScript** — `app/ClaudeSafariConnector/Bridges/`.
   See [`app/README.md`](app/README.md) for the permissions each bridge
   needs.

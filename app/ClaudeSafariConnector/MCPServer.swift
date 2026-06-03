@@ -71,8 +71,25 @@ final class MCPServer {
 
     private let registry: ToolRegistry
     private let dispatcher: ToolDispatcher
+    private let transport: MCPTransport
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "MCPServer")
+
+    /// Invoked from `emit()` when `transport.write(_:)` throws. Threads the
+    /// "fatal vs. per-session" decision (plan §6 / G5) OUT of `MCPServer`:
+    ///
+    /// - `nil` (the default / single-session stdio host): `emit()` falls back
+    ///   to the historical behavior — `MCPServerCleanup.cleanupNow()` +
+    ///   `Darwin.exit(1)` — because that process IS the one MCP session and a
+    ///   dead stdout means the host is gone.
+    /// - non-`nil` (the worker): the worker passes a closure that
+    ///   tears down ONLY this session (closing its sockets so `run()`'s next
+    ///   `transport.read()` returns EOF and the loop unwinds) and leaves the
+    ///   worker process alive serving other sessions.
+    ///
+    /// Set after construction by the worker (`runWorkerMode`); the
+    /// direct-stdio and test paths leave it `nil`.
+    var onWriteFault: ((TransportError) -> Void)?
 
     /// stdout writes must be serialized to keep responses non-interleaved.
     /// Sole writer hops onto this queue before emitting.
@@ -96,9 +113,15 @@ final class MCPServer {
     static let toolsCallConcurrencyLimit = 32
     private let toolsCallLimiter = AsyncSemaphore(value: MCPServer.toolsCallConcurrencyLimit)
 
-    init(registry: ToolRegistry, dispatcher: ToolDispatcher) {
+    /// - Parameter transport: the byte-chunk source/sink under the server.
+    ///   Defaults to `StdioTransport()` so every existing call site and the
+    ///   statics-only `MCPServerTests` keep compiling and behaving as before.
+    init(registry: ToolRegistry,
+         dispatcher: ToolDispatcher,
+         transport: MCPTransport = StdioTransport()) {
         self.registry = registry
         self.dispatcher = dispatcher
+        self.transport = transport
     }
 
     // MARK: - Run loop
@@ -107,19 +130,26 @@ final class MCPServer {
     func run() {
         logger.info("MCPServer starting (server=\(AppConstants.mcpServerName, privacy: .public))")
 
-        // Buffered line reader on stdin. We use `FileHandle.standardInput`
-        // directly because the binary is launched with stdin/stdout as pipes
-        // and is allowed to block.
-        let stdin = FileHandle.standardInput
+        // Buffered line reader over the injected transport. For the direct
+        // stdio host the transport blocks on `FileHandle.standardInput`
+        // (allowed to block, pipes); for the worker it blocks on the
+        // per-session `<mcpUuid>.mcp.sock` channel. Either way an empty `Data`
+        // means EOF and a thrown read error is treated as EOF teardown.
         var buffer = Data()
 
         readLoop: while true {
             let chunk: Data
             do {
-                // `availableData` blocks until at least one byte is readable
-                // (or returns empty on EOF). Using it keeps us off a busy
-                // loop without pulling in an event source.
-                chunk = stdin.availableData
+                // Blocks until ≥1 byte is readable, or returns empty on EOF.
+                chunk = try transport.read()
+            } catch {
+                // A hard transport read fault (e.g. socket error mid-session)
+                // is treated like EOF: flush any residual and tear down. We
+                // do NOT exit here — for the worker this must end only this
+                // session's loop; for stdio the host exits after run() returns.
+                logger.error("transport read fault: \(String(describing: error), privacy: .public); shutting down")
+                Self.flushResidualBuffer(&buffer, handle: handleLine, logger: logger)
+                break readLoop
             }
             if chunk.isEmpty {
                 // Review pass #10: a trailing partial line (bytes received
@@ -142,15 +172,23 @@ final class MCPServer {
 
             // Cap how much we'll buffer between newlines. A peer streaming
             // bytes without a delimiter past this limit is treated as
-            // malicious / wedged — log and exit non-zero so the host
-            // distinguishes a fault from a clean EOF (exit 0) and can
-            // relaunch us with a clear failure signal.
+            // malicious / wedged.
+            //
+            // Single-session stdio host (`onWriteFault == nil`): log and exit
+            // non-zero so the host distinguishes a fault from a clean EOF
+            // (exit 0) and can relaunch us. Resident worker (`onWriteFault`
+            // set): this is ONE session's wedged channel — must NOT kill the
+            // worker. Break the loop so run() returns; the worker tears down
+            // only this session.
             if buffer.count > Self.maxLineBytes {
                 FileHandle.standardError.write(
-                    Data("MCPServer: stdin line exceeded \(Self.maxLineBytes) bytes without newline; exiting\n".utf8)
+                    Data("MCPServer: input line exceeded \(Self.maxLineBytes) bytes without newline; shutting down\n".utf8)
                 )
-                logger.error("stdin line exceeded max line bytes; shutting down")
-                Darwin.exit(1)
+                logger.error("input line exceeded max line bytes; shutting down")
+                if onWriteFault == nil {
+                    Darwin.exit(1)
+                }
+                break readLoop
             }
         }
     }
@@ -517,27 +555,41 @@ final class MCPServer {
         let line = jsonString(from: value) + "\n"
         guard let data = line.data(using: .utf8) else { return }
         writeQueue.sync {
-            data.withUnsafeBytes { ptr in
-                guard let base = ptr.baseAddress else { return }
-                var written = 0
-                while written < data.count {
-                    let n = Darwin.write(1, base.advanced(by: written), data.count - written)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        let e = errno
-                        let msg = "MCPServer: stdout write failed (errno=\(e)); shutting down\n"
-                        FileHandle.standardError.write(Data(msg.utf8))
-                        MCPServerCleanup.cleanupNow()
-                        Darwin.exit(1)
-                    }
-                    if n == 0 {
-                        FileHandle.standardError.write(
-                            Data("MCPServer: stdout returned 0 bytes; shutting down\n".utf8)
-                        )
-                        MCPServerCleanup.cleanupNow()
-                        Darwin.exit(1)
-                    }
-                    written += n
+            do {
+                try transport.write(data)
+            } catch let fault as TransportError {
+                // Write fault handling is host-policy (plan §6 / G5):
+                //
+                //  - Single-session stdio host (`onWriteFault == nil`): a dead
+                //    stdout means the host is gone. Preserve the historical
+                //    behavior — unlink the per-server socket pair and exit
+                //    non-zero so the host can distinguish a fault (1) from a
+                //    clean EOF (0) and relaunch us.
+                //
+                //  - Resident worker (`onWriteFault` set): a write fault on ONE
+                //    session's closed socket must tear down only THAT session,
+                //    never the worker. Hand the fault to the worker's handler
+                //    and return; the worker closes this session's channel,
+                //    which drives run()'s next read to EOF and unwinds the loop.
+                FileHandle.standardError.write(
+                    Data("MCPServer: transport write failed (\(String(describing: fault))); shutting down\n".utf8)
+                )
+                if let onWriteFault {
+                    onWriteFault(fault)
+                } else {
+                    MCPServerCleanup.cleanupNow()
+                    Darwin.exit(1)
+                }
+            } catch {
+                // Non-TransportError (shouldn't occur from the transport
+                // contract) — log and, on the stdio path, fall back to the
+                // fatal behavior to avoid silently wedging the stream.
+                FileHandle.standardError.write(
+                    Data("MCPServer: unexpected transport write error: \(error); shutting down\n".utf8)
+                )
+                if onWriteFault == nil {
+                    MCPServerCleanup.cleanupNow()
+                    Darwin.exit(1)
                 }
             }
         }

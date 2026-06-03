@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 
 /// Lists the two macOS privacy grants the connector needs and provides
@@ -20,6 +21,7 @@ struct PermissionsView: View {
                 header
 
                 accessibilityRow
+                backgroundHelperRow
                 appleEventsRow
 
                 Spacer()
@@ -133,6 +135,101 @@ struct PermissionsView: View {
                 .stroke(Color.yellow.opacity(0.5), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    // MARK: - Background helper row (SMAppService)
+
+    /// True when the SMAppService helper is registered AND approved.
+    private var backgroundHelperEnabled: Bool {
+        state.backgroundHelperStatus == .enabled
+    }
+
+    private var backgroundHelperRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Title + status
+            HStack(spacing: 8) {
+                Image(systemName: backgroundHelperEnabled
+                    ? "checkmark.shield.fill"
+                    : "exclamationmark.shield.fill")
+                    .foregroundStyle(backgroundHelperEnabled ? .green : .orange)
+                    .font(.title3)
+                Text("Background helper").fontWeight(.semibold)
+                Spacer()
+                Text(backgroundHelperLabel)
+                    .foregroundStyle(backgroundHelperEnabled ? .green : .secondary)
+            }
+
+            Text("MCP Connector runs a small background helper so that, when Claude controls Safari from a terminal, the macOS permission prompts say \u{201C}MCP Connector\u{201D} and the grants appear under this app \u{2014} not under your terminal. macOS registers it as a Login Item the first time Claude launches the connector.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Buttons — state-aware.
+            backgroundHelperButtons
+
+            // Approval banner when registered but awaiting the Login Items toggle.
+            if state.backgroundHelperStatus == .requiresApproval {
+                backgroundHelperApprovalBanner
+            }
+        }
+        .padding(16)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private var backgroundHelperButtons: some View {
+        switch state.backgroundHelperStatus {
+        case .enabled:
+            EmptyView()
+        case .requiresApproval:
+            HStack {
+                Button("Open Login Items Settings \u{2192}", action: state.openLoginItemsSettings)
+                Spacer()
+            }
+        case .notRegistered, .notFound:
+            HStack {
+                Button("Enable background helper") {
+                    state.registerBackgroundHelper()
+                }
+                Spacer()
+            }
+        @unknown default:
+            HStack {
+                Button("Enable background helper") {
+                    state.registerBackgroundHelper()
+                }
+                Spacer()
+            }
+        }
+    }
+
+    private var backgroundHelperApprovalBanner: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.yellow)
+                .font(.body)
+            Text("Approve \u{201C}MCP Connector\u{201D} in System Settings \u{2192} General \u{2192} Login Items by turning on \u{201C}Allow in Background\u{201D}. macOS only asks once.")
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.yellow.opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.yellow.opacity(0.5), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var backgroundHelperLabel: String {
+        switch state.backgroundHelperStatus {
+        case .enabled:          return "Enabled"
+        case .requiresApproval: return "Needs approval"
+        case .notRegistered, .notFound: return "Not registered"
+        @unknown default:       return "Unknown"
+        }
     }
 
     // MARK: - Apple Events row

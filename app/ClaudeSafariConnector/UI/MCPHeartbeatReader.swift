@@ -113,14 +113,40 @@ final class MCPHeartbeatReader {
     func start() {
         guard timerCancellable == nil else { return }
 
-        // Publish immediately, then every 2 s.
-        subject.send(read())
+        // Skip polling under XCTest: the test host launches the unregistered,
+        // ad-hoc-signed `${TMPDIR}` bundle through this same UI path, and
+        // `read()`'s `Data(contentsOf:)` on the App-Group `mcp-heartbeat.json`
+        // blocks on a container-daemon round-trip that never answers for that
+        // bundle — wedging the XCTest host on the main thread before it can
+        // connect (`hung before establishing connection`). The published
+        // status stays `.idle`, which is correct for the test bundle. See
+        // `AppConstants.isRunningUnderXCTest`.
+        guard !AppConstants.isRunningUnderXCTest else { return }
+
+        // #41 fix B: `read()` does `Data(contentsOf:)` on the App-Group
+        // container — a container-daemon round-trip that, on the main thread at
+        // launch, blocks the window's first draw (and can wedge Cmd-Q). Run BOTH
+        // the initial read and every 2 s timer tick off-main on a utility queue,
+        // then hop back to main to publish. The `.idle` subject default is
+        // correct until the first real value lands a frame later.
+        publishReadOffMain()
         timerCancellable = Timer.publish(every: 2, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
-                guard let self else { return }
-                self.subject.send(self.read())
+                self?.publishReadOffMain()
             }
+    }
+
+    /// Read the heartbeat off the main thread, then publish on main. Used for
+    /// both the initial read and each timer tick so neither blocks the UI.
+    private func publishReadOffMain() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let status = self.read()
+            DispatchQueue.main.async { [weak self] in
+                self?.subject.send(status)
+            }
+        }
     }
 
     /// Cancel polling. The last published status remains visible; it will

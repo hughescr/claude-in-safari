@@ -469,8 +469,12 @@ Or query the MCP server directly:
 
 ```bash
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
-  | /Applications/MCP Connector.app/Contents/MacOS/MCP Connector
+  | "/Applications/MCP Connector.app/Contents/MacOS/MCP Connector" --mcp-stdio
 ```
+
+> The `--mcp-stdio` flag drives the hermetic single-session direct-stdio
+> path. Without it a piped stdin routes to the shim (`runShim()`), which
+> needs the registered SMAppService worker — see §21.
 
 Expected:
 - The response includes tools with a "Safari note" addendum appended to
@@ -489,6 +493,134 @@ Expected:
 
 If a tool is missing its addendum, `ToolRegistry.safariDescriptionAddenda`
 was not populated for that entry or `applyAddendum` is failing silently.
+
+## 21. TCC re-attribution: shim → SMAppService worker [PERM / RELEASE GATE]
+
+This is the **on-device validation gate** for the shim/SMAppService-worker
+split that re-homes TCC attribution from the launching terminal to
+`com.rungie.claude-in-safari` (see
+[`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md) §4/§6 and
+[`ENTITLEMENTS.md`](ENTITLEMENTS.md) §9). It is **non-hermetic** and
+**not** run in CI — it requires a real signed install, a granted Login
+Item, and a live Safari, so it is a manual release sign-off step.
+
+The worker is **demand-launched via MachServices** (launchd registers the
+`group.com.rungie.claude-in-safari.worker.xpc` Mach service — the app-group
+prefix is REQUIRED so the sandboxed shim may `bootstrap_look_up` it without an
+extra entitlement; a bare `com.rungie.…` name is silently lookup-denied and the
+worker never spawns; the LaunchAgent `Label` stays
+`com.rungie.claude-in-safari.worker`); the shim's first XPC
+`wake` message spawns the worker, `ppid==1`), and the worker **idle-exits**
+~5 s after its last shim session drops. It is NOT resident
+(`RunAtLoad=false` / `KeepAlive=false`); launchd re-launches it on the next
+XPC wakeup. The rendezvous (`worker.accept.sock`) and per-session quartet are
+still self-bound by the worker inside the App-Group container.
+
+The hermetic, automated half is already covered: the private-symbol scan
+(`app/scripts/verify-no-private-symbols.sh`, invoked by
+`build-and-install.sh`) and the `--mcp-stdio` smoke (`app/test/smoke-mcp.sh`).
+This section validates the parts no automated test can: real TCC
+attribution, the demand-launch/idle-exit lifecycle, and **grant persistence
+across a re-launch** (which is bundle-attributed, NOT residency-dependent —
+see [`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md) §4).
+
+**Pre-flight.**
+
+```bash
+# Confirm the worker plist landed inside the bundle (signed inside-out):
+ls "/Applications/MCP Connector.app/Contents/Library/LaunchAgents/"
+# Expect: com.rungie.claude-in-safari.worker.plist
+/usr/libexec/PlistBuddy -c 'Print :AssociatedBundleIdentifiers:0' \
+  "/Applications/MCP Connector.app/Contents/Library/LaunchAgents/com.rungie.claude-in-safari.worker.plist"
+# Expect: com.rungie.claude-in-safari
+
+# Confirm the plist is the DEMAND-LAUNCH shape (not the old resident one):
+PLIST="/Applications/MCP Connector.app/Contents/Library/LaunchAgents/com.rungie.claude-in-safari.worker.plist"
+/usr/libexec/PlistBuddy -c 'Print :MachServices' "$PLIST"
+# Expect: a dict with key group.com.rungie.claude-in-safari.worker.xpc => true
+/usr/libexec/PlistBuddy -c 'Print :RunAtLoad'  "$PLIST"   # Expect: false (or "key does not exist")
+/usr/libexec/PlistBuddy -c 'Print :KeepAlive'  "$PLIST"   # Expect: false (or "key does not exist")
+
+# Reset per-bundle TCC and boot out any stale worker for a clean run:
+tccutil reset AppleEvents com.rungie.claude-in-safari   || true
+tccutil reset Accessibility com.rungie.claude-in-safari || true
+launchctl bootout "gui/$(id -u)/com.rungie.claude-in-safari.worker" 2>/dev/null || true
+```
+
+(a) **Login Item approval.** Drive any tool from a terminal-launched MCP
+session (the shim registers the worker via
+`WorkerService.ensureRegistered`). Approve the one-time **"Allow in
+Background"** Login Item prompt (or System Settings → General → Login Items
+& Extensions). The connector UI's "Background helper" row
+(`PermissionsView` / `StatusView`) should read **Enabled**.
+
+(b) **Attribution — both services name "MCP Connector", not the terminal.**
+Leave a log observer streaming in a separate terminal:
+
+```bash
+log stream --style compact --info --debug \
+  --predicate 'subsystem == "com.apple.TCC" OR process == "tccd"'
+```
+
+Drive a real `tools/call` that forces an **Apple Event** (e.g.
+`resize_window`) AND one that forces a **Post-Event** `CGEvent` (e.g.
+`computer` mouse/keyboard). Confirm via System Settings → Privacy &
+Security → **Automation** and **Accessibility** that **both** grants are
+filed under **MCP Connector** (`com.rungie.claude-in-safari`), NOT iTerm /
+node / Terminal. The first prompts should also say "MCP Connector". A
+PASS request in the log names `com.rungie.claude-in-safari` as the
+responsible/attributed bundle; a FAIL names iTerm/node/Terminal.
+
+(c) **Demand-launch + `ppid==1`.** Before any MCP session, confirm NO worker
+is running (it is not resident). Then drive one tool call from a terminal MCP
+session — the shim's XPC `wake` demand-launches the worker — and confirm it
+is now running as a direct launchd child:
+
+```bash
+# Before a session: no worker (demand-launch, RunAtLoad=false).
+pgrep -f '/Contents/MacOS/MCP Connector --worker'   # expect: no match
+
+# Drive a tool call in another terminal, THEN:
+WPID=$(pgrep -f '/Contents/MacOS/MCP Connector --worker' | head -1)
+ps -o ppid= -p "$WPID"   # expect 1 (launchd-spawned via MachServices)
+```
+
+(d) **Concurrent-session isolation (validates the §0 quartet).** Run TWO
+concurrent terminal MCP sessions (two shims, distinct `mcpUuid`s; ONE
+demand-launched worker multiplexes both) and confirm both route tool calls
+correctly with no cross-talk — each shim's `tools/call` reaches Safari and
+returns to the right client.
+
+(e) **Idle-exit + re-activation, grant persists across re-launch.** This
+replaces the old resident-`KeepAlive` persistence check. The grant is
+**bundle-attributed, not residency-dependent** — a freshly demand-launched
+worker carries the same `AssociatedBundleIdentifiers`, so prior grants apply
+unchanged ([`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md) §4 / task #40 is
+superseded). Verify:
+
+1. **Idle-exit.** Disconnect the last session. Within ~5 s the worker exits:
+   ```bash
+   sleep 7; pgrep -f '/Contents/MacOS/MCP Connector --worker'   # expect: no match
+   ```
+   (The worker logs `[worker] idle 5.0s; exiting for launchd re-launch`.)
+2. **Re-activation + grant persistence.** Start a SECOND session and drive a
+   tool that needs Apple Events (`resize_window`) and one that needs
+   Post-Event (`computer`). Confirm the shim's XPC wakeup demand-relaunches a
+   FRESH worker (`ppid==1` again) AND that it drives Safari **WITHOUT
+   re-prompting** — the Automation/Accessibility grants survived the
+   idle-exit/re-launch because they are filed under the bundle, not the
+   process. **If a re-launched worker re-prompts**, the grant is not
+   bundle-stable across re-launch — capture the `tccd` log and escalate
+   (this would invalidate the demand-launch model, not just a tuning knob).
+
+PASS on (a)–(e) clears this gate for release.
+
+> Note: there is intentionally NO upgrade/re-registration step.
+> `WorkerService.ensureRegistered()` does NOT migrate an older plist — on
+> `.enabled` it simply succeeds. This is a single-installer, pre-App-Store
+> tool, and re-registering a Login Item would DROP its "Allow in Background"
+> approval, bouncing the agent back to `.requiresApproval` and breaking
+> demand-launch.
 
 ---
 

@@ -20,26 +20,42 @@ The two communicate over an **App Group** container
 `Shared/` is consumed by both targets — currently just `Constants.swift`
 (bundle IDs, App Group ID, MCP server name).
 
-### MCP-server startup: disclaim relaunch
+### MCP-server startup: shim + SMAppService worker
 
-When `MCP Connector` runs as an MCP server (stdin is a pipe or socket),
-`runMCPServerMode()` immediately calls `DisclaimRelaunch.disclaimAndRelaunchIfNeeded()`
-before any IPC setup. This function checks for a `CSC_DISCLAIMED=1` environment
-variable. If absent, it re-execs the binary using `posix_spawn` with the
-`responsibility_spawnattrs_setdisclaim` spawn attribute set, then exits the
-parent. The disclaimed child inherits stdin/stdout/stderr intact (the JSON-RPC
-pipe to Claude Code is preserved) and becomes its own TCC-responsible process.
+When `MCP Connector` runs as an MCP server (stdin is a pipe or socket from a
+terminal / Claude Code host), it runs as a thin **shim** (`MCPShim.swift`): it
+owns the stdin/stdout JSON-RPC pipes, answers the MCP `initialize` handshake
+locally, and relays every other frame over the App-Group Unix-domain socket to
+a separate, launchd-parented **worker** process. The shim does **zero**
+TCC-protected work — it never sends an Apple Event and never posts a `CGEvent`.
 
-**Why this matters:** Without disclaiming, macOS attributes Apple Event (TCC
-Automation) permission requests to the upstream terminal app (iTerm, Claude
-Code's Node.js host, etc.) rather than to `MCP Connector`. The user
-never sees a permission prompt for our app, and we never appear in System
-Settings → Privacy & Security → Automation. The disclaim relaunch fixes the
-attribution so the user is prompted for `MCP Connector` and we enter
-the Automation list correctly.
+The worker is the **same binary** launched in `--worker` mode by macOS launchd,
+registered via `SMAppService.agent(plistName:)` whose plist
+(`com.rungie.claude-in-safari.worker.plist`) sets
+`AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. It is **resident**
+(`KeepAlive=true`) and multiplexes per-`mcpUuid` sessions; it runs `MCPServer` /
+`ToolDispatcher` and performs all Apple Events + `CGEvent` work.
 
-The sentinel `CSC_DISCLAIMED=1` prevents infinite re-exec loops. See
-`ClaudeSafariConnector/DisclaimRelaunch.swift` for the implementation.
+**Why this matters:** macOS computes the TCC "responsible process" by walking
+the parent chain to the nearest recognized app. A terminal-spawned server is
+filed under the terminal (iTerm, Claude Code's Node host, …), so the user never
+sees a prompt for *our* app and we never appear in System Settings → Privacy &
+Security → Automation / Accessibility. By moving all protected work into a
+**direct launchd child** (the SMAppService worker), TCC files both the
+Automation prompt and the Post-Event grant under `com.rungie.claude-in-safari`.
+This replaced the old `responsibility_spawnattrs_setdisclaim` ("disclaim")
+re-exec trick, which used a private Apple symbol and got the app rejected under
+App Store Guideline 2.5.1. The compliant path carries **no** private symbol —
+verified whole-binary (app + appex) by
+`app/scripts/verify-no-private-symbols.sh`.
+
+The launch role is selected in `App.swift main()` (arg checks before stdin
+sniffing): `--mcp-stdio` (hermetic direct-stdio smoke seam), `--worker`
+(launchd worker), terminal-pipe stdin → shim, else the UI. See the project-root
+[`docs/TCC_RESPONSIBILITY.md`](../docs/TCC_RESPONSIBILITY.md) for the full
+design and on-device spike result, and
+[`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md) §9 for the
+which-process-holds-which-grant breakdown.
 
 ### Why XcodeGen
 
@@ -209,6 +225,27 @@ app/scripts/build-and-install.sh --skip-clean   # skip LS cleanup (CI)
 app/scripts/build-and-install.sh --reset-tcc    # also reset TCC consent
 ```
 
+Before the slow notary round-trip the script runs
+`app/scripts/verify-no-private-symbols.sh` against the freshly-exported
+`.app` + embedded `Extension.appex`, failing the build if any banned
+private symbol (notably `responsibility_spawnattrs_setdisclaim`) is
+present — the App Store Guideline 2.5.1 gate (see
+`docs/TCC_RESPONSIBILITY.md` §3/§4). It also `launchctl bootout`s any
+registered `com.rungie.claude-in-safari.worker` agent before reinstall so
+a stale worker can't pin the old binary, and the post-install "Next steps"
+echo covers the one-time Login-Item "Allow in Background" approval for the
+SMAppService worker.
+
+> **CI note.** Wire `verify-no-private-symbols.sh` into any CI release job
+> as a hard gate, invoked on the built bundle:
+> `app/scripts/verify-no-private-symbols.sh "<path>/MCP Connector.app"`
+> (exit non-zero = banned symbol found). It is whole-binary verification —
+> do NOT infer 2.5.1 cleanliness from the source delete alone. The
+> non-hermetic on-device TCC-attribution validation (Login Item, both-
+> services attribution, `ppid==1`, concurrent-session isolation, resident
+> grant persistence) is a manual release sign-off — see
+> `docs/MANUAL_SMOKE.md` §21, not CI.
+
 See `docs/ENTITLEMENTS.md` §7 and `docs/MANUAL_SMOKE.md` "Quick install
 (notarized)" for details.
 
@@ -372,7 +409,8 @@ with P8 have been replaced; per-phase ownership:
 | **P12** (UI) | `ClaudeSafariConnector/FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift` | done |
 | **P13** (contract tests) | `scripts/validate-fixtures.swift`, fixture corpus under repo's `tests/contract/fixtures/` | done — runs as `bun run validate:swift-fixtures` |
 | **P14** (docs / release prep) | this file, repo `README.md`, `CLAUDE.md`, `docs/PROTOCOL.md`, `docs/MANUAL_SMOKE.md` | done |
-| **post-P14** | `DisclaimRelaunch.swift`, `McpInstanceId.swift`, `MCPServerCleanup.swift`, `SchemaValidator.swift`, `UIWindowClaim.swift`, toolbar-button integration, multi-MCP session support | done — see `test/smoke-multi-mcp.sh`, `test/smoke-toolbar.sh` |
+| **post-P14** | `McpInstanceId.swift`, `MCPServerCleanup.swift`, `SchemaValidator.swift`, `UIWindowClaim.swift`, toolbar-button integration, multi-MCP session support | done — see `test/smoke-multi-mcp.sh`, `test/smoke-toolbar.sh` |
+| **TCC re-attribution** | shim/SMAppService-worker split: `MCPShim.swift`, `WorkerService.swift` + `com.rungie.claude-in-safari.worker.plist`, `WorkerSessionManager.swift`, `MCPTransport.swift`, `Shared/MCPSocketChannel.swift`, `App.swift` 4-way launch discriminator, background-helper onboarding in `UI/{AppState,PermissionsView,StatusView}.swift`, `scripts/verify-no-private-symbols.sh` | done — replaces the removed `DisclaimRelaunch.swift`; see `docs/TCC_RESPONSIBILITY.md` |
 
 XCTest sources live under `app/Tests/`. Three of the four
 subdirectories — `BridgeTests/`, `SwiftIPCTests/`, and `UITests/` —
@@ -488,7 +526,8 @@ app/
 ├── .swiftlint.yml                       # Hygiene rules (advisory)
 ├── README.md                            # This file
 ├── scripts/
-│   └── validate-fixtures.swift          # Cross-language fixture validator (P13)
+│   ├── validate-fixtures.swift          # Cross-language fixture validator (P13)
+│   └── verify-no-private-symbols.sh     # nm/strings/otool scan of .app + .appex (App Store 2.5.1 gate)
 ├── test/
 │   ├── smoke-mcp.sh                     # End-to-end MCP smoke driver
 │   ├── smoke-multi-mcp.sh               # Multi-session MCP smoke driver
@@ -496,13 +535,17 @@ app/
 ├── ClaudeSafariConnector/
 │   ├── Info.plist
 │   ├── ClaudeSafariConnector.entitlements
-│   ├── App.swift                        # @main; UI vs MCP-mode branch (P9)
-│   ├── MCPServer.swift                  # JSON-RPC over stdio (P9)
+│   ├── App.swift                        # @main; 4-way launch role: --mcp-stdio / --worker / shim / UI
+│   ├── MCPServer.swift                  # JSON-RPC over an injected MCPTransport (P9)
+│   ├── MCPTransport.swift               # Transport seam: StdioTransport / MailboxTransport
+│   ├── MCPShim.swift                    # Thin terminal-side shim (relays to worker; zero TCC work)
+│   ├── WorkerService.swift             # SMAppService.agent registration (ensureRegistered)
+│   ├── WorkerSessionManager.swift      # Resident worker accept loop + per-mcpUuid session quartet
+│   ├── com.rungie.claude-in-safari.worker.plist  # SMAppService LaunchAgent (→ Contents/Library/LaunchAgents/)
 │   ├── ToolRegistry.swift               # Snapshot loader (P9)
 │   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
 │   ├── IPCMailbox.swift                 # Unix-socket server (P9)
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
-│   ├── DisclaimRelaunch.swift           # Relaunch-disclaimer flow
 │   ├── McpInstanceId.swift              # Per-process MCP instance identity
 │   ├── MCPServerCleanup.swift           # Graceful shutdown / cleanup helpers
 │   ├── SchemaValidator.swift            # Runtime JSON-Schema validation
@@ -529,6 +572,7 @@ app/
 ├── Shared/
 │   ├── Constants.swift                  # Bundle IDs / App Group / MCP name
 │   ├── BridgeError.swift                # Shared error -> wire-code mapping (P11)
+│   ├── MCPSocketChannel.swift           # Raw length-prefixed Swift↔Swift JSON-RPC channel (shim↔worker)
 │   └── MailboxProtocol.swift            # Envelope + framing (P9)
 └── Tests/                              # ConnectorTests xctest bundle
     ├── README.md

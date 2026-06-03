@@ -239,6 +239,18 @@ fi
 echo "Profile authorizes App Groups"
 
 # ---------------------------------------------------------------------------
+# 6a. Empirical private-symbol scan (App Store Guideline 2.5.1 gate).
+#     Asserts the built app + embedded appex binaries contain NO
+#     responsibility_spawnattrs_setdisclaim (or related private) symbol —
+#     the exact thing that got submission ea207308 rejected. Run BEFORE the
+#     slow notary round-trip so a regression fails fast. See
+#     docs/TCC_RESPONSIBILITY.md §3 / §4 and app/scripts/verify-no-private-symbols.sh.
+# ---------------------------------------------------------------------------
+step "Scanning for banned private symbols (nm/strings/otool on .app + .appex)"
+bash "${SCRIPT_DIR}/verify-no-private-symbols.sh" "${APP_PATH}" \
+    || die "Private-symbol scan failed — see output above. Do NOT submit. (docs/TCC_RESPONSIBILITY.md §3)"
+
+# ---------------------------------------------------------------------------
 # 7. Zip the .app for notarization.
 # ---------------------------------------------------------------------------
 NOTARY_ZIP="${TMPDIR%/}/claude-safari-notary.zip"
@@ -304,6 +316,13 @@ echo "(TMPDIR-based; LS registration will be superseded by /Applications install
 # 11. Check whether the app is currently running; bail if so.
 # ---------------------------------------------------------------------------
 step "Checking for running MCP Connector instance"
+# Boot out any registered SMAppService worker agent first. If a previous
+# install's launchd agent (com.rungie.claude-in-safari.worker) is still loaded,
+# it pins the OLD binary — a reinstall would otherwise leave the stale worker
+# running and pgrep below would also trip on it. bootout is idempotent and
+# harmless when no agent is loaded.
+echo "Booting out any registered worker agent (com.rungie.claude-in-safari.worker)"
+launchctl bootout "gui/$(id -u)/com.rungie.claude-in-safari.worker" 2>/dev/null || true
 if pgrep -f "MCP Connector" &>/dev/null; then
     echo >&2
     echo "MCP Connector is currently running." >&2
@@ -390,4 +409,11 @@ echo "     listed in Safari Settings → Extensions WITHOUT needing the"
 echo "     'Develop → Allow Unsigned Extensions' toggle."
 echo "  3. Launch MCP Connector from /Applications to complete"
 echo "     the onboarding / MCP registration if not already done."
+echo "  4. The first time Claude launches the connector from a terminal,"
+echo "     macOS registers a background helper (the SMAppService worker"
+echo "     that re-homes TCC grants to MCP Connector). Approve the one-time"
+echo "     'Allow in Background' Login Item prompt — or enable it in"
+echo "     System Settings → General → Login Items & Extensions. Until it"
+echo "     is approved, Apple Events / Accessibility prompts may still be"
+echo "     attributed to the launching terminal. See docs/TCC_RESPONSIBILITY.md."
 echo

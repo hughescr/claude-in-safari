@@ -41,7 +41,13 @@ typically needs both.
 > filed under) for the terminal-launched stdio MCP server:** see
 > [`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md). It documents the
 > removed `responsibility_spawnattrs_setdisclaim` ("disclaim") trick and
-> the proposed App-Store-compliant SMAppService replacement.
+> the App-Store-compliant SMAppService replacement that is now **built**
+> — a thin terminal-spawned **shim** (zero TCC-protected work) that
+> relays JSON-RPC over the App-Group socket to a launchd-parented
+> **worker** (`SMAppService.agent` +
+> `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`), so both
+> Apple Events and Post-Event grants file under our bundle. See the
+> "Shim / SMAppService-worker split" subsection below (§9).
 
 ## 2. Our entitlements, annotated
 
@@ -201,11 +207,14 @@ Two consequences worth knowing:
    dialog every time the user opens the app. The UI shows
    `.notDetermined` until the user clicks "Request Apple Events
    access".
-2. **MCP-server mode must have a UI session for the first prompt to
-   render.** We use `.accessory` activation policy (see
-   `App.swift:runMCPServerMode`), which keeps the process headless
-   while preserving the ability to display system-mediated TCC
-   dialogs. `.prohibited` would block them.
+2. **The worker must have a UI session for the first prompt to
+   render.** The SMAppService worker (and the `--mcp-stdio` direct
+   path) set `.accessory` activation policy (see
+   `App.swift:runWorkerMode` / `runDirectStdioMCP`), which keeps the
+   process headless while preserving the ability to display
+   system-mediated TCC dialogs. `.prohibited` would block them. The
+   shim is also `.accessory` but does NO TCC-protected work, so it
+   never triggers a prompt under the terminal's responsibility. See §9.
 
 ### 3.4 Error-code reference
 
@@ -670,3 +679,91 @@ Practical notes:
   unit tests force the `isSafariFrontmost()` return value. Dispatcher
   tests set it to `false` in `setUp` so existing mouse-action tests
   exercise the predicate-miss (JS fallback) branch deterministically.
+
+## 9. Shim / SMAppService-worker split (TCC responsible-process)
+
+This is the entitlements-side companion to
+[`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md) §4 (the full design and
+the on-device spike result). It records *which process holds which grant*
+under the built architecture.
+
+The single `MCP Connector` binary now selects one of **four** roles in
+`App.swift main()` (arg checks BEFORE stdin sniffing, so a launchd-spawned
+worker can never misroute on stdin shape):
+
+| Role | Trigger | TCC-protected work | Responsible process |
+|---|---|---|---|
+| **shim** | `stdinSuggestsMCPMode()` (terminal child) | **none** — pure JSON-RPC relay; answers `initialize` locally | the terminal (harmless — it never sends an AE or posts a `CGEvent`) |
+| **worker** | `--worker` (launchd MachServices demand-launch, `ppid==1`; idle-exits) | **all** Apple Events + `CGEvent` | **`com.rungie.claude-in-safari`** (re-homed by SMAppService) |
+| **direct-stdio** | `--mcp-stdio` (hermetic smoke seam) | all, in-process | whatever launched it (test only) |
+| **UI** | none of the above | onboarding probes | the app itself (Finder/Terminal launch) |
+
+**Why this fixes attribution.** The old terminal-spawned stdio server did
+its Apple Events / `CGEvent` work directly, so TCC walked the parent chain
+to the terminal and filed the grant there. Now that work lives only in the
+worker, which is a **direct launchd child** registered via
+`SMAppService.agent(plistName:)` whose plist sets
+`AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. The on-device
+spike (`spike/tcc-attribution`) confirmed this re-homes **both** the
+Automation prompt **and** the Post-Event (Accessibility) grant to our
+bundle for the sandboxed worker, with `ppid==1`. The shim's
+terminal-attributed responsibility is harmless because the shim does zero
+protected work.
+
+**Worker lifecycle: MachServices demand-launch + idle-exit (NOT resident).**
+The plist sets `RunAtLoad=false` / `KeepAlive=false` and declares a
+`MachServices` entry (`group.com.rungie.claude-in-safari.worker.xpc` — the
+app-group prefix is REQUIRED so the sandboxed shim may `bootstrap_look_up` the
+service with NO `temporary-exception.mach-lookup.global-name` entitlement; a
+bare `com.rungie.…` name is silently lookup-denied. The LaunchAgent `Label`
+stays `com.rungie.claude-in-safari.worker`.). launchd arms
+that Mach port at load and demand-launches the worker on the shim's first XPC
+`wake` message (`MCPShim.sendWorkerWakeup` → `WorkerXPCListener`); the worker
+then self-binds the in-container rendezvous and serves N concurrent shims, and
+**idle-exits** (`exit(0)`, ~5 s grace in `WorkerSessionManager`) after its last
+session drops. launchd re-launches it on the next wakeup. This does NOT affect
+attribution or entitlements: a re-launched worker is the same signed bundle
+with the same `AssociatedBundleIdentifiers`, so **prior Apple-Events /
+Post-Event grants persist across the idle-exit/re-launch** — grant persistence
+is bundle-attributed, never residency-dependent. (The Mach service NAME is a
+launchd-registered string, not a filesystem path, so it imposes no `sun_path`
+budget and no per-user path; the App-Group socket constraint below still
+governs the Unix rendezvous/relay sockets, which the worker self-binds.)
+
+**The appex was always correctly attributed.** The Safari Web Extension
+(`.appex`) is launched by launchd / Safari, never as a terminal child, so
+its Apple Events and `CGRequestPostEventAccess` grants have always filed
+under `com.rungie.claude-in-safari.Extension`. It was never disclaimed and
+needs no change — the split above is exclusively about the stdio path.
+
+**App-Group socket is a HARD sandbox constraint, not a `/tmp` nicety.**
+The shim↔worker JSON-RPC channel (`<mcpUuid>.mcp.sock`) and the worker
+accept rendezvous (`worker.accept.sock`) **must** live inside
+`/Library/Group Containers/group.com.rungie.claude-in-safari/mailboxes/`
+(the App-Group container backed by the
+`com.apple.security.application-groups` entitlement, §2), alongside the
+existing appex `<mcpUuid>.sock`. A Unix socket bridging the non-sandboxed
+terminal-side shim to the sandboxed worker is only sandbox-permitted when
+both ends are same-team and the socket is in the shared App-Group
+container. The worker **hard-gates** on this: if the App-Group container
+resolves to nil it exits non-zero rather than falling back to `$TMPDIR`
+(a `/tmp` socket would silently break appex routing AND would be rejected
+by App Store review if exposed via a path temporary-exception). Do **not**
+introduce any `/tmp` or temporary-exception-path socket.
+
+**Background-helper onboarding.** SMAppService registration surfaces a
+one-time, user-visible Login Item ("allow in background") approval. The
+onboarding UI exposes its status and a register/approve affordance in
+`UI/PermissionsView.swift` (a "Background helper" row) and
+`UI/StatusView.swift`; `UI/AppState.backgroundHelperStatus` drives it and
+is folded into `isFullyOnboarded`. Both the shim startup and the UI button
+converge on the idempotent `WorkerService.ensureRegistered(log:)`.
+
+**No new entitlement.** The worker is the **same signed bundle** as the
+app, so it inherits the existing Apple Events entitlements (§2) and
+`CGRequestPostEventAccess` (§8) unchanged; SMAppService and
+`AssociatedBundleIdentifiers` are public, sandbox-compatible, macOS-13+
+APIs. The compliant path carries **no** private symbol — verified
+whole-binary by `app/scripts/verify-no-private-symbols.sh` (`nm -u` /
+`strings` / `otool -L` on the final Release `.app` binary AND the embedded
+`Extension.appex`).

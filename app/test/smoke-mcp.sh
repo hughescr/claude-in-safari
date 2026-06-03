@@ -71,7 +71,12 @@ REQUESTS=$(cat <<'EOF'
 EOF
 )
 
-OUTPUT=$(printf '%s\n' "$REQUESTS" | "$BIN" 2>/dev/null)
+# Drive the hermetic single-session direct-stdio MCP path explicitly via
+# --mcp-stdio. Without the flag a piped stdin now routes to runShim(), which
+# needs a registered+running SMAppService worker (impossible for an unsigned
+# ${TMPDIR} Debug build). --mcp-stdio serves one session over real stdin/stdout
+# (no shim, no launchd) so these appex-free assertions stay hermetic + green.
+OUTPUT=$(printf '%s\n' "$REQUESTS" | "$BIN" --mcp-stdio 2>/dev/null)
 
 # Each line is a JSON-RPC response. Parse and assert.
 INIT_NAME=$(printf '%s\n' "$OUTPUT" | jq -r 'select(.id==1) | .result.serverInfo.name')
