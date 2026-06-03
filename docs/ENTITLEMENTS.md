@@ -37,6 +37,12 @@ array entitlement (`com.apple.security.temporary-exception.apple-events`).
 It does not. They gate **different layers** and a sandboxed app
 typically needs both.
 
+> **Related — TCC responsible-process attribution (which app a grant is
+> filed under) for the terminal-launched stdio MCP server:** see
+> [`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md). It documents the
+> removed `responsibility_spawnattrs_setdisclaim` ("disclaim") trick and
+> the proposed App-Store-compliant SMAppService replacement.
+
 ## 2. Our entitlements, annotated
 
 Each key in our entitlement plist:

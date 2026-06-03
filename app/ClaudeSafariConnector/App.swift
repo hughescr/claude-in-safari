@@ -73,13 +73,6 @@ struct ClaudeSafariConnectorApp {
     // MARK: - MCP-server mode
 
     private static func runMCPServerMode() {
-        // Re-exec ourselves with the responsibility_spawnattrs_setdisclaim
-        // spawn attribute so that TCC attributes Apple Event requests to our
-        // bundle (com.rungie.claude-in-safari) rather than to the upstream
-        // terminal that launched us (iTerm, Claude Code's Node host, etc.).
-        // This must run BEFORE any IPC setup or TCC-relevant call.
-        DisclaimRelaunch.disclaimAndRelaunchIfNeeded()
-
         // Use .accessory (no Dock icon, no app-switcher entry) rather than
         // .prohibited for the MCP-server process. .prohibited prevents the
         // process from creating any windows or being activated, which means
@@ -248,11 +241,6 @@ struct ClaudeSafariConnectorApp {
         // below — never cancelled, never torn down. The process exits when
         // the MCP session ends (or when the user closes the window), at which
         // point the kernel reclaims all notify tokens automatically.
-        //
-        // This registration must happen AFTER DisclaimRelaunch so we are in
-        // the disclaimed child process (the one TCC attributes to our bundle);
-        // registering in the parent before re-exec would register on the wrong
-        // PID and the notification would never arrive.
         var showUIToken: Int32 = NOTIFY_TOKEN_INVALID
         notify_register_dispatch(
             AppConstants.showUINotificationName,
