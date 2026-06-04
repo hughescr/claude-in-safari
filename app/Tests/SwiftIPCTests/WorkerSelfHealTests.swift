@@ -15,8 +15,8 @@ import os.log
 ///   - The heal-lock / popup-marker URLs resolve under the App Group and the
 ///     heal refuses any `$TMPDIR` fallback (nil container ⇒ `.failed`).
 ///   - The Login Items popup rate-limit (§5): N callers ⇒ at most one open.
-///   - The wedge predicate, error-text selection, budget bound and `gotReply`
-///     surface that live on `MCPShim` (constants + pure helpers).
+///   - The wedge predicate, error-text selection, budget bound and
+///     `wakeInvalidationLogLevel` pure helper that live on `MCPShim`.
 ///
 /// These tests inject the SMAppService seam so they never touch real launchd —
 /// `SMAppService`'s methods talk to `smd`, which never answers for the
@@ -86,12 +86,17 @@ final class WorkerSelfHealTests: XCTestCase {
     // MARK: - Heal sequence: unregister THEN register
 
     func testHealCallsUnregisterThenRegister() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
         let control = FakeControl()
+        // statusBeforeHeal must NOT be .enabled, or the M1 loser-idempotency
+        // check fires immediately after the flock and no unregister+register runs.
+        control.statusBeforeHeal = .requiresApproval
         control.statusAfterRegister = .enabled
 
         let outcome = WorkerService.healWedgedJob(
             control: control,
-            appGroupId: AppConstants.appGroupId,
+            resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate
         )
 
@@ -102,25 +107,35 @@ final class WorkerSelfHealTests: XCTestCase {
     }
 
     func testHealReturnsNeedsApprovalWhenPostStatusNotEnabled() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
         let control = FakeControl()
+        control.statusBeforeHeal = .requiresApproval
         control.statusAfterRegister = .requiresApproval
 
         let outcome = WorkerService.healWedgedJob(
-            control: control, runWithTimeout: runImmediate
+            control: control,
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate
         )
 
         XCTAssertEqual(outcome, .resubmittedNeedsApproval(.requiresApproval))
     }
 
     func testHealSwallowsBenignRegisterError() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
         // kSMErrorAlreadyRegistered-style benign error: the job is re-submitted
         // regardless, so the heal still confirms via the post-status read.
         let control = FakeControl()
+        control.statusBeforeHeal = .requiresApproval
         control.registerError = DummyError()
         control.statusAfterRegister = .enabled
 
         let outcome = WorkerService.healWedgedJob(
-            control: control, runWithTimeout: runImmediate
+            control: control,
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate
         )
 
         XCTAssertEqual(control.callsSnapshot, ["unregister", "register"])
@@ -129,7 +144,10 @@ final class WorkerSelfHealTests: XCTestCase {
     }
 
     func testHealReturnsFailedWhenSmdCallTimesOut() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
         let control = FakeControl()
+        control.statusBeforeHeal = .requiresApproval
         // Runner that reports overrun on the FIRST (unregister) call.
         var callIndex = 0
         let runner: (TimeInterval, @escaping () -> Void) -> Bool = { _, _ in
@@ -137,8 +155,37 @@ final class WorkerSelfHealTests: XCTestCase {
             return callIndex != 0  // first call "times out"
         }
 
-        let outcome = WorkerService.healWedgedJob(control: control, runWithTimeout: runner)
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runner
+        )
         XCTAssertEqual(outcome, .failed, "an smd-call timeout ⇒ transient .failed")
+    }
+
+    // MARK: - M1: Loser idempotency under flock
+
+    func testHealLosersSkipResubmitWhenStatusAlreadyEnabled() throws {
+        // After the flock is acquired, if status is already .enabled (the winner
+        // already completed its unregister+register), the loser must NOT run its
+        // own unregister+register.
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+
+        // Control starts as .enabled (simulating post-winner state).
+        let control = FakeControl()
+        control.statusBeforeHeal = .enabled
+        control.statusAfterRegister = .enabled
+
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate
+        )
+        XCTAssertEqual(outcome, .resubmittedEnabled,
+                       "loser sees .enabled after acquiring flock → returns .resubmittedEnabled")
+        XCTAssertTrue(control.callsSnapshot.isEmpty,
+                      "loser must NOT call unregister or register")
     }
 
     // MARK: - Heal NEVER opens System Settings
@@ -151,17 +198,23 @@ final class WorkerSelfHealTests: XCTestCase {
         // the popup path. (The structural guarantee is that the heal code has no
         // `openSystemSettingsLoginItems` / `openLoginItemsRateLimited` call at
         // all; this asserts the observable consequence of that.)
-        guard let dir = MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId) else {
-            throw XCTSkip("App-Group container unavailable in this test host")
-        }
-        let markerURL = dir.appendingPathComponent(WorkerService.popupMarkerFileName)
-        // Start from a known "no marker" state.
-        try? FileManager.default.removeItem(at: markerURL)
+        // S4: use an injected temp container so this is fully isolated.
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let markerURL = container.appendingPathComponent(WorkerService.popupMarkerFileName)
 
         let control = FakeControl()
+        // statusBeforeHeal must NOT be .enabled, or the M1 loser-idempotency
+        // check fires and returns .resubmittedEnabled without ever running
+        // the unregister+register that would then leave statusAfterRegister.
+        control.statusBeforeHeal = .requiresApproval
         control.statusAfterRegister = .requiresApproval
 
-        let outcome = WorkerService.healWedgedJob(control: control, runWithTimeout: runImmediate)
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate
+        )
         XCTAssertEqual(outcome, .resubmittedNeedsApproval(.requiresApproval))
         XCTAssertFalse(FileManager.default.fileExists(atPath: markerURL.path),
                        "heal must NOT open Login Items (no popup marker written)")
@@ -174,37 +227,99 @@ final class WorkerSelfHealTests: XCTestCase {
     //  The shim-level guard is covered indirectly by the constant/bounds tests
     //  below since the heal entry point is process-global-safe by flock.)
 
-    // MARK: - Flock serialization (two callers ⇒ one re-submit at a time)
+    // MARK: - Flock serialization (two callers ⇒ one re-submit, loser is idempotent)
 
-    /// Two concurrent heal callers must serialize behind the heal flock: their
-    /// unregister/register sequences never interleave. We model "in-flight" with
-    /// a per-call delay and assert each call's pair is contiguous.
+    /// M1: The flock winner runs unregister+register; the loser acquires the
+    /// flock AFTER the winner finishes and must see `.enabled` (post-heal
+    /// status), so it SKIPS its own unregister+register entirely. Total
+    /// unregister/register calls across BOTH callers = exactly one pair.
+    ///
+    /// S5: We prove mutual exclusion with a shared interleave trace — if the
+    /// two sequences ever ran concurrently, the "winner-register" event would
+    /// be observed AFTER "loser-unregister", which is the bootout hazard M1
+    /// fixes. We assert no such interleaving occurs.
     func testHealFlockSerializesConcurrentCallers() throws {
-        // Two independent controls (each its own call log) but the SAME heal
-        // lock (resolved from the real App-Group container). If the flock
-        // serializes, the two heals run one-after-another, never interleaved.
-        let controlA = FakeControl(); controlA.callDelay = 0.15
-        let controlB = FakeControl(); controlB.callDelay = 0.15
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+
+        // Shared interleave trace: both controls append to this (under lock).
+        let trace = NSMutableArray()
+        let traceLock = NSLock()
+
+        // SharedState: reference type so both controls share the same status.
+        // Starts .requiresApproval so the winner proceeds past the M1 check.
+        // After the winner calls register(), it flips to .enabled, so the loser
+        // — which acquires the flock AFTER — sees .enabled and skips entirely.
+        final class SharedState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var didRegister = false
+            var status: SMAppService.Status {
+                lock.withLock { didRegister ? .enabled : .requiresApproval }
+            }
+            func markRegistered() { lock.withLock { didRegister = true } }
+        }
+        let state = SharedState()
+
+        // A per-caller FakeControl that shares state and appends to the trace.
+        final class SharedFakeControl: SMAppServiceControlling, @unchecked Sendable {
+            let state: SharedState
+            let trace: NSMutableArray
+            let traceLock: NSLock
+            var callDelay: TimeInterval = 0.1
+
+            init(state: SharedState, trace: NSMutableArray, traceLock: NSLock) {
+                self.state = state
+                self.trace = trace
+                self.traceLock = traceLock
+            }
+            var status: SMAppService.Status { state.status }
+            func unregister() throws {
+                Thread.sleep(forTimeInterval: callDelay)
+                traceLock.withLock { trace.add("unregister") }
+            }
+            func register() throws {
+                Thread.sleep(forTimeInterval: callDelay)
+                state.markRegistered()  // flip shared status to .enabled
+                traceLock.withLock { trace.add("register") }
+            }
+        }
+
+        let controlA = SharedFakeControl(state: state, trace: trace, traceLock: traceLock)
+        let controlB = SharedFakeControl(state: state, trace: trace, traceLock: traceLock)
 
         let group = DispatchGroup()
-        let order = NSMutableArray()
-        let orderLock = NSLock()
+        var outcomes: [WorkerHealOutcome] = []
+        let outcomesLock = NSLock()
 
-        for (name, control) in [("A", controlA), ("B", controlB)] {
+        for control in [controlA, controlB] {
             group.enter()
             DispatchQueue.global().async {
-                _ = WorkerService.healWedgedJob(control: control, runWithTimeout: WorkerService.runBoundedOnUtilityQueue)
-                orderLock.withLock { order.add("\(name)-done") }
+                let outcome = WorkerService.healWedgedJob(
+                    control: control,
+                    resolveMailboxesDir: { _ in container },
+                    runWithTimeout: WorkerService.runBoundedOnUtilityQueue
+                )
+                outcomesLock.withLock { outcomes.append(outcome) }
                 group.leave()
             }
         }
         let finished = group.wait(timeout: .now() + 10)
         XCTAssertEqual(finished, .success, "both heals completed within budget")
 
-        // Each control saw exactly its own unregister+register pair.
-        XCTAssertEqual(controlA.callsSnapshot, ["unregister", "register"])
-        XCTAssertEqual(controlB.callsSnapshot, ["unregister", "register"])
-        XCTAssertEqual(order.count, 2, "both callers completed")
+        // Exactly two outcomes, both .resubmittedEnabled.
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertTrue(outcomes.allSatisfy { $0 == .resubmittedEnabled },
+                      "both callers return .resubmittedEnabled (winner completed, loser idempotent)")
+
+        // Total calls across both controls = exactly ONE unregister + ONE register.
+        // The loser sees .enabled under the flock and does NOT add to the trace.
+        let traceSnapshot = trace.compactMap { $0 as? String }
+        XCTAssertEqual(traceSnapshot, ["unregister", "register"],
+                       "M1: loser must NOT run its own unregister+register; total trace must be exactly one pair")
+
+        // S5: no interleaving — if more than 2 events appear, a second pair ran.
+        XCTAssertEqual(traceSnapshot.count, 2,
+                       "S5: mutual exclusion — exactly one re-submit pair across both callers")
     }
 
     // MARK: - App-Group hard-gate (refuse $TMPDIR)
@@ -240,40 +355,37 @@ final class WorkerSelfHealTests: XCTestCase {
                        "heal lock must NOT resolve under \\$TMPDIR")
     }
 
-    // MARK: - Login Items popup rate-limit (§5)
+    // MARK: - Login Items popup rate-limit (§5) — S4: injected per-test temp container
 
     func testPopupRateLimitAllowsFirstAndSuppressesWithinWindow() throws {
-        guard MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId) != nil else {
-            throw XCTSkip("App-Group container unavailable in this test host")
-        }
-        // Clear any prior marker so this test starts from a known state.
-        let markerURL = MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId)!
-            .appendingPathComponent(WorkerService.popupMarkerFileName)
-        try? FileManager.default.removeItem(at: markerURL)
+        // S4: drive against an injected temp container so this test is isolated
+        // from the real App-Group container and from other concurrent test runs.
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
 
         let base = Date(timeIntervalSince1970: 1_000_000)
         // First call within a fresh window ⇒ allowed.
-        XCTAssertTrue(WorkerService.shouldOpenLoginItemsNow(now: { base }),
-                      "first popup is allowed")
+        XCTAssertTrue(
+            WorkerService.shouldOpenLoginItemsNow(
+                resolveMailboxesDir: { _ in container }, now: { base }),
+            "first popup is allowed")
         // A second call 1 s later ⇒ within the rate-limit window ⇒ suppressed.
-        XCTAssertFalse(WorkerService.shouldOpenLoginItemsNow(now: { base.addingTimeInterval(1) }),
-                       "a popup within the rate-limit window is suppressed")
+        XCTAssertFalse(
+            WorkerService.shouldOpenLoginItemsNow(
+                resolveMailboxesDir: { _ in container }, now: { base.addingTimeInterval(1) }),
+            "a popup within the rate-limit window is suppressed")
         // A call well past the window ⇒ allowed again.
         XCTAssertTrue(
             WorkerService.shouldOpenLoginItemsNow(
+                resolveMailboxesDir: { _ in container },
                 now: { base.addingTimeInterval(WorkerService.popupRateLimitInterval + 1) }),
             "after the window elapses, a popup is allowed again")
-
-        try? FileManager.default.removeItem(at: markerURL)
     }
 
     func testPopupRateLimitConcurrentCohortOpensAtMostOnce() throws {
-        guard MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId) != nil else {
-            throw XCTSkip("App-Group container unavailable in this test host")
-        }
-        let markerURL = MailboxLocation.mailboxesDir(appGroupId: AppConstants.appGroupId)!
-            .appendingPathComponent(WorkerService.popupMarkerFileName)
-        try? FileManager.default.removeItem(at: markerURL)
+        // S4: per-test temp container.
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
 
         let base = Date(timeIntervalSince1970: 2_000_000)
         let allowedCount = NSMutableArray()  // append a marker per allow
@@ -282,7 +394,8 @@ final class WorkerSelfHealTests: XCTestCase {
         for _ in 0..<8 {
             group.enter()
             DispatchQueue.global().async {
-                if WorkerService.shouldOpenLoginItemsNow(now: { base }) {
+                if WorkerService.shouldOpenLoginItemsNow(
+                    resolveMailboxesDir: { _ in container }, now: { base }) {
                     lock.withLock { allowedCount.add(true) }
                 }
                 group.leave()
@@ -291,8 +404,6 @@ final class WorkerSelfHealTests: XCTestCase {
         XCTAssertEqual(group.wait(timeout: .now() + 10), .success)
         XCTAssertEqual(allowedCount.count, 1,
                        "a concurrent cohort at the same instant opens Login Items at most once")
-
-        try? FileManager.default.removeItem(at: markerURL)
     }
 
     // MARK: - flock helper hardening
@@ -346,27 +457,51 @@ final class WorkerSelfHealTests: XCTestCase {
             "the two failure modes get distinct, mode-appropriate texts")
     }
 
-    // MARK: - MCPShim budget / window constants (§2)
+    // MARK: - MCPShim budget / window constants (M2/M3)
 
     func testAcceptWindowConstantsArePhased() {
-        // The SHORT probe must be well under the GENEROUS recover window so the
-        // happy path stays fast while the wedge gets a generous re-launch window.
-        XCTAssertGreaterThan(MCPShim.acceptProbeAttempts, 0)
-        XCTAssertGreaterThan(MCPShim.acceptRecoverAttempts, MCPShim.acceptProbeAttempts,
-                             "the post-heal window is more generous than the probe")
+        // M3: acceptGenerousAttempts replaces the old short probe. It must be
+        // >= acceptRecoverAttempts (both are generous windows; generous primary
+        // is at least as large as the post-heal recover).
+        XCTAssertGreaterThan(MCPShim.acceptGenerousAttempts, 0)
+        XCTAssertGreaterThan(MCPShim.acceptRecoverAttempts, 0)
+        XCTAssertGreaterThanOrEqual(MCPShim.acceptGenerousAttempts, MCPShim.acceptRecoverAttempts,
+                                    "primary generous window must be at least as large as the post-heal recover window")
         XCTAssertEqual(MCPShim.acceptBackoffTickMicros, 100_000, "100 ms tick")
 
-        // Total worst-case wall-clock budget target ~25 s, comfortably under the
-        // 30 s connector-internal requestTimeout and the 60 s Claude Code MCP
-        // tool-call timeout (the wedge either recovers or emits a within-budget
-        // transient error the client retries).
-        let probeSecs = Double(MCPShim.acceptProbeAttempts) * Double(MCPShim.acceptBackoffTickMicros) / 1_000_000
+        // M2: True worst-case budget (corrected to include 2×smdCallTimeout):
+        //   generous window + 2×smdCallTimeout (unregister+register inside heal)
+        //   + workerWakeupTimeout (re-wake) + recover window.
+        // This must sit under the 60 s MCP tool-call timeout (MCP_TOOL_TIMEOUT).
+        // The connector's own requestTimeout (30 s) is NOT the binding constraint
+        // here — the shim aims to emit a within-budget transient error so the
+        // client's NEXT request succeeds (the two-request recovery contract).
+        let generousSecs = Double(MCPShim.acceptGenerousAttempts) * Double(MCPShim.acceptBackoffTickMicros) / 1_000_000
         let recoverSecs = Double(MCPShim.acceptRecoverAttempts) * Double(MCPShim.acceptBackoffTickMicros) / 1_000_000
         let wakeCeiling = MCPShim.workerWakeupTimeout
-        // probe + (two wake ceilings: pre-heal + re-wake) + recover window.
-        let worstCase = probeSecs + (2 * wakeCeiling) + recoverSecs
-        XCTAssertLessThanOrEqual(worstCase, 30.0,
-                                 "phased budget stays under the 30 s client floor")
+        let smdBound = WorkerService.smdCallTimeout * 2  // unregister + register
+        // generous window + 2×smdCallTimeout + re-wake + recover window.
+        let worstCase = generousSecs + smdBound + wakeCeiling + recoverSecs
+        XCTAssertLessThanOrEqual(worstCase, 60.0,
+                                 "phased budget stays under the 60 s MCP tool-call timeout (worst case ≈ \(worstCase) s)")
+    }
+
+    // MARK: - N4: wakeInvalidationLogLevel pure helper
+
+    func testWakeInvalidationLogLevelRepliedIsInfo() {
+        let (isError, _) = MCPShim.wakeInvalidationLogLevel(replied: true, deliberateInvalidate: false)
+        XCTAssertFalse(isError, "replied=true → normal teardown → info (not error)")
+    }
+
+    func testWakeInvalidationLogLevelDeliberateIsInfo() {
+        let (isError, _) = MCPShim.wakeInvalidationLogLevel(replied: false, deliberateInvalidate: true)
+        XCTAssertFalse(isError, "deliberateInvalidate=true → normal teardown → info (not error)")
+    }
+
+    func testWakeInvalidationLogLevelSpontaneousIsError() {
+        let (isError, msg) = MCPShim.wakeInvalidationLogLevel(replied: false, deliberateInvalidate: false)
+        XCTAssertTrue(isError, "neither replied nor deliberate → true unsolicited invalidation → error")
+        XCTAssertTrue(msg.contains("INVALIDATED"), "error message identifies the unsolicited invalidation")
     }
 
     // MARK: - WorkerHealOutcome equality

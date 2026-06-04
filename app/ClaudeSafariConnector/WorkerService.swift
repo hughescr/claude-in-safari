@@ -289,6 +289,17 @@ enum WorkerService {
         }
         defer { releaseFlock(lockFd) }
 
+        // M1: Loser idempotency check — re-read status under the flock. If the
+        // winner already completed unregister()+register() and the agent is back
+        // to .enabled, we must NOT run our own unregister()+register(): that
+        // would bootout the worker the winner just demand-launched. The loser
+        // simply returns .resubmittedEnabled and lets the shim re-wake.
+        let currentStatus = control.status
+        if currentStatus == .enabled {
+            log.info("heal: lock acquired; status already .enabled (winner completed re-submit); skipping")
+            return .resubmittedEnabled
+        }
+
         log.info("heal: lock acquired; re-submitting job (unregister → register)")
 
         // unregister() then register() — bound each smd round-trip.
@@ -320,6 +331,12 @@ enum WorkerService {
             // re-submitted regardless. Swallow and fall through to the status read.
             log.info("heal: register() returned \(String(describing: registerErr), privacy: .public) (benign; confirming status)")
         }
+
+        // S1: Short settle after register() so smd can arm the Mach port before
+        // the shim sends the XPC re-wake. Without this, a very fast re-wake can
+        // arrive before launchd has re-registered the MachServices entry and miss
+        // the demand-launch. 750 ms is well within the generous accept window.
+        usleep(750_000)  // 750 ms
 
         // Confirm via the live status (still under the flock so a loser can't
         // observe a torn-down mid-window). Success == .enabled.
@@ -357,9 +374,10 @@ enum WorkerService {
     /// de-dup — the worst case is the pre-existing un-coordinated behaviour).
     static func openLoginItemsRateLimited(
         appGroupId: String = AppConstants.appGroupId,
+        resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:),
         now: () -> Date = Date.init
     ) {
-        guard shouldOpenLoginItemsNow(appGroupId: appGroupId, now: now) else {
+        guard shouldOpenLoginItemsNow(appGroupId: appGroupId, resolveMailboxesDir: resolveMailboxesDir, now: now) else {
             log.info("loginitems-popup: suppressed (another shim opened it within the rate-limit window)")
             return
         }
@@ -370,12 +388,21 @@ enum WorkerService {
     /// out (returns the decision) so tests can exercise the rate-limit logic
     /// without actually opening System Settings. Returns true iff the caller
     /// should open the window now (and records the timestamp before returning).
+    ///
+    /// - Parameters:
+    ///   - appGroupId: App-Group id to resolve the container. Forwarded to
+    ///     `resolveMailboxesDir`.
+    ///   - resolveMailboxesDir: injectable container resolver so tests can
+    ///     drive the rate-limit logic against a per-test temp dir without
+    ///     touching the real App-Group container.
+    ///   - now: injectable clock for deterministic tests.
     @discardableResult
     static func shouldOpenLoginItemsNow(
         appGroupId: String = AppConstants.appGroupId,
+        resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:),
         now: () -> Date = Date.init
     ) -> Bool {
-        guard let mailboxesDir = MailboxLocation.mailboxesDir(appGroupId: appGroupId) else {
+        guard let mailboxesDir = resolveMailboxesDir(appGroupId) else {
             // No container → cannot coordinate; default to opening.
             return true
         }

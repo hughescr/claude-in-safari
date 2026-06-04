@@ -173,7 +173,11 @@ sandboxed-TCC permission model are documented in
   `SMAppService.agent(plistName:)` with
   `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`), which
   re-homes BOTH the Automation prompt AND the Post-Event grant to our
-  bundle (proven on-device, `spike/tcc-attribution`). The worker is
+  bundle (proven on-device, `spike/tcc-attribution` — a deleted throwaway
+  branch, recoverable via `git reflog`; proved attribution under
+  `RunAtLoad=true` but NOT demand-launch or register-on-`.enabled`
+  approval-persistence, which are covered by the post-sleep self-heal
+  probe — see `docs/TCC_RESPONSIBILITY.md` §6/§7). The worker is
   **MachServices demand-launched, NOT resident**: the plist sets
   `RunAtLoad=false` / `KeepAlive=false` and declares a `MachServices` entry
   (`group.com.rungie.claude-in-safari.worker.xpc` — the app-group prefix is

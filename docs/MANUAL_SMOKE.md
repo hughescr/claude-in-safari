@@ -618,9 +618,13 @@ PASS on (a)–(e) clears this gate for release.
 > Note: there is intentionally NO upgrade/re-registration step.
 > `WorkerService.ensureRegistered()` does NOT migrate an older plist — on
 > `.enabled` it simply succeeds. This is a single-installer, pre-App-Store
-> tool, and re-registering a Login Item would DROP its "Allow in Background"
-> approval, bouncing the agent back to `.requiresApproval` and breaking
-> demand-launch.
+> tool; no plist migration is needed.
+>
+> Note: `unregister()`+`register()` on an approved agent is
+> **approval-preserving** (verified on-device, macOS 26) — the agent
+> returns straight to `.enabled` with no new user prompt. That is the
+> mechanism the post-sleep self-heal (`WorkerService.healWedgedJob`) uses
+> to re-arm the absent launchd job. See `docs/TCC_RESPONSIBILITY.md` §6/§7.
 
 ---
 
