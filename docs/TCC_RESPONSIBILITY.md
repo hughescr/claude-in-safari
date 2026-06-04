@@ -613,9 +613,19 @@ the wrong move.
   onboarding surface in `UI/{AppState,PermissionsView,StatusView}.swift`
   (SMAppService `.status` read off the main thread, §41 UI-hang fix).
 
-- **Attribution spike:** **PASSED** (`spike/tcc-attribution`). SMAppService
-  + `AssociatedBundleIdentifiers` re-homes **both** Automation **and**
-  Post-Event to our bundle for the sandboxed worker (`ppid==1`).
+- **Attribution spike:** **PASSED** (on the throwaway branch once named
+  `spike/tcc-attribution`). SMAppService + `AssociatedBundleIdentifiers`
+  re-homes **both** Automation **and** Post-Event to our bundle for the
+  sandboxed worker (`ppid==1`).
+
+  > **Note on the spike branch:** `spike/tcc-attribution` was a **deleted
+  > throwaway** branch (recoverable via `git reflog` if needed); it no longer
+  > exists in `git branch -a`. It proved attribution under `RunAtLoad=true`, but
+  > did **NOT** cover (a) the MachServices **demand-launch** path or (b)
+  > `register()`-on-`.enabled` **approval persistence**. Both gaps are now closed
+  > by the post-sleep self-heal work (§7) and its on-device probe (macOS 26,
+  > 2026-06-04). Wherever this doc cites `spike/tcc-attribution` as proof, read it
+  > as "the original attribution spike," not a live branch.
 
 - **Empirical symbol scan:** `app/scripts/verify-no-private-symbols.sh`
   (`nm -u` / `strings` / `otool -L` on the final Release `.app` binary
@@ -635,9 +645,101 @@ the wrong move.
   (it invalidates the demand-launch model).
 
   There is intentionally NO upgrade/plist-migration step.
-  `WorkerService.ensureRegistered()` treats `.enabled` as a no-op rather than
-  force-unregistering+re-registering: this is a single-installer, pre-App-Store
-  tool with no fleet of old resident-plist installs to migrate, and
-  re-registering a Login Item DROPS its "Allow in Background" approval —
-  bouncing the agent back to `.requiresApproval` on every shim startup, which
-  blocks demand-launch and hangs the shim at "Preparing session".
+  `WorkerService.ensureRegistered()` treats `.enabled` as a **steady-state
+  no-op** rather than speculatively re-registering on every shim startup: this
+  is a single-installer, pre-App-Store tool with no fleet of old resident-plist
+  installs to migrate, and an unconditional `register()` on an already-`.enabled`
+  job does NOT re-submit the launchd job (it just succeeds / no-ops), so it would
+  be pure churn on the happy path.
+
+  > **Corrected (2026-06-04):** an earlier version of this note (and the matching
+  > comment in `WorkerService.swift`) claimed that "re-registering a Login Item
+  > DROPS its Allow-in-Background approval, bouncing the agent back to
+  > `.requiresApproval`." **That claim is FALSE.** Verified on-device (macOS 26,
+  > isolated probe): `unregister()` followed by `register()` on an approved agent
+  > returns straight to `.enabled` with **no new approval prompt** — approval is
+  > **preserved**. That approval-preserving `unregister()`+`register()` is the
+  > self-heal for the post-sleep enabled-but-unloaded wedge described in §7
+  > below; it is run **only** from the shim on a confirmed wedge, never on the
+  > steady-state `.enabled` path.
+
+---
+
+## 7. The post-sleep "enabled-but-unloaded" wedge and its self-heal
+
+**Symptom (confirmed bug).** After a laptop sleep / standby cycle with a live
+MCP session, the SMAppService worker's launchd job is **unloaded** — its
+registered Mach port (`group.com.rungie.claude-in-safari.worker.xpc`)
+disappears — while Background-Task-Management still reports
+`SMAppService.status == .enabled`. On the next request the shim's XPC `wake`
+fails `bootstrap_look_up` ("error 3: No such process"), so launchd never
+demand-launches the worker, `worker.accept.sock` never binds, the shim burns
+its accept backoff, and the MCP client (which has already timed out) sees the
+late error write EPIPE (errno 32). Because `WorkerService.ensureRegistered()`
+reads `.enabled` and no-ops, it **never re-submits the absent job** — so a
+transient unload becomes a multi-hour outage that previously cleared only when
+the user manually toggled Login Items "Allow in Background" (which makes `smd`
+re-submit the job).
+
+**Root cause.** `.status` **lies** `.enabled` while the launchd job is gone, so
+status alone cannot detect the wedge, and the steady-state `.enabled` no-op is
+right for the happy path but never recovers the unloaded case.
+
+**The self-heal (`WorkerService.healWedgedJob`).** When the shim detects the
+wedge it performs the programmatic equivalent of the manual Login-Items toggle:
+`unregister()` then `register()`, forcing `smd` to re-submit the absent job and
+re-arm the Mach port. Verified safe + effective on-device (macOS 26,
+2026-06-04, isolated probe):
+
+- `register()` on an already-`.enabled` agent is **idempotent** (it succeeds; it
+  does **not** throw `kSMErrorAlreadyRegistered`).
+- `unregister()`+`register()` on an approved agent returns straight to
+  `.enabled` with **no user prompt** — **approval is preserved**.
+- After a `launchctl bootout` (status still `.enabled`, port gone), the
+  `unregister()`+`register()` **re-arms** the Mach port and a subsequent XPC
+  wake demand-launches the worker (`ppid==1`).
+
+**Detection (`MCPShim.ensureRelayConnected`).** The wedge predicate is a SHORT
+accept-probe miss (`worker.accept.sock` never bound within ~3 s) **AND**
+`SMAppService.status == .enabled` (the lying-status precondition). It does **not**
+trigger on a single failed wake, the invalidation handler firing, the XPC 4099
+proxy error, or `.status` alone. The wakeup's `gotReply` bit is a **diagnostic
+only** (tunes log/error text: no reply ⇒ "port gone"; reply-then-accept-miss ⇒
+"acked then died") — it is **not** an AND-condition for healing, so the
+ack-then-die variant is healed too.
+
+**Timing (PROBE → RECOVER → RETRY).** The single long accept backoff was
+replaced with phases under a ~25 s total budget: (a) a ~2 s wake probe (5 s
+ceiling), (b) a ~3 s SHORT accept probe (a healthy cold launch binds here so the
+happy path is unchanged), (c) on a probe miss + stale `.enabled`, the bounded
+`healWedgedJob` re-submit, (d) a re-wake + a ~12 s GENEROUS accept window to
+absorb the post-resubmit demand-launch. ~25 s sits below the connector's own
+internal 30 s `requestTimeout` (see `docs/PROTOCOL.md`) and Claude Code's 60 s
+MCP tool-call timeout (`MCP_TOOL_TIMEOUT`), so a wedge either recovers within
+budget OR emits a within-budget transient error the client's next request
+retries (the **two-request recovery contract**).
+
+**Concurrency & safety.**
+
+- The heal holds a **blocking** `LOCK_EX` flock at `worker.heal.lock` in the
+  App-Group container across the entire `unregister()`→`register()`→status-
+  confirm, so concurrent shims serialize behind a single re-submit; a loser
+  blocks rather than running its own heal. The lock path **hard-gates** on the
+  App-Group container (nil ⇒ refuse, never a `$TMPDIR` fallback — mirrors the
+  worker's gate).
+- One heal attempt per wedge detection per shim process.
+- The heal path **never** opens System Settings, even on a post-heal
+  `.requiresApproval` — the actionable "Approve in Login Items" text is surfaced
+  by the shim's client-facing JSON-RPC error instead, and any shim-path
+  `openSystemSettingsLoginItems()` is flock+timestamp rate-limited so a cohort
+  of shims opens at most one window.
+- The shim does **no** TCC-protected work in the heal — it is pure SMAppService
+  bookkeeping + an XPC wakeup. No private symbol is introduced; the MachService
+  name, plist, `AssociatedBundleIdentifiers`, and entitlements are unchanged
+  (the heal re-submits the *same* on-disk plist).
+
+**Merge gate.** The on-device sleep-wedge repro (inject an unload via
+`launchctl bootout`, and at least once via a real clamshell sleep with a live
+session; confirm the shim auto-recovers without a manual toggle and no second
+"Allow in Background" prompt appears) is the human merge gate and is not part of
+CI.

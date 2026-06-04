@@ -185,12 +185,17 @@ final class AppState: ObservableObject {
     /// never the sole registrant.
     ///
     /// Off the main thread (mirrors `refreshBackgroundHelper`):
-    /// `WorkerService.ensureRegistered()` is a synchronous launchd round-trip —
-    /// and on the `.enabled` upgrade branch it is TWO (unregister + register, the
-    /// B2 re-home logic), which can briefly beachball the UI when the user clicks
-    /// the button. `AppState` is `@MainActor`, so a bare `Task {}` would inherit
-    /// the main actor; we must use `Task.detached` to escape it, run the register
-    /// on a utility queue, then hop back to `@MainActor` to publish the status.
+    /// `WorkerService.ensureRegistered()` is a synchronous launchd round-trip
+    /// (`smd`), which can briefly beachball the UI when the user clicks the
+    /// button. `AppState` is `@MainActor`, so a bare `Task {}` would inherit the
+    /// main actor; we must use `Task.detached` to escape it, run the register on
+    /// a utility queue, then hop back to `@MainActor` to publish the status.
+    ///
+    /// NOTE: the `.enabled` branch of `ensureRegistered()` is a pure no-op (it
+    /// does NOT unregister+register — the earlier "B2 re-home" comment here was
+    /// wrong). The approval-preserving `unregister()`+`register()` re-submit
+    /// lives in `WorkerService.healWedgedJob`, driven only from the shim when the
+    /// post-sleep enabled-but-unloaded wedge is detected, not from this UI path.
     func registerBackgroundHelper() {
         Task.detached(priority: .utility) {
             let status = WorkerService.ensureRegistered()

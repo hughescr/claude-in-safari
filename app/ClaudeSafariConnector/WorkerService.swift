@@ -9,13 +9,69 @@ import os.log
 // our bundle (com.rungie.claude-in-safari) when Claude controls Safari from a
 // terminal-spawned shim (docs/TCC_RESPONSIBILITY.md §4, plan §3 + §10).
 //
-// The proven spike (branch spike/tcc-attribution, SpikeAttribution.swift)
-// established that an SMAppService-registered launchd *agent* whose LaunchAgent
-// plist sets AssociatedBundleIdentifiers=com.rungie.claude-in-safari, launched
-// as a direct launchd child (ppid==1), causes tccd to attribute the protected
-// actions to our bundle rather than the launching terminal/node host. This enum
-// is the production analogue of the spike's `runSpikeRegistration()` switch.
+// The original attribution spike (a deleted throwaway branch once named
+// `spike/tcc-attribution`, recoverable via `git reflog`) established that an
+// SMAppService-registered launchd *agent* whose LaunchAgent plist sets
+// AssociatedBundleIdentifiers=com.rungie.claude-in-safari, launched as a direct
+// launchd child (ppid==1), causes tccd to attribute the protected actions to our
+// bundle rather than the launching terminal/node host. That spike proved
+// attribution under `RunAtLoad=true`; it did NOT cover demand-launch or the
+// register-on-`.enabled` approval-persistence behaviour that the post-sleep
+// self-heal (`healWedgedJob`, §3 below) depends on — those are now covered by the
+// on-device probe described in `docs/TCC_RESPONSIBILITY.md` (the sleep-wedge
+// section). This enum is the production analogue of the spike's
+// `runSpikeRegistration()` switch.
 //
+
+// MARK: - SMAppService control seam (injectable for tests)
+
+/// The slice of `SMAppService` that `WorkerService.healWedgedJob` mutates. A
+/// protocol so unit tests can drive the heal sequence (unregister → register →
+/// re-read status) without touching real launchd / `smd` — `SMAppService`'s
+/// methods talk to the system Background-Task-Management daemon, which never
+/// answers for the unregistered, ad-hoc-signed `${TMPDIR}` test bundle.
+///
+/// The production conformance is a thin wrapper over a live `SMAppService`
+/// handle (`LiveSMAppServiceControl`); the heal logic itself is seam-agnostic.
+protocol SMAppServiceControlling {
+    /// The live BTM status (lies `.enabled` while the launchd job is unloaded —
+    /// that lying status is precisely the post-sleep wedge this seam heals).
+    var status: SMAppService.Status { get }
+
+    /// Force `smd` to drop the registration. Approval-preserving on macOS 26:
+    /// a subsequent `register()` returns straight to `.enabled` with no prompt.
+    func unregister() throws
+
+    /// Re-submit the (same on-disk) plist to `smd`. Idempotent on an already
+    /// `.enabled` agent on macOS 26 (succeeds; does NOT throw
+    /// `kSMErrorAlreadyRegistered`).
+    func register() throws
+}
+
+/// Production `SMAppServiceControlling`: wraps a live `SMAppService` handle.
+struct LiveSMAppServiceControl: SMAppServiceControlling {
+    let service: SMAppService
+    var status: SMAppService.Status { service.status }
+    func unregister() throws { try service.unregister() }
+    func register() throws { try service.register() }
+}
+
+/// Outcome of a `healWedgedJob` attempt, used by the shim to pick the
+/// client-facing error text (§6) and decide whether to re-wake.
+enum WorkerHealOutcome: Equatable {
+    /// `unregister()`+`register()` ran and the post-heal status is `.enabled`:
+    /// the launchd job was re-submitted. The shim should re-wake + retry.
+    case resubmittedEnabled
+    /// The job was re-submitted but the post-heal status is NOT `.enabled`
+    /// (`.requiresApproval` / `.notFound` / `.notRegistered`): the user must
+    /// approve in Login Items. The shim surfaces the actionable error text.
+    case resubmittedNeedsApproval(SMAppService.Status)
+    /// The heal could not run to completion (App-Group container unavailable,
+    /// flock failure, or an `smd` call timed out). Transient — the shim
+    /// surfaces the "re-submitting; retry" text.
+    case failed
+}
+
 // ## The three-place naming invariant
 //
 // `Label == plist filename == plistName`. All three are encoded below
@@ -95,20 +151,34 @@ enum WorkerService {
             // Already registered, approved ("Allow in Background" granted), and
             // armed for MachServices demand-launch. Nothing to do — return as-is.
             //
-            // We intentionally do NOT migrate/re-register an older plist here.
-            // This is a single-installer, pre-App-Store tool (Craig is the only
-            // person who has ever installed it), so there is no fleet of old
-            // resident-KeepAlive registrations to upgrade. Critically,
-            // re-registering a Login Item DROPS its "Allow in Background"
-            // approval, bouncing the agent back to `.requiresApproval` on every
-            // shim startup — launchd then refuses to demand-launch the worker and
-            // the shim hangs forever at "Preparing session". So `.enabled` must
-            // simply succeed.
+            // We intentionally do NOT speculatively re-register on every shim
+            // startup. This is a single-installer, pre-App-Store tool (Craig is
+            // the only person who has ever installed it), so there is no fleet of
+            // old resident-KeepAlive registrations to upgrade, and an
+            // unconditional `register()` on an already-`.enabled` job does NOT
+            // re-submit the launchd job (it just succeeds / no-ops) — so it would
+            // be pure churn on the happy path.
+            //
+            // NOTE (corrected — see `docs/TCC_RESPONSIBILITY.md` sleep-wedge
+            // section): the earlier claim here that "re-registering a Login Item
+            // DROPS its Allow-in-Background approval" is FALSE. Verified on-device
+            // (macOS 26): `unregister()`+`register()` on an approved agent returns
+            // straight to `.enabled` with NO new prompt — approval is PRESERVED.
+            // That approval-preserving `unregister()`+`register()` is exactly the
+            // self-heal `healWedgedJob` performs when the post-sleep
+            // enabled-but-unloaded wedge is detected (the launchd job vanished
+            // across standby while BTM still reports `.enabled`). The heal is NOT
+            // run here — it is driven from the shim only when a wedge is actually
+            // detected (accept-rendezvous miss + `.status == .enabled`), so the
+            // steady-state `.enabled` path stays a pure no-op.
             log.info("ensureRegistered: already enabled; no action")
             return .enabled
         case .requiresApproval:
             // The user has registered but not yet toggled "Allow in Background".
-            SMAppService.openSystemSettingsLoginItems()
+            // Rate-limited so a cohort of concurrent shims (each running this at
+            // startup, App.swift:runShim) opens at most ONE Login Items window
+            // within a short window (§5).
+            openLoginItemsRateLimited()
             return .requiresApproval
         case .notRegistered, .notFound:
             do {
@@ -119,15 +189,276 @@ enum WorkerService {
             }
             // After a successful register, status often transitions to
             // .requiresApproval (first-ever registration on this machine).
-            // Surface the Login Items pane so the user can approve.
+            // Surface the Login Items pane so the user can approve (rate-limited).
             if svc.status == .requiresApproval {
-                SMAppService.openSystemSettingsLoginItems()
+                openLoginItemsRateLimited()
             }
             return svc.status
         @unknown default:
             log.error("ensureRegistered: unknown SMAppService.Status raw=\(svc.status.rawValue, privacy: .public)")
             return svc.status
         }
+    }
+
+    // MARK: - Self-heal for the post-sleep "enabled-but-unloaded" wedge (§3)
+
+    /// File name of the cross-process heal mutex inside the App-Group container.
+    /// NOT a `*.sock`, so the startup socket reapers (App.reaperSweep) never
+    /// touch it. Held `LOCK_EX` across the ENTIRE unregister→register→confirm
+    /// sequence so concurrent shims that detect the same wedge serialize behind
+    /// one re-submit.
+    static let healLockFileName = "worker.heal.lock"
+
+    /// Per-`smd`-call timeout: bound each `unregister()` / `register()` round
+    /// trip so a wedged Background-Task-Management daemon cannot stall the heal
+    /// past the shim's relay-connect budget (§2/§4). On overrun the heal returns
+    /// `.failed` (transient) and the shim emits the within-budget "re-submitting;
+    /// retry" error rather than running long and EPIPE-ing the client (§6).
+    static let smdCallTimeout: TimeInterval = 6.0
+
+    /// Heal the post-sleep wedge: the launchd job was unloaded across standby
+    /// (its Mach port is gone) while BTM still reports `.status == .enabled`, so
+    /// `ensureRegistered()`'s `.enabled` no-op never re-submits it and the wedge
+    /// persists for hours until the user manually toggles Login Items. This is
+    /// the programmatic equivalent of that manual toggle: `unregister()` then
+    /// `register()` forces `smd` to re-submit the absent job, re-arming the Mach
+    /// port so the shim's next XPC wake demand-launches the worker.
+    ///
+    /// Caller contract: invoke ONLY when the shim has CONFIRMED the wedge — the
+    /// accept-rendezvous never bound AND `.status == .enabled` (MCPShim's wedge
+    /// predicate, §1). One attempt per wedge detection per shim process.
+    ///
+    /// Concurrency: acquires a `LOCK_EX` flock at `worker.heal.lock` in the
+    /// App-Group container and holds it across `unregister()` → `register()` →
+    /// status-confirm. A loser BLOCKS on the flock (it does NOT skip), so by the
+    /// time it acquires the lock the winner has already re-submitted and
+    /// confirmed; the loser then simply releases and lets the shim re-wake.
+    ///
+    /// Approval-preserving (verified on-device, macOS 26): `unregister()` then
+    /// `register()` on an approved agent returns to `.enabled` with no new
+    /// prompt. This path MUST NOT open System Settings — even on a post-heal
+    /// `.requiresApproval`, the actionable text is surfaced by the shim's
+    /// client-facing error (§6), never a spontaneous window during a tool call.
+    ///
+    /// - Parameters:
+    ///   - control: injectable SMAppService seam (defaults to the live agent);
+    ///     tests pass a fake to drive the sequence without touching launchd.
+    ///   - appGroupId: App-Group id whose container hosts the heal lock.
+    ///   - resolveMailboxesDir: injectable container resolver (defaults to the
+    ///     real `MailboxLocation.mailboxesDir`). Tests pass `{ _ in nil }` to
+    ///     drive the hard-gate deterministically — on a unit-test host
+    ///     `containerURL(forSecurityApplicationGroupIdentifier:)` constructs a
+    ///     path even for unentitled group ids, so a fabricated id does NOT yield
+    ///     nil; the seam lets the test exercise the refuse-path directly.
+    ///   - now / runWithTimeout: injectable for deterministic tests.
+    /// - Returns: the heal outcome the shim maps to its re-wake / error-text
+    ///   decision.
+    @discardableResult
+    static func healWedgedJob(
+        control: SMAppServiceControlling = LiveSMAppServiceControl(service: service()),
+        appGroupId: String = AppConstants.appGroupId,
+        resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:),
+        runWithTimeout: (TimeInterval, @escaping () -> Void) -> Bool = WorkerService.runBoundedOnUtilityQueue
+    ) -> WorkerHealOutcome {
+        // HARD-GATE on the App-Group container (mirrors App.swift:441-447): the
+        // heal lock MUST live beside the worker sockets in the shared container.
+        // A socket/lock bridging the non-sandboxed shim to the sandboxed worker
+        // is only sandbox-permitted there — NEVER a $TMPDIR fallback.
+        guard let mailboxesDir = resolveMailboxesDir(appGroupId) else {
+            log.error("heal: App Group container unavailable; refusing $TMPDIR fallback; cannot heal")
+            return .failed
+        }
+        // The mailboxes dir may not exist yet on a cold shim (the worker creates
+        // it). Create it so the lockfile open below succeeds; failure to create
+        // is a hard container/identity fault → cannot heal.
+        do {
+            try FileManager.default.createDirectory(
+                at: mailboxesDir, withIntermediateDirectories: true, attributes: nil
+            )
+        } catch {
+            log.error("heal: cannot create mailboxes dir: \(String(describing: error), privacy: .public)")
+            return .failed
+        }
+        let lockURL = mailboxesDir.appendingPathComponent(healLockFileName)
+
+        // Acquire the heal flock (LOCK_EX, BLOCKING — losers wait for the winner
+        // to finish, they do NOT run their own heal).
+        guard let lockFd = acquireBlockingFlock(at: lockURL.path) else {
+            log.error("heal: could not acquire heal lock at \(lockURL.path, privacy: .public); treating as transient")
+            return .failed
+        }
+        defer { releaseFlock(lockFd) }
+
+        log.info("heal: lock acquired; re-submitting job (unregister → register)")
+
+        // unregister() then register() — bound each smd round-trip.
+        var unregisterErr: Error?
+        let unregistered = runWithTimeout(smdCallTimeout) {
+            do { try control.unregister() }
+            catch { unregisterErr = error }
+        }
+        if !unregistered {
+            log.error("heal: unregister() timed out after \(smdCallTimeout, privacy: .public)s; transient")
+            return .failed
+        }
+        if let unregisterErr {
+            // Benign: e.g. the job was already gone. Log and proceed to register.
+            log.info("heal: unregister() returned \(String(describing: unregisterErr), privacy: .public) (benign; proceeding to register)")
+        }
+
+        var registerErr: Error?
+        let registered = runWithTimeout(smdCallTimeout) {
+            do { try control.register() }
+            catch { registerErr = error }
+        }
+        if !registered {
+            log.error("heal: register() timed out after \(smdCallTimeout, privacy: .public)s; transient")
+            return .failed
+        }
+        if let registerErr {
+            // kSMErrorAlreadyRegistered (and similar) are benign — the job is
+            // re-submitted regardless. Swallow and fall through to the status read.
+            log.info("heal: register() returned \(String(describing: registerErr), privacy: .public) (benign; confirming status)")
+        }
+
+        // Confirm via the live status (still under the flock so a loser can't
+        // observe a torn-down mid-window). Success == .enabled.
+        let post = control.status
+        log.info("heal: re-submit complete; post-status=\(describe(post), privacy: .public)")
+        switch post {
+        case .enabled:
+            return .resubmittedEnabled
+        case .requiresApproval, .notFound, .notRegistered:
+            // Re-submitted but not enabled — the user must approve. The shim
+            // surfaces the actionable text; the heal path NEVER opens Settings.
+            return .resubmittedNeedsApproval(post)
+        @unknown default:
+            return .resubmittedNeedsApproval(post)
+        }
+    }
+
+    // MARK: - Login Items popup rate-limit (§5)
+
+    /// File name of the timestamp marker that rate-limits Login Items popups
+    /// across concurrent shims. Lives in the App-Group container beside the
+    /// heal lock; NOT a `*.sock` so the reapers ignore it.
+    static let popupMarkerFileName = "worker.loginitems-popup.marker"
+
+    /// Minimum interval between Login Items windows opened by ANY shim path. A
+    /// cohort of shims started together (the field case: several MCP sessions
+    /// spawning at once) thus opens at most one window per interval instead of
+    /// N windows.
+    static let popupRateLimitInterval: TimeInterval = 10.0
+
+    /// Open System Settings → Login Items, but only if no other shim opened it
+    /// within `popupRateLimitInterval`. Coordination is a flock-guarded
+    /// timestamp marker in the App-Group container. Best-effort: if the marker
+    /// can't be resolved/locked we fall back to opening (correctness over
+    /// de-dup — the worst case is the pre-existing un-coordinated behaviour).
+    static func openLoginItemsRateLimited(
+        appGroupId: String = AppConstants.appGroupId,
+        now: () -> Date = Date.init
+    ) {
+        guard shouldOpenLoginItemsNow(appGroupId: appGroupId, now: now) else {
+            log.info("loginitems-popup: suppressed (another shim opened it within the rate-limit window)")
+            return
+        }
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    /// The flock-guarded read-modify-write of the popup timestamp marker. Split
+    /// out (returns the decision) so tests can exercise the rate-limit logic
+    /// without actually opening System Settings. Returns true iff the caller
+    /// should open the window now (and records the timestamp before returning).
+    @discardableResult
+    static func shouldOpenLoginItemsNow(
+        appGroupId: String = AppConstants.appGroupId,
+        now: () -> Date = Date.init
+    ) -> Bool {
+        guard let mailboxesDir = MailboxLocation.mailboxesDir(appGroupId: appGroupId) else {
+            // No container → cannot coordinate; default to opening.
+            return true
+        }
+        try? FileManager.default.createDirectory(
+            at: mailboxesDir, withIntermediateDirectories: true, attributes: nil
+        )
+        let markerURL = mailboxesDir.appendingPathComponent(popupMarkerFileName)
+        // Serialize the read-modify-write with a short blocking flock on the
+        // marker itself (the marker IS the lock file — it holds the timestamp).
+        guard let fd = acquireBlockingFlock(at: markerURL.path) else {
+            return true
+        }
+        defer { releaseFlock(fd) }
+
+        let nowDate = now()
+        // Read the last-open timestamp (epoch seconds as text).
+        if let data = try? Data(contentsOf: markerURL),
+           let text = String(data: data, encoding: .utf8),
+           let last = TimeInterval(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            let elapsed = nowDate.timeIntervalSince1970 - last
+            if elapsed >= 0, elapsed < popupRateLimitInterval {
+                return false  // within the window — suppress.
+            }
+        }
+        // Record this open and allow it.
+        let stamp = String(nowDate.timeIntervalSince1970)
+        try? Data(stamp.utf8).write(to: markerURL)
+        return true
+    }
+
+    // MARK: - flock helpers (shared by heal lock + popup marker)
+
+    /// `flock(2)` resolved via dlsym so its name can't collide with the
+    /// `struct flock` C type (mirrors IPCMailbox.flockSyscall). Resolved once.
+    private static let flockSyscall: @convention(c) (Int32, Int32) -> Int32 = {
+        let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
+        return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
+    }()
+
+    /// Open `path` (O_CREAT|O_NOFOLLOW|O_CLOEXEC, mirroring IPCMailbox lockfile
+    /// hardening) and take a BLOCKING `LOCK_EX` flock. Returns the held fd (the
+    /// caller MUST `releaseFlock` it) or nil on failure. Blocking is deliberate
+    /// (§3): a loser waits for the winner rather than running its own heal.
+    static func acquireBlockingFlock(at path: String) -> Int32? {
+        // lstat type-guard: a symlink at the lock path is an attack tell —
+        // refuse rather than follow (mirrors IPCMailbox / App.reaperSweep).
+        var st = stat()
+        if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            log.error("flock: symlink at lock path \(path, privacy: .public); refusing (attack tell)")
+            return nil
+        }
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            log.error("flock: open failed errno=\(errno, privacy: .public) at \(path, privacy: .public)")
+            return nil
+        }
+        if flockSyscall(fd, LOCK_EX) != 0 {
+            let e = errno
+            log.error("flock: LOCK_EX failed errno=\(e, privacy: .public) at \(path, privacy: .public)")
+            Darwin.close(fd)
+            return nil
+        }
+        return fd
+    }
+
+    /// Release a flock acquired by `acquireBlockingFlock` and close the fd.
+    static func releaseFlock(_ fd: Int32) {
+        _ = flockSyscall(fd, LOCK_UN)
+        Darwin.close(fd)
+    }
+
+    /// Run `body` on a utility queue and wait up to `timeout` for it to finish.
+    /// Returns true if it completed within the bound, false on overrun. Used to
+    /// bound each `smd` round-trip in `healWedgedJob`. The runaway closure is
+    /// abandoned (not cancelled — `smd` calls aren't cancellable) on overrun;
+    /// the heal returns `.failed` and the shim retries on the next request.
+    static func runBoundedOnUtilityQueue(_ timeout: TimeInterval, _ body: @escaping () -> Void) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            body()
+            done.signal()
+        }
+        return done.wait(timeout: .now() + timeout) == .success
     }
 
     /// Human-readable name for an `SMAppService.Status`, used in logs and the

@@ -703,12 +703,16 @@ its Apple Events / `CGEvent` work directly, so TCC walked the parent chain
 to the terminal and filed the grant there. Now that work lives only in the
 worker, which is a **direct launchd child** registered via
 `SMAppService.agent(plistName:)` whose plist sets
-`AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. The on-device
-spike (`spike/tcc-attribution`) confirmed this re-homes **both** the
-Automation prompt **and** the Post-Event (Accessibility) grant to our
-bundle for the sandboxed worker, with `ppid==1`. The shim's
-terminal-attributed responsibility is harmless because the shim does zero
-protected work.
+`AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. The original
+on-device attribution spike (a **deleted throwaway** branch once named
+`spike/tcc-attribution`, recoverable via `git reflog`; no longer in
+`git branch -a`) confirmed this re-homes **both** the Automation prompt
+**and** the Post-Event (Accessibility) grant to our bundle for the sandboxed
+worker, with `ppid==1`. That spike proved attribution under `RunAtLoad=true`;
+it did NOT cover demand-launch or `register()`-on-`.enabled` approval
+persistence — those are covered by the post-sleep self-heal work (see
+`docs/TCC_RESPONSIBILITY.md` §7). The shim's terminal-attributed responsibility
+is harmless because the shim does zero protected work.
 
 **Worker lifecycle: MachServices demand-launch + idle-exit (NOT resident).**
 The plist sets `RunAtLoad=false` / `KeepAlive=false` and declares a
