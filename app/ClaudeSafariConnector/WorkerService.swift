@@ -229,10 +229,19 @@ enum WorkerService {
     /// predicate, §1). One attempt per wedge detection per shim process.
     ///
     /// Concurrency: acquires a `LOCK_EX` flock at `worker.heal.lock` in the
-    /// App-Group container and holds it across `unregister()` → `register()` →
-    /// status-confirm. A loser BLOCKS on the flock (it does NOT skip), so by the
-    /// time it acquires the lock the winner has already re-submitted and
-    /// confirmed; the loser then simply releases and lets the shim re-wake.
+    /// App-Group container and holds it across `probeWake()` → `unregister()` →
+    /// `register()`. A loser BLOCKS on the flock until the winner completes, then
+    /// uses `probeWake()` to test whether the winner already re-armed the port:
+    ///   - `.invalidated` (port still absent) → the winner's heal failed, or this
+    ///     IS the first single-shim caller → run our own unregister()+register().
+    ///   - `.replied` or `.timedOut` (port now reachable) → winner re-armed it;
+    ///     skip our own heal to avoid a bootout, return `.resubmittedEnabled`.
+    ///
+    /// IMPORTANT: `SMAppService.status == .enabled` is NEVER used as a proxy for
+    /// "the launchd job is loaded / the Mach port is armed" inside this function.
+    /// `.enabled` is the WEDGE STATE — it lies `.enabled` regardless of whether
+    /// the job is actually loaded. The only authoritative "is the port now armed?"
+    /// signal is a live Mach-port probe via `probeWake()`.
     ///
     /// Approval-preserving (verified on-device, macOS 26): `unregister()` then
     /// `register()` on an approved agent returns to `.enabled` with no new
@@ -243,6 +252,11 @@ enum WorkerService {
     /// - Parameters:
     ///   - control: injectable SMAppService seam (defaults to the live agent);
     ///     tests pass a fake to drive the sequence without touching launchd.
+    ///   - probeWake: injectable Mach-port liveness probe — calls
+    ///     `MCPShim.sendWorkerWakeup()` in production; tests inject a closure
+    ///     that returns a scripted `WakeOutcome`. Used ONLY for the loser-skip
+    ///     decision under the flock (NEVER to gate whether the wedge exists —
+    ///     the caller already confirmed that before invoking this function).
     ///   - appGroupId: App-Group id whose container hosts the heal lock.
     ///   - resolveMailboxesDir: injectable container resolver (defaults to the
     ///     real `MailboxLocation.mailboxesDir`). Tests pass `{ _ in nil }` to
@@ -250,12 +264,13 @@ enum WorkerService {
     ///     `containerURL(forSecurityApplicationGroupIdentifier:)` constructs a
     ///     path even for unentitled group ids, so a fabricated id does NOT yield
     ///     nil; the seam lets the test exercise the refuse-path directly.
-    ///   - now / runWithTimeout: injectable for deterministic tests.
+    ///   - runWithTimeout: injectable for deterministic tests.
     /// - Returns: the heal outcome the shim maps to its re-wake / error-text
     ///   decision.
     @discardableResult
     static func healWedgedJob(
         control: SMAppServiceControlling = LiveSMAppServiceControl(service: service()),
+        probeWake: () -> MCPShim.WakeOutcome = { MCPShim.probeWakeForHeal() },
         appGroupId: String = AppConstants.appGroupId,
         resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:),
         runWithTimeout: (TimeInterval, @escaping () -> Void) -> Bool = WorkerService.runBoundedOnUtilityQueue
@@ -289,18 +304,27 @@ enum WorkerService {
         }
         defer { releaseFlock(lockFd) }
 
-        // M1: Loser idempotency check — re-read status under the flock. If the
-        // winner already completed unregister()+register() and the agent is back
-        // to .enabled, we must NOT run our own unregister()+register(): that
-        // would bootout the worker the winner just demand-launched. The loser
-        // simply returns .resubmittedEnabled and lets the shim re-wake.
-        let currentStatus = control.status
-        if currentStatus == .enabled {
-            log.info("heal: lock acquired; status already .enabled (winner completed re-submit); skipping")
+        // Loser idempotency check — probe the ACTUAL Mach-port reachability.
+        //
+        // SMAppService.status CANNOT distinguish "winner already healed" from
+        // "still wedged": both read .enabled (that is the entire bug premise).
+        // Instead we probe the Mach port via probeWake():
+        //   .invalidated → port still absent (no winner healed it, or winner's
+        //     heal failed) → proceed with our own unregister()+register().
+        //   .replied / .timedOut → port now reachable → a concurrent winner
+        //     already re-submitted and re-armed it; skip our heal to avoid a
+        //     bootout, return .resubmittedEnabled so the shim re-wakes.
+        let portProbe = probeWake()
+        switch portProbe {
+        case .replied, .timedOut:
+            log.info("heal: lock acquired; port now reachable (probe=\(String(describing: portProbe), privacy: .public)); winner already healed; skipping re-submit")
             return .resubmittedEnabled
+        case .invalidated:
+            // Port still absent — proceed with unregister()+register().
+            log.info("heal: lock acquired; port still absent (probe=.invalidated); re-submitting job")
         }
 
-        log.info("heal: lock acquired; re-submitting job (unregister → register)")
+        log.info("heal: re-submitting job (unregister → register)")
 
         // unregister() then register() — bound each smd round-trip.
         var unregisterErr: Error?

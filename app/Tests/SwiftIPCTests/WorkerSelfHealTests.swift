@@ -83,38 +83,48 @@ final class WorkerSelfHealTests: XCTestCase {
         body(); return true
     }
 
-    // MARK: - Heal sequence: unregister THEN register
+    // MARK: - Heal sequence: probeWake .invalidated → unregister THEN register
 
-    func testHealCallsUnregisterThenRegister() throws {
+    /// CRITICAL REGRESSION TEST: the genuine single-shim post-sleep wedge.
+    /// SMAppService.status == .enabled AND probeWake() == .invalidated (Mach port
+    /// absent) ⇒ heal MUST call unregister()+register(). This test would have
+    /// caught the M1 bug where the old status-based check skipped the heal.
+    func testHealRunsWhenProbeInvalidated() throws {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
         let control = FakeControl()
-        // statusBeforeHeal must NOT be .enabled, or the M1 loser-idempotency
-        // check fires immediately after the flock and no unregister+register runs.
-        control.statusBeforeHeal = .requiresApproval
         control.statusAfterRegister = .enabled
 
+        // probeWake returns .invalidated = Mach port absent = wedge confirmed.
+        // The heal MUST proceed with unregister()+register() regardless of
+        // control.status (which also reads .enabled — that is the wedge state).
         let outcome = WorkerService.healWedgedJob(
             control: control,
+            probeWake: { .invalidated },
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate
         )
 
         XCTAssertEqual(control.callsSnapshot, ["unregister", "register"],
-                       "heal must unregister THEN register (a bare register would not re-submit)")
+                       "wedge (probe=.invalidated): heal MUST unregister THEN register")
         XCTAssertEqual(outcome, .resubmittedEnabled,
                        "post-status .enabled ⇒ re-submitted + enabled")
+    }
+
+    func testHealCallsUnregisterThenRegister() throws {
+        // Alias of the regression test for clarity; also verifies the sequence.
+        try testHealRunsWhenProbeInvalidated()
     }
 
     func testHealReturnsNeedsApprovalWhenPostStatusNotEnabled() throws {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
         let control = FakeControl()
-        control.statusBeforeHeal = .requiresApproval
         control.statusAfterRegister = .requiresApproval
 
         let outcome = WorkerService.healWedgedJob(
             control: control,
+            probeWake: { .invalidated },
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate
         )
@@ -128,12 +138,12 @@ final class WorkerSelfHealTests: XCTestCase {
         // kSMErrorAlreadyRegistered-style benign error: the job is re-submitted
         // regardless, so the heal still confirms via the post-status read.
         let control = FakeControl()
-        control.statusBeforeHeal = .requiresApproval
         control.registerError = DummyError()
         control.statusAfterRegister = .enabled
 
         let outcome = WorkerService.healWedgedJob(
             control: control,
+            probeWake: { .invalidated },
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate
         )
@@ -147,7 +157,6 @@ final class WorkerSelfHealTests: XCTestCase {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
         let control = FakeControl()
-        control.statusBeforeHeal = .requiresApproval
         // Runner that reports overrun on the FIRST (unregister) call.
         var callIndex = 0
         let runner: (TimeInterval, @escaping () -> Void) -> Bool = { _, _ in
@@ -157,35 +166,54 @@ final class WorkerSelfHealTests: XCTestCase {
 
         let outcome = WorkerService.healWedgedJob(
             control: control,
+            probeWake: { .invalidated },
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runner
         )
         XCTAssertEqual(outcome, .failed, "an smd-call timeout ⇒ transient .failed")
     }
 
-    // MARK: - M1: Loser idempotency under flock
+    // MARK: - M1: Loser idempotency — port-probe based, NOT status-based
 
-    func testHealLosersSkipResubmitWhenStatusAlreadyEnabled() throws {
-        // After the flock is acquired, if status is already .enabled (the winner
-        // already completed its unregister+register), the loser must NOT run its
-        // own unregister+register.
+    /// TRUE LOSER CASE: probeWake returns .replied (winner already re-armed the
+    /// port) ⇒ healWedgedJob SKIPS unregister/register and returns
+    /// .resubmittedEnabled. SMAppService.status is irrelevant here — the only
+    /// correct signal is Mach-port reachability.
+    func testHealLosersSkipResubmitWhenProbeReplied() throws {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
 
-        // Control starts as .enabled (simulating post-winner state).
         let control = FakeControl()
-        control.statusBeforeHeal = .enabled
-        control.statusAfterRegister = .enabled
-
+        // probeWake returns .replied = port is now reachable = winner healed.
         let outcome = WorkerService.healWedgedJob(
             control: control,
+            probeWake: { .replied },
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate
         )
         XCTAssertEqual(outcome, .resubmittedEnabled,
-                       "loser sees .enabled after acquiring flock → returns .resubmittedEnabled")
+                       "loser: probe=.replied → port reachable → skip heal, return .resubmittedEnabled")
         XCTAssertTrue(control.callsSnapshot.isEmpty,
-                      "loser must NOT call unregister or register")
+                      "loser must NOT call unregister or register (probe=.replied)")
+    }
+
+    func testHealLosersSkipResubmitWhenProbeTimedOut() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+
+        let control = FakeControl()
+        // probeWake returns .timedOut = port is registered/reachable (inconclusive
+        // but conservative: treat as "port may be present", skip to avoid bootout).
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            probeWake: { .timedOut },
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate
+        )
+        XCTAssertEqual(outcome, .resubmittedEnabled,
+                       "loser: probe=.timedOut → treat as port reachable → skip heal")
+        XCTAssertTrue(control.callsSnapshot.isEmpty,
+                      "loser must NOT call unregister or register (probe=.timedOut)")
     }
 
     // MARK: - Heal NEVER opens System Settings
@@ -195,23 +223,17 @@ final class WorkerSelfHealTests: XCTestCase {
         // `.requiresApproval`. `openLoginItemsRateLimited` writes the popup
         // marker as its first side-effect, so the marker's absence/unchanged
         // state after a heal is the observable proxy that the heal did not call
-        // the popup path. (The structural guarantee is that the heal code has no
-        // `openSystemSettingsLoginItems` / `openLoginItemsRateLimited` call at
-        // all; this asserts the observable consequence of that.)
-        // S4: use an injected temp container so this is fully isolated.
+        // the popup path.
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
         let markerURL = container.appendingPathComponent(WorkerService.popupMarkerFileName)
 
         let control = FakeControl()
-        // statusBeforeHeal must NOT be .enabled, or the M1 loser-idempotency
-        // check fires and returns .resubmittedEnabled without ever running
-        // the unregister+register that would then leave statusAfterRegister.
-        control.statusBeforeHeal = .requiresApproval
         control.statusAfterRegister = .requiresApproval
 
         let outcome = WorkerService.healWedgedJob(
             control: control,
+            probeWake: { .invalidated },
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate
         )
@@ -227,17 +249,15 @@ final class WorkerSelfHealTests: XCTestCase {
     //  The shim-level guard is covered indirectly by the constant/bounds tests
     //  below since the heal entry point is process-global-safe by flock.)
 
-    // MARK: - Flock serialization (two callers ⇒ one re-submit, loser is idempotent)
+    // MARK: - Flock serialization: winner probes .invalidated → heals; loser probes .replied → skips
 
-    /// M1: The flock winner runs unregister+register; the loser acquires the
-    /// flock AFTER the winner finishes and must see `.enabled` (post-heal
-    /// status), so it SKIPS its own unregister+register entirely. Total
+    /// Winner probes the Mach port as absent (.invalidated) → runs
+    /// unregister()+register() (the actual heal). Loser blocks on flock,
+    /// then probes the now-armed port → gets .replied → skips. Total
     /// unregister/register calls across BOTH callers = exactly one pair.
     ///
-    /// S5: We prove mutual exclusion with a shared interleave trace — if the
-    /// two sequences ever ran concurrently, the "winner-register" event would
-    /// be observed AFTER "loser-unregister", which is the bootout hazard M1
-    /// fixes. We assert no such interleaving occurs.
+    /// S5: Shared interleave trace proves mutual exclusion: if a second pair
+    /// ran, the trace would contain 4 events, not 2.
     func testHealFlockSerializesConcurrentCallers() throws {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
@@ -246,46 +266,46 @@ final class WorkerSelfHealTests: XCTestCase {
         let trace = NSMutableArray()
         let traceLock = NSLock()
 
-        // SharedState: reference type so both controls share the same status.
-        // Starts .requiresApproval so the winner proceeds past the M1 check.
-        // After the winner calls register(), it flips to .enabled, so the loser
-        // — which acquires the flock AFTER — sees .enabled and skips entirely.
-        final class SharedState: @unchecked Sendable {
+        // SharedPortState: reference type. Starts "absent" (probe returns
+        // .invalidated). After the winner calls register(), flips to "present"
+        // (probe returns .replied) so the loser skips via the probe-based check.
+        final class SharedPortState: @unchecked Sendable {
             private let lock = NSLock()
-            private var didRegister = false
-            var status: SMAppService.Status {
-                lock.withLock { didRegister ? .enabled : .requiresApproval }
+            private var portArmed = false
+            func probe() -> MCPShim.WakeOutcome {
+                lock.withLock { portArmed ? .replied : .invalidated }
             }
-            func markRegistered() { lock.withLock { didRegister = true } }
+            func arm() { lock.withLock { portArmed = true } }
         }
-        let state = SharedState()
+        let portState = SharedPortState()
 
-        // A per-caller FakeControl that shares state and appends to the trace.
+        // A per-caller FakeControl that records in the shared trace.
+        // register() arms the shared port so the loser's probe returns .replied.
         final class SharedFakeControl: SMAppServiceControlling, @unchecked Sendable {
-            let state: SharedState
+            let portState: SharedPortState
             let trace: NSMutableArray
             let traceLock: NSLock
             var callDelay: TimeInterval = 0.1
 
-            init(state: SharedState, trace: NSMutableArray, traceLock: NSLock) {
-                self.state = state
+            init(portState: SharedPortState, trace: NSMutableArray, traceLock: NSLock) {
+                self.portState = portState
                 self.trace = trace
                 self.traceLock = traceLock
             }
-            var status: SMAppService.Status { state.status }
+            var status: SMAppService.Status { .enabled }  // always .enabled (the wedge)
             func unregister() throws {
                 Thread.sleep(forTimeInterval: callDelay)
                 traceLock.withLock { trace.add("unregister") }
             }
             func register() throws {
                 Thread.sleep(forTimeInterval: callDelay)
-                state.markRegistered()  // flip shared status to .enabled
+                portState.arm()  // port now reachable for the loser's probe
                 traceLock.withLock { trace.add("register") }
             }
         }
 
-        let controlA = SharedFakeControl(state: state, trace: trace, traceLock: traceLock)
-        let controlB = SharedFakeControl(state: state, trace: trace, traceLock: traceLock)
+        let controlA = SharedFakeControl(portState: portState, trace: trace, traceLock: traceLock)
+        let controlB = SharedFakeControl(portState: portState, trace: trace, traceLock: traceLock)
 
         let group = DispatchGroup()
         var outcomes: [WorkerHealOutcome] = []
@@ -293,9 +313,11 @@ final class WorkerSelfHealTests: XCTestCase {
 
         for control in [controlA, controlB] {
             group.enter()
+            let capturedControl = control
             DispatchQueue.global().async {
                 let outcome = WorkerService.healWedgedJob(
-                    control: control,
+                    control: capturedControl,
+                    probeWake: { portState.probe() },
                     resolveMailboxesDir: { _ in container },
                     runWithTimeout: WorkerService.runBoundedOnUtilityQueue
                 )
@@ -309,17 +331,13 @@ final class WorkerSelfHealTests: XCTestCase {
         // Exactly two outcomes, both .resubmittedEnabled.
         XCTAssertEqual(outcomes.count, 2)
         XCTAssertTrue(outcomes.allSatisfy { $0 == .resubmittedEnabled },
-                      "both callers return .resubmittedEnabled (winner completed, loser idempotent)")
+                      "both callers return .resubmittedEnabled (winner healed, loser skipped via probe)")
 
-        // Total calls across both controls = exactly ONE unregister + ONE register.
-        // The loser sees .enabled under the flock and does NOT add to the trace.
+        // Total calls = exactly ONE unregister + ONE register.
+        // The loser's probe returns .replied → skip → no trace events added.
         let traceSnapshot = trace.compactMap { $0 as? String }
         XCTAssertEqual(traceSnapshot, ["unregister", "register"],
-                       "M1: loser must NOT run its own unregister+register; total trace must be exactly one pair")
-
-        // S5: no interleaving — if more than 2 events appear, a second pair ran.
-        XCTAssertEqual(traceSnapshot.count, 2,
-                       "S5: mutual exclusion — exactly one re-submit pair across both callers")
+                       "M1/S5: loser must NOT add to trace; exactly one re-submit pair across both callers")
     }
 
     // MARK: - App-Group hard-gate (refuse $TMPDIR)

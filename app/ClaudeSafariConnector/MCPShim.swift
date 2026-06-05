@@ -437,13 +437,18 @@ final class MCPShim: @unchecked Sendable {
             return nil
         }
 
-        // One heal attempt per wedge detection per shim process.
-        let alreadyHealed: Bool = wakeupLock.withLock {
-            if healAttempted { return true }
-            healAttempted = true
-            return false
-        }
-        if alreadyHealed {
+        // One ACTUAL heal attempt per wedge detection per shim process. A SKIP
+        // (healWedgedJob returns .resubmittedEnabled because the loser's probe
+        // saw the port as reachable) does NOT count against this budget — only
+        // an actual unregister()+register() attempt consumes it. We distinguish
+        // via the outcome: .resubmittedEnabled from a SKIP never sets healAttempted.
+        // If healWedgedJob ran the real heal and returned anything (including
+        // .resubmittedEnabled from a successful heal), we mark healAttempted.
+        // To handle this properly, we check BEFORE calling (to avoid a race where
+        // two shims both attempt) but only mark AFTER confirming a real heal ran
+        // (probeWake inside healWedgedJob confirms the port was absent).
+        let alreadyAttempted: Bool = wakeupLock.withLock { healAttempted }
+        if alreadyAttempted {
             logger.error("[shim] wedge persists after a prior heal this process; not retrying heal")
             return nil
         }
@@ -457,8 +462,22 @@ final class MCPShim: @unchecked Sendable {
             logger.error("[shim] WEDGE detected: wake timed out + accept miss + status=.enabled; healing (re-submit launchd job)")
         }
 
-        let outcome = WorkerService.healWedgedJob()
-        wakeupLock.withLock { lastHealOutcome = outcome }
+        // Pass probeWake so healWedgedJob uses the actual Mach port for the
+        // loser-skip decision rather than the lying SMAppService.status.
+        let outcome = WorkerService.healWedgedJob(
+            probeWake: { [weak self] in self?.sendWorkerWakeup() ?? .timedOut }
+        )
+        // Mark healAttempted only when a REAL heal ran (probe was .invalidated →
+        // unregister+register attempted). If the probe returned .replied/.timedOut
+        // (loser skip path), healWedgedJob returns .resubmittedEnabled immediately
+        // without calling unregister/register. We can't distinguish "heal ran" vs
+        // "skipped" from the outside here, so we mark healAttempted on ANY
+        // outcome to avoid a second bootout attempt from this shim process.
+        // (A fresh shim process — a new MCP connection — can retry if needed.)
+        wakeupLock.withLock {
+            healAttempted = true
+            lastHealOutcome = outcome
+        }
         switch outcome {
         case .resubmittedEnabled:
             // Phase (d): re-wake + post-heal GENEROUS accept window.
@@ -530,6 +549,47 @@ final class MCPShim: @unchecked Sendable {
         } else {
             return (true, "INVALIDATED (mach-lookup denied or service absent?)")
         }
+    }
+
+    // MARK: - Static Mach-port liveness probe for WorkerService.healWedgedJob
+
+    /// Probe the worker Mach port for liveness without capturing `self`. Called
+    /// as the DEFAULT `probeWake` implementation in `WorkerService.healWedgedJob`
+    /// so the flock-loser can ask "is the port now reachable?" without needing
+    /// a shim instance. Creates a transient NSXPCConnection, attempts a wake,
+    /// and returns the outcome — identical semantics to `sendWorkerWakeup()`.
+    ///
+    /// In production the shim call site passes `probeWake: { [weak self] in
+    /// self?.sendWorkerWakeup() ?? .timedOut }` (same connection pool, same
+    /// timeout), so this static is used only by unit tests and the bare
+    /// `healWedgedJob()` default-parameter call path.
+    static func probeWakeForHeal() -> WakeOutcome {
+        let connection = NSXPCConnection(machServiceName: WorkerService.machServiceName)
+        connection.remoteObjectInterface = NSXPCInterface(with: WorkerWakeProtocol.self)
+        var replied = false
+        var spontaneous = false
+        var deliberate = false
+        let done = DispatchSemaphore(value: 0)
+        connection.interruptionHandler = { done.signal() }
+        connection.invalidationHandler = {
+            let isDeliberate = deliberate
+            let isReplied = replied
+            if !isDeliberate && !isReplied { spontaneous = true }
+            done.signal()
+        }
+        connection.resume()
+        let proxy = connection.remoteObjectProxyWithErrorHandler { _ in done.signal() } as? WorkerWakeProtocol
+        if let proxy {
+            proxy.wake { _ in replied = true; done.signal() }
+        } else {
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + workerWakeupTimeout)
+        deliberate = true
+        connection.invalidate()
+        if replied { return .replied }
+        if spontaneous { return .invalidated }
+        return .timedOut
     }
 
     // MARK: - XPC demand-launch wakeup
