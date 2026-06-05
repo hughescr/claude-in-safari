@@ -244,20 +244,12 @@ final class MailboxClient: @unchecked Sendable {
             throw MailboxClientError.connectFailed(errno: e)
         }
 
-        // Bump the socket send and receive buffers to 1 MiB so that
-        // large frames (e.g. computer.screenshot's 200–500 KiB base64
-        // PNG dataUrl) fit in a single write without hitting EAGAIN.
-        // Non-fatal: writeAll handles EAGAIN via poll(POLLOUT), so
-        // correctness is preserved even if the setsockopt fails or is
-        // capped by macOS.
-        var sndBuf: Int32 = 1 * 1024 * 1024
-        if setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
-            logger.warning("setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
-        }
-        var rcvBuf: Int32 = 1 * 1024 * 1024
-        if setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
-            logger.warning("setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
-        }
+        // SO_SNDBUF / SO_RCVBUF are intentionally omitted: macOS rejects
+        // setsockopt(SOL_SOCKET, SO_SNDBUF/SO_RCVBUF) on AF_UNIX sockets
+        // with EINVAL (errno 22) and the call is a no-op. Large frames
+        // (e.g. computer.screenshot's 200–500 KiB base64 PNG) are handled
+        // correctly by the writeAll poll(POLLOUT) loop regardless of kernel
+        // buffer size.
 
         // Switch to non-blocking so the read source can drain reliably.
         // writeAll handles EAGAIN via poll(POLLOUT) rather than bailing,
@@ -341,9 +333,9 @@ final class MailboxClient: @unchecked Sendable {
 
     // Handle EAGAIN by waiting for write readiness; large frames
     // (e.g. computer.screenshot's ~200 KiB dataUrl) routinely exceed
-    // the kernel send buffer even after setsockopt(SO_SNDBUF). The
-    // poll(POLLOUT) loop makes writeAll correct for any frame size up
-    // to maxFrameBytes (16 MiB).
+    // the AF_UNIX kernel send buffer (SO_SNDBUF is a no-op on AF_UNIX —
+    // macOS rejects it with EINVAL). The poll(POLLOUT) loop makes
+    // writeAll correct for any frame size up to maxFrameBytes (16 MiB).
     private static func writeAll(fd: Int32, data: Data) throws {
         var remaining = data
         while !remaining.isEmpty {
@@ -356,8 +348,9 @@ final class MailboxClient: @unchecked Sendable {
                 if errno == EAGAIN || errno == EWOULDBLOCK {
                     // Kernel send buffer full — wait for write readiness
                     // with a 5s timeout, then retry. This handles frames
-                    // that exceed the SO_SNDBUF limit (e.g. the 200–500 KiB
-                    // base64 PNG from computer.screenshot) without bailing.
+                    // that exceed the AF_UNIX kernel buffer (SO_SNDBUF is
+                    // a no-op on AF_UNIX; the chunked poll loop is the
+                    // sole mechanism that makes large frames work).
                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
                     let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
                         Darwin.poll(ptr, 1, 5_000) // 5s timeout in ms

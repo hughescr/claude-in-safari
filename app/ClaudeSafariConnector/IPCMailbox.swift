@@ -616,9 +616,9 @@ final class IPCMailbox: @unchecked Sendable {
 
     // Handle EAGAIN by waiting for write readiness; large frames
     // (e.g. computer.screenshot's ~200 KiB dataUrl) routinely exceed
-    // the kernel send buffer even after setsockopt(SO_SNDBUF). The
-    // poll(POLLOUT) loop makes writeAll correct for any frame size up
-    // to maxFrameBytes (16 MiB).
+    // the AF_UNIX kernel send buffer (SO_SNDBUF is a no-op on AF_UNIX —
+    // macOS rejects it with EINVAL). The poll(POLLOUT) loop makes
+    // writeAll correct for any frame size up to maxFrameBytes (16 MiB).
     private static func writeAll(fd: Int32, data: Data) throws {
         var remaining = data
         while !remaining.isEmpty {
@@ -631,8 +631,9 @@ final class IPCMailbox: @unchecked Sendable {
                 if errno == EAGAIN || errno == EWOULDBLOCK {
                     // Kernel send buffer full — wait for write readiness
                     // with a 5s timeout, then retry. This handles frames
-                    // that exceed the SO_SNDBUF limit (e.g. the 200–500 KiB
-                    // base64 PNG from computer.screenshot) without bailing.
+                    // that exceed the AF_UNIX kernel buffer (SO_SNDBUF is
+                    // a no-op on AF_UNIX; the chunked poll loop is the
+                    // sole mechanism that makes large frames work).
                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
                     let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
                         Darwin.poll(ptr, 1, 5_000) // 5s timeout in ms
@@ -827,25 +828,17 @@ final class IPCMailbox: @unchecked Sendable {
     ///
     /// Called from both `handleAccept` and `_promoteClient` so that every active
     /// client — whether it was the first accepted connection or a promoted queued
-    /// connection — gets identical socket settings. Before this helper existed,
-    /// `_promoteClient` skipped SO_SNDBUF/SO_RCVBUF, meaning promoted peers
-    /// inherited the kernel default (~8 KiB) while directly-accepted peers got 1 MiB.
-    /// That asymmetry was non-fatal (writeAll uses poll(POLLOUT) to handle EAGAIN)
-    /// but introduced avoidable performance variance on screenshot-sized responses.
+    /// connection — gets identical socket settings. SO_SNDBUF/SO_RCVBUF are NOT
+    /// set here: macOS rejects those setsockopt calls on AF_UNIX sockets with
+    /// EINVAL, so they were always no-ops. Large-frame correctness is provided
+    /// entirely by the writeAll poll(POLLOUT) loop.
     private func configureClientFd(_ cfd: Int32) {
-        // Bump the socket send and receive buffers to 1 MiB so that
-        // large frames (e.g. computer.screenshot's 200–500 KiB base64
-        // PNG dataUrl) fit in a single write without hitting EAGAIN.
-        // Non-fatal: writeAll handles EAGAIN via poll(POLLOUT), so
-        // correctness is preserved even if the setsockopt is capped.
-        var sndBuf: Int32 = 1 * 1024 * 1024
-        if setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
-            logger.warning("configureClientFd: setsockopt(SO_SNDBUF) failed: \(errno, privacy: .public)")
-        }
-        var rcvBuf: Int32 = 1 * 1024 * 1024
-        if setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size)) != 0 {
-            logger.warning("configureClientFd: setsockopt(SO_RCVBUF) failed: \(errno, privacy: .public)")
-        }
+        // SO_SNDBUF / SO_RCVBUF are intentionally omitted: macOS rejects
+        // setsockopt(SOL_SOCKET, SO_SNDBUF/SO_RCVBUF) on AF_UNIX sockets
+        // with EINVAL (errno 22) and the call is a no-op. Large frames
+        // (e.g. computer.screenshot's 200–500 KiB base64 PNG) are handled
+        // correctly by the writeAll poll(POLLOUT) loop regardless of kernel
+        // buffer size.
         var flags = fcntl(cfd, F_GETFL, 0)
         flags |= O_NONBLOCK
         _ = fcntl(cfd, F_SETFL, flags)
@@ -1192,9 +1185,9 @@ final class IPCMailbox: @unchecked Sendable {
 
     /// Promote an already-accepted fd to the active client slot.
     /// Mirrors the setup block in `handleAccept` but skips `accept(2)` and
-    /// the first-connection handling. Socket configuration (SO_SNDBUF,
-    /// SO_RCVBUF, O_NONBLOCK) is re-applied via `configureClientFd` so that
-    /// promoted peers get the same buffer sizes as freshly accepted ones.
+    /// the first-connection handling. Socket configuration (O_NONBLOCK) is
+    /// re-applied via `configureClientFd` so that promoted peers get the
+    /// same settings as freshly accepted ones.
     private func _promoteClient(_ cfd: Int32) {
         clientFd = cfd
         isConnected = true
