@@ -464,14 +464,16 @@ final class MailboxClientTests: XCTestCase {
         }
     }
 
-    // MARK: - Large-frame round-trip (EAGAIN / SO_SNDBUF regression guard)
+    // MARK: - Large-frame round-trip (EAGAIN / chunked-write regression guard)
 
     /// A 500 KiB envelope sent by `MailboxClient` must round-trip without
     /// disconnection. Pre-fix, `MailboxClient.writeAll` bailed immediately
     /// on EAGAIN when the kernel's ~8 KiB default AF_UNIX send buffer was
     /// exceeded; `send()` caught the throw, called `_disconnectLocked`, and
-    /// the response was silently lost. With the EAGAIN→poll(POLLOUT) fix and
-    /// the 1 MiB setsockopt(SO_SNDBUF), a 500 KiB frame must complete.
+    /// the response was silently lost. The fix is the EAGAIN→poll(POLLOUT)
+    /// chunked-write loop — AF_UNIX does not honor SO_SNDBUF (macOS rejects
+    /// it with EINVAL), so the poll path is the sole mechanism that makes
+    /// large frames work. This test proves that path is sufficient.
     ///
     /// NOTE: this test bundle is not yet wired into the XCTest target
     /// (`project.yml` excludes `ExtensionTests/**`). It will run as soon

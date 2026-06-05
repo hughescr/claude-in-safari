@@ -838,15 +838,16 @@ final class IPCMailboxTests: XCTestCase {
                           "waitForFirstConnection should return immediately when already connected")
     }
 
-    // MARK: - Large-frame round-trip (EAGAIN / SO_SNDBUF regression guard)
+    // MARK: - Large-frame round-trip (EAGAIN / chunked-write regression guard)
 
     /// A 500 KiB envelope must round-trip through the mailbox without
     /// disconnection. Pre-fix, `writeAll` bailed immediately on EAGAIN
     /// when the kernel's ~8 KiB default AF_UNIX send buffer was exceeded;
     /// `MailboxClient.send` caught the throw and called `_disconnectLocked`,
-    /// silently dropping the response. With the EAGAIN→poll(POLLOUT) fix
-    /// and the 1 MiB setsockopt, a 500 KiB frame must complete in a
-    /// single-write without polling, and the poll path handles the rest.
+    /// silently dropping the response. The fix is the EAGAIN→poll(POLLOUT)
+    /// chunked-write loop — AF_UNIX does not honor SO_SNDBUF (macOS rejects
+    /// it with EINVAL), so the poll path is the sole mechanism that makes
+    /// large frames work. This test proves that path is sufficient.
     func testLargeFrameRoundTrip500KiB() async throws {
         let (mailbox, peer) = try await makeConnectedPair()
         defer { mailbox.stop(); peer.close() }
