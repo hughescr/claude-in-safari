@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# build-for-appstore.sh — Mac App Store build: sign with Apple Distribution,
-# embed an App Store provisioning profile (auto-fetched by Xcode), and export
-# a `.pkg` ready for upload to App Store Connect.
+# build-and-upload-to-appstore.sh — Mac App Store build AND upload: sign with
+# Apple Distribution, embed an App Store provisioning profile (auto-fetched by
+# Xcode), export a `.pkg`, and upload it to App Store Connect via xcrun altool.
 #
 # Unlike `build-and-install.sh` (which produces a Developer ID notarized
 # `.app` for direct download), this script targets the Mac App Store
@@ -14,6 +14,8 @@
 #   - Output:              ${BUILD_DIR}/Export-AppStore/*.pkg
 #                          (Xcode derives the basename from CFBundleName,
 #                          i.e. "MCP Connector.pkg" with spaces)
+#   - Upload:              xcrun altool --upload-app (API-key auth, no
+#                          app-specific password required)
 #
 # This script does NOT:
 #   - Install to /Applications (the App Store installs the user copy)
@@ -38,6 +40,7 @@
 #      com.rungie.claude-in-safari with SKU, primary locale, and pricing.
 #      Apple needs the app record to exist before profiles can be resolved.
 #   4. bun on PATH (https://bun.sh) and xcodegen (`brew install xcodegen`).
+#   5. ASC upload credentials in ${REPO_ROOT}/.env.local (see below).
 #
 # One-time API key setup (filesystem auto-discovery):
 #   a. Sign in to https://appstoreconnect.apple.com → Users and Access →
@@ -69,27 +72,34 @@
 # The IssuerID is the UUID at the top of the Keys page (shared across all
 # keys on the team); the KeyID is the 10-character ID of the specific .p8.
 #
+# ASC upload credentials (.env.local contract):
+#   The uploader (upload-to-appstore.sh, called automatically at the end)
+#   reads ${REPO_ROOT}/.env.local for three variables:
+#     ASC_KEY_ID=<10-char key id, e.g. 5T8U37C45M>
+#     ASC_ISSUER_ID=<issuer UUID>
+#     ASC_KEY_PATH=<absolute path to the AuthKey_<KEY_ID>.p8 file>
+#   .env.local is gitignored. If it is absent or incomplete, the upload step
+#   will die with a clear message. Use --no-upload to skip the upload entirely.
+#
 # Usage (from any directory):
-#   app/scripts/build-for-appstore.sh
+#   app/scripts/build-and-upload-to-appstore.sh [--no-upload|--build-only]
 #
-# Environment overrides (optional — only needed if you want manual signing):
-#   MAS_PROFILE          App Store provisioning profile NAME for the host
-#                        app. Only used if you flip CODE_SIGN_STYLE back to
-#                        Manual in the xcodebuild invocation below.
-#   MAS_PROFILE_EXT      App Store provisioning profile NAME for the .appex
-#                        (manual-signing only — see above).
-#   MAS_SIGNING_IDENTITY Signing identity override (default:
-#                        "Apple Distribution: Craig Hughes (GVYZ6YPF25)").
-#                        Automatic signing picks the cert on its own; this
-#                        variable is reserved for the manual-signing path.
+# Flags:
+#   --no-upload, --build-only   Build and export the .pkg but skip the upload
+#                               to App Store Connect. The .pkg path is printed
+#                               at the end for manual upload.
 #
-# After this script succeeds, upload the resulting .pkg with:
-#
-#   # Modern (uses an app-specific password tied to your Apple ID):
-#   xcrun altool --upload-app -f <pkg> --type osx \
-#       --apple-id <APPLE_ID> --password <APP_SPECIFIC_PASSWORD>
-#
-#   # Or use the Transporter.app from the Mac App Store (drag-and-drop GUI).
+# Environment overrides:
+#   SKIP_UPLOAD=1               Equivalent to --no-upload (useful for CI).
+#   MAS_PROFILE                 App Store provisioning profile NAME for the
+#                               host app. Only used if you flip CODE_SIGN_STYLE
+#                               back to Manual in the xcodebuild invocation.
+#   MAS_PROFILE_EXT             App Store provisioning profile NAME for the
+#                               .appex (manual-signing only — see above).
+#   MAS_SIGNING_IDENTITY        Signing identity override (default:
+#                               "Apple Distribution: Craig Hughes (GVYZ6YPF25)").
+#                               Automatic signing picks the cert on its own;
+#                               this variable is reserved for the manual path.
 #
 # Note: `xcrun notarytool` is for Developer ID notarization, NOT MAS.
 # Do not use it on the .pkg produced here — App Review handles MAS validation.
@@ -104,6 +114,28 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+step() { echo; echo "==> $*"; }
+die()  { echo "error: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Parse CLI flags.
+# ---------------------------------------------------------------------------
+SKIP_UPLOAD="${SKIP_UPLOAD:-}"  # may already be set in environment
+for arg in "$@"; do
+    case "${arg}" in
+        --no-upload|--build-only)
+            SKIP_UPLOAD=1
+            ;;
+        *)
+            die "Unknown argument: ${arg}
+Usage: app/scripts/build-and-upload-to-appstore.sh [--no-upload|--build-only]"
+            ;;
+    esac
+done
+
+# ---------------------------------------------------------------------------
 # Configuration.
 #
 # With automatic signing, the only knob we need is the team ID — xcodebuild
@@ -115,12 +147,6 @@ cd "${REPO_ROOT}"
 TEAM_ID="GVYZ6YPF25"
 HOST_BUNDLE_ID="com.rungie.claude-in-safari"
 EXT_BUNDLE_ID="com.rungie.claude-in-safari.Extension"
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-step() { echo; echo "==> $*"; }
-die()  { echo "error: $*" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 # 1. Refresh the TypeScript extension bundle.
@@ -243,24 +269,32 @@ step "Inspecting .pkg signature (pkgutil --check-signature)"
 pkgutil --check-signature "${PKG_PATH}" || true
 
 # ---------------------------------------------------------------------------
-# Done.
+# 6. Upload to App Store Connect (or print manual instructions if skipped).
 # ---------------------------------------------------------------------------
 echo
 echo "================================================================"
 echo "  Mac App Store .pkg ready:"
 echo "    ${PKG_PATH}"
 echo "================================================================"
-echo
-echo "Next steps — upload to App Store Connect:"
-echo
-echo "  Option A (CLI, requires app-specific password):"
-echo "    xcrun altool --upload-app -f '${PKG_PATH}' --type osx \\"
-echo "        --apple-id <APPLE_ID> --password <APP_SPECIFIC_PASSWORD>"
-echo
-echo "  Option B (Transporter.app, drag-and-drop GUI from the Mac App Store)."
-echo
-echo "  Option C (Xcode → Window → Organizer → Archives → Distribute App)."
-echo
-echo "After upload, the build appears in App Store Connect under TestFlight"
-echo "for internal testing. Submit for App Review from there."
-echo
+
+if [[ -n "${SKIP_UPLOAD}" ]]; then
+    echo
+    echo "Upload skipped (--no-upload / SKIP_UPLOAD set)."
+    echo
+    echo "To upload manually, use one of:"
+    echo
+    echo "  Option A (API key, recommended — run the uploader script):"
+    echo "    app/scripts/upload-to-appstore.sh '${PKG_PATH}'"
+    echo "    (Requires \${REPO_ROOT}/.env.local with ASC_KEY_ID, ASC_ISSUER_ID,"
+    echo "     ASC_KEY_PATH — see upload-to-appstore.sh header for details.)"
+    echo
+    echo "  Option B (Transporter.app, drag-and-drop GUI from the Mac App Store)."
+    echo
+    echo "  Option C (Xcode → Window → Organizer → Archives → Distribute App)."
+    echo
+    echo "After upload, the build appears in App Store Connect under TestFlight"
+    echo "for internal testing. Submit for App Review from there."
+else
+    echo
+    "${SCRIPT_DIR}/upload-to-appstore.sh" "${PKG_PATH}"
+fi
