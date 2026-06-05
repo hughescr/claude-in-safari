@@ -405,7 +405,22 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                 includingPropertiesForKeys: nil,
                 options: .skipsHiddenFiles
             )
-            sockFiles = contents.filter { $0.pathExtension == "sock" }
+            // Only target bare `<uuid>.sock` MCP-server mailboxes.
+            // Exclude worker.accept.sock (the worker's control-rendezvous
+            // socket — sending a lifecycle Envelope there causes
+            // WorkerSessionManager to log "[worker] malformed session
+            // request; rejecting" every 60 s when the heartbeat fires) and
+            // `*.mcp.sock` relay channels (shim↔worker JSON-RPC pipes, not
+            // lifecycle-envelope targets). Note: App.swift's
+            // appexSockPredicate (`hasSuffix(".sock") && !hasSuffix(".mcp.sock")`)
+            // does NOT exclude accept.sock — the reaper only spares it
+            // because the worker holds its flock. The two explicit exclusions
+            // here are the real fix.
+            sockFiles = contents.filter {
+                $0.pathExtension == "sock"
+                    && $0.lastPathComponent != MailboxLocation.acceptSocketFileName
+                    && !$0.lastPathComponent.hasSuffix(".mcp.sock")
+            }
         } catch {
             logger.debug(
                 "broadcastLifecycleEnvelope: could not list mailboxes dir: \(String(describing: error), privacy: .public)"
