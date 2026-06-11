@@ -67,6 +67,7 @@ export interface InjectedFormInputResult {
     reason?: string
 }
 
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInputResult {
     /**
      * Defense-in-depth array length cap (review pass #15 fix #2).
@@ -104,8 +105,8 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
     // the cap. Returning `{ applied: false, reason: 'value-array-too-long' }`
     // mirrors the other reject-early paths in this function (no DOM
     // mutation, no event dispatch).
-    if(Array.isArray(args.value) && args.value.length > PAGE_WORLD_VALUE_ARRAY_CAP) {
     // jscpd:ignore-start
+    if(Array.isArray(args.value) && args.value.length > PAGE_WORLD_VALUE_ARRAY_CAP) {
         return { applied: false, value: echoValue(args.value), reason: 'value-array-too-long' };
     }
 
@@ -166,10 +167,9 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
     if(entry.generation < registry.generation) {
         return { applied: false, value: echoValue(args.value), reason: 'stale_generation' };
     }
-    const el: Element = candidate;
     // jscpd:ignore-end
+    const el: Element = candidate;
 
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- nested helper kept inside so the entire body serializes as a single self-contained function for executeScript({ func }).
     function fire(target: Element): void {
         target.dispatchEvent(new Event('input', { bubbles: true }));
         target.dispatchEvent(new Event('change', { bubbles: true }));
@@ -216,6 +216,7 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
             const matchIndices: number[] = [];
             for(const [i, opt] of options.entries()) {
                 const matchesByValue = wantSet.has(opt.value);
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: textContent declared non-optional by DOM lib but can be null in page-world contexts
                 const matchesByText = wantSet.has((opt.textContent ?? '').trim());
                 if(matchesByValue || matchesByText) {
                     matchIndices.push(i);
@@ -236,6 +237,7 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
         // option.value first, then by trimmed textContent.
         const target = String(args.value);
         const byValue = options.find(o => o.value === target);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: textContent declared non-optional by DOM lib but can be null in page-world contexts
         const match = byValue ?? options.find(o => (o.textContent ?? '').trim() === target);
         if(match === undefined) {
             return { applied: false, value: echoValue(args.value), reason: 'no-matching-option' };

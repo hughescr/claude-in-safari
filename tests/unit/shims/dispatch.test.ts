@@ -219,7 +219,7 @@ describe('M3 MessageChannel handshake', () => {
                 return d[PORT_SETUP_MARKER] === true;
             });
             expect(setupPosts).toHaveLength(1);
-            const setupPost = setupPosts[0];
+            const setupPost = setupPosts[0]!; // toHaveLength(1) asserted above
             expect(Array.isArray(setupPost.transfer)).toBe(true);
             expect(setupPost.transfer?.length).toBe(1);
         } finally {

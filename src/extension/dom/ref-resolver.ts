@@ -61,7 +61,7 @@ interface ProbeRefResult {
      * otherwise. A `false` result means the ref is stale — background
      * callers map it to `RefStaleError`.
      */
-    found: boolean
+    found:   boolean
     /**
      * When `found` is false, identifies WHY the lookup failed (N-05 / H-BC):
      *   - `'disconnected'` — element is no longer attached to the document
@@ -83,7 +83,7 @@ interface ProbeRefResult {
      * Used by Swift's HID fast-path to log/diagnose what was being clicked.
      * Omitted when `found` is false.
      */
-    role?: string
+    role?:   string
     /**
      * Element bounding rect in viewport CSS pixels, computed AFTER calling
      * `element.scrollIntoView({block: 'center'})`. The center of this rect

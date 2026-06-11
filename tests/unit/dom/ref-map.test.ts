@@ -224,7 +224,7 @@ describe('refMap.snapshot', () => {
         const tab1Entry = snap.byTab.find(([id]) => id === 1);
         expect(tab1Entry).toBeDefined();
         const tab1 = tab1Entry![1];
-        const scopeA = tab1[MCP_A];
+        const scopeA = tab1[MCP_A]!; // toBeDefined() asserted below
         expect(scopeA).toBeDefined();
         expect(scopeA.entries).toHaveLength(2);
         const refIds = scopeA.entries.map(([id]) => id);
@@ -234,7 +234,7 @@ describe('refMap.snapshot', () => {
         const tab2Entry = snap.byTab.find(([id]) => id === 2);
         expect(tab2Entry).toBeDefined();
         const tab2 = tab2Entry![1];
-        const scopeB = tab2[MCP_B];
+        const scopeB = tab2[MCP_B]!; // toBeDefined() asserted below
         expect(scopeB).toBeDefined();
         expect(scopeB.entries).toHaveLength(1);
         expect(scopeB.entries[0]?.[0]).toBe(e3.refId);

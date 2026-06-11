@@ -115,6 +115,7 @@ function readUserAgent(): string {
  * which is a strong signal something is mis-wired.
  */
 function readExtensionVersion(): string {
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: chrome globals declared non-optional by DOM types but absent in test/page-world contexts
     return browserGlobals.chrome?.runtime?.getManifest?.()?.version ?? '0.0.0';
 }
 

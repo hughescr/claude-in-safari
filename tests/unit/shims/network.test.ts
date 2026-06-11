@@ -894,7 +894,7 @@ describe('redactUrl', () => {
     //
     // OAuth implicit and hybrid grants return tokens in the URL fragment
     // rather than the query string. Without redaction, a captured URL
-    // like `https://app/cb#access_token=xxx&id_token=yyy` flows through
+    // like `https://app/cb#access_token=AAA&id_token=BBB` flows through
     // `read_network_requests` verbatim.
     //
     // The model has full DOM access (this is a connector for the model,
@@ -1522,7 +1522,7 @@ describe('requestTruncated symmetry parity', () => {
             // expected
         });
         const captured = readPosted(env);
-        const last = captured[captured.length - 1];
+        const last = captured.at(-1)!; // captured is non-empty (request was posted)
         // Even on error, the request body was captured and truncated.
         expect(last.entry.requestTruncated).toBe(true);
         expect(last.entry.error).toContain('Network error');
@@ -2133,7 +2133,7 @@ describe('H5 — XHR retry does not double-dispatch via stale loadend listener',
         let firstSendThrew = false;
         try {
             xhr.send();
-        } catch {
+        } catch{
             firstSendThrew = true;
         }
         expect(firstSendThrew).toBe(true);

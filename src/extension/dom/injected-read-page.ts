@@ -38,9 +38,9 @@
 
 /** Args passed to the injected function. */
 export interface InjectedReadPageArgs {
-    depth:    number
-    filter:   'interactive' | 'all'
-    maxChars: number
+    depth:      number
+    filter:     'interactive' | 'all'
+    maxChars:   number
     /**
      * Optional registry key (`inj_<N>`) pointing at the element the walk
      * should be re-rooted at. The handler in `dom/handlers.ts` resolves the
@@ -312,6 +312,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         return el.tagName.toLowerCase();
     }
 
+    // eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
     function getName(el: Element): string {
         const aria = el.getAttribute('aria-label');
         if(aria !== null && aria !== '') {
@@ -473,6 +474,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         return out;
     }
 
+    // eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
     function walk(el: Element, depthLeft: number): InjectedReadPageNode | null {
         if(truncatedRef.value) {
             return null;
@@ -505,6 +507,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                     if(n !== null) {
                         children.push(n);
                     }
+                    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: truncatedRef.value is mutated by nested walk calls; type narrowing misses indirect mutation
                     if(truncatedRef.value) {
                         break;
                     }
@@ -559,6 +562,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 if(n !== null) {
                     node.children.push(n);
                 }
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: truncatedRef.value is mutated by nested walk calls; type narrowing misses indirect mutation
                 if(truncatedRef.value) {
                     break;
                 }

@@ -365,6 +365,7 @@ const bridgeGlobals = globalThis as {
     chrome?:    { runtime?: { getManifest?: () => { version?: string } } }
     navigator?: { userAgent?: string }
 };
+// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: chrome globals declared non-optional by DOM types but absent in test/page-world contexts
 const bgExtensionVersion = bridgeGlobals.chrome?.runtime?.getManifest?.()?.version ?? '0.0.0';
 const bgUserAgent = bridgeGlobals.navigator?.userAgent ?? 'unknown';
 

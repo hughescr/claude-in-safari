@@ -174,10 +174,13 @@ async function copyTree(srcDir: string, dstDir: string): Promise<readonly BuiltA
         const srcPath = path.resolve(srcDir, entry.name);
         const dstPath = path.resolve(dstDir, entry.name);
         if(entry.isDirectory()) {
+            // eslint-disable-next-line no-await-in-loop -- build-time tree copy; sequential ordering is fine, perf-irrelevant
             const sub = await copyTree(srcPath, dstPath);
             artifacts.push(...sub);
         } else if(entry.isFile()) {
+            // eslint-disable-next-line no-await-in-loop -- build-time file copy; sequential is intentional
             const data = await Bun.file(srcPath).arrayBuffer();
+            // eslint-disable-next-line no-await-in-loop -- build-time file write; must follow read above
             await Bun.write(dstPath, data);
             artifacts.push({ path: dstPath, bytes: data.byteLength });
         }

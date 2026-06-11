@@ -40,13 +40,11 @@ interface FixtureFile {
 }
 
 function loadFixture(filename: string): FixtureFile {
-    // eslint-disable-next-line n/no-sync -- test-time fixture loading
     const txt = readFileSync(path.join(FIXTURES_DIR, filename), 'utf8');
     // boundary cast: JSON parse returns unknown; the schema check below validates the shape
     return JSON.parse(txt) as FixtureFile;
 }
 
-// eslint-disable-next-line n/no-sync -- test-time fixture loading
 const ALL_FIXTURE_FILES = readdirSync(FIXTURES_DIR)
     .filter(f => f.endsWith('.json'))
     .toSorted((a, b) => a.localeCompare(b));

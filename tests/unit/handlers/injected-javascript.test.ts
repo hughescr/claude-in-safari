@@ -395,9 +395,9 @@ function makeFakeDocument(opts: {
 
     function createElement(_tag: string): FakeScriptElement {
         const el: FakeScriptElement = {
-            nodeName:      'SCRIPT',
-            textContent:   '',
-            attributes:    new Map<string, string>(),
+            nodeName:    'SCRIPT',
+            textContent: '',
+            attributes:  new Map<string, string>(),
             setAttribute(name: string, value: string): void {
                 el.attributes.set(name, value);
             },
@@ -479,7 +479,7 @@ function makeFakeDocument(opts: {
             }
             return preNonces.map(n => ({
                 nonce:        n.nonce,
-                getAttribute: (attrName: string): string | null => attrName === 'nonce' ? n.nonce : null,
+                getAttribute: (attrName: string): string | null => (attrName === 'nonce' ? n.nonce : null),
             }));
         },
     };
@@ -504,7 +504,7 @@ async function runIsolatedCspBlock(opts: RunIsolatedCspBlockOptions): Promise<Ru
     const src = javascriptInjected.toString();
 
     class FakeCustomEvent implements FakeEvent {
-        readonly type: string;
+        readonly type:   string;
         readonly detail: unknown;
         constructor(type: string, init?: { detail?: unknown }) {
             this.type = type;
@@ -528,6 +528,7 @@ async function runIsolatedCspBlock(opts: RunIsolatedCspBlockOptions): Promise<Ru
             err.name = 'EvalError';
             throw err;
         }
+        // eslint-disable-next-line no-eval -- intentional: page-world-eval simulation harness needs a real eval reference
         : globalThis.eval;
 
     // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
@@ -675,7 +676,7 @@ describe('javascriptInjected H-04 CSP fallback', () => {
         const src = javascriptInjected.toString();
 
         class FakeCustomEvent implements FakeEvent {
-            readonly type: string;
+            readonly type:   string;
             readonly detail: unknown;
             constructor(type: string, init?: { detail?: unknown }) {
                 this.type = type;

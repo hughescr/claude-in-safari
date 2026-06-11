@@ -155,8 +155,8 @@ describe('installRefMapAlarms', () => {
     it('does NOT sweep while readyPromise is still pending', async () => {
         const refMap = makeRefMapSpy();
         let resolveReady!: () => void;
-        const readyPromise = new Promise<void>((res) => {
-            resolveReady = res;
+        const readyPromise = new Promise<void>((resolve) => {
+            resolveReady = resolve;
         });
         installRefMapAlarms({ alarms: mockAlarms, refMap, readyPromise });
 

@@ -115,6 +115,49 @@ const ACTIVATE_VERIFY_MAX_ATTEMPTS = 3;
 const ACTIVATE_VERIFY_BACKOFF_MS = 50;
 
 /**
+ * One activate→verify→capture cycle.
+ *
+ * Returns a `ScreenshotResult` on success, or `null` when the verify found the
+ * wrong tab active (caller should backoff and retry). Throws `TabActivationLostError`
+ * when capture succeeds but the `captureVisibleTab` call itself reports the
+ * activeTab permission was revoked (sibling agent stole foreground between
+ * verify and capture).
+ */
+async function tryActivateVerifyCapture(
+    tabsUpdate:    TabsUpdateFn | undefined,
+    windowsUpdate: WindowsUpdateFn | undefined,
+    tabsQuery:     TabsQueryFn,
+    browser:       CaptureBrowserApi,
+    tabId:         number,
+    windowId:      number | undefined,
+    lastActiveTabIdOut: { value?: number }
+): Promise<ScreenshotResult | null> {
+    await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
+    const verified = await verifyActive(tabsQuery, windowId, tabId);
+    lastActiveTabIdOut.value = verified.activeTabId;
+    if(!verified.matches) {
+        return null; // mismatch → caller retries
+    }
+    try {
+        const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+        return {
+            imageId: allocateImageId(),
+            format:  'png',
+            dataUrl,
+        };
+    } catch (err) {
+        if(isActiveTabPermissionError(err)) {
+            throw new TabActivationLostError(
+                'Could not maintain target tab as active long enough to capture. '
+                + 'A sibling agent or user may be contending for foreground. Retry.',
+                { requestedTabId: tabId, actuallyActiveTabId: lastActiveTabIdOut.value }
+            );
+        }
+        throw err;
+    }
+}
+
+/**
  * Heuristic: detect Safari's `captureVisibleTab` activeTab-permission error.
  * Matches the verbatim error text reported in the N-01 E2E re-run:
  *
@@ -224,41 +267,20 @@ export async function captureTabScreenshot(
     // on each mismatch we backoff briefly (letting a contending agent's
     // tabs.update settle) and retry. After ACTIVATE_VERIFY_MAX_ATTEMPTS
     // mismatches we raise TabActivationLostError.
-    let lastActiveTabId: number | undefined;
+    const lastActiveTabIdOut: { value?: number } = {};
     const sleepFn = options.sleep ?? defaultSleep;
     for(let attempt = 1; attempt <= ACTIVATE_VERIFY_MAX_ATTEMPTS; attempt += 1) {
-        await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
-
-        const verified = await verifyActive(tabsQuery, windowId, tabId);
-        lastActiveTabId = verified.activeTabId;
-        if(verified.matches) {
-            // Verify succeeded — proceed with capture. Defense in depth: a
-            // sibling agent could still steal foreground between this verify
-            // and the captureVisibleTab call. If captureVisibleTab returns
-            // the canonical activeTab-permission error, treat it as the
-            // same root cause and raise TabActivationLostError.
-            try {
-                const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
-                return {
-                    imageId: allocateImageId(),
-                    format:  'png',
-                    dataUrl,
-                };
-            } catch (err) {
-                if(isActiveTabPermissionError(err)) {
-                    throw new TabActivationLostError(
-                        'Could not maintain target tab as active long enough to capture. '
-                        + 'A sibling agent or user may be contending for foreground. Retry.',
-                        { requestedTabId: tabId, actuallyActiveTabId: lastActiveTabId }
-                    );
-                }
-                throw err;
-            }
+        // eslint-disable-next-line no-await-in-loop -- activate→verify→capture cycle must be sequential; retry on mismatch
+        const result = await tryActivateVerifyCapture(
+            tabsUpdate, windowsUpdate, tabsQuery, browser, tabId, windowId, lastActiveTabIdOut
+        );
+        if(result !== null) {
+            return result;
         }
-
         // Mismatch — backoff before the next activate+verify cycle, unless
         // this was the final attempt (no need to sleep on the way out).
         if(attempt < ACTIVATE_VERIFY_MAX_ATTEMPTS) {
+            // eslint-disable-next-line no-await-in-loop -- backoff sleep between retry attempts is intentionally sequential
             await sleepFn(ACTIVATE_VERIFY_BACKOFF_MS);
         }
     }
@@ -266,7 +288,7 @@ export async function captureTabScreenshot(
     throw new TabActivationLostError(
         'Could not maintain target tab as active long enough to capture. '
         + 'A sibling agent or user may be contending for foreground. Retry.',
-        { requestedTabId: tabId, actuallyActiveTabId: lastActiveTabId }
+        { requestedTabId: tabId, actuallyActiveTabId: lastActiveTabIdOut.value }
     );
 }
 
@@ -313,7 +335,7 @@ async function tryActivate(
     if(windowId !== undefined && windowsUpdate !== undefined) {
         try {
             await windowsUpdate(windowId, { focused: true });
-        } catch {
+        } catch{
             // Non-fatal — see comment above.
         }
     }
@@ -356,7 +378,7 @@ async function verifyActive(
             matches: activeTabId === expectedTabId,
             ...(activeTabId === undefined ? {} : { activeTabId }),
         };
-    } catch {
+    } catch{
         // Query failure → treat as a verify miss; the loop will retry.
         return { matches: false };
     }

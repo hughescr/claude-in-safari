@@ -19,7 +19,7 @@
     "dead-code": "knip",
     "dead-code:fix": "knip --fix",
     "dev": "bun run tools/dev.ts",
-    "lint": "eslint --cache --format unix .",
+    "lint": "eslint --cache --max-warnings 0 --format unix .",
     "lint:fix": "eslint --cache --fix --format overview .",
     "lint:overview": "eslint --cache --format overview .",
     "snapshot:upstream": "bun run tools/snapshot-upstream-schemas.ts",

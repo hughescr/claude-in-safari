@@ -112,7 +112,7 @@ describe('BackgroundStorage.set', () => {
         // Should have tried twice.
         expect(callCount).toBe(2);
         // The second attempt should have written a pruned (smaller) value.
-        const retryPayload = writtenItems[1].key as { byTab: Record<string, unknown[]> };
+        const retryPayload = writtenItems[1]!.key as { byTab: Record<string, unknown[]> }; // callCount asserted to be 2 above
         const originalTotal = bigPayload.byTab['1'].length;
         const retryTotal = Object.values(retryPayload.byTab).reduce((s, es) => s + es.length, 0);
         expect(retryTotal).toBeLessThanOrEqual(originalTotal);
@@ -221,7 +221,7 @@ describe('prune', () => {
         // Remaining entries should be the newest (highest t).
         const remaining = entries as { t: number }[];
         if(remaining.length > 0) {
-            expect(remaining[0].t).toBeGreaterThan(1);
+            expect(remaining[0]!.t).toBeGreaterThan(1); // length > 0 checked above
         }
     });
 

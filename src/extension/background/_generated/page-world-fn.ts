@@ -757,36 +757,38 @@ export function installPageWorldShim(): void {
       delete target[INSTALL_MARKER_FETCH];
     };
   }
-  function extractFetchMeta(input, init) {
-    let method = "GET";
-    let url = "";
-    const requestHeaders = {};
+  function applyFetchInput(input, into, requestHeaders) {
     if (typeof input === "string") {
-      url = input;
+      into.url = input;
     } else if (input instanceof URL) {
-      url = input.toString();
+      into.url = input.toString();
     } else if (typeof input === "object" && input !== null) {
       const r = input;
       if (typeof r.url === "string") {
-        url = r.url;
+        into.url = r.url;
       }
       if (typeof r.method === "string") {
-        method = r.method;
+        into.method = r.method;
       }
       if (r.headers !== undefined) {
         mergeHeaders(requestHeaders, r.headers);
       }
     }
+  }
+  function extractFetchMeta(input, init) {
+    const mutable = { method: "GET", url: "" };
+    const requestHeaders = {};
+    applyFetchInput(input, mutable, requestHeaders);
     if (typeof init === "object" && init !== null) {
       const i = init;
       if (typeof i.method === "string") {
-        method = i.method;
+        mutable.method = i.method;
       }
       if (i.headers !== undefined) {
         mergeHeaders(requestHeaders, i.headers);
       }
     }
-    const out = { method: method.toUpperCase(), url: redactUrl(url) };
+    const out = { method: mutable.method.toUpperCase(), url: redactUrl(mutable.url) };
     if (Object.keys(requestHeaders).length > 0) {
       out.requestHeaders = redactHeaders(requestHeaders);
     }
@@ -816,27 +818,35 @@ export function installPageWorldShim(): void {
     const ctor = body.constructor?.name ?? typeof body;
     return { value: `[unread body: ${ctor}]`, truncated: false };
   }
+  function mergeHeadersEntries(out, headers) {
+    try {
+      for (const [key, value] of headers.entries()) {
+        if (typeof key === "string" && typeof value === "string") {
+          out[key.toLowerCase()] = value;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function mergeHeadersArray(out, headers) {
+    for (const pair of headers) {
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+        out[pair[0].toLowerCase()] = pair[1];
+      }
+    }
+  }
   function mergeHeaders(out, headers) {
     if (typeof headers !== "object" || headers === null) {
       return;
     }
     const maybeEntries = headers.entries;
-    if (typeof maybeEntries === "function") {
-      try {
-        for (const [key, value] of headers.entries()) {
-          if (typeof key === "string" && typeof value === "string") {
-            out[key.toLowerCase()] = value;
-          }
-        }
-        return;
-      } catch {}
+    if (typeof maybeEntries === "function" && mergeHeadersEntries(out, headers)) {
+      return;
     }
     if (Array.isArray(headers)) {
-      for (const pair of headers) {
-        if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
-          out[pair[0].toLowerCase()] = pair[1];
-        }
-      }
+      mergeHeadersArray(out, headers);
       return;
     }
     try {

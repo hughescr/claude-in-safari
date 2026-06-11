@@ -220,7 +220,7 @@ describe('ReconnectingBridge', () => {
         // no heartbeat, and no reconnect is triggered.
         bridge.sendHeartbeatTick();
 
-        const deadPort = browser.ports[0];
+        const deadPort = browser.ports[0]!; // bridge.connect() guarantees ports[0] exists
         expect(deadPort.sentMessages).toHaveLength(0);
         // No reconnect happened from the heartbeat tick alone.
         expect(browser.ports).toHaveLength(1);
@@ -250,7 +250,7 @@ describe('ReconnectingBridge', () => {
         // Now drain pending timers. The stale reconnect from the earlier
         // _emitDisconnect must NOT have fired (which would have created a
         // third port).
-        jest.advanceTimersByTime(BACKOFF[BACKOFF.length - 1] + 100);
+        jest.advanceTimersByTime(BACKOFF.at(-1)! + 100); // BACKOFF is a non-empty const tuple
         expect(browser.ports).toHaveLength(2);
         expect(bridge.getStatus()).toBe('connected');
 
@@ -311,7 +311,7 @@ describe('ReconnectingBridge', () => {
         expect(browser.ports).toHaveLength(1);
 
         // Drain everything; nothing extra should fire.
-        jest.advanceTimersByTime(BACKOFF[BACKOFF.length - 1] + 100);
+        jest.advanceTimersByTime(BACKOFF.at(-1)! + 100); // BACKOFF is a non-empty const tuple
         expect(browser.ports).toHaveLength(1);
         expect(bridge.getStatus()).toBe('connected');
 
@@ -452,7 +452,7 @@ describe('ReconnectingBridge', () => {
         // reconnect from the first disconnect was already cleared by the
         // explicit connect(), so even after the longest backoff elapses we
         // must still be at 2 ports, not 3.
-        jest.advanceTimersByTime(BACKOFF[BACKOFF.length - 1] + 100);
+        jest.advanceTimersByTime(BACKOFF.at(-1)! + 100); // BACKOFF is a non-empty const tuple
         expect(browser.ports).toHaveLength(2);
         expect(bridge.getStatus()).toBe('connected');
 

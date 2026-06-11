@@ -60,9 +60,9 @@ const REFMAP_TTL_MS = 3_600_000;
  */
 interface McpScopeState {
     /** Insertion-ordered ref entries; allows FIFO eviction via Map iteration. */
-    entries: Map<string, RefEntry>
+    entries:    Map<string, RefEntry>
     /** Monotonically increasing counter for `ref_N` allocations within this scope. */
-    nextSeq: number
+    nextSeq:    number
     /**
      * Generation counter (N-05 / H-BC). Bumped by `bumpGeneration` at the
      * start of each fresh `read_page` / `find` walker pass. Every new entry

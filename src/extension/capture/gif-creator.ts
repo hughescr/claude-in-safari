@@ -136,7 +136,7 @@ const defaultGifTimerApi: GifTimerApi = {
 };
 
 interface GifTabState {
-    frames:         string[]
+    frames:          string[]
     /**
      * Authoritative recording flag. Decoupled from `timer` so the start/stop
      * guard doesn't depend on the timer-handle truthiness (e.g. tests that
@@ -144,7 +144,7 @@ interface GifTabState {
      * the WebExtensions service-worker globals but indistinguishable from
      * "no timer" if you compare with `=== null`).
      */
-    recording:      boolean
+    recording:       boolean
     /**
      * L-EB stop-after-stop guard. Set `true` the moment `stop_recording`
      * returns the session's frame count to a caller — whether the session
@@ -172,11 +172,11 @@ interface GifTabState {
      * this rejects late-arriving captures from a previous session whose
      * promise resolved after stop/clear.
      */
-    session:        number
-    timer:          unknown
-    startTime:      number
+    session:         number
+    timer:           unknown
+    startTime:       number
     /** Cumulative ms across `start → stop` cycles before the most recent start. */
-    pausedMs:       number
+    pausedMs:        number
     /**
      * Resolved windowId at `start_recording` time. Locked here so subsequent
      * captures (interval ticks AND the final-frame capture in
@@ -185,7 +185,7 @@ interface GifTabState {
      * this, `stop_recording` would refetch via `tabs.get` and potentially
      * capture a different window.
      */
-    windowId?:      number
+    windowId?:       number
     /**
      * Promise representing an in-flight `start_recording` call's setup
      * (i.e. the work between `state.recording = true` and the registered
@@ -196,7 +196,7 @@ interface GifTabState {
      * though no timer was ever scheduled. Cleared once the start either
      * fully succeeds (timer scheduled) or fails (slot released).
      */
-    inFlightStart?: Promise<GifCreatorResult>
+    inFlightStart?:  Promise<GifCreatorResult>
 }
 
 /**
@@ -334,6 +334,32 @@ function parseParams(raw: unknown): GifCreatorParams {
     return out;
 }
 
+/**
+ * Attempt to evict the oldest non-recording entry from `stateByTab` to make
+ * room for a new tab. Throws `InvalidStateError` when all slots are actively
+ * recording (cap is full and no entry can be safely evicted).
+ */
+function evictOldestIdle(tabId: number, timerApi: GifTimerApi): void {
+    for(const [otherTabId, otherState] of stateByTab) {
+        if(!otherState.recording) {
+            if(otherState.timer !== undefined) {
+                timerApi.clearInterval(otherState.timer);
+                otherState.timer = undefined;
+            }
+            otherState.session += 1;
+            otherState.recording = false;
+            otherState.inFlightStart = undefined;
+            stateByTab.delete(otherTabId);
+            return;
+        }
+    }
+    // All slots are actively recording — cannot evict safely.
+    throw new InvalidStateError(
+        'gif_creator: too many concurrent recordings — stop or clear an existing one before starting another',
+        { tabId, action: 'start_recording', limit: MAX_GIF_TABS }
+    );
+}
+
 function getOrCreateState(tabId: number, timerApi: GifTimerApi): GifTabState {
     let state = stateByTab.get(tabId);
     if(state === undefined) {
@@ -341,33 +367,9 @@ function getOrCreateState(tabId: number, timerApi: GifTimerApi): GifTabState {
         // MAX_GIF_TABS, evict the oldest non-recording entry first. Map
         // iteration is insertion-ordered, so the first non-recording entry
         // we encounter IS the oldest one. If every resident entry is still
-        // actively recording, leave the cap intact — the caller throws
-        // `InvalidStateError` upstream rather than evicting an in-flight
-        // recording out from under whoever started it.
+        // actively recording, `evictOldestIdle` throws `InvalidStateError`.
         if(stateByTab.size >= MAX_GIF_TABS) {
-            let evicted = false;
-            for(const [otherTabId, otherState] of stateByTab) {
-                if(!otherState.recording) {
-                    if(otherState.timer !== undefined) {
-                        timerApi.clearInterval(otherState.timer);
-                        otherState.timer = undefined;
-                    }
-                    otherState.session += 1;
-                    otherState.recording = false;
-                    otherState.inFlightStart = undefined;
-                    stateByTab.delete(otherTabId);
-                    evicted = true;
-                    break;
-                }
-            }
-            if(!evicted) {
-                // Sentinel: all slots are actively recording. Caller path
-                // checks `stateByTab.size` post-evict-attempt and rejects.
-                throw new InvalidStateError(
-                    'gif_creator: too many concurrent recordings — stop or clear an existing one before starting another',
-                    { tabId, action: 'start_recording', limit: MAX_GIF_TABS }
-                );
-            }
+            evictOldestIdle(tabId, timerApi);
         }
         state = {
             frames:          [],

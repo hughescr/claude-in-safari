@@ -502,7 +502,7 @@ export function createMockBrowser(): MockBrowser {
             if(ports.length === 0) {
                 throw new RangeError('createMockBrowser: no ports have been created yet');
             }
-            return ports[ports.length - 1];
+            return ports[ports.length - 1]!; // length checked above
         },
     };
 }

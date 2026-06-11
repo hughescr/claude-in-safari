@@ -225,52 +225,21 @@ interface ComputerParams {
 
 const MAX_WAIT_SECONDS = 10;
 
-function parseParams(raw: unknown): ComputerParams {
-    if(!isObject(raw)) {
-        throw new InvalidParamsError('computer: params must be an object');
+/** Validate and extract `duration` field into `out`. */
+function parseDuration(raw: Record<string, unknown>, out: ComputerParams): void {
+    const { duration } = raw;
+    if(duration === undefined) {
+        return;
     }
-    const { action, tabId } = raw;
-    if(typeof action !== 'string' || !ALL_ACTIONS.has(action as ComputerAction)) {
-        throw new InvalidParamsError(`computer: unknown action "${String(action)}"`, { received: action });
+    if(typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
+        throw new InvalidParamsError('computer: duration must be a non-negative number', { received: duration });
     }
-    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
-        throw new InvalidParamsError('computer: tabId must be an integer', { received: tabId });
-    }
-    const out: ComputerParams = {
-        action: action as ComputerAction,
-        tabId,
-    };
-    const { duration, coordinate, start_coordinate: startCoordinate, region, text, ref, scroll_direction: scrollDirection, scroll_amount: scrollAmount, save_to_disk: saveToDisk, _resolveOnly: resolveOnly, _skipActivate: skipActivate, modifiers } = raw;
-    if(duration !== undefined) {
-        if(typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0) {
-            throw new InvalidParamsError('computer: duration must be a non-negative number', { received: duration });
-        }
-        out.duration = duration;
-    }
-    if(coordinate !== undefined) {
-        out.coordinate = parseTuple(coordinate, 2, 'coordinate') as [number, number];
-    }
-    if(startCoordinate !== undefined) {
-        out.startCoordinate = parseTuple(startCoordinate, 2, 'start_coordinate') as [number, number];
-    }
-    if(region !== undefined) {
-        out.region = parseTuple(region, 4, 'region') as [number, number, number, number];
-    }
-    if(text !== undefined) {
-        if(typeof text !== 'string') {
-            throw new InvalidParamsError('computer: text must be a string', { received: text });
-        }
-        out.text = text;
-    }
-    if(ref !== undefined) {
-        // Allowlist enforcement at the boundary: every ref-accepting computer
-        // action (left_click, right_click, double_click, triple_click,
-        // left_click_drag, scroll_to, hover) must reject anything outside
-        // `ref_<digits>` before the value is forwarded to the per-tab
-        // ref-map. See `validateRefId` docstring for the threat model.
-        validateRefId(ref, 'computer');
-        out.ref = ref;
-    }
+    out.duration = duration;
+}
+
+/** Validate and extract scroll fields into `out`. */
+function parseScrollFields(raw: Record<string, unknown>, out: ComputerParams): void {
+    const { scroll_direction: scrollDirection, scroll_amount: scrollAmount } = raw;
     if(scrollDirection !== undefined) {
         if(scrollDirection !== 'up' && scrollDirection !== 'down' && scrollDirection !== 'left' && scrollDirection !== 'right') {
             throw new InvalidParamsError('computer: scroll_direction must be up|down|left|right', { received: scrollDirection });
@@ -283,6 +252,23 @@ function parseParams(raw: unknown): ComputerParams {
         }
         out.scrollAmount = scrollAmount;
     }
+}
+
+/** Validate and extract `text` field into `out`. */
+function parseText(raw: Record<string, unknown>, out: ComputerParams): void {
+    const { text } = raw;
+    if(text === undefined) {
+        return;
+    }
+    if(typeof text !== 'string') {
+        throw new InvalidParamsError('computer: text must be a string', { received: text });
+    }
+    out.text = text;
+}
+
+/** Validate and extract scalar string/bool fields into `out`. */
+function parseScalarFields(raw: Record<string, unknown>, out: ComputerParams): void {
+    const { save_to_disk: saveToDisk, modifiers } = raw;
     if(saveToDisk !== undefined) {
         if(typeof saveToDisk !== 'boolean') {
             throw new InvalidParamsError('computer: save_to_disk must be a boolean', { received: saveToDisk });
@@ -295,6 +281,11 @@ function parseParams(raw: unknown): ComputerParams {
         }
         out.modifiers = modifiers;
     }
+}
+
+/** Validate and extract internal sentinel fields into `out`. */
+function parseInternalFields(raw: Record<string, unknown>, out: ComputerParams): void {
+    const { _resolveOnly: resolveOnly, _skipActivate: skipActivate } = raw;
     if(resolveOnly !== undefined) {
         // Parsed for ANY action even though only click-family,
         // `left_click_drag`, `type`, and `key` actually consume it.
@@ -319,6 +310,47 @@ function parseParams(raw: unknown): ComputerParams {
         }
         out.skipActivate = skipActivate;
     }
+}
+
+function parseParams(raw: unknown): ComputerParams {
+    if(!isObject(raw)) {
+        throw new InvalidParamsError('computer: params must be an object');
+    }
+    const { action, tabId } = raw;
+    if(typeof action !== 'string' || !ALL_ACTIONS.has(action as ComputerAction)) {
+        throw new InvalidParamsError(`computer: unknown action "${String(action)}"`, { received: action });
+    }
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('computer: tabId must be an integer', { received: tabId });
+    }
+    const out: ComputerParams = {
+        action: action as ComputerAction,
+        tabId,
+    };
+    const { coordinate, start_coordinate: startCoordinate, region, ref } = raw;
+    parseDuration(raw, out);
+    if(coordinate !== undefined) {
+        out.coordinate = parseTuple(coordinate, 2, 'coordinate') as [number, number];
+    }
+    if(startCoordinate !== undefined) {
+        out.startCoordinate = parseTuple(startCoordinate, 2, 'start_coordinate') as [number, number];
+    }
+    if(region !== undefined) {
+        out.region = parseTuple(region, 4, 'region') as [number, number, number, number];
+    }
+    parseText(raw, out);
+    if(ref !== undefined) {
+        // Allowlist enforcement at the boundary: every ref-accepting computer
+        // action (left_click, right_click, double_click, triple_click,
+        // left_click_drag, scroll_to, hover) must reject anything outside
+        // `ref_<digits>` before the value is forwarded to the per-tab
+        // ref-map. See `validateRefId` docstring for the threat model.
+        validateRefId(ref, 'computer');
+        out.ref = ref;
+    }
+    parseScrollFields(raw, out);
+    parseScalarFields(raw, out);
+    parseInternalFields(raw, out);
     return out;
 }
 
@@ -841,57 +873,55 @@ const CLICK_KIND_BY_ACTION: Readonly<Record<ClickAction, InjectedClickArgs['kind
  * {@link clickInjected} which scrolls the element into view and dispatches
  * on it.
  */
-async function doClick(
+/** Coordinate-based click path for doClick. */
+async function doCoordinateClick(
     action: ClickAction,
-    params: ComputerParams,
+    params: ComputerParams & { coordinate: [number, number] },
     deps: ComputerHandlerDeps,
-    mcpUuid: string
+    kind: InjectedClickArgs['kind']
 ): Promise<ComputerResult> {
-    const kind = CLICK_KIND_BY_ACTION[action];
-
-    // Coordinate-based click: hit-test via elementFromPoint, dispatch on result.
-    if(params.coordinate !== undefined) {
-        const args: InjectedCoordinateClickArgs = {
-            kind,
-            x:         params.coordinate[0],
-            y:         params.coordinate[1],
-            modifiers: params.modifiers,
-        };
-        let frames: ExecuteScriptFrameResult<InjectedCoordinateClickResult>[];
-        try {
-            frames = await callExecuteScript(deps, params.tabId, coordinateClickInjected, [args]);
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(
-                    `computer.${action}: tab ${params.tabId.toString()} not found`,
-                    { tabId: params.tabId }
-                );
-            }
-            throw err;
+    const args: InjectedCoordinateClickArgs = {
+        kind,
+        x:         params.coordinate[0],
+        y:         params.coordinate[1],
+        modifiers: params.modifiers,
+    };
+    let frames: ExecuteScriptFrameResult<InjectedCoordinateClickResult>[];
+    try {
+        frames = await callExecuteScript(deps, params.tabId, coordinateClickInjected, [args]);
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(
+                `computer.${action}: tab ${params.tabId.toString()} not found`,
+                { tabId: params.tabId }
+            );
         }
-        const result = unwrapFrame(frames, action, params.tabId);
-        const out: ComputerResult = {
-            action,
-            tabId:      params.tabId,
-            clicked:    result.clicked,
-            coordinate: [args.x, args.y],
-        };
-        if(result.visible !== undefined) {
-            out.visible = result.visible;
-        }
-        if(result.defaults !== undefined) {
-            out.defaults = result.defaults;
-        }
-        return out;
+        throw err;
     }
-
-    // Ref-based click: resolve registry key, scroll into view, dispatch.
-    if(typeof params.ref !== 'string') {
-        throw new InvalidParamsError(
-            `computer.${action}: ref or coordinate is required`,
-            { tool: 'computer', action }
-        );
+    const result = unwrapFrame(frames, action, params.tabId);
+    const out: ComputerResult = {
+        action,
+        tabId:      params.tabId,
+        clicked:    result.clicked,
+        coordinate: [args.x, args.y],
+    };
+    if(result.visible !== undefined) {
+        out.visible = result.visible;
     }
+    if(result.defaults !== undefined) {
+        out.defaults = result.defaults;
+    }
+    return out;
+}
+
+/** Ref-based click path for doClick. */
+async function doRefClick(
+    action: ClickAction,
+    params: ComputerParams & { ref: string },
+    deps: ComputerHandlerDeps,
+    mcpUuid: string,
+    kind: InjectedClickArgs['kind']
+): Promise<ComputerResult> {
     const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
     if(entry === undefined) {
         // L-02: no RefMap entry → `ref_unknown`. See doScrollTo / doHover.
@@ -950,6 +980,26 @@ async function doClick(
     return out;
 }
 
+async function doClick(
+    action: ClickAction,
+    params: ComputerParams,
+    deps: ComputerHandlerDeps,
+    mcpUuid: string
+): Promise<ComputerResult> {
+    const kind = CLICK_KIND_BY_ACTION[action];
+
+    if(params.coordinate !== undefined) {
+        return doCoordinateClick(action, params as ComputerParams & { coordinate: [number, number] }, deps, kind);
+    }
+    if(typeof params.ref !== 'string') {
+        throw new InvalidParamsError(
+            `computer.${action}: ref or coordinate is required`,
+            { tool: 'computer', action }
+        );
+    }
+    return doRefClick(action, params as ComputerParams & { ref: string }, deps, mcpUuid, kind);
+}
+
 /**
  * Centralised `_resolveOnly` dispatch.
  *
@@ -993,6 +1043,7 @@ async function doClick(
  * other activation failures are non-fatal — Swift can still reach
  * Safari via `postToPid` even without per-tab window focus.
  */
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- mouse fast-path predicate; CLAUDE.md forbids restructuring control flow on this path (no foreground-raising/activation may be added); extracting helpers would require passing sensitive params through additional call sites
 async function doResolveOnly(
     params: ComputerParams,
     deps: ComputerHandlerDeps,
@@ -1058,7 +1109,7 @@ async function doResolveOnly(
             if(lookup.activeUrl !== undefined) {
                 out.activeUrlInWindow = lookup.activeUrl;
             }
-        } catch {
+        } catch{
             // Inconclusive — dispatcher pre-verify will fail-closed,
             // post-verify will swallow.
         }
@@ -1200,21 +1251,51 @@ interface LookupActiveTabResult {
     activeTabId?: number
     activeUrl?:   string
 }
+
+/** Shared local types for {@link lookupActiveTabInRequestedWindow}. */
+interface TabRecord {
+    id?:       number
+    url?:      string
+    windowId?: number
+}
+interface LookupTabsAPI {
+    get?:   (tabId: number) => Promise<TabRecord>
+    query?: (info: { active?: boolean, windowId?: number }) => Promise<TabRecord[]>
+}
+
+/** Map the first entry returned by `tabs.query({active,windowId})` to a result. */
+async function queryActiveInWindow(
+    tabs: LookupTabsAPI & { query: NonNullable<LookupTabsAPI['query']> },
+    windowId: number
+): Promise<LookupActiveTabResult> {
+    try {
+        const matches = await tabs.query({ active: true, windowId });
+        if(!Array.isArray(matches) || matches.length === 0) {
+            return {};
+        }
+        const top = matches[0];
+        if(top === undefined) {
+            return {};
+        }
+        const out: LookupActiveTabResult = {};
+        if(typeof top.id === 'number') {
+            out.activeTabId = top.id;
+        }
+        if(typeof top.url === 'string' && top.url.length > 0) {
+            out.activeUrl = top.url;
+        }
+        return out;
+    } catch{
+        return {};
+    }
+}
+
 async function lookupActiveTabInRequestedWindow(
     tabId: number,
     deps: ComputerHandlerDeps
 ): Promise<LookupActiveTabResult> {
-    interface TabRecord {
-        id?:       number
-        url?:      string
-        windowId?: number
-    }
-    interface TabsAPI {
-        get?:   (tabId: number) => Promise<TabRecord>
-        query?: (info: { active?: boolean, windowId?: number }) => Promise<TabRecord[]>
-    }
     // boundary cast: ComputerHandlerDeps.browser is a minimal structural type; tabs.get/query exist at runtime
-    const tabs = (deps.browser as unknown as { tabs?: TabsAPI }).tabs;
+    const tabs = (deps.browser as unknown as { tabs?: LookupTabsAPI }).tabs;
     if(tabs === undefined || typeof tabs.get !== 'function' || typeof tabs.query !== 'function') {
         return {};
     }
@@ -1237,26 +1318,7 @@ async function lookupActiveTabInRequestedWindow(
     if(windowId === undefined) {
         return {};
     }
-    try {
-        const matches = await tabs.query({ active: true, windowId });
-        if(!Array.isArray(matches) || matches.length === 0) {
-            return {};
-        }
-        const top = matches[0];
-        if(top === undefined) {
-            return {};
-        }
-        const out: LookupActiveTabResult = {};
-        if(typeof top.id === 'number') {
-            out.activeTabId = top.id;
-        }
-        if(typeof top.url === 'string' && top.url.length > 0) {
-            out.activeUrl = top.url;
-        }
-        return out;
-    } catch {
-        return {};
-    }
+    return queryActiveInWindow(tabs as LookupTabsAPI & { query: NonNullable<LookupTabsAPI['query']> }, windowId);
 }
 
 /** Page-world result from {@link refCoordinateInjected}. */
@@ -1439,6 +1501,7 @@ function windowScreenOriginInjected(): RefCoordinateResult {
  * coordinate. No `devicePixelRatio` scaling: all these properties and
  * `CGEvent` operate in logical CSS px / points.
  */
+// eslint-disable-next-line complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
     // Geometry computation is inlined because `executeScript` serializes
     // this function and runs it in the ISOLATED world; captured closures
@@ -1465,6 +1528,7 @@ function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
     // the shape in `findInjected` / `readPageInjected` / `formInputInjected`;
     // all four sites must stay in lockstep on the registry shape. See
     // `dom/ref-resolver.ts` for the canonical doc-comment on this pattern.
+    // jscpd:ignore-start
     interface RegistryEntry {
         weakRef:    WeakRef<Element>
         generation: number
@@ -1495,6 +1559,7 @@ function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
     if(entry.generation < registry.generation) {
         return { found: false, reason: 'stale_generation', screenX, screenY };
     }
+    // jscpd:ignore-end
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
     const visible = rect.width > 0 && rect.height > 0;
@@ -1528,7 +1593,6 @@ async function doDrag(
         startX:    params.startCoordinate[0],
         startY:    params.startCoordinate[1],
         endX:      params.coordinate[0],
-    // jscpd:ignore-start
         endY:      params.coordinate[1],
         modifiers: params.modifiers,
     };
@@ -1552,4 +1616,3 @@ async function doDrag(
         coordinate: [args.endX, args.endY],
     };
 }
-    // jscpd:ignore-end

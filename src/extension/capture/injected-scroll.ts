@@ -44,6 +44,7 @@ export interface InjectedScrollResult {
  * (even when no visual scrolling occurs because the page is already at the
  * boundary).
  */
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     const win = globalThis;
     // 100px per "tick" — matches Chrome's WheelEvent default pretty closely.
@@ -69,8 +70,8 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
         }
     }
 
-    // Parse modifiers (inlined — cannot close over module helpers in page world).
     // jscpd:ignore-start
+    // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
@@ -113,8 +114,8 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     // matches what a real trusted mouse event would carry.
     const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
     const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
-
     // jscpd:ignore-end
+
     // Dispatch WheelEvent at the anchor point so page scroll-listeners fire.
     let wheelTarget: Element | null = null;
     if(typeof args.x === 'number' && typeof args.y === 'number') {
@@ -197,8 +198,8 @@ export interface InjectedScrollToResult {
  * lockstep.
  */
 export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToResult {
-    interface RegistryEntry {
     // jscpd:ignore-start
+    interface RegistryEntry {
         weakRef:    WeakRef<Element>
         generation: number
     }
@@ -228,8 +229,8 @@ export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToRe
     if(entry.generation < registry.generation) {
         return { scrolled: false, reason: 'stale_generation' };
     }
-    el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     // jscpd:ignore-end
+    el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
     return { scrolled: true };
 }
 
@@ -264,14 +265,15 @@ export interface InjectedHoverResult {
  * Does NOT trigger native CSS `:hover` rules — the browser doesn't apply
  * hover state from synthesized events (`isTrusted: false`).
  */
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
     let el: Element | null = null;
     let cx = 0;
     let cy = 0;
     if(typeof args.refKey === 'string') {
+        // jscpd:ignore-start
         // ISOLATED-world registry lookup. The block intentionally duplicates
         // `findInjected` / `readPageInjected` / `formInputInjected` for
-        // jscpd:ignore-start
         // page-world serialization (no shared module helpers).
         interface RegistryEntry {
             weakRef:    WeakRef<Element>
@@ -308,9 +310,9 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         const rect = el.getBoundingClientRect();
         cx = Math.round(rect.left + rect.width / 2);
         cy = Math.round(rect.top + rect.height / 2);
+        // jscpd:ignore-end
     } else if(typeof args.x === 'number' && typeof args.y === 'number') {
         cx = args.x;
-        // jscpd:ignore-end
         cy = args.y;
         el = globalThis.document.elementFromPoint(cx, cy);
     }
@@ -318,9 +320,9 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         return { hovered: false, reason: 'element-not-found' };
     }
 
+    // jscpd:ignore-start
     // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
-    // jscpd:ignore-start
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
@@ -376,9 +378,9 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         altKey,
         metaKey,
     };
+    // jscpd:ignore-end
 
     const PointerEventCtor: typeof PointerEvent | undefined
-    // jscpd:ignore-end
         = typeof globalThis.PointerEvent === 'function' ? globalThis.PointerEvent : undefined;
     const pointerInit: PointerEventInit = {
         ...baseInit,
@@ -485,11 +487,12 @@ export interface InjectedClickResult {
  *
  * Events have `isTrusted: false`. Sites gating on `isTrusted` may not respond.
  */
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
+    // jscpd:ignore-start
     // ISOLATED-world registry lookup; mirrors `findInjected` etc. The block
     // is inlined because `executeScript({func})` serialization cannot
     // follow imports — every site that needs the registry duplicates the
-    // jscpd:ignore-start
     // shape verbatim.
     interface RegistryEntry {
         weakRef:    WeakRef<Element>
@@ -723,10 +726,10 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
         }
     }
     return { clicked: true, coordinate: [x, y], visible, defaults };
+    // jscpd:ignore-end
 }
 
 // --- Coordinate-based click (hit-testing via elementFromPoint) ---
-    // jscpd:ignore-end
 
 export interface InjectedCoordinateClickArgs {
     kind:       'left' | 'right' | 'double' | 'triple'
@@ -762,6 +765,7 @@ export interface InjectedCoordinateClickResult {
  * Events have `isTrusted: false`. Inline focus-on-mousedown matches the
  * real browser's focus-management behavior for most input elements.
  */
+// eslint-disable-next-line complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 export function coordinateClickInjected(args: InjectedCoordinateClickArgs): InjectedCoordinateClickResult {
     const { x, y } = args;
     const target = globalThis.document.elementFromPoint(x, y);
@@ -771,11 +775,11 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
     // Track whether the hit-test found a specific element (null = miss).
     const hitFound = target !== null;
 
+    // jscpd:ignore-start
     // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
-    // jscpd:ignore-start
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
@@ -846,7 +850,7 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
     // Intentionally identical to clickInjected.tryFocus — cannot share:
     // executeScript serializes the body; closures are unavailable across
     // page-world boundaries.
-    // eslint-disable-next-line sonarjs/no-identical-functions
+    // eslint-disable-next-line sonarjs/no-identical-functions -- page-world serialization forbids sharing helpers; see comment above
     const tryFocus = (): void => {
         let focusEl: Element | null = el;
         while(focusEl !== null) {
@@ -899,7 +903,7 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
     // Intentionally identical to clickInjected.dispatchClickCycle — cannot
     // share: executeScript serializes the body; closures are unavailable across
     // page-world boundaries.
-    // eslint-disable-next-line sonarjs/no-identical-functions
+    // eslint-disable-next-line sonarjs/no-identical-functions -- page-world serialization forbids sharing helpers; see comment above
     const dispatchClickCycle = (clickType: 'click' | 'contextmenu', detail: number): void => {
         dispatchDownUp(detail);
         // click/contextmenu/dblclick carry buttons:0 per UI Events spec.
@@ -959,11 +963,11 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
         }
     }
     return { clicked: true, visible, defaults };
+    // jscpd:ignore-end
 }
 
 // --- Drag ---
 
-    // jscpd:ignore-end
 export interface InjectedDragArgs {
     startX:     number
     startY:     number
@@ -989,13 +993,14 @@ export interface InjectedDragResult {
  *
  * Events have `isTrusted: false`.
  */
+// eslint-disable-next-line complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
+    // jscpd:ignore-start
     // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
-    // jscpd:ignore-start
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
             switch(tok) {
@@ -1025,12 +1030,12 @@ export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
             }
         }
     }
+    // jscpd:ignore-end
 
     const startTarget = globalThis.document.elementFromPoint(args.startX, args.startY);
     const startEl = startTarget ?? globalThis.document.documentElement;
     const endTarget = globalThis.document.elementFromPoint(args.endX, args.endY);
     const endEl = endTarget ?? globalThis.document.documentElement;
-    // jscpd:ignore-end
 
     const PointerEventCtor: typeof PointerEvent | undefined
         = typeof globalThis.PointerEvent === 'function' ? globalThis.PointerEvent : undefined;

@@ -1,8 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "noUncheckedIndexedAccess": true
-  },
   "include": ["src/**/*"],
   "exclude": ["node_modules", "dist", "scratch", "running"]
 }

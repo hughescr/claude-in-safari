@@ -137,11 +137,23 @@ interface LifecycleDeps {
  * as the underlying `addListener` accepts repeated calls; production calls
  * it exactly once during background-script init.
  */
-export function wireTabLifecycleListeners(deps: LifecycleDeps): void {
-    const { host, refMap, buffers, dropGifState, navTombstone } = deps;
-    const onRemoved = host.browser?.tabs?.onRemoved
+/** Resolve the onRemoved event from whichever browser global is available. */
+function resolveOnRemoved(host: LifecycleDeps['host']) {
+    return host.browser?.tabs?.onRemoved
       ?? host.chrome?.tabs?.onRemoved
       ?? host.tabs?.onRemoved;
+}
+
+/** Resolve the onUpdated event from whichever browser global is available. */
+function resolveOnUpdated(host: LifecycleDeps['host']) {
+    return host.browser?.tabs?.onUpdated
+      ?? host.chrome?.tabs?.onUpdated
+      ?? host.tabs?.onUpdated;
+}
+
+export function wireTabLifecycleListeners(deps: LifecycleDeps): void {
+    const { host, refMap, buffers, dropGifState, navTombstone } = deps;
+    const onRemoved = resolveOnRemoved(host);
     if(onRemoved !== undefined) {
         onRemoved.addListener((tabId: number) => {
             navTombstone?.add(tabId);
@@ -154,9 +166,7 @@ export function wireTabLifecycleListeners(deps: LifecycleDeps): void {
             dropGifState?.(tabId);
         });
     }
-    const onUpdated = host.browser?.tabs?.onUpdated
-      ?? host.chrome?.tabs?.onUpdated
-      ?? host.tabs?.onUpdated;
+    const onUpdated = resolveOnUpdated(host);
     if(onUpdated !== undefined) {
         // Note: SPA navigations via history.pushState do not fire changeInfo.url.
         // Stale refs from before the pushState will fail at use-time with InvalidRefError —

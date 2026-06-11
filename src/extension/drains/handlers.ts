@@ -142,14 +142,8 @@ interface ReadConsoleResult {
     cleared:  boolean
 }
 
-function parseReadConsoleParams(raw: unknown): ReadConsoleParams {
-    if(!isObject(raw)) {
-        throw new InvalidParamsError('read_console_messages: params must be an object');
-    }
-    const { tabId, pattern, onlyErrors, limit, clear } = raw;
-    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
-        throw new InvalidParamsError('read_console_messages: tabId must be an integer', { received: tabId });
-    }
+/** Validate the pattern field and throw on malformed or oversized values. */
+function validatePattern(pattern: unknown): void {
     if(pattern !== undefined && typeof pattern !== 'string') {
         throw new InvalidParamsError('read_console_messages: pattern must be a string', { received: pattern });
     }
@@ -161,6 +155,10 @@ function parseReadConsoleParams(raw: unknown): ReadConsoleParams {
             { length: pattern.length, max: MAX_PATTERN_LENGTH }
         );
     }
+}
+
+/** Validate optional read_console_messages fields; throw on invalid values. */
+function validateConsoleOptionals(onlyErrors: unknown, limit: unknown, clear: unknown): void {
     if(onlyErrors !== undefined && typeof onlyErrors !== 'boolean') {
         throw new InvalidParamsError('read_console_messages: onlyErrors must be a boolean', { received: onlyErrors });
     }
@@ -170,6 +168,18 @@ function parseReadConsoleParams(raw: unknown): ReadConsoleParams {
     if(clear !== undefined && typeof clear !== 'boolean') {
         throw new InvalidParamsError('read_console_messages: clear must be a boolean', { received: clear });
     }
+}
+
+function parseReadConsoleParams(raw: unknown): ReadConsoleParams {
+    if(!isObject(raw)) {
+        throw new InvalidParamsError('read_console_messages: params must be an object');
+    }
+    const { tabId, pattern, onlyErrors, limit, clear } = raw;
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('read_console_messages: tabId must be an integer', { received: tabId });
+    }
+    validatePattern(pattern);
+    validateConsoleOptionals(onlyErrors, limit, clear);
     const out: ReadConsoleParams = {
         tabId,
         limit: typeof limit === 'number' ? Math.floor(limit) : DEFAULT_CONSOLE_LIMIT,

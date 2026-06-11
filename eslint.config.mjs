@@ -116,6 +116,26 @@ const eslintConfig = [
         }
     },
     {
+        // ── Test-scope rule overrides ────────────────────────────────────────
+        // These rules are intentionally relaxed for test files only.
+        files: ['tests/**/*.ts'],
+        rules: {
+            // bun-types declares async .rejects matchers as void but they return
+            // a promise that MUST be awaited; the rule's fix would drop the await
+            // and silently break assertions. Turn off for tests to avoid false positives.
+            '@typescript-eslint/no-confusing-void-expression': 'off',
+
+            // Sequential awaits inside test loops are deliberate — they sequence
+            // deterministic steps in fake-timer driven tests. Not a real perf concern.
+            'no-await-in-loop': 'off',
+
+            // Bun test runner has no Node fs-sync concern; `n/no-sync` false-positives
+            // on any test helper whose name happens to end in 'Sync' (e.g. `expectSync`,
+            // which asserts a result is synchronous — not an fs sync call).
+            'n/no-sync': 'off',
+        },
+    },
+    {
         files:   ['tests/**/*.ts'],
         plugins: {
             jest:                     jestPlugin,

@@ -180,6 +180,7 @@ export const REDACTED_PLACEHOLDER = '<redacted>';
  * fragments (e.g. `#section-name`) and fragments that don't tokenize as
  * `k=v&k2=v2` are left untouched.
  */
+// eslint-disable-next-line sonarjs/cognitive-complexity -- URL redaction has inherently branchy structure (try-parse, userinfo, query-params, fragment, base-stripping); each branch is a distinct privacy concern and extracting them would obscure the flow
 export function redactUrl(url: string): string {
     if(url === '') {
         return url;
@@ -774,41 +775,52 @@ interface FetchMeta {
     requestTruncated?: boolean
 }
 
-function extractFetchMeta(input: unknown, init: unknown): FetchMeta {
-    let method = 'GET';
-    let url = '';
-    const requestHeaders: Record<string, string> = {};
-
-    // input: Request | URL | string
+/**
+ * Parse the `input` argument (first arg of `fetch`) into `{ url, method }` and
+ * merge any headers it carries into `requestHeaders`. Handles `string`,
+ * `URL`, and `Request`-shaped objects.
+ */
+function applyFetchInput(
+    input: unknown,
+    into: { url: string, method: string },
+    requestHeaders: Record<string, string>
+): void {
     if(typeof input === 'string') {
-        url = input;
+        into.url = input;
     } else if(input instanceof URL) {
-        url = input.toString();
+        into.url = input.toString();
     } else if(typeof input === 'object' && input !== null) {
         const r = input as { url?: unknown, method?: unknown, headers?: unknown };
         if(typeof r.url === 'string') {
-            url = r.url;
+            into.url = r.url;
         }
         if(typeof r.method === 'string') {
-            method = r.method;
+            into.method = r.method;
         }
         if(r.headers !== undefined) {
             mergeHeaders(requestHeaders, r.headers);
         }
     }
+}
+
+function extractFetchMeta(input: unknown, init: unknown): FetchMeta {
+    const mutable = { method: 'GET', url: '' };
+    const requestHeaders: Record<string, string> = {};
+
+    applyFetchInput(input, mutable, requestHeaders);
 
     // init: RequestInit overrides
     if(typeof init === 'object' && init !== null) {
         const i = init as { method?: unknown, headers?: unknown, body?: unknown };
         if(typeof i.method === 'string') {
-            method = i.method;
+            mutable.method = i.method;
         }
         if(i.headers !== undefined) {
             mergeHeaders(requestHeaders, i.headers);
         }
     }
 
-    const out: FetchMeta = { method: method.toUpperCase(), url: redactUrl(url) };
+    const out: FetchMeta = { method: mutable.method.toUpperCase(), url: redactUrl(mutable.url) };
     if(Object.keys(requestHeaders).length > 0) {
         out.requestHeaders = redactHeaders(requestHeaders);
     }
@@ -866,30 +878,40 @@ interface IterableHeadersLike {
     entries: () => Iterable<[string, string]>
 }
 
+/** Merge a `Headers`-like object (has `.entries()`) into `out`. Returns `true` on success. */
+function mergeHeadersEntries(out: Record<string, string>, headers: IterableHeadersLike): boolean {
+    try {
+        for(const [key, value] of headers.entries()) {
+            if(typeof key === 'string' && typeof value === 'string') {
+                out[key.toLowerCase()] = value;
+            }
+        }
+        return true;
+    } catch{
+        return false; // fall through to other shapes
+    }
+}
+
+/** Merge a `[k, v][]` array of header pairs into `out`. */
+function mergeHeadersArray(out: Record<string, string>, headers: unknown[]): void {
+    for(const pair of headers) {
+        if(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+            out[pair[0].toLowerCase()] = pair[1];
+        }
+    }
+}
+
 function mergeHeaders(out: Record<string, string>, headers: unknown): void {
     if(typeof headers !== 'object' || headers === null) {
         return;
     }
     // Headers instance: prefer `entries()` (typed Iterable<[string,string]>).
     const maybeEntries = (headers as { entries?: unknown }).entries;
-    if(typeof maybeEntries === 'function') {
-        try {
-            for(const [key, value] of (headers as IterableHeadersLike).entries()) {
-                if(typeof key === 'string' && typeof value === 'string') {
-                    out[key.toLowerCase()] = value;
-                }
-            }
-            return;
-        } catch{
-            // fall through to other shapes
-        }
+    if(typeof maybeEntries === 'function' && mergeHeadersEntries(out, headers as IterableHeadersLike)) {
+        return;
     }
     if(Array.isArray(headers)) {
-        for(const pair of headers) {
-            if(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
-                out[pair[0].toLowerCase()] = pair[1];
-            }
-        }
+        mergeHeadersArray(out, headers);
         return;
     }
     // H3: Object.entries can throw on exotic Proxy objects (e.g. Apollo
@@ -953,6 +975,7 @@ interface ResponseLike {
  * continuation bytes (`10xxxxxx`) so the captured string never contains a
  * U+FFFD replacement char from a half-decoded codepoint.
  */
+// eslint-disable-next-line sonarjs/cognitive-complexity -- streaming read loop has inherent branch density: chunk cap, timeout race, reader cancel, releaseLock, try/finally teardown; extracting sub-functions would require threading reader/chunks/truncated through multiple extra scopes
 async function streamCapBody(
     body: ReadableStreamLike,
     maxBytes: number
@@ -980,6 +1003,7 @@ async function streamCapBody(
 
     try {
         while(true) {
+            // eslint-disable-next-line no-await-in-loop -- stream reader.read() loop is intrinsically sequential; each chunk must be awaited before the next
             const raceResult = await Promise.race([reader.read(), timeoutRace]);
             if(raceResult === 'timeout') {
                 // Time limit reached — cancel the reader and mark as truncated.
@@ -1010,6 +1034,7 @@ async function streamCapBody(
                 truncated = true;
                 if(typeof reader.cancel === 'function') {
                     try {
+                        // eslint-disable-next-line no-await-in-loop -- stream cancel() must be awaited to ensure clean teardown before breaking out of the loop
                         await reader.cancel();
                     } catch{
                         // best-effort: some shims don't support cancellation
@@ -1052,6 +1077,7 @@ async function streamCapBody(
     return { value: text, truncated };
 }
 
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- network capture has inherent branch density: status, headers, body-clone/stream/text, redaction, error handling; each branch is a distinct capture concern
 async function cloneAndCapture(res: unknown, meta: FetchMeta, start: number): Promise<void> {
     if(typeof res !== 'object' || res === null) {
         return;

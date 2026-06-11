@@ -167,6 +167,7 @@ function looksLikeIpv4Attempt(host: string): boolean {
  * Input is the **post-`resolveUrl`** form (so a bare `example.com` has
  * already been promoted to `https://example.com`).
  */
+// eslint-disable-next-line complexity -- security-sensitive URL allow-list; each branch is a distinct validation rule and restructuring would obscure the intent or risk merging unrelated checks
 export function validateNavigationUrl(resolved: string): string {
     // Allow relative paths through unchanged — the browser resolves them
     // against the tab's current document origin and they cannot
@@ -178,7 +179,7 @@ export function validateNavigationUrl(resolved: string): string {
     let parsed: URL;
     try {
         parsed = new URL(resolved);
-    } catch {
+    } catch{
         throw new InvalidUrlError(
             `navigate: URL "${resolved}" is malformed`,
             { url: resolved, reason: InvalidUrlReason.MalformedUrl }
@@ -200,7 +201,7 @@ export function validateNavigationUrl(resolved: string): string {
     // `URL` parses `about:blank` with `pathname:"blank"` and `href:"about:blank"`.
     if(scheme === 'about' && parsed.href !== 'about:blank') {
         throw new InvalidUrlError(
-            `navigate: only "about:blank" is permitted on the about: scheme`,
+            'navigate: only "about:blank" is permitted on the about: scheme',
             { url: resolved, reason: InvalidUrlReason.DisallowedScheme, scheme }
         );
     }

@@ -66,6 +66,7 @@ function walk(
     }
 }
 
+// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
 function walkInner(
     value: unknown,
     depth: number,

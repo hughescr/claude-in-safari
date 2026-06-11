@@ -139,21 +139,12 @@ const MAX_DEPTH = 100;
  */
 const MAX_READ_PAGE_CHARS = 5_000_000;
 
-function parseReadPageParams(raw: unknown): ReadPageParams {
-    if(!isObject(raw)) {
-        throw new InvalidParamsError('read_page: params must be an object');
+/** Validate the max_chars field and throw on malformed or out-of-range values. */
+function validateMaxChars(maxChars: unknown): void {
+    if(maxChars === undefined) {
+        return;
     }
-    const { tabId, depth, filter, max_chars: maxChars, ref_id: refId } = raw;
-    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
-        throw new InvalidParamsError('read_page: tabId must be an integer', { received: tabId });
-    }
-    if(depth !== undefined && (typeof depth !== 'number' || !Number.isFinite(depth) || depth < 0)) {
-        throw new InvalidParamsError('read_page: depth must be a non-negative number', { received: depth });
-    }
-    if(filter !== undefined && filter !== 'interactive' && filter !== 'all') {
-        throw new InvalidParamsError('read_page: filter must be "interactive" or "all"', { received: filter });
-    }
-    if(maxChars !== undefined && (typeof maxChars !== 'number' || maxChars <= 0)) {
+    if(typeof maxChars !== 'number' || maxChars <= 0) {
         throw new InvalidParamsError('read_page: max_chars must be a positive number', { received: maxChars });
     }
     // Upper-bound check (review pass #14 fix #4). Reject explicitly rather
@@ -162,12 +153,23 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
     // or buggy generator. Hard rejection makes the bug obvious; silent
     // clamp would produce a confusing partial tree at 5 MB without an
     // error to investigate.
-    if(typeof maxChars === 'number' && maxChars > MAX_READ_PAGE_CHARS) {
+    if(maxChars > MAX_READ_PAGE_CHARS) {
         throw new InvalidParamsError(
             `read_page: max_chars exceeds ${MAX_READ_PAGE_CHARS.toString()} (got ${maxChars.toString()})`,
             { received: maxChars, limit: MAX_READ_PAGE_CHARS }
         );
     }
+}
+
+/** Validate read_page optional fields; throw on invalid values. */
+function validateReadPageFields(depth: unknown, filter: unknown, maxChars: unknown, refId: unknown): void {
+    if(depth !== undefined && (typeof depth !== 'number' || !Number.isFinite(depth) || depth < 0)) {
+        throw new InvalidParamsError('read_page: depth must be a non-negative number', { received: depth });
+    }
+    if(filter !== undefined && filter !== 'interactive' && filter !== 'all') {
+        throw new InvalidParamsError('read_page: filter must be "interactive" or "all"', { received: filter });
+    }
+    validateMaxChars(maxChars);
     if(refId !== undefined) {
         // Allowlist enforcement at the boundary. `read_page` is the only entry
         // path that lets the model re-root the walk at a previously-allocated
@@ -176,6 +178,17 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
         // to the page-world WeakMap registry lookup.
         validateRefId(refId, 'read_page');
     }
+}
+
+function parseReadPageParams(raw: unknown): ReadPageParams {
+    if(!isObject(raw)) {
+        throw new InvalidParamsError('read_page: params must be an object');
+    }
+    const { tabId, depth, filter, max_chars: maxChars, ref_id: refId } = raw;
+    if(typeof tabId !== 'number' || !Number.isInteger(tabId)) {
+        throw new InvalidParamsError('read_page: tabId must be an integer', { received: tabId });
+    }
+    validateReadPageFields(depth, filter, maxChars, refId);
     const out: ReadPageParams = { tabId };
     if(typeof depth === 'number') {
         // Clamp to MAX_DEPTH at the boundary. Documented as silent (not

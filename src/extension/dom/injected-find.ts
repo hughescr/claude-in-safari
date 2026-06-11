@@ -285,6 +285,7 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
         // surrogate pair straddling position 100 is never split into a lone
         // surrogate. The spread iterator yields Unicode scalar values, not
         // UTF-16 code units, so emoji and supplementary CJK are handled safely.
+        // eslint-disable-next-line @typescript-eslint/no-misused-spread -- deliberate code-point-aware iteration via string iterator; surrogate-pair safety requires Unicode scalar values, not UTF-16 code units
         const codePoints = [...displayText];
         return { score: best, text: codePoints.length > 100 ? `${codePoints.slice(0, 100).join('')}…` : displayText };
     }

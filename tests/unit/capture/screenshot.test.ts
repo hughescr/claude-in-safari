@@ -35,11 +35,11 @@ interface FakeBrowser {
 }
 
 interface FakeBrowserOpts {
-    tabs?:                { id: number, windowId: number }[]
+    tabs?:                 { id: number, windowId: number }[]
     /** Make tabs.update throw "no tab with id" to simulate a race. */
-    updateRejectNoTab?:   boolean
+    updateRejectNoTab?:    boolean
     /** Make windows.update throw to simulate sandbox failure. */
-    windowsUpdateThrows?: boolean
+    windowsUpdateThrows?:  boolean
     /**
      * Per-call queue for `tabs.query({active:true,windowId})`. Each call
      * shifts the head; if exhausted, returns the head of the most recent
@@ -47,17 +47,17 @@ interface FakeBrowserOpts {
      * `undefined` for "no active tab"). Lets tests simulate N-01 races —
      * "wrong tab on attempt 1, right tab on attempt 2".
      */
-    activeTabSequence?:   (number | undefined)[]
+    activeTabSequence?:    (number | undefined)[]
     /**
      * Make `tabs.query` itself throw — used to test the verify-failure
      * fallthrough (treated as a mismatch, loop keeps retrying).
      */
-    queryThrows?:         boolean
+    queryThrows?:          boolean
     /**
      * If set, omit `tabs.query` from the runtime surface — tests the
      * minimal-browser fallthrough to H-01-only behaviour.
      */
-    omitQuery?:           boolean
+    omitQuery?:            boolean
     /**
      * If set, `captureVisibleTab` throws this error message. Used to test
      * the defense-in-depth activeTab-permission path.
@@ -208,7 +208,7 @@ describe('captureTabScreenshot — H-01 pre-capture activation', () => {
         // enhancements — capture must still succeed.
         const minimalBrowser = {
             tabs: {
-                get: (_tabId: number) => Promise.resolve({ windowId: 100 }),
+                get:               (_tabId: number) => Promise.resolve({ windowId: 100 }),
                 captureVisibleTab: (_w: number | undefined, _o: { format?: 'png' | 'jpeg' }) =>
                     Promise.resolve('data:image/png;base64,YYY'),
             },

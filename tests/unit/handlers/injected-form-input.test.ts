@@ -413,7 +413,7 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
         ];
         // Pre-stage one option as already selected to prove the early
         // return leaves the DOM untouched.
-        opts[0].selected = true;
+        opts[0]!.selected = true; // opts is freshly built with 2 elements above
         const sel = new FakeSelect({ multiple: true, options: opts });
         restore = installDoc(makeDoc(sel), FakeSelect);
         installRegistry({ inj_0: sel });

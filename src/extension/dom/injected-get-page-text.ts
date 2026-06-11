@@ -210,7 +210,7 @@ export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetP
     // attack surface as anything else we read off the page DOM (the page
     // already controls its own content). We accept it.
     //
-    // eslint-disable-next-line unicorn/prefer-dom-node-text-content -- intentional: layout-aware visibility filtering AND PII surface elimination (L-03/L-04). textContent surfaces script/style/hidden chrome verbatim.
+    // eslint-disable-next-line unicorn/prefer-dom-node-text-content, @typescript-eslint/no-unnecessary-condition -- unicorn: intentional, innerText is layout-aware (PII filter L-03/L-04); no-unnecessary-condition: defensive guard, innerText can be absent in page-world contexts despite DOM types
     const raw = body.innerText ?? '';
 
     // Truncate at the UTF-8 byte budget using the same clean-cut helper as

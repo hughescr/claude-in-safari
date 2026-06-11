@@ -316,7 +316,7 @@ describe('read_network_requests', () => {
             /** Pull the sole entry out of a result, failing loudly if absent. */
             function only(result: { requests: DrainNetworkEntry[] }): DrainNetworkEntry {
                 expect(result.requests).toHaveLength(1);
-                return result.requests[0];
+                return result.requests[0]!; // toHaveLength(1) asserted above
             }
 
             it('defaults to "all" when details is omitted (backward compatibility)', async () => {

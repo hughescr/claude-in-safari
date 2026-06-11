@@ -150,8 +150,8 @@ function parseParams(raw: unknown): BatchParams {
  * checks to decide whether to abort the rest of the batch.
  */
 interface WaitOutcome {
-    ok:    boolean
-    code?: string
+    ok:      boolean
+    code?:   string
     reason?: string
 }
 
@@ -172,6 +172,37 @@ async function maybeWaitForLoad(action: BatchAction, navWait: NavWaitFn): Promis
     }
     const waitResult = await navWait(tabId);
     return { ok: waitResult.ok, code: waitResult.code, reason: waitResult.reason };
+}
+
+/**
+ * After a `navigate` step that succeeded, check whether the wait reported
+ * `invalid_url` and, if so, return the error entry to push and a flag to stop.
+ * Returns `undefined` when the navigate completed normally (push `entry` as-is
+ * and continue).
+ */
+async function checkNavigateWait(
+    action: BatchAction,
+    entry:  BatchOk,
+    navWait: NavWaitFn
+): Promise<{ stopEntry: BatchErr } | undefined> {
+    const waitOutcome = await maybeWaitForLoad(action, navWait);
+    if(!waitOutcome.ok) {
+        entry.waitedForLoad = false;
+    }
+    if(waitOutcome.code === ErrorCode.InvalidUrl) {
+        return {
+            stopEntry: {
+                ok:    false,
+                name:  action.name,
+                error: {
+                    code:    ErrorCode.InvalidUrl,
+                    message: 'navigate: tab did not begin loading within the short pre-check window; URL is likely invalid',
+                    data:    { reason: 'no_load_event' },
+                },
+            },
+        };
+    }
+    return undefined;
 }
 
 function shapeError(name: string, err: unknown): BatchErr {
@@ -222,38 +253,18 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
 
                 // After a navigate step, wait for the tab to finish loading so
                 // subsequent batch steps see the new page's DOM.
-                let invalidUrlWait = false;
+                // H-03: `checkNavigateWait` converts an `invalid_url` no-event
+                // outcome into a typed stop — Safari accepted the URL but never
+                // started loading (e.g. `chrome://bogus`); abort the rest of
+                // the batch rather than burning 10 s on every subsequent step.
                 if(action.name === 'navigate' && navWait !== undefined) {
                     // eslint-disable-next-line no-await-in-loop -- sequential by design; must await before next step.
-                    const waitOutcome = await maybeWaitForLoad(action, navWait);
-                    if(!waitOutcome.ok) {
-                        entry.waitedForLoad = false;
+                    const stopResult = await checkNavigateWait(action, entry, navWait);
+                    if(stopResult !== undefined) {
+                        results.push(stopResult.stopEntry);
+                        stoppedAt = index;
+                        break;
                     }
-                    // H-03: if the post-navigate wait reports `invalid_url`
-                    // (no `tabs.onUpdated` event within the short window),
-                    // convert the navigate step result into a typed error and
-                    // abort the rest of the batch. The wait fires this when
-                    // Safari accepted the URL syntactically but never started
-                    // loading — e.g. `chrome://bogus`. Continuing the batch
-                    // would burn ~10 s of mailbox time on every subsequent
-                    // step against a tab that never finished loading.
-                    if(waitOutcome.code === ErrorCode.InvalidUrl) {
-                        invalidUrlWait = true;
-                    }
-                }
-
-                if(invalidUrlWait) {
-                    results.push({
-                        ok:    false,
-                        name:  action.name,
-                        error: {
-                            code:    ErrorCode.InvalidUrl,
-                            message: 'navigate: tab did not begin loading within the short pre-check window; URL is likely invalid',
-                            data:    { reason: 'no_load_event' },
-                        },
-                    });
-                    stoppedAt = index;
-                    break;
                 }
 
                 results.push(entry);

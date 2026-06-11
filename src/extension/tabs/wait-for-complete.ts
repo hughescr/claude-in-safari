@@ -202,12 +202,18 @@ export function waitForTabComplete(
         //      fire; `settled` flag prevents double-resolution).
         //   2. throws (tab gone): settle tab_gone.
         //   3. status !== 'complete': do nothing — wait for the listener.
-        resolved.tabs.get(tabId).then(
+        // Probe current tab state. Two-arg .then is intentional: the reject
+        // arm (tab_gone) must NOT chain into the resolve arm. The entire
+        // chain is fire-and-forget; settled flag prevents double-resolution.
+        // eslint-disable-next-line promise/prefer-catch -- two-arg form keeps reject arm isolated from resolve arm
+        void resolved.tabs.get(tabId).then(
             (tab) => {
                 if(tab.status === 'complete') {
                     settle({ ok: true });
                 }
-                // Otherwise (still loading): listener will fire when done.
+                // Still loading: listener will fire. Explicit undefined return
+                // satisfies promise/always-return for the fall-through path.
+                return undefined;
             },
             () => {
                 // Tab may have been removed between the navigate call and now.

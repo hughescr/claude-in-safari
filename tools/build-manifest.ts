@@ -36,6 +36,16 @@ async function readPackageVersion(packageJsonPath: string): Promise<string> {
     return pkg.version;
 }
 
+/** Returns `true` when every element of `components` is a valid MV3 version component (0–65535). */
+function allValidMv3Components(components: number[]): boolean {
+    for(const c of components) {
+        if(!Number.isFinite(c) || c < 0 || c > 65_535) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * Convert raw `git describe --tags --dirty` output to a valid Manifest V3
  * version string (1–4 dot-separated non-negative integers, each ≤ 65535).
@@ -88,10 +98,8 @@ export function sanitizeGitDescribe(raw: string): string | undefined {
     const components = numericPart.split('.').map(s => Number.parseInt(s, 10));
 
     // Validate each base component is a non-negative integer ≤ 65535.
-    for(const c of components) {
-        if(!Number.isFinite(c) || c < 0 || c > 65_535) {
-            return undefined;
-        }
+    if(!allValidMv3Components(components)) {
+        return undefined;
     }
 
     // Cap to 4 components before appending the commit distance.
@@ -134,7 +142,7 @@ async function deriveVersionFromGit(cwd: string): Promise<string | undefined> {
             return undefined;
         }
         return sanitizeGitDescribe(raw);
-    } catch {
+    } catch{
         // git binary missing, or spawn failed for any other reason.
         return undefined;
     }

@@ -121,7 +121,7 @@ interface InjectDeps {
      * Browser API surface. The caller (`background/index.ts`) is responsible
      * for resolving `browser ?? chrome` and asserting the shape.
      */
-    browser: InjectBrowserApi
+    browser:  InjectBrowserApi
     /**
      * Self-contained function whose `.toString()` body contains the entire
      * page-world bundle IIFE. Built by `tools/build-extension.ts` from
@@ -134,7 +134,7 @@ interface InjectDeps {
      * IIFE-shaped (`(() => { ... })();`) and self-contained, so wrapping it in
      * a no-arg function preserves correctness.
      */
-    func: () => void
+    func:     () => void
     /**
      * Optional error reporter. Defaults to no-op. Production wiring leaves
      * this undefined — the legacy `<script>`-tag path may still succeed on

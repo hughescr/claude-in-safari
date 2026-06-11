@@ -561,7 +561,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
             // `createElement` return.
             // eslint-disable-next-line prefer-const -- declare-then-init pattern; assigned below where the timer / element are constructed, but cleanup needs the binding in scope first
             let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-            // eslint-disable-next-line prefer-const -- declare-then-init pattern; assigned below after createElement, but cleanup needs the binding in scope first
+
             let scriptEl: Element | undefined;
 
             interface ScriptTagEventDetail {
@@ -628,7 +628,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                         name:    typeof err?.name === 'string' ? err.name : 'Error',
                         message: typeof err?.message === 'string' ? err.message : '[unknown]',
                     },
-                    via:   'script-tag',
+                    via: 'script-tag',
                 });
             }
 
@@ -650,7 +650,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                         name:    'EvalError',
                         message: 'script-tag fallback: CSP blocked the inline script or it never dispatched (likely strict CSP without a usable nonce)',
                     },
-                    via:   'script-tag',
+                    via: 'script-tag',
                 });
             }, SCRIPT_TAG_TIMEOUT_MS);
 
@@ -679,8 +679,9 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                 // but at runtime can be `null` on `XMLDocument` / test stubs.
                 // Use `??` and a single nullish check before reaching for
                 // `append`.
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: DOM lib declares head/documentElement non-null but real-world DOMs return null on detached/XML/stubbed docs
                 const head = doc.head ?? doc.documentElement;
-                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, sonarjs/different-types-comparison -- DOM lib narrows to non-null but real-world DOMs return null on detached / XML / stubbed docs
+                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition, eqeqeq -- intentional null-or-undefined check; == null catches both null and undefined for robustness in detached/XML/stubbed DOMs
                 if(head == null) {
                     safeResolve({
                         ok:    false,
@@ -698,7 +699,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                         name:    typeof err.name === 'string' ? err.name : 'Error',
                         message: typeof err.message === 'string' ? err.message : String(e),
                     },
-                    via:   'script-tag',
+                    via: 'script-tag',
                 });
             }
         });

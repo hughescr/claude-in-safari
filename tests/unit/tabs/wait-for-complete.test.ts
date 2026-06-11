@@ -350,8 +350,8 @@ describe('waitForTabComplete', () => {
         // release it, simulating a slow IPC round-trip. Meanwhile we fire
         // `onUpdated` with status='complete' while get is still pending.
         let resolveGet!: (tab: { status?: string }) => void;
-        const getPromise = new Promise<{ status?: string }>((res) => {
-            resolveGet = res;
+        const getPromise = new Promise<{ status?: string }>((resolve) => {
+            resolveGet = resolve;
         });
 
         const onUpdated = makeMockListenerSet<MockOnUpdatedListener>();
@@ -405,8 +405,8 @@ describe('waitForTabComplete', () => {
         // Variant: probe resolves first, then listener fires. Should still
         // settle exactly once.
         let resolveGet!: (tab: { status?: string }) => void;
-        const getPromise = new Promise<{ status?: string }>((res) => {
-            resolveGet = res;
+        const getPromise = new Promise<{ status?: string }>((resolve) => {
+            resolveGet = resolve;
         });
 
         const onUpdated = makeMockListenerSet<MockOnUpdatedListener>();
