@@ -128,6 +128,29 @@ public entry-point per module; deeper paths are private.
 `bun run test:full` runs everything on the TS side; the Swift XCTest
 suites run separately via `cd app && xcodebuild test …`.
 
+## Tooling gates (TS)
+
+- **Lint** (`bun run lint`): zero warnings enforced (`--max-warnings 0`). Any
+  `eslint-disable` comment must include a `-- <description>` explanation
+  (`@eslint-community/eslint-comments/require-description` is `warn`, so
+  description-free disables fail the gate too).
+- **`noUncheckedIndexedAccess`** is on in `tsconfig.json` (base config).
+  Array/object indexed access yields `T | undefined`; guard before use.
+- **Complexity threshold is 15** (`complexity` and
+  `sonarjs/cognitive-complexity` are `warn` at 15 — "low = readable").
+  Prefer extracting small helpers. Functions that genuinely cannot be split
+  (e.g. serialized via `toString` into the page world) carry justified
+  `eslint-disable` comments instead.
+
+## Page-world duplication convention
+
+Functions serialized into the page world via `Function.prototype.toString`
+(the `*Injected*` / shim functions) cannot share helpers across the
+`executeScript` boundary — there is no shared scope. Duplication between
+them is **intentional**. It is fenced with `// jscpd:ignore-start` /
+`// jscpd:ignore-end` markers, and `**/_generated/**` is excluded from the
+jscpd gate wholesale (`.jscpd.json`). Do not DRY these out.
+
 ## Build & run quickstart
 
 See [`README.md`](README.md) — "Install (developer)" and "Develop"

@@ -209,7 +209,8 @@ cd app && xcodebuild test         # Swift unit tests (XCTest target deferred —
 ```
 
 `bun run test:full` is the all-green TS gate; a clean run means
-everything except the deferred Xcode test target is happy.
+everything except the deferred Xcode test target is happy (lint runs
+with `--max-warnings 0` — any warning is a failure).
 
 ## Architecture overview
 
