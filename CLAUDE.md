@@ -114,7 +114,7 @@ public entry-point per module; deeper paths are private.
 3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
    CLI Swift script that decodes/re-encodes the same fixtures via the
    Swift `Envelope` Codable. This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, ~271 tests across 17 suites) —
+4. **Swift unit tests** (`xcodebuild test`, ~346 tests across 22 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -187,7 +187,10 @@ sandboxed-TCC permission model are documented in
   `com.rungie.claude-in-safari.worker`); the shim's first XPC `wake`
   (`MCPShim.sendWorkerWakeup` → `WorkerXPCListener`) demand-launches it, and
   the worker **idle-exits** (`exit(0)`, ~5 s grace in `WorkerSessionManager`)
-  after its last session drops, with launchd re-launching on the next wakeup.
+  after its last session drops — additionally gated on no connector UI window
+  being open (a `mayIdleExit` predicate wired from `runWorkerMode()`; the
+  timer re-arms when the window closes) — with launchd re-launching on the
+  next wakeup.
   Grants persist across re-launch (bundle-attributed, not residency-dependent),
   so the old resident-`KeepAlive` grant-persistence concern is moot. The
   shim hardens the idle-exit/mid-handshake race with a bounded

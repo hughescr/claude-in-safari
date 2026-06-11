@@ -725,7 +725,9 @@ that Mach port at load and demand-launches the worker on the shim's first XPC
 `wake` message (`MCPShim.sendWorkerWakeup` → `WorkerXPCListener`); the worker
 then self-binds the in-container rendezvous and serves N concurrent shims, and
 **idle-exits** (`exit(0)`, ~5 s grace in `WorkerSessionManager`) after its last
-session drops. launchd re-launches it on the next wakeup. This does NOT affect
+session drops — gated on no connector UI window being open (a `mayIdleExit`
+predicate wired from `runWorkerMode()`; the timer re-arms when the window
+closes). launchd re-launches it on the next wakeup. This does NOT affect
 attribution or entitlements: a re-launched worker is the same signed bundle
 with the same `AssociatedBundleIdentifiers`, so **prior Apple-Events /
 Post-Event grants persist across the idle-exit/re-launch** — grant persistence

@@ -282,7 +282,9 @@ Selected at launch in `App.swift` `main()`:
    `ToolDispatcher` keyed on that same `mcpUuid`, and an `MCPServer` over a
    `MailboxTransport`) built per shim session. After its **last** session
    drops, the worker **idle-exits** (`exit(0)`, ~5 s grace via
-   `WorkerSessionManager`) so launchd reclaims it; the next XPC wakeup
+   `WorkerSessionManager`; gated on a `mayIdleExit` predicate so it never
+   exits while a connector UI window is open — the timer re-arms when the
+   window closes) so launchd reclaims it; the next XPC wakeup
    demand-relaunches a fresh process that re-binds the rendezvous. Grant
    persistence does NOT depend on residency: a re-launched worker carries the
    same `AssociatedBundleIdentifiers`, so prior Apple-Events / Post-Event TCC
@@ -420,7 +422,8 @@ attributed; no work needed there).
 7. Worker lifecycle: ref-count active shim sessions (one per `mcpUuid`).
    **As built:** demand-launch via `MachServices` (`RunAtLoad=false` /
    `KeepAlive=false`) + **idle-exit** after the last session drops (~5 s
-   grace), with launchd re-launching on the next XPC wakeup. This replaced
+   grace; held off while a connector UI window is open via the `mayIdleExit`
+   predicate), with launchd re-launching on the next XPC wakeup. This replaced
    the resident-`KeepAlive` shape: grant persistence is bundle-attributed,
    not residency-dependent, so a re-launched worker keeps prior grants, and
    idle-exit avoids a permanently-resident login agent for an on-demand stdio
@@ -593,7 +596,8 @@ the wrong move.
   sandboxed shim may look it up with no extra entitlement) that multiplexes
   per-`mcpUuid`
   sessions over the App-Group Unix-domain socket mailbox and **idle-exits**
-  ~5 s after its last session drops. launchd re-launches it on the next
+  ~5 s after its last session drops (deferred while a connector UI window is
+  open). launchd re-launches it on the next
   shim XPC wakeup; grants persist across re-launch (bundle-attributed). The
   appex path is unchanged and was always correctly attributed.
 
@@ -638,7 +642,8 @@ the wrong move.
   shim → worker → appex and confirm the prompt attributes to "MCP
   Connector" (task #37 re-run through the XPC demand-launch path), run two
   concurrent shims with distinct `mcpUuid`s, confirm the worker **idle-exits**
-  ~5 s after the last session and **re-activates** on the next connect with
+  ~5 s after the last session (with the connector UI window closed — an open
+  window holds off idle-exit) and **re-activates** on the next connect with
   the TCC grant **persisting across the re-launch** (task #40 superseded —
   persistence is bundle-attributed, not residency-dependent). If a re-launched
   worker re-prompts, the bundle-stable-grant assumption is broken — escalate
