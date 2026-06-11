@@ -226,6 +226,28 @@ setup' section at the top of this script. The 'Apple Distribution: Craig \
 Hughes (GVYZ6YPF25)' cert must also be in your login keychain (automatic \
 signing picks the cert but does not install it)."
 
+# ---------------------------------------------------------------------------
+# 4a. Empirical private-symbol scan (App Store Guideline 2.5.1 gate).
+#     Asserts the built app + embedded appex binaries contain NO
+#     responsibility_spawnattrs_setdisclaim (or related private) symbol —
+#     the exact thing that got submission ea207308 rejected. Run BEFORE the
+#     slow export/upload steps so a regression fails fast. See
+#     docs/TCC_RESPONSIBILITY.md §3 / §4 and
+#     app/scripts/verify-no-private-symbols.sh.
+# ---------------------------------------------------------------------------
+step "Scanning for banned private symbols (nm/strings/otool on .app + .appex)"
+# The .app lives under Products/Applications/ inside the .xcarchive.
+# Glob for exactly one .app rather than hard-coding the CFBundleName.
+_APP_GLOB=("${ARCHIVE_PATH}/Products/Applications/"*.app)
+if [[ "${#_APP_GLOB[@]}" -ne 1 || ! -d "${_APP_GLOB[0]}" ]]; then
+    die "Expected exactly one .app under ${ARCHIVE_PATH}/Products/Applications/ \
+but found ${#_APP_GLOB[@]}. Cannot run private-symbol scan."
+fi
+_ARCHIVED_APP="${_APP_GLOB[0]}"
+bash "${SCRIPT_DIR}/verify-no-private-symbols.sh" "${_ARCHIVED_APP}" \
+    || die "Private-symbol scan failed — see output above. \
+Do NOT submit to the App Store. (docs/TCC_RESPONSIBILITY.md §3)"
+
 step "Writing ExportOptions.plist (method=${EXPORT_METHOD}, signingStyle=automatic)"
 cat > "${EXPORT_OPTIONS_PLIST}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
