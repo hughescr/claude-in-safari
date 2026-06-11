@@ -146,7 +146,12 @@ function findTabsUpdate(browser: ComputerBrowserApi): TabsUpdateLike['update'] |
     // boundary cast: ComputerBrowserApi is a minimal structural type; tabs.update exists at runtime but is not declared to avoid over-constraining the interface
     const t = (browser as unknown as { tabs?: { update?: unknown } }).tabs;
     if(t && typeof t.update === 'function') {
-        return t.update as TabsUpdateLike['update'];
+        // Bind to `t` so the method is not called detached — Safari's WebExtension
+        // API methods lose their `this` binding when extracted from their host
+        // object (same class of bug as connectNative; see connect.ts). Without
+        // the bind, `tabs.update({active:true})` fires `onDisconnect` immediately
+        // in Safari 26.
+        return t.update.bind(t) as TabsUpdateLike['update'];
     }
     return undefined;
 }

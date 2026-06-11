@@ -678,4 +678,54 @@ describe('computer', () => {
         await expect(handler({ action: 'screenshot', tabId: 99 }, TEST_CTX))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
+
+    describe('findTabsUpdate binding (Safari WebExtension this-binding fix)', () => {
+        // Safari WebExtension API methods lose their `this` binding when extracted
+        // from their host object. `findTabsUpdate` must return `t.update.bind(t)`
+        // so the call in `doResolveOnly` doesn't throw when invoked detached.
+        // This test uses a fake `tabs` host whose `update` method throws when
+        // called with a detached `this` (not the original `tabs` object).
+
+        it('calls tabs.update with correct this binding via _resolveOnly path', async () => {
+            resetRefMapForTesting();
+            const entry = refMap.allocate(1, MCP_A, 'inj_bind_test');
+
+            // Track calls and validate `this`
+            const tabsUpdateCalls: { tabId: number, thisIsCorrect: boolean }[] = [];
+
+            // Build a browser that adds a `tabs.update` method which records
+            // whether `this` is the `tabs` object (i.e., binding was preserved).
+            const base = makeBrowser({
+                executeScriptStub: () => ({ found: true, x: 5, y: 10, visible: true }),
+            });
+
+            // Augment the base browser with a this-sensitive tabs.update.
+            // We define it as a regular function (not arrow) so `this` reflects
+            // the actual receiver at call time.
+            // boundary cast: extend FakeBrowser tabs shape at runtime for the binding test
+            const augmented = base as typeof base & {
+                tabs: typeof base.tabs & {
+                    update: (tabId: number, props: { active?: boolean }) => Promise<unknown>
+                }
+            };
+            (augmented.tabs as Record<string, unknown>).update = function(this: unknown, tabId: number) {
+                tabsUpdateCalls.push({ tabId, thisIsCorrect: this === augmented.tabs });
+                return Promise.resolve({});
+            };
+
+            const handler = buildComputerHandler({ browser: augmented, refMap });
+            await handler({
+                action:       'left_click',
+                tabId:        1,
+                ref:          entry.refId,
+                _resolveOnly: true,
+            }, TEST_CTX);
+
+            expect(tabsUpdateCalls).toHaveLength(1);
+            expect(tabsUpdateCalls[0]?.tabId).toBe(1);
+            // The binding fix: `this` inside `update` must be the `tabs` object.
+            // Before the fix, `this` would be `undefined` (strict mode) or `global`.
+            expect(tabsUpdateCalls[0]?.thisIsCorrect).toBe(true);
+        });
+    });
 });
