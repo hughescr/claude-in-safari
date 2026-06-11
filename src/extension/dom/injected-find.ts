@@ -82,6 +82,7 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
      * fix class as `PAGE_WORLD_VALUE_ARRAY_CAP` in `injected-form-input.ts`
      * (commit 9fb8951) and `javascriptInjected` helpers (commit b1e44e0).
      */
+    // jscpd:ignore-start
     const PAGE_WORLD_QUERY_CAP = 1024;
     if(args.query.length > PAGE_WORLD_QUERY_CAP) {
         return { matches: [], total: 0 };
@@ -225,6 +226,7 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
         walkText(el);
         return parts.join('');
     }
+    // jscpd:ignore-end
 
     function scoreString(haystack: string): number {
         const h = haystack.toLowerCase().trim();

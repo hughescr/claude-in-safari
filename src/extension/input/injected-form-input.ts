@@ -105,6 +105,7 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
     // mirrors the other reject-early paths in this function (no DOM
     // mutation, no event dispatch).
     if(Array.isArray(args.value) && args.value.length > PAGE_WORLD_VALUE_ARRAY_CAP) {
+    // jscpd:ignore-start
         return { applied: false, value: echoValue(args.value), reason: 'value-array-too-long' };
     }
 
@@ -166,6 +167,7 @@ export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInpu
         return { applied: false, value: echoValue(args.value), reason: 'stale_generation' };
     }
     const el: Element = candidate;
+    // jscpd:ignore-end
 
     // eslint-disable-next-line unicorn/consistent-function-scoping -- nested helper kept inside so the entire body serializes as a single self-contained function for executeScript({ func }).
     function fire(target: Element): void {

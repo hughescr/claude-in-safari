@@ -141,6 +141,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
      * Kept inside the function body so the entire payload is self-contained
      * under `.toString()` serialization.
      */
+    // jscpd:ignore-start
     interface RegistryEntry {
         weakRef:    WeakRef<Element>
         generation: number
@@ -169,6 +170,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         generation: 0,
     };
     const registry = gThis[REGISTRY_KEY] as Registry;
+    // jscpd:ignore-end
 
     // Resolve the rootRefKey through the page-world registry. The key was
     // originally produced by this function or `findInjected`'s registerElement,
@@ -222,6 +224,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     // bumped value; refs from prior passes retain their old generation and
     // become stale to downstream consumers (form_input, click, etc.) that
     // resolve via `probeRefInjected`.
+    // jscpd:ignore-start
     registry.generation += 1;
 
     /**
@@ -256,6 +259,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         registry.idToRef.set(id, { weakRef: new WeakRef(el), generation: registry.generation });
         return id;
     }
+    // jscpd:ignore-end
 
     const charsRef = { value: 0 };
     const truncatedRef = { value: false };
@@ -277,6 +281,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
      * stringified via `func.toString()` and re-evaluated in the page world —
      * cross-function imports do not survive that round-trip.
      */
+    // jscpd:ignore-start
     function textContentSkippingScripts(el: Element): string {
         const parts: string[] = [];
         function walkText(node: Node): void {
@@ -297,6 +302,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         walkText(el);
         return parts.join('');
     }
+    // jscpd:ignore-end
 
     function getRole(el: Element): string {
         const explicit = el.getAttribute('role');

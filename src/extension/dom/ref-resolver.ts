@@ -125,6 +125,7 @@ interface ProbeRefResult {
  *     a stale view of the page.
  */
 export function probeRefInjected(args: ProbeRefArgs): ProbeRefResult {
+    // jscpd:ignore-start
     interface RegistryEntry {
         weakRef:    WeakRef<Element>
         generation: number
@@ -169,6 +170,7 @@ export function probeRefInjected(args: ProbeRefArgs): ProbeRefResult {
     if(entry.generation < registry.generation) {
         return { found: false, reason: 'stale_generation' };
     }
+    // jscpd:ignore-end
     // Bring the element on-screen so the rect Swift uses for HID
     // targeting reflects a visible click point, not a clipped one
     // somewhere off-viewport. `block: 'center'` matches the synthetic

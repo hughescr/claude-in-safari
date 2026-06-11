@@ -70,6 +70,7 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     }
 
     // Parse modifiers (inlined — cannot close over module helpers in page world).
+    // jscpd:ignore-start
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
@@ -113,6 +114,7 @@ export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     const viewportOriginX = globalThis.screenX + (globalThis.outerWidth - globalThis.innerWidth);
     const viewportOriginY = globalThis.screenY + (globalThis.outerHeight - globalThis.innerHeight);
 
+    // jscpd:ignore-end
     // Dispatch WheelEvent at the anchor point so page scroll-listeners fire.
     let wheelTarget: Element | null = null;
     if(typeof args.x === 'number' && typeof args.y === 'number') {
@@ -196,6 +198,7 @@ export interface InjectedScrollToResult {
  */
 export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToResult {
     interface RegistryEntry {
+    // jscpd:ignore-start
         weakRef:    WeakRef<Element>
         generation: number
     }
@@ -226,6 +229,7 @@ export function scrollToInjected(args: InjectedScrollToArgs): InjectedScrollToRe
         return { scrolled: false, reason: 'stale_generation' };
     }
     el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+    // jscpd:ignore-end
     return { scrolled: true };
 }
 
@@ -267,6 +271,7 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
     if(typeof args.refKey === 'string') {
         // ISOLATED-world registry lookup. The block intentionally duplicates
         // `findInjected` / `readPageInjected` / `formInputInjected` for
+        // jscpd:ignore-start
         // page-world serialization (no shared module helpers).
         interface RegistryEntry {
             weakRef:    WeakRef<Element>
@@ -305,6 +310,7 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
         cy = Math.round(rect.top + rect.height / 2);
     } else if(typeof args.x === 'number' && typeof args.y === 'number') {
         cx = args.x;
+        // jscpd:ignore-end
         cy = args.y;
         el = globalThis.document.elementFromPoint(cx, cy);
     }
@@ -314,6 +320,7 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
 
     // Parse modifiers (inlined — cannot close over module helpers in page world).
     let ctrlKey = false;
+    // jscpd:ignore-start
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
@@ -371,6 +378,7 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
     };
 
     const PointerEventCtor: typeof PointerEvent | undefined
+    // jscpd:ignore-end
         = typeof globalThis.PointerEvent === 'function' ? globalThis.PointerEvent : undefined;
     const pointerInit: PointerEventInit = {
         ...baseInit,
@@ -481,6 +489,7 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
     // ISOLATED-world registry lookup; mirrors `findInjected` etc. The block
     // is inlined because `executeScript({func})` serialization cannot
     // follow imports — every site that needs the registry duplicates the
+    // jscpd:ignore-start
     // shape verbatim.
     interface RegistryEntry {
         weakRef:    WeakRef<Element>
@@ -717,6 +726,7 @@ export function clickInjected(args: InjectedClickArgs): InjectedClickResult {
 }
 
 // --- Coordinate-based click (hit-testing via elementFromPoint) ---
+    // jscpd:ignore-end
 
 export interface InjectedCoordinateClickArgs {
     kind:       'left' | 'right' | 'double' | 'triple'
@@ -765,6 +775,7 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
     let ctrlKey = false;
     let shiftKey = false;
     let altKey = false;
+    // jscpd:ignore-start
     let metaKey = false;
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
@@ -952,6 +963,7 @@ export function coordinateClickInjected(args: InjectedCoordinateClickArgs): Inje
 
 // --- Drag ---
 
+    // jscpd:ignore-end
 export interface InjectedDragArgs {
     startX:     number
     startY:     number
@@ -983,6 +995,7 @@ export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
     let shiftKey = false;
     let altKey = false;
     let metaKey = false;
+    // jscpd:ignore-start
     if(typeof args.modifiers === 'string' && args.modifiers.length > 0) {
         for(const tok of args.modifiers.toLowerCase().split('+')) {
             switch(tok) {
@@ -1017,6 +1030,7 @@ export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
     const startEl = startTarget ?? globalThis.document.documentElement;
     const endTarget = globalThis.document.elementFromPoint(args.endX, args.endY);
     const endEl = endTarget ?? globalThis.document.documentElement;
+    // jscpd:ignore-end
 
     const PointerEventCtor: typeof PointerEvent | undefined
         = typeof globalThis.PointerEvent === 'function' ? globalThis.PointerEvent : undefined;

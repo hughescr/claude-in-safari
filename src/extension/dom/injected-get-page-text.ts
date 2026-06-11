@@ -83,6 +83,7 @@ export interface InjectedGetPageTextResult {
  * `getPageTextInjected` via lexical scope in the bundled output, which is
  * the only path that matters at runtime.
  */
+// jscpd:ignore-start
 export function findCleanCutPoint(buf: Uint8Array, cut: number): number {
     if(cut <= 0) {
         return 0;
@@ -120,6 +121,7 @@ export function findCleanCutPoint(buf: Uint8Array, cut: number): number {
     }
     return i - 1;
 }
+// jscpd:ignore-end
 
 export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetPageTextResult {
     // Page-world self-contained copy of `findCleanCutPoint`. Named
@@ -129,6 +131,7 @@ export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetP
     // enforces algorithmic parity between the two copies.
     // The function MUST live inside the function body so `.toString()` captures
     // it when `executeScript` serializes the function for page-world evaluation.
+    // jscpd:ignore-start
     // eslint-disable-next-line sonarjs/no-identical-functions -- intentional duplicate: page-world serialization requires the helper to be inside the function body; the module-level copy exists only for the parity test
     function utf8CleanCut(buf: Uint8Array, cut: number): number {
         if(cut <= 0) {
@@ -167,6 +170,7 @@ export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetP
         }
         return i - 1;
     }
+    // jscpd:ignore-end
 
     const doc = globalThis.document;
     const encoder = new TextEncoder();

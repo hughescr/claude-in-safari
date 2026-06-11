@@ -1528,6 +1528,7 @@ async function doDrag(
         startX:    params.startCoordinate[0],
         startY:    params.startCoordinate[1],
         endX:      params.coordinate[0],
+    // jscpd:ignore-start
         endY:      params.coordinate[1],
         modifiers: params.modifiers,
     };
@@ -1551,3 +1552,4 @@ async function doDrag(
         coordinate: [args.endX, args.endY],
     };
 }
+    // jscpd:ignore-end
