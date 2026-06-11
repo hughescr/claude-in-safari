@@ -27,12 +27,14 @@ final class IPCMailboxTests: XCTestCase {
             let s = socket(AF_UNIX, SOCK_STREAM, 0)
             guard s >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
 
-            // Suppress SIGPIPE on this socket: when the server-side fd is closed
+            // SO_NOSIGPIPE on this socket: when the server-side fd is closed
             // (e.g. after mailbox.stop()) a write(2) would ordinarily deliver
-            // SIGPIPE to the calling thread. XCTest's SIGPIPE handler can hang the
-            // test for ~27 s until the framework's async-test timeout fires.
-            // SO_NOSIGPIPE converts the signal into an EPIPE errno return, which
-            // FakeMailboxPeer.send() handles cleanly by throwing POSIXError(.EIO).
+            // SIGPIPE. The process-global signal(SIGPIPE, SIG_IGN) installed in
+            // App.swift main() suppresses delivery in production; tests that run
+            // via XCTest don't go through main(), so we set SO_NOSIGPIPE here as
+            // belt-and-braces. This converts SIGPIPE into an EPIPE errno return,
+            // which FakeMailboxPeer.send() handles cleanly by throwing
+            // POSIXError(.EIO).
             var one: Int32 = 1
             setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 

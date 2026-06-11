@@ -129,6 +129,18 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// What to do when idle-exit fires. Init param so tests inject a flag-flipper
     /// instead of killing the XCTest host; production default `exit(0)`.
     private let onIdleExit: () -> Void
+    /// Optional veto predicate for idle-exit. Returning `false` suppresses the
+    /// exit (re-arms the timer instead) so the worker stays alive while the UI
+    /// window is open. Called OFF the main thread; must NOT block.
+    ///
+    /// Production wiring: `runWorkerMode` injects a closure that reads the
+    /// `AppDelegate.window` flag via a thread-safe atomic. Tests that exercise
+    /// the window-open veto inject a closure that returns a test-controlled
+    /// `Bool`.
+    ///
+    /// Default (`nil`): idle-exit always fires when `sessions` is empty —
+    /// preserves prior behavior for every existing test.
+    private let mayIdleExit: (() -> Bool)?
 
     init(
         registry: ToolRegistry,
@@ -137,7 +149,8 @@ final class WorkerSessionManager: @unchecked Sendable {
         mailboxesDir: URL,
         logger: Logger,
         idleGracePeriod: TimeInterval = 5.0,
-        onIdleExit: @escaping () -> Void = { exit(0) }
+        onIdleExit: @escaping () -> Void = { exit(0) },
+        mayIdleExit: (() -> Bool)? = nil
     ) {
         self.registry = registry
         self.inputBridge = inputBridge
@@ -146,6 +159,7 @@ final class WorkerSessionManager: @unchecked Sendable {
         self.logger = logger
         self.idleGracePeriod = idleGracePeriod
         self.onIdleExit = onIdleExit
+        self.mayIdleExit = mayIdleExit
     }
 
     /// Whether the rendezvous accept listener is currently bound. Read by the
@@ -374,27 +388,57 @@ final class WorkerSessionManager: @unchecked Sendable {
     }
 
     /// Arm (or re-arm) the idle-exit timer. CALLER MUST HOLD `sessionsLock`.
-    /// After `idleGracePeriod`, if `sessions` is STILL empty, fire `onIdleExit`
-    /// (production `exit(0)`; launchd re-launches on the next XPC wakeup, and a
-    /// fresh process re-binds the rendezvous). The re-check under the lock closes
-    /// the race where a session inserted during the grace window without
-    /// cancelling cleanly. The narrow accept→insert TOCTOU window (idle-exit
-    /// firing while a new accept is post-`accept()`, pre-`sessions[]=`) is
-    /// defended primarily in the SHIM (MCPShim's bounded handshake retry
-    /// re-launches the worker on a mid-handshake EOF, plan §4c); the 5 s grace
-    /// makes this window — vs a sub-millisecond handshake — extremely unlikely.
+    /// After `idleGracePeriod`, if `sessions` is STILL empty AND `mayIdleExit`
+    /// returns `true` (or is nil), fire `onIdleExit` (production `exit(0)`;
+    /// launchd re-launches on the next XPC wakeup, and a fresh process re-binds
+    /// the rendezvous). The re-check under the lock closes the race where a
+    /// session inserted during the grace window without cancelling cleanly.
+    ///
+    /// If `mayIdleExit` returns `false` (the UI window is open), the timer is
+    /// re-armed so the worker still exits eventually once the window closes and
+    /// the AppDelegate calls `rearmIdleExitIfNeeded()`.
+    ///
+    /// The narrow accept→insert TOCTOU window (idle-exit firing while a new
+    /// accept is post-`accept()`, pre-`sessions[]=`) is defended primarily in
+    /// the SHIM (MCPShim's bounded handshake retry re-launches the worker on a
+    /// mid-handshake EOF, plan §4c); the 5 s grace makes this window — vs a
+    /// sub-millisecond handshake — extremely unlikely.
     private func armIdleExitLocked() {
         idleWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let stillEmpty = self.sessionsLock.withLock { self.sessions.isEmpty }
-            if stillEmpty {
-                self.logger.info("[worker] idle \(self.idleGracePeriod, privacy: .public)s; exiting for launchd re-launch")
-                self.onIdleExit()
+            guard stillEmpty else { return }
+            // Check the UI-window veto (never on main thread — the predicate
+            // reads an atomic flag maintained by AppDelegate).
+            if let veto = self.mayIdleExit, !veto() {
+                // UI window is open — re-arm so we try again after another grace
+                // period. The AppDelegate also calls rearmIdleExitIfNeeded() when
+                // the window closes, which covers the window-close→no-sessions path
+                // without waiting for this secondary arm to fire.
+                self.logger.info("[worker] idle timer fired but UI window open; re-arming")
+                self.sessionsLock.withLock { self.armIdleExitLocked() }
+                return
             }
+            self.logger.info("[worker] idle \(self.idleGracePeriod, privacy: .public)s; exiting for launchd re-launch")
+            self.onIdleExit()
         }
         idleWorkItem = item
         idleQueue.asyncAfter(deadline: .now() + idleGracePeriod, execute: item)
+    }
+
+    /// Re-arm the idle-exit timer if sessions are empty. Called by the
+    /// AppDelegate when the UI window closes, so the worker exits promptly
+    /// once there are no open sessions AND no open window.
+    ///
+    /// No-op if sessions are non-empty (idle-exit will arm when the last
+    /// session drops via `removeAndTeardown`).
+    func rearmIdleExitIfNeeded() {
+        sessionsLock.withLock {
+            if sessions.isEmpty {
+                armIdleExitLocked()
+            }
+        }
     }
 
     // MARK: - Test seam (idle-exit transitions)

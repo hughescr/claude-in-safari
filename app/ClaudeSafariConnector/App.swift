@@ -41,6 +41,15 @@ struct ClaudeSafariConnectorApp {
     static var retainedWorkerXPCListener: WorkerXPCListener?
 
     static func main() {
+        // Suppress SIGPIPE process-wide. All four roles write to sockets or
+        // fd 1; without this the kernel delivers SIGPIPE (default: terminate)
+        // before write(2) returns EPIPE, killing the process before any per-fd
+        // or per-session error handling can run. SO_NOSIGPIPE on individual
+        // socket fds is belt-and-braces for sockets created in
+        // MCPSocketChannel.swift and IPCMailbox.swift; signal(SIG_IGN) covers
+        // all fds (including fd 1 on the shim) and any future paths.
+        signal(SIGPIPE, SIG_IGN)
+
         // Four roles in one binary (docs/TCC_RESPONSIBILITY.md §4, plan §8).
         // Arg checks come BEFORE stdin sniffing: a launchd-spawned worker must
         // never misroute by stdin shape (mirrors the spike's --worker-first
@@ -512,14 +521,51 @@ struct ClaudeSafariConnectorApp {
         // `<mcpUuid>.mcp.sock`. The rendezvous + per-session quartet stay self-
         // bound exactly as before; MachServices only changes WHEN this process
         // exists, not how it binds.
+
+        // ── Window-open veto for idle-exit (FIX 4) ───────────────────────────
+        // The idle-exit timer must NOT fire while the UI window is visible;
+        // otherwise the worker would exit(0) mid-interaction, vanishing the
+        // window without warning. We use a lock-protected boolean flag updated
+        // by the AppDelegate window lifecycle hooks, readable off the main thread
+        // by the idle timer's predicate. This avoids any main-thread blocking on
+        // the idle queue.
+        let windowOpenLock = NSLock()
+        var windowIsOpen: Bool = false
+        // The WorkerSessionManager reads this predicate from its idle queue
+        // (NOT the main thread): returning false re-arms the timer.
+        let mayIdleExitForWorker: () -> Bool = {
+            windowOpenLock.lock()
+            defer { windowOpenLock.unlock() }
+            return !windowIsOpen
+        }
+
         let acceptURL = mailboxesDir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
         let manager = WorkerSessionManager(
             registry: registry,
             inputBridge: inputBridge,
             windowBridge: windowBridge,
             mailboxesDir: mailboxesDir,
-            logger: logger
+            logger: logger,
+            mayIdleExit: mayIdleExitForWorker
         )
+
+        // Wire window-open/close lifecycle into the flag and trigger a
+        // re-arm when the window closes so the worker exits promptly once
+        // both the window and all sessions are gone. Hooks run on the main
+        // thread (AppDelegate callbacks); flag writes are protected by the lock.
+        delegate.onWindowOpened = {
+            windowOpenLock.lock()
+            windowIsOpen = true
+            windowOpenLock.unlock()
+        }
+        delegate.onWindowClosed = { [weak manager] in
+            windowOpenLock.lock()
+            windowIsOpen = false
+            windowOpenLock.unlock()
+            // Re-arm idle-exit if no sessions are live so the worker doesn't
+            // linger indefinitely after the window closes.
+            manager?.rearmIdleExitIfNeeded()
+        }
         do {
             try manager.startAcceptLoop(acceptURL: acceptURL)
         } catch {
@@ -881,6 +927,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// `makeWindowIfNeeded` early-return in the UI-mode cold-launch race.
     private var didFinishLaunching: Bool = false
 
+    /// Called on the main thread when the connector window becomes visible
+    /// (first open or re-open). Wired by `runWorkerMode` to update the
+    /// thread-safe window-open flag used by the idle-exit veto predicate.
+    var onWindowOpened: (() -> Void)?
+
+    /// Called on the main thread when the connector window closes.
+    /// Wired by `runWorkerMode` to clear the window-open flag and trigger
+    /// `WorkerSessionManager.rearmIdleExitIfNeeded()` so the worker can
+    /// exit once sessions and window are both gone.
+    var onWindowClosed: (() -> Void)?
+
     /// Shared advisory lock for MCP mode that ensures exactly one process
     /// shows a window in response to the show-UI Darwin notification.
     ///
@@ -988,6 +1045,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Delegate back to self so windowWillClose fires.
         win.delegate = self
         self.window = win
+        // Notify the worker's idle-exit veto that a window is now open so
+        // idle-exit is suppressed while the user can see it. Called here
+        // (first window creation) only; the guard `window == nil` above
+        // makes this idempotent — a second deep-link with the window already
+        // open returns the existing window without calling this again.
+        onWindowOpened?()
         return win
     }
 
@@ -1045,6 +1108,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowClaim?.release()
 
         self.window = nil
+        // Notify the worker's idle-exit machinery that the window is gone.
+        // This clears the window-open flag and re-arms the idle-exit timer if
+        // all sessions have already ended — the worker then exits promptly
+        // rather than waiting for the next timer fire.
+        onWindowClosed?()
         if isMCPMode && !mcpSessionEnded {
             // MCP session is still live — revert to headless accessory mode
             // so we don't linger in the Dock while serving the JSON-RPC stream.

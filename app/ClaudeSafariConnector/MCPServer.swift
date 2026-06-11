@@ -554,9 +554,22 @@ final class MCPServer {
     private func emit(_ value: JSONValue) {
         let line = jsonString(from: value) + "\n"
         guard let data = line.data(using: .utf8) else { return }
-        writeQueue.sync {
+        // Use `async` (not `sync`) so a client that stops draining during a
+        // multi-MiB write does NOT block the calling cooperative thread.
+        // With `sync`, a wedged peer could pin up to `toolsCallConcurrencyLimit`
+        // (32) cooperative threads inside writeQueue.sync, starving all Swift
+        // concurrency work process-wide. `async` enqueues the work and returns
+        // immediately; serialization is preserved (writeQueue is serial).
+        //
+        // The write-fault path (onWriteFault / exit) is preserved exactly:
+        // it fires from inside the async block, which is correct — the fault
+        // is detected when the write actually executes, not when emit() is
+        // called. No caller uses emit()'s return value (it's Void), so the
+        // sync→async switch is safe.
+        writeQueue.async { [weak self] in
+            guard let self else { return }
             do {
-                try transport.write(data)
+                try self.transport.write(data)
             } catch let fault as TransportError {
                 // Write fault handling is host-policy (plan §6 / G5):
                 //
@@ -574,7 +587,7 @@ final class MCPServer {
                 FileHandle.standardError.write(
                     Data("MCPServer: transport write failed (\(String(describing: fault))); shutting down\n".utf8)
                 )
-                if let onWriteFault {
+                if let onWriteFault = self.onWriteFault {
                     onWriteFault(fault)
                 } else {
                     MCPServerCleanup.cleanupNow()
@@ -587,7 +600,7 @@ final class MCPServer {
                 FileHandle.standardError.write(
                     Data("MCPServer: unexpected transport write error: \(error); shutting down\n".utf8)
                 )
-                if onWriteFault == nil {
+                if self.onWriteFault == nil {
                     MCPServerCleanup.cleanupNow()
                     Darwin.exit(1)
                 }

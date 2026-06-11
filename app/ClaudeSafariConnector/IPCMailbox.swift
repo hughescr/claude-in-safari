@@ -678,22 +678,31 @@ final class IPCMailbox: @unchecked Sendable {
     /// resolve the continuation as an error.
     func receiveAny(timeout: TimeInterval) async throws -> Envelope {
         let waiterId = UUID()
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
-            ipcQueue.async {
-                self.nextEnvelopeWaiters.append(EnvelopeWaiter(id: waiterId, continuation: cont))
-            }
-            // Schedule the timeout on a separate queue so it can race the
-            // delivery without holding the IPC queue.
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                self.ipcQueue.async {
-                    // Resume our own waiter, NOT the FIFO head. If an
-                    // envelope already arrived and consumed our entry,
-                    // `firstIndex(where:)` returns nil and this is a no-op.
-                    guard let idx = self.nextEnvelopeWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
-                    let waiter = self.nextEnvelopeWaiters.remove(at: idx)
-                    waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
+                ipcQueue.async {
+                    self.nextEnvelopeWaiters.append(EnvelopeWaiter(id: waiterId, continuation: cont))
                 }
+                // Schedule the timeout on a separate queue so it can race the
+                // delivery without holding the IPC queue.
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self else { return }
+                    self.ipcQueue.async {
+                        // Resume our own waiter, NOT the FIFO head. If an
+                        // envelope already arrived and consumed our entry,
+                        // `firstIndex(where:)` returns nil and this is a no-op.
+                        guard let idx = self.nextEnvelopeWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                        let waiter = self.nextEnvelopeWaiters.remove(at: idx)
+                        waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            self.ipcQueue.async {
+                guard let idx = self.nextEnvelopeWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                let waiter = self.nextEnvelopeWaiters.remove(at: idx)
+                waiter.continuation.resume(throwing: CancellationError())
             }
         }
     }
@@ -710,26 +719,47 @@ final class IPCMailbox: @unchecked Sendable {
     /// (already implemented below) or a mid-receive disconnect surfaced via
     /// `_closeClientLocked` should resolve the continuation as an error.
     func awaitResponse(id: String, timeout: TimeInterval) async throws -> ToolResponse {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<ToolResponse, Error>) in
-            ipcQueue.async {
-                // Defense-in-depth: detect a duplicate registration on the
-                // same id before we overwrite it. This shouldn't happen in
-                // practice (request ids are UUIDs), but if it ever does, the
-                // overwritten continuation would leak forever.
-                if let existing = self.pendingResponses.removeValue(forKey: id) {
-                    self.logger.warning(
-                        "awaitResponse: pendingResponses already had entry for id \(id, privacy: .public); resuming previous waiter with error"
-                    )
-                    existing.resume(throwing: POSIXError(.EALREADY))
-                }
-                self.pendingResponses[id] = cont
-            }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                self.ipcQueue.async {
-                    if let pending = self.pendingResponses.removeValue(forKey: id) {
-                        pending.resume(throwing: POSIXError(.ETIMEDOUT))
+        // withTaskCancellationHandler makes the waiter cancellation-aware:
+        // when the enclosing async-let is cancelled (e.g. because the
+        // surrounding scope threw before it could await), the cancellation
+        // handler fires on the ipcQueue, removes the pending entry, and
+        // resumes the continuation with CancellationError immediately —
+        // rather than holding the slot for the full 30 s timeout.
+        //
+        // This fixes the "dispatch error delays to 30 s" bug (FIX 3):
+        // `async let response = mailbox.awaitResponse(...)` is cancelled on
+        // scope exit when a subsequent dispatch throws; without this handler
+        // the CheckedContinuation has no cancellation path and parks until
+        // ETIMEDOUT, holding the toolsCallLimiter slot for the full window.
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<ToolResponse, Error>) in
+                ipcQueue.async {
+                    // Defense-in-depth: detect a duplicate registration on the
+                    // same id before we overwrite it. This shouldn't happen in
+                    // practice (request ids are UUIDs), but if it ever does, the
+                    // overwritten continuation would leak forever.
+                    if let existing = self.pendingResponses.removeValue(forKey: id) {
+                        self.logger.warning(
+                            "awaitResponse: pendingResponses already had entry for id \(id, privacy: .public); resuming previous waiter with error"
+                        )
+                        existing.resume(throwing: POSIXError(.EALREADY))
                     }
+                    self.pendingResponses[id] = cont
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self else { return }
+                    self.ipcQueue.async {
+                        if let pending = self.pendingResponses.removeValue(forKey: id) {
+                            pending.resume(throwing: POSIXError(.ETIMEDOUT))
+                        }
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            self.ipcQueue.async {
+                if let pending = self.pendingResponses.removeValue(forKey: id) {
+                    pending.resume(throwing: CancellationError())
                 }
             }
         }
@@ -757,23 +787,32 @@ final class IPCMailbox: @unchecked Sendable {
     /// this call) it returns immediately.
     func waitForFirstConnection(timeout: TimeInterval) async throws {
         let waiterId = UUID()
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            ipcQueue.async {
-                // Already connected (or was connected) — return immediately.
-                if self.hasEverBeenConnected {
-                    cont.resume()
-                    return
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                ipcQueue.async {
+                    // Already connected (or was connected) — return immediately.
+                    if self.hasEverBeenConnected {
+                        cont.resume()
+                        return
+                    }
+                    // Park until onConnect fires.
+                    self.firstConnectionWaiters.append(FirstConnectionWaiter(id: waiterId, continuation: cont))
                 }
-                // Park until onConnect fires.
-                self.firstConnectionWaiters.append(FirstConnectionWaiter(id: waiterId, continuation: cont))
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self else { return }
+                    self.ipcQueue.async {
+                        guard let idx = self.firstConnectionWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                        let waiter = self.firstConnectionWaiters.remove(at: idx)
+                        waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
+                    }
+                }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                self.ipcQueue.async {
-                    guard let idx = self.firstConnectionWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
-                    let waiter = self.firstConnectionWaiters.remove(at: idx)
-                    waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
-                }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            self.ipcQueue.async {
+                guard let idx = self.firstConnectionWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                let waiter = self.firstConnectionWaiters.remove(at: idx)
+                waiter.continuation.resume(throwing: CancellationError())
             }
         }
     }
@@ -801,23 +840,32 @@ final class IPCMailbox: @unchecked Sendable {
     /// Throws `POSIXError(.ETIMEDOUT)` if no Hello arrives within `timeout`.
     func waitForBgPageReady(timeout: TimeInterval) async throws {
         let waiterId = UUID()
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            ipcQueue.async {
-                // Already ready — return immediately.
-                if self.isBgPageReady {
-                    cont.resume()
-                    return
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                ipcQueue.async {
+                    // Already ready — return immediately.
+                    if self.isBgPageReady {
+                        cont.resume()
+                        return
+                    }
+                    // Park until a Hello envelope is delivered.
+                    self.bgPageReadyWaiters.append(BgPageReadyWaiter(id: waiterId, continuation: cont))
                 }
-                // Park until a Hello envelope is delivered.
-                self.bgPageReadyWaiters.append(BgPageReadyWaiter(id: waiterId, continuation: cont))
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    guard let self else { return }
+                    self.ipcQueue.async {
+                        guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                        let waiter = self.bgPageReadyWaiters.remove(at: idx)
+                        waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
+                    }
+                }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-                guard let self else { return }
-                self.ipcQueue.async {
-                    guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
-                    let waiter = self.bgPageReadyWaiters.remove(at: idx)
-                    waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
-                }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            self.ipcQueue.async {
+                guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+                let waiter = self.bgPageReadyWaiters.remove(at: idx)
+                waiter.continuation.resume(throwing: CancellationError())
             }
         }
     }
@@ -839,6 +887,16 @@ final class IPCMailbox: @unchecked Sendable {
         // (e.g. computer.screenshot's 200–500 KiB base64 PNG) are handled
         // correctly by the writeAll poll(POLLOUT) loop regardless of kernel
         // buffer size.
+        //
+        // SO_NOSIGPIPE: suppress SIGPIPE on this accepted fd so a write to a
+        // dead peer delivers EPIPE errno instead of killing the process.
+        // Belt-and-braces alongside the process-global signal(SIGPIPE, SIG_IGN)
+        // set in App.swift main(). EPIPE is already handled in writeAll (it
+        // propagates as POSIXError, which the caller treats as a session fault).
+        var nosig: Int32 = 1
+        setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig,
+                   socklen_t(MemoryLayout<Int32>.size))
+
         var flags = fcntl(cfd, F_GETFL, 0)
         flags |= O_NONBLOCK
         _ = fcntl(cfd, F_SETFL, flags)

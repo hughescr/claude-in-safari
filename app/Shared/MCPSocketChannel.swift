@@ -200,6 +200,12 @@ enum MCPSocketListenerBringup {
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw MCPSocketChannelError.bindFailed(errno: errno) }
+        // Belt-and-braces: suppress SIGPIPE per socket so a write to a dead
+        // peer converts the signal into EPIPE errno instead of terminating the
+        // process. The process-global signal(SIGPIPE, SIG_IGN) in App.swift
+        // main() is the primary guard; SO_NOSIGPIPE covers this fd in isolation.
+        var nosig: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -246,6 +252,16 @@ enum MCPSocketListenerBringup {
 /// A single accepted (or client-side connected) peer. Blocking frame I/O.
 /// Thread-safe for one reader + one writer (the relay model: a dedicated
 /// reader thread plus the caller's writes). `close()` is idempotent.
+///
+/// ## fd-recycle safety
+///
+/// `close()` calls `shutdown(SHUT_RDWR)` first to unblock any concurrent
+/// blocking I/O and make future I/O return EPIPE/EOF without releasing the
+/// fd number yet. The actual `Darwin.close(fd)` (which frees the number and
+/// allows recycle) is deferred to `deinit`, so the number cannot be reused
+/// by a new socket while any live `MCPSocketConnection` reference holds it.
+/// `send()` and `receive()` check `closed` under the lock before attempting
+/// I/O and throw `.closed` immediately rather than racing on a recycled fd.
 public final class MCPSocketConnection: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
@@ -255,26 +271,46 @@ public final class MCPSocketConnection: @unchecked Sendable {
         self.fd = fd
     }
 
-    /// Send one raw frame body. Throws `.closed` if the peer has gone.
+    /// Send one raw frame body. Throws `.closed` if the peer has gone or
+    /// `close()` has already been called.
     public func send(_ body: Data) throws {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        guard !isClosed else { throw MCPSocketChannelError.closed }
         try MCPSocketFrameIO.writeFrame(fd: fd, body: body)
     }
 
-    /// Blocking-read the next frame body. Throws `.closed` at EOF.
+    /// Blocking-read the next frame body. Throws `.closed` at EOF or if
+    /// `close()` has already been called.
     public func receive() throws -> Data {
-        try MCPSocketFrameIO.readFrame(fd: fd)
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        guard !isClosed else { throw MCPSocketChannelError.closed }
+        return try MCPSocketFrameIO.readFrame(fd: fd)
     }
 
-    /// Idempotent close of the underlying fd.
+    /// Idempotent close. Calls `shutdown(SHUT_RDWR)` to unblock concurrent
+    /// blocking I/O and signal EOF/EPIPE to in-progress reads/writes, then
+    /// marks the connection closed. The underlying fd number is released only
+    /// in `deinit` to prevent it from being reused by a new socket while any
+    /// reference to this object is still alive (fd-recycle safety).
     public func close() {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return }
         closed = true
-        Darwin.close(fd)
+        // shutdown makes concurrent send/receive fail immediately without
+        // freeing the fd number. Darwin.close is deferred to deinit.
+        Darwin.shutdown(fd, SHUT_RDWR)
     }
 
-    deinit { close() }
+    deinit {
+        // Release the fd number here, not in close(), so that the number
+        // cannot be recycled while any live reference to this object exists.
+        Darwin.close(fd)
+    }
 }
 
 // MARK: - MCPSocketListener (worker binds; accepts N peers)
@@ -364,6 +400,10 @@ public final class MCPSocketListener: @unchecked Sendable {
                 }
             }
             if cfd >= 0 {
+                // Belt-and-braces SO_NOSIGPIPE on accepted fd.
+                var nosig: Int32 = 1
+                setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig,
+                           socklen_t(MemoryLayout<Int32>.size))
                 return MCPSocketConnection(fd: cfd)
             }
             let e = errno
@@ -407,10 +447,18 @@ public final class MCPSocketListener: @unchecked Sendable {
 /// Client side: connects to a worker-owned AF_UNIX socket (the accept
 /// listener or a per-session `.mcp.sock`) and exchanges raw length-prefixed
 /// frames. Blocking I/O, mirroring `MCPSocketConnection`.
+///
+/// ## fd-recycle safety
+///
+/// Same as `MCPSocketConnection`: `disconnect()` calls `shutdown(SHUT_RDWR)`
+/// and marks `disconnected = true`, deferring the actual `Darwin.close` to
+/// `deinit`. `send()` and `receive()` check the flag under the lock before
+/// touching the fd.
 public final class MCPSocketClient: @unchecked Sendable {
     private let socketURL: URL
     private let logger: Logger
     private var fd: Int32 = -1
+    private var disconnected = false
     private let lock = NSLock()
 
     public init(socketURL: URL,
@@ -443,6 +491,9 @@ public final class MCPSocketClient: @unchecked Sendable {
 
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { throw MCPSocketChannelError.io(errno: errno) }
+        // Belt-and-braces SO_NOSIGPIPE (primary guard is signal(SIG_IGN) in main).
+        var nosig: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -470,31 +521,43 @@ public final class MCPSocketClient: @unchecked Sendable {
         logger.info("MCPSocketClient connected to \(path, privacy: .public)")
     }
 
-    /// Send one raw frame body.
+    /// Send one raw frame body. Throws `.closed` if `disconnect()` was called.
     public func send(_ body: Data) throws {
-        let f = lock.withLock { fd }
-        guard f >= 0 else { throw MCPSocketChannelError.closed }
+        lock.lock()
+        let isDisconnected = disconnected
+        let f = fd
+        lock.unlock()
+        guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
         try MCPSocketFrameIO.writeFrame(fd: f, body: body)
     }
 
-    /// Blocking-read the next frame body. Throws `.closed` at EOF.
+    /// Blocking-read the next frame body. Throws `.closed` at EOF or if
+    /// `disconnect()` was called.
     public func receive() throws -> Data {
-        let f = lock.withLock { fd }
-        guard f >= 0 else { throw MCPSocketChannelError.closed }
+        lock.lock()
+        let isDisconnected = disconnected
+        let f = fd
+        lock.unlock()
+        guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
         return try MCPSocketFrameIO.readFrame(fd: f)
     }
 
-    /// Idempotent close.
+    /// Idempotent close. Calls `shutdown(SHUT_RDWR)` to unblock concurrent
+    /// blocking I/O without freeing the fd number. The actual `Darwin.close`
+    /// is deferred to `deinit` for fd-recycle safety.
     public func disconnect() {
         lock.lock()
         defer { lock.unlock() }
+        guard !disconnected else { return }
+        disconnected = true
         if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
+            Darwin.shutdown(fd, SHUT_RDWR)
         }
     }
 
-    deinit { disconnect() }
+    deinit {
+        if fd >= 0 { Darwin.close(fd) }
+    }
 }
 
 // MARK: - NSLock convenience
