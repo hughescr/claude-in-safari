@@ -42,6 +42,7 @@ import type { RefEntry } from '../../shared';
 import type { ExtendedRefMap } from '../dom';
 import type { CapturedConsoleMessage, CapturedNetworkRequest } from '../shims';
 import type { BufferStore } from './buffers';
+import type { NavTombstone } from './lifecycle';
 import { STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1, type BackgroundStorage } from './storage';
 
 // ─────────────────────────── refMap schema (v2) ──────────────────────────────
@@ -317,15 +318,25 @@ async function sweepClosedTabsIfPossible(
 ): Promise<void> {
     try {
         // Race the query against a timeout so a hung tabs.query doesn't
-        // stall hydrateBackgroundState indefinitely.
+        // stall hydrateBackgroundState indefinitely. The timeout resolves
+        // `undefined` (not `[]`) so a timed-out query is distinguishable
+        // from a successful query that returned zero tabs — the latter would
+        // cause sweepClosedTabs to delete every restored entry.
         const liveTabs = await Promise.race([
             tabs.query({}),
-            new Promise<{ id?: number }[]>((resolve) => {
+            new Promise<undefined>((resolve) => {
                 setTimeout(() => {
-                    resolve([]);
+                    resolve(undefined);
                 }, TABS_QUERY_TIMEOUT_MS);
             }),
         ]);
+        // Skip the sweep entirely when the query did not complete in time.
+        // A timed-out query gives us no information about which tabs are
+        // actually closed; sweeping with an empty set would silently wipe
+        // every restored ref-map scope, contradicting the comment above.
+        if(liveTabs === undefined) {
+            return;
+        }
         const liveIds = new Set(
             liveTabs.map(t => t.id).filter((id): id is number => typeof id === 'number')
         );
@@ -343,14 +354,33 @@ export async function hydrateBackgroundState(opts: {
     refMapFlusher?: { schedule(): void }
     /** Override `Date.now()` for test isolation. Default: `Date.now`. */
     now?:           () => number
+    /**
+     * Optional tombstone populated by the lifecycle listeners
+     * (`wireTabLifecycleListeners`). Any tabId recorded here was cleared by a
+     * navigation or close event that arrived *between* bg-page startup and the
+     * completion of this function. Hydration skips restoring refs for those
+     * tabs so the lifecycle clear is not silently reversed.
+     *
+     * Cleared (tombstone.clear()) when hydration finishes so normal
+     * post-hydration lifecycle events proceed unaffected.
+     */
+    navTombstone?:  NavTombstone
 }): Promise<void> {
-    const { storage, refMap, buffers, host, refMapFlusher, now = Date.now } = opts;
+    const { storage, refMap, buffers, host, refMapFlusher, now = Date.now, navTombstone } = opts;
 
     // Hydrate refMap (v2 format). byTab is an ordered array of [tabId, scopes]
     // pairs; iterating it directly preserves FIFO insertion order.
     const refMapSnap = await storage.get(STORAGE_KEY_REFMAP, parseRefMapSnapshot);
     if(refMapSnap !== undefined) {
         for(const [tabId, byMcp] of refMapSnap.byTab) {
+            // Skip tabs that navigated or closed between bg-page startup and
+            // now. The lifecycle listener already ran clearTab against the
+            // still-empty map; re-inserting those refs here would resurrect
+            // stale `inj_<N>` keys that collide with keys minted by the new
+            // page's fresh find/read_page calls. See NavTombstone in lifecycle.ts.
+            if(navTombstone?.has(tabId) === true) {
+                continue;
+            }
             hydrateTabScopes(refMap, tabId, byMcp);
         }
     }
@@ -375,4 +405,9 @@ export async function hydrateBackgroundState(opts: {
     // `storage.remove` is a no-op when the key is absent, and the v1 format
     // is never written by any live code path.
     await storage.remove(STORAGE_KEY_REFMAP_V1);
+
+    // Release the tombstone entries. Hydration is complete; any subsequent
+    // lifecycle events (nav, close) should proceed normally and are not in scope
+    // for this startup-race guard.
+    navTombstone?.clear();
 }

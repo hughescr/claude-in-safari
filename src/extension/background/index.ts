@@ -45,7 +45,7 @@ import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type GreetedSet, type ProductionBrowserApi } from './dispatch';
 import { hydrateBackgroundState } from './hydrate';
 import { type InjectBrowserApi, wirePageWorldInjection } from './inject-page-world';
-import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
+import { type LifecycleHost, makeNavTombstone, wireTabLifecycleListeners } from './lifecycle';
 import { installRefMapAlarms, type RefMapAlarmsLike } from './refmap-alarms';
 import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
 import { type ToolbarActionBrowserApi, wireToolbarAction } from './toolbar-action';
@@ -162,6 +162,12 @@ if(refMapFlusher !== undefined) {
 // we do not await hydration before connecting. Listener *registration* is
 // synchronous; handler *execution* is gated on hydrateReady (see below).
 
+// Tombstone shared between `wireTabLifecycleListeners` and `hydrateBackgroundState`
+// to handle the navigation-before-hydration race. Any tabId cleared by a lifecycle
+// event between bg-page startup and the end of `hydrateBackgroundState` is recorded
+// here so the hydrator can skip re-inserting stale refs for that tab.
+const navTombstone = makeNavTombstone();
+
 // Resolve the tabs.query surface for the startup sweepClosedTabs sweep.
 const tabsHostCandidate = (globalThis as {
     browser?: { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } }
@@ -183,6 +189,7 @@ const hydratePromise: Promise<void> = backgroundStorage === undefined
         buffers,
         host:    hydrateTabsHost,
         refMapFlusher,
+        navTombstone,
     });
 
 /**
@@ -427,6 +434,7 @@ wireTabLifecycleListeners({
     buffers,
     dropGifState: dropTabFromGifState,
     host:         globalThis as LifecycleHost,
+    navTombstone,
 });
 
 // ─────────────────────────── page-world CSP-bypass bootstrap ─────────────────

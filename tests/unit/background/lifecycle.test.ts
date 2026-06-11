@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import {
     type DroppableBufferStore,
     type LifecycleHost,
+    makeNavTombstone,
     wireTabLifecycleListeners
 } from '@/extension/background/lifecycle';
 
@@ -208,5 +209,45 @@ describe('wireTabLifecycleListeners', () => {
         wireTabLifecycleListeners({ refMap, buffers, host: {} });
         expect(refMap.cleared).toEqual([]);
         expect(buffers.dropped).toEqual([]);
+    });
+
+    it('records tabId in navTombstone on tabs.onRemoved', () => {
+        const refMap = makeRefMap();
+        const buffers = makeBuffers();
+        const tombstone = makeNavTombstone();
+        const listeners: Listeners = { onRemoved: [], onUpdated: [] };
+        wireTabLifecycleListeners({ refMap, buffers, navTombstone: tombstone, host: makeHost(listeners) });
+
+        listeners.onRemoved[0]?.(55);
+
+        expect(tombstone.has(55)).toBe(true);
+        // The tombstone records but does not block the normal clearTab call.
+        expect(refMap.cleared).toEqual([55]);
+    });
+
+    it('records tabId in navTombstone on tabs.onUpdated with url change', () => {
+        const refMap = makeRefMap();
+        const buffers = makeBuffers();
+        const tombstone = makeNavTombstone();
+        const listeners: Listeners = { onRemoved: [], onUpdated: [] };
+        wireTabLifecycleListeners({ refMap, buffers, navTombstone: tombstone, host: makeHost(listeners) });
+
+        listeners.onUpdated[0]?.(77, { url: 'https://example.test/new' });
+
+        expect(tombstone.has(77)).toBe(true);
+        expect(refMap.cleared).toEqual([77]);
+    });
+
+    it('does NOT record tabId in navTombstone on tabs.onUpdated without url change', () => {
+        const refMap = makeRefMap();
+        const buffers = makeBuffers();
+        const tombstone = makeNavTombstone();
+        const listeners: Listeners = { onRemoved: [], onUpdated: [] };
+        wireTabLifecycleListeners({ refMap, buffers, navTombstone: tombstone, host: makeHost(listeners) });
+
+        listeners.onUpdated[0]?.(77, {});
+
+        expect(tombstone.has(77)).toBe(false);
+        expect(refMap.cleared).toEqual([]);
     });
 });

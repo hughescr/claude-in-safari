@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { createMockStorageLocal } from '../../helpers/mock-browser';
 import { BufferStore } from '@/extension/background/buffers';
 import { hydrateBackgroundState } from '@/extension/background/hydrate';
+import { makeNavTombstone } from '@/extension/background/lifecycle';
 import { makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1 } from '@/extension/background/storage';
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
 
@@ -635,16 +636,31 @@ describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
         expect(settled).toBe(true);
     });
 
-    it('hydration completes and buffers are restored even after a hung tabs.query times out', async () => {
-        // Snap contains buffer data. After the hung tabs.query times out (with an
-        // empty live-tab set), sweepClosedTabs removes all tab scopes from refMap,
-        // but buffer hydration (which runs after) still completes correctly.
+    it('does NOT wipe refMap entries when tabs.query times out (skip-sweep fix)', async () => {
+        // Bug fix: previously the timeout resolved `[]`, so sweepClosedTabs received
+        // an empty live-id set and deleted every restored tab scope. The correct
+        // behaviour is to skip the sweep entirely when the query did not complete —
+        // a timed-out query gives no information about which tabs are actually closed.
+        const refMapSnap = {
+            byTab: [
+                [7, {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+            ],
+            savedAt: Date.now(),
+        };
         const bufferSnap = {
             console: { '7': [{ t: 50, level: 'log', args: ['restored'] }] },
             network: {},
             savedAt: Date.now(),
         };
-        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: bufferSnap });
+        const local = createMockStorageLocal({
+            [STORAGE_KEY_REFMAP]:  refMapSnap,
+            [STORAGE_KEY_BUFFERS]: bufferSnap,
+        });
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
@@ -673,10 +689,143 @@ describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
         await Promise.resolve();
         await hydratePromise;
 
+        // The sweep must have been SKIPPED (not applied with an empty set).
+        // Tab 7's ref should still be present.
+        expect(refMap.resolve(7, MCP_A, 'ref_1')?.selector).toBe('#x');
+
         // Buffer hydration (which runs after sweepClosedTabsIfPossible) must have
         // completed — console entry for tab 7 is restored.
         expect(buffers.sizes(7).console).toBe(1);
         const consoleEntries = buffers.drainConsole(7);
         expect(consoleEntries[0]?.args).toEqual(['restored']);
+    });
+});
+
+// ─────────────────────────── navTombstone (navigation-before-hydration race) ──
+//
+// When the background page wakes up due to a navigation event, the lifecycle
+// listener (`tabs.onUpdated` with a url change) fires clearTab synchronously —
+// against the still-empty refMap. Then async hydration re-inserts the
+// pre-navigation refs via `allocateAt`, defeating the clear.
+//
+// The navTombstone bridges these two phases: the lifecycle listener marks the
+// tabId, and the hydrator skips any tabId present in the tombstone.
+
+describe('hydrateBackgroundState — navTombstone (navigation-before-hydration race)', () => {
+    beforeEach(() => {
+        refMap.wireOnMutate(() => { /* no-op */ });
+        resetRefMapForTesting();
+    });
+
+    afterEach(() => {
+        refMap.wireOnMutate(() => { /* no-op */ });
+        resetRefMapForTesting();
+    });
+
+    it('skips restoring refs for a tab whose id is in the tombstone', async () => {
+        const snap = {
+            byTab: [
+                [10, {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#old', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+                [20, {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#ok', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+            ],
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
+        const storage = makeBackgroundStorage(local);
+
+        const tombstone = makeNavTombstone();
+        // Simulate: navigation event arrived for tab 10 before hydration ran.
+        tombstone.add(10);
+
+        await hydrateBackgroundState({
+            storage,
+            refMap,
+            buffers:      makeStore(),
+            navTombstone: tombstone,
+            now:          () => 0,
+        });
+
+        // Tab 10 was tombstoned — its stale refs must NOT be restored.
+        expect(refMap.resolve(10, MCP_A, 'ref_1')).toBeUndefined();
+
+        // Tab 20 was not tombstoned — its refs must be restored normally.
+        expect(refMap.resolve(20, MCP_A, 'ref_1')?.selector).toBe('#ok');
+    });
+
+    it('clears the tombstone after hydration completes', async () => {
+        const snap = {
+            byTab: [
+                [5, {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+            ],
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
+        const storage = makeBackgroundStorage(local);
+
+        const tombstone = makeNavTombstone();
+        tombstone.add(5);
+        expect(tombstone.has(5)).toBe(true);
+
+        await hydrateBackgroundState({
+            storage,
+            refMap,
+            buffers:      makeStore(),
+            navTombstone: tombstone,
+            now:          () => 0,
+        });
+
+        // Tombstone must be cleared after hydration so post-hydration lifecycle
+        // events are not mistakenly suppressed.
+        expect(tombstone.has(5)).toBe(false);
+    });
+
+    it('restores all tabs when tombstone is empty', async () => {
+        const snap = {
+            byTab: [
+                [3, {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+                [4, {
+                    [MCP_A]: {
+                        entries: [['ref_1', { refId: 'ref_1', selector: '#b', allocatedAt: 1 }]],
+                        nextSeq: 2,
+                    },
+                }],
+            ],
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
+        const storage = makeBackgroundStorage(local);
+
+        const tombstone = makeNavTombstone(); // no entries added
+
+        await hydrateBackgroundState({
+            storage,
+            refMap,
+            buffers:      makeStore(),
+            navTombstone: tombstone,
+            now:          () => 0,
+        });
+
+        expect(refMap.resolve(3, MCP_A, 'ref_1')?.selector).toBe('#a');
+        expect(refMap.resolve(4, MCP_A, 'ref_1')?.selector).toBe('#b');
     });
 });

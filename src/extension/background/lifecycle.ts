@@ -64,6 +64,45 @@ export interface LifecycleHost extends TabsOnRemovedHostShape {
     chrome?:  TabsOnRemovedHostShape
 }
 
+/**
+ * A write-only tombstone set populated by the lifecycle listeners to record
+ * tab IDs that were cleared (due to navigation or close) since the background
+ * page woke up.
+ *
+ * Passed to `hydrateBackgroundState` via the composition root so the hydrator
+ * can skip restoring stale refs for any tab that navigated *before* hydration
+ * completed. Without this guard, the following race is possible:
+ *
+ *   1. Navigation event fires → `clearTab(tabId)` runs against the still-empty
+ *      refMap (tabs.onUpdated precedes `await storage.get` completing).
+ *   2. Hydration's `allocateAt` loop re-inserts the pre-navigation refs for the
+ *      same tabId, defeating the clear.
+ *   3. The re-inserted `inj_<N>` keys collide with keys minted by the new page's
+ *      fresh find/read_page calls, so `ref_N` resolves `found:true` against an
+ *      unrelated element with no `ref_stale` signal.
+ *
+ * The tombstone is cleared once `hydrateBackgroundState` returns, so normal
+ * post-hydration lifecycle events are not affected.
+ */
+export interface NavTombstone {
+    /** Mark a tab ID as having been cleared since bg-page startup. */
+    add(tabId: number): void
+    /** Returns true when the given tab has been cleared since bg-page startup. */
+    has(tabId: number): boolean
+    /** Clear all tombstone entries (called by the hydrator after it completes). */
+    clear(): void
+}
+
+/** Create a production `NavTombstone` backed by an in-memory `Set`. */
+export function makeNavTombstone(): NavTombstone {
+    const s = new Set<number>();
+    return {
+        add:   (id) => { s.add(id); },
+        has:   id => s.has(id),
+        clear: () => { s.clear(); },
+    };
+}
+
 interface LifecycleDeps {
     refMap:        Pick<RefMap, 'clearTab'>
     buffers:       DroppableBufferStore
@@ -80,6 +119,14 @@ interface LifecycleDeps {
      */
     dropGifState?: (tabId: number) => void
     host:          LifecycleHost
+    /**
+     * Optional tombstone to record tab IDs cleared by navigation or close.
+     * When provided, every `clearTab` call also records the `tabId` here so
+     * `hydrateBackgroundState` can skip restoring pre-navigation refs for
+     * tabs that navigated before async hydration completed.
+     * See {@link NavTombstone} for the full race description.
+     */
+    navTombstone?: NavTombstone
 }
 
 /**
@@ -91,12 +138,13 @@ interface LifecycleDeps {
  * it exactly once during background-script init.
  */
 export function wireTabLifecycleListeners(deps: LifecycleDeps): void {
-    const { host, refMap, buffers, dropGifState } = deps;
+    const { host, refMap, buffers, dropGifState, navTombstone } = deps;
     const onRemoved = host.browser?.tabs?.onRemoved
       ?? host.chrome?.tabs?.onRemoved
       ?? host.tabs?.onRemoved;
     if(onRemoved !== undefined) {
         onRemoved.addListener((tabId: number) => {
+            navTombstone?.add(tabId);
             refMap.clearTab(tabId);
             buffers.dropTab(tabId);
             // Drop any gif_creator recorder state. A tab-close on a tab that
@@ -122,6 +170,7 @@ export function wireTabLifecycleListeners(deps: LifecycleDeps): void {
             // map remains valid; only the URL-change event marks a fresh
             // document.
             if(typeof changeInfo.url === 'string') {
+                navTombstone?.add(tabId);
                 refMap.clearTab(tabId);
                 // Same reasoning as for ref-map: the new page is a different
                 // recording context. A `gif_creator` recording started against
