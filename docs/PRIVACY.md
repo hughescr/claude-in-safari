@@ -109,9 +109,11 @@ below.
   delivers the tool's response over stdio to the same process that
   spawned it.
 - **Persists nothing on disk** beyond the user-configured MCP server
-  registration (`~/.claude.json` / `claude_desktop_config.json`) and the
+  registration (`~/.claude.json` / `claude_desktop_config.json`), the
   security-scoped bookmark used to re-open that config without
-  re-prompting (`UserDefaults`).
+  re-prompting (`UserDefaults`), and — only when the client explicitly
+  requests it — screenshot files written by `computer { action:
+  "screenshot", save_to_disk: true }` (see Data retention below).
 - **Does not transmit to any third-party server.** All network egress is
   whatever Claude itself does with the response; the connector has no
   network calls of its own to non-Anthropic infrastructure.
@@ -120,11 +122,14 @@ below.
 
 - **No analytics or telemetry.** The connector does not phone home,
   count tool calls, log usage, or report crashes to any service.
-- **No persistent storage of captured content.** Tab snapshots, console
-  buffers, network buffers, and screenshot frames live only in the
+- **No persistent storage of captured content by default.** Tab snapshots,
+  console buffers, network buffers, and screenshot frames live only in the
   extension background page's process memory. They are cleared when the
   tab closes, when the buffer's bounded capacity is exceeded, or when
-  Safari restarts the background page.
+  Safari restarts the background page. Exception: if the client explicitly
+  passes `save_to_disk: true` to `computer { action: "screenshot" }`, the
+  PNG is written to the app's sandbox-container Caches directory and
+  auto-pruned (see Data retention below).
 - **No transmission to any server other than via Claude.** The connector
   is a local IPC bridge — Safari ↔ macOS app ↔ Claude (over stdio). The
   human-talking-to-Claude end of that chain is governed by the user's
@@ -175,6 +180,7 @@ The user retains direct, immediate control at every level:
 | Tool call inputs / outputs | Not buffered; pass through to Claude immediately. |
 | Bookmark to user's Claude config | Persisted in `UserDefaults` for the .app bundle. Cleared by the Settings "Reset" button. |
 | MCP server registration | Persisted in the user's `~/.claude.json` or `claude_desktop_config.json`. The user controls this file. |
+| Screenshot files (`save_to_disk: true`) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`) only when the client explicitly requests it. Excluded from Time Machine / iCloud backups. Auto-pruned: files older than 24 hours are removed after each write, and the directory is capped at 100 files (oldest deleted first). No manual purge UI is provided; the OS may also evict this directory at any time as it is standard Caches storage. |
 
 Nothing else lands on disk.
 

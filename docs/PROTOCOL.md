@@ -325,6 +325,61 @@ sequence regardless of cancellation (matching real browsers' behavior for
 non-trusted events) and report each step's result; the caller chooses
 whether to short-circuit on the flag.
 
+## Result data: `computer` screenshot with `save_to_disk`
+
+When `save_to_disk: true` is passed to `computer { action: "screenshot" }`,
+the Swift `ToolDispatcher` post-processes the JS result after it returns from
+the Safari extension:
+
+1. The `dataUrl` (`data:image/png;base64,...`) is decoded to raw PNG bytes.
+2. The bytes are written atomically to a `screenshots/` subdirectory inside the
+   app's sandbox-container Caches directory. The binary is always App-Sandboxed
+   (Mac App Store requirement), so the path is:
+   `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`.
+   Files are marked `isExcludedFromBackup = true` so they are not included in
+   Time Machine or iCloud backups.
+3. The filename is `<imageId>.png` (e.g. `img_abc123.png`); if `imageId` is
+   absent, `screenshot_<unix-ms>.png` is used.
+4. A top-level `"path"` field (absolute filesystem path string) is injected into
+   the result object before it passes to `MCPServer.buildContentBlocks`.
+
+`MCPServer.buildContentBlocks` strips `dataUrl` into a separate MCP image
+content block and stringifies the remaining fields (including `path`) into the
+text content block — so the tool result text carries:
+
+```json
+{
+  "action": "screenshot",
+  "tabId": 1,
+  "imageId": "img_abc123",
+  "format": "png",
+  "saveToDiskRequested": true,
+  "path": "/Users/you/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/img_abc123.png"
+}
+```
+
+The `dataUrl` is still present in the JS result (it arrives in the MCP image
+content block), so the model receives both the file path and the inline image.
+
+**Retention policy:** after each successful write, `ToolDispatcher` prunes the
+`screenshots/` directory in two passes (errors in either pass are logged and
+ignored — they never fail the overall `save_to_disk` call):
+
+- **Age cap:** files whose filesystem modification date is older than 24 hours
+  (`screenshotMaxAgeSecs = 86400`) are deleted. Files whose modification date
+  is unavailable are excluded from the age pass but still subject to the count cap.
+- **Count cap:** if more than 100 files remain after the age pass
+  (`screenshotMaxCount = 100`), the oldest files by modification date are deleted
+  until at most 99 remain (leaving room for the just-written file).
+
+The just-written file is never deleted by pruning, regardless of the count.
+
+**Error policy:** if `save_to_disk: true` is requested but the write fails for
+any reason (e.g. disk full, permissions error), the call throws
+`internal_error` — the schema promises a path and the caller must know
+persistence failed. Pruning errors are best-effort only and do not affect the
+call result.
+
 ## Known information leaks
 
 The connector's design balances information density to the model against

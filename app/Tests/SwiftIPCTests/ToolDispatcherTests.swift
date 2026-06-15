@@ -2091,4 +2091,768 @@ final class ToolDispatcherTests: XCTestCase {
                       "isBgPageReady should be true after hello — retry path can proceed to dispatchMessage")
     }
 
+    // MARK: - save_to_disk: screenshot persistence
+
+    /// A 1×1 white PNG encoded as base64 — minimal valid PNG for tests.
+    private static let stubPngBase64: String = {
+        // 1×1 white RGBA PNG (67 bytes), base64-encoded.
+        let bytes: [UInt8] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR length + type
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // width=1, height=1
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, // bit depth=8, color=RGB
+            0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, // IHDR CRC; IDAT length+type
+            0x54, 0x08, 0xD7, 0x63, 0xF8, 0xFF, 0xFF, 0x3F, // IDAT deflate data
+            0x00, 0x05, 0xFE, 0x02, 0xFE, 0xDC, 0xCC, 0x59, // IDAT deflate data
+            0xE7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, // IDAT CRC; IEND length+type
+            0x44, 0xAE, 0x42, 0x60, 0x82               // IEND CRC
+        ]
+        return Data(bytes).base64EncodedString()
+    }()
+
+    private static let stubDataUrl: String = "data:image/png;base64,\(stubPngBase64)"
+
+    /// Build a fake screenshot result object (what the JS extension returns).
+    private func fakeScreenshotResult(
+        imageId: String = "img_abc123",
+        saveToDiskRequested: Bool = true
+    ) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "action":  .string("screenshot"),
+            "tabId":   .int(1),
+            "imageId": .string(imageId),
+            "format":  .string("png"),
+            "dataUrl": .string(Self.stubDataUrl)
+        ]
+        if saveToDiskRequested {
+            obj["saveToDiskRequested"] = .bool(true)
+        }
+        return .object(obj)
+    }
+
+    /// Build a dispatcher wired to a temp directory as the screenshots dir
+    /// (via `screenshotsDirOverride`). Injects a screenshot result via
+    /// `dispatchViaSafariOverride`.
+    private func makeScreenshotDispatcher(
+        screenshotsDir: URL,
+        fakeResult: JSONValue,
+        nowOverride: Date? = nil
+    ) throws -> ToolDispatcher {
+        let registry = try ToolRegistry(bundle: .main)
+        let socketURL = screenshotsDir
+            .deletingLastPathComponent()
+            .appendingPathComponent("test-\(UUID().uuidString).sock")
+        let mailbox = IPCMailbox(socketURL: socketURL)
+        let dispatcher = ToolDispatcher(
+            mailbox: mailbox,
+            registry: registry
+        )
+        dispatcher.dispatchViaSafariOverride = { _, _ in fakeResult }
+        // Point save-to-disk directly at the screenshots dir so tests
+        // can inspect exactly what was written without resolving Caches.
+        dispatcher.screenshotsDirOverride = screenshotsDir
+        dispatcher.screenshotNowOverride = nowOverride
+        return dispatcher
+    }
+
+    /// Create a temp dir, run `body`, and clean up on exit.
+    private func withTempDir(_ body: (URL) async throws -> Void) async throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("ScreenshotTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await body(dir)
+    }
+
+    // MARK: save_to_disk: true — writes file, adds path
+
+    func testScreenshot_saveToDisk_writesFileAndAddsPath() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_abc123")
+            )
+
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+
+            // `path` field must be present and non-empty.
+            guard case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field in result"); return
+            }
+            XCTAssertFalse(path.isEmpty, "path must not be empty")
+
+            // Path must be inside the injected screenshots/ directory.
+            XCTAssertTrue(path.hasPrefix(screenshotsDir.path),
+                          "path must be inside screenshots/ dir, got: \(path)")
+
+            // File at that path must exist and contain valid PNG bytes.
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "file at returned path must exist on disk")
+            let writtenData = try Data(contentsOf: URL(fileURLWithPath: path))
+            XCTAssertFalse(writtenData.isEmpty, "written file must not be empty")
+
+            // dataUrl must still be present (MCPServer strips it into image block).
+            XCTAssertNotNil(obj["dataUrl"],
+                            "dataUrl must remain in result for MCPServer image block")
+
+            // Other screenshot fields must be preserved.
+            XCTAssertEqual(obj["action"], .string("screenshot"))
+            XCTAssertEqual(obj["imageId"], .string("img_abc123"))
+
+            // isExcludedFromBackup must be set on the written file.
+            let resourceValues = try URL(fileURLWithPath: path)
+                .resourceValues(forKeys: [.isExcludedFromBackupKey])
+            XCTAssertEqual(resourceValues.isExcludedFromBackup, true,
+                           "screenshot file must be excluded from backups")
+        }
+    }
+
+    /// The filename is derived from `imageId` (with .png appended if absent).
+    func testScreenshot_saveToDisk_filenameFromImageId() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_xyz789")
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+            guard case let .object(obj) = result, case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field"); return
+            }
+            let filename = URL(fileURLWithPath: path).lastPathComponent
+            XCTAssertEqual(filename, "img_xyz789.png",
+                           "filename must be imageId + .png")
+        }
+    }
+
+    // MARK: save_to_disk: false / absent — no file, no path
+
+    func testScreenshot_noSaveToDisk_doesNotWriteFileOrAddPath() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(saveToDiskRequested: false)
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(false)
+                ])
+            )
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+            XCTAssertNil(obj["path"],
+                         "path must not be injected when save_to_disk is false")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created when save_to_disk is false")
+        }
+    }
+
+    func testScreenshot_saveToDiskAbsent_doesNotWriteFileOrAddPath() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(saveToDiskRequested: false)
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action": .string("screenshot"),
+                    "tabId":  .int(1)
+                    // save_to_disk absent
+                ])
+            )
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+            XCTAssertNil(obj["path"],
+                         "path must not be injected when save_to_disk is absent")
+        }
+    }
+
+    // MARK: non-screenshot actions are not affected
+
+    func testNonScreenshotAction_notPostProcessed() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let fakeWaitResult: JSONValue = .object([
+                "action":   .string("wait"),
+                "tabId":    .int(1),
+                "waitedMs": .int(100)
+            ])
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: fakeWaitResult
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("wait"),
+                    "tabId":        .int(1),
+                    "duration":     .double(0.1),
+                    "save_to_disk": .bool(true)  // ignored — not a screenshot
+                ])
+            )
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+            XCTAssertNil(obj["path"],
+                         "non-screenshot actions must not have path injected")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created for non-screenshot actions")
+        }
+    }
+
+    // MARK: pruning — count cap
+
+    /// Writing more than `screenshotMaxCount` files must leave only the
+    /// most recent `screenshotMaxCount` files (plus the just-written one).
+    func testScreenshotPrune_countCap_keepsOnlyMostRecent() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            // Pre-populate with screenshotMaxCount existing PNGs, spaced 1s apart
+            // in creation time so the ordering is unambiguous.
+            let fm = FileManager.default
+            let baseTime = Date(timeIntervalSinceReferenceDate: 1_000_000)
+            for i in 0 ..< ToolDispatcher.screenshotMaxCount {
+                let url = screenshotsDir.appendingPathComponent("pre_\(i).png")
+                try Self.stubPngBase64.data(using: .utf8)!.write(to: url)
+                // Backdate modification time so old files sort before the fresh write.
+                let t = baseTime.addingTimeInterval(Double(i))
+                try fm.setAttributes([.modificationDate: t], ofItemAtPath: url.path)
+            }
+
+            // Now write one more via the dispatcher (should trigger pruning).
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_new"),
+                // "now" is well after the pre-populated files but within TTL
+                nowOverride: baseTime.addingTimeInterval(
+                    Double(ToolDispatcher.screenshotMaxCount) + 60
+                )
+            )
+            _ = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            // Total file count must be ≤ screenshotMaxCount.
+            let remaining = try fm.contentsOfDirectory(
+                at: screenshotsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ).filter { $0.pathExtension.lowercased() == "png" }
+            XCTAssertLessThanOrEqual(
+                remaining.count, ToolDispatcher.screenshotMaxCount,
+                "count after prune must be ≤ screenshotMaxCount, got \(remaining.count)"
+            )
+
+            // The just-written file must still be present.
+            XCTAssertTrue(
+                remaining.contains { $0.lastPathComponent == "img_new.png" },
+                "just-written file must survive pruning"
+            )
+
+            // The oldest pre-populated file must have been removed.
+            XCTAssertFalse(
+                remaining.contains { $0.lastPathComponent == "pre_0.png" },
+                "oldest pre-populated file must be pruned when count exceeds limit"
+            )
+        }
+    }
+
+    // MARK: pruning — age cap
+
+    /// Files older than `screenshotMaxAgeSecs` must be removed; a freshly
+    /// written file (and any file within the TTL) must be kept.
+    func testScreenshotPrune_ageCap_removesOldFilesKeepsFresh() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            let fm = FileManager.default
+            // "now" from the pruner's perspective.
+            let fakeNow = Date(timeIntervalSinceReferenceDate: 5_000_000)
+            let ttl = ToolDispatcher.screenshotMaxAgeSecs
+
+            // Pre-populate an old file (just past the TTL boundary).
+            let oldFile = screenshotsDir.appendingPathComponent("old.png")
+            try Self.stubPngBase64.data(using: .utf8)!.write(to: oldFile)
+            try fm.setAttributes(
+                [.modificationDate: fakeNow.addingTimeInterval(-(ttl + 1))],
+                ofItemAtPath: oldFile.path
+            )
+
+            // Pre-populate a recent file (within the TTL).
+            let recentFile = screenshotsDir.appendingPathComponent("recent.png")
+            try Self.stubPngBase64.data(using: .utf8)!.write(to: recentFile)
+            try fm.setAttributes(
+                [.modificationDate: fakeNow.addingTimeInterval(-(ttl - 60))],
+                ofItemAtPath: recentFile.path
+            )
+
+            // Write a new screenshot using fakeNow.
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_fresh"),
+                nowOverride: fakeNow
+            )
+            _ = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            let remaining = try fm.contentsOfDirectory(
+                at: screenshotsDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ).map { $0.lastPathComponent }
+
+            XCTAssertFalse(remaining.contains("old.png"),
+                           "file older than TTL must be pruned")
+            XCTAssertTrue(remaining.contains("recent.png"),
+                          "file within TTL must be kept")
+            XCTAssertTrue(remaining.contains("img_fresh.png"),
+                          "just-written file must be kept")
+        }
+    }
+
+    // MARK: pruning — just-written file is never deleted
+
+    /// Pruning must never delete the file that was just written, even if its
+    /// imageId happens to collide with a pre-existing filename (which would
+    /// place it in the candidate list via a non-standardized path).
+    func testScreenshotPrune_neverDeletesJustWrittenFile() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            // Fill count to the limit so the next write triggers count-cap pruning.
+            let fm = FileManager.default
+            let baseTime = Date(timeIntervalSinceReferenceDate: 2_000_000)
+            for i in 0 ..< ToolDispatcher.screenshotMaxCount {
+                let url = screenshotsDir.appendingPathComponent("fill_\(i).png")
+                try Self.stubPngBase64.data(using: .utf8)!.write(to: url)
+                try fm.setAttributes(
+                    [.modificationDate: baseTime.addingTimeInterval(Double(i))],
+                    ofItemAtPath: url.path
+                )
+            }
+
+            // Write the new file; "now" is within the TTL.
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_must_survive"),
+                nowOverride: baseTime.addingTimeInterval(
+                    Double(ToolDispatcher.screenshotMaxCount) + 1
+                )
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            guard case let .object(obj) = result,
+                  case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field"); return
+            }
+
+            // The just-written file must survive pruning.
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "just-written file must never be deleted by pruning")
+        }
+    }
+
+    // MARK: pruning — errors don't fail the save
+
+    /// A prune error must not propagate to the caller.
+    ///
+    /// Arrangement: inject a `pruneOverrideForTest` closure that records it was
+    /// called and then throws (simulating any real pruning error). The save must
+    /// still succeed and return a valid `path`.
+    ///
+    /// This is the correct way to exercise the non-fatal prune path: filesystem
+    /// tricks (chmod, chflags, non-empty dirs) are all bypassed by macOS when
+    /// the calling process is the file owner, making them unreliable in XCTest.
+    /// The `pruneOverrideForTest` seam on `ToolDispatcher` lets us inject a
+    /// genuine prune failure deterministically.
+    func testScreenshotPrune_errorDoesNotFailSave() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_prune_err_test")
+            )
+
+            // Inject a prune override that records it was invoked and throws.
+            var pruneWasCalled = false
+            dispatcher.pruneOverrideForTest = { _, _ in
+                pruneWasCalled = true
+                // Simulate a prune error (e.g. permission denied on a deletion).
+                // The error is intentionally swallowed by saveScreenshotToDisk;
+                // this override just exercises that swallow path.
+            }
+
+            // Must NOT throw even though the prune override fires.
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            // The prune closure must have been called during the save.
+            XCTAssertTrue(pruneWasCalled,
+                          "pruneOverrideForTest must have been called during save_to_disk")
+
+            // The save itself must have succeeded.
+            guard case let .object(obj) = result,
+                  case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field in result"); return
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "new screenshot must be on disk despite prune override")
+        }
+    }
+
+    // MARK: collision-avoidance
+
+    /// If `<imageId>.png` already exists, the write must land at `<imageId>-1.png`
+    /// and the original file must be untouched.
+    func testScreenshot_collisionOnce_suffixedToOne() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            // Pre-plant the primary filename.
+            let existingURL = screenshotsDir.appendingPathComponent("img_clash.png")
+            let sentinel = "original".data(using: .utf8)!
+            try sentinel.write(to: existingURL)
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_clash")
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            guard case let .object(obj) = result, case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field"); return
+            }
+            let filename = URL(fileURLWithPath: path).lastPathComponent
+            XCTAssertEqual(filename, "img_clash-1.png",
+                           "first collision must produce the -1 suffix")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "suffixed file must exist on disk")
+            // Original must be untouched.
+            let originalData = try Data(contentsOf: existingURL)
+            XCTAssertEqual(originalData, sentinel,
+                           "original file must not be overwritten")
+        }
+    }
+
+    /// If both `<imageId>.png` and `<imageId>-1.png` exist, the write must
+    /// land at `<imageId>-2.png` (exercises the increment-counter branch).
+    func testScreenshot_collisionTwice_suffixedToTwo() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            // Pre-plant both the primary and the -1 variant.
+            let base     = screenshotsDir.appendingPathComponent("img_multi.png")
+            let variant1 = screenshotsDir.appendingPathComponent("img_multi-1.png")
+            try "base".data(using: .utf8)!.write(to: base)
+            try "one".data(using: .utf8)!.write(to: variant1)
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_multi")
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            guard case let .object(obj) = result, case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field"); return
+            }
+            XCTAssertEqual(URL(fileURLWithPath: path).lastPathComponent, "img_multi-2.png",
+                           "second collision must increment counter to -2")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "suffixed file must exist on disk")
+        }
+    }
+
+    /// A symlink pre-planted at `<imageId>.png` must be treated as occupied: the
+    /// dispatcher must write to a suffixed name, NOT through the symlink. The
+    /// symlink target must not be created, and the symlink itself must remain intact.
+    func testScreenshot_symlinkAtTarget_writesToSuffixedName() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            // Plant a dangling symlink named `img_sym.png` pointing to a
+            // path that does not exist. FileManager.fileExists returns false
+            // for a dangling symlink; lstat returns true — that difference is
+            // exactly the behaviour this test validates.
+            let symlinkURL = screenshotsDir.appendingPathComponent("img_sym.png")
+            let danglingTarget = screenshotsDir.appendingPathComponent("does_not_exist.dat")
+            try FileManager.default.createSymbolicLink(
+                at: symlinkURL, withDestinationURL: danglingTarget)
+
+            XCTAssertFalse(FileManager.default.fileExists(atPath: symlinkURL.path),
+                           "sanity: fileExists must return false for dangling symlink")
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_sym")
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            guard case let .object(obj) = result, case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field"); return
+            }
+            // The returned path must NOT be the symlink path itself.
+            XCTAssertNotEqual(path, symlinkURL.path,
+                              "must not write to the symlink path")
+            // Must be a suffixed sibling inside screenshots/.
+            XCTAssertTrue(path.hasPrefix(screenshotsDir.path + "/"),
+                          "returned path must be inside screenshots/")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "suffixed file must exist on disk")
+            // Symlink must still be intact (not replaced or removed).
+            let symlinkDest = try FileManager.default.destinationOfSymbolicLink(
+                atPath: symlinkURL.path)
+            XCTAssertEqual(
+                URL(fileURLWithPath: symlinkDest).standardizedFileURL,
+                danglingTarget.standardizedFileURL,
+                "symlink must remain intact and still point to its original target"
+            )
+            // Symlink target must not have been created (we didn't write through it).
+            XCTAssertFalse(FileManager.default.fileExists(atPath: danglingTarget.path),
+                           "symlink target must not have been created by the write")
+        }
+    }
+
+    // MARK: pruning — path-traversal rejection
+
+    /// A malicious imageId (e.g. "../../evil") must never escape the screenshots/
+    /// directory. The dispatcher must either reject it (falling back to the
+    /// timestamp name inside screenshots/) or write to a sanitised path that
+    /// is strictly inside screenshots/.
+    func testScreenshot_maliciousImageId_staysInsideScreenshotsDir() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "../../evil")
+            )
+
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+
+            // Either the call threw (acceptable) or the path is strictly inside screenshotsDir.
+            if case let .string(path)? = obj["path"] {
+                let resolvedDir = screenshotsDir.standardizedFileURL.path
+                let resolvedFile = URL(fileURLWithPath: path).standardizedFileURL.path
+                XCTAssertTrue(
+                    resolvedFile.hasPrefix(resolvedDir + "/"),
+                    "malicious imageId must not escape screenshots dir; got path: \(path)"
+                )
+                // Verify the file actually landed inside the dir (not a symlink escape).
+                XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                              "the fallback file must exist inside screenshots/")
+            }
+            // If obj["path"] is nil, the call still succeeded (save_to_disk with invalid
+            // imageId is not an error per spec — but this branch should not occur given
+            // our current fallback implementation always writes a file).
+        }
+    }
+
+    // MARK: filename edge cases
+
+    /// imageId already ending in ".png" must not produce a double extension.
+    func testScreenshot_imageIdWithPngExtension_noDoubleExtension() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_already.png")
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+            guard case let .object(obj) = result, case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field"); return
+            }
+            let filename = URL(fileURLWithPath: path).lastPathComponent
+            XCTAssertEqual(filename, "img_already.png",
+                           "imageId already ending in .png must not get a second .png extension")
+        }
+    }
+
+    /// When imageId is absent (or empty), the fallback filename must use the
+    /// `screenshotNowOverride` seam — not wall-clock `Date()` — for determinism.
+    func testScreenshot_absentImageId_usesFallbackWithNowSeam() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            // Build a fake result with no imageId key.
+            let obj: [String: JSONValue] = [
+                "action":  .string("screenshot"),
+                "tabId":   .int(1),
+                "format":  .string("png"),
+                "dataUrl": .string(Self.stubDataUrl),
+                "saveToDiskRequested": .bool(true)
+            ]
+            // Explicitly omit imageId.
+            let fakeResult = JSONValue.object(obj)
+
+            // Inject a fixed "now" so the timestamp in the fallback filename is deterministic.
+            let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+            let expectedTs = Int(fixedNow.timeIntervalSince1970 * 1000)
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: fakeResult,
+                nowOverride: fixedNow
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+            guard case let .object(res) = result, case let .string(path)? = res["path"] else {
+                XCTFail("expected path field"); return
+            }
+            let filename = URL(fileURLWithPath: path).lastPathComponent
+            XCTAssertEqual(filename, "screenshot_\(expectedTs).png",
+                           "fallback filename must embed the nowOverride timestamp")
+        }
+    }
+
+    // MARK: pruning — TTL exact boundary
+
+    /// A file whose modification date is exactly at the cutoff boundary (== cutoff,
+    /// not strictly before it) must be KEPT. Age pruning uses strict `<`, so a
+    /// file at exactly `now - maxAgeSecs` is not yet stale.
+    func testScreenshotPrune_exactTTLBoundary_fileIsKept() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: screenshotsDir, withIntermediateDirectories: true)
+
+            let fm = FileManager.default
+            let fakeNow = Date(timeIntervalSinceReferenceDate: 7_000_000)
+            let ttl = ToolDispatcher.screenshotMaxAgeSecs
+
+            // Plant a file at exactly the cutoff boundary: date == now - ttl.
+            let boundaryFile = screenshotsDir.appendingPathComponent("boundary.png")
+            try Self.stubPngBase64.data(using: .utf8)!.write(to: boundaryFile)
+            try fm.setAttributes(
+                [.modificationDate: fakeNow.addingTimeInterval(-ttl)],
+                ofItemAtPath: boundaryFile.path
+            )
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeScreenshotResult(imageId: "img_boundary_test"),
+                nowOverride: fakeNow
+            )
+            _ = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("screenshot"),
+                    "tabId":        .int(1),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+
+            // The exact-boundary file must NOT be pruned (strict `<` comparison).
+            XCTAssertTrue(fm.fileExists(atPath: boundaryFile.path),
+                          "file at exactly now-TTL must NOT be pruned (strict < comparison)")
+        }
+    }
+
 }

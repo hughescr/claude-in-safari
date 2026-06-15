@@ -16,7 +16,7 @@
  * | `left_click` and friends | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic DOM PointerEvent/MouseEvent fallback |
  * | `left_click_drag` | implemented (JS, primary) | synthetic pointer/mouse down→move→up sequence |
  * | `zoom`            | NotSupported | OffscreenCanvas + cropping deferred to a future phase |
- * | `save_to_disk` flag | NotSupported on this layer | will return data URL only; persistence needs the host app |
+ * | `save_to_disk` flag | Implemented (Swift post-processing) | JS echoes `saveToDiskRequested:true`; Swift `ToolDispatcher.saveScreenshotToDisk` writes a PNG to the sandbox-container Caches `screenshots/` dir and injects `path` into the result |
  *
  * ## Routing
  *
@@ -613,8 +613,13 @@ async function doScreenshot(
         dataUrl: shot.dataUrl,
     };
     if(params.saveToDisk === true) {
-        // Document that disk persistence is a P11 native-bridge job; we still
-        // return the data URL so the caller has the bytes.
+        // Disk persistence is handled by the Swift ToolDispatcher after
+        // this JS result is returned: it decodes the dataUrl, writes a PNG
+        // to the sandbox-container Caches `screenshots/` directory, and
+        // injects a `path` field into the result object. We echo
+        // saveToDiskRequested as OUTPUT metadata (parity with the upstream
+        // Chrome connector), and keep the dataUrl so the bytes are available
+        // for the MCP image content block regardless.
         out.saveToDiskRequested = true;
     }
     return out;

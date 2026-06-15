@@ -68,6 +68,13 @@ the main `.app` (MCP-server side) and the embedded Safari Web
 Extension `.appex` (browser-automation side). Without this, the two
 processes can't share files.
 
+Screenshot output from `computer { action: "screenshot", save_to_disk: true }` is
+deliberately written to the per-app sandbox-container Caches directory
+(`~/Library/Containers/<bundle-id>/Data/Library/Caches/screenshots/`), not to this
+App Group container. The sandbox container is the right surface: screenshots are
+single-process output (no cross-process sharing needed), OS-evictable, and the
+per-app isolation is stronger than the shared App Group path.
+
 ### `com.apple.security.network.client` (true)
 
 Required because the macOS sandbox treats Unix sockets — including the
