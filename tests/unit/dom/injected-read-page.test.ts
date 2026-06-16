@@ -311,7 +311,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
         const root = result.root;
         // Find the target (the one with aria-labelledby) in the tree.
         // The target is the only `div` child; the `span#lbl1` is its sibling.
-        const targetNode = root?.children.find(c => c.tagName === 'div');
+        const targetNode = root?.children.find(c => c.tagName === 'DIV');
         expect(targetNode?.name).toBe('Hello label');
     });
 
@@ -334,7 +334,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             rootRefKey: undefined,
         });
         const root = result.root;
-        const targetNode = root?.children.find(c => c.tagName === 'div');
+        const targetNode = root?.children.find(c => c.tagName === 'DIV');
         expect(targetNode?.name).toBe('Hello World');
     });
 
@@ -357,7 +357,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             rootRefKey: undefined,
         });
         const root = result.root;
-        const targetNode = root?.children.find(c2 => c2.tagName === 'div');
+        const targetNode = root?.children.find(c2 => c2.tagName === 'DIV');
         expect(targetNode?.name).toBe('One Two Three');
     });
 
@@ -379,7 +379,7 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             rootRefKey: undefined,
         });
         const root = result.root;
-        const targetNode = root?.children.find(c => c.tagName === 'div');
+        const targetNode = root?.children.find(c => c.tagName === 'DIV');
         // No IDREFS resolve, so we fall through to the title attribute.
         expect(targetNode?.name).toBe('fallback-title');
     });
@@ -470,7 +470,7 @@ describe('readPageInjected — rootRefKey WeakMap resolution', () => {
             rootRefKey: refKey,
         });
         // Root of the walk is `child` — it's a button with no children.
-        expect(result.root?.tagName).toBe('button');
+        expect(result.root?.tagName).toBe('BUTTON');
         expect(result.error).toBeUndefined();
     });
 
@@ -599,7 +599,7 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
         // The body wrapper has no role, so it's the wrapper; the div-button
         // is its first interactive descendant. With our filter expansion,
         // it must appear in the tree.
-        const button_node = result.root?.children.find(c => c.tagName === 'div');
+        const button_node = result.root?.children.find(c => c.tagName === 'DIV');
         expect(button_node).toBeDefined();
         expect(button_node?.role).toBe('button');
     });
@@ -660,7 +660,7 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const tileNode = result.root?.children.find(c => c.tagName === 'div');
+        const tileNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(tileNode).toBeDefined();
     });
 
@@ -701,7 +701,7 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const anchorNode = result.root?.children.find(c => c.tagName === 'a');
+        const anchorNode = result.root?.children.find(c => c.tagName === 'A');
         expect(anchorNode).toBeDefined();
     });
 });
@@ -749,9 +749,9 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             rootRefKey: undefined,
         });
         // The host's children should include the shadow-tree button.
-        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
+        const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
         expect(hostNode).toBeDefined();
-        const shadowChild = hostNode?.children.find(c => c.tagName === 'button');
+        const shadowChild = hostNode?.children.find(c => c.tagName === 'BUTTON');
         expect(shadowChild).toBeDefined();
         expect(shadowChild?.name).toBe('in-shadow');
     });
@@ -776,9 +776,9 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
         // The host wrapper is non-interactive but contains an interactive
         // descendant, so it's surfaced as a wrapper with the shadow button
         // as its child.
-        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
+        const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
         expect(hostNode).toBeDefined();
-        const button = hostNode?.children.find(c => c.tagName === 'button');
+        const button = hostNode?.children.find(c => c.tagName === 'BUTTON');
         expect(button).toBeDefined();
     });
 
@@ -804,8 +804,8 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
-        const button = hostNode?.children.find(c => c.tagName === 'button');
+        const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
+        const button = hostNode?.children.find(c => c.tagName === 'BUTTON');
         expect(button?.refId).toMatch(/^inj_\d+$/);
     });
 
@@ -829,10 +829,10 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const hostNode = result.root?.children.find(c => c.tagName === 'my-widget');
-        expect(hostNode?.children.find(c => c.tagName === 'span')).toBeDefined();
+        const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
+        expect(hostNode?.children.find(c => c.tagName === 'SPAN')).toBeDefined();
         // No buttons / shadow elements should appear.
-        expect(hostNode?.children.find(c => c.tagName === 'button')).toBeUndefined();
+        expect(hostNode?.children.find(c => c.tagName === 'BUTTON')).toBeUndefined();
     });
 });
 
@@ -947,7 +947,7 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const targetNode = result.root?.children.find(c => c.tagName === 'div');
+        const targetNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(targetNode?.name).toBe('Drop images to upload');
         // Negative assertion: the script payload must not leak in.
         expect(targetNode?.name).not.toContain('__oai_logHTML');
@@ -979,7 +979,7 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const targetNode = result.root?.children.find(c => c.tagName === 'mdn-button');
+        const targetNode = result.root?.children.find(c => c.tagName === 'MDN-BUTTON');
         expect(targetNode?.name).toBe('Click me');
         expect(targetNode?.name).not.toContain(':host');
         expect(targetNode?.name).not.toContain('display:');
@@ -1006,9 +1006,9 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             rootRefKey: undefined,
         });
         // Style must not be in the tree.
-        expect(result.root?.children.find(c => c.tagName === 'style')).toBeUndefined();
+        expect(result.root?.children.find(c => c.tagName === 'STYLE')).toBeUndefined();
         // Button must still be there.
-        expect(result.root?.children.find(c => c.tagName === 'button')).toBeDefined();
+        expect(result.root?.children.find(c => c.tagName === 'BUTTON')).toBeDefined();
     });
 
     it('does not enumerate <script> / <noscript> / <template> as walked nodes', () => {
@@ -1029,10 +1029,12 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             rootRefKey: undefined,
         });
         const tags = (result.root?.children ?? []).map(c => c.tagName);
-        expect(tags).not.toContain('script');
-        expect(tags).not.toContain('noscript');
-        expect(tags).not.toContain('template');
-        expect(tags).toContain('button');
+        // tagName is emitted verbatim from the DOM (UPPER-case), so the
+        // walker output is compared case-sensitively against UPPER-case names.
+        expect(tags).not.toContain('SCRIPT');
+        expect(tags).not.toContain('NOSCRIPT');
+        expect(tags).not.toContain('TEMPLATE');
+        expect(tags).toContain('BUTTON');
     });
 
     it('aria-labelledby resolution also skips descendant script/style text', () => {
@@ -1056,7 +1058,7 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const targetNode = result.root?.children.find(c => c.tagName === 'div');
+        const targetNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(targetNode?.name).toBe('Save changes');
         expect(targetNode?.name).not.toContain('color:');
         expect(targetNode?.name).not.toContain('alert');
@@ -1081,7 +1083,77 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             maxChars:   10_000,
             rootRefKey: undefined,
         });
-        const outerNode = result.root?.children.find(c => c.tagName === 'div');
+        const outerNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(outerNode?.name).toBe('outer inner');
+    });
+});
+
+describe('readPageInjected — tagName casing contract', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('emits the root and descendant tagName verbatim (UPPER-case), not lower-cased', () => {
+        // Contract: the wire `tagName` is `el.tagName` as the DOM reports it —
+        // UPPER-case for HTML elements (BODY, DIV, A, BUTTON) — so a
+        // case-sensitive chrome-trained client matches. The walker MUST NOT
+        // lower-case it. (Bug: lower-casing silently broke `tagName === 'BUTTON'`
+        // style checks on Safari.)
+        const anchor = new FakeElement('a', { attrs: { href: '/next' }, textContent: 'Next' });
+        const button = new FakeElement('button', { textContent: 'Go' });
+        const body = new FakeElement('body');
+        body.children = [anchor, button];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+
+        // Root is the <body>: UPPER-case, matched case-sensitively.
+        expect(result.root?.tagName).toBe('BODY');
+
+        const tags = (result.root?.children ?? []).map(c => c.tagName);
+        expect(tags).toContain('A');
+        expect(tags).toContain('BUTTON');
+        // Defensive: the lower-case spellings must NOT appear.
+        expect(tags).not.toContain('a');
+        expect(tags).not.toContain('button');
+    });
+
+    it('keeps role lower-case even though tagName is UPPER-case', () => {
+        // role falls back to the lower-cased tag name when no explicit `role`
+        // attribute is present. This is intentional and MUST stay lower-case
+        // (only `tagName` was un-lower-cased). A <button> → tagName 'BUTTON',
+        // role 'button'.
+        const button = new FakeElement('button', { textContent: 'Go' });
+        const body = new FakeElement('body');
+        body.children = [button];
+
+        const doc = makeDoc(body);
+        restore = installDocument(doc);
+
+        const result = readPageInjected({
+            depth:      5,
+            filter:     'all',
+            maxChars:   10_000,
+            rootRefKey: undefined,
+        });
+
+        const node = result.root?.children.find(c => c.tagName === 'BUTTON');
+        expect(node).toBeDefined();
+        expect(node?.tagName).toBe('BUTTON');
+        expect(node?.role).toBe('button');
     });
 });

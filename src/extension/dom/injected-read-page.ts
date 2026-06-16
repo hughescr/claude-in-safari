@@ -521,7 +521,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             const refId = registerElement(el);
             const node: InjectedReadPageNode = {
                 refId,
-                tagName:    el.tagName.toLowerCase(),
+                // tagName is emitted verbatim (DOM `el.tagName` is already
+                // UPPER-case for HTML elements) so the wire shape matches the
+                // contract fixtures and a case-sensitive chrome-trained client.
+                tagName:    el.tagName,
                 role:       getRole(el),
                 name:       '',
                 selector:   refId,
@@ -538,7 +541,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         const refId = registerElement(el);
         const node: InjectedReadPageNode = {
             refId,
-            tagName:    el.tagName.toLowerCase(),
+            // tagName is emitted verbatim (DOM `el.tagName` is already
+            // UPPER-case for HTML elements) so the wire shape matches the
+            // contract fixtures and a case-sensitive chrome-trained client.
+            tagName:    el.tagName,
             role:       getRole(el),
             name:       getName(el),
             selector:   refId,

@@ -424,8 +424,8 @@ describe('findInjected — text cap and tag filtering', () => {
         const result = findInjected({ query: needle, limit: 20 });
 
         // The button must appear; the script must not.
-        expect(result.matches.some(m => m.tagName === 'button')).toBe(true);
-        expect(result.matches.some(m => m.tagName === 'script')).toBe(false);
+        expect(result.matches.some(m => m.tagName === 'BUTTON')).toBe(true);
+        expect(result.matches.some(m => m.tagName === 'SCRIPT')).toBe(false);
     });
 
     it('does not return matches from <style> elements', () => {
@@ -437,8 +437,8 @@ describe('findInjected — text cap and tag filtering', () => {
 
         const result = findInjected({ query: needle, limit: 20 });
 
-        expect(result.matches.some(m => m.tagName === 'input')).toBe(true);
-        expect(result.matches.some(m => m.tagName === 'style')).toBe(false);
+        expect(result.matches.some(m => m.tagName === 'INPUT')).toBe(true);
+        expect(result.matches.some(m => m.tagName === 'STYLE')).toBe(false);
     });
 
     it('does not return matches from <noscript> or <template> elements', () => {
@@ -528,7 +528,7 @@ describe('findInjected page-world self-containment', () => {
         try {
             const result = detached({ query: 'submit', limit: 20 });
             expect(result.matches.length).toBeGreaterThan(0);
-            expect(result.matches[0]?.tagName).toBe('button');
+            expect(result.matches[0]?.tagName).toBe('BUTTON');
             // Registry key should be `inj_<N>` format.
             expect(result.matches[0]?.refId).toMatch(/^inj_\d+$/);
         } finally {
@@ -611,7 +611,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         restore = installDocument(doc);
 
         const result = findInjected({ query: needle, limit: 20 });
-        const match = result.matches.find(m => m.tagName === 'div');
+        const match = result.matches.find(m => m.tagName === 'DIV');
         expect(match).toBeDefined();
         expect(match?.text).toBe('Drop images to upload');
         // Negative assertions — pin the leak class.
@@ -632,7 +632,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         restore = installDocument(doc);
 
         const result = findInjected({ query: needle, limit: 20 });
-        const match = result.matches.find(m => m.tagName === 'div');
+        const match = result.matches.find(m => m.tagName === 'DIV');
         expect(match).toBeDefined();
         expect(match?.text).toBe('masthead is hidden');
         expect(match?.text).not.toContain('display:');
@@ -653,7 +653,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         restore = installDocument(doc);
 
         const result = findInjected({ query: needle, limit: 20 });
-        const match = result.matches.find(m => m.tagName === 'mdn-button');
+        const match = result.matches.find(m => m.tagName === 'MDN-BUTTON');
         expect(match).toBeDefined();
         expect(match?.text).toBe('Click me');
         expect(match?.text).not.toContain(':host');
@@ -698,10 +698,58 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         restore = installDocument(doc);
 
         const result = findInjected({ query: needle, limit: 20 });
-        const match = result.matches.find(m => m.tagName === 'div');
+        const match = result.matches.find(m => m.tagName === 'DIV');
         expect(match).toBeDefined();
         // Visible aggregated text contains both descendant text nodes.
         expect(match?.text).toContain('inner-');
         expect(match?.text).toContain('outer');
+    });
+});
+
+describe('findInjected — tagName casing contract', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('emits match tagName verbatim (UPPER-case), not lower-cased', () => {
+        // Contract: a `find` match carries `tagName` exactly as the DOM reports
+        // it — UPPER-case for HTML elements (BUTTON, A) — so a case-sensitive
+        // chrome-trained client matches. The walker MUST NOT lower-case it.
+        const button = new FakeElement('button', { attrs: { type: 'submit' }, textContent: 'Sign in' });
+        const anchor = new FakeElement('a', { attrs: { href: '/sign-in' }, textContent: 'Sign in' });
+        const doc = makeDoc([button, anchor]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: 'Sign in', limit: 20 });
+
+        expect(result.matches.length).toBeGreaterThan(0);
+        // Every emitted tagName is UPPER-case; none are the lower-case spelling.
+        for(const m of result.matches) {
+            expect(m.tagName).toBe(m.tagName.toUpperCase());
+        }
+        expect(result.matches.some(m => m.tagName === 'BUTTON')).toBe(true);
+        expect(result.matches.some(m => m.tagName === 'button')).toBe(false);
+    });
+
+    it('keeps role lower-case even though tagName is UPPER-case', () => {
+        // role falls back to the lower-cased tag name when there is no explicit
+        // `role` attribute. Only `tagName` was un-lower-cased; role stays
+        // lower-case. A <button> → tagName 'BUTTON', role 'button'.
+        const button = new FakeElement('button', { textContent: 'Sign in' });
+        const doc = makeDoc([button]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: 'Sign in', limit: 20 });
+        const match = result.matches.find(m => m.tagName === 'BUTTON');
+        expect(match).toBeDefined();
+        expect(match?.tagName).toBe('BUTTON');
+        expect(match?.role).toBe('button');
     });
 });

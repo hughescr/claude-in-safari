@@ -17,13 +17,12 @@
  *   - find result: { matches, total, returned }.
  *       match: { refId, tagName, text, role, attributes }.
  *
- * tagName CASING NOTE: the real injected walkers emit `el.tagName.toLowerCase()`
- * (e.g. `body`, `a`, `button`), even though the BRIEF and the contract fixtures
- * spell them upper-case (`BODY`, `A`, `BUTTON`). The contract fixtures are
- * upper-case only because their `FakeElement` stub returns a canned value that
- * bypasses the `.toLowerCase()`. On REAL Safari the value is lower-case. To stay
- * correct under both spellings we compare tagName case-insensitively via
- * `.toUpperCase()`.
+ * tagName CASING CONTRACT: the injected walkers emit `el.tagName` verbatim —
+ * UPPER-case for HTML elements (`BODY`, `A`, `BUTTON`), matching the BRIEF and
+ * the contract fixtures. A chrome-trained client doing a case-sensitive
+ * `tagName === 'BUTTON'` check must match on Safari, so this suite asserts the
+ * casing SENSITIVELY (no `.toUpperCase()` softening). `role` stays lower-case
+ * by design and is asserted separately where relevant.
  *
  * REF discipline: `find` resets the per-tab ref scope and `read_page` is
  * monotonic; an old `ref_N` may silently match a different element after a
@@ -151,11 +150,11 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             expect(typeof data.chars).toBe('number');
             expect(data.root).not.toBeNull();
 
-            // Root is the <body> (tagName lower-cased by the injected walker;
-            // compared case-insensitively per the casing note above).
+            // Root is the <body>: tagName is emitted verbatim (UPPER-case) per
+            // the casing contract above, so it is asserted case-SENSITIVELY.
             // `expectOk` + the `not.toBeNull()` above guarantee root is present.
             const root = data.root!;
-            expect(root.tagName.toUpperCase()).toBe('BODY');
+            expect(root.tagName).toBe('BODY');
             expect(typeof root.refId).toBe('string');
             expect(root.refId).toMatch(/^ref_\d+$/);
 
@@ -164,7 +163,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             // a well-formed wire ref.
             const nodes = flattenTree(root);
             const anchor = nodes.find(
-                n => n.tagName.toUpperCase() === 'A' && n.name === 'Next'
+                n => n.tagName === 'A' && n.name === 'Next'
             );
             expect(anchor).toBeDefined();
             const link = anchor!;
@@ -228,7 +227,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             // At least one match is the "Item 3" button — a BUTTON whose text
             // contains "Item 3" and whose refId is a fresh wire ref.
             const hit = data.matches.find(
-                m => m.tagName.toUpperCase() === 'BUTTON' && m.text.includes('Item 3')
+                m => m.tagName === 'BUTTON' && m.text.includes('Item 3')
             );
             expect(hit).toBeDefined();
             const match = hit!;

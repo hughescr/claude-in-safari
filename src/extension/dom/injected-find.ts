@@ -333,7 +333,11 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
         const score = isInteractive ? result.score + 5 : result.score;
         candidates.push({
             el,
-            tagName:    el.tagName.toLowerCase(),
+            // tagName is emitted verbatim (DOM `el.tagName` is already
+            // UPPER-case for HTML elements) so the wire shape matches the
+            // contract fixtures and a case-sensitive chrome-trained client.
+            // `role` deliberately stays lower-case (the role fallback below).
+            tagName:    el.tagName,
             text:       result.text,
             role:       el.getAttribute('role') ?? el.tagName.toLowerCase(),
             attributes: collectAttrs(el),
