@@ -131,6 +131,7 @@ interface ContractBrowser {
     }
     windows: {
         update: (windowId: number, props: { width: number, height: number }) => Promise<{ id: number, width: number, height: number }>
+        create: (props: Record<string, unknown>) => Promise<{ id: number, tabs: ContractTabRecord[] }>
     }
     scripting: {
         executeScript: <T, A extends unknown[]>(details: {
@@ -213,6 +214,19 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
         windows: {
             update(windowId, props) {
                 return Promise.resolve({ id: windowId, width: props.width, height: props.height });
+            },
+            create(props) {
+                const windowId = (tabsList.at(-1)?.windowId ?? 0) + 1;
+                const created: ContractTabRecord = {
+                    id:     (tabsList.at(-1)?.id ?? 0) + 1,
+                    windowId,
+                    index:  0,
+                    url:    typeof props.url === 'string' ? props.url : 'about:blank',
+                    title:  '',
+                    active: true,
+                };
+                tabsList.push(created);
+                return Promise.resolve({ id: windowId, tabs: [created] });
             },
         },
         scripting: {
@@ -373,7 +387,10 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         read_console_messages: buildReadConsoleMessagesHandler(drainSource),
         read_network_requests: buildReadNetworkRequestsHandler(drainSource),
         gif_creator:           buildGifCreatorHandler({ browser, timerApi: gifTimerApi }),
-        computer:              buildComputerHandler({ browser, refMap, setTimeout: syncSetTimeout }),
+        // cropImage seam stubbed for the contract path — OffscreenCanvas isn't
+        // available in the test runtime; the wire contract only checks the
+        // envelope shape, not pixels.
+        computer:              buildComputerHandler({ browser, refMap, setTimeout: syncSetTimeout, cropImage: dataUrl => Promise.resolve({ dataUrl }) }),
         file_upload:           buildFileUploadHandler(),
         upload_image:          buildUploadImageHandler(),
         switch_browser:        buildSwitchBrowserHandler(),
@@ -641,6 +658,14 @@ const CONTRACTS: ToolContract[] = [
                 request: { tool: 'computer', params: { action: 'hover', tabId: 1, ref: 'ref_missing' } },
                 expect:  { ok: false, errorCode: ErrorCode.InvalidRef },
             },
+            {
+                // zoom is now implemented as a JS crop (no native bridge).
+                // The cropImage seam in buildContractRegistry uses an identity
+                // stub, so the contract only verifies the envelope shape.
+                name:    'zoom',
+                request: { tool: 'computer', params: { action: 'zoom', tabId: 1, region: [0, 0, 100, 100] } },
+                expect:  { ok: true },
+            },
         ],
     },
     {
@@ -835,5 +860,153 @@ describe('wire-protocol contract', () => {
         // The data payload survives serialization unchanged — callers can
         // route off `tabId` and `action` to render targeted UI.
         expect(err.error.data).toEqual({ tabId: 1, action: 'start_recording' });
+    });
+
+    /**
+     * browser_batch with an unknown sub-tool fails the WHOLE batch at the top
+     * level: the handler throws `UnknownToolError`, the dispatcher serializes it
+     * into a top-level `tool_response` error envelope (NOT a `results` array with
+     * a per-item error). This pins the exact wire shape documented in the
+     * "unknown-tool" example of `tests/contract/fixtures/browser_batch.json`:
+     * message `browser_batch: sub-action references unknown tool "<name>"` and
+     * `data: { tool, actionIndex }`, with NO `requires` and NO partial `results`.
+     */
+    it('browser_batch unknown sub-tool raises a top-level unknown_tool envelope', async () => {
+        const { registry } = buildContractRegistry();
+        const id = 'req-browser_batch-unknown-tool';
+        const rawRequest: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id,
+            kind:    'tool_request',
+            mcpUuid: CONTRACT_MCP_UUID,
+            tool:    'browser_batch',
+            params:  { actions: [{ name: 'definitely_not_a_tool', input: {} }] },
+        };
+        const reqEnv = parseEnvelope(structuredClone(rawRequest));
+        expect(reqEnv.kind).toBe('tool_request');
+
+        const responses: ToolResponse[] = [];
+        await dispatch(reqEnv, (r) => {
+            responses.push(r);
+        }, { registry });
+
+        expect(responses).toHaveLength(1);
+        const [resp] = responses as [ToolResponse];
+        const reparsed = parseEnvelope(structuredClone(resp));
+        expect(reparsed.kind).toBe('tool_response');
+        expect(reparsed.id).toBe(id);
+        expect(reparsed.v).toBe(PROTOCOL_VERSION);
+        // Top-level error envelope — NOT an ok:true response carrying `results`.
+        expect(reparsed.kind === 'tool_response' && reparsed.ok === false).toBe(true);
+        const err = reparsed as ToolResponseErr;
+        expect((err as { mcpUuid: string }).mcpUuid).toBe(CONTRACT_MCP_UUID);
+        expect(err.error.code).toBe(ErrorCode.UnknownTool);
+        expect(err.error.message).toBe('browser_batch: sub-action references unknown tool "definitely_not_a_tool"');
+        // Exact data shape: tool + 0-indexed actionIndex, no `requires`, no `results`.
+        expect(err.error.data).toEqual({ tool: 'definitely_not_a_tool', actionIndex: 0 });
+        expect((err.error as { requires?: unknown }).requires).toBeUndefined();
+    });
+
+    /**
+     * `tabs_context { createIfEmpty: true }` against an EMPTY profile opens a
+     * NEW WINDOW (via `browser.windows.create`) and returns the new window's
+     * fresh empty tab. The shared `buildContractRegistry` browser is seeded with
+     * a tab, so we override `tabs_context` with a handler bound to an
+     * empty-profile contract browser to exercise the create lane. This pins the
+     * new-window wire shape documented in the "create-if-empty" example of
+     * `tests/contract/fixtures/tabs_context.json`.
+     */
+    it('tabs_context createIfEmpty opens a new window and round-trips its empty tab', async () => {
+        const emptyBrowser = makeContractBrowser({ tabs: [] });
+        const { registry: baseRegistry } = buildContractRegistry();
+        const registry: ToolRegistry = {
+            ...baseRegistry,
+            tabs_context: buildTabsContextHandler(emptyBrowser),
+        };
+        const id = 'req-tabs_context-create-if-empty';
+        const rawRequest: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id,
+            kind:    'tool_request',
+            mcpUuid: CONTRACT_MCP_UUID,
+            tool:    'tabs_context',
+            params:  { createIfEmpty: true },
+        };
+        const reqEnv = parseEnvelope(structuredClone(rawRequest));
+        expect(reqEnv.kind).toBe('tool_request');
+
+        const responses: ToolResponse[] = [];
+        await dispatch(reqEnv, (r) => {
+            responses.push(r);
+        }, { registry });
+
+        expect(responses).toHaveLength(1);
+        const [resp] = responses as [ToolResponse];
+        const reparsed = parseEnvelope(structuredClone(resp));
+        expect(reparsed.kind).toBe('tool_response');
+        expect(reparsed.id).toBe(id);
+        expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+        const ok = reparsed as ToolResponseOk;
+        // The new window's empty tab round-trips intact: one entry, about:blank.
+        const result = ok.result as { tabs: { url: string, active: boolean }[] };
+        expect(result.tabs).toHaveLength(1);
+        expect(result.tabs[0]?.url).toBe('about:blank');
+        expect(result.tabs[0]?.active).toBe(true);
+    });
+
+    /**
+     * `read_console_messages` against a tab parked on a privileged URL
+     * (`safari-web-extension://…`, `about:…`, etc.) raises a `permission_denied`
+     * envelope rather than a silently-empty result — a privileged tab can't host
+     * the content-script capture shim, so no console entries are ever buffered.
+     * The shared `buildContractRegistry` browser's `tabs.get` returns no `url`,
+     * so we override `read_console_messages` with a handler wired to a
+     * privileged-URL tab-URL lookup. This pins the wire shape documented in the
+     * "permission-denied" example of
+     * `tests/contract/fixtures/read_console_messages.json`: message
+     * `read_console_messages: tab 7 is on a privileged URL where content scripts
+     * cannot attach` and `data: { tabId, url }`.
+     */
+    it('read_console_messages on a privileged URL raises a permission_denied envelope', async () => {
+        const { registry: baseRegistry } = buildContractRegistry();
+        const privilegedLookup = (_tabId: number): Promise<string | undefined> =>
+            Promise.resolve('safari-web-extension://internal');
+        const registry: ToolRegistry = {
+            ...baseRegistry,
+            read_console_messages: buildReadConsoleMessagesHandler(
+                makeDrainSource(), undefined, privilegedLookup
+            ),
+        };
+        const id = 'req-read_console_messages-permission-denied';
+        const rawRequest: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id,
+            kind:    'tool_request',
+            mcpUuid: CONTRACT_MCP_UUID,
+            tool:    'read_console_messages',
+            params:  { tabId: 7 },
+        };
+        const reqEnv = parseEnvelope(structuredClone(rawRequest));
+        expect(reqEnv.kind).toBe('tool_request');
+
+        const responses: ToolResponse[] = [];
+        await dispatch(reqEnv, (r) => {
+            responses.push(r);
+        }, { registry });
+
+        expect(responses).toHaveLength(1);
+        const [resp] = responses as [ToolResponse];
+        const reparsed = parseEnvelope(structuredClone(resp));
+        expect(reparsed.kind).toBe('tool_response');
+        expect(reparsed.id).toBe(id);
+        expect(reparsed.v).toBe(PROTOCOL_VERSION);
+        expect(reparsed.kind === 'tool_response' && reparsed.ok === false).toBe(true);
+        const err = reparsed as ToolResponseErr;
+        expect((err as { mcpUuid: string }).mcpUuid).toBe(CONTRACT_MCP_UUID);
+        expect(err.error.code).toBe(ErrorCode.PermissionDenied);
+        expect(err.error.message).toBe(
+            'read_console_messages: tab 7 is on a privileged URL where content scripts cannot attach'
+        );
+        expect(err.error.data).toEqual({ tabId: 7, url: 'safari-web-extension://internal' });
     });
 });
