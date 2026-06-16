@@ -1323,6 +1323,80 @@ final class ToolDispatcherTests: XCTestCase {
                       "fast-path must never call setSafariWindowFront")
     }
 
+    /// MODIFIERS on the native click fast-path (regression for the
+    /// hardcoded-`CGEventFlags()` bug): cmd+click on the trusted path must
+    /// carry `.maskCommand` to the bridge, not silently degrade to a plain
+    /// click while still reporting method:"native".
+    func testMouseFastPath_leftClick_appliesCmdModifier() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "modifiers":  .string("cmd"),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].modifiers, CGEventFlags.maskCommand.rawValue,
+                       "cmd+click on the native path must carry .maskCommand")
+    }
+
+    /// Chained modifiers (cmd+shift+alt) all reach the bridge on the native
+    /// click path.
+    func testMouseFastPath_leftClick_appliesChainedModifiers() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "modifiers":  .string("cmd+shift+alt"),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        let expected = CGEventFlags.maskCommand
+            .union(.maskShift).union(.maskAlternate).rawValue
+        XCTAssertEqual(bridge.clicks[0].modifiers, expected,
+                       "cmd+shift+alt must all reach the native click")
+    }
+
+    /// right_click also honors modifiers (ctrl+right_click).
+    func testMouseFastPath_rightClick_appliesModifier() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
+                                                    screenCoordinate: (50.0, 75.0))
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("right_click"),
+            "coordinate": .array([.int(50), .int(75)]),
+            "modifiers":  .string("ctrl"),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.clicks[0].kind, "right")
+        XCTAssertEqual(bridge.clicks[0].modifiers, CGEventFlags.maskControl.rawValue)
+    }
+
+    /// An UNKNOWN modifier token on the native click path is a gate-6 error
+    /// → silent JS fallback (the fast-path being unavailable must never fail
+    /// the call). No native click is recorded.
+    func testMouseFastPath_leftClick_unknownModifier_fallsBackToJS() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeFastPathDispatcher(input: bridge, window: window)
+        // The fast-path resolve hop returns a screenCoordinate, but the bad
+        // modifier throws in gate 6 → return nil → JS full dispatch.
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click"),
+            "coordinate": .array([.int(100), .int(200)]),
+            "modifiers":  .string("hyper"),   // not a known modifier
+            "tabId":      .int(1)
+        ]))
+        XCTAssertTrue(bridge.clicks.isEmpty,
+                      "unknown modifier → gate-6 error → JS fallback, no native click")
+    }
+
     /// right_click on fast-path → rightClick called at screen coord.
     func testMouseFastPath_rightClick_nativeDispatch() async throws {
         let bridge = FakeInputBridge()
@@ -1637,17 +1711,14 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertGreaterThan(jsCallCount, 0)
     }
 
-    /// left_click_drag is always JS-only; must never reach bridge even
-    /// when Safari is frontmost with URL match.
-    func testMouseFastPath_leftClickDrag_alwaysJS() async throws {
+    /// left_click_drag falls back to JS when the key-window predicate misses
+    /// (here: Safari not frontmost via setUp's default). The native
+    /// CGEventBridge.mouseDrag must NOT be called on a predicate miss.
+    func testMouseFastPath_leftClickDrag_predicateMiss_fallsBackToJS() async throws {
+        // setUp leaves safariFrontmostOverride = false → gate3 miss.
         let bridge = FakeInputBridge()
         let window = FakeWindowBridge()
-        // All gates would pass, but drag is not in the scoped-action set.
-        let _ = try makeFastPathDispatcher(input: bridge, window: window)
-        // Re-make dispatcher, setting a different override for drag.
         let dispatcher = try makeDispatcher(input: bridge, window: window)
-        SafariUIQueries.safariFrontmostOverride = true
-        window.frontTabURL = "https://fast.test/"
         var jsCallCount = 0
         dispatcher.dispatchViaSafariOverride = { _, _ in
             jsCallCount += 1
@@ -1659,8 +1730,177 @@ final class ToolDispatcherTests: XCTestCase {
             "coordinate":       .array([.int(110), .int(220)]),
             "tabId":            .int(1)
         ]))
-        XCTAssertTrue(bridge.drags.isEmpty, "left_click_drag must never reach CGEvent bridge")
+        XCTAssertTrue(bridge.drags.isEmpty,
+                      "predicate miss → left_click_drag must use JS, not CGEvent bridge")
         XCTAssertEqual(jsCallCount, 1)
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "drag must never call setSafariWindowFront")
+    }
+
+    /// Build a dispatcher wired for the native DRAG fast-path. Like
+    /// `makeFastPathDispatcher` but the resolve stub emits BOTH
+    /// `screenCoordinate` (from the request's `coordinate` = drag END) AND
+    /// `screenEndCoordinate` (from `start_coordinate` = drag START), mirroring
+    /// `doResolveOnly`'s drag contract. The stub adds a fixed +1000/+2000
+    /// screen origin so the test can distinguish viewport from screen coords.
+    private func makeDragFastPathDispatcher(
+        input: FakeInputBridge,
+        window: FakeWindowBridge,
+        frontTabURL: String = "https://drag.test/"
+    ) throws -> ToolDispatcher {
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = frontTabURL
+        let dispatcher = try makeDispatcher(input: input, window: window)
+        let url = frontTabURL
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            guard case let .object(req) = p else {
+                return .object(["ok": .bool(true), "windowMatchURL": .string(url)])
+            }
+            var resp: [String: JSONValue] = [
+                "ok":             .bool(true),
+                "windowMatchURL": .string(url)
+            ]
+            // The dispatcher's `resolveOnly` sends coordinates as DOUBLE
+            // arrays (`jsonCoordinate` → `.double`), so the stub must read
+            // them as doubles. Translate viewport→screen with a +1000/+2000
+            // origin: `coordinate` (drag END) → screenCoordinate;
+            // `start_coordinate` (drag START) → screenEndCoordinate.
+            if let (x, y) = Self.coordPair(req["coordinate"]) {
+                resp["screenCoordinate"] = .array([.double(x + 1000), .double(y + 2000)])
+            }
+            if let (x, y) = Self.coordPair(req["start_coordinate"]) {
+                resp["screenEndCoordinate"] = .array([.double(x + 1000), .double(y + 2000)])
+            }
+            return .object(resp)
+        }
+        return dispatcher
+    }
+
+    /// Extract a 2-element numeric `[x, y]` from a JSONValue array, accepting
+    /// either `.int` or `.double` entries. Returns nil for anything else.
+    private static func coordPair(_ value: JSONValue?) -> (Double, Double)? {
+        guard case let .array(arr)? = value, arr.count == 2 else { return nil }
+        func num(_ v: JSONValue) -> Double? {
+            switch v {
+            case .int(let i):    return Double(i)
+            case .double(let d): return d
+            default:             return nil
+            }
+        }
+        guard let x = num(arr[0]), let y = num(arr[1]) else { return nil }
+        return (x, y)
+    }
+
+    /// left_click_drag with all gates satisfied → CGEventBridge.mouseDrag is
+    /// called with the resolved screen START and END, and the result carries
+    /// method:"native". Verifies the from/to mapping (start_coordinate →
+    /// `from`, coordinate → `to`).
+    func testMouseFastPath_leftClickDrag_nativeDispatch() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDragFastPathDispatcher(input: bridge, window: window)
+        let result = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("left_click_drag"),
+            "start_coordinate": .array([.int(10), .int(20)]),
+            "coordinate":       .array([.int(110), .int(220)]),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.drags.count, 1, "drag must be dispatched natively")
+        guard let drag = bridge.drags.first else {
+            XCTFail("native drag was not dispatched"); return
+        }
+        // start_coordinate (10,20) → screen (1010, 2020); coordinate
+        // (110,220) → screen (1110, 2220).
+        XCTAssertEqual(drag.start, CGPoint(x: 1010, y: 2020),
+                       "drag `from` must be the resolved START (start_coordinate)")
+        XCTAssertEqual(drag.end, CGPoint(x: 1110, y: 2220),
+                       "drag `to` must be the resolved END (coordinate)")
+        XCTAssertEqual(drag.targetPid, Self.stubSafariPid)
+        XCTAssertEqual(drag.modifiers, 0, "no modifiers supplied")
+        guard case let .object(obj) = result,
+              case let .string(method)? = obj["method"] else {
+            XCTFail("result must carry method:native"); return
+        }
+        XCTAssertEqual(method, "native")
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "drag fast-path must never call setSafariWindowFront")
+    }
+
+    /// Native drag honors cmd/shift modifiers carried in the dedicated
+    /// `modifiers` field (separate from `text`).
+    func testMouseFastPath_leftClickDrag_appliesModifiers() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDragFastPathDispatcher(input: bridge, window: window)
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("left_click_drag"),
+            "start_coordinate": .array([.int(0), .int(0)]),
+            "coordinate":       .array([.int(50), .int(50)]),
+            "modifiers":        .string("cmd+shift"),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertEqual(bridge.drags.count, 1)
+        guard let drag = bridge.drags.first else {
+            XCTFail("native drag was not dispatched"); return
+        }
+        let expected = CGEventFlags.maskCommand.union(.maskShift).rawValue
+        XCTAssertEqual(drag.modifiers, expected,
+                       "native drag must apply cmd+shift from the modifiers field")
+    }
+
+    /// Drag missing `start_coordinate` → gate-4 miss → JS fallback (no native
+    /// drag). The two-endpoint resolve needs both points.
+    func testMouseFastPath_leftClickDrag_missingStart_fallsBackToJS() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDragFastPathDispatcher(input: bridge, window: window)
+        var jsFullDispatch = false
+        // Wrap to detect the non-resolve full dispatch.
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                return .object(["ok": .bool(true), "windowMatchURL": .string("https://drag.test/")])
+            }
+            jsFullDispatch = true
+            return .object(["dragged": .bool(true)])
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":     .string("left_click_drag"),
+            // start_coordinate intentionally absent
+            "coordinate": .array([.int(50), .int(50)]),
+            "tabId":      .int(1)
+        ]))
+        XCTAssertTrue(bridge.drags.isEmpty,
+                      "drag without start_coordinate must not reach the native bridge")
+        XCTAssertTrue(jsFullDispatch, "JS path must handle the incomplete drag")
+    }
+
+    /// Native drag URL mismatch (gate 5) → JS fallback, no native drag.
+    func testMouseFastPath_leftClickDrag_urlMismatch_fallsBackToJS() async throws {
+        SafariUIQueries.safariFrontmostOverride = true
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        window.frontTabURL = "https://other.example.com/"   // ≠ resolve URL
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            guard case let .object(req) = p else {
+                return .object(["ok": .bool(true), "windowMatchURL": .string("https://target.example.com/")])
+            }
+            var resp: [String: JSONValue] = [
+                "ok":             .bool(true),
+                "windowMatchURL": .string("https://target.example.com/")
+            ]
+            if req["coordinate"] != nil { resp["screenCoordinate"] = .array([.double(1), .double(2)]) }
+            if req["start_coordinate"] != nil { resp["screenEndCoordinate"] = .array([.double(3), .double(4)]) }
+            return .object(resp)
+        }
+        _ = try await dispatcher.call(name: "computer", params: params([
+            "action":           .string("left_click_drag"),
+            "start_coordinate": .array([.int(10), .int(20)]),
+            "coordinate":       .array([.int(110), .int(220)]),
+            "tabId":            .int(1)
+        ]))
+        XCTAssertTrue(bridge.drags.isEmpty,
+                      "URL mismatch → drag must fall back to JS")
         XCTAssertTrue(window.setFrontCalls.isEmpty)
     }
 
@@ -1987,6 +2227,132 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
+    // MARK: - resize_window: target the window owning tabId
+    //
+    // `resizeSafariWindow` only ever hits Safari's FRONT window, so the
+    // dispatcher reorders Safari's window stack (by the tab's current URL)
+    // to put the window owning the requested tab at index 1 BEFORE resizing.
+    // Targeting is best-effort: a resolve/reorder failure must NOT block the
+    // resize. The identical-URL-window collision is an accepted caveat.
+
+    /// resize_window with a tabId resolves the tab's URL and calls
+    /// `setSafariWindowFront(matchingTabURL:)` before resizing the front
+    /// window. The resolve hop uses a benign `hover` action.
+    func testResizeWindow_targetsWindowOwningTab() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var resolveActionSeen: String?
+        var skipActivateSeen = false
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            // The targeting resolve hop carries _resolveOnly + the tab URL.
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                if case let .string(a)? = req["action"] { resolveActionSeen = a }
+                if case .bool(true)? = req["_skipActivate"] { skipActivateSeen = true }
+                return .object([
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string("https://resize-target.test/")
+                ])
+            }
+            return .object(["ok": .bool(true)])
+        }
+        let result = try await dispatcher.call(name: "resize_window", params: params([
+            "width":  .int(1024),
+            "height": .int(768),
+            "tabId":  .int(7)
+        ]))
+        // Window was reordered to the tab-owning window before resize.
+        XCTAssertEqual(window.setFrontCalls, ["https://resize-target.test/"],
+                       "resize must front the window owning the requested tab first")
+        // The resize itself was applied.
+        XCTAssertEqual(window.resizeCalls.count, 1)
+        XCTAssertEqual(window.resizeCalls[0].width, 1024)
+        XCTAssertEqual(window.resizeCalls[0].height, 768)
+        // The resolve hop used a benign computer action accepted by JS.
+        XCTAssertEqual(resolveActionSeen, "hover",
+                       "URL-targeting resolve hop must use a valid computer action")
+        XCTAssertTrue(skipActivateSeen,
+                      "resize_window targeting resolve hop must carry _skipActivate: true so it never foregrounds the tab")
+        // Result echoes dimensions + tabId.
+        guard case let .object(obj) = result else { XCTFail("expected object"); return }
+        XCTAssertEqual(obj["width"], .int(1024))
+        XCTAssertEqual(obj["height"], .int(768))
+        XCTAssertEqual(obj["tabId"], .int(7))
+    }
+
+    /// resize_window with NO tabId resizes the front window directly — no
+    /// targeting resolve hop, no setSafariWindowFront call.
+    func testResizeWindow_noTabId_resizesFrontWindowDirectly() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var resolveHopFired = false
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                resolveHopFired = true
+            }
+            return .object(["ok": .bool(true), "windowMatchURL": .string("https://x/")])
+        }
+        _ = try await dispatcher.call(name: "resize_window", params: params([
+            "width":  .int(800),
+            "height": .int(600)
+            // no tabId
+        ]))
+        XCTAssertFalse(resolveHopFired,
+                       "no tabId → no URL-targeting resolve hop")
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "no tabId → no setSafariWindowFront")
+        XCTAssertEqual(window.resizeCalls.count, 1, "front window must still be resized")
+    }
+
+    /// Targeting is best-effort: if the resolve hop returns no URL, the
+    /// dispatcher skips the reorder and resizes the front window anyway.
+    func testResizeWindow_resolveNoURL_stillResizesFrontWindow() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            // No windowMatchURL in the resolve response.
+            return .object(["ok": .bool(true)])
+        }
+        _ = try await dispatcher.call(name: "resize_window", params: params([
+            "width":  .int(640),
+            "height": .int(480),
+            "tabId":  .int(3)
+        ]))
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "no resolved URL → skip reorder")
+        XCTAssertEqual(window.resizeCalls.count, 1,
+                       "resize must still happen against the front window")
+    }
+
+    /// Targeting failure must NOT block the resize: even if the AE reorder
+    /// throws, the resize still applies (best-effort targeting).
+    func testResizeWindow_reorderThrows_stillResizes() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        window.setFrontError = .appleScriptFailed(message: "reorder failed", code: -1728)
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                return .object([
+                    "ok":             .bool(true),
+                    "windowMatchURL": .string("https://resize-target.test/")
+                ])
+            }
+            return .object(["ok": .bool(true)])
+        }
+        _ = try await dispatcher.call(name: "resize_window", params: params([
+            "width":  .int(1280),
+            "height": .int(720),
+            "tabId":  .int(5)
+        ]))
+        XCTAssertEqual(window.setFrontCalls, ["https://resize-target.test/"],
+                       "reorder was attempted")
+        XCTAssertEqual(window.resizeCalls.count, 1,
+                       "AE reorder failure must not block the resize (best-effort targeting)")
+    }
+
     // MARK: - Cold-launch pre-check condition (regression guard for isBgPageReady gating)
 
     /// When Safari IS running, the cold-launch pre-check must NOT fire —
@@ -2130,6 +2496,27 @@ final class ToolDispatcherTests: XCTestCase {
         return .object(obj)
     }
 
+    /// Build a fake `zoom` result object. `zoom` returns a screenshot-shaped
+    /// payload (imageId + png dataUrl) plus a `region` echo, so it must be
+    /// treated identically to `screenshot` for the on-disk save.
+    private func fakeZoomResult(
+        imageId: String = "img_zoom01",
+        saveToDiskRequested: Bool = true
+    ) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "action":  .string("zoom"),
+            "tabId":   .int(1),
+            "imageId": .string(imageId),
+            "format":  .string("png"),
+            "dataUrl": .string(Self.stubDataUrl),
+            "region":  .array([.int(0), .int(0), .int(100), .int(100)])
+        ]
+        if saveToDiskRequested {
+            obj["saveToDiskRequested"] = .bool(true)
+        }
+        return .object(obj)
+    }
+
     /// Build a dispatcher wired to a temp directory as the screenshots dir
     /// (via `screenshotsDirOverride`). Injects a screenshot result via
     /// `dispatchViaSafariOverride`.
@@ -2201,7 +2588,10 @@ final class ToolDispatcherTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: path),
                           "file at returned path must exist on disk")
             let writtenData = try Data(contentsOf: URL(fileURLWithPath: path))
-            XCTAssertFalse(writtenData.isEmpty, "written file must not be empty")
+            XCTAssertEqual(writtenData, Data(base64Encoded: Self.stubPngBase64),
+                           "written bytes must be the decoded PNG, not the base64 string or truncated data")
+            XCTAssertEqual(Array(writtenData.prefix(4)), [0x89, 0x50, 0x4E, 0x47],
+                           "written file must begin with the PNG signature")
 
             // dataUrl must still be present (MCPServer strips it into image block).
             XCTAssertNotNil(obj["dataUrl"],
@@ -2291,6 +2681,214 @@ final class ToolDispatcherTests: XCTestCase {
             }
             XCTAssertNil(obj["path"],
                          "path must not be injected when save_to_disk is absent")
+        }
+    }
+
+    // MARK: save_to_disk error paths — malformed dataUrl must throw internalError
+
+    /// Helper: builds a screenshot-shaped `.object` result with an arbitrary
+    /// (possibly malformed or absent) `dataUrl`, for the error-path tests.
+    /// When `dataUrl` is nil the key is omitted entirely.
+    private func malformedScreenshotResult(dataUrl: String?) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "action":              .string("screenshot"),
+            "tabId":               .int(1),
+            "imageId":             .string("img_malformed"),
+            "format":              .string("png"),
+            "saveToDiskRequested": .bool(true)
+        ]
+        if let dataUrl = dataUrl {
+            obj["dataUrl"] = .string(dataUrl)
+        }
+        return .object(obj)
+    }
+
+    /// Result is NOT an object (a bare string). saveScreenshotToDisk must
+    /// reject it with `internalError` and write nothing.
+    func testScreenshot_saveToDisk_nonObjectResult_throwsInternalError() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: .string("not an object")
+            )
+            do {
+                _ = try await dispatcher.call(
+                    name: "computer",
+                    params: .object([
+                        "action":       .string("screenshot"),
+                        "tabId":        .int(1),
+                        "save_to_disk": .bool(true)
+                    ])
+                )
+                XCTFail("expected throw for non-object result")
+            } catch let err as ToolDispatcher.DispatchError {
+                guard case .internalError = err else {
+                    XCTFail("expected internalError, got \(err)"); return
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created on a non-object result")
+        }
+    }
+
+    /// Result object is MISSING the `dataUrl` key entirely. Must throw
+    /// `internalError` and write nothing.
+    func testScreenshot_saveToDisk_missingDataUrl_throwsInternalError() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.malformedScreenshotResult(dataUrl: nil)
+            )
+            do {
+                _ = try await dispatcher.call(
+                    name: "computer",
+                    params: .object([
+                        "action":       .string("screenshot"),
+                        "tabId":        .int(1),
+                        "save_to_disk": .bool(true)
+                    ])
+                )
+                XCTFail("expected throw for missing dataUrl")
+            } catch let err as ToolDispatcher.DispatchError {
+                guard case .internalError = err else {
+                    XCTFail("expected internalError, got \(err)"); return
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created when dataUrl is missing")
+        }
+    }
+
+    /// `dataUrl` present but lacks the `data:image/png;base64,` prefix. Must
+    /// throw `internalError` and write nothing.
+    func testScreenshot_saveToDisk_wrongDataUrlPrefix_throwsInternalError() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            // Wrong MIME prefix: jpeg, not the required png prefix.
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.malformedScreenshotResult(
+                    dataUrl: "data:image/jpeg;base64,\(Self.stubPngBase64)")
+            )
+            do {
+                _ = try await dispatcher.call(
+                    name: "computer",
+                    params: .object([
+                        "action":       .string("screenshot"),
+                        "tabId":        .int(1),
+                        "save_to_disk": .bool(true)
+                    ])
+                )
+                XCTFail("expected throw for wrong dataUrl prefix")
+            } catch let err as ToolDispatcher.DispatchError {
+                guard case .internalError = err else {
+                    XCTFail("expected internalError, got \(err)"); return
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created on a wrong-prefix dataUrl")
+        }
+    }
+
+    /// `dataUrl` has the correct png prefix but an UNDECODABLE base64 body.
+    /// The single char "A" is not a valid base64 quantum and decodes to nil
+    /// even under `.ignoreUnknownCharacters` (verified: 1-char input → nil).
+    /// Must throw `internalError` and write nothing.
+    func testScreenshot_saveToDisk_undecodableBase64_throwsInternalError() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.malformedScreenshotResult(
+                    dataUrl: "data:image/png;base64,A")
+            )
+            do {
+                _ = try await dispatcher.call(
+                    name: "computer",
+                    params: .object([
+                        "action":       .string("screenshot"),
+                        "tabId":        .int(1),
+                        "save_to_disk": .bool(true)
+                    ])
+                )
+                XCTFail("expected throw for undecodable base64")
+            } catch let err as ToolDispatcher.DispatchError {
+                guard case .internalError = err else {
+                    XCTFail("expected internalError, got \(err)"); return
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created on an undecodable base64 body")
+        }
+    }
+
+    // MARK: zoom save_to_disk — treated identically to screenshot
+
+    /// `zoom` + save_to_disk:true must write the cropped PNG to disk and
+    /// inject `path`, exactly like `screenshot`. Regression for the guard
+    /// that previously matched `action == "screenshot"` exactly.
+    func testZoom_saveToDisk_writesFileAndAddsPath() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeZoomResult(imageId: "img_zoom01")
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action":       .string("zoom"),
+                    "tabId":        .int(1),
+                    "region":       .array([.int(0), .int(0), .int(100), .int(100)]),
+                    "save_to_disk": .bool(true)
+                ])
+            )
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+            guard case let .string(path)? = obj["path"] else {
+                XCTFail("expected path field in zoom result"); return
+            }
+            XCTAssertTrue(path.hasPrefix(screenshotsDir.path),
+                          "zoom path must be inside screenshots/ dir, got: \(path)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path),
+                          "zoom must write a file to disk")
+            let filename = URL(fileURLWithPath: path).lastPathComponent
+            XCTAssertEqual(filename, "img_zoom01.png",
+                           "zoom filename must derive from imageId")
+            // The action + region echo must survive post-processing.
+            XCTAssertEqual(obj["action"], .string("zoom"))
+            XCTAssertNotNil(obj["region"], "zoom must preserve the region echo")
+            XCTAssertNotNil(obj["dataUrl"], "dataUrl must remain for the MCP image block")
+        }
+    }
+
+    /// `zoom` WITHOUT save_to_disk must not write a file or inject `path`.
+    func testZoom_noSaveToDisk_doesNotWriteFileOrAddPath() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.fakeZoomResult(saveToDiskRequested: false)
+            )
+            let result = try await dispatcher.call(
+                name: "computer",
+                params: .object([
+                    "action": .string("zoom"),
+                    "tabId":  .int(1),
+                    "region": .array([.int(0), .int(0), .int(100), .int(100)])
+                    // save_to_disk absent
+                ])
+            )
+            guard case let .object(obj) = result else {
+                XCTFail("expected object result"); return
+            }
+            XCTAssertNil(obj["path"],
+                         "zoom without save_to_disk must not inject path")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created for zoom without save_to_disk")
         }
     }
 

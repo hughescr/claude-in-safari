@@ -438,4 +438,57 @@ final class AppleScriptBridgeTests: XCTestCase {
             XCTFail("expected BridgeError, got \(error)")
         }
     }
+
+    // MARK: - resizeSafariWindow (window op — front-window bounds)
+
+    /// `resizeSafariWindow` is a WINDOW op (distinct from the mouse hot path):
+    /// it emits a `set bounds of front window` Apple Event against Safari with
+    /// top-left origin {0, 0, width, height}. It is NOT a `do JavaScript`
+    /// call, so a transient `1002` from it must NOT be misclassified as a
+    /// Develop-menu denial (`isJavaScriptCall == false`). The dispatcher pairs
+    /// this with `setSafariWindowFront(matchingTabURL:)` so the FRONT window
+    /// it resizes is the one owning the requested tab.
+    func testResizeSafariWindow_emitsSetBoundsFrontWindow() throws {
+        let bridge = AppleScriptBridge()
+        var seenSource: String?
+        var seenTarget: String?
+        var seenIsJS: Bool?
+        bridge.executeAppleScriptOverride = { source, target, isJS in
+            seenSource = source
+            seenTarget = target
+            seenIsJS = isJS
+            return NSAppleEventDescriptor.null()
+        }
+        try bridge.resizeSafariWindow(width: 1280, height: 800)
+
+        XCTAssertNotNil(seenSource)
+        XCTAssertTrue(seenSource?.contains("set bounds of front window") == true,
+                      "resize must set bounds of the front window, got: \(seenSource ?? "nil")")
+        // Top-left origin {0,0}, bottom-right {width,height}.
+        XCTAssertTrue(seenSource?.contains("{0, 0, 1280, 800}") == true,
+                      "bounds must be {0, 0, width, height}, got: \(seenSource ?? "nil")")
+        XCTAssertFalse(seenSource?.contains("activate") == true,
+                       "resize MUST NOT call `activate`")
+        XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
+        XCTAssertEqual(seenIsJS, false,
+                       "set bounds is not a do-JavaScript call")
+    }
+
+    /// Non-positive dimensions are rejected before any Apple Event is sent.
+    func testResizeSafariWindow_rejectsNonPositiveDimensions() {
+        let bridge = AppleScriptBridge()
+        var overrideInvoked = false
+        bridge.executeAppleScriptOverride = { _, _, _ in
+            overrideInvoked = true
+            return NSAppleEventDescriptor.null()
+        }
+        XCTAssertThrowsError(try bridge.resizeSafariWindow(width: 0, height: 600)) { error in
+            guard case .invalidInput = error as? BridgeError else {
+                XCTFail("expected invalidInput for zero width, got \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(overrideInvoked,
+                       "bad dimensions must fail fast before any Apple Event")
+    }
 }

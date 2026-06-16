@@ -259,4 +259,91 @@ final class CGEventBridgeTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Multi-event mouseDrag (real OS drag sequence)
+    //
+    // The drag must emit a genuine OS drag — mouseDown at start, a stream of
+    // interpolated mouseDragged steps from start→end, then mouseUp at end —
+    // not a single mouseDragged jump. The `mouseEventRecorderForTest` seam
+    // captures the exact `(type, location)` sequence without posting real
+    // CGEvents (the test runner has no Accessibility grant and we must not
+    // move the developer's cursor).
+
+    /// The drag emits mouseDown → N×mouseDragged → mouseUp, with the down at
+    /// the start point, the up at the end point, and the dragged events
+    /// strictly increasing from start toward end (the last landing on end).
+    func testMouseDrag_emitsDownDraggedUpSequence() throws {
+        PermissionsHelper.accessibilityOverride = true
+        let bridge = CGEventBridge()
+        var recorded: [(type: CGEventType, point: CGPoint)] = []
+        bridge.mouseEventRecorderForTest = { type, point in
+            recorded.append((type, point))
+        }
+        let start = CGPoint(x: 100, y: 100)
+        let end = CGPoint(x: 300, y: 200)
+        try bridge.mouseDrag(from: start, to: end, modifiers: [], targetPid: placeholderPid)
+
+        let steps = CGEventBridge.dragInterpolationSteps
+        // 1 down + N dragged + 1 up.
+        XCTAssertEqual(recorded.count, steps + 2,
+                       "drag must emit 1 mouseDown + \(steps) mouseDragged + 1 mouseUp")
+        XCTAssertEqual(recorded.first?.type, .leftMouseDown, "first event must be mouseDown")
+        XCTAssertEqual(recorded.first?.point, start, "mouseDown must be at the start point")
+        XCTAssertEqual(recorded.last?.type, .leftMouseUp, "last event must be mouseUp")
+        XCTAssertEqual(recorded.last?.point, end, "mouseUp must be at the end point")
+
+        // The middle events must all be mouseDragged.
+        let middle = recorded.dropFirst().dropLast()
+        XCTAssertEqual(middle.count, steps, "there must be exactly \(steps) mouseDragged events")
+        XCTAssertTrue(middle.allSatisfy { $0.type == .leftMouseDragged },
+                      "all intermediate events must be mouseDragged")
+
+        // The dragged points must progress monotonically from start to end,
+        // with the final dragged event landing exactly on the endpoint.
+        let draggedPoints = middle.map { $0.point }
+        for (i, p) in draggedPoints.enumerated() where i > 0 {
+            let prev = draggedPoints[i - 1]
+            XCTAssertGreaterThan(p.x, prev.x, "drag x must increase toward end")
+            XCTAssertGreaterThan(p.y, prev.y, "drag y must increase toward end")
+        }
+        XCTAssertEqual(draggedPoints.last, end,
+                       "the final mouseDragged must land on the end point")
+    }
+
+    /// Modifiers supplied to the drag are applied to the synthesized events.
+    /// We can't read the flags off the recorded tuple, but we CAN assert the
+    /// drag still produces the full sequence with modifiers present (a
+    /// modifier-induced event-construction regression would change the count).
+    func testMouseDrag_withModifiers_stillEmitsFullSequence() throws {
+        PermissionsHelper.accessibilityOverride = true
+        let bridge = CGEventBridge()
+        var count = 0
+        bridge.mouseEventRecorderForTest = { _, _ in count += 1 }
+        try bridge.mouseDrag(
+            from: CGPoint(x: 10, y: 10),
+            to: CGPoint(x: 20, y: 20),
+            modifiers: [.maskShift, .maskCommand],
+            targetPid: placeholderPid
+        )
+        XCTAssertEqual(count, CGEventBridge.dragInterpolationSteps + 2,
+                       "modifier-bearing drag must still emit the full down/dragged/up sequence")
+    }
+
+    /// Degenerate drag (start == end): still emits a well-formed sequence so
+    /// click-like degenerate drags don't crash or no-op the down/up.
+    func testMouseDrag_zeroLengthDrag_stillEmitsDownAndUp() throws {
+        PermissionsHelper.accessibilityOverride = true
+        let bridge = CGEventBridge()
+        var recorded: [(type: CGEventType, point: CGPoint)] = []
+        bridge.mouseEventRecorderForTest = { type, point in
+            recorded.append((type, point))
+        }
+        let p = CGPoint(x: 50, y: 50)
+        try bridge.mouseDrag(from: p, to: p, modifiers: [], targetPid: placeholderPid)
+        XCTAssertEqual(recorded.first?.type, .leftMouseDown)
+        XCTAssertEqual(recorded.last?.type, .leftMouseUp)
+        XCTAssertEqual(recorded.count, CGEventBridge.dragInterpolationSteps + 2)
+        XCTAssertTrue(recorded.allSatisfy { $0.point == p },
+                      "zero-length drag keeps every event at the same point")
+    }
 }

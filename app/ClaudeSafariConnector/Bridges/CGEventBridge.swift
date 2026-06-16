@@ -56,8 +56,48 @@ public final class CGEventBridge: InputEventBridge {
     private let logger = Logger(subsystem: "com.rungie.claude-in-safari",
                                 category: "CGEventBridge")
 
+    /// Number of interpolated `mouseDragged` steps emitted BETWEEN the
+    /// drag-start `mouseDown` and the drag-end `mouseUp` in `mouseDrag`. A
+    /// real OS drag is a stream of move events, not a single jump; emitting
+    /// several intermediate steps makes sites that gate drag-start on a
+    /// minimum pointer-move distance (or track velocity) behave. Chosen small
+    /// (well above 1, well below "spammy") so the event burst stays bounded.
+    static let dragInterpolationSteps = 8
+
+    /// Test seam (drag-only today): when non-nil, the `mouseDrag` path hands
+    /// each mouse event it would post via `event.post(tap: .cghidEventTap)` to
+    /// this recorder (and does NOT post it) AND suppresses the real
+    /// `CGWarpMouseCursorPosition` warp, so unit tests can assert the exact
+    /// event sequence a drag produces without moving the developer's physical
+    /// cursor or requiring an Accessibility grant on the test runner. Only the
+    /// `mouseDrag` posts/warps route through the seam — the click/scroll/move
+    /// methods post and warp directly and are NOT recorded. Production callers
+    /// leave it nil (events post and the cursor warps normally). Records
+    /// `(type, location)` per event.
+    public var mouseEventRecorderForTest: ((CGEventType, CGPoint) -> Void)?
+
     public init(source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
         self.source = source
+    }
+
+    /// Post `event` of type `type` at `location` via the HID tap, OR hand it
+    /// to the test recorder when one is installed (and skip the real post).
+    private func postOrRecordMouseEvent(_ event: CGEvent, type: CGEventType, at location: CGPoint) {
+        if let recorder = mouseEventRecorderForTest {
+            recorder(type, location)
+            return
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
+    /// Warp the hardware cursor to `point`, OR skip the real warp when the
+    /// test recorder is installed. Routing the warp through the same seam as
+    /// `postOrRecordMouseEvent` keeps unit tests from jiggling the developer's
+    /// physical cursor. Production callers (recorder nil) warp normally — the
+    /// warp is still required for WebKit hit-testing (see `clickInternal`).
+    private func warpOrSkipCursor(to point: CGPoint) {
+        if mouseEventRecorderForTest != nil { return }
+        CGWarpMouseCursorPosition(point)
     }
 
     // MARK: - Mouse methods (key-window fast-path)
@@ -114,15 +154,13 @@ public final class CGEventBridge: InputEventBridge {
         )
         try performWithCursorRestore {
             // Warp to the drag-start point so the mouseDown lands at the right
-            // element. Warp again to the end point before the dragged/up
-            // events. Events are delivered via the HID tap to the key window
-            // (Safari, gated by ToolDispatcher). See clickInternal for the
-            // full WebKit hit-test / warp rationale.
-            //
-            // Note: mouseDrag is not currently on the production fast-path
-            // (left_click_drag always uses JS), but the warp+restore is applied
-            // for correctness and consistency with click/move.
-            CGWarpMouseCursorPosition(start)
+            // element; warp the cursor along each interpolated step and to the
+            // end before the mouseUp. Events are delivered via the HID tap to
+            // the key window (Safari, gated by ToolDispatcher). See
+            // clickInternal for the full WebKit hit-test / warp rationale. The
+            // warp routes through the test seam (warpOrSkipCursor) so recording
+            // unit tests don't move the developer's physical cursor.
+            warpOrSkipCursor(to: start)
             let mkEvent: (CGEventType, CGPoint) throws -> CGEvent = { [source] type, point in
                 guard let event = CGEvent(
                     mouseEventSource: source,
@@ -137,17 +175,24 @@ public final class CGEventBridge: InputEventBridge {
                 }
                 return event
             }
-            // A real OS drag is mouseDown → one or more mouseDragged → mouseUp.
-            // We synthesize a single mouseDragged at the endpoint to keep the
-            // surface area minimal and predictable for tests; sites that gate
-            // drag-start on a minimum pointer-move distance still see the
-            // delta because start ≠ end is the common case for tool-driven
-            // drags (the model picks start_coordinate and coordinate
-            // separately).
-            try mkEvent(.leftMouseDown, start).post(tap: .cghidEventTap)
-            CGWarpMouseCursorPosition(end)
-            try mkEvent(.leftMouseDragged, end).post(tap: .cghidEventTap)
-            try mkEvent(.leftMouseUp, end).post(tap: .cghidEventTap)
+            // A real OS drag is mouseDown → a stream of mouseDragged → mouseUp.
+            // Emit `dragInterpolationSteps` evenly-spaced intermediate points
+            // from start to end (linear interpolation) so velocity/distance
+            // gates on the page see a genuine drag gesture, then a final
+            // mouseDragged + mouseUp at the endpoint. The hardware cursor is
+            // warped to each interpolated point before its event is posted.
+            try postOrRecordMouseEvent(mkEvent(.leftMouseDown, start), type: .leftMouseDown, at: start)
+            let steps = max(1, Self.dragInterpolationSteps)
+            for step in 1...steps {
+                let t = Double(step) / Double(steps)
+                let point = CGPoint(
+                    x: start.x + (end.x - start.x) * t,
+                    y: start.y + (end.y - start.y) * t
+                )
+                warpOrSkipCursor(to: point)
+                try postOrRecordMouseEvent(mkEvent(.leftMouseDragged, point), type: .leftMouseDragged, at: point)
+            }
+            try postOrRecordMouseEvent(mkEvent(.leftMouseUp, end), type: .leftMouseUp, at: end)
         }
     }
 
@@ -341,9 +386,11 @@ public final class CGEventBridge: InputEventBridge {
         do {
             try body()
         } catch {
-            // Error path: restore immediately (no settle), then rethrow.
+            // Error path: restore immediately (no settle), then rethrow. The
+            // restore routes through the test seam so recording drag tests
+            // don't move the developer's physical cursor.
             if let original {
-                CGWarpMouseCursorPosition(original)
+                warpOrSkipCursor(to: original)
             }
             throw error
         }
@@ -351,7 +398,7 @@ public final class CGEventBridge: InputEventBridge {
         // warped target position before the cursor returns to its origin.
         Thread.sleep(forTimeInterval: 0.010)
         if let original {
-            CGWarpMouseCursorPosition(original)
+            warpOrSkipCursor(to: original)
         }
     }
 

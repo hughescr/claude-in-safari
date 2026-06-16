@@ -256,10 +256,12 @@ final class ToolDispatcher: @unchecked Sendable {
     }
 
     /// Post-process a `computer` tool result. When the params requested
-    /// `action: "screenshot"` and `save_to_disk: true`, decode the
-    /// `dataUrl` from the result, write the PNG bytes to a `screenshots/`
-    /// subdirectory inside the app's Caches directory, and inject a `path`
-    /// field into the result object.
+    /// `action: "screenshot"` OR `action: "zoom"` (both return a
+    /// screenshot-shaped `{ imageId, format:"png", dataUrl, … }` result) and
+    /// `save_to_disk: true`, decode the `dataUrl` from the result, write the
+    /// PNG bytes to a `screenshots/` subdirectory inside the app's Caches
+    /// directory, and inject a `path` field into the result object. `zoom`
+    /// is treated identically to `screenshot` for the on-disk save.
     ///
     /// **Location:** `FileManager.url(for:.cachesDirectory, in:.userDomainMask)`
     ///   + `screenshots/`. The binary is always App-Sandboxed (Mac App Store
@@ -313,12 +315,22 @@ final class ToolDispatcher: @unchecked Sendable {
     private let screenshotLock = NSLock()
 
     private func postProcessScreenshot(result: JSONValue, params: JSONValue) throws -> JSONValue {
-        // Only act on screenshot + save_to_disk: true.
+        // Only act on screenshot/zoom + save_to_disk: true. Both actions
+        // return a screenshot-shaped result (imageId + png dataUrl), so the
+        // on-disk save path is identical for them.
         guard case let .object(paramsObj) = params,
-              case .string("screenshot")? = paramsObj["action"],
               case .bool(true)? = paramsObj["save_to_disk"] else {
             return result
         }
+        let isSaveableAction: Bool
+        if case .string("screenshot")? = paramsObj["action"] {
+            isSaveableAction = true
+        } else if case .string("zoom")? = paramsObj["action"] {
+            isSaveableAction = true
+        } else {
+            isSaveableAction = false
+        }
+        guard isSaveableAction else { return result }
         return try saveScreenshotToDisk(result: result)
     }
 
@@ -1030,7 +1042,7 @@ final class ToolDispatcher: @unchecked Sendable {
             case "computer":
                 return try await dispatchComputerNatively(params: params)
             case "resize_window":
-                return try dispatchResizeWindowNatively(params: params)
+                return try await dispatchResizeWindowNatively(params: params)
             default:
                 return nil
             }
@@ -1065,7 +1077,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// JS path. The fast-path being unavailable must never fail a tool call.
     /// Result carries `method: "native"` when the fast-path fires.
     ///
-    /// `left_click_drag` and `scroll_to` remain JS-only (not scoped).
+    /// `left_click_drag` shares this predicate via `dispatchDragNatively`
+    /// (a two-coordinate resolve hop). `scroll_to` remains JS-only.
     ///
     /// **Keyboard** (`type`, `key`): native CGEvent.postToPid (isTrusted:true),
     /// regardless of window focus. The JS _resolveOnly hop provides the
@@ -1083,13 +1096,20 @@ final class ToolDispatcher: @unchecked Sendable {
         switch action {
         // Mouse actions: attempt trusted CGEvent fast-path when the target
         // window is passively detected to be the key window; fall back to
-        // JS synthetic DOM events otherwise. `left_click_drag` and
-        // `scroll_to` remain JS-only (not within the scoped-action set).
+        // JS synthetic DOM events otherwise. `left_click_drag` shares the
+        // same predicate (via `dispatchDragNatively`); `scroll_to` remains
+        // JS-only (not within the scoped-action set).
         case "left_click", "right_click", "double_click", "triple_click",
              "hover", "scroll":
             return try await dispatchMouseNatively(action: action, obj: obj)
 
-        case "left_click_drag", "scroll_to":
+        case "left_click_drag":
+            // Trusted drag fast-path: same key-window predicate as the click
+            // family, gated on a two-coordinate (start + end) resolve hop.
+            // Any predicate miss falls back to JS synthetic DOM events.
+            return try await dispatchDragNatively(action: action, obj: obj)
+
+        case "scroll_to":
             return nil
 
         case "type":
@@ -1266,15 +1286,25 @@ final class ToolDispatcher: @unchecked Sendable {
         // Gate 6: get Safari PID + post CGEvent
         do {
             let pid = try requireSafariPid()
+            // Parse the optional `modifiers` string (e.g. "cmd+shift") once
+            // for the whole click family. The MCP `computer` schema carries
+            // cmd/ctrl/shift/alt click modifiers in the DEDICATED `modifiers`
+            // field — SEPARATE from `text` (which is keyboard text/keys for
+            // the type/key actions and is NOT a click-modifier source). The
+            // JS synthetic-event fallback reads `modifiers`, so the native
+            // trusted path must too. Unknown tokens throw (caught by gate-6's
+            // `do/catch` → JS fallback). `scroll`/`hover` ignore modifiers
+            // (they carry none on the wire).
+            let modifiers = try parseModifiers(obj["modifiers"])
             switch action {
             case "left_click":
-                try bridge.leftClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+                try bridge.leftClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "right_click":
-                try bridge.rightClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+                try bridge.rightClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "double_click":
-                try bridge.doubleClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+                try bridge.doubleClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "triple_click":
-                try bridge.tripleClick(at: screenCoordinate, modifiers: CGEventFlags(), targetPid: pid)
+                try bridge.tripleClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "hover":
                 try bridge.mouseMove(to: screenCoordinate, targetPid: pid)
             case "scroll":
@@ -1332,6 +1362,119 @@ final class ToolDispatcher: @unchecked Sendable {
                 return nil
             }
             mouseLogger.info("\(action, privacy: .public): fast-path succeeded at screenCoordinate=(\(screenCoordinate.x, format: .fixed(precision: 1)), \(screenCoordinate.y, format: .fixed(precision: 1))) pid=\(pid)")
+            return successPayload(obj: obj, action: action, extra: ["method": .string("native")])
+        } catch {
+            mouseLogger.warning("\(action, privacy: .public): gate6 error — \(String(describing: error), privacy: .public); JS fallback")
+            return nil
+        }
+    }
+
+    /// Attempt a trusted CGEvent drag for `left_click_drag`. Resolves BOTH
+    /// the drag-start (`start_coordinate`) and drag-end (`coordinate`)
+    /// viewport points to screen space in a single resolve hop, then posts a
+    /// real OS drag (mouseDown→dragged→mouseUp) via `bridge.mouseDrag`.
+    /// Returns a `method:"native"` success payload on success; returns nil to
+    /// fall back to the JS synthetic-DOM path on any predicate miss or error.
+    ///
+    /// Gate order mirrors `dispatchMouseNatively` exactly (cheap-first):
+    ///   1. `inputBridge != nil`
+    ///   2. accessibility granted (plain Bool — must NOT throw)
+    ///   3. Safari frontmost (NSWorkspace, no AE)
+    ///   4. `resolveOnly(...)` → non-nil `screenCoordinate` (end),
+    ///      `screenEndCoordinate` (start), AND `windowMatchURL`
+    ///   5. `isTargetWindowKey(matchingTabURL:)` (one AE round-trip)
+    ///   6. `requireSafariPid()` + `bridge.mouseDrag`
+    ///
+    /// JS resolve contract (`doResolveOnly`): the request's `coordinate`
+    /// resolves to `screenCoordinate` and `start_coordinate` resolves to
+    /// `screenEndCoordinate`. We therefore pass the drag END as `viewport:`
+    /// and the drag START as `viewportEnd:` so the resolved `screenCoordinate`
+    /// is the END and `screenEndCoordinate` is the START. The bridge call is
+    /// `mouseDrag(from: start, to: end)`.
+    /// Naming trap: `start_coordinate` is passed in the `viewportEnd:` slot of
+    /// `resolveOnly`, which the JS reports back as `screenEndCoordinate`; that is
+    /// why the local `screenStart` reads from `resolved.screenEndCoordinate` (the
+    /// "end" field) and `screenEnd` reads from `resolved.screenCoordinate`.
+    private func dispatchDragNatively(action: String, obj: [String: JSONValue]) async throws -> JSONValue? {
+        // Gate 1: bridge wired?
+        guard let bridge = inputBridge else {
+            mouseLogger.debug("\(action, privacy: .public): gate1 miss — no inputBridge; JS fallback")
+            return nil
+        }
+        // Gate 2: accessibility granted? (plain Bool — must NOT throw)
+        guard PermissionsHelper.isAccessibilityGranted() else {
+            mouseLogger.debug("\(action, privacy: .public): gate2 miss — accessibility not granted; JS fallback")
+            return nil
+        }
+        // Gate 3: Safari frontmost? (cheap NSWorkspace check, no AE)
+        guard SafariUIQueries.isSafariFrontmost() else {
+            mouseLogger.debug("\(action, privacy: .public): gate3 miss — Safari not frontmost; JS fallback")
+            return nil
+        }
+        // Gate 4: resolve BOTH endpoints. The drag needs explicit start +
+        // end viewport coordinates; if either is missing the JS path owns it.
+        let startViewport: CGPoint?
+        if case let .array(arr) = obj["start_coordinate"] ?? .null, arr.count == 2,
+           let x = (try? numericDouble(arr[0], context: "start_coordinate[0]")),
+           let y = (try? numericDouble(arr[1], context: "start_coordinate[1]")) {
+            startViewport = CGPoint(x: x, y: y)
+        } else {
+            startViewport = nil
+        }
+        let endViewport: CGPoint?
+        if case let .array(arr) = obj["coordinate"] ?? .null, arr.count == 2,
+           let x = (try? numericDouble(arr[0], context: "coordinate[0]")),
+           let y = (try? numericDouble(arr[1], context: "coordinate[1]")) {
+            endViewport = CGPoint(x: x, y: y)
+        } else {
+            endViewport = nil
+        }
+        guard let startViewport = startViewport, let endViewport = endViewport else {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — drag needs both start_coordinate and coordinate; JS fallback")
+            return nil
+        }
+        let resolved: ResolveOnlyResult
+        do {
+            // Pass END as `viewport:` (→ screenCoordinate) and START as
+            // `viewportEnd:` (→ screenEndCoordinate), per the JS contract.
+            resolved = try await resolveOnly(
+                action:      action,
+                tabId:       obj["tabId"],
+                ref:         obj["ref"],
+                viewport:    endViewport,
+                viewportEnd: startViewport
+            )
+        } catch {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — resolveOnly threw: \(String(describing: error), privacy: .public); JS fallback")
+            return nil
+        }
+        guard let screenEnd = resolved.screenCoordinate else {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — no screenCoordinate (end) in resolve result; JS fallback")
+            return nil
+        }
+        guard let screenStart = resolved.screenEndCoordinate else {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — no screenEndCoordinate (start) in resolve result; JS fallback")
+            return nil
+        }
+        guard let windowMatchURL = resolved.windowMatchURL else {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — no windowMatchURL in resolve result; JS fallback")
+            return nil
+        }
+        // Gate 5: confirm the front Safari window's tab URL matches.
+        guard isTargetWindowKey(matchingTabURL: windowMatchURL) else {
+            mouseLogger.debug("\(action, privacy: .public): gate5 miss — front window URL does not match \(windowMatchURL, privacy: .public); JS fallback")
+            return nil
+        }
+        // Gate 6: get Safari PID + post the drag.
+        do {
+            let pid = try requireSafariPid()
+            // Honor cmd/ctrl/shift/alt modifiers carried in the dedicated
+            // `modifiers` field (parity with the click family and the JS
+            // synthetic-event fallback) — NOT `text`, which is keyboard
+            // text/keys and not a drag-modifier source.
+            let modifiers = try parseModifiers(obj["modifiers"])
+            try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
+            mouseLogger.info("\(action, privacy: .public): fast-path drag from=(\(screenStart.x, format: .fixed(precision: 1)), \(screenStart.y, format: .fixed(precision: 1))) to=(\(screenEnd.x, format: .fixed(precision: 1)), \(screenEnd.y, format: .fixed(precision: 1))) pid=\(pid)")
             return successPayload(obj: obj, action: action, extra: ["method": .string("native")])
         } catch {
             mouseLogger.warning("\(action, privacy: .public): gate6 error — \(String(describing: error), privacy: .public); JS fallback")
@@ -1695,7 +1838,8 @@ final class ToolDispatcher: @unchecked Sendable {
         tabId: JSONValue?,
         ref: JSONValue?,
         viewport: CGPoint?,
-        viewportEnd: CGPoint? = nil
+        viewportEnd: CGPoint? = nil,
+        skipActivate: Bool = false
     ) async throws -> ResolveOnlyResult {
         // Modifiers, text, etc. are deliberately OMITTED from the
         // resolve-only payload. The JS resolve path doesn't dispatch
@@ -1708,6 +1852,15 @@ final class ToolDispatcher: @unchecked Sendable {
             "action":       .string(action),
             "_resolveOnly": .bool(true)
         ]
+        // `_skipActivate: true` suppresses the `tabs.update({active: true})`
+        // side-effect that `doResolveOnly` would otherwise perform. Callers
+        // that only need the tab's *window* resolved (e.g. `resize_window`
+        // targeting) — and must NOT foreground the tab — set this; the
+        // mouse/keyboard fast-path resolves leave it false so the tab is
+        // activated for event delivery.
+        if skipActivate {
+            resolveObj["_skipActivate"] = .bool(true)
+        }
         if let tabId = tabId { resolveObj["tabId"] = tabId }
         if let ref = ref { resolveObj["ref"] = ref }
         if let viewport = viewport {
@@ -1806,12 +1959,39 @@ final class ToolDispatcher: @unchecked Sendable {
         return false
     }
 
-    private func dispatchResizeWindowNatively(params: JSONValue) throws -> JSONValue? {
+    /// Native `resize_window`. `resizeSafariWindow` always targets Safari's
+    /// FRONT window, so before resizing we reorder Safari's window stack to
+    /// put the window owning the requested `tabId` at index 1 — otherwise a
+    /// tab in a background window silently resizes the wrong window.
+    ///
+    /// Targeting reuses the same URL-match mechanism as the keyboard
+    /// fast-path: a `_resolveOnly` hop looks up the tab's current URL, then
+    /// `setSafariWindowFront(matchingTabURL:)` reorders by URL (Web Extension
+    /// window ids and Safari AppleScript window ids are different numbers, so
+    /// the current-tab URL is the only cross-runtime match key). The hop uses
+    /// a benign `hover` action carrying only `tabId` (no coordinate/ref), so
+    /// `doResolveOnly` returns just `windowMatchURL`.
+    ///
+    /// Accepted caveat (documented, not over-engineered): two tabs at the
+    /// SAME URL in different windows route to whichever window AppleScript's
+    /// iteration matches first — see
+    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`. If JS can't
+    /// supply a URL (e.g. about:blank during load) we skip the reorder and
+    /// resize the front window as before — best-effort, never a hard failure.
+    private func dispatchResizeWindowNatively(params: JSONValue) async throws -> JSONValue? {
         guard let bridge = windowBridge else { return nil }
         guard case let .object(obj) = params else { return nil }
 
         let width = try parsePositiveInt(obj["width"], field: "width")
         let height = try parsePositiveInt(obj["height"], field: "height")
+
+        // Target the window owning `tabId` before resizing (front-window-only
+        // resize would otherwise hit the wrong window for a background tab).
+        // Best-effort: a resolve/reorder failure must not block the resize.
+        if let tabId = obj["tabId"], !isJSONNull(tabId) {
+            await targetWindowForResize(tabId: tabId)
+        }
+
         try bridge.resizeSafariWindow(width: width, height: height)
 
         var result: [String: JSONValue] = [
@@ -1824,6 +2004,40 @@ final class ToolDispatcher: @unchecked Sendable {
             result["tabId"] = .int(Int64(tabId))
         }
         return .object(result)
+    }
+
+    /// Resolve the URL of the window owning `tabId` and reorder Safari's
+    /// window stack so that window is front, ahead of a `resize_window`.
+    /// Entirely best-effort: any failure (resolve hop error, no URL, AE
+    /// reorder failure) is logged and swallowed so the resize still proceeds
+    /// against the front window — resize must never hard-fail on targeting.
+    private func targetWindowForResize(tabId: JSONValue) async {
+        let resolved: ResolveOnlyResult
+        do {
+            // `hover` is a benign computer action accepted by the JS resolve
+            // hop; with no coordinate/ref it returns only `windowMatchURL`.
+            // `skipActivate: true` resolves the tab's WINDOW without the
+            // `tabs.update({active: true})` foregrounding side-effect — the
+            // JS resize path never activated the target tab, so neither
+            // should this targeting hop.
+            resolved = try await resolveOnly(action: "hover", tabId: tabId, ref: nil, viewport: nil, skipActivate: true)
+        } catch {
+            logger.warning(
+                "resize_window: tab-URL resolve failed; resizing front window instead: \(String(describing: error), privacy: .public)"
+            )
+            return
+        }
+        guard let matchingTabURL = resolved.windowMatchURL else {
+            logger.debug("resize_window: no windowMatchURL for tab; resizing front window")
+            return
+        }
+        do {
+            try bringTargetWindowFront(matchingTabURL: matchingTabURL, action: "resize_window")
+        } catch {
+            logger.warning(
+                "resize_window: AE window reorder failed; resizing front window instead: \(String(describing: error), privacy: .public)"
+            )
+        }
     }
 
     // MARK: - Native dispatch helpers
@@ -1916,9 +2130,12 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Empty / nil yields no modifiers. Unknown tokens throw
     /// `BridgeError.invalidInput` — matches the MCP schema.
     ///
-    /// Used by `type`/`key` keyboard dispatch. The mouse fast-path passes
-    /// no modifiers (`CGEventFlags()`); the click schema carries no modifier
-    /// params, so this is not called on the mouse path.
+    /// Used by the native click + `left_click_drag` fast-path (the click
+    /// family carries cmd/ctrl/shift/alt modifiers in its dedicated
+    /// `modifiers` field — separate from `text` — which this decodes and
+    /// applies to the posted CGEvents so the trusted path matches the JS
+    /// synthetic-event fallback). `type`/`key` keyboard dispatch decode
+    /// modifiers per-token via `parseKeySpec`, not here.
     private func parseModifiers(_ value: JSONValue?) throws -> CGEventFlags {
         guard let value = value else { return [] }
         if case .null = value { return [] }
