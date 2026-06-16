@@ -338,6 +338,44 @@ describe('makeWorkerConsoleMatcher — worker error event', () => {
         w2.reply(w2.posts[0]!.id, [0]);
         await expect(pSibling).resolves.toEqual([0]);
     });
+
+    it('ignores a LATE error from an already-terminated worker — it must NOT reject the fresh worker\'s head', async () => {
+        const { factory, instances } = makeTrackingFactory();
+        const matcher = makeWorkerConsoleMatcher(factory);
+
+        // Submit a head → w1 is created and posted, then dies. Its head rejects
+        // and w1 is terminated; the registry drops it and will respawn for the
+        // next request.
+        const pHead = matcher('p1', ['x']);
+        const w1 = instances[0]!;
+        w1.fireError();
+        await expect(pHead).rejects.toBeInstanceOf(InvalidParamsError);
+        expect(w1.terminateCount).toBe(1);
+
+        // Submit a NEW request → w2 is created and posted; its head is pending.
+        const pFresh = matcher('p2', ['y']);
+        expect(instances).toHaveLength(2);
+        const w2 = instances[1]!;
+        expect(w2).not.toBe(w1);
+        expect(w2.posts).toHaveLength(1);
+
+        // The STALE, already-terminated w1 fires its `error` again (its handler
+        // closure still references the mutable registry state). The guard must
+        // ignore it so w2's in-flight head is NOT wrongly rejected.
+        w1.fireError();
+
+        // Prove pFresh is still pending using the Symbol-sentinel race technique
+        // (same as the "ignores an unroutable reply id" test).
+        const sentinel = Symbol('pending');
+        const raced = await Promise.race([pFresh, Promise.resolve(sentinel)]);
+        expect(raced).toBe(sentinel);
+
+        // The stale error must not have touched w2: it was never terminated and
+        // its head resolves normally.
+        expect(w2.terminateCount).toBe(0);
+        w2.reply(w2.posts[0]!.id, [3]);
+        await expect(pFresh).resolves.toEqual([3]);
+    });
 });
 
 describe('makeWorkerConsoleMatcher — worker unavailable (production hardening)', () => {

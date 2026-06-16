@@ -282,10 +282,55 @@ describe('read_console_messages — privileged URL', () => {
 
     it('classifies the standard privileged schemes', async () => {
         const store = makeFakeStore();
-        for(const url of ['about:blank', 'chrome://settings', 'devtools://devtools', 'safari-extension://x']) {
+        for(const url of [
+            'about:blank',
+            'chrome://settings',
+            'devtools://devtools',
+            'safari-extension://x',
+            // Non-scriptable pseudo-schemes added in round 3 (mirrors the
+            // inject-page-world isHttpUrl allowlist). These have no `//` so a
+            // bare-prefix startsWith is the correct match.
+            'data:text/html,<p>hi',
+            'blob:https://example.com/uuid',
+            'view-source:https://example.com',
+        ]) {
             const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(url));
             await expect(handler({ tabId: 3 }, {})).rejects.toBeInstanceOf(PermissionDeniedError);
         }
+    });
+
+    it('throws PermissionDeniedError with the exact message + data for a data: URL with an empty buffer', async () => {
+        // Dedicated exact-message/exact-data assertion for one of the round-3
+        // schemes, matching the fixture template used for safari-web-extension://.
+        const store = makeFakeStore();
+        const url = 'data:text/html,<p>hi';
+        const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(url));
+        try {
+            await handler({ tabId: 11 }, {});
+            throw new Error('expected throw');
+        } catch (err) {
+            expect(err).toBeInstanceOf(PermissionDeniedError);
+            const e = err as PermissionDeniedError;
+            expect(e.message).toBe(
+                'read_console_messages: tab 11 is on a privileged URL where content scripts cannot attach'
+            );
+            expect(e.data).toEqual({ tabId: 11, url });
+        }
+    });
+
+    it('does NOT throw on a data: URL when the tab still has BUFFERED entries — returns them', async () => {
+        // The round-2 empty-buffer gate must still hold for the new schemes:
+        // permission_denied applies ONLY when the raw buffer is empty.
+        const store = makeFakeStore({
+            '12': [entry('log', 'captured-before-nav'), entry('error', 'boom')],
+        });
+        const handler = buildReadConsoleMessagesHandler(
+            store.source, undefined, lookupReturning('data:text/html,<p>hi')
+        );
+        const result = await handler({ tabId: 12 }, {});
+        expect(result.messages).toHaveLength(2);
+        expect(result.messages[0]?.args[0]).toBe('captured-before-nav');
+        expect(result.cleared).toBe(false);
     });
 
     it('does NOT throw for an ordinary https URL — falls through to the normal drain', async () => {

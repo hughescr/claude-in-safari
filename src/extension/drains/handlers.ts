@@ -183,10 +183,21 @@ export type TabUrlLookup = (tabId: number) => Promise<string | undefined>;
  * `permission_denied` rather than a silently-empty result that the model would
  * misread as "the page logged nothing".
  *
- * Covers the Safari-specific extension-page scheme plus the cross-browser
- * internal schemes. Matching is scheme-prefix based (case-insensitive); the
- * `about:` family includes `about:blank`, which legitimately attaches no useful
- * capture surface either.
+ * Covers the Safari-specific extension-page scheme, the cross-browser
+ * internal schemes, plus the non-scriptable pseudo-schemes `data:`, `blob:`,
+ * and `view-source:` (content scripts cannot attach to any of these either).
+ * Matching is scheme-prefix based (case-insensitive); the `about:` family
+ * includes `about:blank`, which legitimately attaches no useful capture surface
+ * either.
+ *
+ * The canonical non-scriptable scheme set is mirrored in
+ * `src/extension/background/inject-page-world.ts` (the `isHttpUrl` allowlist,
+ * which positively permits only http/https). These two definitions express the
+ * SAME set from opposite sides — a negative denylist here, a positive allowlist
+ * there — and must be kept in sync. This is the same dual-definition convention
+ * the project uses for the wire-protocol envelope (TS + Swift). Do NOT collapse
+ * them into one shared helper: the call sites have opposite default semantics
+ * (default-permit here vs. default-deny there).
  */
 const PRIVILEGED_URL_SCHEMES = [
     'safari-web-extension://',
@@ -195,6 +206,9 @@ const PRIVILEGED_URL_SCHEMES = [
     'chrome://',
     'edge://',
     'devtools://',
+    'data:',
+    'blob:',
+    'view-source:',
 ] as const;
 
 /** True when `url` is on a privileged scheme where content scripts can't attach. */
@@ -375,6 +389,12 @@ function makePendingRegistry(factory: WorkerFactory): {
             onReply(ev.data as RegexWorkerReply);
         });
         w.addEventListener('error', (): void => {
+            // Ignore a late `error` from an already-terminated/replaced worker:
+            // its closure still references the mutable `inFlight`/`worker`, so a
+            // stale fire would wrongly reject a FRESH worker's in-flight head.
+            if(worker !== w) {
+                return;
+            }
             // The worker died mid-match. Reject ONLY the in-flight head (its
             // pattern), drop+respawn the worker, then run the next queued request.
             failHead(new InvalidParamsError(
