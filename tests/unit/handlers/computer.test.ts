@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
-import { buildComputerHandler } from '@/extension/capture';
+import { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from '@/extension/capture';
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
 
 // MCP UUID used by the test handler context — must match the scope used when
@@ -651,18 +651,208 @@ describe('computer', () => {
         });
     });
 
-    it('zoom throws NotSupportedError with requires: "native_bridge"', async () => {
-        const browser = makeBrowser();
-        const handler = buildComputerHandler({ browser, refMap });
-        try {
-            await handler({ action: 'zoom', tabId: 1, region: [0, 0, 100, 100] }, TEST_CTX);
-            throw new Error('expected handler to reject');
-        } catch (err) {
-            expect(err).toBeInstanceOf(NotSupportedError);
-            const e = err as NotSupportedError;
-            // L-01: every NotSupported envelope carries a `requires` token.
-            expect(e.data).toMatchObject({ tool: 'computer', action: 'zoom', requires: 'native_bridge' });
+    describe('zoom', () => {
+        it('captures + crops to region and returns screenshot-shaped result', async () => {
+            const browser = makeBrowser({ capturedDataUrl: 'data:image/png;base64,AAA' });
+            let cropCalledWith: { dataUrl: string, region: readonly [number, number, number, number] } | undefined;
+            const cropImage = async (dataUrl: string, region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> => {
+                cropCalledWith = { dataUrl, region };
+                return { dataUrl: `cropped(${dataUrl}|${region.join(',')})` };
+            };
+            const handler = buildComputerHandler({ browser, refMap, cropImage });
+            const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] }, TEST_CTX);
+            expect(result.action).toBe('zoom');
+            expect(result.format).toBe('png');
+            expect(result.imageId).toMatch(/^img_/);
+            // The crop seam must have received the captured dataUrl and the region.
+            expect(cropCalledWith?.dataUrl).toBe('data:image/png;base64,AAA');
+            expect(cropCalledWith?.region).toEqual([10, 20, 110, 220]);
+            // Result dataUrl comes from the crop stub, not the raw capture.
+            expect(result.dataUrl).toBe('cropped(data:image/png;base64,AAA|10,20,110,220)');
+            // Region is echoed back.
+            expect(result.region).toEqual([10, 20, 110, 220]);
+            // saveToDiskRequested is not set unless requested.
+            expect(result.saveToDiskRequested).toBeUndefined();
+        });
+
+        it('echoes saveToDiskRequested when save_to_disk is true', async () => {
+            const browser = makeBrowser({ capturedDataUrl: 'data:image/png;base64,AAA' });
+            const cropImage = async (_dataUrl: string, _region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> =>
+                ({ dataUrl: 'cropped' });
+            const handler = buildComputerHandler({ browser, refMap, cropImage });
+            const result = await handler({ action: 'zoom', tabId: 1, region: [0, 0, 10, 10], save_to_disk: true }, TEST_CTX);
+            expect(result.saveToDiskRequested).toBe(true);
+        });
+
+        it('scales the region by the tab devicePixelRatio before cropping (Retina bug fix)', async () => {
+            // The HIGH-severity zoom bug: captureVisibleTab returns a
+            // DEVICE-pixel PNG but `region` is in CSS/viewport pixels. On a 2×
+            // Retina display the crop must be scaled up by devicePixelRatio so
+            // it grabs the correct area at the correct size. The handler reads
+            // the tab's DPR via a page-world injection (devicePixelRatioInjected)
+            // and scales the region before handing it to the crop seam.
+            let cropRegion: readonly [number, number, number, number] | undefined;
+            const browser = makeBrowser({
+                capturedDataUrl:   'data:image/png;base64,AAA',
+                // The only executeScript call on the zoom path is the DPR read;
+                // return a Retina ratio so the region gets doubled.
+                executeScriptStub: call => (call.fnName === 'devicePixelRatioInjected' ? { dpr: 2 } : { ok: true }),
+            });
+            const cropImage = async (_dataUrl: string, region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> => {
+                cropRegion = region;
+                return { dataUrl: 'cropped' };
+            };
+            const handler = buildComputerHandler({ browser, refMap, cropImage });
+            const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] }, TEST_CTX);
+            // Crop seam receives the DEVICE-pixel region (each coord ×2).
+            expect(cropRegion).toEqual([20, 40, 220, 440]);
+            // …but the wire response echoes the ORIGINAL CSS region so callers
+            // can correlate the crop back to the viewport coords they asked for.
+            expect(result.region).toEqual([10, 20, 110, 220]);
+        });
+
+        it('falls back to dpr=1 (no scaling) when the DPR read returns no usable value', async () => {
+            // Guard: a page world that doesn't expose devicePixelRatio (or a
+            // failed injection) must NOT throw — it falls back to dpr=1, which
+            // reproduces the historical pre-fix behaviour (region passed
+            // through unscaled). Here the stub omits `dpr` entirely.
+            let cropRegion: readonly [number, number, number, number] | undefined;
+            const browser = makeBrowser({
+                capturedDataUrl:   'data:image/png;base64,AAA',
+                executeScriptStub: () => ({ ok: true }),
+            });
+            const cropImage = async (_dataUrl: string, region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> => {
+                cropRegion = region;
+                return { dataUrl: 'cropped' };
+            };
+            const handler = buildComputerHandler({ browser, refMap, cropImage });
+            await handler({ action: 'zoom', tabId: 1, region: [5, 6, 105, 206] }, TEST_CTX);
+            // dpr=1 fallback → region unchanged.
+            expect(cropRegion).toEqual([5, 6, 105, 206]);
+        });
+
+        it('requires region', async () => {
+            const browser = makeBrowser();
+            const handler = buildComputerHandler({ browser, refMap });
+            await expect(handler({ action: 'zoom', tabId: 1 }, TEST_CTX))
+                .rejects.toBeInstanceOf(InvalidParamsError);
+        });
+
+        it('maps a missing tab to TabNotFoundError', async () => {
+            const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
+            const cropImage = async (_dataUrl: string, _region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> =>
+                ({ dataUrl: 'cropped' });
+            const handler = buildComputerHandler({ browser, refMap, cropImage });
+            await expect(handler({ action: 'zoom', tabId: 99, region: [0, 0, 10, 10] }, TEST_CTX))
+                .rejects.toBeInstanceOf(TabNotFoundError);
+        });
+    });
+
+    describe('normalizeCropRect', () => {
+        it('returns correct rect for a normal in-bounds region', () => {
+            expect(normalizeCropRect([10, 20, 110, 220], 1000, 800))
+                .toEqual({ x: 10, y: 20, w: 100, h: 200 });
+        });
+
+        it('normalizes an inverted region to the same rect', () => {
+            // Inverted: x1 < x0, y1 < y0 — still valid, just swap min/max.
+            expect(normalizeCropRect([110, 220, 10, 20], 1000, 800))
+                .toEqual({ x: 10, y: 20, w: 100, h: 200 });
+        });
+
+        it('clamps a partially out-of-bounds region to the image', () => {
+            expect(normalizeCropRect([900, 700, 1200, 1000], 1000, 800))
+                .toEqual({ x: 900, y: 700, w: 100, h: 100 });
+        });
+
+        it('throws InvalidParamsError for a fully out-of-bounds region', () => {
+            expect(() => normalizeCropRect([2000, 2000, 3000, 3000], 1000, 800))
+                .toThrow(InvalidParamsError);
+        });
+
+        it('throws InvalidParamsError for a zero-area region', () => {
+            expect(() => normalizeCropRect([50, 50, 50, 50], 1000, 800))
+                .toThrow(InvalidParamsError);
+        });
+    });
+
+    describe('scaleRegionByDpr', () => {
+        it('is a no-op at dpr=1 (pre-fix behaviour preserved)', () => {
+            expect(scaleRegionByDpr([10, 20, 110, 220], 1))
+                .toEqual([10, 20, 110, 220]);
+        });
+
+        it('doubles every coordinate at the 2× Retina ratio', () => {
+            // The exact bug: a CSS region must map to a device-pixel region
+            // on a 2× display. (10,20)-(110,220) CSS → (20,40)-(220,440) device.
+            expect(scaleRegionByDpr([10, 20, 110, 220], 2))
+                .toEqual([20, 40, 220, 440]);
+        });
+
+        it('handles a fractional ratio (e.g. 1.5× external display)', () => {
+            expect(scaleRegionByDpr([0, 0, 100, 200], 1.5))
+                .toEqual([0, 0, 150, 300]);
+        });
+
+        it('preserves an inverted region (normalizeCropRect sorts later)', () => {
+            // scaleRegionByDpr is pure multiply; it does not normalize order.
+            expect(scaleRegionByDpr([110, 220, 10, 20], 2))
+                .toEqual([220, 440, 20, 40]);
+        });
+    });
+
+    describe('bytesToBase64', () => {
+        // Round-trip against Node/Bun's Buffer encoder (the known-good
+        // reference) across byte lengths ≡ 0, 1, 2 mod 3 so the RFC 4648
+        // padding branches (`=`, `==`, none) are all exercised. This is the
+        // first direct coverage of bytesToBase64 — the handler tests inject a
+        // cropImage stub, so the real encoder was previously unreached.
+        function ref(bytes: Uint8Array): string {
+            return Buffer.from(bytes).toString('base64');
         }
+
+        it('encodes the empty array to the empty string', () => {
+            const bytes = new Uint8Array([]);
+            expect(bytesToBase64(bytes)).toBe('');
+            expect(bytesToBase64(bytes)).toBe(ref(bytes));
+        });
+
+        it('matches Buffer for length ≡ 1 mod 3 (two pad chars)', () => {
+            const bytes = new Uint8Array([0x4D]); // "M" → "TQ=="
+            expect(bytesToBase64(bytes)).toBe(ref(bytes));
+            expect(bytesToBase64(bytes).endsWith('==')).toBe(true);
+        });
+
+        it('matches Buffer for length ≡ 2 mod 3 (one pad char)', () => {
+            const bytes = new Uint8Array([0x4D, 0x61]); // "Ma" → "TWE="
+            expect(bytesToBase64(bytes)).toBe(ref(bytes));
+            expect(bytesToBase64(bytes).endsWith('=')).toBe(true);
+            expect(bytesToBase64(bytes).endsWith('==')).toBe(false);
+        });
+
+        it('matches Buffer for length ≡ 0 mod 3 (no padding)', () => {
+            const bytes = new Uint8Array([0x4D, 0x61, 0x6E]); // "Man" → "TWFu"
+            expect(bytesToBase64(bytes)).toBe(ref(bytes));
+            expect(bytesToBase64(bytes).includes('=')).toBe(false);
+        });
+
+        it('matches Buffer across a longer mixed-byte buffer incl. high bytes', () => {
+            // Exercises the high bit (0x80+) bytes that stress the masks/shifts.
+            const bytes = new Uint8Array([0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0xA5, 0x10, 0x3C, 0xC3, 0x99]);
+            expect(bytesToBase64(bytes)).toBe(ref(bytes));
+        });
+
+        it('matches Buffer for every length 0..32 of a deterministic ramp', () => {
+            // Sweep all three padding residues many times over so a regression
+            // in any branch (shift, mask, or pad selection) is caught.
+            for(let n = 0; n <= 32; n += 1) {
+                const bytes = new Uint8Array(n);
+                for(let i = 0; i < n; i += 1) {
+                    bytes[i] = (i * 37 + 11) % 256;
+                }
+                expect(bytesToBase64(bytes)).toBe(ref(bytes));
+            }
+        });
     });
 
     it('throws InvalidParamsError for unknown action', async () => {
