@@ -47,9 +47,14 @@ export type InvalidUrlReason = typeof InvalidUrlReason[keyof typeof InvalidUrlRe
 
 /**
  * Slice of `browser.tabs` the navigate handler depends on.
+ *
+ * `get` is used as a positive existence probe before the mutating call —
+ * see {@link assertTabExists}. It mirrors the `resize_window` handler's
+ * tab → window lookup pattern.
  */
 export interface NavigateBrowserApi {
     tabs: {
+        get:       (tabId: number) => Promise<{ id?: number } | null | undefined>
         update:    (tabId: number, props: { url: string }) => Promise<unknown>
         goForward: (tabId: number) => Promise<unknown>
         goBack:    (tabId: number) => Promise<unknown>
@@ -285,30 +290,48 @@ function parseParams(params: unknown): NavigateParams {
     return { url, tabId };
 }
 
-function rethrowAsTyped(err: unknown, tabId: number): never {
-    if(err instanceof Error && /no tab with id/i.test(err.message)) {
+/**
+ * Positive existence probe. Calls `browser.tabs.get(tabId)` BEFORE any
+ * mutating navigation API and throws {@link TabNotFoundError} (→ wire
+ * `tab_not_found`) if the tab is gone.
+ *
+ * This replaces the previous message-matching approach (`/no tab with id/i`
+ * against the rejection of the mutating call). That regex is a Chrome-ism:
+ * Safari rejects an unknown tabId with a DIFFERENT message (e.g. "Extension
+ * does not have access to this frame"), which failed the regex and surfaced
+ * as the non-recoverable `internal_error`. A positive existence check is
+ * browser-message-agnostic, so the recoverable `tab_not_found` path the tool
+ * description promises fires on both engines.
+ *
+ * A `get` that resolves to `undefined`/no-id (some polyfills resolve rather
+ * than reject for an absent tab) is treated as "not found" too. A TOCTOU
+ * window — the tab closing between this probe and the subsequent mutating
+ * call — is accepted: worst case the mutate rejects untyped, which is the
+ * same best-effort surface every other handler carries.
+ */
+async function assertTabExists(browser: NavigateBrowserApi, tabId: number): Promise<void> {
+    let tab: { id?: number } | null | undefined;
+    try {
+        tab = await browser.tabs.get(tabId);
+    } catch{
         throw new TabNotFoundError(`navigate: tab ${tabId.toString()} not found`, { tabId });
     }
-    throw err;
+    if(tab === undefined || tab === null) {
+        throw new TabNotFoundError(`navigate: tab ${tabId.toString()} not found`, { tabId });
+    }
 }
 
 export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unknown, ctx: unknown) => Promise<NavigateResult> {
     return async (rawParams: unknown, _ctx: unknown): Promise<NavigateResult> => {
         const { url, tabId } = parseParams(rawParams);
         if(url === 'forward') {
-            try {
-                await browser.tabs.goForward(tabId);
-            } catch (err) {
-                rethrowAsTyped(err, tabId);
-            }
+            await assertTabExists(browser, tabId);
+            await browser.tabs.goForward(tabId);
             return { tabId, url: 'forward' };
         }
         if(url === 'back') {
-            try {
-                await browser.tabs.goBack(tabId);
-            } catch (err) {
-                rethrowAsTyped(err, tabId);
-            }
+            await assertTabExists(browser, tabId);
+            await browser.tabs.goBack(tabId);
             return { tabId, url: 'back' };
         }
         const resolved = resolveUrl(url);
@@ -319,11 +342,8 @@ export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unkn
         // `InvalidUrlError` so it can stop the batch instead of paying that
         // cost for every subsequent step.
         const validated = validateNavigationUrl(resolved);
-        try {
-            await browser.tabs.update(tabId, { url: validated });
-        } catch (err) {
-            rethrowAsTyped(err, tabId);
-        }
+        await assertTabExists(browser, tabId);
+        await browser.tabs.update(tabId, { url: validated });
         return { tabId, url: validated };
     };
 }

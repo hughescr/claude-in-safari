@@ -36,6 +36,8 @@ export interface TabsBrowserApi {
         create: (props: Record<string, unknown>) => Promise<BrowserTabSnapshot>
         remove: (tabId: number) => Promise<unknown>
         query:  (queryInfo: Record<string, unknown>) => Promise<BrowserTabSnapshot[]>
+        // Positive existence probe for `tabs_close` — see buildTabsCloseHandler.
+        get:    (tabId: number) => Promise<BrowserTabSnapshot | null | undefined>
     }
     windows: {
         create: (props: Record<string, unknown>) => Promise<BrowserWindowSnapshot>
@@ -83,17 +85,40 @@ function parseCloseParams(params: unknown): TabsCloseParams {
     return { tabId };
 }
 
+/**
+ * Positive existence probe for `tabs_close`. Calls `browser.tabs.get(tabId)`
+ * BEFORE `browser.tabs.remove(tabId)` and throws {@link TabNotFoundError}
+ * (→ wire `tab_not_found`) if the tab is gone.
+ *
+ * This replaces the previous message-matching approach (`/no tab with id/i`
+ * against `tabs.remove`'s rejection). That regex is a Chrome-ism: Safari
+ * rejects an already-closed tab with a DIFFERENT message, which failed the
+ * regex and surfaced as the non-recoverable `internal_error`. A positive
+ * existence check is browser-message-agnostic, so the recoverable
+ * `tab_not_found` path the tool description promises fires on both engines.
+ *
+ * A `get` that resolves to `undefined`/no-id (some polyfills resolve rather
+ * than reject for an absent tab) is treated as "not found" too. A TOCTOU
+ * window — the tab closing between this probe and `remove` — is accepted as
+ * best-effort.
+ */
+async function assertTabExists(browser: TabsBrowserApi, tabId: number): Promise<void> {
+    let tab: BrowserTabSnapshot | null | undefined;
+    try {
+        tab = await browser.tabs.get(tabId);
+    } catch{
+        throw new TabNotFoundError(`tabs_close: tab ${tabId.toString()} not found`, { tabId });
+    }
+    if(tab === undefined || tab === null) {
+        throw new TabNotFoundError(`tabs_close: tab ${tabId.toString()} not found`, { tabId });
+    }
+}
+
 export function buildTabsCloseHandler(browser: TabsBrowserApi): (params: unknown, ctx: unknown) => Promise<TabsCloseResult> {
     return async (rawParams: unknown, _ctx: unknown): Promise<TabsCloseResult> => {
         const { tabId } = parseCloseParams(rawParams);
-        try {
-            await browser.tabs.remove(tabId);
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`tabs_close: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
+        await assertTabExists(browser, tabId);
+        await browser.tabs.remove(tabId);
         return { tabId, closed: true };
     };
 }

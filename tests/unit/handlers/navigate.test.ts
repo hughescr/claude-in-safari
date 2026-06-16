@@ -59,11 +59,72 @@ describe('navigate', () => {
             expect(browser.calls.goBack).toEqual([1]);
         });
 
-        it('throws TabNotFoundError when tab does not exist', async () => {
+        it('throws TabNotFoundError when tab does not exist (existence probe, not message-match)', async () => {
             const browser = createMockBrowserApi({ tabs: [] });
             const handler = buildNavigateHandler(browser);
             await expect(handler({ url: 'https://example.com', tabId: 99 }, {}))
                 .rejects.toBeInstanceOf(TabNotFoundError);
+            // The probe runs BEFORE the mutating call, so an unknown tab must
+            // never reach `tabs.update`.
+            expect(browser.calls.get).toEqual([99]);
+            expect(browser.calls.update).toEqual([]);
+        });
+
+        it('maps an unknown tab to tab_not_found even when the browser rejection is a NON-Chrome message', async () => {
+            // Regression guard for the Safari divergence: the previous
+            // implementation only mapped to TabNotFoundError when the
+            // mutating-call rejection matched `/no tab with id/i`. Safari
+            // rejects with a different string ("Extension does not have access
+            // to this frame"), so message-matching surfaced internal_error.
+            // The positive `tabs.get` probe is browser-message-agnostic.
+            const browser = {
+                tabs: {
+                    get:       (_tabId: number) => Promise.reject(new Error('Extension does not have access to this frame')),
+                    update:    () => Promise.resolve({ id: 0, url: '' }),
+                    goForward: () => Promise.resolve(),
+                    goBack:    () => Promise.resolve(),
+                },
+            };
+            const handler = buildNavigateHandler(browser);
+            const err = await handler({ url: 'https://example.com', tabId: 42 }, {})
+                .then((): unknown => { throw new Error('should have thrown'); })
+                .catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(TabNotFoundError);
+            expect((err as TabNotFoundError).code).toBe(ErrorCode.TabNotFound);
+        });
+
+        it('maps a `tabs.get` that RESOLVES to undefined (polyfill no-throw) to tab_not_found', async () => {
+            // Some WebExtension polyfills resolve `tabs.get` to undefined for an
+            // absent tab rather than rejecting. The probe treats that as
+            // not-found too.
+            let updateCalled = false;
+            const browser = {
+                tabs: {
+                    get:    (_tabId: number) => Promise.resolve(undefined),
+                    update: () => {
+                        updateCalled = true;
+                        return Promise.resolve({ id: 0, url: '' });
+                    },
+                    goForward: () => Promise.resolve(),
+                    goBack:    () => Promise.resolve(),
+                },
+            };
+            const handler = buildNavigateHandler(browser);
+            await expect(handler({ url: 'https://example.com', tabId: 7 }, {}))
+                .rejects.toBeInstanceOf(TabNotFoundError);
+            expect(updateCalled).toBe(false);
+        });
+
+        it('routes "forward"/"back" through the existence probe and rejects unknown tabs as tab_not_found', async () => {
+            const browser = createMockBrowserApi({ tabs: [] });
+            const handler = buildNavigateHandler(browser);
+            await expect(handler({ url: 'forward', tabId: 99 }, {}))
+                .rejects.toBeInstanceOf(TabNotFoundError);
+            await expect(handler({ url: 'back', tabId: 99 }, {}))
+                .rejects.toBeInstanceOf(TabNotFoundError);
+            // History APIs must NOT be reached for a missing tab.
+            expect(browser.calls.goForward).toEqual([]);
+            expect(browser.calls.goBack).toEqual([]);
         });
 
         it('throws InvalidParamsError for missing url', async () => {

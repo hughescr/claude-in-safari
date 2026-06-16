@@ -176,23 +176,17 @@ function navigateReservedTldTest(): void {
 }
 
 function navigateTabNotFoundTest(): void {
-    gatedIt('navigate to an unknown tabId is a tool error (tab_not_found | internal_error)', async () => {
-        // NATIVE-vs-TS-DISPATCHER DIVERGENCE (mirrors the resize_window note above).
-        // `navigate` is NOT intercepted by the Swift `tryNativeDispatch` (only
-        // `computer` + `resize_window` are — ToolDispatcher.swift ~1045-1052), so
-        // it runs over the real mailbox → extension JS path. `buildNavigateHandler`
-        // (`src/extension/tabs/navigate.ts` ~288-326) only maps to `tab_not_found`
-        // when the browser rejection message matches `/no tab with id/i`. On REAL
-        // Safari an unknown tabId rejects with a DIFFERENT message (e.g. "Extension
-        // does not have access to this frame"), which fails that regex, so the error
-        // rethrows untyped and surfaces on the wire as `internal_error`. Only the
-        // mock-backed contract suite hits the "no tab with id" message → `tab_not_found`.
-        // Accept either so the e2e assertion tracks REAL behaviour.
+    gatedIt('navigate to an unknown tabId is a recoverable tab_not_found error', async () => {
+        // `navigate` runs over the real mailbox → extension JS path.
+        // `buildNavigateHandler` does a positive `browser.tabs.get(tabId)`
+        // existence probe BEFORE the mutating `tabs.update`, so an unknown
+        // tabId resolves to the recoverable `tab_not_found` code the tool
+        // description promises — independent of the browser's rejection
+        // message (the old `/no tab with id/i` Chrome-string match surfaced
+        // `internal_error` on Safari).
         const url = `${getBaseUrl()}/basic`;
         const res = await getClient().callTool('navigate', { url, tabId: 999_999 });
-        expect(res.isError).toBe(true);
-        expect(typeof res.errorCode).toBe('string');
-        expect(['tab_not_found', 'internal_error']).toContain(res.errorCode ?? '');
+        expectToolError(res, 'tab_not_found');
     });
 }
 
@@ -215,7 +209,7 @@ function tabsCreateTest(): void {
 }
 
 function tabsCloseTest(): void {
-    gatedIt('tabs_close closes a tab once and errors on re-close (tab_not_found | internal_error)', async () => {
+    gatedIt('tabs_close closes a tab once and re-close is a recoverable tab_not_found error', async () => {
         const client = getClient();
         const created = expectOk(await client.callTool('tabs_create', {})) as { tabId?: unknown };
         const tabId = created.tabId;
@@ -225,19 +219,15 @@ function tabsCloseTest(): void {
         // First close → ok, closed:true.
         const closed = expectOk(await client.callTool('tabs_close', { tabId })) as { closed?: unknown };
         expect(closed.closed).toBe(true);
-        // Second close of the same (now-closed) tabId → tool error.
-        // NATIVE-vs-TS-DISPATCHER DIVERGENCE (same shape as the navigate case above):
-        // `tabs_close` is NOT in the Swift `tryNativeDispatch` set, so it runs over
-        // the real extension JS path. `buildTabsCloseHandler`
-        // (`src/extension/tabs/tabs.ts` ~86-99) only maps to `tab_not_found` when the
-        // `tabs.remove` rejection matches `/no tab with id/i`. On REAL Safari the
-        // already-closed tab rejects with a different message, so the error rethrows
-        // untyped and surfaces as `internal_error`; only the mock-backed contract suite
-        // yields `tab_not_found`. Accept either.
+        // Second close of the same (now-closed) tabId → recoverable tab_not_found.
+        // `buildTabsCloseHandler` does a positive `browser.tabs.get(tabId)`
+        // existence probe BEFORE `tabs.remove`, so the already-closed tab maps
+        // to the recoverable `tab_not_found` code the tool description promises
+        // — independent of the browser's rejection message (the old
+        // `/no tab with id/i` Chrome-string match surfaced `internal_error` on
+        // Safari).
         const again = await client.callTool('tabs_close', { tabId });
-        expect(again.isError).toBe(true);
-        expect(typeof again.errorCode).toBe('string');
-        expect(['tab_not_found', 'internal_error']).toContain(again.errorCode ?? '');
+        expectToolError(again, 'tab_not_found');
     });
 }
 
