@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-import { InvalidParamsError } from '@/errors';
+import { InvalidParamsError, PermissionDeniedError } from '@/errors';
 import {
+    type ConsoleMatcher,
     type DrainConsoleEntry,
     type DrainSource,
+    type TabUrlLookup,
     buildReadConsoleMessagesHandler
 } from '@/extension/drains';
 
@@ -59,7 +61,14 @@ describe('read_console_messages', () => {
         const store = makeFakeStore({
             '2': [entry('log', 'hello world'), entry('log', 'goodbye world'), entry('log', 'just hello')],
         });
-        const handler = buildReadConsoleMessagesHandler(store.source);
+        // The default production matcher is worker-backed and rejects when no
+        // Worker exists (Bun); inject a real-regex matcher to exercise the
+        // handler's pattern-filtering wiring.
+        const realMatcher: ConsoleMatcher = (pattern, candidates) => {
+            const re = new RegExp(pattern);
+            return Promise.resolve(candidates.flatMap((c, i) => (re.test(c) ? [i] : [])));
+        };
+        const handler = buildReadConsoleMessagesHandler(store.source, realMatcher);
         const result = await handler({ tabId: 2, pattern: '^hello' }, {});
         expect(result.messages).toHaveLength(1);
     });
@@ -110,33 +119,196 @@ describe('read_console_messages', () => {
         await expect(handler({}, {})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
-    it('throws InvalidParamsError for an invalid regex pattern', async () => {
+    it('throws InvalidParamsError for an invalid regex pattern (via injected matcher)', async () => {
+        // The production matcher is worker-backed and no real Worker spawns in
+        // Bun, so we inject a matcher that emulates the worker's compile-error
+        // reply path. (The handler no longer falls back to a same-thread match —
+        // a missing worker now throws NotSupportedError, see below.)
         const store = makeFakeStore({ '5': [entry('log', 'x')] });
-        const handler = buildReadConsoleMessagesHandler(store.source);
+        const compileErrorMatcher: ConsoleMatcher = (pattern, candidates) => {
+            let re: RegExp;
+            try {
+                re = new RegExp(pattern);
+            } catch (err) {
+                return Promise.reject(new InvalidParamsError(
+                    `read_console_messages: pattern is not a valid regex: ${(err as Error).message}`,
+                    { pattern }
+                ));
+            }
+            return Promise.resolve(candidates.flatMap((c, i) => (re.test(c) ? [i] : [])));
+        };
+        const handler = buildReadConsoleMessagesHandler(store.source, compileErrorMatcher);
         await expect(handler({ tabId: 5, pattern: '[' }, {}))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
-    it('rejects pattern strings that exceed the length cap (common-case bound)', async () => {
-        // The 200-char cap is a common-case bound on `new RegExp(...)` compile
-        // work in the single-threaded service worker — not a ReDoS defense.
-        // Catastrophic-backtracking patterns are easy to express in <200 chars
-        // (`(a+)+$` is 8 chars), so a real ReDoS mitigation would need a
-        // non-backtracking engine (RE2-WASM) or a corpus-length cap. This
-        // test just pins the boundary behavior of the cap itself.
-        const store = makeFakeStore({ '6': [entry('log', 'x')] });
-        const handler = buildReadConsoleMessagesHandler(store.source);
-        const tooLong = `^${'a'.repeat(250)}$`;
-        await expect(handler({ tabId: 6, pattern: tooLong }, {}))
+    it('no longer rejects long patterns — the length cap is gone (via injected matcher)', async () => {
+        // The old 200-char "common-case bound" cap was removed: it was never a
+        // ReDoS defense (small patterns backtrack just as badly) and the real
+        // defense is the worker-backed watchdog. A long-but-valid pattern that
+        // matches must now simply match. Inject a real-regex matcher.
+        const long = 'a'.repeat(300);
+        const store = makeFakeStore({ '6': [entry('log', long)] });
+        const realMatcher: ConsoleMatcher = (pattern, candidates) => {
+            const re = new RegExp(pattern);
+            return Promise.resolve(candidates.flatMap((c, i) => (re.test(c) ? [i] : [])));
+        };
+        const handler = buildReadConsoleMessagesHandler(store.source, realMatcher);
+        const result = await handler({ tabId: 6, pattern: long }, {});
+        expect(result.messages).toHaveLength(1);
+    });
+});
+
+// ── Injectable matcher seam: timeout / invalid-regex / normal-match ──────────
+//
+// The production matcher is worker-backed; injecting a fake matcher lets us
+// exercise the handler's timeout/error propagation without spawning a real
+// extension Worker in Bun. The fake stands in for the ConsoleMatcher contract.
+
+describe('read_console_messages — injected matcher', () => {
+    it('matches via the injected matcher and returns only matching entries', async () => {
+        const store = makeFakeStore({
+            '1': [entry('log', 'alpha'), entry('log', 'beta'), entry('log', 'gamma')],
+        });
+        // Fake matcher: returns the indices of candidates containing the pattern.
+        const matcher: ConsoleMatcher = (pattern, candidates) =>
+            Promise.resolve(
+                candidates.flatMap((c, i) => (c.includes(pattern) ? [i] : []))
+            );
+        const handler = buildReadConsoleMessagesHandler(store.source, matcher);
+        const result = await handler({ tabId: 1, pattern: 'beta' }, {});
+        expect(result.messages).toHaveLength(1);
+        expect(result.messages[0]?.args[0]).toBe('beta');
+    });
+
+    it('propagates a catastrophic-pattern timeout as InvalidParamsError', async () => {
+        const store = makeFakeStore({ '1': [entry('log', 'aaaa')] });
+        // Fake matcher emulating the watchdog firing on a runaway match.
+        const matcher: ConsoleMatcher = pattern =>
+            Promise.reject(new InvalidParamsError(
+                'read_console_messages: pattern match timed out — likely catastrophic '
+                + 'backtracking; simplify the pattern',
+                { pattern, timeoutMs: 250 }
+            ));
+        const handler = buildReadConsoleMessagesHandler(store.source, matcher);
+        await expect(handler({ tabId: 1, pattern: '(a+)+$' }, {}))
+            .rejects.toThrow(/timed out/);
+        await expect(handler({ tabId: 1, pattern: '(a+)+$' }, {}))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
-    it('accepts a pattern at exactly the length cap (boundary)', async () => {
-        const store = makeFakeStore({ '7': [entry('log', 'a'.repeat(200))] });
-        const handler = buildReadConsoleMessagesHandler(store.source);
-        // 200 chars: exactly at the cap, allowed.
-        const exact = 'a'.repeat(200);
-        const result = await handler({ tabId: 7, pattern: exact }, {});
+    it('propagates a malformed-regex compile error as InvalidParamsError', async () => {
+        const store = makeFakeStore({ '1': [entry('log', 'x')] });
+        const matcher: ConsoleMatcher = pattern =>
+            Promise.reject(new InvalidParamsError(
+                `read_console_messages: pattern is not a valid regex: bad ${pattern}`,
+                { pattern }
+            ));
+        const handler = buildReadConsoleMessagesHandler(store.source, matcher);
+        await expect(handler({ tabId: 1, pattern: '[' }, {}))
+            .rejects.toThrow(/not a valid regex/);
+    });
+
+    it('does not invoke the matcher when no pattern is supplied', async () => {
+        const store = makeFakeStore({ '1': [entry('log', 'x'), entry('log', 'y')] });
+        let called = false;
+        const matcher: ConsoleMatcher = () => {
+            called = true;
+            return Promise.resolve([]);
+        };
+        const handler = buildReadConsoleMessagesHandler(store.source, matcher);
+        const result = await handler({ tabId: 1 }, {});
+        expect(called).toBe(false);
+        expect(result.messages).toHaveLength(2);
+    });
+});
+
+// ── Privileged-URL permission_denied (injected tab-URL lookup) ───────────────
+
+describe('read_console_messages — privileged URL', () => {
+    /** Lookup returning a fixed URL for a given tab. */
+    function lookupReturning(url: string | undefined): TabUrlLookup {
+        return () => Promise.resolve(url);
+    }
+
+    it('throws PermissionDeniedError ONLY when the raw buffer is empty AND the URL is privileged', async () => {
+        // Empty raw buffer (no entries ever captured) + privileged URL → the URL
+        // explains the emptiness, so permission_denied is the right answer.
+        const store = makeFakeStore();
+        const lookup = lookupReturning('safari-web-extension://internal');
+        const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookup);
+        await expect(handler({ tabId: 7 }, {})).rejects.toBeInstanceOf(PermissionDeniedError);
+        // Match the fixture's exact message + data payload.
+        try {
+            await handler({ tabId: 7 }, {});
+            throw new Error('expected throw');
+        } catch (err) {
+            expect(err).toBeInstanceOf(PermissionDeniedError);
+            const e = err as PermissionDeniedError;
+            expect(e.message).toBe(
+                'read_console_messages: tab 7 is on a privileged URL where content scripts cannot attach'
+            );
+            expect(e.data).toEqual({ tabId: 7, url: 'safari-web-extension://internal' });
+        }
+    });
+
+    it('does NOT throw when a privileged tab still has BUFFERED entries — returns them instead', async () => {
+        // Regression: a tab that logged on a normal page then navigated to a
+        // privileged URL (about:blank / safari-web-extension://). Its console
+        // buffer persists; permission_denied must NOT hide those captured logs.
+        const store = makeFakeStore({
+            '7': [entry('log', 'captured-before-nav'), entry('error', 'boom')],
+        });
+        const lookup = lookupReturning('safari-web-extension://internal');
+        const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookup);
+        const result = await handler({ tabId: 7 }, {});
+        expect(result.messages).toHaveLength(2);
+        expect(result.messages[0]?.args[0]).toBe('captured-before-nav');
+        expect(result.cleared).toBe(false);
+    });
+
+    it('a privileged tab with buffered entries that a filter empties is a normal result, NOT permission_denied', async () => {
+        // Raw buffer is non-empty, but onlyErrors filters everything out. That is
+        // a normal "no matching logs" result — still NOT permission_denied.
+        const store = makeFakeStore({
+            '7': [entry('log', 'only-a-log-line')],
+        });
+        const lookup = lookupReturning('about:blank');
+        const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookup);
+        const result = await handler({ tabId: 7, onlyErrors: true }, {});
+        expect(result.messages).toEqual([]);
+        expect(result.cleared).toBe(false);
+    });
+
+    it('classifies the standard privileged schemes', async () => {
+        const store = makeFakeStore();
+        for(const url of ['about:blank', 'chrome://settings', 'devtools://devtools', 'safari-extension://x']) {
+            const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(url));
+            await expect(handler({ tabId: 3 }, {})).rejects.toBeInstanceOf(PermissionDeniedError);
+        }
+    });
+
+    it('does NOT throw for an ordinary https URL — falls through to the normal drain', async () => {
+        const store = makeFakeStore({ '5': [entry('log', 'hi')] });
+        const handler = buildReadConsoleMessagesHandler(
+            store.source, undefined, lookupReturning('https://example.com/app')
+        );
+        const result = await handler({ tabId: 5 }, {});
+        expect(result.messages).toHaveLength(1);
+    });
+
+    it('falls through (no throw) when the lookup returns undefined', async () => {
+        const store = makeFakeStore({ '6': [entry('log', 'hi')] });
+        const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(undefined));
+        const result = await handler({ tabId: 6 }, {});
+        expect(result.messages).toHaveLength(1);
+    });
+
+    it('falls through (no throw) when the lookup rejects — tab closed / unknown', async () => {
+        const store = makeFakeStore({ '8': [entry('log', 'hi')] });
+        const rejecting: TabUrlLookup = () => Promise.reject(new Error('No tab with id: 8'));
+        const handler = buildReadConsoleMessagesHandler(store.source, undefined, rejecting);
+        const result = await handler({ tabId: 8 }, {});
         expect(result.messages).toHaveLength(1);
     });
 });

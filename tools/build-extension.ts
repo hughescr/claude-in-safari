@@ -3,10 +3,11 @@
  * Build step: bundle the TypeScript extension sources under `src/extension/`
  * into the Safari Web Extension layout under `app/Extension/Resources/`.
  *
- * Three entry points:
+ * Four entry points:
  *   - `src/extension/background/index.ts`      → `background.js` (persistent background page, IIFE)
  *   - `src/extension/content/index.ts`         → `content.js`    (content script, ESM)
  *   - `src/extension/shims/page-world/index.ts` → `page-world.js` (page-main-world IIFE)
+ *   - `src/extension/shims/regex-worker/index.ts` → `regex-worker.js` (dedicated Worker, IIFE)
  *
  * ## Judgment calls
  *
@@ -69,6 +70,18 @@ const OUT_DIR = path.resolve(REPO_ROOT, 'app/Extension/Resources');
 const PAGE_WORLD_ENTRY = path.resolve(SRC_EXT, 'shims/page-world/index.ts');
 const BACKGROUND_ENTRY_REAL = path.resolve(SRC_EXT, 'background/index.ts');
 const CONTENT_ENTRY_REAL = path.resolve(SRC_EXT, 'content/index.ts');
+
+/**
+ * Dedicated Web Worker that runs the `read_console_messages` regex compile +
+ * match off the background page's main thread (ReDoS watchdog — see
+ * `src/extension/shims/regex-worker/`). Bundled as a standalone IIFE
+ * (`regex-worker.js`) and spawned by the background page via
+ * `new Worker(runtime.getURL('regex-worker.js'))`. It is NOT inlined into any
+ * other bundle and needs no `web_accessible_resources` entry — the background
+ * page loads it from its own extension origin, which the default MV3 extension
+ * CSP (`worker-src 'self'`) permits.
+ */
+const REGEX_WORKER_ENTRY = path.resolve(SRC_EXT, 'shims/regex-worker/index.ts');
 
 /**
  * Auto-generated wrapper TS file. Its `installPageWorldShim` export is
@@ -290,6 +303,19 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // value must be a valid JS string-literal expression.
     const pageWorldSource = await Bun.file(pageWorld.path).text();
 
+    // ── 1a. regex-worker.js ─────────────────────────────────────────────────
+    // IIFE format: this bundle is loaded as a classic dedicated Worker via
+    // `new Worker(runtime.getURL('regex-worker.js'))` from the background page.
+    // It runs the read_console_messages regex match off-thread so a catastrophic
+    // pattern can be terminated by the handler's watchdog. Standalone — not
+    // inlined into any other bundle, and not a web_accessible_resource (the
+    // background page loads it from its own extension origin).
+    const regexWorker = await bundleOne({
+        entrypoint: REGEX_WORKER_ENTRY,
+        outFile:    'regex-worker.js',
+        format:     'iife',
+    });
+
     // ── 1b. _generated/page-world-fn.ts ─────────────────────────────────────
     // Emit the `installPageWorldShim` wrapper TS file with the page-world
     // IIFE pasted verbatim into its body. The background bundle (built next)
@@ -347,7 +373,7 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // aren't part of the bundler graph, so we copy them explicitly.
     const assets = await copyTree(ASSETS_DIR, OUT_DIR);
 
-    const artifacts: readonly BuiltArtifact[] = [pageWorld, background, content, ...assets];
+    const artifacts: readonly BuiltArtifact[] = [pageWorld, regexWorker, background, content, ...assets];
     const totalBytes = artifacts.reduce((sum, a) => sum + a.bytes, 0);
     return { artifacts, totalBytes };
 }

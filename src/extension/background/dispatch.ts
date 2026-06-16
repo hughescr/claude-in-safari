@@ -61,7 +61,8 @@ import {
 import {
     buildReadConsoleMessagesHandler,
     buildReadNetworkRequestsHandler,
-    type DrainSource
+    type DrainSource,
+    type TabUrlLookup
 } from '../drains';
 import {
     buildFormInputHandler,
@@ -147,6 +148,21 @@ interface ProductionRegistryDeps {
 }
 
 /**
+ * Build a {@link TabUrlLookup} over `browser.tabs.get(tabId)`. The
+ * `ProductionBrowserApi` types `tabs.get`'s result narrowly (just `windowId`
+ * for `resize_window`), but the real `browser.tabs.get` returns a full
+ * `Tabs.Tab` carrying `url`; we read it through a narrow cast. Rejections
+ * (closed / unknown tab) propagate so the handler's `try` swallows them into a
+ * non-privileged fall-through.
+ */
+function makeTabUrlLookup(browser: ProductionBrowserApi): TabUrlLookup {
+    return async (tabId: number): Promise<string | undefined> => {
+        const tab = await browser.tabs.get(tabId) as { url?: unknown };
+        return typeof tab.url === 'string' ? tab.url : undefined;
+    };
+}
+
+/**
  * Build the production registry, overlaying real handlers onto the
  * `NotSupportedError` stubs. Tools that haven't been implemented yet keep
  * their stub.
@@ -170,8 +186,12 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         javascript_tool:       buildJavascriptHandler({ browser: deps.browser, refMap: deps.refMap }),
         form_input:            buildFormInputHandler({ browser: deps.browser, refMap: deps.refMap }),
         resize_window:         buildResizeWindowHandler(deps.browser),
-        // Capture / drain-backed handlers
-        read_console_messages: buildReadConsoleMessagesHandler(deps.drainSource),
+        // Capture / drain-backed handlers. `read_console_messages` gets a live
+        // tab-URL lookup so it can report `permission_denied` for tabs parked on
+        // a privileged URL (where the content script — hence the capture shim —
+        // can't attach, so no console entries are ever buffered). The matcher
+        // arg is left `undefined` to keep the worker-backed default.
+        read_console_messages: buildReadConsoleMessagesHandler(deps.drainSource, undefined, makeTabUrlLookup(deps.browser)),
         read_network_requests: buildReadNetworkRequestsHandler(deps.drainSource),
         gif_creator:           buildGifCreatorHandler({ browser: deps.browser }),
         computer:              buildComputerHandler({ browser: deps.browser, refMap: deps.refMap }),

@@ -424,4 +424,62 @@ describe('installConsoleShim', () => {
         const allAsString = JSON.stringify(entryArgs);
         expect(allAsString).toContain('Truncated');
     });
+
+    // ── Uncaught exceptions / rejections (Chrome onlyErrors parity) ──────────
+
+    it('captures an uncaught exception (window.onerror) as a level:error entry', async () => {
+        teardown = installConsoleShim(env.console);
+        env.window._emitError({ message: 'boom', error: new TypeError('boom') });
+        await flushMicrotasks();
+        const captured = readPosted(env);
+        expect(captured).toHaveLength(1);
+        const entry = captured[0]?.entry;
+        expect(entry?.level).toBe('error');
+        // The serialized message mentions the thrown error.
+        expect(JSON.stringify(entry?.args)).toContain('TypeError');
+        expect(JSON.stringify(entry?.args)).toContain('boom');
+    });
+
+    it('captures an uncaught exception without an Error object via the message field', async () => {
+        teardown = installConsoleShim(env.console);
+        env.window._emitError({ message: 'plain string error' });
+        await flushMicrotasks();
+        const captured = readPosted(env);
+        expect(captured).toHaveLength(1);
+        expect(captured[0]?.entry.level).toBe('error');
+        expect(JSON.stringify(captured[0]?.entry.args)).toContain('plain string error');
+    });
+
+    it('captures an unhandled promise rejection as a level:error entry', async () => {
+        teardown = installConsoleShim(env.console);
+        env.window._emitRejection({ reason: new RangeError('rejected') });
+        await flushMicrotasks();
+        const captured = readPosted(env);
+        expect(captured).toHaveLength(1);
+        const entry = captured[0]?.entry;
+        expect(entry?.level).toBe('error');
+        expect(JSON.stringify(entry?.args)).toContain('Unhandled promise rejection');
+        expect(JSON.stringify(entry?.args)).toContain('RangeError');
+    });
+
+    it('captures an unhandled rejection with a non-Error reason', async () => {
+        teardown = installConsoleShim(env.console);
+        env.window._emitRejection({ reason: { code: 42 } });
+        await flushMicrotasks();
+        const captured = readPosted(env);
+        expect(captured).toHaveLength(1);
+        expect(captured[0]?.entry.level).toBe('error');
+        expect(JSON.stringify(captured[0]?.entry.args)).toContain('42');
+    });
+
+    it('teardown removes the uncaught-exception listeners', async () => {
+        teardown = installConsoleShim(env.console);
+        teardown();
+        teardown = undefined;
+        env.window._emitError({ message: 'after teardown', error: new Error('x') });
+        env.window._emitRejection({ reason: new Error('y') });
+        await flushMicrotasks();
+        // No captures because the listeners were removed.
+        expect(readPosted(env)).toHaveLength(0);
+    });
 });

@@ -1,11 +1,26 @@
 /**
- * `console.*` capture shim.
+ * `console.*` + uncaught-exception capture shim.
  *
  * Overrides `window.console.{log,info,warn,error,debug,trace}` non-destructively:
  * the original methods are preserved and called with the original arguments
  * before the captured entry is dispatched. Each captured argument is run
  * through {@link safeSerialize} so the payload is structured-clone-safe across
  * the page-world → content-script → background hops.
+ *
+ * **Uncaught exceptions / rejections (Chrome `onlyErrors` parity):** in addition
+ * to `console.*`, {@link installConsoleShim} registers
+ * `window.addEventListener('error')` and a
+ * `window.addEventListener('unhandledrejection')` listener. (We use the
+ * additive `addEventListener('error')` lane, NOT an assignment to
+ * `window.onerror`, so we never clobber a handler the page already installed —
+ * the same non-destructive philosophy as the `console.*` overrides above.) An
+ * uncaught throw or an unhandled promise rejection is captured as a
+ * `level: 'error'`
+ * {@link CapturedConsoleMessage} — matching the entries Chrome's connector
+ * surfaces under `read_console_messages` with `onlyErrors: true`. These run in
+ * the page world (where page exceptions actually surface), passively: the
+ * listeners never `preventDefault`, so the page's own error handling is
+ * untouched.
  *
  * Idempotent: the second call to {@link installConsoleShim} on the same global
  * is a no-op (guarded by a `Symbol.for` marker on the console object). This
@@ -172,6 +187,10 @@ export function installConsoleShim(
 
     writable[INSTALL_MARKER] = true;
 
+    // Capture uncaught exceptions / unhandled rejections as level:'error'
+    // entries (Chrome onlyErrors parity). Idempotent + independently torn down.
+    const teardownErrorCapture = installErrorCapture();
+
     return () => {
         for(const level of CONSOLE_LEVELS) {
             const orig = originals[level];
@@ -180,7 +199,111 @@ export function installConsoleShim(
             }
         }
         delete writable[INSTALL_MARKER];
+        teardownErrorCapture();
     };
+}
+
+const ERROR_CAPTURE_MARKER = Symbol.for('csc.shims.console.errorCaptureInstalled');
+
+/**
+ * Narrow slice of the global event target we attach error listeners to. The
+ * generic key surface lets us stamp the idempotency marker on the target
+ * itself (a per-window marker), so a fresh window — production page-world or a
+ * test env — starts unmarked without a global reset.
+ */
+interface ErrorEventTarget {
+    addEventListener:    (type: string, handler: (ev: unknown) => void) => void
+    removeEventListener: (type: string, handler: (ev: unknown) => void) => void
+    [key: PropertyKey]:  unknown
+}
+
+/** Resolve the page-world global that dispatches `error` / `unhandledrejection`. */
+function resolveErrorEventTarget(): ErrorEventTarget | undefined {
+    const root = globalThis as { window?: unknown };
+    const candidate = (root.window ?? globalThis) as Partial<ErrorEventTarget>;
+    const usable = typeof candidate.addEventListener === 'function'
+      && typeof candidate.removeEventListener === 'function';
+    // boundary cast: usable guard confirms addEventListener+removeEventListener exist; Partial<ErrorEventTarget> cannot narrow to full type without the double cast
+    return usable ? candidate as unknown as ErrorEventTarget : undefined;
+}
+
+/** `addEventListener('error')` lane: dispatch a captured level:'error' entry. */
+function onUncaughtError(ev: unknown): void {
+    dispatchErrorEntry(makeErrorEntry(describeErrorEvent(ev)));
+}
+
+/** `unhandledrejection` lane: dispatch a captured level:'error' entry. */
+function onUnhandledRejection(ev: unknown): void {
+    dispatchErrorEntry(makeErrorEntry(describeRejectionEvent(ev)));
+}
+
+/** Build the level:'error' entry shared by both uncaught-error lanes. */
+function makeErrorEntry(args: unknown[]): CapturedConsoleMessage {
+    const entry: CapturedConsoleMessage = {
+        t:     Date.now(),
+        level: 'error',
+        args:  capEntryTotal(args.map(arg => capArgSize(safeSerialize(arg)))),
+    };
+    const url = readLocationHref();
+    if(url !== undefined) {
+        entry.url = url;
+    }
+    return entry;
+}
+
+/** Best-effort message extraction from an `ErrorEvent`-shaped object. */
+function describeErrorEvent(ev: unknown): unknown[] {
+    if(typeof ev !== 'object' || ev === null) {
+        return [String(ev)];
+    }
+    const e = ev as { message?: unknown, error?: unknown };
+    if(e.error instanceof Error) {
+        return [`Uncaught ${e.error.name}: ${e.error.message}`, e.error.stack ?? ''];
+    }
+    return [typeof e.message === 'string' ? `Uncaught ${e.message}` : 'Uncaught exception'];
+}
+
+/** Best-effort reason extraction from a `PromiseRejectionEvent`-shaped object. */
+function describeRejectionEvent(ev: unknown): unknown[] {
+    const reason = (typeof ev === 'object' && ev !== null)
+        ? (ev as { reason?: unknown }).reason
+        : ev;
+    if(reason instanceof Error) {
+        return [`Unhandled promise rejection: ${reason.name}: ${reason.message}`, reason.stack ?? ''];
+    }
+    return ['Unhandled promise rejection:', reason];
+}
+
+/**
+ * Register passive `error` / `unhandledrejection` listeners that dispatch a
+ * captured `level: 'error'` entry. Idempotent per global (guarded by
+ * {@link ERROR_CAPTURE_MARKER}); returns a teardown that removes the listeners.
+ */
+function installErrorCapture(): () => void {
+    const target = resolveErrorEventTarget();
+    // Stamp the marker on the target (the window) so it resets naturally with a
+    // fresh window — production page-world has one window for its lifetime, and
+    // each test env builds a new fake window — without any global reset hook.
+    if(target === undefined || target[ERROR_CAPTURE_MARKER] === true) {
+        return noop;
+    }
+    target.addEventListener('error', onUncaughtError);
+    target.addEventListener('unhandledrejection', onUnhandledRejection);
+    target[ERROR_CAPTURE_MARKER] = true;
+    return () => {
+        target.removeEventListener('error', onUncaughtError);
+        target.removeEventListener('unhandledrejection', onUnhandledRejection);
+        delete target[ERROR_CAPTURE_MARKER];
+    };
+}
+
+/** Dispatch a captured error entry, swallowing any failure (capture must never throw). */
+function dispatchErrorEntry(entry: CapturedConsoleMessage): void {
+    try {
+        dispatchCaptured('console', entry);
+    } catch{
+        // Capture path must never throw upward.
+    }
 }
 
 function makeWrapper(level: ConsoleLevel, original: (...args: unknown[]) => void): (...args: unknown[]) => void {

@@ -7,11 +7,16 @@
  */
 
 export type {
+    ConsoleMatcher,
     DrainConsoleEntry,
     DrainNetworkEntry,
-    DrainSource
+    DrainSource,
+    TabUrlLookup,
+    WorkerFactory,
+    WorkerLike
 } from './handlers';
 export {
     buildReadConsoleMessagesHandler,
-    buildReadNetworkRequestsHandler
+    buildReadNetworkRequestsHandler,
+    makeWorkerConsoleMatcher
 } from './handlers';

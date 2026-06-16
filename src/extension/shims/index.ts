@@ -26,13 +26,13 @@
  *
  * ## Build-time substitution
  *
- * P7's `build-extension.ts` substitutes the magic string
- * `__PAGE_WORLD_BUNDLE__` with the bundled page-world IIFE source. Until P7
- * lands, the substitution returns a sentinel and we fall back to loading the
- * bundle via `runtime.getURL('page-world.js')` and a `<script src=...>` tag,
- * which works once the file exists on disk. If neither path is available,
- * `installShims()` is a no-op rather than throwing — the page must keep
- * loading even if capture is unavailable.
+ * `tools/build-extension.ts` substitutes the magic string
+ * `__PAGE_WORLD_BUNDLE__` with the bundled page-world IIFE source (this inlining
+ * is the live path). If the define is missing (the sentinel survives), we fall
+ * back to loading the bundle via `runtime.getURL('page-world.js')` and a
+ * `<script src=...>` tag, which works once the file exists on disk. If neither
+ * path is available, `installShims()` is a no-op rather than throwing — the page
+ * must keep loading even if capture is unavailable.
  *
  * ## CSP and Trusted Types hardening
  *
@@ -81,7 +81,7 @@ export {
 } from './dispatch';
 
 /**
- * Sentinel that the build pipeline (P7) replaces with the bundled page-world
+ * Sentinel that the build pipeline replaces with the bundled page-world
  * source. We compare against the literal value to detect "build did not run"
  * rather than relying on a falsy check, so an empty bundle (which would be a
  * build bug) doesn't silently slip through.
@@ -141,8 +141,8 @@ async function injectPageWorld(): Promise<void> {
     }
     // Otherwise: no page-world capture in this build. Content-script-world
     // capture continues to work; the read_console_messages tool just won't see
-    // page-script logs. P7 wires up the bundle path; this fallback exists for
-    // the interim and for tests.
+    // page-script logs. The build inlines the bundle via __PAGE_WORLD_BUNDLE__;
+    // this fallback exists for the `src=` path and for tests.
 }
 
 function readInjectedBundle(): string | undefined {

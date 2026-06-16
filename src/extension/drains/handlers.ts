@@ -27,7 +27,7 @@
  * Chrome's connector returns when no logs exist.
  */
 
-import { InvalidParamsError } from '../../errors';
+import { InvalidParamsError, NotSupportedError, PermissionDeniedError } from '../../errors';
 import { isObject } from '../../utils';
 
 /**
@@ -97,37 +97,396 @@ const DEFAULT_CONSOLE_LIMIT = 100;
 const DEFAULT_NETWORK_LIMIT = 250;
 
 /**
- * Cap on the model-supplied `pattern` string length for
- * `read_console_messages`.
+ * ReDoS defense for the model-supplied `read_console_messages.pattern`.
  *
- * **What this does NOT do:** this is *not* a ReDoS mitigation. Catastrophic
- * backtracking can be expressed in tiny patterns — `(a+)+$` is 8 chars and
- * exponential. Any defender who claims a 200-char cap "blocks ReDoS" is
- * mistaken; an attacker has more than enough room.
+ * **The problem.** JS regexes have no execution timeout. A catastrophic-
+ * backtracking pattern (`(a+)+$` is 8 chars and exponential) run against a
+ * long string wedges the thread inside `RegExp.test()` until the engine's own
+ * heuristic limit (if any) fires. A same-thread `setTimeout` is useless here:
+ * the timer callback can't run while the synchronous `re.test()` is still on
+ * the stack. The previous "common-case length cap" was honest that it was not
+ * a real defense — small patterns backtrack just as badly — so it is gone.
  *
- * **What this does do:** it is a *common-case bound* / rate-limiter on
- * `RegExp` compilation work. The MV3 service worker is single-threaded and
- * JS regexes have no built-in execution timeout, so an *accidentally* huge
- * pattern (e.g. a multi-kilobyte string the model pasted from a log file)
- * could spend appreciable time just inside `new RegExp(...)`. 200 chars is
- * well above any legitimate logfile-grep pattern; rejecting longer inputs
- * keeps the synchronous compile work bounded in the common case without
- * pretending to defend against an adversary.
+ * **The defense.** The compile + match run in a dedicated Web Worker (see
+ * `extension/shims/regex-worker/`). The background page is a non-persistent
+ * background *page* (not an MV3 service worker — Safari 26's SW lifecycle is
+ * broken), so it CAN construct `new Worker(...)`. The {@link ConsoleMatcher}
+ * seam guards each call with a {@link MATCH_TIMEOUT_MS} watchdog: on overrun it
+ * `worker.terminate()`s the wedged thread (the only thing that forcibly kills a
+ * runaway match), recreates the worker for next use, and rejects with an
+ * InvalidParamsError telling the model to simplify the pattern. A malformed
+ * regex still surfaces as the existing "pattern is not a valid regex" error.
  *
- * **Actual ReDoS mitigation depends on the JS regex engine's own internal
- * limits.** Modern engines (V8/JavaScriptCore) include heuristic backtrack
- * limits that abort some pathological matches, but these are not contractual
- * and do not cover all patterns. A real defense would be either:
- *   - a non-backtracking engine such as RE2 (e.g. RE2-WASM) that gives
- *     linear-time matching by construction, or
- *   - a corpus-length cap (limit how much joined text any single `re.test`
- *     call sees) so that even an exponential pattern has a bounded input.
- * Both are deferred future work; today the cap is honest about being a
- * common-case bound, not a security guarantee.
+ * **One worker, serialized requests.** The singleton worker is shared across
+ * concurrent `read_console_messages` calls, but the host SERIALIZES them: a FIFO
+ * queue feeds the worker ONE request at a time (see {@link makePendingRegistry}).
+ * A request's watchdog clock starts when it is POSTED (becomes the in-flight
+ * head), NOT when it is enqueued — so a benign request queued behind a slow or
+ * catastrophic sibling can never false-timeout before it has even started
+ * running. Each request still carries a unique id the worker echoes; a SINGLE
+ * `message` + `error` handler attached at worker-creation routes the reply by id
+ * (harmless and robust given only one is ever in flight). On a timeout (or a
+ * worker `error`) ONLY the in-flight head is rejected — with its OWN pattern in
+ * the error — the worker is terminated and respawned lazily, and the next queued
+ * request runs on the fresh worker. Benign siblings therefore still complete; a
+ * catastrophic head is rejected alone.
+ *
+ * **No same-thread fallback.** If no Worker can be constructed, the production
+ * matcher rejects with {@link workerUnavailableError} ({@link NotSupportedError})
+ * rather than matching unbounded on-thread — an on-thread match has no timeout
+ * and would reintroduce the ReDoS hang the worker exists to prevent.
+ *
+ * The matcher is an injectable dependency of
+ * {@link buildReadConsoleMessagesHandler} so the timeout/compile-error logic is
+ * unit-testable with a fake matcher — no real extension Worker is spawned in
+ * Bun.
  */
-const MAX_PATTERN_LENGTH = 200;
+
+/** Watchdog window for a single worker-backed pattern match (milliseconds). */
+const MATCH_TIMEOUT_MS = 250;
 
 // ─────────────────── read_console_messages ───────────────────
+
+/**
+ * Pluggable pattern matcher. Given a regex source and the joined-arg strings of
+ * each drained entry, resolves with the indices of `candidates` that match.
+ *
+ * Contract:
+ *   - rejects with `InvalidParamsError` (message containing "not a valid
+ *     regex") when `pattern` fails to compile;
+ *   - rejects with `InvalidParamsError` (message containing "timed out") when
+ *     the match overruns the watchdog — catastrophic backtracking;
+ *   - rejects with `NotSupportedError` (the production matcher only) when no
+ *     off-thread regex Worker can be constructed in this runtime;
+ *   - otherwise resolves with the matching indices.
+ *
+ * Production wires {@link makeWorkerConsoleMatcher}; tests inject a fake.
+ */
+export type ConsoleMatcher = (pattern: string, candidates: readonly string[]) => Promise<number[]>;
+
+/**
+ * Live lookup of a tab's CURRENT URL, used to detect tabs parked on a
+ * privileged URL where content scripts can't attach (so no console entries are
+ * ever buffered). Production wires it from `browser.tabs.get(tabId).url`; tests
+ * inject a fake.
+ *
+ * Resolves with the URL string, or `undefined` when the tab is gone / unknown
+ * or carries no URL — the handler treats `undefined` as "not privileged" and
+ * falls through to the normal (possibly-empty) drain rather than throwing.
+ */
+export type TabUrlLookup = (tabId: number) => Promise<string | undefined>;
+
+/**
+ * Schemes that host privileged pages where the content script — and therefore
+ * the console-capture shim — cannot attach. A tab parked on one of these never
+ * buffers console entries, so `read_console_messages` reports a
+ * `permission_denied` rather than a silently-empty result that the model would
+ * misread as "the page logged nothing".
+ *
+ * Covers the Safari-specific extension-page scheme plus the cross-browser
+ * internal schemes. Matching is scheme-prefix based (case-insensitive); the
+ * `about:` family includes `about:blank`, which legitimately attaches no useful
+ * capture surface either.
+ */
+const PRIVILEGED_URL_SCHEMES = [
+    'safari-web-extension://',
+    'about:',
+    'safari-extension://',
+    'chrome://',
+    'edge://',
+    'devtools://',
+] as const;
+
+/** True when `url` is on a privileged scheme where content scripts can't attach. */
+function isPrivilegedUrl(url: string): boolean {
+    const lowered = url.toLowerCase();
+    return PRIVILEGED_URL_SCHEMES.some(scheme => lowered.startsWith(scheme));
+}
+
+/**
+ * Probe the tab's current URL and throw {@link PermissionDeniedError} when it is
+ * privileged. A `undefined` lookup or a rejected `tabs.get` (tab closed /
+ * unknown) is swallowed — only a positively-identified privileged URL trips the
+ * error; everything else falls through to the normal drain path.
+ *
+ * This is ONLY called once the caller has confirmed the tab's raw console buffer
+ * is empty: a privileged URL is the *explanation* for an empty buffer, not a
+ * reason to hide already-captured logs. A tab that logged on a normal page and
+ * then navigated to e.g. `about:blank` still has its buffered entries returned —
+ * `permission_denied` applies only when there is genuinely nothing to return.
+ */
+async function assertNotPrivileged(tabId: number, lookup: TabUrlLookup): Promise<void> {
+    let url: string | undefined;
+    try {
+        url = await lookup(tabId);
+    } catch{
+        // Tab closed / unknown / lookup unavailable — not a privileged-URL
+        // signal. Fall through to the normal (possibly-empty) path.
+        return;
+    }
+    if(url !== undefined && isPrivilegedUrl(url)) {
+        throw new PermissionDeniedError(
+            `read_console_messages: tab ${tabId.toString()} is on a privileged URL where content scripts cannot attach`,
+            { tabId, url }
+        );
+    }
+}
+
+/**
+ * Reply shape from `regex-worker.js`. Mirrors `RegexMatchResponse` in
+ * `extension/shims/regex-worker/`. Re-declared locally because `ext-drains`
+ * may not import from `ext-shims` (boundary policy) and the worker is spawned
+ * by URL, not by a TS import — the only coupling is this wire shape.
+ *
+ * `id` is the per-request correlation token: the singleton worker is shared
+ * across concurrent `read_console_messages` calls, so each reply echoes the
+ * request id and the matcher routes it back to the matching pending promise.
+ */
+type RegexWorkerReply
+    = | { id: number, ok: true,  indices: number[] }
+      | { id: number, ok: false, error: string };
+
+/**
+ * Narrow slice of a Web Worker we drive. Avoids pulling in the WebWorker lib.
+ *
+ * Note there is intentionally NO `removeEventListener`: the matcher attaches
+ * exactly one `message` and one `error` handler at worker-creation time (not
+ * per request) and routes replies by id, so it never needs to detach. A
+ * terminated worker is simply dropped and GC'd along with its handlers.
+ *
+ * Exported (with {@link WorkerFactory} and {@link makeWorkerConsoleMatcher}) so
+ * the unit tests can drive a fake worker through the real matcher — exercising
+ * the per-request correlation, the timeout/recreate path, and the
+ * listener-attach-once guarantee without spawning a real extension Worker.
+ */
+export interface WorkerLike {
+    postMessage:      (message: { id: number, pattern: string, candidates: readonly string[] }) => void
+    terminate:        () => void
+    addEventListener: (type: 'message' | 'error', handler: (ev: { data?: unknown }) => void) => void
+}
+
+/** Factory that spawns a fresh `regex-worker.js` Worker, or `undefined` if unavailable. */
+export type WorkerFactory = () => WorkerLike | undefined;
+
+/**
+ * Resolve `runtime.getURL('regex-worker.js')` from whichever extension global
+ * is present, then construct a Worker over it. Returns `undefined` when neither
+ * `runtime.getURL` nor the `Worker` constructor is available (e.g. a test or a
+ * page context) — the caller falls back to a same-thread match.
+ */
+function spawnRegexWorker(): WorkerLike | undefined {
+    const root = globalThis as Record<string, unknown>;
+    const WorkerCtor = root.Worker as (new (url: string) => WorkerLike) | undefined;
+    if(typeof WorkerCtor !== 'function') {
+        return undefined;
+    }
+    for(const key of ['browser', 'chrome'] as const) {
+        const host = root[key] as { runtime?: { getURL?: (path: string) => string } } | undefined;
+        const getURL = host?.runtime?.getURL;
+        if(typeof getURL === 'function') {
+            try {
+                return new WorkerCtor(getURL('regex-worker.js'));
+            } catch{
+                return undefined;
+            }
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Build the typed error thrown when no Worker can be constructed on the
+ * PRODUCTION path. We deliberately do NOT fall back to a same-thread regex
+ * match: a same-thread match has no timeout (a synchronous `re.test()` can't be
+ * interrupted), so a catastrophic-backtracking pattern would wedge the
+ * long-lived background page — the exact ReDoS hang the worker exists to
+ * prevent. A Safari packaging / runtime regression that strips the worker must
+ * surface as a typed, recoverable error, not a silent same-thread hang.
+ *
+ * {@link NotSupportedError} is the most semantically correct existing class:
+ * regex filtering of console messages is a capability that is *unavailable*
+ * in this runtime (no `Worker` / no `runtime.getURL`), not a bad parameter
+ * (InvalidParams) nor a bug in our code (InternalError). The `requires` field
+ * names the missing capability so the wire envelope advertises it.
+ */
+function workerUnavailableError(pattern: string): NotSupportedError {
+    return new NotSupportedError(
+        'read_console_messages: regex pattern filtering is unavailable — the off-thread '
+        + 'regex worker could not be constructed in this runtime. Re-call without `pattern` '
+        + '(then filter the returned messages yourself).',
+        { requires: 'regex_worker', pattern }
+    );
+}
+
+/**
+ * One queued worker request. A request sits in the FIFO queue carrying only its
+ * inputs (`pattern`, `candidates`) and its settlers until it is promoted to the
+ * in-flight head — at which point it is posted, assigned a correlation `id`, and
+ * armed with the watchdog `timer`. Settling (reply, timeout, worker error)
+ * clears the timer and drops the head, then the next queued request is posted.
+ */
+interface PendingMatch {
+    resolve:    (indices: number[]) => void
+    reject:     (err: Error) => void
+    pattern:    string
+    candidates: readonly string[]
+    /** Correlation id + watchdog timer, assigned only once this becomes the head. */
+    id?:        number
+    timer?:     ReturnType<typeof setTimeout>
+}
+
+/**
+ * Owns ONE singleton `regex-worker.js` Worker and a FIFO queue of requests that
+ * it feeds to the worker ONE at a time (host-side serialization). Exactly one
+ * `message` + one `error` handler are attached at worker-creation time (NOT per
+ * request), so listeners never accumulate on the long-lived background page;
+ * replies are routed by the echoed id (a robustness belt — only one request is
+ * ever in flight).
+ *
+ * Serialization is the point: a request's {@link MATCH_TIMEOUT_MS} watchdog
+ * starts when the request is POSTED (becomes the in-flight head), NOT when it is
+ * enqueued, so a benign request waiting behind a slow/catastrophic sibling can
+ * never time out before it has even started running. On a timeout (or a worker
+ * `error`) ONLY the in-flight head is rejected — with its OWN pattern in the
+ * error — then the wedged worker is `terminate()`d (the only way to kill a
+ * runaway synchronous match), dropped, respawned lazily, and the next queued
+ * request is posted to the fresh worker. Benign siblings still complete; a
+ * catastrophic head is rejected alone and carries its own pattern.
+ */
+function makePendingRegistry(factory: WorkerFactory): {
+    submit: (pattern: string, candidates: readonly string[]) => Promise<number[]>
+} {
+    const queue: PendingMatch[] = [];
+    /** The request currently posted to the worker and awaiting its reply. */
+    let inFlight: PendingMatch | undefined;
+    let worker: WorkerLike | undefined;
+    let nextId = 0;
+
+    /** Lazily (re)create the worker, attaching the two persistent handlers ONCE. */
+    function ensureWorker(): WorkerLike | undefined {
+        if(worker !== undefined) {
+            return worker;
+        }
+        const w = factory();
+        if(w === undefined) {
+            return undefined;
+        }
+        w.addEventListener('message', (ev: { data?: unknown }): void => {
+            onReply(ev.data as RegexWorkerReply);
+        });
+        w.addEventListener('error', (): void => {
+            // The worker died mid-match. Reject ONLY the in-flight head (its
+            // pattern), drop+respawn the worker, then run the next queued request.
+            failHead(new InvalidParamsError(
+                'read_console_messages: pattern matcher worker errored',
+                inFlight === undefined ? {} : { pattern: inFlight.pattern }
+            ));
+        });
+        worker = w;
+        return w;
+    }
+
+    /**
+     * Promote the next queued request to in-flight: post it to the worker and
+     * arm its watchdog. No-op when something is already in flight or the queue is
+     * empty. A worker-spawn failure rejects the whole queue with the typed
+     * NotSupportedError (every queued request needs the worker that can't exist).
+     */
+    function postNext(): void {
+        if(inFlight !== undefined) {
+            return;
+        }
+        const head = queue.shift();
+        if(head === undefined) {
+            return;
+        }
+        const w = ensureWorker();
+        if(w === undefined) {
+            head.reject(workerUnavailableError(head.pattern));
+            postNext(); // drain the rest of the queue with the same failure
+            return;
+        }
+        const id = nextId;
+        nextId += 1;
+        head.id = id;
+        head.timer = setTimeout(() => {
+            // The head's match is wedged (runaway backtracking). Reject ONLY the
+            // head with its own pattern, then terminate+respawn and run the next.
+            failHead(new InvalidParamsError(
+                'read_console_messages: pattern match timed out — likely catastrophic '
+                + 'backtracking; simplify the pattern',
+                { pattern: head.pattern, timeoutMs: MATCH_TIMEOUT_MS }
+            ));
+        }, MATCH_TIMEOUT_MS);
+        inFlight = head;
+        w.postMessage({ id, pattern: head.pattern, candidates: head.candidates });
+    }
+
+    /**
+     * Reject the in-flight head, terminate + drop the wedged worker (so the next
+     * request respawns a clean one), then post the next queued request. Used by
+     * both the watchdog and the worker `error` event — a worker that timed out or
+     * errored can never reply, so it must be killed before reuse.
+     */
+    function failHead(err: Error): void {
+        const head = inFlight;
+        if(head === undefined) {
+            return;
+        }
+        clearTimeout(head.timer);
+        inFlight = undefined;
+        worker?.terminate();
+        worker = undefined;
+        head.reject(err);
+        postNext();
+    }
+
+    /** Route a reply to the in-flight head (by echoed id), then run the next. */
+    function onReply(reply: RegexWorkerReply): void {
+        const head = inFlight;
+        if(head?.id !== reply.id) {
+            return; // unroutable (no head, terminated/dropped already, or sentinel -1)
+        }
+        clearTimeout(head.timer);
+        inFlight = undefined;
+        if(reply.ok) {
+            head.resolve(reply.indices);
+        } else {
+            head.reject(new InvalidParamsError(
+                `read_console_messages: pattern is not a valid regex: ${reply.error}`,
+                { pattern: head.pattern }
+            ));
+        }
+        postNext();
+    }
+
+    function submit(pattern: string, candidates: readonly string[]): Promise<number[]> {
+        return new Promise<number[]>((resolve, reject) => {
+            queue.push({ resolve, reject, pattern, candidates });
+            postNext();
+        });
+    }
+
+    return { submit };
+}
+
+/**
+ * Production {@link ConsoleMatcher}: drives a singleton `regex-worker.js` Worker
+ * via {@link makePendingRegistry}, correlating each request by id so the shared
+ * worker can serve concurrent `read_console_messages` calls without
+ * cross-resolving. The non-persistent background page may unload (and tear
+ * down) the worker at any time, so it is recreated on demand; after a timeout,
+ * the terminated (forcibly-killed) instance is likewise recreated lazily.
+ *
+ * When no Worker can be constructed (no `runtime.getURL` / no `Worker`
+ * constructor) the matcher rejects with {@link workerUnavailableError} — it does
+ * NOT fall back to an unbounded same-thread match (that reintroduces the ReDoS
+ * hang the worker exists to prevent).
+ */
+export function makeWorkerConsoleMatcher(factory: WorkerFactory = spawnRegexWorker): ConsoleMatcher {
+    const registry = makePendingRegistry(factory);
+    return (pattern, candidates): Promise<number[]> => registry.submit(pattern, candidates);
+}
 
 interface ReadConsoleParams {
     tabId:       number
@@ -142,18 +501,16 @@ interface ReadConsoleResult {
     cleared:  boolean
 }
 
-/** Validate the pattern field and throw on malformed or oversized values. */
+/**
+ * Validate the pattern field's *type* only. There is intentionally no length
+ * cap any more: a length cap was never a ReDoS defense (small patterns
+ * backtrack catastrophically), and the real defense is the worker-backed
+ * {@link ConsoleMatcher} watchdog. Compile validity is checked off-thread by
+ * the matcher, not here.
+ */
 function validatePattern(pattern: unknown): void {
     if(pattern !== undefined && typeof pattern !== 'string') {
         throw new InvalidParamsError('read_console_messages: pattern must be a string', { received: pattern });
-    }
-    if(typeof pattern === 'string' && pattern.length > MAX_PATTERN_LENGTH) {
-        throw new InvalidParamsError(
-            `read_console_messages: pattern exceeds maximum length (${MAX_PATTERN_LENGTH.toString()} chars). `
-            + 'This cap bounds common-case regex-compile work in the single-threaded service worker; '
-            + 'it is not a ReDoS defense (small patterns can still backtrack catastrophically).',
-            { length: pattern.length, max: MAX_PATTERN_LENGTH }
-        );
     }
 }
 
@@ -194,37 +551,66 @@ function parseReadConsoleParams(raw: unknown): ReadConsoleParams {
     return out;
 }
 
-function compilePattern(pattern: string | undefined): RegExp | undefined {
-    if(pattern === undefined) {
-        return undefined;
-    }
-    try {
-        return new RegExp(pattern);
-    } catch (err) {
-        throw new InvalidParamsError(
-            `read_console_messages: pattern is not a valid regex: ${(err as Error).message}`,
-            { pattern }
-        );
-    }
+/**
+ * Apply a regex pattern via the injected {@link ConsoleMatcher}, returning only
+ * the entries whose `args.map(String).join(' ')` matched. The matcher rejects
+ * (invalid-regex or timed-out) and that rejection propagates out of the handler
+ * as the appropriate `InvalidParamsError`.
+ */
+async function filterByPattern(
+    entries: readonly DrainConsoleEntry[],
+    pattern: string,
+    matcher: ConsoleMatcher
+): Promise<DrainConsoleEntry[]> {
+    const candidates = entries.map(e => e.args.map(String).join(' '));
+    const indices = await matcher(pattern, candidates);
+    const keep = new Set(indices);
+    return entries.filter((_e, i) => keep.has(i));
 }
 
+/**
+ * Default tab-URL lookup: always `undefined` (never privileged). Keeps the
+ * privileged-URL check inert for call sites — chiefly tests — that don't wire a
+ * real lookup; production passes one backed by `browser.tabs.get`.
+ */
+const noTabUrlLookup: TabUrlLookup = () => Promise.resolve(undefined);
+
 export function buildReadConsoleMessagesHandler(
-    source: DrainSource
+    source: DrainSource,
+    matcher: ConsoleMatcher = makeWorkerConsoleMatcher(),
+    tabUrlLookup: TabUrlLookup = noTabUrlLookup
 ): (params: unknown, ctx: unknown) => Promise<ReadConsoleResult> {
     return async (rawParams: unknown, _ctx: unknown): Promise<ReadConsoleResult> => {
         const parsed = parseReadConsoleParams(rawParams);
-        const re = compilePattern(parsed.pattern);
         // Always drain a non-clearing snapshot first so we can apply filters in
         // memory; only mutate the underlying buffer if `clear=true` AND the
         // caller actually wanted the snapshot. Doing it in two steps is simpler
         // than threading the filter into the BufferStore.
         const all = source.drainConsole(parsed.tabId, {});
-        let filtered = all;
+        // Privileged-URL gate — must run AFTER the raw drain so it can NEVER hide
+        // already-captured logs. Console buffers persist per-tab: a tab that
+        // logged on a normal page and then navigated to e.g. `about:blank` /
+        // `safari-web-extension://` still has those entries buffered, and the
+        // caller must get them back. permission_denied is a pure error envelope —
+        // it applies ONLY when there is genuinely nothing to return, i.e. the
+        // RAW (unfiltered) buffer is empty AND the tab's current URL is
+        // privileged (the privileged URL then explains the emptiness: the
+        // content-script capture shim can't attach there to buffer anything).
+        // If the raw buffer has ANY entries we fall through to normal filtering —
+        // even a filter that yields zero matches is a normal "no matching logs"
+        // result, NOT permission_denied.
+        if(all.length === 0) {
+            await assertNotPrivileged(parsed.tabId, tabUrlLookup);
+        }
+        let filtered: DrainConsoleEntry[] = all;
         if(parsed.onlyErrors === true) {
             filtered = filtered.filter(e => e.level === 'error');
         }
-        if(re !== undefined) {
-            filtered = filtered.filter(e => re.test(e.args.map(String).join(' ')));
+        if(parsed.pattern !== undefined) {
+            // Match off-thread with a watchdog so catastrophic backtracking
+            // can't wedge the background page. `matcher` rejects on a bad regex
+            // or a timeout; the rejection surfaces as InvalidParamsError.
+            filtered = await filterByPattern(filtered, parsed.pattern, matcher);
         }
         if(filtered.length > parsed.limit) {
             filtered = filtered.slice(-parsed.limit);

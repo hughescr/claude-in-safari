@@ -201,6 +201,17 @@ export interface FakeWindow {
     addEventListener:      (type: string, handler: (ev: MessageEventShape) => void) => void
     removeEventListener:   (type: string, handler: (ev: MessageEventShape) => void) => void
     /**
+     * Test introspection: emit a synthetic `error` event (window.onerror lane).
+     * `message` + best-effort `error` mirror the real `ErrorEvent` fields the
+     * uncaught-exception capture reads.
+     */
+    _emitError:            (event: { message?: string, error?: unknown, filename?: string }) => void
+    /**
+     * Test introspection: emit a synthetic `unhandledrejection` event.
+     * `reason` mirrors the real `PromiseRejectionEvent.reason`.
+     */
+    _emitRejection:        (event: { reason?: unknown }) => void
+    /**
      * Test introspection: emit a synthetic 'message' event.
      *
      * Defaults `source` to the window itself (matches a same-window
@@ -225,6 +236,11 @@ export interface FakeWindow {
 
 export function makeFakeWindow(): FakeWindow {
     const messageListeners = makeListenerSet();
+    // Generic event listeners for the error / unhandledrejection lanes the
+    // uncaught-exception capture registers. Typed loosely (the handlers receive
+    // synthetic ErrorEvent / PromiseRejectionEvent-shaped objects).
+    const errorListeners = new Set<(ev: unknown) => void>();
+    const rejectionListeners = new Set<(ev: unknown) => void>();
     const posted: { data: unknown, target: string, transfer?: unknown[] }[] = [];
     const win: FakeWindow = {
         postMessage: (data, target, transfer?) => {
@@ -241,13 +257,53 @@ export function makeFakeWindow(): FakeWindow {
             }
         },
         addEventListener: (type, handler) => {
-            if(type === 'message') {
-                messageListeners.add(handler);
+            switch(type) {
+                case 'message': {
+                    messageListeners.add(handler);
+
+                    break;
+                }
+                case 'error': {
+                    errorListeners.add(handler as (ev: unknown) => void);
+
+                    break;
+                }
+                case 'unhandledrejection': {
+                    rejectionListeners.add(handler as (ev: unknown) => void);
+
+                    break;
+                }
+            // No default
             }
         },
         removeEventListener: (type, handler) => {
-            if(type === 'message') {
-                messageListeners.remove(handler);
+            switch(type) {
+                case 'message': {
+                    messageListeners.remove(handler);
+
+                    break;
+                }
+                case 'error': {
+                    errorListeners.delete(handler as (ev: unknown) => void);
+
+                    break;
+                }
+                case 'unhandledrejection': {
+                    rejectionListeners.delete(handler as (ev: unknown) => void);
+
+                    break;
+                }
+            // No default
+            }
+        },
+        _emitError: (event) => {
+            for(const h of errorListeners) {
+                h(event);
+            }
+        },
+        _emitRejection: (event) => {
+            for(const h of rejectionListeners) {
+                h(event);
             }
         },
         _emitMessage: (data, override) => {
