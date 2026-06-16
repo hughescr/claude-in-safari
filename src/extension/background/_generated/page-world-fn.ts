@@ -358,6 +358,7 @@ export function installPageWorldShim(): void {
       writable[level] = wrapped;
     }
     writable[INSTALL_MARKER] = true;
+    const teardownErrorCapture = installErrorCapture();
     return () => {
       for (const level of CONSOLE_LEVELS) {
         const orig = originals[level];
@@ -366,7 +367,69 @@ export function installPageWorldShim(): void {
         }
       }
       delete writable[INSTALL_MARKER];
+      teardownErrorCapture();
     };
+  }
+  var ERROR_CAPTURE_MARKER = Symbol.for("csc.shims.console.errorCaptureInstalled");
+  function resolveErrorEventTarget() {
+    const root = globalThis;
+    const candidate = root.window ?? globalThis;
+    const usable = typeof candidate.addEventListener === "function" && typeof candidate.removeEventListener === "function";
+    return usable ? candidate : undefined;
+  }
+  function onUncaughtError(ev) {
+    dispatchErrorEntry(makeErrorEntry(describeErrorEvent(ev)));
+  }
+  function onUnhandledRejection(ev) {
+    dispatchErrorEntry(makeErrorEntry(describeRejectionEvent(ev)));
+  }
+  function makeErrorEntry(args) {
+    const entry = {
+      t: Date.now(),
+      level: "error",
+      args: capEntryTotal(args.map((arg) => capArgSize(safeSerialize(arg))))
+    };
+    const url = readLocationHref();
+    if (url !== undefined) {
+      entry.url = url;
+    }
+    return entry;
+  }
+  function describeErrorEvent(ev) {
+    if (typeof ev !== "object" || ev === null) {
+      return [String(ev)];
+    }
+    const e = ev;
+    if (e.error instanceof Error) {
+      return [`Uncaught ${e.error.name}: ${e.error.message}`, e.error.stack ?? ""];
+    }
+    return [typeof e.message === "string" ? `Uncaught ${e.message}` : "Uncaught exception"];
+  }
+  function describeRejectionEvent(ev) {
+    const reason = typeof ev === "object" && ev !== null ? ev.reason : ev;
+    if (reason instanceof Error) {
+      return [`Unhandled promise rejection: ${reason.name}: ${reason.message}`, reason.stack ?? ""];
+    }
+    return ["Unhandled promise rejection:", reason];
+  }
+  function installErrorCapture() {
+    const target = resolveErrorEventTarget();
+    if (target === undefined || target[ERROR_CAPTURE_MARKER] === true) {
+      return noop2;
+    }
+    target.addEventListener("error", onUncaughtError);
+    target.addEventListener("unhandledrejection", onUnhandledRejection);
+    target[ERROR_CAPTURE_MARKER] = true;
+    return () => {
+      target.removeEventListener("error", onUncaughtError);
+      target.removeEventListener("unhandledrejection", onUnhandledRejection);
+      delete target[ERROR_CAPTURE_MARKER];
+    };
+  }
+  function dispatchErrorEntry(entry) {
+    try {
+      dispatchCaptured("console", entry);
+    } catch {}
   }
   function makeWrapper(level, original) {
     return function wrapped(...args) {
