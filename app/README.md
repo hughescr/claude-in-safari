@@ -32,9 +32,12 @@ TCC-protected work — it never sends an Apple Event and never posts a `CGEvent`
 The worker is the **same binary** launched in `--worker` mode by macOS launchd,
 registered via `SMAppService.agent(plistName:)` whose plist
 (`com.rungie.claude-in-safari.worker.plist`) sets
-`AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. It is **resident**
-(`KeepAlive=true`) and multiplexes per-`mcpUuid` sessions; it runs `MCPServer` /
-`ToolDispatcher` and performs all Apple Events + `CGEvent` work.
+`AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. It is
+**demand-launched** (`RunAtLoad=false` / `KeepAlive=false`): the shim's first
+XPC wakeup via `MachServices` causes launchd to start the worker on demand; the
+worker multiplexes per-`mcpUuid` sessions, runs `MCPServer` / `ToolDispatcher`,
+performs all Apple Events + `CGEvent` work, and **idle-exits** after its last
+session drops — launchd re-launches it on the next wakeup.
 
 **Why this matters:** macOS computes the TCC "responsible process" by walking
 the parent chain to the nearest recognized app. A terminal-spawned server is
@@ -486,7 +489,7 @@ a permission that macOS gates separately:
 
 | Bridge | Permission | What it does |
 | --- | --- | --- |
-| `CGEventBridge` | **Accessibility — Post Event access** (`CGPreflightPostEventAccess` / `CGRequestPostEventAccess`; sandbox-compatible, NOT the AX-trust APIs) | Synthesizes OS-level input events for the `computer` tool. **Keyboard** (`type`, `key`): `CGEvent.postToPid(safariPid)` — delivers to Safari regardless of which app is frontmost, `isTrusted: true`. **Mouse** (`leftClick`, `rightClick`, `doubleClick`, `tripleClick`, `mouseMove`, `scroll`): `event.post(tap: .cghidEventTap)` — delivers to the key window via the HID event stream; only called when the ToolDispatcher key-window predicate passes (Safari frontmost + URL match). When the predicate misses, mouse actions fall back to content-script synthetic DOM events (`isTrusted: false`). Mouse drag (`mouseDrag`) is wired in the bridge but `left_click_drag` still uses the JS path. |
+| `CGEventBridge` | **Accessibility — Post Event access** (`CGPreflightPostEventAccess` / `CGRequestPostEventAccess`; sandbox-compatible, NOT the AX-trust APIs) | Synthesizes OS-level input events for the `computer` tool. **Keyboard** (`type`, `key`): `CGEvent.postToPid(safariPid)` — delivers to Safari regardless of which app is frontmost, `isTrusted: true`. **Mouse** (`leftClick`, `rightClick`, `doubleClick`, `tripleClick`, `mouseMove`, `scroll`, `mouseDrag`): `event.post(tap: .cghidEventTap)` — delivers to the key window via the HID event stream; only called when the ToolDispatcher key-window predicate passes (Safari frontmost + URL match). When the predicate misses, mouse actions fall back to content-script synthetic DOM events (`isTrusted: false`). `mouseDrag` is on the same trusted fast-path as the click family — `left_click_drag` posts a trusted HID-tap CGEvent when the key-window predicate passes, and falls back to JS synthetic DOM events on a miss. |
 | `SafariUIQueries` | **None** (PID lookup via `NSWorkspace`; CGWindowList frontmost check — no AX/Post-Event grant needed) | Looks up Safari's running PID via `NSWorkspace`. No cross-app AX is performed — a sandboxed app cannot use cross-app AX to read another process's window geometry (`AXUIElementCopyAttributeValue` silently fails at the sandbox-IPC layer regardless of TCC grants; confirmed by Apple DTS threads 794253 and 805556). All viewport→screen coordinate translation is owned by the JS content-script world via the `_resolveOnly` dispatch hop. |
 | `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Two roles: (1) `setSafariWindowFront(matchingTabURL:)` — iterates Safari's `windows` list via AppleScript, finds the window whose `URL of current tab` matches the URL returned by the JS `_resolveOnly` hop, then runs `set index of w to 1` to move that window to the front of Safari's internal window stack WITHOUT activating Safari at the macOS app level (`activate` would foreground Safari; `set index` does not — empirically confirmed). URL matching is used instead of AppleScript window ids because Web Extension `chrome.windows` ids and Safari AppleScript window ids are different numbers with no mapping between them. Called by the `computer` dispatcher for `type` / `key` actions to route keystrokes to the correct Safari window. (2) `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
 | `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and the NSAppleScript probe pattern (see `docs/ENTITLEMENTS.md`); deep-links into the relevant System Settings panes. |
@@ -540,7 +543,7 @@ app/
 │   ├── MCPTransport.swift               # Transport seam: StdioTransport / MailboxTransport
 │   ├── MCPShim.swift                    # Thin terminal-side shim (relays to worker; zero TCC work)
 │   ├── WorkerService.swift             # SMAppService.agent registration (ensureRegistered)
-│   ├── WorkerSessionManager.swift      # Resident worker accept loop + per-mcpUuid session quartet
+│   ├── WorkerSessionManager.swift      # Demand-launched worker accept loop + per-mcpUuid session quartet
 │   ├── com.rungie.claude-in-safari.worker.plist  # SMAppService LaunchAgent (→ Contents/Library/LaunchAgents/)
 │   ├── ToolRegistry.swift               # Snapshot loader (P9)
 │   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
@@ -575,9 +578,8 @@ app/
 │   ├── MCPSocketChannel.swift           # Raw length-prefixed Swift↔Swift JSON-RPC channel (shim↔worker)
 │   └── MailboxProtocol.swift            # Envelope + framing (P9)
 └── Tests/                              # ConnectorTests xctest bundle
-    ├── README.md
     ├── BridgeTests/                     # wired
     ├── SwiftIPCTests/                   # wired (framing + schema validator)
     ├── UITests/                         # wired (FirstLaunch merge)
-    └── ExtensionTests/                  # deferred — see ExtensionTests/README.md
+    └── ExtensionTests/                  # deferred — rationale + wiring in ExtensionTests/SafariWebExtensionHandlerTests.swift (top-of-file comment)
 ```
