@@ -2824,6 +2824,62 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
+    /// `dataUrl` has the correct png prefix and a body that DOES decode under
+    /// `.ignoreUnknownCharacters` (the lenient option silently strips the junk
+    /// `@#$` characters and yields a corrupt 69-byte blob) but is genuinely
+    /// corrupt and is REJECTED by a strict decode. The save path must decode
+    /// strictly so this throws `internalError` and writes NO file, rather than
+    /// persisting a corrupt PNG.
+    ///
+    /// Regression guard for the strict-decode fix: reverting to
+    /// `Data(base64Encoded:options: .ignoreUnknownCharacters)` would silently
+    /// decode the junk-laden body and write a corrupt file, failing both the
+    /// expected-throw assertion and the no-file assertion below.
+    func testScreenshot_saveToDisk_junkInBase64_strictDecode_throwsInternalError() async throws {
+        try await withTempDir { tmpDir in
+            let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
+            // Inject junk characters into the otherwise-valid stub base64. The
+            // lenient decoder strips them and produces bytes; the strict decoder
+            // rejects the body. (Verified: lenient → 69 bytes, strict → nil.)
+            var junkedBody = Self.stubPngBase64
+            junkedBody.insert(
+                contentsOf: "@#$",
+                at: junkedBody.index(junkedBody.startIndex, offsetBy: 8)
+            )
+            // Sanity-check the fixture's discriminating property so a future
+            // base64 change can't quietly turn this into a strict-pass case.
+            XCTAssertNotNil(
+                Data(base64Encoded: junkedBody, options: .ignoreUnknownCharacters),
+                "fixture must decode under .ignoreUnknownCharacters (lenient) to exercise the bug")
+            XCTAssertNil(
+                Data(base64Encoded: junkedBody),
+                "fixture must be REJECTED by a strict decode")
+
+            let dispatcher = try self.makeScreenshotDispatcher(
+                screenshotsDir: screenshotsDir,
+                fakeResult: self.malformedScreenshotResult(
+                    dataUrl: "data:image/png;base64,\(junkedBody)")
+            )
+            do {
+                _ = try await dispatcher.call(
+                    name: "computer",
+                    params: .object([
+                        "action":       .string("screenshot"),
+                        "tabId":        .int(1),
+                        "save_to_disk": .bool(true)
+                    ])
+                )
+                XCTFail("expected throw for junk-laden (strict-rejected) base64")
+            } catch let err as ToolDispatcher.DispatchError {
+                guard case .internalError = err else {
+                    XCTFail("expected internalError, got \(err)"); return
+                }
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: screenshotsDir.path),
+                           "screenshots/ must not be created on a junk-laden (strict-rejected) base64 body")
+        }
+    }
+
     // MARK: zoom save_to_disk — treated identically to screenshot
 
     /// `zoom` + save_to_disk:true must write the cropped PNG to disk and

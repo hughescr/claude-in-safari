@@ -359,8 +359,12 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         let base64String = String(dataUrl.dropFirst(base64Prefix.count))
 
-        // Decode base64 → raw PNG bytes.
-        guard let pngData = Data(base64Encoded: base64String, options: .ignoreUnknownCharacters) else {
+        // Decode base64 → raw PNG bytes. Decode STRICTLY (no
+        // `.ignoreUnknownCharacters`): a valid `data:image/png;base64,` prefix
+        // followed by a body containing junk/garbage characters must fail the
+        // malformed-dataUrl branch and write NO file, rather than silently
+        // stripping the junk and persisting a corrupt PNG.
+        guard let pngData = Data(base64Encoded: base64String) else {
             throw DispatchError.internalError(
                 "computer.screenshot: failed to base64-decode dataUrl"
             )
