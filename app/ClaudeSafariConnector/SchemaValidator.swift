@@ -31,9 +31,12 @@ import Foundation
 ///     measured in Swift `String.count` / Unicode grapheme clusters —
 ///     close enough for adversarial-input rejection).
 ///   - `pattern`: ECMA-262-ish regex, evaluated via
-///     `NSRegularExpression`. Invalid patterns fail-open (treated as
-///     no constraint) so a malformed snapshot can't brick the server;
-///     see `evaluatePattern`.
+///     `NSRegularExpression`. A pattern ICU can't compile fails CLOSED
+///     (rejects the value) — the safer default for a shape/security
+///     constraint; see `evaluatePattern`.
+///   - `oneOf`: array of subschemas; the instance must validate against
+///     exactly one. Recurses through `validate`. Used by the snapshot's
+///     `form_input.value` overlay (string|number|boolean|string[]).
 ///
 /// Unsupported keywords (`anyOf`, `allOf`, `format`, `$ref`, etc.) are
 /// silently ignored. The TS Zod schemas validate the full shape on the
@@ -117,6 +120,34 @@ enum SchemaValidator {
             }
         }
 
+        // oneOf ---------------------------------------------------------
+        // The instance must validate against EXACTLY ONE subschema. Used by
+        // the snapshot's `form_input.value` overlay (string|number|boolean|
+        // string[]). Each subschema is validated recursively via `validate`
+        // (so nested `type`/`items`/bounds inside an arm are honored), with
+        // the depth incremented to share the same stack-exhaustion guard.
+        if case let .array(subschemas)? = s["oneOf"], !subschemas.isEmpty {
+            // An EMPTY `oneOf: []` can never have exactly one match, so a
+            // strict reading would reject every value. That contradicts this
+            // file's lenient-on-malformed-schema posture (`default: return
+            // true`): an empty oneOf is a degenerate/malformed schema, not a
+            // real constraint, so we skip it (lenient) rather than reject.
+            var matchCount = 0
+            for sub in subschemas
+            where validate(instance, against: sub, atPath: path, depth: depth + 1).isValid {
+                matchCount += 1
+                if matchCount > 1 { break }
+            }
+            if matchCount != 1 {
+                return .invalid(
+                    path: path.isEmpty ? "<root>" : path,
+                    message: matchCount == 0
+                        ? "value does not match any oneOf subschema"
+                        : "value matches more than one oneOf subschema"
+                )
+            }
+        }
+
         // number bounds: minimum / maximum ------------------------------
         if let asDouble = numericValue(instance) {
             if let minimum = numericValue(s["minimum"]), asDouble < minimum {
@@ -148,10 +179,22 @@ enum SchemaValidator {
                 )
             }
             if case let .string(pattern)? = s["pattern"] {
-                if !evaluatePattern(pattern, against: str) {
+                switch evaluatePattern(pattern, against: str) {
+                case .match:
+                    break
+                case .noMatch:
                     return .invalid(
                         path: path.isEmpty ? "<root>" : path,
                         message: "string does not match pattern"
+                    )
+                case .uncompilable:
+                    // Fail-closed (reject), but with a DISTINCT message so an
+                    // ICU-uncompilable-but-valid-ECMA-262 pattern is
+                    // diagnosable rather than looking like a genuine
+                    // non-match. See `evaluatePattern`'s doc for rationale.
+                    return .invalid(
+                        path: path.isEmpty ? "<root>" : path,
+                        message: "pattern unsupported (uncompilable)"
                     )
                 }
             }
@@ -242,22 +285,38 @@ enum SchemaValidator {
     /// Evaluate a JSON-Schema `pattern` against `str` using
     /// `NSRegularExpression`.
     ///
-    /// Edge case: invalid regex syntax. JSON-Schema mandates ECMA-262
-    /// regex support; `NSRegularExpression` is ICU. A schema author who
-    /// uses an exotic pattern (e.g. `\p{InCJK_Unified_Ideographs}`) that
-    /// ICU rejects would otherwise crash validation for every request.
-    /// We **fail open** in that case (return `true`, treating it as no
-    /// constraint) and let the TS Zod layer enforce. This keeps a
-    /// malformed schema from bricking the Swift validator entirely; the
-    /// log line is intentionally absent because validation runs in the
-    /// hot path. Trade-off documented in the test suite as
-    /// `testInvalidPatternFailsOpen`.
-    private static func evaluatePattern(_ pattern: String, against str: String) -> Bool {
+    /// Edge case: a pattern ICU can't compile. JSON-Schema mandates ECMA-262
+    /// regex support; `NSRegularExpression` is ICU, so a pattern in a dialect
+    /// ICU rejects (e.g. `\p{InCJK_Unified_Ideographs}`) can't be honored
+    /// here. We **fail closed** in that case — return `false` (treat the
+    /// constraint as unsatisfiable) rather than fail-open. Rationale: a
+    /// `pattern` is a security/shape constraint; silently dropping it could
+    /// admit input the schema author meant to reject. Failing closed is the
+    /// safer default — and the snapshot has ZERO `pattern` constraints today,
+    /// so this is a no-op for live behavior; it only changes the contract for
+    /// a hypothetical future ICU-incompatible pattern. We do NOT attempt full
+    /// ECMA-262 fidelity (out of scope) — the TS Zod layer remains the
+    /// authoritative validator on the round trip. Documented in the test
+    /// suite as `testInvalidPatternFailsClosed`.
+    private static func evaluatePattern(_ pattern: String, against str: String) -> PatternResult {
         guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return true   // fail-open: malformed pattern is the schema's bug, not the input's.
+            // fail-closed: an un-honorable (ICU-uncompilable) pattern rejects
+            // rather than silently dropping the constraint, but is reported
+            // DISTINCTLY from a genuine non-match so the two are diagnosable.
+            return .uncompilable
         }
         let range = NSRange(str.startIndex..<str.endIndex, in: str)
-        return regex.firstMatch(in: str, range: range) != nil
+        return regex.firstMatch(in: str, range: range) != nil ? .match : .noMatch
+    }
+
+    /// Outcome of evaluating a JSON-Schema `pattern` against a string.
+    /// `.uncompilable` is distinct from `.noMatch` so a valid-ECMA-262 /
+    /// invalid-ICU pattern (still fail-closed) produces a diagnosable error
+    /// message rather than masquerading as a genuine non-match.
+    private enum PatternResult {
+        case match
+        case noMatch
+        case uncompilable
     }
 
     // MARK: - Type checks

@@ -363,19 +363,51 @@ final class SchemaValidatorTests: XCTestCase {
         )
     }
 
-    /// Documented behaviour: invalid regex syntax in a schema is treated
-    /// as fail-open (no constraint applied). Rationale: a malformed
-    /// schema is the schema's bug, not the input's; failing closed would
-    /// brick every request to the affected tool. The TS Zod layer
-    /// re-validates on the round trip, so any genuinely-bad input
-    /// still gets rejected.
-    func testInvalidPatternFailsOpen() {
+    /// Documented behaviour: a pattern ICU can't compile fails CLOSED — the
+    /// value is rejected rather than the constraint being silently dropped.
+    /// Rationale: a `pattern` is a shape/security constraint; admitting input
+    /// the author meant to reject is the riskier failure. The snapshot has
+    /// zero `pattern` constraints today, so this only governs a hypothetical
+    /// future ICU-incompatible pattern; the TS Zod layer remains
+    /// authoritative on the round trip.
+    func testInvalidPatternFailsClosed() {
         // Unbalanced bracket — invalid ECMA-262 / ICU regex.
         let schema = stringSchema(pattern: "[unclosed")
-        XCTAssertEqual(
-            SchemaValidator.validate(.object(["s": .string("anything")]), against: schema),
-            .valid
+        let result = SchemaValidator.validate(
+            .object(["s": .string("anything")]),
+            against: schema
         )
+        guard case let .invalid(path, message) = result else {
+            XCTFail("expected invalid (fail-closed) for un-compilable pattern, got \(result)")
+            return
+        }
+        XCTAssertEqual(path, "s")
+        XCTAssertTrue(message.contains("pattern"),
+                      "fail-closed message should mention the pattern, got: \(message)")
+    }
+
+    /// A pattern that is VALID ECMA-262 (JS) but UNCOMPILABLE in ICU still
+    /// fails closed (rejects), but with a DISTINCT message so it is
+    /// diagnosable rather than masquerading as a genuine non-match. `\u{1F600}`
+    /// is the ES6 unicode code-point escape (valid JS regex matching 😀); ICU's
+    /// `NSRegularExpression` does not accept the `\u{...}` brace form. The
+    /// distinct message lets an operator tell "the value didn't match" apart
+    /// from "we couldn't honor this pattern dialect."
+    func testValidJSInvalidICUPatternEmitsDistinctMessage() {
+        let schema = stringSchema(pattern: "\\u{1F600}")
+        let result = SchemaValidator.validate(
+            .object(["s": .string("😀")]),
+            against: schema
+        )
+        guard case let .invalid(path, message) = result else {
+            XCTFail("expected invalid (fail-closed) for ICU-uncompilable pattern, got \(result)")
+            return
+        }
+        XCTAssertEqual(path, "s")
+        XCTAssertTrue(message.contains("uncompilable"),
+                      "uncompilable-pattern message must be distinct from a genuine non-match, got: \(message)")
+        XCTAssertFalse(message == "string does not match pattern",
+                       "must NOT reuse the genuine-non-match message for an uncompilable pattern")
     }
 
     func testStringLengthBounds() {
@@ -401,6 +433,169 @@ final class SchemaValidatorTests: XCTestCase {
         )
         XCTAssertEqual(
             SchemaValidator.validate(.object(["s": .string("abcde")]), against: schema),
+            .valid
+        )
+    }
+
+    // MARK: - oneOf (exactly-one-subschema)
+    //
+    // Mirrors the snapshot's `form_input.value` overlay:
+    // oneOf: [string, number, boolean, string[]]. The instance must validate
+    // against EXACTLY ONE subschema — zero matches OR more than one is invalid.
+
+    /// The `form_input.value`-shaped oneOf: string | number | boolean |
+    /// string[]. Wrapped under a `value` property so the failure path is
+    /// reported at `value`.
+    private func valueOneOfSchema() -> JSONValue {
+        let valueSchema: JSONValue = .object([
+            "oneOf": .array([
+                .object(["type": .string("string")]),
+                .object(["type": .string("number")]),
+                .object(["type": .string("boolean")]),
+                .object([
+                    "type":  .string("array"),
+                    "items": .object(["type": .string("string")])
+                ])
+            ])
+        ])
+        return .object([
+            "type": .string("object"),
+            "properties": .object(["value": valueSchema])
+        ])
+    }
+
+    func testOneOf_acceptsEachAlternative() {
+        let schema = valueOneOfSchema()
+        // string
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["value": .string("hi")]), against: schema),
+            .valid
+        )
+        // number (both int and double)
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["value": .int(42)]), against: schema),
+            .valid
+        )
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["value": .double(3.5)]), against: schema),
+            .valid
+        )
+        // boolean
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["value": .bool(true)]), against: schema),
+            .valid
+        )
+        // string[]
+        XCTAssertEqual(
+            SchemaValidator.validate(
+                .object(["value": .array([.string("a"), .string("b")])]),
+                against: schema
+            ),
+            .valid
+        )
+    }
+
+    /// A value matching NONE of the alternatives (here: null, and an array of
+    /// numbers which fails the string-items arm) is rejected.
+    func testOneOf_rejectsValueMatchingNoAlternative() {
+        let schema = valueOneOfSchema()
+        // null matches none of string|number|boolean|string[].
+        let nullResult = SchemaValidator.validate(.object(["value": .null]), against: schema)
+        guard case let .invalid(path, message) = nullResult else {
+            XCTFail("expected invalid for null value, got \(nullResult)")
+            return
+        }
+        XCTAssertEqual(path, "value")
+        XCTAssertTrue(message.contains("oneOf"),
+                      "message should mention oneOf, got: \(message)")
+
+        // Array of numbers fails the string[] arm (and every other arm).
+        let numArrResult = SchemaValidator.validate(
+            .object(["value": .array([.int(1), .int(2)])]),
+            against: schema
+        )
+        if case .valid = numArrResult {
+            XCTFail("array-of-numbers must not match string[] oneOf arm")
+        }
+    }
+
+    /// "Exactly one" semantics: a value matching MORE than one subschema is
+    /// invalid. `42` matches both `number` and `integer` arms here.
+    func testOneOf_rejectsValueMatchingMultipleSubschemas() {
+        let schema: JSONValue = .object([
+            "type": .string("object"),
+            "properties": .object([
+                "v": .object([
+                    "oneOf": .array([
+                        .object(["type": .string("number")]),
+                        .object(["type": .string("integer")])
+                    ])
+                ])
+            ])
+        ])
+        let result = SchemaValidator.validate(.object(["v": .int(42)]), against: schema)
+        guard case let .invalid(_, message) = result else {
+            XCTFail("expected invalid for value matching >1 subschema, got \(result)")
+            return
+        }
+        XCTAssertTrue(message.contains("more than one"),
+                      "message should flag multi-match, got: \(message)")
+    }
+
+    /// oneOf nests inside a subschema arm and honors the deeper constraints
+    /// (here: the array arm's `items` type and the string arm's `minLength`).
+    func testOneOf_honorsNestedConstraintsInsideArms() {
+        let schema: JSONValue = .object([
+            "type": .string("object"),
+            "properties": .object([
+                "v": .object([
+                    "oneOf": .array([
+                        .object([
+                            "type":      .string("string"),
+                            "minLength": .int(3)
+                        ]),
+                        .object([
+                            "type":  .string("array"),
+                            "items": .object(["type": .string("string")])
+                        ])
+                    ])
+                ])
+            ])
+        ])
+        // "ab" fails the string arm (minLength 3) and isn't an array → no
+        // arm matches → invalid.
+        if case .valid = SchemaValidator.validate(.object(["v": .string("ab")]), against: schema) {
+            XCTFail("short string must fail the minLength arm and match no other arm")
+        }
+        // "abc" satisfies the string arm exactly.
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["v": .string("abc")]), against: schema),
+            .valid
+        )
+    }
+
+    /// An EMPTY `oneOf: []` is a degenerate/malformed schema: a strict reading
+    /// (exactly one subschema must match) could never be satisfied and would
+    /// reject every value. That contradicts the validator's lenient-on-
+    /// malformed-schema posture (`default: return true`), so an empty oneOf is
+    /// skipped (treated as no constraint) rather than rejecting. Any value —
+    /// including one that would fail a populated oneOf, e.g. `null` — validates.
+    func testOneOf_emptyArrayIsLenient() {
+        let schema: JSONValue = .object([
+            "type": .string("object"),
+            "properties": .object([
+                "v": .object(["oneOf": .array([])])
+            ])
+        ])
+        // A string passes (no constraint applied).
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["v": .string("anything")]), against: schema),
+            .valid
+        )
+        // null — which a populated string|number|boolean|string[] oneOf would
+        // REJECT — also passes, proving the empty oneOf imposes no constraint.
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["v": .null]), against: schema),
             .valid
         )
     }
