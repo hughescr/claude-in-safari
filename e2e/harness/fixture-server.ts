@@ -1,0 +1,360 @@
+/**
+ * Loopback HTTP fixture server for the e2e suite.
+ *
+ * Serves a fixed set of pages on `127.0.0.1` on an EPHEMERAL port (the OS picks
+ * it; we read `server.port` back). Every response is sent with:
+ *   - NO `Content-Security-Policy` header — several tools (`javascript_tool`,
+ *     page-world bootstrap) are CSP-bound, so the fixtures must be CSP-free for
+ *     deterministic behavior.
+ *   - `Cache-Control: no-store` — so a re-navigation always re-runs the page's
+ *     load-time side effects (console logs, fetch/XHR) rather than serving a
+ *     cached body.
+ *
+ * The routes and their on-page markers form the executable contract the
+ * tool-test files assert against. Keep the markers stable: changing a marker
+ * here is a breaking change for the tool tests.
+ */
+
+import { FIXTURE_BIND_HOST } from './config';
+
+/** Common response headers: no CSP, no caching, utf-8 HTML. */
+function htmlHeaders(): Record<string, string> {
+    return {
+        'Content-Type':  'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+    };
+}
+
+/** Build a complete HTML document body from a `<head>` extra + `<body>` inner. */
+function htmlDoc(title: string, head: string, body: string): string {
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>${title}</title>
+${head}
+</head>
+<body>
+${body}
+</body>
+</html>`;
+}
+
+// ─── Route bodies ────────────────────────────────────────────────────────────
+// Each constant is the full HTML document for one route. Pulled out as
+// top-level constants (not inlined in the router) so they stay readable and the
+// router stays a flat switch.
+
+const BASIC_HTML = htmlDoc(
+    'E2E Basic Page',
+    '',
+    `<h1 id="hdr">Hello E2E</h1>
+<p id="sentence">The quick brown fox jumps over the lazy dog.</p>
+<a id="lnk" href="/basic2">Next</a>`
+);
+
+const BASIC2_HTML = htmlDoc(
+    'E2E Basic Page 2',
+    '',
+    `<h1>Page Two</h1>
+<p>You navigated to the second page.</p>`
+);
+
+const FORM_HTML = htmlDoc(
+    'E2E Form',
+    '',
+    `<form id="form" onsubmit="return false">
+  <input id="name" name="name" type="text">
+  <input id="email" name="email" type="email">
+  <label><input id="agree" type="checkbox"> Agree</label>
+  <select id="color">
+    <option value="red">red</option>
+    <option value="green">green</option>
+    <option value="blue">blue</option>
+  </select>
+  <select id="colors" multiple>
+    <option value="red">red</option>
+    <option value="green">green</option>
+    <option value="blue">blue</option>
+  </select>
+  <button id="submit" type="submit">Submit</button>
+</form>
+<div id="result"></div>
+<div id="nameMirror"></div>
+<script>
+(function () {
+  var nameEl = document.getElementById('name');
+  var mirror = document.getElementById('nameMirror');
+  // Mirror the live #name value somewhere observable on every input/change.
+  function mirrorName() { mirror.textContent = nameEl.value; }
+  nameEl.addEventListener('input', mirrorName);
+  nameEl.addEventListener('change', mirrorName);
+
+  document.getElementById('form').addEventListener('submit', function () {
+    var colorsEl = document.getElementById('colors');
+    var selected = [];
+    for (var i = 0; i < colorsEl.options.length; i++) {
+      if (colorsEl.options[i].selected) { selected.push(colorsEl.options[i].value); }
+    }
+    var payload = {
+      name: nameEl.value,
+      email: document.getElementById('email').value,
+      agree: document.getElementById('agree').checked,
+      color: document.getElementById('color').value,
+      colors: selected
+    };
+    var json = JSON.stringify(payload);
+    document.getElementById('result').textContent = json;
+    console.log('FORM_SUBMIT:' + json);
+    window.__e2eFormSubmit = payload;
+  });
+})();
+</script>`
+);
+
+const CONSOLE_HTML = htmlDoc(
+    'E2E Console',
+    `<script>
+console.log('E2E_LOG marker');
+console.info('E2E_INFO');
+console.warn('E2E_WARN');
+console.error('E2E_ERROR boom');
+</script>`,
+    '<h1>Console fixture</h1>'
+);
+
+// /network builds its requests against its own origin, computed at request
+// time from the Host header so the fetched URL matches the page origin.
+function networkHtml(origin: string): string {
+    return htmlDoc(
+        'E2E Network',
+        '',
+        `<h1>Network fixture</h1>
+<script>
+(function () {
+  window.__e2eNetDone = false;
+  var done = 0;
+  function settle() { done++; if (done >= 2) { window.__e2eNetDone = true; } }
+  fetch('${origin}/echo?tag=E2E_FETCH').then(settle, settle);
+  var xhr = new XMLHttpRequest();
+  xhr.open('GET', '${origin}/echo?tag=E2E_XHR');
+  xhr.onloadend = settle;
+  xhr.send();
+})();
+</script>`
+    );
+}
+
+const CLICK_HTML = htmlDoc(
+    'E2E Click',
+    '',
+    `<button id="clickme">Click me</button>
+<div id="count">0</div>
+<ul id="log"></ul>
+<script>
+(function () {
+  window.__e2eClicks = 0;
+  window.__e2eDbl = 0;
+  window.__e2eCtx = 0;
+  var btn = document.getElementById('clickme');
+  var countEl = document.getElementById('count');
+  var logEl = document.getElementById('log');
+  btn.addEventListener('click', function (e) {
+    window.__e2eClicks++;
+    countEl.textContent = String(window.__e2eClicks);
+    var li = document.createElement('li');
+    li.textContent = 'clicked:' + window.__e2eClicks + ':' + e.isTrusted;
+    logEl.appendChild(li);
+    console.log('CLICK:' + window.__e2eClicks + ':' + e.isTrusted);
+  });
+  btn.addEventListener('dblclick', function () { window.__e2eDbl++; });
+  btn.addEventListener('contextmenu', function (e) {
+    window.__e2eCtx++;
+    e.preventDefault();
+  });
+})();
+</script>`
+);
+
+const SCROLL_HTML = htmlDoc(
+    'E2E Scroll',
+    `<style>
+  body { margin: 0; }
+  #spacer { min-height: 5000px; }
+  #top { position: absolute; top: 0; }
+  #bottom { position: absolute; bottom: 0; }
+</style>`,
+    `<div id="spacer">
+  <div id="top">TOP_MARKER</div>
+  <div id="bottom">BOTTOM_MARKER</div>
+</div>
+<script>
+(function () {
+  window.__e2eMaxScrollY = 0;
+  window.addEventListener('scroll', function () {
+    if (window.scrollY > window.__e2eMaxScrollY) {
+      window.__e2eMaxScrollY = window.scrollY;
+    }
+  }, { passive: true });
+})();
+</script>`
+);
+
+const BATCH_HTML = htmlDoc(
+    'E2E Batch',
+    '',
+    `<input id="bi" type="text">
+<div id="bresult"></div>
+<script>
+(function () {
+  var bi = document.getElementById('bi');
+  var br = document.getElementById('bresult');
+  bi.addEventListener('input', function () { br.textContent = bi.value; });
+})();
+</script>`
+);
+
+const REFS_HTML = htmlDoc(
+    'E2E Refs',
+    '',
+    `<ul>
+  <li><button class="rb" id="rb1">Item 1</button></li>
+  <li><button class="rb" id="rb2">Item 2</button></li>
+  <li><button class="rb" id="rb3">Item 3</button></li>
+  <li><button class="rb" id="rb4">Item 4</button></li>
+  <li><button class="rb" id="rb5">Item 5</button></li>
+</ul>
+<script>
+(function () {
+  window.__e2eRefClicks = {};
+  var btns = document.querySelectorAll('button.rb');
+  for (var i = 0; i < btns.length; i++) {
+    (function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.id;
+        window.__e2eRefClicks[id] = (window.__e2eRefClicks[id] || 0) + 1;
+      });
+    })(btns[i]);
+  }
+})();
+</script>`
+);
+
+/** JSON body for `/echo`, echoing the `tag` query param. */
+function echoBody(tag: string): string {
+    return JSON.stringify({ ok: true, tag });
+}
+
+/**
+ * Resolve a request URL path to a response, or `undefined` for a 404.
+ *
+ * Split out from the server so it is testable without binding a socket and so
+ * the `/network` and `/echo` routes can read the request URL.
+ */
+function routeResponse(url: URL, origin: string): Response | undefined {
+    switch(url.pathname) {
+        case '/basic': {
+            return new Response(BASIC_HTML, { headers: htmlHeaders() });
+        }
+        case '/basic2': {
+            return new Response(BASIC2_HTML, { headers: htmlHeaders() });
+        }
+        case '/form': {
+            return new Response(FORM_HTML, { headers: htmlHeaders() });
+        }
+        case '/console': {
+            return new Response(CONSOLE_HTML, { headers: htmlHeaders() });
+        }
+        case '/network': {
+            return new Response(networkHtml(origin), { headers: htmlHeaders() });
+        }
+        case '/click': {
+            return new Response(CLICK_HTML, { headers: htmlHeaders() });
+        }
+        case '/scroll': {
+            return new Response(SCROLL_HTML, { headers: htmlHeaders() });
+        }
+        case '/batch': {
+            return new Response(BATCH_HTML, { headers: htmlHeaders() });
+        }
+        case '/refs': {
+            return new Response(REFS_HTML, { headers: htmlHeaders() });
+        }
+        case '/echo': {
+            const tag = url.searchParams.get('tag') ?? '';
+            return new Response(echoBody(tag), {
+                headers: {
+                    'Content-Type':                'application/json; charset=utf-8',
+                    'Cache-Control':               'no-store',
+                    'Access-Control-Allow-Origin': '*',
+                },
+            });
+        }
+        default: {
+            return undefined;
+        }
+    }
+}
+
+/**
+ * The loopback fixture HTTP server.
+ *
+ * Lifecycle: construct → {@link start} (binds an ephemeral port) → read
+ * {@link baseUrl} → {@link stop}. The preload owns one instance for the whole
+ * suite.
+ */
+export class FixtureServer {
+    private server?: ReturnType<typeof Bun.serve>;
+
+    /** Start listening on an OS-assigned ephemeral port. Idempotent-safe to call once. */
+    start(): void {
+        this.server = Bun.serve({
+            hostname: FIXTURE_BIND_HOST,
+            port:     0,
+            fetch:    (req) => {
+                const url = new URL(req.url);
+                // Derive origin from the request URL itself so it matches the
+                // actual bound host:port (and avoids reading `this.server`
+                // before the Bun.serve() assignment completes).
+                const origin = url.origin;
+                return routeResponse(url, origin) ?? new Response('not found', {
+                    status:  404,
+                    headers: { 'Cache-Control': 'no-store' },
+                });
+            },
+        });
+    }
+
+    /** The bound port. Throws if accessed before {@link start}. */
+    get port(): number {
+        if(this.server === undefined) {
+            throw new Error('FixtureServer.port accessed before start()');
+        }
+        // Bun types `port` as optional (unix-socket case); we always bind TCP,
+        // so a missing port is a hard internal error rather than a valid state.
+        const { port } = this.server;
+        if(port === undefined) {
+            throw new Error('FixtureServer bound without a TCP port');
+        }
+        return port;
+    }
+
+    /** Base URL (`http://127.0.0.1:<port>`), no trailing slash. */
+    get baseUrl(): string {
+        return `http://${FIXTURE_BIND_HOST}:${this.port}`;
+    }
+
+    /** Convenience: `baseUrl + path` (path must start with `/`). */
+    url(path: string): string {
+        return this.baseUrl + path;
+    }
+
+    /** Stop the server and release the port. */
+    stop(): void {
+        // `stop(true)` returns a promise that resolves once connections drain;
+        // teardown is sync (signal/exit paths can't await), so we intentionally
+        // do not await it — closing the listen socket is synchronous enough.
+        void this.server?.stop(true);
+        this.server = undefined;
+    }
+}

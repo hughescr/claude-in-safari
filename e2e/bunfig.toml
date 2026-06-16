@@ -1,0 +1,28 @@
+# E2E-only Bun test config.
+#
+# This file is NEVER auto-discovered: the repo's root `bunfig.toml` pins
+# `[test] root = "./tests"`, so plain `bun test` (and CI) only sees `tests/**`
+# and never touches `e2e/**`. The e2e suite is opt-in via the `test:e2e`
+# script, which selects THIS file through `BUN_CONFIG_PATH=./e2e/bunfig.toml`.
+#
+# ── Bun 1.3.x quirk (belt-and-braces) ──────────────────────────────────────
+# In the installed Bun (1.3.14), a config selected via `BUN_CONFIG_PATH` does
+# NOT honor `preload`, `timeout`, or `randomize` from that file (only the
+# cwd-discovered root bunfig's `[test]` block does, and that one pins
+# `root = "./tests"`). So `test:e2e` applies the load-bearing settings on the
+# command line instead:
+#   --preload ./e2e/preload.ts   (the global beforeAll/TTY-gate/preflight)
+#   --timeout 60000              (per-test wall-clock budget)
+#   --seed 1                     (fixed seed ⇒ deterministic order; there is no
+#                                 `--no-randomize` flag, and the root bunfig
+#                                 sets randomize=true, so a fixed seed is how we
+#                                 get the `randomize = false` intent below)
+# The keys below are kept as the declared intent and a forward-compat hedge for
+# a Bun version that honors them via BUN_CONFIG_PATH. (`coverage` noise from the
+# root bunfig is cosmetic for this manual suite and is left as-is.)
+[test]
+root = "./e2e"
+preload = ["./e2e/preload.ts"]
+randomize = false
+timeout = 60000
+coverage = false

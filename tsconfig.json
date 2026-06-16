@@ -18,6 +18,6 @@
     },
     "types": ["bun"]
   },
-  "include": ["knip.config.ts", "src/**/*", "tests/**/*", "tools/**/*", "scripts/**/*"],
+  "include": ["knip.config.ts", "src/**/*", "tests/**/*", "tools/**/*", "scripts/**/*", "e2e/**/*"],
   "exclude": ["node_modules", "dist", "scratch", "running"]
 }

@@ -32,6 +32,11 @@ const config: KnipConfig = {
     ignoreDependencies: [
         // Required by ESLint config plugins via peer relationships
         'eslint-plugin-package-json',
+        // Consumed ONLY by the manual e2e suite (`e2e/harness/mcp-client.ts`),
+        // which is intentionally outside knip's `project` scope (src/** + tools/**)
+        // because it is opt-in, never in `bun test`/CI. Ignore so the dead-code
+        // gate does not flag it as an unused devDependency.
+        '@modelcontextprotocol/sdk',
         // P1 scaffolding: dependencies are added now and consumed in later phases
         // (P3 onward). knip would otherwise flag them as unused on the empty src/.
         '@types/lodash-es',

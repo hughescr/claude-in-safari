@@ -1,0 +1,152 @@
+# e2e — manual end-to-end regression suite
+
+A **manual**, opt-in regression suite that drives real `tools/call` requests
+through the **installed** `MCP Connector.app` (the shim → SMAppService worker
+path) into **real Safari**, and asserts the responses.
+
+It is the only test tier that exercises the whole stack on-device:
+
+```
+bun (this suite)  →  MCP SDK stdio client  →  installed binary (shim, no args)
+                  →  SMAppService worker    →  Safari Web Extension  →  Safari
+```
+
+It is **NOT** part of `bun test`, `test:contract`, `test:full`, or CI. The root
+`bunfig.toml` pins `[test] root = "./tests"`, so plain `bun test` never sees
+`e2e/**`. This suite runs **only** via `bun run test:e2e`, and even then it
+**auto-skips** unless launched from an interactive terminal where a human
+confirms (see the safety gate below).
+
+## ⚠ This suite drives your REAL mouse and keyboard
+
+When confirmed, it will:
+
+- move and click the **real** mouse, and type on the **real** keyboard;
+- bring **Safari to the foreground** and ensure a single Safari window;
+- open and close **browser tabs** in your real Safari profile.
+
+**Do not touch the mouse/keyboard while it runs.** Close anything you do not
+want clicked or typed into. The mouse/keyboard tier is the reason for the
+confirmation gate — there is no way to drive trusted native input invisibly.
+
+## Safety gate (the sole guard)
+
+In the global preload (`e2e/preload.ts`), **before anything connects or
+spawns**:
+
+- If `stdin` is **not** an interactive TTY (agents, CI, pipes, redirected
+  input) → the entire suite **auto-skips**. Nothing connects, nothing is
+  driven. This is what makes the suite safe to have in the repo: an agent on
+  this machine has no interactive TTY, so it physically cannot fire it.
+- If `stdin` **is** a TTY → a prominent multi-line warning prints, and you must
+  type `yes` (read from `/dev/tty`, robust against stdin redirection) to
+  proceed. Anything else skips.
+
+There is **no environment-variable override**. The TTY confirm is the only way
+to run it.
+
+## Preconditions (run on a fully set-up machine)
+
+1. **Install the app** (notarized, no Safari toggle needed):
+
+   ```bash
+   app/scripts/build-and-install.sh
+   ```
+
+2. **Enable the Safari extension**: Safari → Settings → Extensions → enable
+   "MCP Connector". For a **debug** build also enable Develop → Allow Unsigned
+   Extensions (resets on every Safari restart).
+
+3. **Allow the background worker**: System Settings → General → Login Items &
+   Extensions → "Allow in Background" for MCP Connector. A fresh install can
+   need one toggle to load the launchd job.
+
+4. **Grant TCC**: Automation (Apple Events → Safari) and Accessibility, granted
+   to MCP Connector (System Settings → Privacy & Security). The first run may
+   surface the system permission prompts.
+
+If any precondition is missing, the **preflight** classifies the failure and
+skips the whole suite with a one-line remediation (it never fails red on a
+not-set-up machine). Categories: `NOT_INSTALLED`, `WORKER_UNREACHABLE`,
+`WRONG_BINARY`, `EXTENSION_NOT_CONNECTED`, `EXTENSION_ERROR`.
+
+## How to run
+
+```bash
+bun run test:e2e
+# → prints the REAL-INPUT warning, waits for you to type "yes"
+```
+
+The resolved invocation is:
+
+```
+BUN_CONFIG_PATH=./e2e/bunfig.toml bun test ./e2e \
+  --preload ./e2e/preload.ts --timeout 60000 --seed 1
+```
+
+(The CLI flags are belt-and-braces: the installed Bun 1.3.x does not honor
+`preload`/`timeout`/`randomize` from a `BUN_CONFIG_PATH`-selected bunfig, so we
+pass them explicitly. `--seed 1` gives the deterministic order that the
+bunfig's `randomize = false` declares. See `e2e/bunfig.toml`.)
+
+### Pointing at a non-default binary
+
+By default the suite spawns
+`/Applications/MCP Connector.app/Contents/MacOS/MCP Connector` (mirroring
+`FirstLaunch.swift`). Override with:
+
+```bash
+CSC_E2E_BINARY="/path/to/MCP Connector.app/Contents/MacOS/MCP Connector" bun run test:e2e
+```
+
+## CI exclusion
+
+This tree is excluded from CI two ways, belt-and-braces:
+
+- the root `bunfig.toml` `[test] root = "./tests"` keeps `bun test` (and thus
+  CI) away from `e2e/**`; and
+- the TTY safety gate auto-skips in any non-interactive context (CI has no
+  TTY), so even an accidental `bun run test:e2e` in CI is a clean skip.
+
+## Determinism caveats
+
+This suite touches the real OS and a real browser, so it is **best-effort**, not
+hermetic:
+
+- `navigate` does **not** await page load; tests poll a read-back tool until the
+  expected content/URL appears before asserting.
+- `computer` click/type results can **silently** fall back from trusted-native
+  delivery to synthetic DOM events; tests prove delivery via a **page
+  side-effect** read-back (a counter / input value the fixture records), never
+  the tool return value.
+- A transient `tab_activation_lost` (multi-window contention) is **retried**,
+  not failed, by wrapping side-effect reads in `pollUntil`.
+- Per-tab console/network/ref buffers **bleed** across navigations and cases;
+  each test opens its own tab via `withTab` and uses unique per-case tokens.
+- `tabs_context` returns **all** of your real Safari tabs; tests filter to their
+  own tabId and never assert a total tab count.
+- One test navigates to `https://example.com`; it is resilient to transient
+  network/DNS failure (tolerates/skips rather than failing the suite).
+
+## Layout
+
+```
+e2e/
+  bunfig.toml              e2e-only test config (root/randomize/preload intent)
+  preload.ts               global beforeAll/afterAll: TTY gate, fixture server,
+                           one MCP client, preflight, signal/exit teardown
+  harness/
+    config.ts              binary-path resolution + timeout/host constants
+    mcp-client.ts          E2EClient + ToolResult (the frozen client surface)
+    fixture-server.ts      loopback HTTP fixtures (no CSP, no-store) + routes
+    preflight.ts           skip-not-fail preflight + categories + remediation
+    context.ts             getClient/getBaseUrl/withTab + gatedDescribe/gatedIt
+                           + the exercised-tool-name recorder
+    assertions.ts          expectOk/expectToolError/pollUntil/readBack* helpers
+  tools/
+    *.e2e.test.ts          the per-tool suites (added incrementally)
+```
+
+Per-tool files import **only** from `harness/context` and `harness/assertions`
+(never `bun:test`'s `describe`/`it` directly — use `gatedDescribe`/`gatedIt` so
+both skip paths are honored).

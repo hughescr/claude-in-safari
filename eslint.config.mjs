@@ -221,6 +221,69 @@ const eslintConfig = [
             '@hughescr/test-hygiene/require-fake-timers-cleanup': 'error',
             '@hughescr/test-hygiene/require-mock-cleanup':        'error',
         },
+    },
+    {
+        // ── E2E harness overrides ────────────────────────────────────────────
+        // The e2e/ suite is a MANUAL, opt-in regression harness that drives the
+        // installed .app over the shim path into REAL Safari. It is excluded
+        // from `bun test` and CI by the root bunfig's `root = "./tests"`. A few
+        // rules tuned for the production extension are genuinely wrong here:
+        //
+        //  - It imports the @modelcontextprotocol/sdk DEV dependency (it is a
+        //    test tool, not shipped in the extension), so devDependencies are
+        //    allowed across the whole e2e tree, not just *.test.* files.
+        //  - The TTY safety gate reads /dev/tty with sync fs (the only robust
+        //    way to confirm before driving real input), so `n/no-sync` is off.
+        //  - The preload's signal/exit handlers MUST `process.exit()` to reap
+        //    the spawned binary, so the process-exit bans are off.
+        //  - `pollUntil` deliberately awaits sequentially in a bounded loop
+        //    (each poll depends on the previous attempt's outcome), so
+        //    `no-await-in-loop` is off.
+        //  - The single-process preload mutates module-locals across awaits by
+        //    design (it owns the whole lifecycle), so `require-atomic-updates`
+        //    is off.
+        files: ['e2e/**/*.ts'],
+        rules: {
+            'import-x/no-extraneous-dependencies': ['error', {
+                devDependencies: true,
+            }],
+            'n/no-sync':               'off',
+            'n/no-process-exit':       'off',
+            'unicorn/no-process-exit': 'off',
+            'no-await-in-loop':        'off',
+            'require-atomic-updates':  'off',
+        },
+    },
+    {
+        // The e2e tool-test files use the bun:test runner like the unit tests,
+        // so they get the same jest-plugin + hygiene rule surface (so the
+        // downstream per-tool agents are held to the same standard).
+        files:   ['e2e/**/*.e2e.test.ts'],
+        plugins: {
+            jest:                     jestPlugin,
+            '@hughescr/test-hygiene': testHygienePlugin,
+        },
+        settings: {
+            jest: {
+                globalPackage: 'bun:test',
+            },
+        },
+        rules: {
+            '@typescript-eslint/no-confusing-void-expression': 'off',
+            '@typescript-eslint/await-thenable':               'off',
+            // The per-tool suites register through the harness wrappers
+            // `gatedDescribe` / `gatedIt` (they branch describe.skip vs describe
+            // and short-circuit when preflight skipped). Teach the jest plugin
+            // and sonarjs that these ARE test blocks so `expect` inside a
+            // `gatedIt` body is recognised and the files aren't seen as empty.
+            'jest/no-standalone-expect':                       ['error', { additionalTestBlockFunctions: ['gatedIt'] }],
+            'jest/no-focused-tests':                           'error',
+            'jest/no-disabled-tests':                          'error',
+            'jest/expect-expect':                              ['error', { assertFunctionNames: ['expect', 'expectOk', 'expectToolError'] }],
+            // sonarjs can't see test blocks behind the gatedDescribe/gatedIt
+            // wrappers, so it false-flags these files as empty.
+            'sonarjs/no-empty-test-file':                      'off',
+        },
     }
 ];
 
