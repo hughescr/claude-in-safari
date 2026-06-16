@@ -103,13 +103,4 @@ final class LogStore: ObservableObject {
         }
     }
 
-    /// Render the buffer as a single newline-joined string. Suitable for the
-    /// LogsView TextEditor and the (future) "Copy logs" button.
-    func formattedText() -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return entries.map { e in
-            "\(formatter.string(from: e.timestamp)) [\(e.level.symbol)] \(e.category): \(e.message)"
-        }.joined(separator: "\n")
-    }
 }

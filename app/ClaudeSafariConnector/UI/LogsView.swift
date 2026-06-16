@@ -1,5 +1,14 @@
 import SwiftUI
 
+/// Single `HH:mm:ss.SSS` timestamp formatter shared by the on-screen log
+/// rows and the "Copy" button's dump. Hoisted to file scope so `LogsView`
+/// and `LogRow` don't each carry an identical private copy.
+private let logTimestampFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.dateFormat = "HH:mm:ss.SSS"
+    return df
+}()
+
 /// Tail of the in-memory `LogStore` ring buffer. Read-only display; users can
 /// select-copy text out. We deliberately don't try to plumb the system log
 /// (`OSLogStore`) into the UI — that path requires entitlements outside the
@@ -11,17 +20,10 @@ struct LogsView: View {
 
     /// Cached newline-joined dump, recomputed when the entry list changes.
     private var rendered: String {
-        let formatter = Self.formatter
-        return store.entries.map { e in
-            "\(formatter.string(from: e.timestamp)) [\(e.level.symbol)] \(e.category): \(e.message)"
+        store.entries.map { e in
+            "\(logTimestampFormatter.string(from: e.timestamp)) [\(e.level.symbol)] \(e.category): \(e.message)"
         }.joined(separator: "\n")
     }
-
-    private static let formatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss.SSS"
-        return df
-    }()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -86,15 +88,9 @@ struct LogsView: View {
 private struct LogRow: View {
     let entry: LogStore.Entry
 
-    private static let formatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss.SSS"
-        return df
-    }()
-
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
-            Text(Self.formatter.string(from: entry.timestamp))
+            Text(logTimestampFormatter.string(from: entry.timestamp))
                 .foregroundStyle(.secondary)
                 .frame(width: 90, alignment: .leading)
             Text(entry.level.symbol)

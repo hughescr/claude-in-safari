@@ -100,8 +100,9 @@ struct StatusView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    /// Yellow banner shown when `SFSafariApplication.getActiveTab` confirms
-    /// the extension is not enabled.
+    /// Yellow banner shown when the `csc:probe` dispatchMessage reachability
+    /// check (`AppState.probeExtensionReachability`) reports the extension is
+    /// not enabled.
     private var extensionNotEnabledBanner: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -396,8 +397,6 @@ struct StatusView: View {
                 title: "Copied to clipboard — paste in Terminal",
                 detail: cmd
             )
-        case .cancelled:
-            banner(color: .secondary, icon: "xmark.circle", title: "Cancelled", detail: nil)
         case .failed(let err):
             banner(
                 color: .red,
@@ -452,20 +451,6 @@ struct StatusView: View {
         }
     }
 
-    /// Replace `$HOME` with `~` to keep paths short on screen.
-    ///
-    /// Uses `FirstLaunchManager.realHomeDirectory()` (the passwd-database
-    /// home, not the sandbox container path) so config-file paths under
-    /// the user's real home collapse correctly even when the .app is
-    /// sandboxed.
-    private func prettyPath(_ url: URL) -> String {
-        let p = url.path
-        let home = FirstLaunchManager.realHomeDirectory().path
-        if p.hasPrefix(home) {
-            return "~" + p.dropFirst(home.count)
-        }
-        return p
-    }
 }
 
 /// Compact pill indicating whether our `mcpServers["claude-in-safari"]`

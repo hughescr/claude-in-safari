@@ -42,7 +42,6 @@ public struct McpServerEntry: Equatable {
 public enum RegistrationResult {
     case wroteConfig(path: URL)
     case copiedCommandToClipboard(command: String)
-    case cancelled
     case failed(error: Error)
 }
 
@@ -283,7 +282,10 @@ public final class FirstLaunchManager {
 
         let response = panel.runModal()
         guard response == .OK, let url = panel.url else {
-            // User cancelled — fall back to clipboard + manual instructions.
+            // User cancelled the open panel — there is no distinct
+            // `.cancelled` outcome: we fall back to clipboard + manual
+            // instructions and report `.copiedCommandToClipboard` so the
+            // user still has an actionable next step.
             let cmd = makeFallbackShellCommand(entry: entry)
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(cmd, forType: .string)

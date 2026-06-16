@@ -50,8 +50,9 @@ final class AppState: ObservableObject {
     /// agent is registered AND approved in Login Items.
     @Published var backgroundHelperStatus: SMAppService.Status = .notRegistered
 
-    /// Reachability of the Safari extension, probed via
-    /// `SFSafariApplication.getActiveTab`. `nil` = not yet probed,
+    /// Reachability of the Safari extension, probed via a lightweight
+    /// `SFSafariApplication.dispatchMessage("csc:probe")` (see
+    /// `probeExtensionReachability`). `nil` = not yet probed,
     /// `true` = reachable, `false` = not reachable / disabled.
     @Published var extensionReachable: Bool? = nil
 
@@ -394,8 +395,6 @@ final class AppState: ObservableObject {
             LogStore.shared.info("Wrote config to \(path.path)", category: "FirstLaunch")
         case .copiedCommandToClipboard(let cmd):
             LogStore.shared.info("Copied fallback command to clipboard: \(cmd)", category: "FirstLaunch")
-        case .cancelled:
-            LogStore.shared.info("Registration cancelled by user", category: "FirstLaunch")
         case .failed(let err):
             LogStore.shared.error("Registration failed: \(err.localizedDescription)", category: "FirstLaunch")
         }
