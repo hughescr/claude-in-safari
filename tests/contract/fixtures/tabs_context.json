@@ -32,7 +32,7 @@
       }
     },
     {
-      "name": "create-if-empty",
+      "name": "create-if-empty-opens-new-window",
       "request": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000031",
@@ -51,8 +51,8 @@
         "result": {
           "tabs": [
             {
-              "tabId": 1,
-              "windowId": 1,
+              "tabId": 2,
+              "windowId": 2,
               "index": 0,
               "url": "about:blank",
               "title": "",

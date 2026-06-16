@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
-import { InvalidParamsError, NotSupportedError } from '@/errors';
+import { InvalidParamsError, NotSupportedError, UnknownToolError } from '@/errors';
 import { type BatchHandlerLookup, buildBrowserBatchHandler, type NavWaitFn } from '@/extension/batch';
 
 const TEST_CTX = { mcpUuid: 'test-mcp' };
@@ -67,17 +67,58 @@ describe('browser_batch', () => {
         expect(result.stoppedAt).toBeUndefined();
     });
 
-    it('records unknown_tool when a name does not resolve', async () => {
+    it('throws UnknownToolError (top-level) when a sub-tool name does not resolve', async () => {
+        // An unknown sub-tool fails the WHOLE batch at the top level rather than
+        // producing a per-item `results` entry. The thrown error must match the
+        // documented wire envelope (see tests/contract/fixtures/browser_batch.json
+        // "unknown-tool"): code unknown_tool, a `references unknown tool` message,
+        // and a `{ tool, actionIndex }` data bag (no `data.requires`).
         const handler = buildBrowserBatchHandler(makeLookup({}));
-        const result = await handler({
-            actions: [{ name: 'no_such_tool', input: {} }],
-        }, TEST_CTX);
-        expect(result.results).toHaveLength(1);
-        const entry = result.results[0] as { ok: false, error: { code: string } };
-        expect(entry.ok).toBe(false);
-        expect(entry.error.code).toBe('unknown_tool');
-        // M-02: unknown_tool also halts the batch at the offending action.
-        expect(result.stoppedAt).toBe(0);
+        let err!: UnknownToolError;
+        await expect(
+            handler({ actions: [{ name: 'definitely_not_a_tool', input: {} }] }, TEST_CTX)
+                .catch((e: unknown) => {
+                    if(!(e instanceof UnknownToolError)) {
+                        throw e;
+                    }
+                    err = e;
+                    throw e;
+                })
+        ).rejects.toBeInstanceOf(UnknownToolError);
+        expect(err.code).toBe('unknown_tool');
+        expect(err.message).toBe('browser_batch: sub-action references unknown tool "definitely_not_a_tool"');
+        expect(err.data).toEqual({ tool: 'definitely_not_a_tool', actionIndex: 0 });
+        // toJSON() produces the exact top-level envelope shape the fixture documents.
+        expect(err.toJSON()).toEqual({
+            code:    'unknown_tool',
+            message: 'browser_batch: sub-action references unknown tool "definitely_not_a_tool"',
+            data:    { tool: 'definitely_not_a_tool', actionIndex: 0 },
+        });
+    });
+
+    it('reports the correct actionIndex for an unknown sub-tool after a valid one', async () => {
+        // The unknown tool is the SECOND action; actionIndex must be 1, proving
+        // the index tracks the offending sub-action's position, not always 0.
+        const handler = buildBrowserBatchHandler(makeLookup({
+            tabs_context: (_p, _ctx) => Promise.resolve({ tabs: [] }),
+        }));
+        let err!: UnknownToolError;
+        await expect(
+            handler({
+                actions: [
+                    { name: 'tabs_context', input: {} },
+                    { name: 'definitely_not_a_tool', input: {} },
+                ],
+            }, TEST_CTX)
+                .catch((e: unknown) => {
+                    if(!(e instanceof UnknownToolError)) {
+                        throw e;
+                    }
+                    err = e;
+                    throw e;
+                })
+        ).rejects.toBeInstanceOf(UnknownToolError);
+        expect(err.data).toEqual({ tool: 'definitely_not_a_tool', actionIndex: 1 });
     });
 
     it('rejects nested browser_batch calls', async () => {

@@ -22,14 +22,23 @@ interface BrowserTabSnapshot {
     active?:   boolean
 }
 
+/** Subset of a Windows.Window returned by `windows.create`. */
+interface BrowserWindowSnapshot {
+    id?:   number
+    tabs?: BrowserTabSnapshot[]
+}
+
 /**
- * Slice of `browser.tabs` the three tabs_* handlers depend on.
+ * Slice of `browser.{tabs,windows}` the three tabs_* handlers depend on.
  */
 export interface TabsBrowserApi {
     tabs: {
         create: (props: Record<string, unknown>) => Promise<BrowserTabSnapshot>
         remove: (tabId: number) => Promise<unknown>
         query:  (queryInfo: Record<string, unknown>) => Promise<BrowserTabSnapshot[]>
+    }
+    windows: {
+        create: (props: Record<string, unknown>) => Promise<BrowserWindowSnapshot>
     }
 }
 
@@ -140,33 +149,55 @@ function shapeContextEntry(tab: BrowserTabSnapshot): TabsContextEntry | null {
     };
 }
 
+/**
+ * Shape a list of tab snapshots into wire entries, dropping any whose `id` is
+ * undefined.
+ *
+ * Skip tabs whose id is undefined rather than emitting a `-1` sentinel. The
+ * WebExtensions Tabs.Tab type technically allows `id` to be undefined (e.g.
+ * tabs not yet committed), but we'd rather drop them than confuse downstream
+ * tools that key on tabId. We do NOT throw — a single half-realized tab
+ * shouldn't kill the whole `tabs_context` call.
+ *
+ * No structured logger is wired at this layer (planned: P5/P6); raw `console.*`
+ * is banned by the project's ast-grep rule. The drop is silent — operators see
+ * fewer entries returned than tabs.query reported, which is the most we can
+ * convey without a logger.
+ */
+function shapeContextEntries(tabs: BrowserTabSnapshot[]): TabsContextEntry[] {
+    const entries: TabsContextEntry[] = [];
+    for(const tab of tabs) {
+        const entry = shapeContextEntry(tab);
+        if(entry === null) {
+            continue;
+        }
+        entries.push(entry);
+    }
+    return entries;
+}
+
 export function buildTabsContextHandler(browser: TabsBrowserApi): (params: unknown, ctx: unknown) => Promise<TabsContextResult> {
     return async (rawParams: unknown, _ctx: unknown): Promise<TabsContextResult> => {
         const { createIfEmpty } = parseContextParams(rawParams);
-        let tabs = await browser.tabs.query({});
-        if(tabs.length === 0 && createIfEmpty === true) {
-            const created = await browser.tabs.create({});
-            tabs = [created];
-        }
-        // Skip tabs whose id is undefined rather than emitting a `-1`
-        // sentinel. The WebExtensions Tabs.Tab type technically allows
-        // `id` to be undefined (e.g. tabs not yet committed), but we'd
-        // rather drop them than confuse downstream tools that key on
-        // tabId. We do NOT throw — a single half-realized tab shouldn't
-        // kill the whole `tabs_context` call.
-        //
-        // No structured logger is wired at this layer (planned: P5/P6);
-        // raw `console.*` is banned by the project's ast-grep rule.
-        // The drop is silent — operators see fewer entries returned than
-        // tabs.query reported, which is the most we can convey without a
-        // logger.
-        const entries: TabsContextEntry[] = [];
-        for(const tab of tabs) {
-            const entry = shapeContextEntry(tab);
-            if(entry === null) {
-                continue;
-            }
-            entries.push(entry);
+        const tabs = await browser.tabs.query({});
+        const entries = shapeContextEntries(tabs);
+        // `createIfEmpty` mirrors the upstream Chrome connector: when no usable
+        // tab exists to return (the Safari analogue of "no MCP tab group"), open
+        // a NEW WINDOW containing a fresh empty tab the conversation can use. If
+        // a usable tab already exists, the flag is a no-op. We gate on the
+        // SHAPED `entries` (not the raw `tabs.query` count) so a profile holding
+        // only half-realized, id-less tabs — which we drop above and could never
+        // hand back — still triggers the create. The old whole-profile-empty
+        // `tabs.query({}).length === 0` trigger was near-unreachable on Safari
+        // (the browser keeps at least one window/tab open).
+        if(entries.length === 0 && createIfEmpty === true) {
+            // BEST-EFFORT: if `windows.create` returns a window whose tabs are
+            // all id-less (never fully realized), `shapeContextEntries` drops
+            // them and we still hand back `{tabs: []}` despite createIfEmpty.
+            // We do not throw or retry — consistent with the drop-don't-throw
+            // philosophy above; the caller can re-issue tabs_context.
+            const created = await browser.windows.create({});
+            return { tabs: shapeContextEntries(created.tabs ?? []) };
         }
         return { tabs: entries };
     };

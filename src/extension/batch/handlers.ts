@@ -12,6 +12,9 @@
  *   - `browser_batch` cannot nest — calling it from inside the loop throws
  *     `InvalidParamsError`. This avoids accidental fan-out and matches the
  *     upstream constraint.
+ *   - An *unknown* sub-tool throws `UnknownToolError`, failing the whole batch
+ *     at the TOP level (a top-level error envelope, NOT a per-item `results`
+ *     entry). The thrown error carries `{ tool, actionIndex }` in its data bag.
  *   - Returns `{ results: Array<{ ok: true, result } | { ok: false, error }> }`
  *     containing every entry executed so far (including the failed one).
  *
@@ -20,7 +23,7 @@
  * from a top-level dispatch.
  */
 
-import { ErrorCode, InvalidParamsError, SafariConnectorError } from '../../errors';
+import { ErrorCode, InvalidParamsError, SafariConnectorError, UnknownToolError } from '../../errors';
 import { isObject } from '../../utils';
 
 /**
@@ -92,7 +95,11 @@ interface BatchResult {
      * in `actions` was attempted (i.e. `results.length === actions.length`
      * AND the final entry is `ok: true`). The action at this index is the
      * one whose result is the last entry in `results` and whose `ok: false`
-     * (or unknown_tool) is the reason the batch stopped.
+     * is the reason the batch stopped.
+     *
+     * Note: an *unknown* sub-tool does NOT produce a stop entry — it throws
+     * `UnknownToolError`, which fails the whole batch at the top level (so
+     * the response is a top-level error envelope, not a `BatchResult` at all).
      *
      * Backward compatible: pre-M-02 callers reading only `results` see the
      * same array they always did; the new field is additive.
@@ -238,13 +245,18 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
         for(const [index, action] of actions.entries()) {
             const handler = lookup(action.name);
             if(handler === undefined) {
-                results.push({
-                    ok:    false,
-                    name:  action.name,
-                    error: { code: 'unknown_tool', message: `Unknown tool: ${action.name}` },
-                });
-                stoppedAt = index;
-                break;
+                // An unknown sub-tool fails the WHOLE batch at the top level
+                // (NOT a per-item `results` entry). Throwing `UnknownToolError`
+                // here propagates out of the handler so the dispatcher emits a
+                // top-level `unknown_tool` error envelope. The `data` bag carries
+                // the offending tool name and its 0-indexed position so callers
+                // can pinpoint which sub-action was bad without scanning
+                // `results`. See `tests/contract/fixtures/browser_batch.json`
+                // ("unknown-tool" example) for the exact wire shape.
+                throw new UnknownToolError(
+                    `browser_batch: sub-action references unknown tool "${action.name}"`,
+                    { tool: action.name, actionIndex: index }
+                );
             }
             try {
                 // eslint-disable-next-line no-await-in-loop -- intentional: actions execute sequentially per the schema description; parallelizing would violate the documented contract.

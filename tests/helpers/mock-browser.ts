@@ -116,6 +116,7 @@ export interface MockBrowserApi {
     }
     windows: {
         update: (windowId: number, props: { width: number, height: number }) => Promise<{ id: number, width: number, height: number }>
+        create: (props: Record<string, unknown>) => Promise<{ id: number, tabs: MockTabRecord[] }>
     }
     scripting: {
         executeScript: <T, A extends unknown[]>(details: {
@@ -135,6 +136,7 @@ export interface MockBrowserApi {
         create:        Record<string, unknown>[]
         remove:        number[]
         windowsUpdate: { windowId: number, props: { width: number, height: number } }[]
+        windowsCreate: Record<string, unknown>[]
         executeScript: ExecuteScriptDetailsLike[]
     }
     /** Mutate the internal tabs list (e.g. simulate close). */
@@ -158,8 +160,15 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
         create:        [],
         remove:        [],
         windowsUpdate: [],
+        windowsCreate: [],
         executeScript: [],
     };
+    let nextWindowId = 1;
+    for(const t of tabsList) {
+        if(t.windowId >= nextWindowId) {
+            nextWindowId = t.windowId + 1;
+        }
+    }
 
     function findTab(tabId: number): MockTabRecord | undefined {
         return tabsList.find(t => t.id === tabId);
@@ -230,6 +239,22 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
             update(windowId, props) {
                 calls.windowsUpdate.push({ windowId, props });
                 return Promise.resolve({ id: windowId, width: props.width, height: props.height });
+            },
+            create(props) {
+                calls.windowsCreate.push(props);
+                const windowId = nextWindowId;
+                nextWindowId += 1;
+                const created: MockTabRecord = {
+                    id:     nextTabId,
+                    windowId,
+                    index:  0,
+                    url:    typeof props.url === 'string' ? props.url : 'about:blank',
+                    title:  '',
+                    active: true,
+                };
+                nextTabId += 1;
+                tabsList.push(created);
+                return Promise.resolve({ id: windowId, tabs: [created] });
             },
         },
         scripting: {
