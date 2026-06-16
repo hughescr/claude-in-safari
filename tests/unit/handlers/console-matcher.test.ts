@@ -320,12 +320,19 @@ describe('makeWorkerConsoleMatcher — worker error event', () => {
 
         // The worker dies mid-match. ONLY the head is rejected — with its own
         // pattern — and the worker is terminated + respawned for the sibling.
+        // A constructed-but-errored worker is the documented `regex_worker`
+        // DEGRADATION (the pattern was valid; the off-thread match could not
+        // run), so it surfaces as NotSupportedError — NOT invalid_params.
         w1.fireError();
-        await expect(pHead).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(pHead).rejects.toBeInstanceOf(NotSupportedError);
         try {
             await pHead;
         } catch (err) {
-            expect((err as InvalidParamsError).data).toMatchObject({ pattern: 'p1' });
+            expect(err).toBeInstanceOf(NotSupportedError);
+            const wire = (err as NotSupportedError).toJSON();
+            expect(wire.code).toBe('not_supported');
+            expect(wire.requires).toBe('regex_worker');
+            expect((err as NotSupportedError).data).toMatchObject({ pattern: 'p1' });
         }
         expect(w1.terminateCount).toBe(1);
 
@@ -344,12 +351,13 @@ describe('makeWorkerConsoleMatcher — worker error event', () => {
         const matcher = makeWorkerConsoleMatcher(factory);
 
         // Submit a head → w1 is created and posted, then dies. Its head rejects
+        // (with the `regex_worker` degradation — NotSupported, not invalid_params)
         // and w1 is terminated; the registry drops it and will respawn for the
         // next request.
         const pHead = matcher('p1', ['x']);
         const w1 = instances[0]!;
         w1.fireError();
-        await expect(pHead).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(pHead).rejects.toBeInstanceOf(NotSupportedError);
         expect(w1.terminateCount).toBe(1);
 
         // Submit a NEW request → w2 is created and posted; its head is pending.

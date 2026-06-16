@@ -153,11 +153,17 @@ const MATCH_TIMEOUT_MS = 250;
  *
  * Contract:
  *   - rejects with `InvalidParamsError` (message containing "not a valid
- *     regex") when `pattern` fails to compile;
+ *     regex") when `pattern` fails to compile — genuinely malformed input;
  *   - rejects with `InvalidParamsError` (message containing "timed out") when
- *     the match overruns the watchdog — catastrophic backtracking;
- *   - rejects with `NotSupportedError` (the production matcher only) when no
- *     off-thread regex Worker can be constructed in this runtime;
+ *     the match overruns the watchdog — catastrophic backtracking, a
+ *     valid-but-pathological pattern the caller should simplify;
+ *   - rejects with `NotSupportedError` (`requires: regex_worker`, the
+ *     production matcher only) when the off-thread regex Worker is unavailable —
+ *     either it could not be constructed in this runtime
+ *     ({@link workerUnavailableError}) OR it errored at runtime mid-match
+ *     ({@link workerErroredError}). Both are the documented `regex_worker`
+ *     degradation: the pattern was fine, the capability to run it was not, so it
+ *     is NEVER an `invalid_params`;
  *   - otherwise resolves with the matching indices.
  *
  * Production wires {@link makeWorkerConsoleMatcher}; tests inject a fake.
@@ -333,6 +339,41 @@ function workerUnavailableError(pattern: string): NotSupportedError {
 }
 
 /**
+ * Build the typed error thrown when the off-thread regex Worker was constructed
+ * successfully but its `error` event fired mid-match (the worker script failed
+ * to load/execute, or the WebKit runtime tore the worker down under it). Like
+ * {@link workerUnavailableError} this is the documented `regex_worker`
+ * DEGRADATION — `not_supported`, NOT `invalid_params`.
+ *
+ * The model is instructed to ALWAYS pass `pattern` (it is the filter), so a
+ * perfectly VALID pattern whose match could not RUN because the worker errored
+ * must never be reported as a bad parameter — that would tell the model to
+ * "fix" a pattern that is fine. The capability that is unavailable is the
+ * off-thread match itself; the recovery is identical to the never-constructed
+ * case ("re-call without `pattern`, then filter yourself"), so the wire shape
+ * is identical: `not_supported` + `requires: regex_worker`.
+ *
+ * `invalid_params` remains reserved for genuinely malformed input on the two
+ * paths that can detect it: a compile-error reply from the worker
+ * (`pattern is not a valid regex`, {@link makePendingRegistry}'s `onReply`) and
+ * a catastrophic-backtracking watchdog timeout (`pattern match timed out`,
+ * `postNext`'s timer) — a VALID-but-pathological pattern the caller should
+ * simplify.
+ *
+ * `pattern` may be `undefined` when the worker errored with no request in
+ * flight (a race against idle teardown); the field is then simply omitted from
+ * the wire `data` rather than carrying a misleading sibling's pattern.
+ */
+function workerErroredError(pattern: string | undefined): NotSupportedError {
+    return new NotSupportedError(
+        'read_console_messages: regex pattern filtering is unavailable — the off-thread '
+        + 'regex worker errored at runtime. Re-call without `pattern` '
+        + '(then filter the returned messages yourself).',
+        pattern === undefined ? { requires: 'regex_worker' } : { requires: 'regex_worker', pattern }
+    );
+}
+
+/**
  * One queued worker request. A request sits in the FIFO queue carrying only its
  * inputs (`pattern`, `candidates`) and its settlers until it is promoted to the
  * in-flight head — at which point it is posted, assigned a correlation `id`, and
@@ -395,12 +436,19 @@ function makePendingRegistry(factory: WorkerFactory): {
             if(worker !== w) {
                 return;
             }
-            // The worker died mid-match. Reject ONLY the in-flight head (its
-            // pattern), drop+respawn the worker, then run the next queued request.
-            failHead(new InvalidParamsError(
-                'read_console_messages: pattern matcher worker errored',
-                inFlight === undefined ? {} : { pattern: inFlight.pattern }
-            ));
+            // The worker died mid-match. This is the documented `regex_worker`
+            // DEGRADATION, not a bad-parameter error: the model is told to ALWAYS
+            // pass `pattern` (it filters), so a VALID pattern whose match could not
+            // run because the off-thread worker errored at runtime must surface as
+            // `not_supported` with `requires: regex_worker` — exactly like a worker
+            // that could never be constructed (`workerUnavailableError`). The
+            // recovery is identical ("re-call without `pattern`"), so the wire code
+            // is identical. `invalid_params` is reserved for genuinely malformed
+            // input: a compile-error reply (`onReply` ok:false) or a
+            // catastrophic-backtracking watchdog timeout (`postNext`'s timer).
+            // Reject ONLY the in-flight head (its pattern), drop+respawn the worker,
+            // then run the next queued request.
+            failHead(workerErroredError(inFlight === undefined ? undefined : inFlight.pattern));
         });
         worker = w;
         return w;

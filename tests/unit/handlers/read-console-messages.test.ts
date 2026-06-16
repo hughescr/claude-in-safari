@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { InvalidParamsError, PermissionDeniedError } from '@/errors';
+import { InvalidParamsError, NotSupportedError, PermissionDeniedError } from '@/errors';
 import {
     type ConsoleMatcher,
     type DrainConsoleEntry,
@@ -220,6 +220,39 @@ describe('read_console_messages — injected matcher', () => {
         const result = await handler({ tabId: 1 }, {});
         expect(called).toBe(false);
         expect(result.messages).toHaveLength(2);
+    });
+
+    it('propagates a VALID-pattern + worker-runtime-error as not_supported/regex_worker (NOT invalid_params)', async () => {
+        // The description tells the model to ALWAYS pass `pattern` (it is the
+        // filter), so a perfectly valid pattern whose off-thread match could not
+        // RUN — the regex worker was constructed but errored at runtime — must
+        // surface as the documented `regex_worker` DEGRADATION, never as a
+        // bad-parameter error. This emulates `workerErroredError` (the production
+        // worker `error`-event path) at the matcher seam.
+        const store = makeFakeStore({ '1': [entry('log', 'E2E_ERROR boom'), entry('log', 'fine')] });
+        const matcher: ConsoleMatcher = pattern =>
+            Promise.reject(new NotSupportedError(
+                'read_console_messages: regex pattern filtering is unavailable — the off-thread '
+                + 'regex worker errored at runtime. Re-call without `pattern` '
+                + '(then filter the returned messages yourself).',
+                { requires: 'regex_worker', pattern }
+            ));
+        const handler = buildReadConsoleMessagesHandler(store.source, matcher);
+        // 'E2E_ERROR' is a trivially-valid, non-pathological regex: this can only
+        // be the worker-runtime-error path, and it must be not_supported.
+        await expect(handler({ tabId: 1, pattern: 'E2E_ERROR' }, {}))
+            .rejects.toBeInstanceOf(NotSupportedError);
+        try {
+            await handler({ tabId: 1, pattern: 'E2E_ERROR' }, {});
+            throw new Error('expected throw');
+        } catch (err) {
+            expect(err).toBeInstanceOf(NotSupportedError);
+            const wire = (err as NotSupportedError).toJSON();
+            expect(wire.code).toBe('not_supported');
+            expect(wire.requires).toBe('regex_worker');
+            // The valid pattern is echoed in data, never reported as malformed.
+            expect((err as NotSupportedError).data).toMatchObject({ pattern: 'E2E_ERROR' });
+        }
     });
 });
 

@@ -17,20 +17,22 @@
  *     Params: `tabId` (req), `urlPattern`, `excludeHosts`, `limit`, `clear`.
  *   - `pattern` matching is worker-backed (`regex-worker.js`, which ships in
  *     `app/Extension/Resources/` and is spawned via `new Worker(runtime.getURL
- *     (...))`). On the REAL Safari path the worker can fail two distinct ways,
- *     and the handler maps each to a DIFFERENT wire code (see
- *     `src/extension/drains/handlers.ts`): `not_supported` when the worker can
- *     NEVER be constructed (no `Worker` ctor / no `runtime.getURL`), and
- *     `invalid_params` when it WAS constructed but errored at runtime (worker
- *     `error` event) or overran the match watchdog. The first live run produced
- *     `invalid_params`. So the pattern case accepts EITHER error code and does
- *     NOT assert on `res.text`: the `not_supported` envelope's `regex_worker`
- *     capability is promoted to a top-level `error.requires` sibling and
- *     STRIPPED from `error.data` by `SafariConnectorError.toJSON` (the Swift MCP
- *     boundary forwards only `error.data`, so `errorData.requires` is ALWAYS
- *     absent), and the `invalid_params` runtime-error message says "pattern
- *     matcher worker" not "regex worker" — neither code's text is a stable
- *     assertion target, so we assert the CODE only.
+ *     (...))`). The published description tells the model to ALWAYS pass
+ *     `pattern` (it is the filter), so a VALID pattern must NEVER report a
+ *     bad-parameter error. When the off-thread worker is unavailable — whether
+ *     it could NEVER be constructed (no `Worker` ctor / no `runtime.getURL`) OR
+ *     it WAS constructed but its `error` event fired at runtime — the handler
+ *     maps BOTH to the same documented `regex_worker` DEGRADATION:
+ *     `not_supported` with `requires: regex_worker` (see
+ *     `src/extension/drains/handlers.ts`). So the pattern case accepts SUCCESS
+ *     (filtering worked) OR `not_supported`, and does NOT assert on `res.text`:
+ *     the `regex_worker` capability is promoted to a top-level `error.requires`
+ *     sibling and STRIPPED from `error.data` by `SafariConnectorError.toJSON`
+ *     (the Swift MCP boundary forwards only `error.data`, so `errorData.requires`
+ *     is ALWAYS absent), so we assert the CODE only. `invalid_params` is reserved
+ *     for genuinely malformed input or a catastrophic-backtracking watchdog
+ *     timeout — neither of which a trivially-valid pattern like 'E2E_ERROR' can
+ *     trigger — so it is NOT an accepted outcome for this case.
  *   - Buffers PERSIST across navigation and bleed between cases sharing a tab,
  *     so every case opens its own tab via `withTab`.
  *   - `read_network_requests` is PAGE-INITIATED-ONLY: only the page's own
@@ -248,33 +250,28 @@ gatedDescribe('drains: read_console_messages', () => {
             if(res.isError) {
                 // `pattern` matching is worker-backed (`regex-worker.js`, spawned
                 // by the background page via `new Worker(runtime.getURL(...))`).
-                // On the REAL Safari path that worker can fail in two distinct
-                // ways, and the handler maps each to a DIFFERENT wire code (see
-                // `src/extension/drains/handlers.ts`):
-                //   - `not_supported` — the worker could NEVER be constructed
-                //     (`spawnRegexWorker()` → `undefined`: no `Worker` ctor or no
-                //     `runtime.getURL`). `workerUnavailableError` → NotSupported.
-                //     This is the `regex_worker` degradation documented in
-                //     `docs/PROTOCOL.md` ("known information leaks" + requires
-                //     table).
-                //   - `invalid_params` — the worker WAS constructed but failed at
-                //     runtime: its `error` event fires (worker script failed to
-                //     load/execute) → `InvalidParamsError('... pattern matcher
-                //     worker errored')`, OR the match overran the watchdog →
-                //     `InvalidParamsError('... pattern match timed out ...')`.
-                //     'E2E_ERROR' is a trivially-valid, non-pathological regex, so
-                //     a *compile* error is impossible here; the only `invalid_params`
-                //     this case can hit is the constructed-but-errored worker. The
-                //     FIRST live run produced exactly this code.
-                // Either code is a real, non-bug outcome of the worker-backed
-                // path, so accept both rather than hard-failing on one. (The
-                // `regex_worker` capability is promoted to a top-level
-                // `error.requires` sibling that the Swift MCP boundary drops, and
-                // the runtime-error message says "pattern matcher worker" not
-                // "regex worker", so we do NOT assert on `res.text`.)
+                // The published description tells the model to ALWAYS pass
+                // `pattern` (it is the filter), so a VALID pattern like the
+                // trivially-non-pathological 'E2E_ERROR' must NEVER report a
+                // bad-parameter error. On the REAL Safari path the worker can be
+                // unavailable two ways, and BOTH are now the same documented
+                // `regex_worker` DEGRADATION → `not_supported` (see
+                // `src/extension/drains/handlers.ts` + `docs/PROTOCOL.md`
+                // "requires" table):
+                //   - the worker could NEVER be constructed
+                //     (`spawnRegexWorker()` → `undefined`) → `workerUnavailableError`;
+                //   - the worker WAS constructed but its `error` event fired at
+                //     runtime → `workerErroredError`.
+                // Both carry `requires: regex_worker`; the recovery is identical
+                // ("re-call without `pattern`, then filter yourself"). `invalid_params`
+                // is reserved for genuinely malformed input (a compile-error reply)
+                // or a catastrophic-backtracking watchdog timeout — NEITHER of which
+                // 'E2E_ERROR' can trigger — so it is NOT an accepted outcome here.
+                // (The `regex_worker` capability is promoted to a top-level
+                // `error.requires` sibling that the Swift MCP boundary drops, so we
+                // assert the CODE only, not `res.text`.)
                 const { errorCode } = res;
-                expect(errorCode).toBeDefined();
-                expect(['not_supported', 'invalid_params']).toContain(errorCode ?? '');
+                expect(errorCode).toBe('not_supported');
                 return;
             }
 
