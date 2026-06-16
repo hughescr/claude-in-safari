@@ -275,9 +275,9 @@ final class CGEventBridgeTests: XCTestCase {
     func testMouseDrag_emitsDownDraggedUpSequence() throws {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge()
-        var recorded: [(type: CGEventType, point: CGPoint)] = []
-        bridge.mouseEventRecorderForTest = { type, point in
-            recorded.append((type, point))
+        var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
+        bridge.mouseEventRecorderForTest = { type, point, flags in
+            recorded.append((type, point, flags))
         }
         let start = CGPoint(x: 100, y: 100)
         let end = CGPoint(x: 300, y: 200)
@@ -311,22 +311,42 @@ final class CGEventBridgeTests: XCTestCase {
     }
 
     /// Modifiers supplied to the drag are applied to the synthesized events.
-    /// We can't read the flags off the recorded tuple, but we CAN assert the
-    /// drag still produces the full sequence with modifiers present (a
-    /// modifier-induced event-construction regression would change the count).
+    /// The recorder now captures each event's `CGEventFlags`, so we assert BOTH
+    /// that the drag still produces the full sequence (a modifier-induced
+    /// event-construction regression would change the count) AND that the
+    /// requested modifier mask is actually written onto the events. The latter
+    /// guards the `if !modifiers.isEmpty { event.flags = modifiers }` block in
+    /// `mouseDrag`'s `mkEvent`: without it the recorded flags would not contain
+    /// the requested mask and this test would fail.
     func testMouseDrag_withModifiers_stillEmitsFullSequence() throws {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge()
-        var count = 0
-        bridge.mouseEventRecorderForTest = { _, _ in count += 1 }
+        let modifiers: CGEventFlags = [.maskShift, .maskCommand]
+        var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
+        bridge.mouseEventRecorderForTest = { type, point, flags in
+            recorded.append((type, point, flags))
+        }
         try bridge.mouseDrag(
             from: CGPoint(x: 10, y: 10),
             to: CGPoint(x: 20, y: 20),
-            modifiers: [.maskShift, .maskCommand],
+            modifiers: modifiers,
             targetPid: placeholderPid
         )
-        XCTAssertEqual(count, CGEventBridge.dragInterpolationSteps + 2,
+        XCTAssertEqual(recorded.count, CGEventBridge.dragInterpolationSteps + 2,
                        "modifier-bearing drag must still emit the full down/dragged/up sequence")
+
+        // The requested modifier mask must be applied to the synthesized
+        // events. Assert on (at least) the mouseDown — the event that opens the
+        // drag gesture — and confirm every recorded event carries the mask.
+        guard let down = recorded.first else {
+            XCTFail("expected at least one recorded event")
+            return
+        }
+        XCTAssertEqual(down.type, .leftMouseDown, "first recorded event must be the mouseDown")
+        XCTAssertEqual(down.flags, modifiers,
+                       "the mouseDown's flags must equal the requested modifier mask")
+        XCTAssertTrue(recorded.allSatisfy { $0.flags == modifiers },
+                      "every drag event must carry the requested modifier mask")
     }
 
     /// Degenerate drag (start == end): still emits a well-formed sequence so
@@ -334,9 +354,9 @@ final class CGEventBridgeTests: XCTestCase {
     func testMouseDrag_zeroLengthDrag_stillEmitsDownAndUp() throws {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge()
-        var recorded: [(type: CGEventType, point: CGPoint)] = []
-        bridge.mouseEventRecorderForTest = { type, point in
-            recorded.append((type, point))
+        var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
+        bridge.mouseEventRecorderForTest = { type, point, flags in
+            recorded.append((type, point, flags))
         }
         let p = CGPoint(x: 50, y: 50)
         try bridge.mouseDrag(from: p, to: p, modifiers: [], targetPid: placeholderPid)

@@ -73,8 +73,9 @@ public final class CGEventBridge: InputEventBridge {
     /// `mouseDrag` posts/warps route through the seam — the click/scroll/move
     /// methods post and warp directly and are NOT recorded. Production callers
     /// leave it nil (events post and the cursor warps normally). Records
-    /// `(type, location)` per event.
-    public var mouseEventRecorderForTest: ((CGEventType, CGPoint) -> Void)?
+    /// `(type, location, flags)` per event so tests can assert that requested
+    /// modifier masks are applied to the synthesized events.
+    public var mouseEventRecorderForTest: ((CGEventType, CGPoint, CGEventFlags) -> Void)?
 
     public init(source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
         self.source = source
@@ -84,7 +85,7 @@ public final class CGEventBridge: InputEventBridge {
     /// to the test recorder when one is installed (and skip the real post).
     private func postOrRecordMouseEvent(_ event: CGEvent, type: CGEventType, at location: CGPoint) {
         if let recorder = mouseEventRecorderForTest {
-            recorder(type, location)
+            recorder(type, location, event.flags)
             return
         }
         event.post(tap: .cghidEventTap)
