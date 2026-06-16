@@ -20,13 +20,19 @@
  *   - PARAMS (all three REQUIRED, no `code` param): `action` MUST be the literal
  *     string `'javascript_exec'`; `text` is the JS expression to evaluate;
  *     `tabId` is an integer.
- *   - SUCCESS result `data` shape is `{ result: <serialized value> }`. There is
- *     NO `ok` field on the wire `data` — the handler's
- *     `buildJavascriptHandler` returns exactly `{ result: result.result }` on
- *     the success branch (the injected function's internal `ok` discriminator is
- *     consumed handler-side and never forwarded). The contract fixture
- *     `happy-path` confirms `result: { result: 2 }`. So we assert
- *     `data.result`, NEVER `data.ok`.
+ *   - SUCCESS result `data` shape is `{ result: <serialized value>, method }`.
+ *     There is NO `ok` field on the wire `data` — the injected function's
+ *     internal `ok` discriminator is consumed handler-side and never forwarded.
+ *     The handler DOES forward a `method` field, because the Safari-effective
+ *     `javascript_tool` description (the `safariSchemaOverlays` entry in
+ *     `app/ClaudeSafariConnector/ToolRegistry.swift`) promises it: `"eval"` for
+ *     the default `(0, eval)(text)` path, `"csp_fallback"` for the strict-CSP
+ *     `<script>`-tag fallback. The contract fixture `happy-path` (a verbatim
+ *     upstream Chrome capture) confirms `result: { result: 2 }`; the wire
+ *     contract test only requires the result be defined, so the Safari-added
+ *     `method` field rides alongside it. These CSP-free fixtures only exercise
+ *     the eval path, so `method` is always `"eval"` here. We assert
+ *     `data.result` and `data.method`, NEVER `data.ok`.
  *   - A THROWN expression (e.g. `throw new Error('boom')`) is NOT a tool-level
  *     error. The eval path catches it inside `javascriptInjected` and returns
  *     `{ ok: false, error: { name, message } }`, which the handler maps to
@@ -55,6 +61,14 @@ interface JavascriptOkData {
     result?: unknown
     /** Present when the user's code threw (still an `isError: false` envelope). */
     error?:  { name: string, message: string }
+    /**
+     * Which page-world path executed. The Safari-effective `javascript_tool`
+     * description advertises `"eval"` (default `(0, eval)(text)` path) or
+     * `"csp_fallback"` (strict-CSP `<script>`-tag fallback). The CSP-free
+     * fixtures in this suite only ever exercise the eval path, so this is
+     * always `"eval"` here.
+     */
+    method?: 'eval' | 'csp_fallback'
 }
 
 /**
@@ -115,6 +129,12 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             const data = await evalOk(tabId, '1 + 1');
             expect(data.error).toBeUndefined();
             expect(data.result).toBe(2);
+            // Contract: the published Safari description promises a `method`
+            // discriminator. A CSP-free page always takes the primary eval
+            // path, so a successful eval MUST report `method: "eval"`. This
+            // strengthens the check from return-shape-only to the actual
+            // wire value the description guarantees.
+            expect(data.method).toBe('eval');
         }, url);
     });
 

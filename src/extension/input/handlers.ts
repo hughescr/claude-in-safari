@@ -151,6 +151,33 @@ interface JavascriptToolParams {
 interface JavascriptToolResult {
     result?: unknown
     error?:  { name: string, message: string }
+    /**
+     * Which page-world path produced this result, surfaced to the wire so the
+     * model can distinguish them. The Safari-effective `javascript_tool`
+     * description (the `safariSchemaOverlays` entry in
+     * `app/ClaudeSafariConnector/ToolRegistry.swift`) promises this field:
+     * `"eval"` for the primary `(0, eval)(text)` path, `"csp_fallback"` for
+     * the strict-CSP `<script>`-tag injection path. That published contract
+     * MUST be honored, so the handler maps the injected function's internal
+     * `via` discriminator (`'eval'` / `'script-tag'`) onto these wire values
+     * instead of consuming it silently.
+     */
+    method:  'eval' | 'csp_fallback'
+}
+
+/**
+ * Map the injected function's internal path discriminator (`via`) onto the
+ * wire-facing `method` value the Safari overlay description advertises:
+ *   - `'eval'`       → `'eval'`        (primary `(0, eval)(text)` path)
+ *   - `'script-tag'` → `'csp_fallback'` (strict-CSP `<script>`-tag fallback)
+ *
+ * `via` is optional on `InjectedJavascriptResult` for forward-compatibility;
+ * a missing/unknown value defaults to `'eval'` because that is the only path
+ * an old injected bundle without the discriminator could have taken (the
+ * `<script>`-tag fallback always stamps `via: 'script-tag'`).
+ */
+function viaToMethod(via: 'eval' | 'script-tag' | undefined): 'eval' | 'csp_fallback' {
+    return via === 'script-tag' ? 'csp_fallback' : 'eval';
 }
 
 /**
@@ -216,10 +243,11 @@ export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown
             throw err;
         }
         const result = unwrapFrame(frames, 'javascript_tool', tabId);
+        const method = viaToMethod(result.via);
         if(result.ok) {
-            return { result: result.result };
+            return { result: result.result, method };
         }
-        return { error: result.error };
+        return { error: result.error, method };
     };
 }
 
