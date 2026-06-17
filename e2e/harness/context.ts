@@ -103,6 +103,11 @@ export function getExercisedToolNames(): Set<string> {
     return requireContext().client.exercisedToolNames();
 }
 
+/** Return the current time as a compact ISO-8601 string (millisecond precision). */
+function ts(): string {
+    return new Date().toISOString();
+}
+
 /**
  * Open a fresh tab via `tabs_create` and return its numeric `tabId`.
  *
@@ -129,6 +134,8 @@ export async function openTab(url?: string): Promise<number> {
     if(typeof tabId !== 'number') {
         throw new TypeError(`tabs_create returned no numeric tabId: ${res.text}`);
     }
+    // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+    console.error(`[${ts()}]   ↳ tab ${tabId} opened`);
     if(url !== undefined) {
         const navRes = await getClient().callTool('navigate', { url, tabId });
         if(navRes.isError) {
@@ -148,8 +155,12 @@ export async function openTab(url?: string): Promise<number> {
 export async function closeTab(tabId: number): Promise<void> {
     try {
         await getClient().callTool('tabs_close', { tabId });
-    } catch{
+        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+        console.error(`[${ts()}]   ↳ tab ${tabId} closed`);
+    } catch (err) {
         // Transport fault during teardown — best-effort, swallow.
+        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+        console.error(`[${ts()}]   ↳ tab ${tabId} close error: ${err instanceof Error ? err.message : String(err)}`);
     }
 }
 
@@ -217,6 +228,12 @@ export function gatedDescribe(name: string, body: () => void): void {
  * When a skip reason is present (preflight failed in `beforeAll`), it logs the
  * reason once and no-ops so the machine-not-set-up path stays green rather than
  * red — the printed banner makes the skip obvious to the human running it.
+ *
+ * Emits timestamped STDERR breadcrumbs so a hung run shows the last test that
+ * started (and whether it was still running):
+ *   [<ISO-8601>] ▶ <name>
+ *   [<ISO-8601>] ✓ <name> (<elapsed>ms)   — on success
+ *   [<ISO-8601>] ✗ <name> (<elapsed>ms) — <error message>   — on failure (then re-throws)
  */
 export function gatedIt(name: string, body: () => Promise<void> | void): void {
     it(name, async () => {
@@ -224,6 +241,20 @@ export function gatedIt(name: string, body: () => Promise<void> | void): void {
             printSkipBannerOnce();
             return;
         }
-        await body();
+        const start = Date.now();
+        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+        console.error(`[${ts()}] ▶ ${name}`);
+        try {
+            await body();
+            const elapsed = Date.now() - start;
+            // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+            console.error(`[${ts()}] ✓ ${name} (${elapsed}ms)`);
+        } catch (err) {
+            const elapsed = Date.now() - start;
+            const msg = err instanceof Error ? err.message : String(err);
+            // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+            console.error(`[${ts()}] ✗ ${name} (${elapsed}ms) — ${msg}`);
+            throw err;
+        }
     });
 }

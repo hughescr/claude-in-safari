@@ -175,10 +175,19 @@ function installSignalHandlers(): void {
 // skip reason is consumed at *runtime* by the per-test guard (`gatedIt`).
 const ttyGatePassed = passesTtyGate();
 
+/** Return the current time as a compact ISO-8601 string (millisecond precision). */
+function ts(): string {
+    return new Date().toISOString();
+}
+
 beforeAll(async () => {
+    // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+    console.error(`[${ts()}] ── beforeAll start`);
     // The synchronous gate already ran at module top-level; if it failed, a
     // skip reason is set and we never connect or spawn anything.
     if(!ttyGatePassed) {
+        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+        console.error(`[${ts()}] ── beforeAll done (skipped — TTY gate)`);
         return;
     }
 
@@ -202,6 +211,8 @@ beforeAll(async () => {
             // Tear down the fixture server; nothing else holds the binary.
             fixture.stop();
             fixture = undefined;
+            // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+            console.error(`[${ts()}] ── beforeAll done (skipped — preflight ${err.status})`);
             return;
         }
         // Unexpected (non-preflight) error — skip with the raw message rather
@@ -211,7 +222,12 @@ beforeAll(async () => {
         setSkipReason(reason);
         fixture.stop();
         fixture = undefined;
+        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+        console.error(`[${ts()}] ── beforeAll done (skipped — unexpected error)`);
+        return;
     }
+    // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+    console.error(`[${ts()}] ── beforeAll done (context ready)`);
 });
 
 /** Stringify an unknown caught value without risking `[object Object]`. */
@@ -223,6 +239,8 @@ function errMessage(err: unknown): string {
 }
 
 afterAll(async () => {
+    // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+    console.error(`[${ts()}] ── afterAll start`);
     if(client !== undefined) {
         await client.close().catch(() => { /* best-effort teardown */ });
         client = undefined;
@@ -232,4 +250,6 @@ afterAll(async () => {
         fixture = undefined;
     }
     clearContext();
+    // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
+    console.error(`[${ts()}] ── afterAll done`);
 });
