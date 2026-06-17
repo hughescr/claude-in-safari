@@ -258,3 +258,220 @@ export function gatedIt(name: string, body: () => Promise<void> | void): void {
         }
     });
 }
+
+// ─── Foreground control (the dual-path regression seam) ──────────────────────
+// The mouse fast-path tools (left_click, right_click, double_click,
+// triple_click, hover, scroll, left_click_drag) deliver via TWO code paths:
+//
+//   * NATIVE  (trusted CGEvent HID-tap) when Safari is the key/frontmost
+//     window AND the front Safari window's current-tab URL matches the target
+//     tab — result carries `method: "native"`.
+//   * SYNTHETIC (JS `isTrusted:false` DOM events) on ANY predicate miss —
+//     e.g. when Safari is NOT frontmost. The synthetic path sets NO `method`
+//     field at all (only the `type` action's JS fallback sets a `method`).
+//
+// To regression-guard BOTH paths (and the just-fixed focus-dependent
+// result-shape bug, where the two paths must now return IDENTICAL success
+// fields), the tests must DETERMINISTICALLY control which app is frontmost
+// rather than testing whichever path happens to match the run-time
+// foreground. This block is that control.
+//
+// IMPORTANT: the production DISPATCHER must NEVER raise/activate Safari (a hard
+// architectural rule — passive gating only). The TEST HARNESS legitimately may,
+// because it is not on the tool's hot path; it is setting up the environment a
+// real user's foreground would otherwise determine. Nothing here runs inside
+// the connector — it is pure local AppleScript via `osascript`.
+
+/** The two foreground states the dual-path tests exercise. */
+export type ForegroundApp = 'safari' | 'finder';
+
+/**
+ * macOS process names (as `System Events` reports them via
+ * `name of first process whose frontmost is true`). These are the literal
+ * strings the poll compares against — they are NOT the bundle display names.
+ */
+const APP_PROCESS_NAME: Readonly<Record<ForegroundApp, string>> = {
+    safari: 'Safari',
+    finder: 'Finder',
+};
+
+/**
+ * Budget for bringing an app frontmost. Generous enough to ride out a Space
+ * switch or a momentarily-busy WindowServer, but bounded so a wedged/denied
+ * Automation grant FAILS FAST with a clear remediation rather than hanging.
+ * (The suite has a history of harness hangs; never block unboundedly here.)
+ */
+const FOREGROUND_TIMEOUT_MS = 7000;
+
+/** Delay between frontmost-state polls. */
+const FOREGROUND_POLL_INTERVAL_MS = 150;
+
+/**
+ * Run `script` through `/usr/bin/osascript -e <script>` synchronously with a
+ * hard wall-clock kill timeout, returning the trimmed stdout.
+ *
+ * Synchronous on purpose: the foreground transition is a serialization point
+ * for the test (we must be frontmost BEFORE issuing the tool call), and the
+ * harness already runs `osascript`-free sequential polls elsewhere. `Bun.spawnSync`
+ * with a `timeout` guarantees the call cannot wedge the run even if the
+ * Apple-Events round-trip stalls.
+ *
+ * Throws with `osascript` stderr (or a timeout note) on any non-zero exit so
+ * the caller can attach remediation context.
+ */
+function runOsascript(script: string, timeoutMs: number): string {
+    const proc = Bun.spawnSync({
+        cmd:     ['/usr/bin/osascript', '-e', script],
+        stdout:  'pipe',
+        stderr:  'pipe',
+        timeout: timeoutMs,
+    });
+    const stdout = proc.stdout.toString().trim();
+    if(proc.success) {
+        return stdout;
+    }
+    const stderr = proc.stderr.toString().trim();
+    const why = failureReason(proc, timeoutMs);
+    throw new Error(`osascript failed (${why}): ${stderr || stdout || '(no output)'}`);
+}
+
+/**
+ * A short human reason a `Bun.spawnSync` invocation failed: timeout, signal, or
+ * a non-zero exit. Pulled out so {@link runOsascript} / {@link activateAppFront}
+ * stay flat (no nested ternaries).
+ */
+function failureReason(
+    proc: { exitedDueToTimeout?: boolean, signalCode?: string, exitCode: number },
+    timeoutMs: number
+): string {
+    if(proc.exitedDueToTimeout === true) {
+        return `timed out after ${timeoutMs.toString()}ms`;
+    }
+    if(proc.signalCode !== undefined) {
+        return `killed by ${proc.signalCode}`;
+    }
+    return `exit ${proc.exitCode.toString()}`;
+}
+
+/**
+ * The process name macOS currently reports as frontmost, or `undefined` if the
+ * `System Events` probe failed (treated as "unknown, keep polling").
+ *
+ * Reading this needs the SAME Automation grant the suite already relies on to
+ * drive Safari, so on a machine where the e2e suite can run at all, this probe
+ * is already permitted.
+ */
+function currentFrontmostApp(): string | undefined {
+    try {
+        return runOsascript(
+            'tell application "System Events" to get name of first process whose frontmost is true',
+            2000
+        );
+    } catch{
+        return undefined;
+    }
+}
+
+/**
+ * Bring `app` frontmost and POLL until macOS confirms it is the frontmost
+ * process, then return. FAIL-FAST with a clear, actionable error if it does
+ * not become frontmost within {@link FOREGROUND_TIMEOUT_MS} — NEVER hang.
+ *
+ * Activation uses `open -a` (a Launch-Services request, which does NOT itself
+ * trigger an Apple-Events Automation prompt the way `tell <app> to activate`
+ * can); frontmost detection uses `System Events` (the already-granted channel).
+ *
+ * @throws if the app cannot be brought frontmost in time — typically because
+ *   the terminal lacks the Automation permission to read the frontmost process.
+ */
+export function activateAppFront(app: ForegroundApp): void {
+    const want = APP_PROCESS_NAME[app];
+    // Activate via Launch Services (no extra Automation prompt).
+    const open = Bun.spawnSync({
+        cmd:     ['/usr/bin/open', '-a', want],
+        stdout:  'pipe',
+        stderr:  'pipe',
+        timeout: 4000,
+    });
+    if(!open.success) {
+        const stderr = open.stderr.toString().trim() || '(no output)';
+        const why = failureReason(open, 4000);
+        throw new Error(`could not launch/activate ${want} via 'open -a' (${why}): ${stderr}`);
+    }
+
+    const deadline = Date.now() + FOREGROUND_TIMEOUT_MS;
+    let lastSeen: string | undefined;
+    while(true) {
+        lastSeen = currentFrontmostApp();
+        if(lastSeen === want) {
+            return;
+        }
+        if(Date.now() >= deadline) {
+            const seenNote = lastSeen === undefined
+                ? 'the frontmost-process probe never returned'
+                : `frontmost was "${lastSeen}"`;
+            throw new Error(
+                `could not bring ${want} frontmost within `
+                + `${String(FOREGROUND_TIMEOUT_MS)}ms — ${seenNote}. `
+                + 'Is Automation permission granted to the terminal? '
+                + '(System Settings → Privacy & Security → Automation → '
+                + 'your terminal → System Events.)'
+            );
+        }
+        // Blocking sleep is acceptable here: the foreground transition MUST
+        // complete before the test issues its tool call, and the whole loop is
+        // hard-bounded by `deadline`. `osascript` busy-spin spacing only.
+        Bun.sleepSync(FOREGROUND_POLL_INTERVAL_MS);
+    }
+}
+
+/**
+ * Bring `app` frontmost (fail-fast), then run `fn` while it is frontmost.
+ *
+ * `'safari'` puts Safari in key-window position so the trusted native
+ * fast-path predicate can be satisfied; `'finder'` (always present, reliable,
+ * harmless to focus) takes key-window status AWAY from Safari so the same tool
+ * call falls through to the synthetic DOM path. Running each affected tool
+ * under BOTH is what regression-guards the dual-path result-shape identity.
+ *
+ * The activation happens up front and is NOT reverted by this wrapper — the
+ * caller drives several cases under the same foreground and the suite's
+ * `afterAll` best-effort-restores the originally-frontmost app.
+ */
+export async function withForeground<T>(
+    app: ForegroundApp,
+    fn: () => Promise<T>
+): Promise<T> {
+    activateAppFront(app);
+    return fn();
+}
+
+/**
+ * Capture the currently-frontmost process name so `afterAll` can best-effort
+ * restore it. Returns `undefined` if the probe fails (restore is then skipped).
+ */
+export function captureFrontmostApp(): string | undefined {
+    return currentFrontmostApp();
+}
+
+/**
+ * Best-effort restore of a previously-{@link captureFrontmostApp}'d process to
+ * the foreground. Swallows ALL failures — restoring focus is courtesy cleanup
+ * and must never fail a run. No-op when `name` is `undefined`/empty or is one
+ * of our own driven apps' transient states.
+ */
+export function restoreFrontmostApp(name: string | undefined): void {
+    if(name === undefined || name.length === 0) {
+        return;
+    }
+    try {
+        Bun.spawnSync({
+            cmd:     ['/usr/bin/open', '-a', name],
+            stdout:  'ignore',
+            stderr:  'ignore',
+            timeout: 4000,
+        });
+    } catch{
+        // best-effort — never fail teardown on a restore hiccup.
+    }
+}

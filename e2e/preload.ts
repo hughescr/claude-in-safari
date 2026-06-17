@@ -20,8 +20,10 @@ import { openSync, readSync, closeSync } from 'node:fs';
 import { afterAll, beforeAll } from 'bun:test';
 import { resolveBinaryPath } from './harness/config';
 import {
+    captureFrontmostApp,
     clearContext,
     installContext,
+    restoreFrontmostApp,
     setSkipReason
 } from './harness/context';
 import { FixtureServer } from './harness/fixture-server';
@@ -31,6 +33,13 @@ import { PreflightError, runPreflight } from './harness/preflight';
 let fixture: FixtureServer | undefined;
 let client: E2EClient | undefined;
 let signalHandlersInstalled = false;
+/**
+ * The process that was frontmost when the run started. The dual-path mouse
+ * tests bring Safari and Finder to the foreground during the run (see the
+ * `withForeground` helper in `harness/context.ts`); `afterAll` best-effort
+ * restores this so the run leaves the desktop as it found it.
+ */
+let originalFrontmost: string | undefined;
 
 /** Print a multi-line block to stderr (test stdout is reserved for the runner). */
 function warn(lines: string[]): void {
@@ -56,8 +65,11 @@ function printRunWarning(): void {
         '════════════════════════════════════════════════════════════════════',
         '  ⚠  CLAUDE-SAFARI-CONNECTOR E2E SUITE — REAL INPUT WARNING',
         '════════════════════════════════════════════════════════════════════',
-        '  This suite will drive the REAL mouse and keyboard, bring Safari to',
-        '  the foreground, and open / close browser tabs on THIS machine.',
+        '  This suite will drive the REAL mouse and keyboard, and open / close',
+        '  browser tabs on THIS machine. To regression-guard BOTH delivery paths',
+        '  (trusted-native vs synthetic), it will also repeatedly bring SAFARI and',
+        '  FINDER to the FOREGROUND during the run — focus will visibly switch',
+        '  between them. It best-effort restores your frontmost app at the end.',
         '',
         '  Do NOT touch the mouse or keyboard while it runs. Close anything',
         '  you do not want clicked or typed into.',
@@ -191,6 +203,10 @@ beforeAll(async () => {
         return;
     }
 
+    // Remember what was frontmost before the dual-path tests start switching
+    // focus between Safari and Finder, so afterAll can put it back.
+    originalFrontmost = captureFrontmostApp();
+
     // 2. Spawn-reaping handlers, installed before we spawn anything.
     installSignalHandlers();
 
@@ -249,6 +265,10 @@ afterAll(async () => {
         fixture.stop();
         fixture = undefined;
     }
+    // Best-effort restore the app that was frontmost before the dual-path tests
+    // foregrounded Safari/Finder. Swallows all failures.
+    restoreFrontmostApp(originalFrontmost);
+    originalFrontmost = undefined;
     clearContext();
     // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
     console.error(`[${ts()}] ── afterAll done`);

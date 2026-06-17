@@ -15,20 +15,41 @@
  * Swift `ToolDispatcher` stamps `method: "native"` onto the result object when
  * the trusted-CGEvent path fires — confirmed in
  * `app/ClaudeSafariConnector/ToolDispatcher.swift` (`dispatchMouseNatively`,
- * `type`/`key` cases: `successPayload(..., extra: ["method": .string("native")])`,
- * lines ~1156/1369/1482). The JS synthetic fallback does NOT set `method:
- * "native"` (the click family sets no `method`; the `type` fallback sets
- * `method: "value-set" | "execCommand"`).
+ * `dispatchDragNatively`, `mouseSuccessFields`, and the `type`/`key` cases:
+ * `successPayload(..., extra: ["method": .string("native")])`). The JS
+ * synthetic fallback (`src/extension/capture/computer.ts`) sets NO `method`
+ * field for the click family, `hover`, `scroll`, or `left_click_drag` — only
+ * the `type` action's JS fallback sets a `method` (`"value-set" | "execCommand"`).
  *
  * So `data.method === 'native'` is the real "we delivered a trusted event"
- * signal. BUT the fast-path is a PASSIVE key-window predicate (CGWindowList +
- * front-tab-URL probe, see CLAUDE.md "Mouse fast-path"): it can legitimately
- * miss (Safari not key, identical-URL window collision, AE-probe timeout) and
- * silently fall through to synthetic. We therefore treat `method === 'native'`
- * as a SOFT, best-effort assertion on the one click issued after the harness
- * foregrounds Safari: when present we assert it equals `'native'`; we never
- * fail the suite merely because the predicate missed. The load-bearing
- * assertion stays the side-effect counter, which is true on BOTH paths.
+ * signal, and ABSENCE of `method` (equivalently `method !== 'native'`) is the
+ * synthetic signal.
+ *
+ * ## Dual-path parameterization (the regression guard for the focus-shape bug)
+ *
+ * The fast-path is a PASSIVE key-window predicate (CGWindowList + front-tab-URL
+ * probe, see CLAUDE.md "Mouse fast-path"). Whichever path fires therefore
+ * depends on which app is frontmost at call time — so a suite that tests
+ * "whatever happens to be in front" only ever exercises ONE path, which is
+ * exactly how a focus-dependent result-SHAPE bug (native vs synthetic returning
+ * DIFFERENT success fields) slipped through. The Swift fix makes both paths
+ * return IDENTICAL success fields; to lock that in, every mouse fast-path tool
+ * (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`,
+ * `scroll`, `left_click_drag`) is now run under BOTH foreground states via the
+ * harness's `withForeground(...)` control:
+ *
+ *   - Safari frontmost  → assert the success field(s) AND `method === 'native'`
+ *     (proves the trusted native path actually ran).
+ *   - Finder frontmost  → assert the SAME success field(s) AND
+ *     `method !== 'native'` (the synthetic path sets no `method`).
+ *
+ * The success-field IDENTITY across the two states IS the regression assertion
+ * for the just-fixed bug. The native discriminator is asserted HARD here (not
+ * soft) precisely because the harness has deterministically set the foreground —
+ * a Safari-frontmost mouse call that comes back synthetic is now a real failure
+ * (the predicate's second gate, the front-window current-tab-URL match, is
+ * satisfied by opening the test tab in the front Safari window). The side-effect
+ * read-back stays the load-bearing proof of delivery on BOTH paths.
  *
  * Confirmed against:
  *   - `src/extension/capture/computer.ts` — action enum, param keys
@@ -59,7 +80,15 @@ import {
     readBackNumber,
     readBackString
 } from '../harness/assertions';
-import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
+import {
+    type ForegroundApp,
+    gatedDescribe,
+    gatedIt,
+    getBaseUrl,
+    getClient,
+    withForeground,
+    withTab
+} from '../harness/context';
 
 // ─── shared helpers ──────────────────────────────────────────────────────────
 
@@ -130,6 +159,53 @@ function isNativeMethod(data: unknown): boolean {
         return false;
     }
     return (data as { method?: unknown }).method === 'native';
+}
+
+// ─── dual-path harness (native vs synthetic, deterministically) ──────────────
+// Each mouse fast-path tool runs TWICE: once with Safari frontmost (trusted
+// native path → `method: "native"`) and once with Finder frontmost (synthetic
+// DOM path → no `method`). The success fields MUST be identical across both —
+// that identity is the regression guard for the focus-dependent-shape bug.
+
+/** The foreground states to exercise, with the discriminator each must yield. */
+interface PathCase {
+    /** Human label for the test name + breadcrumb. */
+    label:        string
+    /** App the harness brings frontmost before the tool call. */
+    app:          ForegroundApp
+    /** True iff this state is expected to take the trusted native path. */
+    expectNative: boolean
+}
+
+const PATH_CASES: readonly PathCase[] = [
+    { label: 'Safari frontmost (native)',    app: 'safari', expectNative: true },
+    { label: 'Finder frontmost (synthetic)', app: 'finder', expectNative: false },
+];
+
+/**
+ * Assert the method discriminator matches the foreground state.
+ *
+ * Safari-frontmost: the harness has satisfied the key-window predicate AND the
+ * test tab is in the front Safari window, so the trusted path MUST have fired —
+ * `method === 'native'` is asserted HARD (a synthetic result here is a real
+ * regression, not a tolerated predicate miss).
+ *
+ * Finder-frontmost: Safari is not key, so the call MUST fall through to the
+ * synthetic DOM path, which sets NO `method` field. We assert `method !==
+ * 'native'` precisely (the synthetic path's `method` is ABSENT — confirmed in
+ * `computer.ts`; the click family / hover / scroll / drag handlers never set
+ * one). Asserting absence-as-`!== 'native'` is the contract-true check.
+ */
+function expectPathMethod(data: unknown, expectNative: boolean): void {
+    const method = (typeof data === 'object' && data !== null)
+        ? (data as { method?: unknown }).method
+        : undefined;
+    if(expectNative) {
+        expect(method).toBe('native');
+    } else {
+        // Synthetic path sets no `method`; assert it is anything-but-native.
+        expect(method).not.toBe('native');
+    }
 }
 
 // ─── form_input ──────────────────────────────────────────────────────────────
@@ -239,10 +315,10 @@ gatedDescribe('computer capture/scroll/wait (e2e)', () => {
     computerScreenshotTest();
     computerZoomTest();
     computerWaitTest();
-    computerScrollTest();
+    computerScrollTests();
     computerScrollHorizontalTest();
     computerScrollToTest();
-    computerHoverTest();
+    computerHoverTests();
 });
 
 /** screenshot → image block present, PNG-magic-validated base64. */
@@ -294,21 +370,59 @@ function computerWaitTest(): void {
     });
 }
 
-/** scroll down → the page-recorded max scrollY rises above zero. */
-function computerScrollTest(): void {
-    gatedIt('scroll down moves the viewport (page records max scrollY)', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Scroll');
-            expectOk(await getClient().callTool('computer', {
-                action: 'scroll', scroll_direction: 'down', scroll_amount: 5, tabId,
-            }));
-            // The scroll listener may fire a tick after the call returns.
-            await pollUntil(
-                async () => (await readBackNumber(tabId, 'window.__e2eMaxScrollY')) > 0,
-                EFFECT_POLL
-            );
-        }, `${getBaseUrl()}/scroll`);
-    });
+/**
+ * scroll down → the page-recorded max scrollY rises above zero, under BOTH
+ * foreground states. The success fields are the DOM-convention pixel deltas
+ * `scrolledX`/`scrolledY` (present and numeric on both the native and synthetic
+ * paths — identity across the two is the regression guard); the load-bearing
+ * proof of delivery is the page-recorded `__e2eMaxScrollY`, true on both paths.
+ *
+ * Why scroll passes an explicit `coordinate` while the click family / hover use
+ * a `ref`: the trusted-native CGEvent scroll-wheel needs a SCREEN POINT to post
+ * the wheel event at, and a `scroll` call carries neither a `ref` nor (by
+ * default) a coordinate. Without an anchor the dispatcher's resolve hop returns
+ * no `screenCoordinate`, so the native fast-path's gate-4 misses and scroll
+ * silently (and contract-correctly) falls through to the JS synthetic path —
+ * which sets NO `method` field. That anchorless miss is exactly why a bare
+ * `scroll` came back `method: undefined` even with Safari frontmost. To
+ * deterministically exercise the NATIVE path (so the HARD `method === 'native'`
+ * assertion is a real regression guard, matching the click/hover/drag cases) we
+ * supply an in-viewport `coordinate` over the 5000×5000 spacer; the synthetic
+ * path defaults the same anchor to the viewport centre, so the page-recorded
+ * side-effect (`__e2eMaxScrollY`) is identical across both states. The native
+ * branch is unit-covered by `ToolDispatcherTests.testMouseFastPath_scroll_*`
+ * (all of which likewise pass a `coordinate`).
+ */
+function computerScrollTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`scroll down moves the viewport (page records max scrollY) — ${pathCase.label}`, async () => {
+            await withTab(async (tabId) => {
+                await waitForTitle(tabId, 'E2E Scroll');
+                const data = expectOk(await withForeground(pathCase.app, () =>
+                    getClient().callTool('computer', {
+                        action:           'scroll',
+                        // Anchor over the spacer so the native CGEvent scroll has a
+                        // screen point to post at — see the docstring above. The
+                        // synthetic path defaults to the viewport centre, so the
+                        // readback is identical on both paths.
+                        coordinate:       [100, 100],
+                        scroll_direction: 'down',
+                        scroll_amount:    5,
+                        tabId,
+                    })
+                )) as { scrolledX?: unknown, scrolledY?: unknown };
+                expectPathMethod(data, pathCase.expectNative);
+                // Identical success fields on both paths: numeric pixel deltas.
+                expect(typeof data.scrolledX).toBe('number');
+                expect(typeof data.scrolledY).toBe('number');
+                // The scroll listener may fire a tick after the call returns.
+                await pollUntil(
+                    async () => (await readBackNumber(tabId, 'window.__e2eMaxScrollY')) > 0,
+                    EFFECT_POLL
+                );
+            }, `${getBaseUrl()}/scroll?case=down-${pathCase.app}`);
+        });
+    }
 }
 
 /**
@@ -362,143 +476,195 @@ function computerScrollToTest(): void {
 }
 
 /**
- * hover(ref) → hovered:true. Hover has no reliable DOM-mutation side-effect to
- * read back (the fixture records no hover marker), so this is a return-level
- * assertion only — the brief explicitly allows that for hover.
+ * hover(ref) → hovered:true, under BOTH foreground states. Hover has no reliable
+ * DOM-mutation side-effect to read back (the fixture records no hover marker),
+ * so this is a return-level assertion only — the brief explicitly allows that
+ * for hover. `hovered:true` must be reported identically on both paths; the
+ * native path additionally stamps `method:"native"`, the synthetic sets none.
  */
-function computerHoverTest(): void {
-    gatedIt('hover over a ref reports hovered:true', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const ref = await refByElementId(tabId, 'clickme');
-            const data = expectOk(await getClient().callTool('computer', {
-                action: 'hover', ref, tabId,
-            })) as { hovered?: unknown };
-            expect(data.hovered).toBe(true);
-        }, `${getBaseUrl()}/click`);
-    });
+function computerHoverTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`hover over a ref reports hovered:true — ${pathCase.label}`, async () => {
+            await runMousePathCase(
+                pathCase,
+                `${getBaseUrl()}/click?case=hover-${pathCase.app}`,
+                'E2E Click',
+                ref => ({ action: 'hover', ref }),
+                async (_tabId, data) => {
+                    expect((data as { hovered?: unknown }).hovered).toBe(true);
+                }
+            );
+        });
+    }
 }
 
-// ─── computer: click family (side-effect proven) ─────────────────────────────
+// ─── computer: click family (side-effect proven, BOTH paths) ─────────────────
 
 gatedDescribe('computer click family (e2e)', () => {
-    computerLeftClickTest();
-    computerDoubleClickTest();
-    computerRightClickTest();
-    computerTripleClickTest();
-    computerDragTest();
+    computerLeftClickTests();
+    computerDoubleClickTests();
+    computerRightClickTests();
+    computerTripleClickTests();
+    computerDragTests();
     computerDragRefRejectedTest();
 });
 
 /**
- * left_click(ref) → prove the page counter incremented, NOT the return value.
- * A UNIQUE query token avoids identical-URL window collisions in the mouse
- * fast-path. We also SOFT-assert `method: "native"` here: the harness has
- * foregrounded Safari before this tier, so the trusted fast-path should fire —
- * but a passive-predicate miss degrades to synthetic, which still increments
- * the counter, so we never fail merely on the discriminator's absence.
+ * Drive one mouse fast-path tool under one foreground state.
+ *
+ * Opens a fresh tab at `url` (a UNIQUE per-(tool,state) query token avoids
+ * identical-URL window collisions in the fast-path predicate), waits for the
+ * page, brings `pathCase.app` frontmost (deterministic native-vs-synthetic
+ * selection), issues the tool call, asserts the method discriminator for the
+ * state, then runs `verify(tabId, data)` for the success-field + side-effect
+ * checks (which MUST be identical across the two states — that identity is the
+ * regression guard).
  */
-function computerLeftClickTest(): void {
-    gatedIt('left_click increments the page click counter', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const ref = await refByElementId(tabId, 'clickme');
-            const res = await getClient().callTool('computer', {
-                action: 'left_click', ref, tabId,
-            });
-            expectOk(res);
-            // SOFT native-discriminator check (see file header): assert only when present.
-            if(isNativeMethod(res.data)) {
-                expect((res.data as { method?: unknown }).method).toBe('native');
-            }
-            // Load-bearing: the counter is the truth on BOTH native and synthetic paths.
-            await pollUntil(
-                async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1,
-                EFFECT_POLL
-            );
-        }, `${getBaseUrl()}/click?case=left`);
-    });
+async function runMousePathCase(
+    pathCase: PathCase,
+    url: string,
+    title: string,
+    callArgs: (ref: string) => Record<string, unknown>,
+    verify: (tabId: number, data: unknown) => Promise<void>
+): Promise<void> {
+    await withTab(async (tabId) => {
+        await waitForTitle(tabId, title);
+        const ref = await refByElementId(tabId, 'clickme');
+        // Bring the chosen app frontmost RIGHT BEFORE the call so the
+        // key-window predicate is in the intended state at delivery time.
+        const res = await withForeground(pathCase.app, () =>
+            getClient().callTool('computer', { ...callArgs(ref), tabId })
+        );
+        const data = expectOk(res);
+        // HARD method assertion: the harness has deterministically set the
+        // foreground, so the path is no longer a coin-flip (see file header).
+        expectPathMethod(data, pathCase.expectNative);
+        await verify(tabId, data);
+    }, url);
 }
 
-/** double_click(ref) → the fixture's dblclick marker rises. */
-function computerDoubleClickTest(): void {
-    gatedIt('double_click fires a dblclick on the target', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const ref = await refByElementId(tabId, 'clickme');
-            expectOk(await getClient().callTool('computer', {
-                action: 'double_click', ref, tabId,
-            }));
-            await pollUntil(
-                async () => (await readBackNumber(tabId, 'window.__e2eDbl')) >= 1,
-                EFFECT_POLL
+/**
+ * left_click(ref) → prove the page counter incremented (load-bearing, true on
+ * BOTH paths), under both foreground states.
+ */
+function computerLeftClickTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`left_click increments the page click counter — ${pathCase.label}`, async () => {
+            await runMousePathCase(
+                pathCase,
+                `${getBaseUrl()}/click?case=left-${pathCase.app}`,
+                'E2E Click',
+                ref => ({ action: 'left_click', ref }),
+                async (tabId, data) => {
+                    expect((data as { clicked?: unknown }).clicked).toBe(true);
+                    await pollUntil(
+                        async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1,
+                        EFFECT_POLL
+                    );
+                }
             );
-        }, `${getBaseUrl()}/click?case=double`);
-    });
+        });
+    }
 }
 
-/** right_click(ref) → the fixture's contextmenu marker rises. */
-function computerRightClickTest(): void {
-    gatedIt('right_click fires a contextmenu on the target', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const ref = await refByElementId(tabId, 'clickme');
-            expectOk(await getClient().callTool('computer', {
-                action: 'right_click', ref, tabId,
-            }));
-            await pollUntil(
-                async () => (await readBackNumber(tabId, 'window.__e2eCtx')) >= 1,
-                EFFECT_POLL
+/** double_click(ref) → the fixture's dblclick marker rises, under both states. */
+function computerDoubleClickTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`double_click fires a dblclick on the target — ${pathCase.label}`, async () => {
+            await runMousePathCase(
+                pathCase,
+                `${getBaseUrl()}/click?case=double-${pathCase.app}`,
+                'E2E Click',
+                ref => ({ action: 'double_click', ref }),
+                async (tabId, data) => {
+                    expect((data as { clicked?: unknown }).clicked).toBe(true);
+                    await pollUntil(
+                        async () => (await readBackNumber(tabId, 'window.__e2eDbl')) >= 1,
+                        EFFECT_POLL
+                    );
+                }
             );
-        }, `${getBaseUrl()}/click?case=right`);
-    });
+        });
+    }
+}
+
+/** right_click(ref) → the fixture's contextmenu marker rises, under both states. */
+function computerRightClickTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`right_click fires a contextmenu on the target — ${pathCase.label}`, async () => {
+            await runMousePathCase(
+                pathCase,
+                `${getBaseUrl()}/click?case=right-${pathCase.app}`,
+                'E2E Click',
+                ref => ({ action: 'right_click', ref }),
+                async (tabId, data) => {
+                    expect((data as { clicked?: unknown }).clicked).toBe(true);
+                    await pollUntil(
+                        async () => (await readBackNumber(tabId, 'window.__e2eCtx')) >= 1,
+                        EFFECT_POLL
+                    );
+                }
+            );
+        });
+    }
 }
 
 /**
  * triple_click(ref) → three `click` events, so the fixture's click counter
  * reaches 3 (the fixture has no dedicated triple marker; the counter IS the
- * recorded side-effect).
+ * recorded side-effect). Under both foreground states.
  */
-function computerTripleClickTest(): void {
-    gatedIt('triple_click yields three clicks on the counter', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const ref = await refByElementId(tabId, 'clickme');
-            expectOk(await getClient().callTool('computer', {
-                action: 'triple_click', ref, tabId,
-            }));
-            await pollUntil(
-                async () => (await readBackNumber(tabId, 'window.__e2eClicks')) >= 3,
-                EFFECT_POLL
+function computerTripleClickTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`triple_click yields three clicks on the counter — ${pathCase.label}`, async () => {
+            await runMousePathCase(
+                pathCase,
+                `${getBaseUrl()}/click?case=triple-${pathCase.app}`,
+                'E2E Click',
+                ref => ({ action: 'triple_click', ref }),
+                async (tabId, data) => {
+                    expect((data as { clicked?: unknown }).clicked).toBe(true);
+                    await pollUntil(
+                        async () => (await readBackNumber(tabId, 'window.__e2eClicks')) >= 3,
+                        EFFECT_POLL
+                    );
+                }
             );
-        }, `${getBaseUrl()}/click?case=triple`);
-    });
+        });
+    }
 }
 
 /**
- * left_click_drag with COORDINATES (start + end). Ref-based drag endpoints are
- * unsupported (see the ref-rejected test below), so the drag happy-path must
- * supply pixel coordinates. There is no reliable cross-path DOM side-effect for
- * a drag in this fixture, so this is a return-level assertion (`clicked:true`)
- * with the resolved end coordinate echoed — exactly as the brief specifies.
+ * left_click_drag with COORDINATES (start + end), under both foreground states.
+ * Ref-based drag endpoints are unsupported (see the ref-rejected test below),
+ * so the drag happy-path supplies pixel coordinates. There is no reliable
+ * cross-path DOM side-effect for a drag in this fixture, so the success proof is
+ * the return-level `clicked:true` (+ echoed end coordinate). The native path
+ * stamps `method:"native"`; the synthetic path sets none — both must report
+ * `clicked:true` identically.
  */
-function computerDragTest(): void {
-    gatedIt('left_click_drag (coordinates) reports clicked:true', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const data = expectOk(await getClient().callTool('computer', {
-                action:           'left_click_drag',
-                start_coordinate: [20, 20],
-                coordinate:       [120, 120],
-                tabId,
-            })) as { clicked?: unknown, coordinate?: unknown };
-            expect(data.clicked).toBe(true);
-            // The synthetic-fallback echoes the end coordinate it dispatched at.
-            if(data.coordinate !== undefined) {
-                expect(data.coordinate).toEqual([120, 120]);
-            }
-        }, `${getBaseUrl()}/click?case=drag`);
-    });
+function computerDragTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`left_click_drag (coordinates) reports clicked:true — ${pathCase.label}`, async () => {
+            await withTab(async (tabId) => {
+                await waitForTitle(tabId, 'E2E Click');
+                const data = expectOk(await withForeground(pathCase.app, () =>
+                    getClient().callTool('computer', {
+                        action:           'left_click_drag',
+                        start_coordinate: [20, 20],
+                        coordinate:       [120, 120],
+                        tabId,
+                    })
+                )) as { clicked?: unknown, coordinate?: unknown };
+                expectPathMethod(data, pathCase.expectNative);
+                expect(data.clicked).toBe(true);
+                // The synthetic-fallback echoes the end coordinate it dispatched at.
+                if(data.coordinate !== undefined) {
+                    expect(data.coordinate).toEqual([120, 120]);
+                }
+            }, `${getBaseUrl()}/click?case=drag-${pathCase.app}`);
+        });
+    }
 }
 
 /**
