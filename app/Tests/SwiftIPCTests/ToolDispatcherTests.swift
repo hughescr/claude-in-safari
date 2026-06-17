@@ -1319,6 +1319,15 @@ final class ToolDispatcherTests: XCTestCase {
             return
         }
         XCTAssertEqual(method, "native")
+        // Result-shape parity: the native fast-path must report the SAME
+        // contract success fields as the JS synthetic fallback (clicked:true
+        // + echoed coordinate), so the result shape does not depend on window
+        // focus. Regression guard for the foreground-dependent `clicked:
+        // undefined` bug.
+        XCTAssertEqual(obj["clicked"], .bool(true),
+                       "native click must report clicked:true (contract parity)")
+        XCTAssertEqual(obj["coordinate"], .array([.int(100), .int(200)]),
+                       "native click must echo the input coordinate")
         XCTAssertTrue(window.setFrontCalls.isEmpty,
                       "fast-path must never call setSafariWindowFront")
     }
@@ -1452,7 +1461,7 @@ final class ToolDispatcherTests: XCTestCase {
         let window = FakeWindowBridge()
         let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
                                                     screenCoordinate: (60.0, 80.0))
-        _ = try await dispatcher.call(name: "computer", params: params([
+        let result = try await dispatcher.call(name: "computer", params: params([
             "action":     .string("hover"),
             "coordinate": .array([.int(60), .int(80)]),
             "tabId":      .int(1)
@@ -1461,6 +1470,14 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.moves[0].point, CGPoint(x: 60, y: 80))
         XCTAssertEqual(bridge.moves[0].targetPid, Self.stubSafariPid)
         XCTAssertTrue(bridge.clicks.isEmpty, "hover must not call any click method")
+        // Result-shape parity: native hover must report hovered:true + method,
+        // matching the JS fallback so the shape is focus-independent.
+        guard case let .object(obj) = result else {
+            XCTFail("hover result must be an object"); return
+        }
+        XCTAssertEqual(obj["method"], .string("native"))
+        XCTAssertEqual(obj["hovered"], .bool(true),
+                       "native hover must report hovered:true (contract parity)")
     }
 
     /// scroll on fast-path with MCP contract params → scroll called at screen
@@ -1475,7 +1492,7 @@ final class ToolDispatcherTests: XCTestCase {
         let window = FakeWindowBridge()
         let dispatcher = try makeFastPathDispatcher(input: bridge, window: window,
                                                     screenCoordinate: (120.0, 240.0))
-        _ = try await dispatcher.call(name: "computer", params: params([
+        let result = try await dispatcher.call(name: "computer", params: params([
             "action":           .string("scroll"),
             "coordinate":       .array([.int(120), .int(240)]),
             "scroll_direction": .string("down"),
@@ -1489,6 +1506,18 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.scrolls[0].deltaY, 300,
                        "down+amount 3 → deltaY = +(100 * 3) = +300")
         XCTAssertEqual(bridge.scrolls[0].targetPid, Self.stubSafariPid)
+        // Result-shape parity: native scroll must report the DOM-convention
+        // pixel deltas as scrolledX/scrolledY (NOT the CGEvent-inverted values
+        // the bridge posts), matching the JS fallback so the shape is
+        // focus-independent.
+        guard case let .object(obj) = result else {
+            XCTFail("scroll result must be an object"); return
+        }
+        XCTAssertEqual(obj["method"], .string("native"))
+        XCTAssertEqual(obj["scrolledX"], .int(0),
+                       "native scroll must report scrolledX (DOM-convention delta)")
+        XCTAssertEqual(obj["scrolledY"], .int(300),
+                       "native scroll must report scrolledY (DOM-convention delta)")
     }
 
     /// scroll "up" on fast-path → negative deltaY (scroll up).
@@ -1822,6 +1851,14 @@ final class ToolDispatcherTests: XCTestCase {
             XCTFail("result must carry method:native"); return
         }
         XCTAssertEqual(method, "native")
+        // Result-shape parity: native drag must report clicked:true + echo the
+        // end coordinate, matching the JS synthetic `doDrag` shape so the
+        // result does not depend on window focus. Regression guard for the
+        // foreground-dependent `clicked: undefined` bug.
+        XCTAssertEqual(obj["clicked"], .bool(true),
+                       "native drag must report clicked:true (contract parity)")
+        XCTAssertEqual(obj["coordinate"], .array([.int(110), .int(220)]),
+                       "native drag must echo the end coordinate")
         XCTAssertTrue(window.setFrontCalls.isEmpty,
                       "drag fast-path must never call setSafariWindowFront")
     }

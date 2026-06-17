@@ -1312,6 +1312,16 @@ final class ToolDispatcher: @unchecked Sendable {
             // `do/catch` → JS fallback). `scroll`/`hover` ignore modifiers
             // (they carry none on the wire).
             let modifiers = try parseModifiers(obj["modifiers"])
+            // Contract success fields the native fast-path must return so its
+            // result shape is IDENTICAL to the JS synthetic fallback (and the
+            // contract fixtures) regardless of window focus: the click family
+            // and `hover` report `clicked:true` / `hovered:true`, `scroll`
+            // reports the DOM-convention pixel deltas as `scrolledX/scrolledY`.
+            // A trusted HID-tap event DID perform the action, so reporting
+            // success here is truthful. `method:"native"` is added below to
+            // discriminate the trusted path. Captured here so it can be folded
+            // into the `extra` payload after the dispatch switch.
+            var scrollDeltaForResult: (x: Int, y: Int)?
             switch action {
             case "left_click":
                 try bridge.leftClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
@@ -1373,12 +1383,20 @@ final class ToolDispatcher: @unchecked Sendable {
                     return nil
                 }
                 try bridge.scroll(at: screenCoordinate, deltaX: deltaX, deltaY: deltaY, targetPid: pid)
+                // Report the DOM-convention deltas (NOT the CGEvent-inverted
+                // values the bridge posts), matching the JS path's
+                // `{scrolledX, scrolledY}`.
+                scrollDeltaForResult = (x: deltaX, y: deltaY)
             default:
                 // Should not happen given the caller's switch.
                 return nil
             }
             mouseLogger.info("\(action, privacy: .public): fast-path succeeded at screenCoordinate=(\(screenCoordinate.x, format: .fixed(precision: 1)), \(screenCoordinate.y, format: .fixed(precision: 1))) pid=\(pid)")
-            return successPayload(obj: obj, action: action, extra: ["method": .string("native")])
+            return successPayload(
+                obj: obj,
+                action: action,
+                extra: mouseSuccessFields(action: action, obj: obj, scrollDelta: scrollDeltaForResult)
+            )
         } catch {
             mouseLogger.warning("\(action, privacy: .public): gate6 error — \(String(describing: error), privacy: .public); JS fallback")
             return nil
@@ -1491,7 +1509,18 @@ final class ToolDispatcher: @unchecked Sendable {
             let modifiers = try parseModifiers(obj["modifiers"])
             try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
             mouseLogger.info("\(action, privacy: .public): fast-path drag from=(\(screenStart.x, format: .fixed(precision: 1)), \(screenStart.y, format: .fixed(precision: 1))) to=(\(screenEnd.x, format: .fixed(precision: 1)), \(screenEnd.y, format: .fixed(precision: 1))) pid=\(pid)")
-            return successPayload(obj: obj, action: action, extra: ["method": .string("native")])
+            // Match the JS synthetic drag result shape (`{clicked:true,
+            // coordinate:[endX,endY]}`) so the result is identical regardless
+            // of which path delivered the drag. `coordinate` echoes the END
+            // viewport point (the JS path echoes `[args.endX, args.endY]`).
+            var dragExtra: [String: JSONValue] = [
+                "method":  .string("native"),
+                "clicked": .bool(true)
+            ]
+            if let endCoord = obj["coordinate"] {
+                dragExtra["coordinate"] = endCoord
+            }
+            return successPayload(obj: obj, action: action, extra: dragExtra)
         } catch {
             mouseLogger.warning("\(action, privacy: .public): gate6 error — \(String(describing: error), privacy: .public); JS fallback")
             return nil
@@ -2079,6 +2108,51 @@ final class ToolDispatcher: @unchecked Sendable {
     }
 
     // MARK: - Native dispatch helpers
+
+    /// Build the per-action `extra` success fields for the native mouse
+    /// fast-path so its result shape is IDENTICAL to the JS synthetic
+    /// fallback (and the `computer.json` contract fixtures) regardless of
+    /// window focus. Always includes `method:"native"` (the trusted-path
+    /// discriminator) plus the contract success field(s):
+    ///
+    ///   - click family (`left_click`/`right_click`/`double_click`/
+    ///     `triple_click`): `clicked:true`, plus the echoed `coordinate`
+    ///     when the call supplied one (the coordinate path; ref-based calls
+    ///     carry no `coordinate` on the wire, mirroring the JS handler which
+    ///     only echoes `coordinate` when present).
+    ///   - `hover`: `hovered:true`.
+    ///   - `scroll`: `scrolledX`/`scrolledY` (DOM-convention pixel deltas,
+    ///     passed in via `scrollDelta`).
+    ///
+    /// A trusted HID-tap event DID perform the action, so reporting success
+    /// here is truthful — the only thing the JS path could add that the
+    /// native path can't is the `visible`/`defaults` introspection of the
+    /// synthetic DOM dispatch, which has no native-event analogue and which
+    /// the contract marks optional.
+    private func mouseSuccessFields(
+        action: String,
+        obj: [String: JSONValue],
+        scrollDelta: (x: Int, y: Int)?
+    ) -> [String: JSONValue] {
+        var extra: [String: JSONValue] = ["method": .string("native")]
+        switch action {
+        case "left_click", "right_click", "double_click", "triple_click":
+            extra["clicked"] = .bool(true)
+            if let coord = obj["coordinate"] {
+                extra["coordinate"] = coord
+            }
+        case "hover":
+            extra["hovered"] = .bool(true)
+        case "scroll":
+            if let delta = scrollDelta {
+                extra["scrolledX"] = .int(Int64(delta.x))
+                extra["scrolledY"] = .int(Int64(delta.y))
+            }
+        default:
+            break
+        }
+        return extra
+    }
 
     private func successPayload(
         obj: [String: JSONValue],
