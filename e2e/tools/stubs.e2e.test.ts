@@ -1,26 +1,33 @@
 /**
- * E2E tier: platform stubs (the not_supported contract for the 5 unimplemented
+ * E2E tier: platform stubs (the not_supported contract for the 4 unimplemented
  * tools).
  *
- * Five of the 20 tools are intentionally UNIMPLEMENTED on Safari — they need a
- * native bridge or describe a Chrome-only concept with no Safari analogue. Each
+ * Four of the 20 tools are intentionally UNIMPLEMENTED on Safari — they need a
+ * native bridge or describe a Chrome-only concept with no Safari analogue:
+ * `file_upload`, `switch_browser`, `shortcuts_execute`, `shortcuts_list`. Each
  * is registered as a stub (`src/extension/stubs/handlers.ts`) that rejects with
  * `NotSupportedError`, so callers get a typed `not_supported` envelope rather
  * than `unknown_tool`. This file proves that contract end-to-end through the
- * real shim → worker → Safari path. The all-20 coverage check now lives in the ungated static scan
- * `e2e/tools/_coverage.e2e.test.ts` (source-scan, order-independent), not here.
+ * real shim → worker → Safari path. (`upload_image` was promoted out of the
+ * stub set to a real ref-only handler — see `e2e/tools/upload-image.e2e.test.ts`
+ * — so it is NOT asserted here.) The all-20 coverage check now lives in the
+ * ungated static scan `e2e/tools/_coverage.e2e.test.ts` (source-scan,
+ * order-independent), not here.
  *
  * ERROR-ENVELOPE SHAPE (verified against src/errors/base.ts `promoteRequires`,
  * ToolDispatcher.swift, MCPServer.swift, and tests/contract/fixtures/*.json):
  *   - The stub handlers pass `requires` inside the `data` bag at the callsite
- *     (e.g. `{ tool: 'file_upload', requires: 'native_bridge' }`), but
+ *     (e.g. `{ tool: 'file_upload', requires: 'native_bridge' }`), and
  *     `SafariConnectorError.toJSON()` LIFTS a string `requires` to a top-level
  *     `error.requires` sibling and STRIPS it from `error.data`. The Swift side
- *     forwards only `err.data` into `_meta.data`, so `requires` NEVER reaches
- *     `ToolResult.errorData`. The capability token survives ONLY in the
- *     human-readable message → `ToolResult.text` (formatted `"[<code>] <msg>"`).
+ *     now threads that top-level token through `DispatchError.toolError`'s
+ *     `requires` slot into `_meta.requires` (a sibling of `_meta.code`/`data`),
+ *     so the capability token reaches the wire and is readable as
+ *     `ToolResult.errorRequires` — NOT inside `errorData`.
  *   - Therefore every stub error is asserted via `errorCode` (`not_supported`)
- *     PLUS a stable substring of `res.text` — NEVER via `errorData.requires`.
+ *     PLUS the structured `errorRequires` capability token. The `res.text`
+ *     substring checks are kept only as a SECONDARY smoke of the human message,
+ *     not as the (formerly missing) `requires` proxy.
  *   - The NON-`requires` `data` fields survive: `errorData.tool` is retained and
  *     IS asserted as structured proof the right stub rejected.
  *
@@ -128,11 +135,13 @@ gatedDescribe('platform stubs (not_supported)', () => {
                 tabId,
             });
             const errData = expectToolError(res, 'not_supported') as { tool?: unknown };
-            // `requires` is stripped from errorData on the wire — assert the
-            // capability via the human-readable message text instead.
-            expect(res.text).toContain('native bridge');
+            // The capability token now reaches the wire at `_meta.requires`;
+            // assert it structurally.
+            expect(res.errorRequires).toBe('native_bridge');
             // The non-`requires` `data` field survives; assert it as structured proof.
             expect(errData.tool).toBe('file_upload');
+            // Secondary smoke of the human-readable message.
+            expect(res.text).toContain('native bridge');
         }, url);
     });
 
@@ -153,31 +162,15 @@ gatedDescribe('platform stubs (not_supported)', () => {
         }, url);
     });
 
-    gatedIt('upload_image rejects not_supported (native bridge)', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwait(tabId, url, 'Hello E2E');
-
-            // `ref` is OPTIONAL on upload_image (the coordinate path omits it);
-            // omit it here so the call lands directly on not_supported.
-            const res = await getClient().callTool('upload_image', {
-                imageId: 'img_x',
-                tabId,
-            });
-            const errData = expectToolError(res, 'not_supported') as { tool?: unknown };
-            expect(res.text).toContain('native bridge');
-            expect(errData.tool).toBe('upload_image');
-        }, url);
-    });
-
     gatedIt('switch_browser rejects not_supported (single Safari instance)', async () => {
         // switch_browser takes NO params and is not tab-scoped, but use a tab so
         // the call rides the same worker/session lifecycle as the rest.
         await withTab(async (_tabId) => {
             const res = await getClient().callTool('switch_browser', {});
             const errData = expectToolError(res, 'not_supported') as { tool?: unknown };
-            expect(res.text).toContain('single Safari');
+            expect(res.errorRequires).toBe('platform_specific_capability');
             expect(errData.tool).toBe('switch_browser');
+            expect(res.text).toContain('single Safari');
         });
     });
 
@@ -185,8 +178,9 @@ gatedDescribe('platform stubs (not_supported)', () => {
         await withTab(async (tabId) => {
             const res = await getClient().callTool('shortcuts_execute', { tabId });
             const errData = expectToolError(res, 'not_supported') as { tool?: unknown };
-            expect(res.text).toContain('shortcuts_execute is not supported');
+            expect(res.errorRequires).toBe('native_bridge');
             expect(errData.tool).toBe('shortcuts_execute');
+            expect(res.text).toContain('shortcuts_execute is not supported');
         });
     });
 
@@ -194,8 +188,9 @@ gatedDescribe('platform stubs (not_supported)', () => {
         await withTab(async (tabId) => {
             const res = await getClient().callTool('shortcuts_list', { tabId });
             const errData = expectToolError(res, 'not_supported') as { tool?: unknown };
-            expect(res.text).toContain('shortcuts_list is not supported');
+            expect(res.errorRequires).toBe('native_bridge');
             expect(errData.tool).toBe('shortcuts_list');
+            expect(res.text).toContain('shortcuts_list is not supported');
         });
     });
 });

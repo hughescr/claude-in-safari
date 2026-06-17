@@ -180,7 +180,7 @@ const SCROLL_HTML = htmlDoc(
     'E2E Scroll',
     `<style>
   body { margin: 0; }
-  #spacer { min-height: 5000px; }
+  #spacer { min-height: 5000px; min-width: 5000px; }
   #top { position: absolute; top: 0; }
   #bottom { position: absolute; bottom: 0; }
 </style>`,
@@ -191,9 +191,13 @@ const SCROLL_HTML = htmlDoc(
 <script>
 (function () {
   window.__e2eMaxScrollY = 0;
+  window.__e2eMaxScrollX = 0;
   window.addEventListener('scroll', function () {
     if (window.scrollY > window.__e2eMaxScrollY) {
       window.__e2eMaxScrollY = window.scrollY;
+    }
+    if (window.scrollX > window.__e2eMaxScrollX) {
+      window.__e2eMaxScrollX = window.scrollX;
     }
   }, { passive: true });
 })();
@@ -240,6 +244,84 @@ const REFS_HTML = htmlDoc(
 </script>`
 );
 
+const UPLOAD_HTML = htmlDoc(
+    'E2E Upload',
+    '',
+    `<h1 id="hdr">Upload Fixture</h1>
+<input id="file" type="file" accept="image/*">
+<div id="filecount">0</div>
+<div id="filename"></div>
+<script>
+(function () {
+  // Mirror the file input's selection into observable DOM nodes so a tool can
+  // verify upload_image populated the input via read_page / javascript_tool.
+  var input = document.getElementById('file');
+  var count = document.getElementById('filecount');
+  var name = document.getElementById('filename');
+  function mirror() {
+    var files = input.files;
+    count.textContent = String(files ? files.length : 0);
+    name.textContent = (files && files[0]) ? files[0].name : '';
+    window.__e2eUploadCount = files ? files.length : 0;
+    window.__e2eUploadName = (files && files[0]) ? files[0].name : '';
+  }
+  input.addEventListener('input', mirror);
+  input.addEventListener('change', mirror);
+  mirror();
+})();
+</script>`
+);
+
+/**
+ * /manyrefs — 25 buttons all sharing the literal text "Pick me".
+ *
+ * 25 exceeds FIND_LIMIT (20) so `find({query:'Pick me'})` exercises the
+ * documented truncation contract: `returned === 20`, `total === 21`
+ * (FIND_LIMIT + 1, the handler's ">20 matches exist" sentinel). The stable
+ * on-page marker is the literal text "MANYREFS_MARKER" in the heading.
+ */
+const MANYREFS_MARKER = 'MANYREFS_MARKER';
+const pickMeButtons = Array.from(
+    { length: 25 },
+    (_, i) => `<button class="pm" id="pm${(i + 1).toString()}">Pick me</button>`
+).join('\n');
+const MANYREFS_HTML = htmlDoc(
+    'E2E Many Refs',
+    '',
+    `<h1>${MANYREFS_MARKER}</h1>
+${pickMeButtons}`
+);
+
+/**
+ * /modkeys — a text input whose keydown events are recorded into
+ * `window.__e2eModLog` as JSON objects: `{key, ctrlKey, shiftKey, altKey, metaKey}`.
+ *
+ * Used to assert that `computer` actions with a `modifiers` param (or
+ * key-chord strings like "cmd+a") deliver the documented modifier flags to
+ * the page on the native path. The stable on-page marker is "MODKEYS_MARKER".
+ */
+const MODKEYS_MARKER = 'MODKEYS_MARKER';
+const MODKEYS_HTML = htmlDoc(
+    'E2E Mod Keys',
+    '',
+    `<h1>${MODKEYS_MARKER}</h1>
+<input id="mk" type="text">
+<script>
+(function () {
+  window.__e2eModLog = [];
+  document.getElementById('mk').addEventListener('keydown', function (e) {
+    window.__e2eModLog.push(JSON.stringify({
+      key:      e.key,
+      ctrlKey:  e.ctrlKey,
+      shiftKey: e.shiftKey,
+      altKey:   e.altKey,
+      metaKey:  e.metaKey
+    }));
+  });
+})();
+</script>`
+);
+
 /** JSON body for `/echo`, echoing the `tag` query param. */
 function echoBody(tag: string): string {
     return JSON.stringify({ ok: true, tag });
@@ -279,6 +361,15 @@ function routeResponse(url: URL, origin: string): Response | undefined {
         }
         case '/refs': {
             return new Response(REFS_HTML, { headers: htmlHeaders() });
+        }
+        case '/upload': {
+            return new Response(UPLOAD_HTML, { headers: htmlHeaders() });
+        }
+        case '/manyrefs': {
+            return new Response(MANYREFS_HTML, { headers: htmlHeaders() });
+        }
+        case '/modkeys': {
+            return new Response(MODKEYS_HTML, { headers: htmlHeaders() });
         }
         case '/echo': {
             const tag = url.searchParams.get('tag') ?? '';

@@ -240,6 +240,7 @@ gatedDescribe('computer capture/scroll/wait (e2e)', () => {
     computerZoomTest();
     computerWaitTest();
     computerScrollTest();
+    computerScrollHorizontalTest();
     computerScrollToTest();
     computerHoverTest();
 });
@@ -304,6 +305,33 @@ function computerScrollTest(): void {
             // The scroll listener may fire a tick after the call returns.
             await pollUntil(
                 async () => (await readBackNumber(tabId, 'window.__e2eMaxScrollY')) > 0,
+                EFFECT_POLL
+            );
+        }, `${getBaseUrl()}/scroll`);
+    });
+}
+
+/**
+ * scroll right → the page-recorded max scrollX rises above zero.
+ *
+ * The /scroll fixture's #spacer is now 5000px WIDE as well as tall (additive
+ * tweak to fixture-server.ts), and the page records `window.__e2eMaxScrollX`
+ * alongside `__e2eMaxScrollY`. We use scroll_direction:'right' to assert the
+ * horizontal scroll_direction enum arm and confirm scroll_amount is honoured.
+ * The 'left' arm mirrors the 'right' arm (inverse sign) — once 'right' is
+ * proven the symmetry is structural; we skip a duplicate 'left' readback to
+ * avoid resetting X back to 0 mid-test.
+ */
+function computerScrollHorizontalTest(): void {
+    gatedIt('scroll right moves the viewport horizontally (page records max scrollX)', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Scroll');
+            expectOk(await getClient().callTool('computer', {
+                action: 'scroll', scroll_direction: 'right', scroll_amount: 5, tabId,
+            }));
+            // The scroll listener fires a tick after the call returns.
+            await pollUntil(
+                async () => (await readBackNumber(tabId, 'window.__e2eMaxScrollX')) > 0,
                 EFFECT_POLL
             );
         }, `${getBaseUrl()}/scroll`);
@@ -527,14 +555,14 @@ function computerTypeTest(): void {
                 action: 'type', text: 'hello', tabId,
             });
             if(res.isError) {
-                // SOFT-PASS: JS fallback path reached and refused. Assert the
-                // tool-level error CODE here; the `native_bridge` capability is
-                // PROMOTED out of `error.data` to a top-level `error.requires`
-                // sibling that the Swift MCP boundary then drops (it forwards
-                // only `error.data`), so `errorData.requires` is ALWAYS absent.
-                // The capability survives only in the human-readable message →
-                // `res.text`, so we assert the "native bridge" phrasing there.
+                // SOFT-PASS: JS fallback path reached and refused. The
+                // `native_bridge` capability is PROMOTED out of `error.data` to
+                // a top-level `error.requires` sibling, which the Swift MCP
+                // boundary now threads into `_meta.requires` — readable as
+                // `res.errorRequires`. Assert the code AND the capability token
+                // structurally; the message substring is a secondary smoke.
                 expectToolError(res, 'not_supported');
+                expect(res.errorRequires).toBe('native_bridge');
                 expect(res.text).toContain('native bridge');
                 return;
             }
@@ -563,10 +591,12 @@ function computerKeyTest(): void {
             });
             if(res.isError) {
                 // The `native_bridge` capability is promoted to a top-level
-                // `error.requires` and dropped at the Swift MCP boundary, so it
-                // never reaches `errorData.requires`. Assert the CODE plus the
-                // "native bridge" phrasing carried in the message → `res.text`.
+                // `error.requires` and now reaches `_meta.requires` at the Swift
+                // MCP boundary — readable as `res.errorRequires`. Assert the
+                // code AND the capability token structurally; the message
+                // substring is a secondary smoke.
                 expectToolError(res, 'not_supported');
+                expect(res.errorRequires).toBe('native_bridge');
                 expect(res.text).toContain('native bridge');
                 return;
             }

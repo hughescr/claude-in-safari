@@ -44,28 +44,38 @@ import {
  */
 export interface ToolResult {
     /** True when the server returned `isError: true` (a tool-level failure). */
-    isError:    boolean
+    isError:        boolean
     /**
      * The parsed handler result object on success (JSON.parse of the text
      * block). On a tool-level error this is the parsed `errorData` when
      * available, else `undefined`. Tests that want the structured success
      * payload should go through `expectOk(res)`.
      */
-    data:       unknown
+    data:           unknown
     /** The raw text of the first text content block (verbatim, unparsed). */
-    text:       string
+    text:           string
     /**
      * Tool-level error code (e.g. `not_supported`, `invalid_ref`) when
      * `isError` is true. Sourced from `result._meta.code`, falling back to the
      * leading `[code]` token parsed out of `text`.
      */
-    errorCode?: string
+    errorCode?:     string
     /** Tool-level error `data` payload (`result._meta.data`) when present. */
-    errorData?: unknown
+    errorData?:     unknown
+    /**
+     * Tool-level `requires` capability token (`result._meta.requires`) when
+     * present. This is a TOP-LEVEL `_meta` sibling of `code`/`data` (the Swift
+     * MCP boundary promotes it out of `data`, mirroring the TS-side
+     * `SafariConnectorError.toJSON()` lift), so it is read here directly rather
+     * than from `errorData.requires`. Tokens: `native_bridge`,
+     * `platform_specific_capability`, `gif_encoder_bundle`,
+     * `accessibility_grant`, `apple_events_grant`.
+     */
+    errorRequires?: string
     /** The image content block, when the handler result carried a `dataUrl`. */
-    image?:     { mimeType: string, base64: string }
+    image?:         { mimeType: string, base64: string }
     /** The raw SDK content-block array, for tests that need to inspect it. */
-    raw:        unknown[]
+    raw:            unknown[]
 }
 
 /** Minimal shape of one MCP content block we care about. */
@@ -80,7 +90,7 @@ interface ContentBlock {
 interface RawCallResult {
     content?: ContentBlock[]
     isError?: boolean
-    _meta?:   { code?: unknown, data?: unknown }
+    _meta?:   { code?: unknown, data?: unknown, requires?: unknown }
 }
 
 /** Pull the first text content block's text, or '' if there is none. */
@@ -136,6 +146,7 @@ export function normalizeCallResult(raw: RawCallResult): ToolResult {
         const metaCode = typeof raw._meta?.code === 'string' ? raw._meta.code : undefined;
         const errorCode = metaCode ?? parseLeadingCode(text);
         const errorData = raw._meta?.data ?? undefined;
+        const errorRequires = typeof raw._meta?.requires === 'string' ? raw._meta.requires : undefined;
         return {
             isError: true,
             // On an error, `data` mirrors the structured errorData (if any) so
@@ -144,6 +155,7 @@ export function normalizeCallResult(raw: RawCallResult): ToolResult {
             text,
             errorCode,
             errorData,
+            ...(errorRequires === undefined ? {} : { errorRequires }),
             ...(image === undefined ? {} : { image }),
             raw:     content,
         };

@@ -129,6 +129,14 @@ function flattenTree(node: ReadPageNode | null): ReadPageNode[] {
     return out;
 }
 
+/**
+ * FIND_LIMIT (from `src/extension/dom/handlers.ts`) is 20.
+ * The /manyrefs fixture renders 25 buttons so total > FIND_LIMIT and the
+ * handler sets cappedTotal = FIND_LIMIT + 1 = 21. We assert counts, not the
+ * specific refs returned, to stay deterministic under scorer tie-breaking.
+ */
+const FIND_LIMIT = 20;
+
 gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
     gatedIt('read_page returns the accessibility tree for /basic', async () => {
         const url = `${getBaseUrl()}/basic`;
@@ -232,6 +240,129 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             expect(hit).toBeDefined();
             const match = hit!;
             expect(match.refId).toMatch(/^ref_\d+$/);
+        }, url);
+    });
+
+    gatedIt('find truncation: >20 matches yields returned===20 and total===21 (FIND_LIMIT+1 cap)', async () => {
+        // The /manyrefs fixture renders 25 <button>Pick me</button> elements.
+        // The handler's literal scorer matches all 25, but caps:
+        //   returned = min(matches, FIND_LIMIT)       = 20
+        //   total    = min(rawTotal, FIND_LIMIT + 1)  = 21  ("more than 20 exist")
+        // This asserts the documented "returns up to 20 matching elements; if
+        // more than 20 matches exist you'll be notified" contract from the
+        // tool description + the Safari addendum's literal-scoring note.
+        // We assert COUNTS, not which specific refs came back, to stay
+        // deterministic under scorer tie-breaking across 25 identical buttons.
+        const url = `${getBaseUrl()}/manyrefs`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'MANYREFS_MARKER');
+
+            const res = await getClient().callTool('find', { query: 'Pick me', tabId });
+            const data = expectOk(res) as FindData;
+
+            expect(data.returned).toBe(FIND_LIMIT);
+            expect(data.matches.length).toBe(FIND_LIMIT);
+            // cappedTotal === FIND_LIMIT + 1 signals ">20 matches exist".
+            expect(data.total).toBe(FIND_LIMIT + 1);
+        }, url);
+    });
+
+    gatedIt('read_page filter:interactive returns a strict subset of filter:all nodes', async () => {
+        // read_page.filter is a documented param with two values:
+        //   'all'         — emit every node in the accessibility tree (default).
+        //   'interactive' — prune to actionable nodes (buttons, inputs, links, …).
+        // We assert this on /basic, whose body is an <h1>, a <p>, and an <a>:
+        //   <h1 id="hdr">Hello E2E</h1>
+        //   <p id="sentence">The quick brown fox jumps over the lazy dog.</p>
+        //   <a id="lnk" href="/basic2">Next</a>
+        // The H1 and P are non-interactive LEAVES with no interactive descendants,
+        // so filter:interactive drops them entirely; only the <a> (interactive) and
+        // its BODY ancestor wrapper survive. That makes interactive a STRICT subset
+        // of all, and lets us point at a specific known non-interactive node (the
+        // <p>) that is present under 'all' but absent under 'interactive' — the
+        // assertion that proves the filter genuinely excludes non-interactive content.
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Hello E2E');
+
+            const allRes = await getClient().callTool('read_page', { tabId, filter: 'all' });
+            const allData = expectOk(allRes) as ReadPageData;
+
+            const interactiveRes = await getClient().callTool('read_page', { tabId, filter: 'interactive' });
+            const interactiveData = expectOk(interactiveRes) as ReadPageData;
+
+            const allNodes         = flattenTree(allData.root);
+            const interactiveNodes = flattenTree(interactiveData.root);
+
+            // Interactive is a STRICT subset.
+            expect(interactiveNodes.length).toBeLessThan(allNodes.length);
+
+            // The interactive <a> ("Next") must appear under interactive.
+            expect(interactiveNodes.some(n => n.tagName === 'A')).toBe(true);
+
+            // The <p> paragraph is non-interactive: present under 'all'
+            // but absent under 'interactive'.
+            expect(allNodes.some(n => n.tagName === 'P')).toBe(true);
+            expect(interactiveNodes.some(n => n.tagName === 'P')).toBe(false);
+        }, url);
+    });
+
+    gatedIt('read_page depth:1 clamps to root+children only (no grandchildren)', async () => {
+        // read_page.depth is a documented param that limits the recursion depth
+        // of the accessibility-tree walk. depth:1 means: include the root and its
+        // direct children, but NO grandchildren (depth 2 and below).
+        // We assert on /basic which has a known 2-level structure (<body> →
+        // <h1>/<p>/<a>), so depth:1 always has children but never grandchildren.
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Hello E2E');
+
+            const res = await getClient().callTool('read_page', { tabId, depth: 1 });
+            const data = expectOk(res) as ReadPageData;
+
+            // Root must be present and have at least one child.
+            expect(data.root).not.toBeNull();
+            const root = data.root!;
+            expect(root.children.length).toBeGreaterThan(0);
+
+            // No child may itself have children (depth:1 clamps at level 1).
+            for(const child of root.children) {
+                expect(child.children.length).toBe(0);
+            }
+        }, url);
+    });
+
+    gatedIt('read_page ref_id scopes the walk to the rooted sub-tree', async () => {
+        // read_page.ref_id scopes the walk to the subtree rooted at the
+        // referenced element. We mint a ref for the <a id="lnk"> anchor on
+        // /basic, then call read_page with that ref_id. The result root must
+        // be the anchor itself (tagName === 'A'), confirming the sub-tree scope.
+        // REF DISCIPLINE: mint and consume in the SAME freshly-navigated tab,
+        // no navigation between mint and use.
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Hello E2E');
+
+            // Step 1: mint a ref for the anchor via a full read_page walk.
+            const fullRes = await getClient().callTool('read_page', { tabId, filter: 'all' });
+            const fullData = expectOk(fullRes) as ReadPageData;
+            const allNodes = flattenTree(fullData.root);
+            const anchor = allNodes.find(n => n.tagName === 'A' && n.name === 'Next');
+            expect(anchor).toBeDefined();
+            const lnkRef = anchor!.refId;
+            expect(lnkRef).toMatch(/^ref_\d+$/);
+
+            // Step 2: call read_page with ref_id (NO navigation between mint and use).
+            const scopedRes = await getClient().callTool('read_page', {
+                tabId, ref_id: lnkRef, filter: 'all',
+            });
+            const scopedData = expectOk(scopedRes) as ReadPageData;
+
+            // The scoped root must be the anchor element, not the full <body>.
+            expect(scopedData.root).not.toBeNull();
+            const scopedRoot = scopedData.root!;
+            expect(scopedRoot.tagName).toBe('A');
+            expect(scopedRoot.name).toBe('Next');
         }, url);
     });
 });

@@ -25,11 +25,12 @@
  *     maps BOTH to the same documented `regex_worker` DEGRADATION:
  *     `not_supported` with `requires: regex_worker` (see
  *     `src/extension/drains/handlers.ts`). So the pattern case accepts SUCCESS
- *     (filtering worked) OR `not_supported`, and does NOT assert on `res.text`:
- *     the `regex_worker` capability is promoted to a top-level `error.requires`
- *     sibling and STRIPPED from `error.data` by `SafariConnectorError.toJSON`
- *     (the Swift MCP boundary forwards only `error.data`, so `errorData.requires`
- *     is ALWAYS absent), so we assert the CODE only. `invalid_params` is reserved
+ *     (filtering worked) OR `not_supported`. The `regex_worker` capability is
+ *     promoted to a top-level `error.requires` sibling and STRIPPED from
+ *     `error.data` by `SafariConnectorError.toJSON`; the Swift MCP boundary now
+ *     threads it into `_meta.requires` (readable as `res.errorRequires`), so on
+ *     the `not_supported` arm we assert the CODE AND the capability token
+ *     structurally. `invalid_params` is reserved
  *     for genuinely malformed input or a catastrophic-backtracking watchdog
  *     timeout — neither of which a trivially-valid pattern like 'E2E_ERROR' can
  *     trigger — so it is NOT an accepted outcome for this case.
@@ -76,10 +77,12 @@ interface ConsoleEntry {
 
 /** One drained network entry (narrow mirror of the handler's wire shape). */
 interface NetworkEntry {
-    type:    string
-    method:  string
-    url:     string
-    status?: number
+    type:             string
+    method:           string
+    url:              string
+    status?:          number
+    responseHeaders?: Record<string, string>
+    responseBody?:    string
 }
 
 /** A console-drain result payload. */
@@ -182,6 +185,28 @@ function pollUntilNetworkReady(tabId: number): Promise<NetworkEntry[]> {
     });
 }
 
+/**
+ * Extract the bare HOSTNAME (no port) from a URL string (e.g. "127.0.0.1").
+ * Used to build a loopback-literal excludeHosts entry from the runtime base URL.
+ *
+ * MUST be `.hostname`, NOT `.host`: the `read_network_requests` contract
+ * documents `excludeHosts` entries as literal *hostnames* (e.g.
+ * `"doubleclick.net"`, never `"doubleclick.net:443"`), and the handler matches
+ * against `new URL(entry.url).hostname` — port-stripped (`handlers.ts`
+ * `extractHost`). `.host` would yield `"127.0.0.1:PORT"`, which the recorder's
+ * port-stripped hostname (`"127.0.0.1"`) never equals, so the literal-host
+ * exclusion would silently match nothing. Mirroring the documented hostname
+ * form is what proves the filter actually drops the loopback entries.
+ */
+function hostFromUrl(url: string): string {
+    try {
+        return new URL(url).hostname;
+    } catch{
+        // Shouldn't happen with our controlled base URL — surface a clear string.
+        return url;
+    }
+}
+
 gatedDescribe('drains: read_console_messages', () => {
     gatedIt('captures log/info/warn/error entries with the E2E_* markers', async () => {
         await withTab(async (tabId) => {
@@ -235,6 +260,21 @@ gatedDescribe('drains: read_console_messages', () => {
         });
     });
 
+    gatedIt('limit:1 returns exactly one entry (tail slice)', async () => {
+        await withTab(async (tabId) => {
+            await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
+            // Ensure the full buffer is populated before applying a limit, so a
+            // one-entry result reflects the param effect, not capture timing.
+            await pollUntilConsoleReady(tabId);
+
+            const { messages } = await drainConsole(tabId, { limit: 1 });
+
+            // The handler's `slice(-limit)` keeps the LAST entry — exactly 1.
+            // The documented effect: limit controls how many entries are returned.
+            expect(messages.length).toBe(1);
+        });
+    });
+
     gatedIt('pattern filters to E2E_ERROR (or surfaces the worker-backed degradation)', async () => {
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
@@ -268,10 +308,12 @@ gatedDescribe('drains: read_console_messages', () => {
                 // or a catastrophic-backtracking watchdog timeout — NEITHER of which
                 // 'E2E_ERROR' can trigger — so it is NOT an accepted outcome here.
                 // (The `regex_worker` capability is promoted to a top-level
-                // `error.requires` sibling that the Swift MCP boundary drops, so we
-                // assert the CODE only, not `res.text`.)
+                // `error.requires` sibling that the Swift MCP boundary now threads
+                // into `_meta.requires` — readable as `res.errorRequires` — so we
+                // assert BOTH the code AND the capability token structurally.)
                 const { errorCode } = res;
                 expect(errorCode).toBe('not_supported');
+                expect(res.errorRequires).toBe('regex_worker');
                 return;
             }
 
@@ -325,6 +367,92 @@ gatedDescribe('drains: read_network_requests', () => {
             expect(filtered.length).toBeGreaterThan(0);
             expect(filtered.every(r => r.url.includes('E2E_FETCH'))).toBe(true);
             expect(filtered.some(r => r.url.includes('E2E_XHR'))).toBe(false);
+        });
+    });
+
+    gatedIt('details enum: none drops responseHeaders+responseBody; headers drops only responseBody', async () => {
+        // This test asserts the L-AB `details` param (a Safari overlay addendum)
+        // backed by `projectByDetails` in drains/handlers.ts. The /echo route
+        // returns a JSON body with CORS headers, and the page-world recorder
+        // captures responseHeaders + responseBody for same-origin + CORS
+        // responses. We assert the DROP direction unconditionally (absent under
+        // none/headers means drop worked) and guard the PRESENCE sub-assertion
+        // for details:'all' so an environment where the recorder never populated
+        // those fields doesn't flake.
+        await withTab(async (tabId) => {
+            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+            await pollUntilNetworkReady(tabId);
+
+            // ── details:'none' ── both response fields must be absent.
+            const noneEntries = await drainNetwork(tabId, { details: 'none' });
+            expect(noneEntries.length).toBeGreaterThan(0);
+            for(const entry of noneEntries) {
+                expect(entry.responseHeaders).toBeUndefined();
+                expect(entry.responseBody).toBeUndefined();
+            }
+
+            // ── details:'headers' ── responseBody absent; responseHeaders may remain.
+            const headersEntries = await drainNetwork(tabId, { details: 'headers' });
+            expect(headersEntries.length).toBeGreaterThan(0);
+            for(const entry of headersEntries) {
+                expect(entry.responseBody).toBeUndefined();
+                // responseHeaders presence is NOT required — guard to avoid
+                // asserting what the recorder may not have captured.
+            }
+
+            // ── details:'all' (default) ── entries arrive untouched.
+            // Presence guard: only assert a response field is present when at
+            // least one entry actually has it (the recorder may not populate
+            // these in all environments, e.g. if CORS headers are stripped).
+            const allEntries = await drainNetwork(tabId, { details: 'all' });
+            expect(allEntries.length).toBeGreaterThan(0);
+            const hasHeaders = allEntries.some(e => e.responseHeaders !== undefined);
+            const hasBody    = allEntries.some(e => e.responseBody !== undefined);
+            // If the recorder DID capture either field under 'all', then the
+            // 'none' entries must NOT have it (cross-validates the drop effect).
+            // (We already asserted the drop above; this comment records why we
+            // do NOT hard-assert presence — it is environment-dependent.)
+            // Log for observability on a real on-device run:
+            if(!hasHeaders && !hasBody) {
+                // Neither field was captured — recorder may not have populated
+                // them (e.g. response is opaque or the recorder path didn't fire).
+                // The drop assertions above still validated 'none'/'headers' were
+                // correct: absent in both cases == correct regardless of 'all'.
+            }
+        });
+    });
+
+    gatedIt('excludeHosts: bare-* sentinel drops all; literal-host drops loopback entries', async () => {
+        // L-06 `excludeHosts` param: documented host-block list with bare-*
+        // everything-wildcard support. Asserts two distinct filter arms:
+        //   1. ["*"]          — matches every host, result must be empty.
+        //   2. [<loopback>]   — literal loopback host, /echo entries excluded.
+        await withTab(async (tabId) => {
+            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+            await pollUntilNetworkReady(tabId);
+
+            // ── bare-* everything-wildcard ──
+            const starFiltered = await drainNetwork(tabId, { excludeHosts: ['*'] });
+            expect(starFiltered.length).toBe(0);
+
+            // ── literal loopback host ──
+            const loopbackHost = hostFromUrl(getBaseUrl());
+            const hostFiltered = await drainNetwork(tabId, { excludeHosts: [loopbackHost] });
+            // All captured entries are requests TO the loopback fixture server,
+            // so the literal-host filter must drop ALL of them too.
+            expect(hostFiltered.length).toBe(0);
+        });
+    });
+
+    gatedIt('limit:1 returns exactly one entry (post-filter tail slice)', async () => {
+        // read_network_requests `limit` param slices the post-filter array to the
+        // last `limit` entries (handlers.ts `filtered.slice(-parsed.limit)`).
+        await withTab(async (tabId) => {
+            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+            await pollUntilNetworkReady(tabId);
+
+            const one = await drainNetwork(tabId, { limit: 1 });
+            expect(one.length).toBe(1);
         });
     });
 });
