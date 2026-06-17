@@ -581,7 +581,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected unsupportedKey for cmd+é")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, _, _) = err else {
+            guard case .toolError(.invalidParams, _, _, _) = err else {
                 XCTFail("expected invalid_params (unsupportedKey), got \(err)")
                 return
             }
@@ -605,7 +605,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected unsupportedKey for multi-char unknown")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, _, _) = err else {
+            guard case .toolError(.invalidParams, _, _, _) = err else {
                 XCTFail("expected invalid_params, got \(err)")
                 return
             }
@@ -671,7 +671,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected tab_mismatch on pre-verify failure")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case let .toolError(code, _, data) = err else {
+            guard case let .toolError(code, _, _, data) = err else {
                 XCTFail("expected DispatchError.toolError, got \(err)")
                 return
             }
@@ -737,7 +737,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected tab_mismatch on post-verify failure")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case let .toolError(code, _, data) = err else {
+            guard case let .toolError(code, _, _, data) = err else {
                 XCTFail("expected DispatchError.toolError, got \(err)")
                 return
             }
@@ -858,7 +858,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected browserUnavailable when Safari is not running")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.browserUnavailable, _, _) = err else {
+            guard case .toolError(.browserUnavailable, _, _, _) = err else {
                 XCTFail("expected browserUnavailable, got \(err)")
                 return
             }
@@ -882,7 +882,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected permissionDenied when Accessibility is not granted")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.permissionDenied, _, _) = err else {
+            guard case .toolError(.permissionDenied, _, _, _) = err else {
                 XCTFail("expected permissionDenied, got \(err)")
                 return
             }
@@ -991,7 +991,7 @@ final class ToolDispatcherTests: XCTestCase {
         // Simulate JS raising invalid_params when neither ref nor coordinate is present.
         dispatcher.dispatchViaSafariOverride = { _, _ in
             throw ToolDispatcher.DispatchError.toolError(
-                .invalidParams, "left_click requires either ref or coordinate", nil
+                .invalidParams, "left_click requires either ref or coordinate", nil, nil
             )
         }
         do {
@@ -1001,7 +1001,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected JS to fail with invalidParams when neither ref nor coordinate supplied")
         } catch let err as ToolDispatcher.DispatchError {
-            if case .toolError(.invalidParams, _, _) = err {
+            if case .toolError(.invalidParams, _, _, _) = err {
                 // Expected.
             } else {
                 XCTFail("expected invalidParams, got \(err)")
@@ -1020,7 +1020,7 @@ final class ToolDispatcherTests: XCTestCase {
         let dispatcher = try makeDispatcher(input: bridge)
         dispatcher.dispatchViaSafariOverride = { _, _ in
             throw ToolDispatcher.DispatchError.toolError(
-                .invalidParams, "left_click_drag with ref is not supported in v1", nil
+                .invalidParams, "left_click_drag with ref is not supported in v1", nil, nil
             )
         }
         do {
@@ -1031,7 +1031,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected JS to fail on ref-only drag")
         } catch let err as ToolDispatcher.DispatchError {
-            if case .toolError(.invalidParams, _, _) = err {
+            if case .toolError(.invalidParams, _, _, _) = err {
                 // Expected.
             } else {
                 XCTFail("expected invalidParams, got \(err)")
@@ -2050,7 +2050,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected tab_mismatch when resolve hop throws")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case let .toolError(code, _, _) = err, code == .tabMismatch else {
+            guard case let .toolError(code, _, _, _) = err, code == .tabMismatch else {
                 XCTFail("expected .tabMismatch DispatchError, got \(err)")
                 return
             }
@@ -2117,7 +2117,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected invalidParams for over-length type input")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, let msg, _) = err else {
+            guard case .toolError(.invalidParams, let msg, _, _) = err else {
                 XCTFail("expected invalidParams, got \(err)")
                 return
             }
@@ -2166,7 +2166,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected invalidParams for fractional repeat")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, _, _) = err else {
+            guard case .toolError(.invalidParams, _, _, _) = err else {
                 XCTFail("expected invalidParams, got \(err)")
                 return
             }
@@ -2186,7 +2186,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected invalidParams for repeat=0")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, _, _) = err else {
+            guard case .toolError(.invalidParams, _, _, _) = err else {
                 XCTFail("expected invalidParams, got \(err)")
                 return
             }
@@ -2205,7 +2205,7 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected invalidParams for repeat=101")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, _, _) = err else {
+            guard case .toolError(.invalidParams, _, _, _) = err else {
                 XCTFail("expected invalidParams, got \(err)")
                 return
             }
@@ -2351,6 +2351,54 @@ final class ToolDispatcherTests: XCTestCase {
                        "reorder was attempted")
         XCTAssertEqual(window.resizeCalls.count, 1,
                        "AE reorder failure must not block the resize (best-effort targeting)")
+    }
+
+    /// CONTRACT: resize_window with a tabId that names NO live tab is a hard
+    /// `tab_not_found` — it must NOT silently fall back to the front window.
+    ///
+    /// The JS resolve hop (`tryLookupTabURL` in `computer.ts`) THROWS
+    /// `TabNotFoundError` for a genuinely-unknown tabId, which surfaces here
+    /// (through `dispatchViaSafari`) as `DispatchError.toolError(.tabNotFound,
+    /// …)`. `targetWindowForResize` re-throws THAT, while every other targeting
+    /// failure (about:blank no-URL, AE reorder failure) stays best-effort.
+    /// Without the re-throw the resize would silently resize the wrong window,
+    /// violating the published `resize_window` contract.
+    func testResizeWindow_unknownTabId_surfacesTabNotFound() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        // Simulate the JS resolve hop's TabNotFoundError on the targeting hop
+        // (the `_resolveOnly` + `_skipActivate` request).
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                throw ToolDispatcher.DispatchError.toolError(
+                    .tabNotFound,
+                    "computer: tab 999999 not found",
+                    nil,
+                    .object(["tabId": .int(999_999)])
+                )
+            }
+            return .object(["ok": .bool(true)])
+        }
+        do {
+            _ = try await dispatcher.call(name: "resize_window", params: params([
+                "width":  .int(1024),
+                "height": .int(768),
+                "tabId":  .int(999_999)
+            ]))
+            XCTFail("expected resize_window with an unknown tabId to throw tab_not_found")
+        } catch let err as ToolDispatcher.DispatchError {
+            guard case let .toolError(code, _, _, _) = err, code == .tabNotFound else {
+                XCTFail("expected .tabNotFound DispatchError, got \(err)")
+                return
+            }
+        }
+        // The front window must NOT have been resized — the contract is a hard
+        // failure, not a swallow-and-resize.
+        XCTAssertTrue(window.resizeCalls.isEmpty,
+                      "unknown tabId must NOT fall back to resizing the front window")
+        XCTAssertTrue(window.setFrontCalls.isEmpty,
+                      "unknown tabId must not reorder any window")
     }
 
     // MARK: - Cold-launch pre-check condition (regression guard for isBgPageReady gating)

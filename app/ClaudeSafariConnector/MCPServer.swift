@@ -399,6 +399,19 @@ final class MCPServer {
             // can display them. The wire-level error code goes into `data`
             // alongside the optional error data payload.
             let code = err.code.rawValue
+            // `_meta` carries the machine-readable error metadata. `requires`
+            // (the capability token — e.g. native_bridge, accessibility_grant)
+            // is a TOP-LEVEL sibling of `code`/`data`, not nested inside
+            // `data`, matching the canonical `{code, message, requires?, data?}`
+            // wire envelope and the TS `SafariConnectorError.toJSON()` lift.
+            // Omitted when nil so error responses stay compact.
+            var meta: [String: JSONValue] = [
+                "code": .string(code),
+                "data": err.data ?? .null
+            ]
+            if let requires = err.requires {
+                meta["requires"] = .string(requires)
+            }
             let mcpResult: JSONValue = .object([
                 "content": .array([
                     .object([
@@ -407,10 +420,7 @@ final class MCPServer {
                     ])
                 ]),
                 "isError": .bool(true),
-                "_meta": .object([
-                    "code": .string(code),
-                    "data": err.data ?? .null
-                ])
+                "_meta": .object(meta)
             ])
             sendResult(id: req.id, result: mcpResult)
         } catch {

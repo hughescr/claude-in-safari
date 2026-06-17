@@ -196,7 +196,14 @@ final class ToolDispatcher: @unchecked Sendable {
         case unknownTool(String)
         case browserUnavailable(String)
         case mailboxTimeout(String)
-        case toolError(MailboxErrorCode, String, JSONValue?)
+        /// A tool-level error: `(code, message, requires?, data?)`. The
+        /// `requires` slot carries the machine-readable capability token
+        /// (see `docs/PROTOCOL.md` "Error data: the requires field"); it is
+        /// promoted to a top-level `_meta.requires` sibling at the MCP
+        /// boundary rather than nested inside `data`, matching the canonical
+        /// `{code, message, requires?, data?}` wire envelope and the TS-side
+        /// `SafariConnectorError.toJSON()` strip-from-`data` behaviour.
+        case toolError(MailboxErrorCode, String, String?, JSONValue?)
         case internalError(String)
 
         var code: MailboxErrorCode {
@@ -204,7 +211,7 @@ final class ToolDispatcher: @unchecked Sendable {
             case .unknownTool:        return .unknownTool
             case .browserUnavailable: return .browserUnavailable
             case .mailboxTimeout:     return .mailboxTimeout
-            case .toolError(let c, _, _): return c
+            case .toolError(let c, _, _, _): return c
             case .internalError:      return .internalError
             }
         }
@@ -213,13 +220,18 @@ final class ToolDispatcher: @unchecked Sendable {
             switch self {
             case .unknownTool(let m), .browserUnavailable(let m), .mailboxTimeout(let m), .internalError(let m):
                 return m
-            case .toolError(_, let m, _):
+            case .toolError(_, let m, _, _):
                 return m
             }
         }
 
+        var requires: String? {
+            if case .toolError(_, _, let r, _) = self { return r }
+            return nil
+        }
+
         var data: JSONValue? {
-            if case .toolError(_, _, let d) = self { return d }
+            if case .toolError(_, _, _, let d) = self { return d }
             return nil
         }
     }
@@ -822,7 +834,7 @@ final class ToolDispatcher: @unchecked Sendable {
         if resp.ok, let result = resp.result {
             return result
         } else if let err = resp.error {
-            throw DispatchError.toolError(err.code, err.message, err.data)
+            throw DispatchError.toolError(err.code, err.message, err.requires, err.data)
         } else {
             throw DispatchError.internalError("Malformed tool response")
         }
@@ -1645,6 +1657,7 @@ final class ToolDispatcher: @unchecked Sendable {
                 throw DispatchError.toolError(
                     .tabMismatch,
                     "computer.\(action): pre-delivery verify hop failed; refusing to type into an unknown tab",
+                    nil,
                     .object([
                         "code":           .string(MailboxErrorCode.tabMismatch.rawValue),
                         "message":        .string("pre-delivery verify hop failed"),
@@ -1678,6 +1691,7 @@ final class ToolDispatcher: @unchecked Sendable {
                 throw DispatchError.toolError(
                     .tabMismatch,
                     "computer.\(action): cannot verify active tab; refusing to type",
+                    nil,
                     .object([
                         "code":           .string(MailboxErrorCode.tabMismatch.rawValue),
                         "message":        .string("cannot verify active tab"),
@@ -1724,6 +1738,7 @@ final class ToolDispatcher: @unchecked Sendable {
         throw DispatchError.toolError(
             .tabMismatch,
             "computer.\(action): requested tab \(requestedTabId.map(String.init) ?? "?") is not the active tab in its window \(phaseDesc) delivery",
+            nil,
             .object(extras)
         )
     }
@@ -1993,7 +2008,7 @@ final class ToolDispatcher: @unchecked Sendable {
         // resize would otherwise hit the wrong window for a background tab).
         // Best-effort: a resolve/reorder failure must not block the resize.
         if let tabId = obj["tabId"], !isJSONNull(tabId) {
-            await targetWindowForResize(tabId: tabId)
+            try await targetWindowForResize(tabId: tabId)
         }
 
         try bridge.resizeSafariWindow(width: width, height: height)
@@ -2012,10 +2027,20 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Resolve the URL of the window owning `tabId` and reorder Safari's
     /// window stack so that window is front, ahead of a `resize_window`.
-    /// Entirely best-effort: any failure (resolve hop error, no URL, AE
-    /// reorder failure) is logged and swallowed so the resize still proceeds
-    /// against the front window — resize must never hard-fail on targeting.
-    private func targetWindowForResize(tabId: JSONValue) async {
+    ///
+    /// Targeting is best-effort with ONE exception: a genuine "no tab with
+    /// this id" miss re-throws as `tab_not_found`. The JS resolve hop
+    /// (`tryLookupTabURL` in `computer.ts`) distinguishes the two cases — it
+    /// THROWS `TabNotFoundError` (surfaced here as
+    /// `DispatchError.toolError(.tabNotFound, …)`) only for a genuinely
+    /// unknown tabId, but RETURNS undefined for a real tab that simply has no
+    /// readable URL yet (e.g. about:blank during load). The unknown-tabId case
+    /// must honour the published `resize_window` contract by failing with
+    /// `tab_not_found` rather than silently resizing the wrong (front) window;
+    /// every OTHER targeting failure (about:blank no-URL via the
+    /// `guard let matchingTabURL` below, AE reorder failure) stays best-effort
+    /// so the resize still proceeds against the front window.
+    private func targetWindowForResize(tabId: JSONValue) async throws {
         let resolved: ResolveOnlyResult
         do {
             // `hover` is a benign computer action accepted by the JS resolve
@@ -2025,6 +2050,15 @@ final class ToolDispatcher: @unchecked Sendable {
             // JS resize path never activated the target tab, so neither
             // should this targeting hop.
             resolved = try await resolveOnly(action: "hover", tabId: tabId, ref: nil, viewport: nil, skipActivate: true)
+        } catch let dispatchErr as DispatchError where dispatchErr.code == .tabNotFound {
+            // Genuine unknown tabId: honour the contract, do NOT fall back to
+            // the front window. `resize_window` with a tabId that names no
+            // live tab is a hard `tab_not_found`, mirroring `navigate` /
+            // `tabs_close`.
+            logger.warning(
+                "resize_window: tabId not found; surfacing tab_not_found instead of resizing front window"
+            )
+            throw dispatchErr
         } catch {
             logger.warning(
                 "resize_window: tab-URL resolve failed; resizing front window instead: \(String(describing: error), privacy: .public)"
@@ -2297,16 +2331,20 @@ final class ToolDispatcher: @unchecked Sendable {
         default:                     code = .internalError
         }
         var data: [String: JSONValue] = [:]
+        // The machine-readable `requires` taxonomy entry (see docs/PROTOCOL.md
+        // "Error data: the requires field") is lifted to the DispatchError's
+        // dedicated `requires` slot — NOT nested inside `data` — so it
+        // converges on the same top-level `_meta.requires` channel as the
+        // JS-served path (the TS `SafariConnectorError.toJSON()` strips
+        // `requires` out of `data`). The human-readable `hint` stays in `data`
+        // so existing UI that surfaces it verbatim doesn't regress.
+        var requires: String?
         switch error {
         case .accessibilityDenied:
-            // `requires` is a machine-readable taxonomy entry — see
-            // docs/PROTOCOL.md "Error data: the requires field". The
-            // human-readable `hint` stays so existing UI that surfaces it
-            // verbatim doesn't regress.
-            data["requires"] = .string("accessibility_grant")
+            requires = "accessibility_grant"
             data["hint"] = .string("Open System Settings > Privacy & Security > Accessibility and grant access to MCP Connector.")
         case .appleEventsDenied(let bundleId, let overrideHint):
-            data["requires"] = .string("apple_events_grant")
+            requires = "apple_events_grant"
             // `overrideHint` (set on the 1002 path inside
             // `AppleScriptBridge.executeAppleScript`) wins over the default
             // System-Settings nudge so callers see Safari-specific remediation
@@ -2322,6 +2360,6 @@ final class ToolDispatcher: @unchecked Sendable {
             break
         }
         let payload: JSONValue? = data.isEmpty ? nil : .object(data)
-        return .toolError(code, error.description, payload)
+        return .toolError(code, error.description, requires, payload)
     }
 }

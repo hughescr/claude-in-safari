@@ -640,9 +640,12 @@ final class WireProtocolClarityTests: XCTestCase {
     }
 
     /// Accessibility denial via the `computer` tool (`type`) must
-    /// surface as `permission_denied` with `data.requires = accessibility_grant`
-    /// and a non-empty `hint`. Without `requires`, callers can't tell an
-    /// OS-permission denial from any other `permission_denied`.
+    /// surface as `permission_denied` with the `requires = accessibility_grant`
+    /// capability token carried in the DispatchError's dedicated `requires`
+    /// slot (promoted to a top-level `_meta.requires` at the MCP boundary, NOT
+    /// nested inside `data`) and a non-empty `data.hint`. Without `requires`,
+    /// callers can't tell an OS-permission denial from any other
+    /// `permission_denied`.
     ///
     /// Note: mouse actions (left_click etc.) no longer go through the native
     /// bridge — they're synthetic DOM events injected by JS. Only keyboard
@@ -659,20 +662,20 @@ final class WireProtocolClarityTests: XCTestCase {
             ]))
             XCTFail("expected accessibility denial to throw")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.permissionDenied, _, let data) = err else {
+            guard case .toolError(.permissionDenied, _, let requires, let data) = err else {
                 XCTFail("expected permission_denied, got \(err)")
                 return
             }
+            // The disambiguator: callers route off the top-level requires slot
+            // (→ _meta.requires), NOT a nested data field.
+            XCTAssertEqual(requires, "accessibility_grant")
             guard case let .object(payload)? = data else {
                 XCTFail("expected non-nil object data, got \(String(describing: data))")
                 return
             }
-            // The disambiguator: callers route off this without parsing hints.
-            guard case let .string(requires)? = payload["requires"] else {
-                XCTFail("data.requires missing or not a string: \(payload)")
-                return
-            }
-            XCTAssertEqual(requires, "accessibility_grant")
+            // `requires` must NOT linger in `data` — single source of truth.
+            XCTAssertNil(payload["requires"],
+                         "requires must be lifted out of data, got payload \(payload)")
             // Hint is preserved so existing UI surfacing it still works.
             guard case let .string(hint)? = payload["hint"] else {
                 XCTFail("data.hint missing or not a string: \(payload)")
@@ -685,8 +688,9 @@ final class WireProtocolClarityTests: XCTestCase {
     }
 
     /// Apple Events denial via `resize_window` must surface as
-    /// `permission_denied` with `data.requires = apple_events_grant`,
-    /// `data.bundleId = com.apple.Safari`, and a non-empty hint.
+    /// `permission_denied` with `requires = apple_events_grant` (top-level
+    /// requires slot → `_meta.requires`), `data.bundleId = com.apple.Safari`,
+    /// and a non-empty hint.
     func testAppleEventsDenialEmitsRequiresField() async throws {
         let bundleId = "com.apple.Safari"
         let dispatcher = try makeDispatcher(
@@ -702,19 +706,17 @@ final class WireProtocolClarityTests: XCTestCase {
             ]))
             XCTFail("expected apple events denial to throw")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.permissionDenied, _, let data) = err else {
+            guard case .toolError(.permissionDenied, _, let requires, let data) = err else {
                 XCTFail("expected permission_denied, got \(err)")
                 return
             }
+            XCTAssertEqual(requires, "apple_events_grant")
             guard case let .object(payload)? = data else {
                 XCTFail("expected non-nil object data, got \(String(describing: data))")
                 return
             }
-            guard case let .string(requires)? = payload["requires"] else {
-                XCTFail("data.requires missing or not a string: \(payload)")
-                return
-            }
-            XCTAssertEqual(requires, "apple_events_grant")
+            XCTAssertNil(payload["requires"],
+                         "requires must be lifted out of data, got payload \(payload)")
             // Apple Events denials uniquely carry the target bundle id so
             // the UI can build a "let X control Safari" prompt.
             guard case let .string(seen)? = payload["bundleId"] else {
@@ -753,20 +755,18 @@ final class WireProtocolClarityTests: XCTestCase {
             ]))
             XCTFail("expected apple events denial to throw")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.permissionDenied, _, let data) = err else {
+            guard case .toolError(.permissionDenied, _, let requires, let data) = err else {
                 XCTFail("expected permission_denied, got \(err)")
                 return
             }
+            // Wire code stays unchanged — only the hint differs.
+            XCTAssertEqual(requires, "apple_events_grant")
             guard case let .object(payload)? = data else {
                 XCTFail("expected non-nil object data, got \(String(describing: data))")
                 return
             }
-            // Wire code stays unchanged — only the hint differs.
-            guard case let .string(requires)? = payload["requires"] else {
-                XCTFail("data.requires missing: \(payload)")
-                return
-            }
-            XCTAssertEqual(requires, "apple_events_grant")
+            XCTAssertNil(payload["requires"],
+                         "requires must be lifted out of data, got payload \(payload)")
             // The custom hint takes priority over the default
             // System-Settings nudge so callers see Safari-specific
             // remediation when the failure was 1002.
@@ -801,16 +801,53 @@ final class WireProtocolClarityTests: XCTestCase {
             ]))
             XCTFail("expected invalid input to throw")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.invalidParams, _, let data) = err else {
+            guard case .toolError(.invalidParams, _, let requires, let data) = err else {
                 XCTFail("expected invalid_params, got \(err)")
                 return
             }
-            // `data` may be nil (no extra payload) or, if present, must
-            // not carry the `requires` key.
+            // The top-level requires slot must be nil for a non-permission error.
+            XCTAssertNil(requires,
+                         "non-permission errors must not emit requires; got \(String(describing: requires))")
+            // `data`, if present, must not carry a stray `requires` key either.
             if case let .object(payload)? = data {
                 XCTAssertNil(payload["requires"],
                              "non-permission errors must not emit requires; got payload \(payload)")
             }
         }
+    }
+
+    /// The `DispatchError.toolError` carrier exposes its `requires` slot via
+    /// the `requires` accessor, distinct from `code`/`message`/`data`. This is
+    /// the channel that `dispatchViaSafari` populates from the decoded
+    /// `ToolResponseError.requires` (line 825) and that `MCPServer` reads to
+    /// emit `_meta.requires` for the JS-served path (stubs / computer type+key
+    /// / gif export). Without a dedicated slot the token would be structurally
+    /// undeliverable.
+    func testDispatchErrorRequiresAccessorIsThreaded() {
+        let withRequires = ToolDispatcher.DispatchError.toolError(
+            .notSupported,
+            "file_upload requires the native bridge",
+            "native_bridge",
+            .object(["tool": .string("file_upload")])
+        )
+        XCTAssertEqual(withRequires.requires, "native_bridge")
+        XCTAssertEqual(withRequires.code, .notSupported)
+        // The token is NOT duplicated into `data` — single source of truth.
+        if case let .object(payload)? = withRequires.data {
+            XCTAssertNil(payload["requires"],
+                         "requires must live in the slot, not in data; got \(payload)")
+            XCTAssertEqual(payload["tool"], .string("file_upload"),
+                           "non-requires data fields must survive")
+        } else {
+            XCTFail("expected object data payload")
+        }
+
+        // Non-toolError cases have no requires.
+        XCTAssertNil(ToolDispatcher.DispatchError.internalError("boom").requires)
+        // A toolError without a requires token reports nil.
+        let withoutRequires = ToolDispatcher.DispatchError.toolError(
+            .invalidParams, "bad params", nil, nil
+        )
+        XCTAssertNil(withoutRequires.requires)
     }
 }
