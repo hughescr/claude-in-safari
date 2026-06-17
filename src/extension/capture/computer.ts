@@ -1217,28 +1217,37 @@ async function doResolveOnly(
  */
 async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promise<string | undefined> {
     interface TabsGetLike {
-        get?: (tabId: number) => Promise<{ url?: string }>
+        get?: (tabId: number) => Promise<{ url?: string } | null | undefined>
     }
     // boundary cast: ComputerHandlerDeps.browser is a minimal structural type; tabs.get exists at runtime but is not declared to avoid over-constraining the interface
     const tabs = (deps.browser as unknown as { tabs?: TabsGetLike }).tabs;
     if(tabs === undefined || typeof tabs.get !== 'function') {
         return undefined;
     }
+    let tab: { url?: string } | null | undefined;
     try {
-        const tab = await tabs.get(tabId);
-        if(typeof tab.url === 'string' && tab.url.length > 0) {
-            return tab.url;
-        }
-        return undefined;
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer: tab ${tabId.toString()} not found`,
-                { tabId }
-            );
-        }
-        return undefined;
+        tab = await tabs.get(tabId);
+    } catch{
+        // Any rejection (Chrome "no tab with id", Safari "Extension does not
+        // have access to this frame", etc.) means the tab is gone.
+        throw new TabNotFoundError(
+            `computer: tab ${tabId.toString()} not found`,
+            { tabId }
+        );
     }
+    if(tab === undefined || tab === null) {
+        // Some polyfills resolve to undefined/null for an absent tab.
+        throw new TabNotFoundError(
+            `computer: tab ${tabId.toString()} not found`,
+            { tabId }
+        );
+    }
+    // Tab exists — best-effort URL lookup; about:blank / mid-load tabs
+    // have no readable URL yet, return undefined rather than throwing.
+    if(typeof tab.url === 'string' && tab.url.length > 0) {
+        return tab.url;
+    }
+    return undefined;
 }
 
 /**
@@ -1270,7 +1279,7 @@ interface TabRecord {
     windowId?: number
 }
 interface LookupTabsAPI {
-    get?:   (tabId: number) => Promise<TabRecord>
+    get?:   (tabId: number) => Promise<TabRecord | null | undefined>
     query?: (info: { active?: boolean, windowId?: number }) => Promise<TabRecord[]>
 }
 
@@ -1311,20 +1320,26 @@ async function lookupActiveTabInRequestedWindow(
         return {};
     }
     let windowId: number | undefined;
+    let tab: TabRecord | null | undefined;
     try {
-        const tab = await tabs.get(tabId);
-        if(typeof tab.windowId === 'number') {
-            windowId = tab.windowId;
-        }
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer: tab ${tabId.toString()} not found`,
-                { tabId }
-            );
-        }
-        // Other failures → inconclusive.
-        return {};
+        tab = await tabs.get(tabId);
+    } catch{
+        // Any rejection (Chrome "no tab with id", Safari "Extension does not
+        // have access to this frame", etc.) means the tab is gone.
+        throw new TabNotFoundError(
+            `computer: tab ${tabId.toString()} not found`,
+            { tabId }
+        );
+    }
+    if(tab === undefined || tab === null) {
+        // Some polyfills resolve to undefined/null for an absent tab.
+        throw new TabNotFoundError(
+            `computer: tab ${tabId.toString()} not found`,
+            { tabId }
+        );
+    }
+    if(typeof tab.windowId === 'number') {
+        windowId = tab.windowId;
     }
     if(windowId === undefined) {
         return {};

@@ -869,6 +869,76 @@ describe('computer', () => {
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
+    describe('resolveOnly + skipActivate: Safari-style tab-not-found detection', () => {
+        // The old message-match (/no tab with id/i) was a Chrome-ism. On real
+        // Safari, tabs.get(unknownId) rejects with a DIFFERENT message (e.g.
+        // "Extension does not have access to this frame") or resolves to
+        // undefined. These tests reproduce both failure forms and assert the
+        // contract: unknown tabId must surface as TabNotFoundError (→ wire
+        // `tab_not_found`), not a silent best-effort resize.
+
+        it('rejects with TabNotFoundError when tabs.get rejects with a Safari-style message', async () => {
+            // Case (a): tabs.get rejects but the error message does NOT match
+            // the old Chrome-ism /no tab with id/i.  Before the fix this was
+            // swallowed and Swift silently resized the front window.
+            const safariStyleError = new Error('Extension does not have access to this frame');
+            const browser = makeBrowser({
+                tabs: [],  // no tabs; we override tabs.get below
+            });
+            // Override tabs.get to reject with the Safari message.
+            (browser.tabs as Record<string, unknown>).get = (_tabId: number) =>
+                Promise.reject(safariStyleError);
+
+            const handler = buildComputerHandler({ browser, refMap });
+            await expect(handler({
+                action:        'hover',
+                tabId:         999_999,
+                coordinate:    [0, 0],
+                _resolveOnly:  true,
+                _skipActivate: true,
+            }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
+        });
+
+        it('rejects with TabNotFoundError when tabs.get resolves to undefined (polyfill absent-tab form)', async () => {
+            // Case (b): some polyfills resolve to undefined rather than reject
+            // for an unknown tabId.  Must also surface as TabNotFoundError.
+            const browser = makeBrowser({ tabs: [] });
+            (browser.tabs as Record<string, unknown>).get = (_tabId: number) =>
+                Promise.resolve(undefined);
+
+            const handler = buildComputerHandler({ browser, refMap });
+            await expect(handler({
+                action:        'hover',
+                tabId:         999_999,
+                coordinate:    [0, 0],
+                _resolveOnly:  true,
+                _skipActivate: true,
+            }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
+        });
+
+        it('resolves successfully when the tab exists but has no URL (about:blank best-effort path preserved)', async () => {
+            // Preservation test: a real tab with url undefined or empty string
+            // MUST NOT throw.  The dispatcher still gets a result and can
+            // proceed (windowMatchURL will simply be absent).
+            const browser = makeBrowser({
+                tabs: [{ id: 42, windowId: 200 }],  // url intentionally absent
+            });
+
+            const handler = buildComputerHandler({ browser, refMap });
+            const result = await handler({
+                action:        'hover',
+                tabId:         42,
+                coordinate:    [0, 0],
+                _resolveOnly:  true,
+                _skipActivate: true,
+            }, TEST_CTX);
+            expect(result.action).toBe('hover');
+            expect(result.clicked).toBe(true);
+            // windowMatchURL must be absent — best-effort about:blank branch.
+            expect(result.windowMatchURL).toBeUndefined();
+        });
+    });
+
     describe('findTabsUpdate binding (Safari WebExtension this-binding fix)', () => {
         // Safari WebExtension API methods lose their `this` binding when extracted
         // from their host object. `findTabsUpdate` must return `t.update.bind(t)`

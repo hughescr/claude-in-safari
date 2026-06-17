@@ -32,13 +32,14 @@
  *     tabId}` (all required); the production (shim/worker) path is intercepted
  *     by `tryNativeDispatch` and served by the native `WindowControlBridge`,
  *     returning `{width, height, tabId}`. The native path resizes Safari's
- *     FRONT window and treats `tabId` targeting as BEST-EFFORT: an unknown
- *     tabId is swallowed (`targetWindowForResize` logs + returns) and the front
- *     window is resized anyway, so the native path NEVER raises `tab_not_found`.
- *     (The TS `buildResizeWindowHandler` fallback — exercised only by the
- *     .appex-isolated contract suite, where `browser.tabs.get` rejects — is the
- *     only place a `tab_not_found` surfaces, and that path is unreachable in
- *     e2e because the worker always wires a real bridge.)
+ *     FRONT window, with `tabId` targeting split into two cases by
+ *     `targetWindowForResize`: a genuinely UNKNOWN tabId (the JS resolve hop's
+ *     `tryLookupTabURL` THROWS `TabNotFoundError`) re-throws as a hard
+ *     `tab_not_found` — honouring the published `resize_window` contract — while
+ *     a real tab that simply has no readable URL yet (about:blank during load;
+ *     `tryLookupTabURL` RETURNS undefined) stays BEST-EFFORT and the front
+ *     window is resized anyway. So the native path DOES raise `tab_not_found`
+ *     for an unknown tabId, but NOT for an about:blank no-URL tab.
  *   - `src/errors/codes.ts` — `invalid_url`, `tab_not_found` codes.
  *   - `tests/fixtures/tool-schemas.snapshot.json` — required param keys.
  *   - `tests/contract/wire.test.ts` ~410-705 — param coverage mirror.
@@ -102,6 +103,7 @@ async function waitForPageText(tabId: number, marker: string): Promise<void> {
 gatedDescribe('navigate', () => {
     navigateHappyTest();
     navigateBackTest();
+    navigateForwardTest();
     navigateInvalidSchemeTest();
     navigateReservedTldTest();
     navigateTabNotFoundTest();
@@ -119,6 +121,7 @@ gatedDescribe('tabs_context', () => {
 gatedDescribe('resize_window', () => {
     resizeWindowHappyTest();
     resizeWindowUnknownTabTest();
+    resizeWindowAboutBlankBestEffortTest();
 });
 
 // ─── navigate ────────────────────────────────────────────────────────────────
@@ -153,6 +156,38 @@ function navigateBackTest(): void {
             expect(backRes.url).toBe('back');
             // History walk is async too → poll page one's body back into view.
             await waitForPageText(tabId, 'Hello E2E');
+        });
+    });
+}
+
+function navigateForwardTest(): void {
+    gatedIt('forward: navigates /basic → /basic2 → back → forward, returning to page two', async () => {
+        await withTab(async (tabId) => {
+            const base = getBaseUrl();
+
+            // Build a two-entry history stack: /basic then /basic2.
+            await navigateTo(tabId, `${base}/basic`, '/basic');
+            await waitForPageText(tabId, 'Hello E2E');
+
+            await navigateTo(tabId, `${base}/basic2`, '/basic2');
+            await waitForPageText(tabId, 'Page Two');
+
+            // Step back to /basic (history stack: /basic ← /basic2).
+            const backRes = asNavigateResult(
+                expectOk(await getClient().callTool('navigate', { url: 'back', tabId }))
+            );
+            expect(backRes.url).toBe('back');
+            await waitForPageText(tabId, 'Hello E2E');
+
+            // `forward` is a history token, not a URL — the result echoes `forward`.
+            // The documented contract: 'Use "forward" to go forward in history'.
+            const fwdRes = asNavigateResult(
+                expectOk(await getClient().callTool('navigate', { url: 'forward', tabId }))
+            );
+            expect(fwdRes.tabId).toBe(tabId);
+            expect(fwdRes.url).toBe('forward');
+            // History walk is async → poll page two's body back into view.
+            await waitForPageText(tabId, 'Page Two');
         });
     });
 }
@@ -313,21 +348,48 @@ function resizeWindowHappyTest(): void {
 }
 
 function resizeWindowUnknownTabTest(): void {
-    gatedIt('resize_window with an unknown tabId still succeeds (front-window best-effort)', async () => {
-        // PRODUCTION-PATH FACT: resize_window is intercepted by the Swift
-        // `tryNativeDispatch` and served by `dispatchResizeWindowNatively`, which
-        // resizes Safari's FRONT window. `tabId` targeting is best-effort — an
-        // unknown tabId is swallowed by `targetWindowForResize` (it logs and
-        // returns), so the front window is resized regardless and the call
-        // SUCCEEDS. The native path NEVER raises `tab_not_found` (only the
-        // .appex-isolated TS fallback does, and that path is unreachable here).
+    gatedIt('resize_window with an unknown tabId is a tab_not_found error', async () => {
+        // PRODUCTION-PATH CONTRACT: resize_window is intercepted by the Swift
+        // `tryNativeDispatch` and served by `dispatchResizeWindowNatively`,
+        // which targets the window owning `tabId` via `targetWindowForResize`.
+        // A genuinely UNKNOWN tabId makes the JS resolve hop's `tryLookupTabURL`
+        // THROW `TabNotFoundError`, which `targetWindowForResize` re-throws as a
+        // hard `tab_not_found` (it no longer silently falls back to the front
+        // window). This honours the published `resize_window` contract, mirroring
+        // `navigate` / `tabs_close`'s `tab_not_found` on an unknown tabId.
+        //
         // width/height are still required by `parsePositiveInt`, which runs
-        // BEFORE any targeting — omit them and the call would fail param
-        // validation instead, which is not what we are probing.
-        const data = expectOk(await getClient().callTool(
+        // BEFORE any targeting — so they are supplied here to ensure the call
+        // reaches the targeting hop (param validation would otherwise mask it).
+        const res = await getClient().callTool(
             'resize_window', { width: 1024, height: 768, tabId: 999_999 }
-        )) as { width?: unknown, height?: unknown };
-        expect(data.width).toBe(1024);
-        expect(data.height).toBe(768);
+        );
+        expectToolError(res, 'tab_not_found');
+    });
+}
+
+function resizeWindowAboutBlankBestEffortTest(): void {
+    gatedIt('resize_window on a real about:blank tab still best-effort resizes', async () => {
+        // SURVIVOR CASE for the tab_not_found fix: a REAL, live tab must stay
+        // BEST-EFFORT even when the AE window-reorder can't find a match. The
+        // unknown-tabId fix ONLY re-throws when the JS resolve hop's
+        // `tryLookupTabURL` THROWS `TabNotFoundError` ("no tab with id …"). A
+        // genuine tab whose id resolves — whether its URL is empty mid-load or
+        // the literal `about:blank` (which won't match any Safari window's
+        // current-tab URL) — does NOT throw, so `targetWindowForResize` falls
+        // through to the best-effort branch and the front window is resized
+        // anyway. The call SUCCEEDS, proving the fix did not regress the
+        // legitimate "tab exists, no useful match URL" branch.
+        await withTab(async (tabId) => {
+            // Navigate the tab to about:blank so it is a genuine live tab whose
+            // resolve succeeds but whose URL won't drive a window match.
+            await getClient().callTool('navigate', { url: 'about:blank', tabId });
+
+            const data = expectOk(await getClient().callTool(
+                'resize_window', { width: 1024, height: 768, tabId }
+            )) as { width?: unknown, height?: unknown };
+            expect(data.width).toBe(1024);
+            expect(data.height).toBe(768);
+        });
     });
 }
