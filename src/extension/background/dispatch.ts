@@ -50,7 +50,10 @@ import {
 import {
     buildComputerHandler,
     buildGifCreatorHandler,
-    type ComputerBrowserApi
+    buildUploadImageHandler,
+    type ComputerBrowserApi,
+    type DownloadsApi,
+    resolveImageBytes
 } from '../capture';
 import {
     buildFindHandler,
@@ -73,8 +76,7 @@ import {
     buildFileUploadHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
-    buildSwitchBrowserHandler,
-    buildUploadImageHandler
+    buildSwitchBrowserHandler
 } from '../stubs';
 import {
     buildNavigateHandler,
@@ -155,6 +157,26 @@ interface ProductionRegistryDeps {
  * (closed / unknown tab) propagate so the handler's `try` swallows them into a
  * non-privileged fall-through.
  */
+/**
+ * Build the {@link DownloadsApi} `gif_creator` uses to deliver an encoded GIF,
+ * probing `browser.downloads.download` at runtime. `ProductionBrowserApi` does
+ * not statically declare `downloads` (it's only needed by one tool), so we read
+ * it through a narrow cast — mirroring the `tabs.update` / `tabs.query` runtime
+ * probes in `screenshot.ts`. Returns `undefined` when the runtime lacks
+ * `chrome.downloads` (no `downloads` permission, or a test browser); the
+ * gif_creator export path then degrades to a typed `not_supported` rather than
+ * throwing an internal error.
+ */
+function makeDownloadsApi(browser: ProductionBrowserApi): DownloadsApi | undefined {
+    // boundary cast: downloads is not on the typed ProductionBrowserApi surface; probe it at runtime in the Safari polyfill.
+    const d = (browser as unknown as { downloads?: { download?: unknown } }).downloads;
+    if(d === undefined || typeof d.download !== 'function') {
+        return undefined;
+    }
+    const download = d.download.bind(d) as (opts: { url: string, filename: string, saveAs?: boolean }) => Promise<number>;
+    return { download };
+}
+
 function makeTabUrlLookup(browser: ProductionBrowserApi): TabUrlLookup {
     return async (tabId: number): Promise<string | undefined> => {
         const tab = await browser.tabs.get(tabId) as { url?: unknown };
@@ -193,14 +215,21 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         // arg is left `undefined` to keep the worker-backed default.
         read_console_messages: buildReadConsoleMessagesHandler(deps.drainSource, undefined, makeTabUrlLookup(deps.browser)),
         read_network_requests: buildReadNetworkRequestsHandler(deps.drainSource),
-        gif_creator:           buildGifCreatorHandler({ browser: deps.browser }),
-        computer:              buildComputerHandler({ browser: deps.browser, refMap: deps.refMap }),
+        gif_creator:           buildGifCreatorHandler({
+            browser:   deps.browser,
+            downloads: makeDownloadsApi(deps.browser),
+        }),
+        computer:     buildComputerHandler({ browser: deps.browser, refMap: deps.refMap }),
+        upload_image: buildUploadImageHandler({
+            browser: deps.browser,
+            refMap:  deps.refMap,
+            resolveImageBytes,
+        }),
         // Stubs awaiting a native-bridge implementation
-        file_upload:           buildFileUploadHandler(),
-        upload_image:          buildUploadImageHandler(),
-        switch_browser:        buildSwitchBrowserHandler(),
-        shortcuts_execute:     buildShortcutsExecuteHandler(),
-        shortcuts_list:        buildShortcutsListHandler(),
+        file_upload:       buildFileUploadHandler(),
+        switch_browser:    buildSwitchBrowserHandler(),
+        shortcuts_execute: buildShortcutsExecuteHandler(),
+        shortcuts_list:    buildShortcutsListHandler(),
     };
     const composed: Record<ToolName, ToolHandler> = { ...stubs, ...overlay };
     // browser_batch wires last; closing over `composed` so it dispatches into

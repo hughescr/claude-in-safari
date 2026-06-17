@@ -9,6 +9,5 @@ export {
     buildFileUploadHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
-    buildSwitchBrowserHandler,
-    buildUploadImageHandler
+    buildSwitchBrowserHandler
 } from './handlers';

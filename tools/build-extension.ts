@@ -42,10 +42,41 @@
  *    still works because we also write `page-world.js` to disk and the
  *    manifest declares it as a `web_accessible_resource`.
  *
- * 4. **No `gif.js` wiring.** The `gif_creator` handler (P6-B) currently throws
- *    `NotSupportedError`. P7 leaves `gif.js` unbundled; when the handler grows
- *    real implementation, that work can pull `gif.js` into the background
- *    bundle without re-architecting the build.
+ * 4. **`gif.js` wiring (gif_creator export).** The `gif_creator` `export`
+ *    action encodes frames with `gif.js`, whose `GIF` constructor the encoder
+ *    factory reads off `globalThis.GIF`, and which spawns a separate
+ *    `gif.worker.js` Web Worker via `runtime.getURL`. Two halves, two different
+ *    mechanisms:
+ *      a. `gif.js` itself is BUNDLED into `background.js`. The manifest's
+ *         `background.scripts` is `['background.js']` only — Safari loads no
+ *         other script into the background PAGE — so the encoder constructor
+ *         must ride inside that single bundle. We DEFAULT-import it and assign
+ *         `globalThis.GIF = GIF` in the background wrapper (see
+ *         {@link writeBackgroundWrapper}). We do NOT rely on `gif.js`'s own
+ *         UMD global-install branch: Bun bundles the UMD under
+ *         `__commonJS((exports, module) => …)`, so the UMD takes its
+ *         `module.exports = f()` branch and never reaches `g.GIF = f()`. The
+ *         explicit `globalThis.GIF = GIF` assignment is therefore REQUIRED;
+ *         a bare side-effect `import 'gif.js'` would leave `globalThis.GIF`
+ *         undefined and every export would throw NotSupported. A small
+ *         `gif-prelude` module (imported BEFORE the gif module) also sets
+ *         `globalThis.__require = undefined` so gif.js's browserify loader,
+ *         which reads a bare `__require` identifier at eval time, does not
+ *         throw a `ReferenceError` that would crash the whole background page
+ *         on load (Bun emits no `__require` helper for a browser IIFE). (We do
+ *         NOT copy `gif.js` as a standalone file, and it is NOT a
+ *         `web_accessible_resource`: nothing ever resolves it via
+ *         `runtime.getURL`, since it is bundled into the background page.)
+ *         The build smoke test (`tests/build/smoke.test.ts`) evaluates the
+ *         actual built bundle and asserts `typeof globalThis.GIF === 'function'`
+ *         so this whole chain is gated, not deferred to a manual e2e.
+ *      b. `gif.worker.js` is COPIED VERBATIM into `Resources/` and declared a
+ *         `web_accessible_resource`, because `new GIF({ workerScript:
+ *         runtime.getURL('gif.worker.js') })` spawns it as a standalone Worker
+ *         from the extension origin (the default `worker-src 'self'` CSP
+ *         permits it). It must be a real addressable file, not bundled.
+ *    If `gif.js` ever fails to install the global, the encoder factory in
+ *    `gif-creator.ts` degrades to a typed `not_supported` rather than crashing.
  */
 
 import { mkdir, readdir } from 'node:fs/promises';
@@ -111,6 +142,20 @@ const PAGE_WORLD_FN_OUT = path.resolve(SRC_EXT, 'background/_generated/page-worl
 const ASSETS_DIR = path.resolve(SRC_EXT, 'assets');
 
 /**
+ * Vendored `gif.js` distribution. `gif.js` (the encoder) is bundled INTO
+ * `background.js` via a DEFAULT import in the background wrapper that pins the
+ * constructor onto `globalThis.GIF`, so the encoder factory can read it in the
+ * background page. `gif.worker.js` is copied VERBATIM into `Resources/` and
+ * declared a `web_accessible_resource` so `new GIF({ workerScript:
+ * runtime.getURL('gif.worker.js') })` can spawn it. `gif.js` itself is NOT a
+ * web_accessible_resource — it is bundled, never resolved via runtime.getURL.
+ * See judgment call #4 in the file header.
+ */
+const GIF_DIST_DIR = path.resolve(REPO_ROOT, 'node_modules/gif.js/dist');
+const GIF_JS_ENTRY = path.resolve(GIF_DIST_DIR, 'gif.js');
+const GIF_WORKER_SRC = path.resolve(GIF_DIST_DIR, 'gif.worker.js');
+
+/**
  * Bun.build doesn't expose a "prepend a side-effect import" hook. We wrap the
  * real entry by writing a tiny synthetic file that imports the polyfill first
  * and then re-exports the entry's side effects. This keeps the polyfill out of
@@ -136,6 +181,94 @@ async function writePolyfillWrapper(realEntry: string, wrapperPath: string): Pro
     // emitted as ESM, but the same static-import wrapper works there too.
     const source = `import 'webextension-polyfill';\nimport ${importPath};\n`;
     await Bun.write(wrapperPath, source);
+}
+
+/**
+ * Write the BACKGROUND wrapper: like {@link writePolyfillWrapper}, but also
+ * pulls `gif.js` into the bundle ahead of the real entry. `gif.js` is a UMD
+ * artifact that installs a `GIF` constructor on the global when evaluated with
+ * no CommonJS/AMD environment; bundling it into `background.js` is the only way
+ * that global reaches the background PAGE, since the manifest's
+ * `background.scripts` loads `background.js` exclusively. The encoder factory
+ * in `gif-creator.ts` reads `globalThis.GIF` at export time (and degrades to a
+ * typed `not_supported` if absent). Worker delivery is handled separately by
+ * copying `gif.worker.js` into `Resources/` (see {@link copyGifWorker}).
+ */
+async function writeBackgroundWrapper(realEntry: string, wrapperPath: string): Promise<void> {
+    const importPath = JSON.stringify(realEntry);
+    const gifPath = JSON.stringify(GIF_JS_ENTRY);
+    // We DEFAULT-import gif.js and pin its constructor onto `globalThis.GIF` in a
+    // dedicated SIDE-EFFECT shim module, then import that shim BEFORE the real
+    // entry. ESM evaluates imported modules depth-first in source order, so the
+    // shim's `globalThis.GIF = GIF` assignment runs as a side effect of the
+    // shim's evaluation — strictly before the real entry's module body. (If the
+    // assignment lived as a bare statement in this wrapper after `import
+    // realEntry`, ESM hoisting would run the real entry's body first and only
+    // then the assignment, which both risks an eval-time read of a not-yet-set
+    // global and pushes the assignment to the very end of the bundle.)
+    //
+    // Why an explicit `globalThis.GIF = GIF` rather than a bare side-effect
+    // `import 'gif.js'`: gif.js is a UMD module, and Bun bundles it under
+    // `__commonJS((exports, module) => …)`. Because that interop hands the UMD a
+    // real `exports` object AND a `module`, the UMD takes its FIRST branch
+    // (`module.exports = f()`) and NEVER reaches the `else { g.GIF = f() }`
+    // global-install branch. So a side-effect import would bundle gif.js but
+    // leave `globalThis.GIF` undefined, and the encoder factory (which reads
+    // `globalThis.GIF`) would always throw NotSupported. Bun's CJS→ESM interop
+    // exposes `module.exports` as the ESM default, and gif.js's `module.exports`
+    // IS the `GIF` constructor, so the default import is the constructor — we
+    // assign it to the global the encoder factory reads.
+    // gif.js bundles a browserify-style module loader whose bootstrap reads a
+    // bare `__require` identifier (`var i = __require;`) at module-eval time.
+    // Bun does NOT emit a `__require` runtime helper for a browser-target IIFE
+    // (it treats the bare reference as already-provided), so the read would
+    // resolve up the scope chain to the global object — and reading an
+    // UNDECLARED global throws `ReferenceError: __require is not defined`,
+    // crashing the ENTIRE background page on load, not just gif export. gif.js's
+    // loader only uses the value as an optional fallback resolver (`if (i)
+    // return i(...)`), so making the global exist as `undefined` is safe (the
+    // truthiness guard skips the fallback). We MUST set it before gif.js
+    // evaluates; because ESM hoists imports above statements, the prelude that
+    // sets it lives in its OWN module imported before the gif module.
+    const gifPreludePath = path.resolve(path.dirname(wrapperPath), 'gif-prelude.ts');
+    const gifPreludeSource = [
+        '// Make the bare `__require` identifier gif.js reads resolve to a',
+        '// harmless `undefined` global instead of throwing a ReferenceError.',
+        'if (!("__require" in globalThis)) {',
+        '    (globalThis as Record<string, unknown>).__require = undefined;',
+        '}',
+        '',
+    ].join('\n');
+    await Bun.write(gifPreludePath, gifPreludeSource);
+
+    const gifInstallPath = path.resolve(path.dirname(wrapperPath), 'gif-global-install.ts');
+    const gifInstallSource = [
+        `import ${JSON.stringify(gifPreludePath)};`,
+        `import GIF from ${gifPath};`,
+        '(globalThis as Record<string, unknown>).GIF = GIF;',
+        '',
+    ].join('\n');
+    await Bun.write(gifInstallPath, gifInstallSource);
+
+    const source = [
+        `import 'webextension-polyfill';`,
+        `import ${JSON.stringify(gifInstallPath)};`,
+        `import ${importPath};`,
+        '',
+    ].join('\n');
+    await Bun.write(wrapperPath, source);
+}
+
+/**
+ * Copy `gif.worker.js` verbatim from `node_modules/gif.js/dist/` into the
+ * extension `Resources/`. The encoder spawns it via `new Worker(runtime.getURL(
+ * 'gif.worker.js'))`, so it must be a standalone, web-accessible file.
+ */
+async function copyGifWorker(): Promise<BuiltArtifact> {
+    const dst = path.resolve(OUT_DIR, 'gif.worker.js');
+    const data = await Bun.file(GIF_WORKER_SRC).arrayBuffer();
+    await Bun.write(dst, data);
+    return { path: dst, bytes: data.byteLength };
 }
 
 async function statBytes(filePath: string): Promise<number> {
@@ -344,7 +477,11 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // injected ahead of the real entry; it installs `globalThis.browser`, which
     // the bridge bootstrap reads at startup. No __PAGE_WORLD_BUNDLE__ needed.
     const bgWrapper = path.resolve(wrapperDir, 'background.bundle-entry.ts');
-    await writePolyfillWrapper(BACKGROUND_ENTRY_REAL, bgWrapper);
+    // The background wrapper also default-imports `gif.js` and pins its
+    // constructor onto `globalThis.GIF` so the `gif_creator` export encoder is
+    // available in the background page — see judgment call #4 and
+    // `writeBackgroundWrapper`.
+    await writeBackgroundWrapper(BACKGROUND_ENTRY_REAL, bgWrapper);
     const background = await bundleOne({
         entrypoint: bgWrapper,
         outFile:    'background.js',
@@ -373,7 +510,14 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // aren't part of the bundler graph, so we copy them explicitly.
     const assets = await copyTree(ASSETS_DIR, OUT_DIR);
 
-    const artifacts: readonly BuiltArtifact[] = [pageWorld, regexWorker, background, content, ...assets];
+    // ── 5. gif.worker.js ────────────────────────────────────────────────────
+    // Copy the gif.js Web Worker verbatim so `new GIF({ workerScript:
+    // runtime.getURL('gif.worker.js') })` can spawn it. `gif.js` itself was
+    // bundled into background.js above; only the worker needs to be a
+    // standalone, web-accessible file.
+    const gifWorker = await copyGifWorker();
+
+    const artifacts: readonly BuiltArtifact[] = [pageWorld, regexWorker, background, content, gifWorker, ...assets];
     const totalBytes = artifacts.reduce((sum, a) => sum + a.bytes, 0);
     return { artifacts, totalBytes };
 }

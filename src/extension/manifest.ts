@@ -142,7 +142,8 @@ export type ManifestPermission
       | 'tabs'
       | 'scripting'
       | 'storage'
-      | 'nativeMessaging';
+      | 'nativeMessaging'
+      | 'downloads';
 
 export interface ManifestWebAccessibleResource {
     resources: readonly string[]
@@ -247,6 +248,17 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             'scripting',
             'storage',
             'nativeMessaging',
+            // `downloads` is the delivery channel for `gif_creator` action
+            // `export`: the background page encodes the captured frames into an
+            // animated GIF (via the bundled `gif.js` worker) and hands the
+            // resulting Blob to `chrome.downloads.download(...)` so the browser
+            // writes it through the user's normal download manager. There is no
+            // other WebExtension API that lets a non-persistent background page
+            // surface a generated binary to the user. We keep the permission
+            // surface otherwise minimal (Apple App Store reviewers favor the
+            // minimum); `downloads` is a standard WebExtension permission, not a
+            // TCC-gated macOS one.
+            'downloads',
         ],
         host_permissions:         ['<all_urls>'],
         web_accessible_resources: [
@@ -257,6 +269,29 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // the extension package.
             {
                 resources: ['page-world.js'],
+                matches:   ['<all_urls>'],
+            },
+            // The dedicated `gif.worker.js` worker, used by the `gif_creator`
+            // `export` action. The background page constructs
+            // `new GIF({ workerScript: runtime.getURL('gif.worker.js') })`, so
+            // the worker must be a standalone, packaged, web-accessible file
+            // for `runtime.getURL('gif.worker.js')` to resolve. The worker is
+            // loaded from the extension's own origin, which the default MV3
+            // extension CSP (`worker-src 'self'`) permits. Listed against
+            // `<all_urls>` to mirror `page-world.js`; the encoder itself only
+            // runs in the privileged background page, never in a content
+            // script, so exposing the URL does not widen the page-world attack
+            // surface.
+            //
+            // `gif.js` itself is NOT listed here: it is BUNDLED into
+            // `background.js` (its constructor pinned onto `globalThis.GIF` by
+            // the build's background wrapper) and is never resolved via
+            // `runtime.getURL`, so a WAR entry for it would point at a file
+            // that does not ship — misleading config that risks Apple
+            // Transporter validation rejection. See `tools/build-extension.ts`
+            // judgment call #4.
+            {
+                resources: ['gif.worker.js'],
                 matches:   ['<all_urls>'],
             },
         ],

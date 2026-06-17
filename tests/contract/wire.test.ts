@@ -32,6 +32,7 @@ import {
 import {
     buildComputerHandler,
     buildGifCreatorHandler,
+    buildUploadImageHandler,
     resetGifStateForTesting
 } from '@/extension/capture';
 import {
@@ -56,8 +57,7 @@ import {
     buildFileUploadHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
-    buildSwitchBrowserHandler,
-    buildUploadImageHandler
+    buildSwitchBrowserHandler
 } from '@/extension/stubs';
 import {
     buildNavigateHandler,
@@ -392,7 +392,10 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         // envelope shape, not pixels.
         computer:              buildComputerHandler({ browser, refMap, setTimeout: syncSetTimeout, cropImage: dataUrl => Promise.resolve({ dataUrl }) }),
         file_upload:           buildFileUploadHandler(),
-        upload_image:          buildUploadImageHandler(),
+        // upload_image is now a real ref-only handler. The contract case below
+        // exercises the coordinate arm (still not_supported), so resolveImageBytes
+        // is never consulted — stub it to undefined.
+        upload_image:          buildUploadImageHandler({ browser, refMap, resolveImageBytes: () => undefined }),
         switch_browser:        buildSwitchBrowserHandler(),
         shortcuts_execute:     buildShortcutsExecuteHandler(),
         shortcuts_list:        buildShortcutsListHandler(),
@@ -581,9 +584,13 @@ const CONTRACTS: ToolContract[] = [
                 expect:  { ok: true },
             },
             {
-                name:    'export-not-supported',
+                // export with no captured frames → invalid_state (the encoder
+                // is real now; zero frames is the only deterministic export
+                // outcome without a browser canvas/worker). The happy export
+                // path is unit-tested with an injected encoder stub.
+                name:    'export-no-frames',
                 request: { tool: 'gif_creator', params: { action: 'export', tabId: 1 } },
-                expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+                expect:  { ok: false, errorCode: ErrorCode.InvalidState },
             },
             {
                 name:    'clear',
@@ -710,8 +717,12 @@ const CONTRACTS: ToolContract[] = [
     {
         tool:  'upload_image',
         cases: [{
-            name:    'not-supported',
-            request: { tool: 'upload_image', params: { imageId: 'img_x', ref: 'ref_1', tabId: 1 } },
+            // The coordinate (drag-and-drop) arm stays not_supported on Safari;
+            // the ref arm is the real path (covered by the upload-image unit
+            // suite and e2e). Using the coordinate arm here keeps the contract
+            // case dependency-free (no imageId byte store / ref-map setup).
+            name:    'coordinate-not-supported',
+            request: { tool: 'upload_image', params: { imageId: 'img_x', coordinate: [10, 20], tabId: 1 } },
             expect:  { ok: false, errorCode: ErrorCode.NotSupported },
         }],
     },

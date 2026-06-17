@@ -3,10 +3,11 @@
  *
  * Exercises the recorder lifecycle against REAL Safari through the installed
  * shim → worker → extension path: start a recording, capture a frame, stop,
- * attempt the (deferred) export, then clear. The export action is the one
- * intentional NotSupported in v1 — its `not_supported` error envelope is the
- * load-bearing assertion here (the GIF encoder bundle is owned by a later
- * phase; see `src/extension/capture/gif-creator.ts` `exportRecording`).
+ * export to a real GIF download, then clear. The export action now PRODUCES a
+ * GIF: it encodes the captured frames with `gif.js` and delivers the bytes via
+ * the browser download manager. The load-bearing assertion is the download
+ * happy path — `action: 'export'`, `gifSize > 0`, and a numeric `downloadId`
+ * (see `src/extension/capture/gif-creator.ts` `exportRecording`).
  *
  * Image-block assertions for `computer` screenshot/zoom live in
  * `input.e2e.test.ts`; this file is `gif_creator` only, so the screenshot here
@@ -15,28 +16,12 @@
  * Confirmed against:
  *   - `src/extension/capture/gif-creator.ts` — action names
  *     (`start_recording` / `stop_recording` / `export` / `clear`), param keys
- *     (`action`, `tabId`, `download`, `filename`), success result fields
- *     (`tabId`, `action`, `frameCount`, `durationMs`), and the `export`
- *     `NotSupportedError` (`requires: 'gif_encoder_bundle'` passed in `data`).
+ *     (`action`, `tabId`, `download`, `filename`, `options.quality`), and the
+ *     export success result fields (`tabId`, `action`, `frameCount`,
+ *     `durationMs`, `gifSize`, `downloadId`, `filename`).
  *   - `tests/fixtures/tool-schemas.snapshot.json` — `gif_creator` inputSchema
- *     (`required: ['action','tabId']`; `download`/`filename` optional).
- *   - `tests/contract/fixtures/gif_creator.json` — the `export-not-supported`
- *     example: `error.code === 'not_supported'`, with `requires` PROMOTED to a
- *     top-level `error.requires` sibling and STRIPPED from `error.data`, leaving
- *     `error.data` = `{ tool, action, frameCount, durationMs }`.
- *
- * ## Where `requires` lands on this wire (verified)
- *
- * `SafariConnectorError.toJSON` (`src/errors/base.ts`) LIFTS a string `requires`
- * out of `data` onto a top-level `error.requires` field and strips it from
- * `error.data`. The Swift MCP boundary then re-throws via
- * `DispatchError.toolError(err.code, err.message, err.data)`
- * (`ToolDispatcher.swift` ~825) — passing ONLY `err.data`, NOT `err.requires`.
- * `MCPServer.handleToolsCall` (~410) emits `_meta = { code, data: err.data }`.
- * So `ToolResult.errorData` is the STRIPPED `data` object and NEVER carries
- * `requires`. The `gif_encoder_bundle` token survives only inside the
- * human-readable `error.message` (→ `res.text`), so we assert it there; the
- * structured proof is `errorData.action === 'export'` (which IS retained).
+ *     (`required: ['action','tabId']`; `download`/`filename`/`options` optional).
+ *   - `tests/contract/fixtures/gif_creator.json` — the `export-ok` example.
  *
  * Imports ONLY from `../harness/context` and `../harness/assertions`, per the
  * frozen harness API.
@@ -48,10 +33,13 @@ import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harne
 
 /** Shape of a `gif_creator` success result we assert against. */
 interface GifResult {
-    tabId:      number
-    action:     string
-    frameCount: number
-    durationMs: number
+    tabId:       number
+    action:      string
+    frameCount:  number
+    durationMs:  number
+    gifSize?:    number
+    downloadId?: number
+    filename?:   string
 }
 
 /** Narrow an `expectOk` payload to {@link GifResult} (throws on mismatch). */
@@ -59,12 +47,23 @@ function asGifResult(data: unknown): GifResult {
     if(data === null || typeof data !== 'object') {
         throw new TypeError(`gif_creator result was not an object: ${JSON.stringify(data)}`);
     }
-    const { tabId, action, frameCount, durationMs } = data as Record<string, unknown>;
+    const obj = data as Record<string, unknown>;
+    const { tabId, action, frameCount, durationMs } = obj;
     if(typeof tabId !== 'number' || typeof action !== 'string'
       || typeof frameCount !== 'number' || typeof durationMs !== 'number') {
         throw new TypeError(`gif_creator result missing expected fields: ${JSON.stringify(data)}`);
     }
-    return { tabId, action, frameCount, durationMs };
+    const out: GifResult = { tabId, action, frameCount, durationMs };
+    if(typeof obj.gifSize === 'number') {
+        out.gifSize = obj.gifSize;
+    }
+    if(typeof obj.downloadId === 'number') {
+        out.downloadId = obj.downloadId;
+    }
+    if(typeof obj.filename === 'string') {
+        out.filename = obj.filename;
+    }
+    return out;
 }
 
 /**
@@ -133,7 +132,7 @@ gatedDescribe('gif_creator (smoke)', () => {
 });
 
 /**
- * The full record → frame → stop → export(NotSupported) → clear lifecycle in a
+ * The full record → frame → stop → export(GIF download) → clear lifecycle in a
  * single fresh tab, since the four actions share gif_creator's per-tab state
  * (keyed by tabId) and must run against the same recording session in order.
  *
@@ -141,7 +140,7 @@ gatedDescribe('gif_creator (smoke)', () => {
  * complexity threshold.
  */
 function gifLifecycleTest(): void {
-    gatedIt('records, captures a frame, stops, refuses export, then clears', async () => {
+    gatedIt('records, captures a frame, stops, exports a GIF download, then clears', async () => {
         await withTab(async (tabId) => {
             const client = getClient();
 
@@ -178,26 +177,35 @@ function gifLifecycleTest(): void {
             expect(stopped.frameCount).toBeGreaterThanOrEqual(0);
             expect(stopped.durationMs).toBeGreaterThanOrEqual(0);
 
-            // 4. export (download:true) → not_supported (encoder deferred to a
-            //    later phase). Assert the tool-level error CODE, the retained
-            //    structured `action` echo, and the `gif_encoder_bundle` token —
-            //    the latter via the MESSAGE, because the wire layer promotes
-            //    `requires` to a top-level `error.requires` that the Swift MCP
-            //    boundary then drops (it forwards only `error.data`), so
-            //    `errorData.requires` is ALWAYS absent here (see header note).
+            // 4. export (download:true, custom filename) → encodes the captured
+            //    frames into a GIF and delivers via the browser download
+            //    manager. The export only produces a GIF when at least one
+            //    frame was captured; the initial-frame + screenshot captures are
+            //    best-effort under foreground contention, so we branch on the
+            //    observed frameCount:
+            //      - frames > 0 → EXPECT OK with action:'export', gifSize>0, a
+            //        numeric downloadId, and the requested filename echoed.
+            //      - frames === 0 (contention starved every capture) → the
+            //        encoder has nothing to encode and returns invalid_state;
+            //        tolerate it so the suite stays green when the machine is in
+            //        use, while still asserting the shipped error contract.
+            const wantFilename = 'e2e-recording.gif';
             const exportRes = await client.callTool(
-                'gif_creator', { action: 'export', tabId, download: true }
+                'gif_creator', { action: 'export', tabId, download: true, filename: wantFilename }
             );
-            const errData = expectToolError(exportRes, 'not_supported') as
-                { tool?: unknown, action?: unknown } | undefined;
-            // `action` is the structured proof retained in `error.data`.
-            if(errData?.action !== undefined) {
-                expect(errData.action).toBe('export');
+            if(stopped.frameCount > 0) {
+                const exported = asGifResult(expectOk(exportRes));
+                expect(exported.action).toBe('export');
+                expect(exported.frameCount).toBeGreaterThan(0);
+                // The encoded GIF has real bytes and was handed to a download.
+                expect(exported.gifSize ?? 0).toBeGreaterThan(0);
+                expect(typeof exported.downloadId).toBe('number');
+                // The requested filename is echoed (param-effect assertion).
+                expect(exported.filename).toBe(wantFilename);
+            } else {
+                // No frames captured → typed invalid_state, NOT a silent success.
+                expectToolError(exportRes, 'invalid_state');
             }
-            // The `gif_encoder_bundle` requirement survives only in the
-            // human-readable message text; assert the encoder-bundle phrasing so
-            // a silent change of the NotSupported reason is caught.
-            expect(exportRes.text).toContain('GIF encoder bundle');
 
             // 5. clear → ok; drops frames. clear always reports zeroed counts.
             const cleared = asGifResult(

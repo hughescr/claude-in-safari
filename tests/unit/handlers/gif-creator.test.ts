@@ -6,6 +6,10 @@ import {
     TabNotFoundError
 } from '@/errors';
 import {
+    type DownloadsApi,
+    type GifEncoder,
+    type GifEncoderApi,
+    type GifPlatformApi,
     type GifTimerApi,
     buildGifCreatorHandler,
     dropTabFromGifState,
@@ -110,6 +114,64 @@ function makeTimer(): FakeTimer {
     };
 }
 
+/**
+ * Deterministic {@link GifEncoderApi} stub: records added-frame count and
+ * resolves the `finished` callback with a fixed-size fake Blob on `render()`.
+ */
+function makeEncoderStub(): { api: GifEncoderApi, addedFrames: () => number } {
+    const state = { count: 0 };
+    const api: GifEncoderApi = {
+        create: () => {
+            let finishedCb: ((blob: Blob) => void) | undefined;
+            const encoder: GifEncoder = {
+                addFrame: () => {
+                    state.count += 1;
+                },
+                on: (_event, cb) => {
+                    finishedCb = cb;
+                },
+                render: () => {
+                    // Non-empty blob so the handler's empty-blob guard passes.
+                    const blob = new Blob([new Uint8Array(20_480)], { type: 'image/gif' });
+                    finishedCb?.(blob);
+                },
+            };
+            return encoder;
+        },
+    };
+    return { api, addedFrames: () => state.count };
+}
+
+interface DownloadCall { url: string, filename: string }
+
+/** {@link DownloadsApi} stub recording each download call; returns id 42. */
+function makeDownloadsStub(): { api: DownloadsApi, calls: DownloadCall[] } {
+    const calls: DownloadCall[] = [];
+    const api: DownloadsApi = {
+        download: (opts) => {
+            calls.push({ url: opts.url, filename: opts.filename });
+            return Promise.resolve(42);
+        },
+    };
+    return { api, calls };
+}
+
+/** {@link GifPlatformApi} stub: synchronous decode + deterministic object URL. */
+function makePlatformStub(): GifPlatformApi {
+    return {
+        getResourceUrl:  path => `chrome-extension://test/${path}`,
+        createObjectUrl: () => 'blob:demo',
+        revokeObjectUrl: () => undefined,
+        // Return a minimal drawable; the encoder stub ignores the frame value.
+        decodeFrame:     () => Promise.resolve({
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- stub drawable; the encoder stub never reads it
+            frame:  {} as any,
+            width:  10,
+            height: 10,
+        }),
+    };
+}
+
 describe('gif_creator', () => {
     afterEach(() => {
         resetGifStateForTesting();
@@ -137,10 +199,78 @@ describe('gif_creator', () => {
         expect(timer.cleared.size).toBe(1);
     });
 
-    it('export rejects with NotSupportedError citing the GIF encoder bundle requirement', async () => {
+    it('export encodes the captured frames and delivers via downloads', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const enc = makeEncoderStub();
+        const downloads = makeDownloadsStub();
+        const handler = buildGifCreatorHandler({
+            browser,
+            timerApi:  timer,
+            encoder:   enc.api,
+            downloads: downloads.api,
+            platform:  makePlatformStub(),
+        });
+        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const result = await handler({ action: 'export', tabId: 1, download: true, filename: 'demo.gif' }, {});
+        expect(result.action).toBe('export');
+        expect(result.gifSize).toBeGreaterThan(0);
+        expect(result.downloadId).toBe(42);
+        expect(result.filename).toBe('demo.gif');
+        // Every retained frame was fed to the encoder (frameCount === addFrame count).
+        expect(enc.addedFrames()).toBe(result.frameCount);
+        expect(enc.addedFrames()).toBeGreaterThan(0);
+        // The download fired with the requested filename and an object URL.
+        expect(downloads.calls).toHaveLength(1);
+        expect(downloads.calls[0]?.filename).toBe('demo.gif');
+        expect(downloads.calls[0]?.url).toBe('blob:demo');
+    });
+
+    it('export with no captured frames rejects invalid_state', async () => {
+        const browser = makeBrowser();
+        const timer = makeTimer();
+        const handler = buildGifCreatorHandler({
+            browser,
+            timerApi:  timer,
+            encoder:   makeEncoderStub().api,
+            downloads: makeDownloadsStub().api,
+            platform:  makePlatformStub(),
+        });
+        // No start_recording → no frames retained.
+        await expect(handler({ action: 'export', tabId: 1, download: true }, {}))
+            .rejects.toBeInstanceOf(InvalidStateError);
+    });
+
+    it('export with download:false returns gifSize without calling downloads', async () => {
+        const browser = makeBrowser();
+        const timer = makeTimer();
+        const downloads = makeDownloadsStub();
+        const handler = buildGifCreatorHandler({
+            browser,
+            timerApi:  timer,
+            encoder:   makeEncoderStub().api,
+            downloads: downloads.api,
+            platform:  makePlatformStub(),
+        });
+        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const result = await handler({ action: 'export', tabId: 1, download: false }, {});
+        expect(result.gifSize).toBeGreaterThan(0);
+        expect(result.downloadId).toBeUndefined();
+        expect(downloads.calls).toHaveLength(0);
+    });
+
+    it('export rejects not_supported when chrome.downloads is unavailable', async () => {
+        const browser = makeBrowser();
+        const timer = makeTimer();
+        const handler = buildGifCreatorHandler({
+            browser,
+            timerApi: timer,
+            encoder:  makeEncoderStub().api,
+            // No downloads dep — simulates Safari without the permission.
+            platform: makePlatformStub(),
+        });
         await handler({ action: 'start_recording', tabId: 1 }, {});
         await handler({ action: 'stop_recording', tabId: 1 }, {});
         await expect(handler({ action: 'export', tabId: 1, download: true }, {}))

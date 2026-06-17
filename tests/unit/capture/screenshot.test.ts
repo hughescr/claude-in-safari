@@ -9,9 +9,13 @@
  * to capture the wrong tab. These tests pin both behaviours.
  */
 
-import { describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { TabActivationLostError, TabNotFoundError } from '@/errors';
-import { captureTabScreenshot } from '@/extension/capture';
+import {
+    captureTabScreenshot,
+    resetImageStoreForTesting,
+    resolveImageBytes
+} from '@/extension/capture';
 
 interface Call<P> { tabId?: number, windowId?: number, props: P }
 
@@ -369,5 +373,36 @@ describe('captureTabScreenshot — N-01 verify-and-retry under multi-agent conte
         });
         await expect(captureTabScreenshot(browser, 1, { sleep: makeFakeSleep().sleep }))
             .rejects.toThrow('Some other runtime error');
+    });
+});
+
+describe('captureTabScreenshot — in-session imageId byte store', () => {
+    afterEach(() => {
+        resetImageStoreForTesting();
+    });
+
+    it('retains the captured dataUrl so resolveImageBytes returns it by imageId', async () => {
+        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }] });
+        const result = await captureTabScreenshot(browser, 1, { sleep: makeFakeSleep().sleep });
+        // The minted imageId resolves back to the exact captured PNG dataUrl.
+        expect(resolveImageBytes(result.imageId)).toBe(result.dataUrl);
+    });
+
+    it('retains bytes for the no-verify (no tabs.query) capture path too', async () => {
+        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }], omitQuery: true });
+        const result = await captureTabScreenshot(browser, 1);
+        expect(resolveImageBytes(result.imageId)).toBe(result.dataUrl);
+    });
+
+    it('returns undefined for an imageId that was never minted', () => {
+        expect(resolveImageBytes('img_never_minted')).toBeUndefined();
+    });
+
+    it('resetImageStoreForTesting drops retained bytes', async () => {
+        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }] });
+        const result = await captureTabScreenshot(browser, 1, { sleep: makeFakeSleep().sleep });
+        expect(resolveImageBytes(result.imageId)).toBe(result.dataUrl);
+        resetImageStoreForTesting();
+        expect(resolveImageBytes(result.imageId)).toBeUndefined();
     });
 });

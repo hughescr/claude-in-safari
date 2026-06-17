@@ -17,9 +17,15 @@ export type { ComputerBrowserApi } from './computer';
 export { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from './computer';
 
 ;
-export { captureTabScreenshot } from './screenshot';
+export { captureTabScreenshot, resetImageStoreForTesting, resolveImageBytes } from './screenshot';
 
-export type { GifTimerApi } from './gif-creator';
+export type {
+    DownloadsApi,
+    GifEncoder,
+    GifEncoderApi,
+    GifPlatformApi,
+    GifTimerApi
+} from './gif-creator';
 export {
     buildGifCreatorHandler,
     dropTabFromGifState,
@@ -28,3 +34,6 @@ export {
     MAX_RECORDING_MS,
     resetGifStateForTesting
 } from './gif-creator';
+
+export type { ResolveImageBytes, UploadImageBrowserApi } from './upload-image';
+export { buildUploadImageHandler } from './upload-image';

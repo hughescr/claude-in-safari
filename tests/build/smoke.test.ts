@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
 import path from 'node:path';
+import vm from 'node:vm';
 
 /**
  * End-to-end smoke test for the P7 build pipeline.
@@ -61,6 +62,72 @@ const EXPECTED_ICONS: ManifestIconMap = {
     '48':  'icons/icon-48.png',
     '128': 'icons/icon-128.png',
 };
+
+/**
+ * Evaluate the built `background.js` bundle in a minimal sandbox and return
+ * the value of `globalThis.GIF` it installs.
+ *
+ * Why this gate exists: `gif.js` is a UMD module, and Bun bundles it under
+ * `__commonJS((exports, module) => …)`. That interop hands the UMD a real
+ * `exports`/`module`, so the UMD takes its `module.exports = f()` branch and
+ * NEVER reaches its own `g.GIF = f()` global-install branch. A bare
+ * `import 'gif.js'` would therefore leave `globalThis.GIF` undefined and the
+ * gif_creator export encoder (which reads `globalThis.GIF`) would always throw
+ * NotSupported — a runtime break invisible to typecheck/lint and the byte-size
+ * checks above. The build wrapper fixes this with an explicit
+ * `globalThis.GIF = GIF` default-import assignment; this gate proves it landed
+ * in the actual shipped bundle rather than deferring the catch to the manual
+ * on-device e2e.
+ *
+ * The sandbox stubs the WebExtension/DOM globals the bundle touches at module
+ * eval time. The `globalThis.GIF = GIF` assignment runs at the very top of the
+ * bundle's IIFE body, so even if a later bootstrap statement throws on a
+ * missing API, the GIF global is already set — we swallow such a throw and
+ * inspect the global regardless.
+ */
+function evalBundleGifGlobal(source: string): unknown {
+    const sandbox: Record<string, unknown> = {};
+    sandbox.globalThis = sandbox;
+    sandbox.self = sandbox;
+    sandbox.window = undefined;
+    // gif.js feature-detects via `navigator.userAgent` / `navigator.platform`
+    // (`.toLowerCase()`), so both must be present strings or its module body
+    // throws before the `globalThis.GIF = …` assignment we are probing.
+    sandbox.navigator = { userAgent: 'node', platform: 'node' };
+    const noop = (): void => {};
+    // A self-returning proxy stands in for `chrome`/`browser` so any property
+    // access or call during the polyfill/bridge bootstrap is inert.
+    const apiStub: unknown = new Proxy(noop, {
+        get:       () => apiStub,
+        apply:     () => apiStub,
+        construct: () => ({}),
+    });
+    sandbox.chrome = apiStub;
+    sandbox.browser = apiStub;
+    sandbox.addEventListener = noop;
+    sandbox.removeEventListener = noop;
+    sandbox.setTimeout = noop;
+    sandbox.clearTimeout = noop;
+    sandbox.setInterval = noop;
+    sandbox.clearInterval = noop;
+    sandbox.queueMicrotask = noop;
+    sandbox.Worker = function Worker(): void {};
+    sandbox.URL = URL;
+    sandbox.console = console;
+    sandbox.document = { createElement: () => ({ getContext: () => null }), addEventListener: noop };
+    sandbox.location = { href: 'about:blank' };
+
+    vm.createContext(sandbox);
+    try {
+        // eslint-disable-next-line sonarjs/code-eval -- intentional: this gate's whole purpose is to evaluate our OWN just-built bundle in an isolated vm sandbox and assert it installs globalThis.GIF; the input is a build artifact, not untrusted data
+        vm.runInContext(source, sandbox, { filename: 'background.js' });
+    } catch{
+        // Bootstrap side effects may throw on a missing bg-page API AFTER the
+        // top-of-IIFE `globalThis.GIF = GIF` assignment ran. We only care about
+        // the GIF global, which is already set by then.
+    }
+    return sandbox.GIF;
+}
 
 describe('build pipeline smoke', () => {
     // Bun's test runner randomizes test order (see `bunfig.toml`), so we run
@@ -213,5 +280,50 @@ describe('build pipeline smoke', () => {
         if(pageWorldSource.includes(pageWorldEntryComment)) {
             expect(source).toContain(pageWorldEntryComment);
         }
+    });
+
+    /**
+     * gif_creator export gate. `gif.js` is bundled into `background.js` and its
+     * constructor MUST reach `globalThis.GIF` for the export encoder to work.
+     * Because gif.js is a UMD bundled under Bun's `__commonJS`, the UMD's own
+     * global-install branch is unreachable; the build wrapper assigns
+     * `globalThis.GIF = GIF` explicitly. This evaluates the actual built bundle
+     * and asserts the constructor landed — catching the Bun CJS-interop break
+     * that the byte-size check (`background.js` is non-empty) cannot.
+     */
+    it('installs the gif.js GIF constructor onto globalThis in background.js', async () => {
+        const backgroundPath = path.resolve(RESOURCES_DIR, 'background.js');
+        const source = await Bun.file(backgroundPath).text();
+        const gif = evalBundleGifGlobal(source);
+        expect(typeof gif,
+            'globalThis.GIF must be a constructor function in the built background bundle '
+            + '(gif_creator export reads globalThis.GIF; a bundler-interop regression here '
+            + 'silently makes every export throw NotSupported)'
+        ).toBe('function');
+    });
+
+    /**
+     * gif.worker.js is the only gif.js artifact that ships standalone (the
+     * encoder spawns it via `runtime.getURL`). gif.js itself is bundled into
+     * background.js, NOT copied — so the WAR list must reference gif.worker.js
+     * and MUST NOT reference gif.js (a WAR entry pointing at a non-existent
+     * packaged file is misleading config and a plausible Transporter
+     * validation rejection).
+     */
+    it('ships gif.worker.js and lists it as a web_accessible_resource, but not gif.js', async () => {
+        const workerFile = Bun.file(path.resolve(RESOURCES_DIR, 'gif.worker.js'));
+        expect(await workerFile.exists(), 'gif.worker.js should be copied into Resources').toBe(true);
+        expect(workerFile.size, 'gif.worker.js should be non-empty').toBeGreaterThan(0);
+
+        // gif.js must NOT ship as a standalone file (it is bundled).
+        const standaloneGifJs = Bun.file(path.resolve(RESOURCES_DIR, 'gif.js'));
+        expect(await standaloneGifJs.exists(), 'gif.js must NOT ship standalone (it is bundled into background.js)').toBe(false);
+
+        const manifestPath = path.resolve(RESOURCES_DIR, 'manifest.json');
+        const parsed = JSON.parse(await Bun.file(manifestPath).text()) as ManifestShape;
+        const allWarResources = parsed.web_accessible_resources.flatMap(w => w.resources);
+        expect(allWarResources).toContain('gif.worker.js');
+        // A WAR entry for gif.js would point at a file that does not exist.
+        expect(allWarResources).not.toContain('gif.js');
     });
 });

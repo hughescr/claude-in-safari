@@ -11,13 +11,25 @@
  * active tab in the given window. We deliberately don't crop or rescale at
  * this layer — callers do that.
  *
- * ## ImageId allocation
+ * ## ImageId allocation + in-session byte retention
  *
  * `imageId` is an opaque token like `img_<base36 timestamp>_<seq>` that
- * identifies a captured image across calls. P11 will store the underlying
- * bytes on disk so that `upload_image` (which receives an `imageId`) can re-
- * read them. For v1 the id is purely informational — the caller already has
- * the data URL in hand.
+ * identifies a captured image across calls. Every successful capture both
+ * mints an id AND retains the captured PNG `dataUrl` in a small bounded
+ * in-memory store ({@link IMAGE_STORE} / {@link resolveImageBytes}) so that
+ * `upload_image` (which receives an `imageId`) can resolve the bytes back to
+ * set onto a page `<input type=file>` without the caller having to re-supply
+ * them.
+ *
+ * The store is **in-session only**: it lives in the background page's heap and
+ * is FIFO-evicted at {@link MAX_RETAINED_IMAGES}. If Safari idle-unloads the
+ * background page between a screenshot and a later `upload_image`, the bytes
+ * are gone — the same documented unload-loss surface as `gif_creator`'s frame
+ * buffer. `upload_image` returns a typed error for an unknown id rather than
+ * uploading wrong/empty bytes. Persisting bytes across unload (disk /
+ * `chrome.storage`) is deferred (matches the original P11 note); for now an
+ * `imageId` is only resolvable within the same background-page session that
+ * minted it.
  */
 
 import { TabActivationLostError, TabNotFoundError } from '../../errors';
@@ -94,6 +106,72 @@ function allocateImageId(): string {
     return id;
 }
 
+/**
+ * Hard cap on the number of captured images whose bytes are retained in the
+ * in-session {@link IMAGE_STORE}. Mirrors the bounded-buffer discipline used
+ * everywhere else in the capture module (`gif_creator` per-tab frame caps,
+ * `MAX_GIF_TABS`): an unbounded id→dataUrl map would let a model that loops
+ * `computer screenshot` accrete megabytes of PNG data without limit.
+ *
+ * 32 retained images at ~500 KB each bounds the contribution to a few MB.
+ * `upload_image` only ever resolves the MOST RECENT handful of screenshots in
+ * practice, so a small FIFO window is sufficient; older ids fall out and
+ * resolve to `undefined` (a typed not-found at the `upload_image` boundary).
+ */
+const MAX_RETAINED_IMAGES = 32;
+
+/**
+ * In-session imageId → PNG `dataUrl` store. Insertion-ordered (`Map`), so the
+ * first key is the oldest; FIFO-evicted at {@link MAX_RETAINED_IMAGES}.
+ * Module-singleton because a background-page restart naturally clears it —
+ * acceptable for the best-effort in-session retention contract (see the
+ * file-level "in-session byte retention" note).
+ */
+const IMAGE_STORE = new Map<string, string>();
+
+/**
+ * Mint a fresh imageId for `dataUrl` AND retain the bytes in the in-session
+ * store so `upload_image` can resolve them later. FIFO-evicts the oldest
+ * entry when the store is at capacity.
+ *
+ * This is the single mint site for captures — both the verify-and-retry
+ * success path and the no-`tabs.query` fall-through route through it, so every
+ * imageId a caller ever sees has its bytes retained (subject to FIFO eviction
+ * / background-page unload).
+ */
+function mintRetainedImage(dataUrl: string): string {
+    const id = allocateImageId();
+    if(IMAGE_STORE.size >= MAX_RETAINED_IMAGES) {
+        // Map iteration is insertion-ordered; the first key is the oldest.
+        const oldest = IMAGE_STORE.keys().next().value;
+        if(oldest !== undefined) {
+            IMAGE_STORE.delete(oldest);
+        }
+    }
+    IMAGE_STORE.set(id, dataUrl);
+    return id;
+}
+
+/**
+ * Resolve a previously-minted `imageId` back to its captured PNG `dataUrl`.
+ * Returns `undefined` when the id was never minted in this background-page
+ * session, or its bytes have been FIFO-evicted / lost to an idle-unload.
+ *
+ * Consumed by `upload_image` (`src/extension/capture/upload-image.ts`) to turn
+ * a screenshot reference into the file bytes it sets onto a page file input.
+ */
+export function resolveImageBytes(imageId: string): string | undefined {
+    return IMAGE_STORE.get(imageId);
+}
+
+/**
+ * Test helper. Production never calls this. Clears the in-session image store
+ * so module-singleton state from one Bun test file doesn't bleed into another.
+ */
+export function resetImageStoreForTesting(): void {
+    IMAGE_STORE.clear();
+}
+
 interface ScreenshotResult {
     imageId: string
     format:  'png'
@@ -141,7 +219,7 @@ async function tryActivateVerifyCapture(
     try {
         const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
         return {
-            imageId: allocateImageId(),
+            imageId: mintRetainedImage(dataUrl),
             format:  'png',
             dataUrl,
         };
@@ -257,7 +335,7 @@ export async function captureTabScreenshot(
         await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
         const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
         return {
-            imageId: allocateImageId(),
+            imageId: mintRetainedImage(dataUrl),
             format:  'png',
             dataUrl,
         };

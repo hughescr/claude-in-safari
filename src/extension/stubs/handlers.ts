@@ -46,9 +46,12 @@ function buildNotSupportedHandler(message: string, data: Record<string, unknown>
  *
  * Returns a handler that:
  *   1. Calls {@link validateRefId} on `params.ref` (when present, per the
- *      tool schema — `file_upload.ref` is required, `upload_image.ref` is
- *      optional and may be absent if `coordinate` is supplied instead).
+ *      tool schema — `file_upload.ref` is required).
  *   2. Falls through to {@link buildNotSupportedHandler} on success.
+ *
+ * Currently only `file_upload` uses this (with `refRequired: true`);
+ * `upload_image` was promoted out of the stub set to a real ref-only handler
+ * (`src/extension/capture/upload-image.ts`).
  */
 function buildRefAwareNotSupportedHandler(
     tool: string,
@@ -97,21 +100,6 @@ export function buildFileUploadHandler(): StubHandler {
         'file_upload requires the native bridge to read host filesystem paths. '
         + "For now, please use Safari's standard file picker UI.",
         { tool: 'file_upload', requires: 'native_bridge' }
-    );
-}
-
-/**
- * `upload_image` — same constraint as `file_upload`: drag-and-drop or file
- * input population from a captured screenshot needs the native bridge to
- * synthesize a `DataTransfer` payload with real file bytes.
- */
-export function buildUploadImageHandler(): StubHandler {
-    return buildRefAwareNotSupportedHandler(
-        'upload_image',
-        false,
-        'upload_image requires the native bridge to synthesize a DataTransfer '
-        + 'with file bytes.',
-        { tool: 'upload_image', requires: 'native_bridge' }
     );
 }
 

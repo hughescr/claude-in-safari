@@ -7,10 +7,13 @@
  *   - `start_recording` — begin a periodic capture timer for the tab. No-op
  *     if already recording.
  *   - `stop_recording`  — clear the timer; keep the captured frames.
- *   - `export`          — encode frames into a GIF and (optionally) trigger a
- *     download. **NotSupported in v1** — the encoder requires the P7 build
- *     pipeline to ship a worker bundle. The frame collection still works so
- *     the encoder can swap in later without a protocol change.
+ *   - `export`          — encode the retained PNG frames into an animated GIF
+ *     (via the bundled `gif.js` + `gif.worker.js`) and, when `download` is not
+ *     explicitly `false`, deliver the bytes through `chrome.downloads`. The
+ *     result reports `gifSize` (bytes) and, on a download, the `downloadId` and
+ *     `filename`. This is a **download-only** surface: the encoded bytes are
+ *     handed to the browser's download manager, NOT returned inline in the
+ *     result (the wire envelope carries no image block for `gif_creator`).
  *   - `clear`           — drop captured frames and any timer state.
  *
  * ## v1 limitations (documented inline; not bugs)
@@ -30,11 +33,15 @@
  *   honors `devicePixelRatio` but the polyfill in some Safari versions caps
  *   at 1× under throttled capture.
  * - **No click overlays** — the Chrome upstream uses Chrome DevTools Protocol
- *   to draw click indicators on each frame. WebExtensions has no equivalent;
- *   the indicators would need a content-script overlay (planned: future
- *   phase) or a native compositor (P11).
- * - **No GIF encoding in v1** — see `export` action; `gif.js` is in the
- *   package.json dependency list but the worker bundle path is owned by P7.
+ *   to draw click indicators on each frame, plus drag-path arrows, action
+ *   labels, a progress bar, and a watermark (the `options.show*` schema
+ *   fields). WebExtensions has no CDP frame-compositing path; the encoder here
+ *   emits the raw captured viewport frames only. The `options.show*` flags are
+ *   accepted (schema parity) but ignored; `options.quality` IS honored.
+ * - **Download-only export** — `export` encodes the retained PNG frames with
+ *   `gif.js` and hands the resulting Blob to `chrome.downloads.download`. The
+ *   bytes are NOT returned inline in the tool result; the result carries
+ *   `gifSize` / `downloadId` / `filename` metadata only.
  *
  * ## Bounded buffer (Pass #9 fix)
  *
@@ -74,6 +81,7 @@
  */
 
 import {
+    InternalError,
     InvalidParamsError,
     InvalidStateError,
     NotSupportedError,
@@ -81,6 +89,62 @@ import {
 } from '../../errors';
 import { isObject } from '../../utils';
 import type { CaptureBrowserApi } from './screenshot';
+
+/**
+ * Minimal slice of `gif.js`'s `GIF` encoder we depend on. `gif.js` is a
+ * vendored UMD bundle (`web_accessible_resource`); the background page
+ * constructs `new GIF({ workerScript, quality })`, pushes each decoded frame
+ * with {@link GifEncoder.addFrame}, listens for the `'finished'` event, and
+ * calls {@link GifEncoder.render}.
+ *
+ * Typed structurally (not via `@types/gif.js`, which doesn't exist) and
+ * injected through {@link GifEncoderApi} so unit tests can swap a deterministic
+ * stub for the real worker-backed encoder.
+ */
+export interface GifEncoder {
+    addFrame: (
+        frame: CanvasImageSource | CanvasRenderingContext2D,
+        opts?: { delay?: number, copy?: boolean }
+    ) => void
+    on:     (event: 'finished', cb: (blob: Blob) => void) => void
+    render: () => void
+}
+
+/** Factory for a {@link GifEncoder}; production wraps the `gif.js` global. */
+export interface GifEncoderApi {
+    create: (opts: { workerScript: string, quality: number }) => GifEncoder
+}
+
+/**
+ * Slice of `chrome.downloads` used to deliver the encoded GIF. Production wraps
+ * `browser.downloads.download`; tests pass a spy that records the args and
+ * returns a synthetic id.
+ */
+export interface DownloadsApi {
+    download: (opts: { url: string, filename: string, saveAs?: boolean }) => Promise<number>
+}
+
+/**
+ * Object-URL + frame-decode helpers the export path needs from the background
+ * page's DOM globals (`URL.createObjectURL`, `runtime.getURL`, and a data-URL →
+ * drawable decoder). Injected so the handler is unit-testable without a real
+ * browser/canvas.
+ */
+export interface GifPlatformApi {
+    /** Resolve a packaged resource (e.g. `gif.worker.js`) to a loadable URL. */
+    getResourceUrl:  (path: string) => string
+    /** Wrap a Blob in an object URL for `chrome.downloads`. */
+    createObjectUrl: (blob: Blob) => string
+    /** Release an object URL once the download has been handed off. */
+    revokeObjectUrl: (url: string) => void
+    /**
+     * Decode a PNG data URL into something `GifEncoder.addFrame` accepts
+     * (an `ImageBitmap`, `HTMLCanvasElement`, or 2D context). Returns the
+     * drawable plus its pixel dimensions so the encoder/canvas can be sized to
+     * the first frame.
+     */
+    decodeFrame:     (dataUrl: string) => Promise<{ frame: CanvasImageSource, width: number, height: number }>
+}
 
 /** ~5fps. Tunable in a future phase if perf data warrants. */
 const CAPTURE_INTERVAL_MS = 200;
@@ -278,7 +342,23 @@ interface GifCreatorParams {
     tabId:     number
     download?: boolean
     filename?: string
+    /**
+     * Parsed from the schema's `options` object. Only `quality` is honored by
+     * the Safari encoder (1-30, lower = better/slower; default 10). The visual
+     * overlay flags (`showClickIndicators` etc.) are accepted at the schema
+     * level for parity but ignored — WebExtensions has no CDP frame-compositing
+     * path. See the file header "No click overlays" limitation.
+     */
+    quality?:  number
 }
+
+/**
+ * `gif.js` clamps quality to 1-30 (lower = better, slower). Default 10 matches
+ * the upstream schema's documented default.
+ */
+const DEFAULT_GIF_QUALITY = 10;
+const MIN_GIF_QUALITY = 1;
+const MAX_GIF_QUALITY = 30;
 
 interface GifCreatorResult {
     tabId:             number
@@ -311,7 +391,7 @@ function parseParams(raw: unknown): GifCreatorParams {
     if(!isObject(raw)) {
         throw new InvalidParamsError('gif_creator: params must be an object');
     }
-    const { action, tabId, download, filename } = raw;
+    const { action, tabId, download, filename, options } = raw;
     if(action !== 'start_recording' && action !== 'stop_recording' && action !== 'export' && action !== 'clear') {
         throw new InvalidParamsError(`gif_creator: unknown action "${String(action)}"`, { received: action });
     }
@@ -331,7 +411,41 @@ function parseParams(raw: unknown): GifCreatorParams {
     if(typeof filename === 'string') {
         out.filename = filename;
     }
+    const quality = parseQualityOption(options);
+    if(quality !== undefined) {
+        out.quality = quality;
+    }
     return out;
+}
+
+/**
+ * Extract + validate `options.quality` from the schema's `options` object.
+ * Only `quality` is consumed; the visual overlay flags are accepted but
+ * ignored (no CDP compositing path on Safari). A present-but-malformed
+ * `quality` is rejected at the boundary; an absent one defers to
+ * {@link DEFAULT_GIF_QUALITY} downstream.
+ */
+function parseQualityOption(options: unknown): number | undefined {
+    if(options === undefined) {
+        return undefined;
+    }
+    if(!isObject(options)) {
+        throw new InvalidParamsError('gif_creator: options must be an object', { received: options });
+    }
+    const { quality } = options;
+    if(quality === undefined) {
+        return undefined;
+    }
+    if(typeof quality !== 'number' || !Number.isFinite(quality)) {
+        throw new InvalidParamsError('gif_creator: options.quality must be a number', { received: quality });
+    }
+    if(quality < MIN_GIF_QUALITY || quality > MAX_GIF_QUALITY) {
+        throw new InvalidParamsError(
+            `gif_creator: options.quality must be between ${MIN_GIF_QUALITY.toString()} and ${MAX_GIF_QUALITY.toString()}`,
+            { received: quality }
+        );
+    }
+    return quality;
 }
 
 /**
@@ -393,8 +507,108 @@ function elapsedMs(state: GifTabState, timerApi: GifTimerApi): number {
 }
 
 interface GifCreatorDeps {
-    browser:   CaptureBrowserApi
-    timerApi?: GifTimerApi
+    browser:    CaptureBrowserApi
+    timerApi?:  GifTimerApi
+    /**
+     * GIF encoder factory. Defaults to {@link defaultGifEncoderApi}, which
+     * wraps the `gif.js` UMD global packaged in the background page. Tests
+     * inject a deterministic stub.
+     */
+    encoder?:   GifEncoderApi
+    /**
+     * `chrome.downloads`-backed delivery channel. Defaults to undefined; the
+     * handler probes `deps.downloads` at export time and falls through to a
+     * runtime-capability error if absent (Safari without the `downloads`
+     * permission, or a test that doesn't supply it).
+     */
+    downloads?: DownloadsApi
+    /**
+     * Object-URL + frame-decode helpers. Defaults to
+     * {@link defaultGifPlatformApi}, which uses the background page's DOM
+     * globals. Tests inject deterministic stubs.
+     */
+    platform?:  GifPlatformApi
+}
+
+/**
+ * Production {@link GifEncoderApi}: wraps the `gif.js` UMD global. `gif.js`
+ * installs `globalThis.GIF` when its bundle evaluates (the build copies it into
+ * the extension Resources and the background page loads it). Constructed lazily
+ * at `create()` time so a missing global surfaces as a clear runtime error from
+ * the export path rather than a module-load crash.
+ */
+const defaultGifEncoderApi: GifEncoderApi = {
+    create: (opts) => {
+        // boundary cast: `gif.js` is a vendored UMD bundle with no @types; it
+        // installs a `GIF` constructor on the global. We read it through an
+        // `unknown` cast and trust the structural `GifEncoder` shape.
+        const ctor = (globalThis as Record<string, unknown>).GIF as
+            (new (o: { workers?: number, quality: number, workerScript: string }) => GifEncoder) | undefined;
+        if(ctor === undefined) {
+            throw new NotSupportedError(
+                'gif_creator: the GIF encoder (gif.js) is not available in this background page.',
+                { tool: 'gif_creator', action: 'export', requires: 'gif_encoder_bundle' }
+            );
+        }
+        return new ctor({ quality: opts.quality, workerScript: opts.workerScript });
+    },
+};
+
+/**
+ * Production {@link GifPlatformApi}: uses the background page's DOM globals.
+ * The background is a classic background PAGE (not an MV3 service worker — see
+ * `manifest.ts`), so `Image`, `document`/`<canvas>`, `URL.createObjectURL`,
+ * and `runtime.getURL` are all available here.
+ */
+const defaultGifPlatformApi: GifPlatformApi = {
+    getResourceUrl: (path) => {
+        // boundary cast: `chrome.runtime.getURL` is present in the background
+        // page; typed loosely to avoid a hard @types/chrome dependency.
+        const runtime = (globalThis as { chrome?: { runtime?: { getURL?: (p: string) => string } } }).chrome?.runtime;
+        if(runtime?.getURL === undefined) {
+            throw new NotSupportedError(
+                'gif_creator: runtime.getURL is unavailable; cannot locate the GIF worker.',
+                { tool: 'gif_creator', action: 'export', requires: 'gif_encoder_bundle' }
+            );
+        }
+        return runtime.getURL(path);
+    },
+    createObjectUrl: blob => URL.createObjectURL(blob),
+    revokeObjectUrl: (url) => { URL.revokeObjectURL(url); },
+    decodeFrame:     decodeFrameViaImage,
+};
+
+/**
+ * Decode a PNG data URL into a drawable, sized canvas using the background
+ * page's `Image` + `<canvas>`. Returns the canvas (a valid `CanvasImageSource`
+ * for `GifEncoder.addFrame`) and its dimensions.
+ *
+ * Uses `Image` + `onload` rather than `createImageBitmap` because the latter is
+ * not uniformly available on Safari's background page across versions; an
+ * `<img>` decode is the lowest-common-denominator path.
+ */
+async function decodeFrameViaImage(dataUrl: string): Promise<{ frame: CanvasImageSource, width: number, height: number }> {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+        img.addEventListener('load', () => {
+            resolve();
+        });
+        img.addEventListener('error', () => {
+            reject(new Error('gif_creator: failed to decode a captured frame'));
+        });
+        img.src = dataUrl;
+    });
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if(ctx === null) {
+        throw new InternalError('gif_creator: could not acquire a 2D canvas context for frame encoding', { tool: 'gif_creator', action: 'export' });
+    }
+    ctx.drawImage(img, 0, 0);
+    return { frame: canvas, width, height };
 }
 
 export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown, ctx: unknown) => Promise<GifCreatorResult> {
@@ -409,7 +623,11 @@ export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown, 
                 return stopRecording(parsed, deps.browser, timerApi);
             }
             case 'export': {
-                return exportRecording(parsed, timerApi);
+                return exportRecording(parsed, timerApi, {
+                    encoder:   deps.encoder ?? defaultGifEncoderApi,
+                    downloads: deps.downloads,
+                    platform:  deps.platform ?? defaultGifPlatformApi,
+                });
             }
             case 'clear': {
                 return clearRecording(parsed, timerApi);
@@ -818,27 +1036,136 @@ async function stopRecording(
     };
 }
 
-function exportRecording(params: GifCreatorParams, timerApi: GifTimerApi): never {
-    // V1 stub: encoder integration ships when the build pipeline bundles the
-    // gif.js worker as a `web_accessible_resource`. Throw with enough detail
-    // that callers can either skip the action or fall back to consuming the
-    // raw frames.
+interface ExportDeps {
+    encoder:    GifEncoderApi
+    downloads?: DownloadsApi
+    platform:   GifPlatformApi
+}
+
+/** Frame inter-delay in the encoded GIF, matching the ~5fps capture cadence. */
+const GIF_FRAME_DELAY_MS = CAPTURE_INTERVAL_MS;
+
+/**
+ * Encode the retained PNG frames into an animated GIF and (unless
+ * `download === false`) deliver the bytes via `chrome.downloads`.
+ *
+ * Failure modes, all typed:
+ *   - zero retained frames → `InvalidStateError` (nothing to encode; the
+ *     retained frames are untouched so the caller can record more first).
+ *   - encoder/worker unavailable (gif.js not packaged, runtime.getURL missing)
+ *     → `NotSupportedError(requires: 'gif_encoder_bundle')` — surfaced from the
+ *     default encoder/platform deps so a misbuilt bundle degrades cleanly
+ *     rather than throwing an opaque internal error.
+ *   - `download !== false` but `chrome.downloads` is unavailable →
+ *     `NotSupportedError(requires: 'downloads_permission')`.
+ *
+ * On success the result carries `gifSize` (bytes) plus, when a download fired,
+ * `downloadId` and the resolved `filename`. The encoded bytes are NOT returned
+ * inline (download-only surface).
+ */
+async function exportRecording(
+    params: GifCreatorParams,
+    timerApi: GifTimerApi,
+    deps: ExportDeps
+): Promise<GifCreatorResult> {
     const state = stateByTab.get(params.tabId);
-    const data: Record<string, unknown> = {
-        tool:       'gif_creator',
-        requires:   'gif_encoder_bundle',
-        action:     'export',
-        frameCount: state?.frames.length ?? 0,
-        durationMs: state === undefined ? 0 : elapsedMs(state, timerApi),
-    };
-    if(typeof params.filename === 'string') {
-        data.filename = params.filename;
+    const frames = state?.frames ?? [];
+    if(frames.length === 0) {
+        // Nothing to encode. Distinct from a missing tab: the recorder slot may
+        // exist but hold no frames (export before any capture, or after clear).
+        throw new InvalidStateError(
+            'gif_creator: export has no frames to encode — start_recording and capture at least one frame first.',
+            { tool: 'gif_creator', action: 'export', tabId: params.tabId, frameCount: 0 }
+        );
     }
-    throw new NotSupportedError(
-        'gif_creator: export action requires the GIF encoder bundle. '
-        + 'Frames captured so far are retained — call action="clear" to drop them.',
-        data
-    );
+    const blob = await encodeFramesToGif(frames, params.quality ?? DEFAULT_GIF_QUALITY, deps);
+    const durationMs = state === undefined ? 0 : elapsedMs(state, timerApi);
+    const out: GifCreatorResult = {
+        tabId:      params.tabId,
+        action:     'export',
+        frameCount: frames.length,
+        durationMs,
+        gifSize:    blob.size,
+    };
+    // `download` defaults to true for export (per the schema: "Always set this
+    // to true for the 'export' action"). Only an explicit `false` skips
+    // delivery — useful for callers that just want the encoded size.
+    if(params.download !== false) {
+        const { downloadId, filename } = await deliverGif(blob, params, deps);
+        out.downloadId = downloadId;
+        out.filename = filename;
+    }
+    return out;
+}
+
+/**
+ * Drive the `gif.js` encoder: size it to the first frame, draw + add every
+ * frame, then resolve with the finished Blob. Frames whose dimensions differ
+ * from frame 0 are drawn onto the same-sized first-frame canvas (top-left), so
+ * a mid-recording viewport resize doesn't desync the GIF — `captureVisibleTab`
+ * already yields uniform viewport dimensions in practice.
+ */
+async function encodeFramesToGif(
+    frames: readonly string[],
+    quality: number,
+    deps: ExportDeps
+): Promise<Blob> {
+    const workerScript = deps.platform.getResourceUrl('gif.worker.js');
+    const gif = deps.encoder.create({ workerScript, quality });
+    const finished = new Promise<Blob>((resolve, reject) => {
+        gif.on('finished', (blob) => {
+            if(blob.size === 0) {
+                reject(new Error('gif_creator: encoder produced an empty GIF'));
+                return;
+            }
+            resolve(blob);
+        });
+    });
+    // Decode + add frames sequentially. The decode is async (image load); doing
+    // it in order keeps frame ordering deterministic and bounds peak memory to
+    // one decoded canvas at a time on top of the retained PNG strings.
+    for(const dataUrl of frames) {
+        // eslint-disable-next-line no-await-in-loop -- frames must be decoded and added in capture order; parallel decode would scramble ordering
+        const { frame } = await deps.platform.decodeFrame(dataUrl);
+        gif.addFrame(frame, { delay: GIF_FRAME_DELAY_MS, copy: true });
+    }
+    gif.render();
+    return finished;
+}
+
+/**
+ * Hand the encoded GIF Blob to `chrome.downloads`. Resolves the filename
+ * (caller-supplied or a `recording-<ts>.gif` default) and the numeric
+ * downloadId, then revokes the object URL.
+ */
+async function deliverGif(
+    blob: Blob,
+    params: GifCreatorParams,
+    deps: ExportDeps
+): Promise<{ downloadId: number, filename: string }> {
+    if(deps.downloads === undefined) {
+        throw new NotSupportedError(
+            'gif_creator: the browser download channel (chrome.downloads) is unavailable; '
+            + 'cannot deliver the encoded GIF. Retry with download:false to get the encoded size only.',
+            { tool: 'gif_creator', action: 'export', requires: 'downloads_permission' }
+        );
+    }
+    const filename = params.filename ?? defaultGifFilename();
+    const url = deps.platform.createObjectUrl(blob);
+    try {
+        const downloadId = await deps.downloads.download({ url, filename });
+        return { downloadId, filename };
+    } finally {
+        deps.platform.revokeObjectUrl(url);
+    }
+}
+
+/**
+ * Default export filename: `recording-<base36 timestamp>.gif`. Deterministic
+ * within a millisecond; the schema documents `recording-[timestamp].gif`.
+ */
+function defaultGifFilename(): string {
+    return `recording-${Date.now().toString(36)}.gif`;
 }
 
 function clearRecording(params: GifCreatorParams, timerApi: GifTimerApi): GifCreatorResult {

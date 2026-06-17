@@ -56,7 +56,7 @@
       }
     },
     {
-      "name": "export-not-supported",
+      "name": "export-ok",
       "request": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000122",
@@ -69,20 +69,50 @@
         },
         "mcpUuid": "A1B2C3D4E5F6"
       },
-      "responseErr": {
+      "responseOk": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000122",
         "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabId": 1,
+          "action": "export",
+          "frameCount": 5,
+          "durationMs": 1000,
+          "gifSize": 20480,
+          "downloadId": 7,
+          "filename": "recording-abc123.gif"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "export-no-frames",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000124",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": {
+          "action": "export",
+          "tabId": 9,
+          "download": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000124",
+        "kind": "tool_response",
         "ok": false,
         "error": {
-          "code": "not_supported",
-          "message": "gif_creator: export action requires the GIF encoder bundle. Frames captured so far are retained — call action=\"clear\" to drop them.",
-          "requires": "gif_encoder_bundle",
+          "code": "invalid_state",
+          "message": "gif_creator: export has no frames to encode — start_recording and capture at least one frame first.",
           "data": {
             "tool": "gif_creator",
             "action": "export",
-            "frameCount": 0,
-            "durationMs": 0
+            "tabId": 9,
+            "frameCount": 0
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"
