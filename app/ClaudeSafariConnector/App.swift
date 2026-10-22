@@ -638,9 +638,25 @@ struct ClaudeSafariConnectorApp {
             || url.lastPathComponent == MailboxLocation.acceptSocketFileName
     }
 
-    /// Safety margin, NOT a substitute for fixing descriptor leaks. Only the
-    /// soft limit changes. Darwin can reject values above OPEN_MAX even when
-    /// rlim_max is infinity; kern.maxfilesperproc can impose a lower ceiling.
+    /// Soft descriptor limit the worker asks for. A safety margin, NOT a
+    /// substitute for fixing descriptor leaks.
+    static let workerFileLimitCeiling: rlim_t = 4096
+
+    /// Pure target computation for `raiseWorkerFileLimit`: the soft limit to
+    /// request, or nil when no raise is needed. Never lowers `soft`; clamps to
+    /// the hard limit (which may be `RLIM_INFINITY`, a huge number, so the
+    /// fixed `workerFileLimitCeiling` bounds it) and, when known and positive,
+    /// to `kern.maxfilesperproc` (Darwin rejects soft values above it even when
+    /// the hard limit is infinity).
+    static func workerFileLimitTarget(soft: rlim_t, hard: rlim_t, kernelMaxFilesPerProc: Int32?) -> rlim_t? {
+        var target = min(hard, workerFileLimitCeiling)
+        if let kernelMaxFilesPerProc, kernelMaxFilesPerProc > 0 {
+            target = min(target, rlim_t(kernelMaxFilesPerProc))
+        }
+        return target > soft ? target : nil
+    }
+
+    /// Only the soft limit changes (see `workerFileLimitTarget`).
     static func raiseWorkerFileLimit(logger: Logger) {
         var limit = rlimit()
         guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else {
@@ -651,21 +667,15 @@ struct ClaudeSafariConnectorApp {
         var kernelMax: Int32 = 0
         var size = MemoryLayout.size(ofValue: kernelMax)
         let hasKernelMax = sysctlbyname("kern.maxfilesperproc", &kernelMax, &size, nil, 0) == 0
-        var target = min(limit.rlim_max, rlim_t(4096))
-        if hasKernelMax && kernelMax > 0 { target = min(target, rlim_t(kernelMax)) }
-        if target > old {
+        if let target = workerFileLimitTarget(
+            soft: old, hard: limit.rlim_max, kernelMaxFilesPerProc: hasKernelMax ? kernelMax : nil
+        ) {
             limit.rlim_cur = target
+            // The target is already clamped to the hard limit and
+            // kern.maxfilesperproc, so there is no smaller value that could
+            // succeed where this fails; log it and keep the existing limit.
             if setrlimit(RLIMIT_NOFILE, &limit) != 0 {
-                let firstError = errno
-                // OPEN_MAX is a conservative fallback, never lower an existing limit.
-                target = min(target, rlim_t(OPEN_MAX))
-                if target > old {
-                    limit.rlim_cur = target
-                    if setrlimit(RLIMIT_NOFILE, &limit) != 0 {
-                        logger.warning("[worker] setrlimit(NOFILE) fallback failed: \(errno, privacy: .public)")
-                    }
-                }
-                logger.warning("[worker] setrlimit(NOFILE) initial attempt failed: \(firstError, privacy: .public)")
+                logger.warning("[worker] setrlimit(NOFILE → \(target, privacy: .public)) failed: \(errno, privacy: .public)")
             }
         }
         if getrlimit(RLIMIT_NOFILE, &limit) == 0 {
@@ -817,7 +827,7 @@ struct ClaudeSafariConnectorApp {
                 // Swift's name lookup for `flock` resolves to the C struct type
                 // (`struct flock` used by fcntl F_SETLK) rather than the BSD
                 // `flock(2)` function. Disambiguate via dlsym, matching the
-                // same pattern used in IPCMailbox.flockSyscall.
+                // same pattern used in `mcpFlockSyscall` (MCPSocketChannel.swift).
                 let flockFn: @convention(c) (Int32, Int32) -> Int32 = {
                     let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
                     return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)

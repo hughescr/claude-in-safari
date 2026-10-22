@@ -205,6 +205,13 @@ final class IPCMailbox: @unchecked Sendable {
         if lockFd >= 0 { close(lockFd) }
     }
 
+    #if DEBUG
+    /// Test hook: the serial I/O queue the dispatch sources (and therefore their
+    /// cancel handlers) run on. Lets fd-leak tests drain pending cancel handlers
+    /// deterministically (`queue.sync {}`) instead of polling a wall-clock window.
+    var testHookIPCQueue: DispatchQueue { ipcQueue }
+    #endif
+
     /// Initialize a mailbox for a specific MCP server instance.
     ///
     /// Resolves the socket path via `MailboxLocation.socketURL(appGroupId:mcpUUID:)`.
@@ -296,36 +303,31 @@ final class IPCMailbox: @unchecked Sendable {
         //     descriptive error rather than the generic "open failed" so
         //     operators can distinguish a tampering attempt from a truly
         //     unwritable directory.
-        let lFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard lFd >= 0 else {
-            let e = errno
-            if e == ELOOP {
-                logger.error("Refusing to open lockfile: symlink at \(lockPath, privacy: .public) (security)")
-                throw POSIXError(.ELOOP)
-            }
-            logger.error("open(lockfile) failed: \(e, privacy: .public) at \(lockPath, privacy: .public)")
-            throw POSIXError(.init(rawValue: e) ?? .EIO)
-        }
-        // LOCK_NB means "don't block if another holder has it"; we get
-        // EWOULDBLOCK and surface that as EADDRINUSE so callers see a
-        // canonical "already-listening" signal regardless of whether
-        // the contention was with the lock or with bind.
         //
-        // Swift's name lookup for `flock` finds both the C struct type
-        // (`struct flock` used by fcntl F_SETLK) and the BSD `flock(2)`
-        // function at the same name. Plain `Darwin.flock(_:_:)` gets
-        // parsed as the type initializer. We disambiguate by binding
-        // the function via an explicit C function-pointer signature.
-        let flockFn: @convention(c) (Int32, Int32) -> Int32 = Self.flockSyscall
-        if flockFn(lFd, LOCK_EX | LOCK_NB) != 0 {
-            let e = errno
-            close(lFd)
-            if e == EWOULDBLOCK {
-                logger.error("Another mailbox holds the lock at \(lockPath, privacy: .public); refusing to bind")
-                throw POSIXError(.EADDRINUSE)
-            }
-            logger.error("flock() failed: \(e, privacy: .public) at \(lockPath, privacy: .public)")
+        // `SocketLockFile.openLocked` does the open + flock(LOCK_EX|LOCK_NB)
+        // (LOCK_NB: "don't block if another holder has it") and then verifies
+        // by fstat/lstat dev+inode that the inode we locked is still the one at
+        // `lockPath` — the startup reaper may unlink an aged orphan `.lock`
+        // between our open and flock, which would otherwise leave two starters
+        // each "owning" the path (one on an unlinked inode). Contention is
+        // surfaced as EADDRINUSE so callers see a canonical "already-listening"
+        // signal regardless of whether the contention was with the lock or bind.
+        let lFd: Int32
+        switch SocketLockFile.openLocked(path: lockPath) {
+        case .locked(let fd):
+            lFd = fd
+        case .contended:
+            logger.error("Another mailbox holds the lock at \(lockPath, privacy: .public); refusing to bind")
+            throw POSIXError(.EADDRINUSE)
+        case .symlink:
+            logger.error("Refusing to open lockfile: symlink at \(lockPath, privacy: .public) (security)")
+            throw POSIXError(.ELOOP)
+        case .failed(let e):
+            logger.error("open/flock(lockfile) failed: \(e, privacy: .public) at \(lockPath, privacy: .public)")
             throw POSIXError(.init(rawValue: e) ?? .EIO)
+        case .raced:
+            logger.error("lockfile \(lockPath, privacy: .public) kept changing identity during acquisition; refusing to bind")
+            throw POSIXError(.EAGAIN)
         }
         // From here on: we hold the lock. Any throw must close lFd to
         // release it before propagating. Successful return assigns lFd
@@ -496,19 +498,6 @@ final class IPCMailbox: @unchecked Sendable {
 
         logger.info("Mailbox listening at \(path, privacy: .public)")
     }
-
-    /// `flock(2)` resolved via dlsym so its name can't collide with
-    /// the `struct flock` C type (which Swift's name lookup prefers in
-    /// declarative position). Resolved once at process load.
-    /// `RTLD_DEFAULT == -2` on Darwin (per `man 3 dlsym`); `dlsym`
-    /// returns the same address as the linker would for libSystem's
-    /// `flock`, so calling through the resolved pointer is identical
-    /// to a direct C call. `force_unwrap` is safe: `flock` is in
-    /// libSystem on every macOS we support.
-    private static let flockSyscall: @convention(c) (Int32, Int32) -> Int32 = {
-        let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
-        return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
-    }()
 
     /// Best-effort: lstat the path and unlink only if we recognize it as
     /// a stale mailbox artifact. Throws on attack-tells (symlink/dir at

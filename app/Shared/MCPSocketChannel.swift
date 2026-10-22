@@ -113,12 +113,14 @@ enum MCPSocketFrameIO {
     /// nanoseconds), `poll(2)`s for readability before every `read(2)` and
     /// throws `.timeout` once the deadline passes, so a peer that never writes
     /// (or stalls mid-frame) cannot block the caller forever.
-    private static func readExactly(fd: Int32, count: Int, deadlineNanos: UInt64? = nil) throws -> Data {
+    private static func readExactly(
+        fd: Int32, count: Int, deadlineNanos: UInt64? = nil, clock: () -> UInt64 = monotonicNanos
+    ) throws -> Data {
         guard count > 0 else { return Data() }
         var out = Data(capacity: count)
         var buf = [UInt8](repeating: 0, count: min(count, 65_536))
         while out.count < count {
-            if let deadlineNanos { try waitReadable(fd: fd, deadlineNanos: deadlineNanos) }
+            if let deadlineNanos { try waitReadable(fd: fd, deadlineNanos: deadlineNanos, clock: clock) }
             let want = min(buf.count, count - out.count)
             let n = buf.withUnsafeMutableBufferPointer { p -> Int in
                 guard let base = p.baseAddress else { return 0 }
@@ -148,18 +150,26 @@ enum MCPSocketFrameIO {
     /// Like `readFrame(fd:)` but throws `.timeout` if the whole frame has not
     /// arrived within `timeoutSeconds` (monotonic clock; the budget covers the
     /// prefix AND the body, not each read).
-    static func readFrame(fd: Int32, timeoutSeconds: Double) throws -> Data {
+    ///
+    /// `clock` (monotonic nanoseconds) is injectable so tests can drive the
+    /// whole-frame deadline arithmetic without any real waiting.
+    static func readFrame(
+        fd: Int32, timeoutSeconds: Double, clock: () -> UInt64 = monotonicNanos
+    ) throws -> Data {
         let window = UInt64(max(timeoutSeconds, 0) * 1_000_000_000)
-        let (deadline, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(window)
-        return try readFrame(fd: fd, deadlineNanos: overflow ? UInt64.max : deadline)
+        let (deadline, overflow) = clock().addingReportingOverflow(window)
+        return try readFrame(fd: fd, deadlineNanos: overflow ? UInt64.max : deadline, clock: clock)
     }
+
+    /// Default monotonic clock: `DispatchTime` uptime nanoseconds.
+    static func monotonicNanos() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 
     /// Block (via `poll(2)`) until `fd` is readable or `deadlineNanos` passes.
     /// POLLHUP/POLLERR/POLLNVAL fall through so the following `read(2)` reports
     /// the real EOF/errno rather than masquerading as a timeout.
-    private static func waitReadable(fd: Int32, deadlineNanos: UInt64) throws {
+    private static func waitReadable(fd: Int32, deadlineNanos: UInt64, clock: () -> UInt64) throws {
         while true {
-            let now = DispatchTime.now().uptimeNanoseconds
+            let now = clock()
             guard now < deadlineNanos else { throw MCPSocketChannelError.timeout }
             // Round the remaining time UP to whole ms so we never spin on a
             // sub-millisecond remainder; clamp to Int32.
@@ -174,8 +184,10 @@ enum MCPSocketFrameIO {
         }
     }
 
-    private static func readFrame(fd: Int32, deadlineNanos: UInt64?) throws -> Data {
-        let prefixData = try readExactly(fd: fd, count: 4, deadlineNanos: deadlineNanos)
+    private static func readFrame(
+        fd: Int32, deadlineNanos: UInt64?, clock: () -> UInt64 = monotonicNanos
+    ) throws -> Data {
+        let prefixData = try readExactly(fd: fd, count: 4, deadlineNanos: deadlineNanos, clock: clock)
         let length = prefixData.withUnsafeBytes { ptr -> UInt32 in
             ptr.loadUnaligned(as: UInt32.self).bigEndian
         }
@@ -183,7 +195,67 @@ enum MCPSocketFrameIO {
         guard len <= MailboxFraming.maxFrameBytes else {
             throw MCPSocketChannelError.frameTooLarge
         }
-        return try readExactly(fd: fd, count: len, deadlineNanos: deadlineNanos)
+        return try readExactly(fd: fd, count: len, deadlineNanos: deadlineNanos, clock: clock)
+    }
+}
+
+// MARK: - Identity-verified lockfile acquisition (reaper-race safe)
+
+/// Open + `flock(LOCK_EX|LOCK_NB)` a socket sidecar `.lock`, then PROVE the held
+/// inode is still the one at `path`.
+///
+/// Why: the startup reaper (`App.reaperSweep`) may unlink an aged orphan `.lock`
+/// between a starter's `open` and its `flock`. The reaper only unlinks while
+/// holding the lock on the inode it verified, but a starter that opened the same
+/// inode just before the unlink can then win the flock on an UNLINKED inode while
+/// a second starter creates a fresh file at the same path and also wins its lock
+/// — two owners of one socket path. After the flock succeeds we therefore
+/// `fstat(fd)` vs `lstat(path)` (dev+ino); on a mismatch, or if the path is gone,
+/// the lock is meaningless: close and retry from `open` (bounded).
+enum SocketLockFile {
+    enum Outcome: Equatable {
+        /// The flock is held on the inode currently at the path.
+        case locked(fd: Int32)
+        /// Another live holder owns the flock.
+        case contended
+        /// A symlink sits at the lock path (attack tell).
+        case symlink
+        /// `open` / `flock` failed with this errno.
+        case failed(errno: Int32)
+        /// The path kept changing identity under us for `maxAttempts` tries.
+        case raced
+    }
+
+    /// - Parameter afterFlock: test seam, called with the 0-based attempt number
+    ///   right after a successful flock and before the identity check, to
+    ///   simulate a reaper unlink/recreate landing in that window.
+    static func openLocked(
+        path: String,
+        maxAttempts: Int = 5,
+        afterFlock: (Int) -> Void = { _ in }
+    ) -> Outcome {
+        for attempt in 0..<maxAttempts {
+            let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                let e = errno
+                return e == ELOOP ? .symlink : .failed(errno: e)
+            }
+            if mcpFlockSyscall(fd, LOCK_EX | LOCK_NB) != 0 {
+                let e = errno
+                Darwin.close(fd)
+                return e == EWOULDBLOCK ? .contended : .failed(errno: e)
+            }
+            afterFlock(attempt)
+            var held = stat()
+            var onDisk = stat()
+            if fstat(fd, &held) == 0, lstat(path, &onDisk) == 0,
+               held.st_dev == onDisk.st_dev, held.st_ino == onDisk.st_ino {
+                return .locked(fd: fd)
+            }
+            // Unlinked or replaced since we opened it: this lock guards nothing.
+            Darwin.close(fd)
+        }
+        return .raced
     }
 }
 
@@ -199,23 +271,26 @@ enum MCPSocketListenerBringup {
     static func bind(
         socketURL: URL,
         backlog: Int32,
-        logger: Logger
+        logger: Logger,
+        afterLockForTesting: (Int) -> Void = { _ in }
     ) throws -> (listenFd: Int32, lockFd: Int32) {
         let lockPath = socketURL.path + ".lock"
-        let lFd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard lFd >= 0 else {
-            let e = errno
-            if e == ELOOP {
-                logger.error("MCPSocket: symlink at lockfile \(lockPath, privacy: .public) (refusing)")
-                throw MCPSocketChannelError.unsafePath
-            }
+        // Identity-verified acquisition: the reaper may unlink an aged orphan
+        // lock between our open and flock (see `SocketLockFile`).
+        let lFd: Int32
+        switch SocketLockFile.openLocked(path: lockPath, afterFlock: afterLockForTesting) {
+        case .locked(let fd):
+            lFd = fd
+        case .contended:
+            throw MCPSocketChannelError.addressInUse
+        case .symlink:
+            logger.error("MCPSocket: symlink at lockfile \(lockPath, privacy: .public) (refusing)")
+            throw MCPSocketChannelError.unsafePath
+        case .failed(let e):
             throw MCPSocketChannelError.bindFailed(errno: e)
-        }
-        if mcpFlockSyscall(lFd, LOCK_EX | LOCK_NB) != 0 {
-            let e = errno
-            close(lFd)
-            if e == EWOULDBLOCK { throw MCPSocketChannelError.addressInUse }
-            throw MCPSocketChannelError.bindFailed(errno: e)
+        case .raced:
+            logger.error("MCPSocket: lockfile \(lockPath, privacy: .public) kept changing identity during acquisition")
+            throw MCPSocketChannelError.bindFailed(errno: EAGAIN)
         }
         // From here, we hold the lock; any throw must close lFd to release it.
         var committed = false
@@ -245,6 +320,15 @@ enum MCPSocketListenerBringup {
         // main() is the primary guard; SO_NOSIGPIPE covers this fd in isolation.
         var nosig: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+        // Non-blocking listen fd: `MCPSocketListener.accept` polls first, then
+        // accept(2)s; a peer that vanishes in between yields EAGAIN (re-poll)
+        // instead of parking the thread in a blocking accept forever.
+        let listenFlags = fcntl(fd, F_GETFL, 0)
+        guard listenFlags >= 0, fcntl(fd, F_SETFL, listenFlags | O_NONBLOCK) == 0 else {
+            let e = errno
+            close(fd)
+            throw MCPSocketChannelError.bindFailed(errno: e)
+        }
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -310,6 +394,11 @@ public final class MCPSocketConnection: @unchecked Sendable {
         self.fd = fd
     }
 
+    #if DEBUG
+    /// Test hook: the raw fd, to assert file-status flags.
+    var testHookFd: Int32 { fd }
+    #endif
+
     /// Send one raw frame body. Throws `.closed` if the peer has gone or
     /// `close()` has already been called.
     public func send(_ body: Data) throws {
@@ -368,13 +457,25 @@ public final class MCPSocketListener: @unchecked Sendable {
     private var lockFd: Int32 = -1
     private let lock = NSLock()
     private var started = false
+    /// Longest single `poll(2)` wait inside `accept`, so a `stop()` (which does
+    /// not wake a poller on a closed fd) is noticed promptly. Injectable so tests
+    /// can use a tiny value instead of waiting out a real second.
+    private let pollSliceMilliseconds: Int32
 
     public init(socketURL: URL,
                 logger: Logger = Logger(subsystem: "com.rungie.claude-in-safari",
-                                        category: "MCPSocketListener")) {
+                                        category: "MCPSocketListener"),
+                pollSliceMilliseconds: Int32 = 1000) {
         self.socketURL = socketURL
         self.logger = logger
+        self.pollSliceMilliseconds = max(1, pollSliceMilliseconds)
     }
+
+    #if DEBUG
+    /// Test hook: the live listen fd (-1 when stopped), so tests can assert it is
+    /// non-blocking and drive `accept(2)` on an empty queue directly.
+    var testHookListenFd: Int32 { lock.withLock { listenFd } }
+    #endif
 
     /// The path this listener owns. Exposed for cleanup wiring.
     public var path: String { socketURL.path }
@@ -395,40 +496,52 @@ public final class MCPSocketListener: @unchecked Sendable {
     }
 
     /// Block (up to `timeoutSeconds`, if given) until a peer connects; return
-    /// the accepted connection. With `timeoutSeconds == nil` this blocks
-    /// forever (the `worker.accept.sock` model: wait for the next shim across
-    /// the worker lifetime). With a finite timeout it `poll(2)`s the listen fd
-    /// first and throws `.timeout` if no peer arrives in the window — used by
+    /// the accepted connection. With `timeoutSeconds == nil` this waits
+    /// indefinitely (the `worker.accept.sock` model: wait for the next shim across
+    /// the worker lifetime). With a finite timeout it throws `.timeout` if no
+    /// peer arrives in the window — used by
     /// the per-session `.mcp.sock` relay accept, which must NOT leak its thread
     /// + bound socket + flock if the shim dies or gives up after binding.
     /// Throws `.closed` if the listener was stopped, `.io` on a fatal accept
     /// error.
+    ///
+    /// The listen fd is `O_NONBLOCK`: we `poll(2)` for readability (in slices of
+    /// at most `pollSliceMilliseconds`, so `stop()` is noticed even for an
+    /// unbounded wait) and then `accept(2)`. If the peer vanished between
+    /// poll-readable and accept, `accept(2)` returns EAGAIN/EWOULDBLOCK instead
+    /// of parking the thread forever; that is "no connection yet — re-poll", and
+    /// the next `poll` blocks, so it cannot hot-spin.
     public func accept(timeoutSeconds: Double? = nil) throws -> MCPSocketConnection {
+        let deadlineNanos: UInt64? = timeoutSeconds.map {
+            let (sum, overflow) = DispatchTime.now().uptimeNanoseconds
+                .addingReportingOverflow(UInt64(max($0, 0) * 1_000_000_000))
+            return overflow ? UInt64.max : sum
+        }
         while true {
             let lfd = lock.withLock { listenFd }
             guard lfd >= 0 else { throw MCPSocketChannelError.closed }
 
-            if let timeoutSeconds {
-                // poll(2) the listen fd for readability (a pending connection)
-                // before the blocking accept(2). A 0 return means the window
-                // elapsed with no peer; surface `.timeout` so the caller can
-                // tear the half-built session down rather than block forever.
-                var pfd = pollfd(fd: lfd, events: Int16(POLLIN), revents: 0)
-                let ms = Int32((timeoutSeconds * 1000).rounded())
-                let pr = poll(&pfd, 1, ms)
-                if pr == 0 {
-                    throw MCPSocketChannelError.timeout
-                }
-                if pr < 0 {
-                    let e = errno
-                    if e == EINTR { continue }
-                    throw MCPSocketChannelError.io(errno: e)
-                }
-                if (pfd.revents & Int16(POLLNVAL)) != 0 {
-                    // Do not disguise an unexpectedly invalid fd as a stop.
-                    if lock.withLock({ !started }) { throw MCPSocketChannelError.closed }
-                    throw MCPSocketChannelError.io(errno: EBADF)
-                }
+            var waitMs = pollSliceMilliseconds
+            if let deadlineNanos {
+                // Elapsed window → `.timeout` so the caller can tear the
+                // half-built session down rather than block forever. Round the
+                // remainder UP to whole ms so we never spin on a sub-ms tail.
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard now < deadlineNanos else { throw MCPSocketChannelError.timeout }
+                waitMs = min(waitMs, Int32(min((deadlineNanos - now + 999_999) / 1_000_000, UInt64(Int32.max))))
+            }
+            var pfd = pollfd(fd: lfd, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, waitMs)
+            if pr == 0 { continue }   // slice elapsed; loop top re-checks deadline / stop
+            if pr < 0 {
+                let e = errno
+                if e == EINTR { continue }
+                throw MCPSocketChannelError.io(errno: e)
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                // Do not disguise an unexpectedly invalid fd as a stop.
+                if lock.withLock({ !started }) { throw MCPSocketChannelError.closed }
+                throw MCPSocketChannelError.io(errno: EBADF)
             }
 
             var addr = sockaddr_un()
@@ -439,6 +552,10 @@ public final class MCPSocketListener: @unchecked Sendable {
                 }
             }
             if cfd >= 0 {
+                // BSD accepted sockets INHERIT O_NONBLOCK from the (non-blocking)
+                // listen fd; the connection's frame I/O is blocking by design.
+                let flags = fcntl(cfd, F_GETFL, 0)
+                if flags >= 0 { _ = fcntl(cfd, F_SETFL, flags & ~O_NONBLOCK) }
                 // Belt-and-braces SO_NOSIGPIPE on accepted fd.
                 var nosig: Int32 = 1
                 setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig,
@@ -447,7 +564,7 @@ public final class MCPSocketListener: @unchecked Sendable {
             }
             let e = errno
             switch e {
-            case EINTR, ECONNABORTED:
+            case EINTR, ECONNABORTED, EAGAIN, EWOULDBLOCK:
                 continue
             default:
                 // Preserve errno unless stop() actually closed the listener.

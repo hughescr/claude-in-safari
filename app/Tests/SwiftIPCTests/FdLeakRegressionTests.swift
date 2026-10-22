@@ -12,7 +12,10 @@ import Darwin
 /// limit (256) was hit and `accept()` failed.
 ///
 /// These tests start/stop/release many mailboxes (and socket listeners) and
-/// assert the process-wide open-fd count does not grow.
+/// assert the process-wide open-fd count does not grow. They are deterministic
+/// and never wait on wall-clock time: the asynchronous cancel handlers all run
+/// on each mailbox's serial `ipcQueue`, which the tests drain explicitly via
+/// `IPCMailbox.testHookIPCQueue` before asserting.
 final class FdLeakRegressionTests: XCTestCase {
 
     /// Number of currently open fds in this process.
@@ -25,17 +28,13 @@ final class FdLeakRegressionTests: XCTestCase {
         return n
     }
 
-    /// Wait (bounded) for the fd count to settle at or below `ceiling`.
-    /// Cancel handlers run asynchronously on the mailbox's queue, so the
-    /// count converges shortly after release rather than instantly.
-    private func settledFdCount(atMost ceiling: Int, timeout: TimeInterval = 5) -> Int {
-        let deadline = Date().addingTimeInterval(timeout)
-        var count = openFdCount()
-        while count > ceiling && Date() < deadline {
-            usleep(20_000)
-            count = openFdCount()
+    /// Run every cancel handler already scheduled on `queues` to completion.
+    /// A cancel handler enqueued from inside another queue block lands behind a
+    /// `sync {}` submitted in between, so drain a few rounds (chain depth is 2).
+    private func drain(_ queues: [DispatchQueue]) {
+        for _ in 0..<3 {
+            for queue in queues { queue.sync {} }
         }
-        return count
     }
 
     private func tempSocketURL(_ tag: String) -> URL {
@@ -45,20 +44,25 @@ final class FdLeakRegressionTests: XCTestCase {
 
     private let iterations = 120  // comfortably beyond the 256-fd limit / 2
 
+    /// Warm up first-use lazy fds (logger, dispatch, etc.) so they are not
+    /// counted as growth, then return the baseline.
+    private func warmedBaseline() throws -> Int {
+        let warm = IPCMailbox(socketURL: tempSocketURL("warm"))
+        let queue = warm.testHookIPCQueue
+        try warm.start()
+        warm.stop()
+        drain([queue])
+        return openFdCount()
+    }
+
     func testIPCMailboxStartStopReleaseDoesNotLeakFds() throws {
-        // Warm up: first-use lazy fds (logger, dispatch, etc.) must not be
-        // counted as growth.
-        do {
-            let warm = IPCMailbox(socketURL: tempSocketURL("warm"))
-            try warm.start()
-            warm.stop()
-        }
-        _ = settledFdCount(atMost: 0, timeout: 0.5)
-        let baseline = openFdCount()
+        let baseline = try warmedBaseline()
+        var queues: [DispatchQueue] = []
 
         for i in 0..<iterations {
             try autoreleasepool {
                 let mailbox = IPCMailbox(socketURL: tempSocketURL("m\(i)"))
+                queues.append(mailbox.testHookIPCQueue)
                 try mailbox.start()
                 mailbox.stop()
                 // `mailbox` released at end of scope, before the async
@@ -66,7 +70,8 @@ final class FdLeakRegressionTests: XCTestCase {
             }
         }
 
-        let after = settledFdCount(atMost: baseline)
+        drain(queues)
+        let after = openFdCount()
         XCTAssertLessThanOrEqual(
             after, baseline,
             "IPCMailbox leaked \(after - baseline) fd(s) across \(iterations) start/stop/release cycles"
@@ -74,51 +79,45 @@ final class FdLeakRegressionTests: XCTestCase {
     }
 
     func testIPCMailboxWithConnectedClientDoesNotLeakFds() throws {
-        do {
-            let warm = IPCMailbox(socketURL: tempSocketURL("warm"))
-            try warm.start()
-            warm.stop()
-        }
-        _ = settledFdCount(atMost: 0, timeout: 0.5)
-        let baseline = openFdCount()
+        let baseline = try warmedBaseline()
+        var queues: [DispatchQueue] = []
 
         for i in 0..<40 {
             let url = tempSocketURL("c\(i)")
             let client = MCPSocketClient(socketURL: url)
             try autoreleasepool {
                 let mailbox = IPCMailbox(socketURL: url)
+                queues.append(mailbox.testHookIPCQueue)
                 try mailbox.start()
                 try client.connect()
-                // Give the accept handler a moment to promote the peer so the
-                // client read source exists when we stop.
-                usleep(5_000)
+                // No wait for the accept handler: stop() races it by design, and
+                // both orders (peer promoted before stop, or still in the
+                // backlog) must release every fd.
                 mailbox.stop()
             }
             client.disconnect()
         }
 
-        let after = settledFdCount(atMost: baseline)
+        drain(queues)
+        let after = openFdCount()
         XCTAssertLessThanOrEqual(after, baseline, "leaked \(after - baseline) fd(s) with connected clients")
     }
 
     func testIPCMailboxReleasedWithoutStopDoesNotLeakFds() throws {
-        do {
-            let warm = IPCMailbox(socketURL: tempSocketURL("warm"))
-            try warm.start()
-            warm.stop()
-        }
-        _ = settledFdCount(atMost: 0, timeout: 0.5)
-        let baseline = openFdCount()
+        let baseline = try warmedBaseline()
+        var queues: [DispatchQueue] = []
 
         for i in 0..<40 {
             try autoreleasepool {
                 let mailbox = IPCMailbox(socketURL: tempSocketURL("n\(i)"))
+                queues.append(mailbox.testHookIPCQueue)
                 try mailbox.start()
                 // No stop(): deinit must reclaim listen + lock fds.
             }
         }
 
-        let after = settledFdCount(atMost: baseline)
+        drain(queues)
+        let after = openFdCount()
         XCTAssertLessThanOrEqual(after, baseline, "leaked \(after - baseline) fd(s) without stop()")
     }
 
@@ -137,6 +136,8 @@ final class FdLeakRegressionTests: XCTestCase {
                 try listener.start(backlog: 1)
                 let client = MCPSocketClient(socketURL: url)
                 try client.connect()
+                // The connection is already queued in the backlog, so the
+                // accept returns immediately; the timeout is only a hang guard.
                 let conn = try listener.accept(timeoutSeconds: 2)
                 conn.close()
                 client.disconnect()
@@ -144,7 +145,9 @@ final class FdLeakRegressionTests: XCTestCase {
             }
         }
 
-        let after = settledFdCount(atMost: baseline, timeout: 2)
+        // Listener/client/connection fds close synchronously (stop/deinit), so
+        // there is nothing asynchronous to wait for.
+        let after = openFdCount()
         XCTAssertLessThanOrEqual(
             after, baseline,
             "MCPSocketListener/Client/Connection leaked \(after - baseline) fd(s)"

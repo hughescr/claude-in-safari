@@ -106,7 +106,7 @@ final class UIWindowClaim {
         // Swift's name resolution prefers the C struct `struct flock` (used
         // by `fcntl F_SETLK`) over the BSD `flock(2)` syscall whenever both
         // share the name `flock`. Resolve via dlsym — the same pattern used
-        // by `IPCMailbox.flockSyscall` and the reaper in `App.swift`.
+        // by `SocketLockFile` / `mcpFlockSyscall` and the reaper in `App.swift`.
         //
         // `RTLD_DEFAULT` is represented as bitPattern -2 on Darwin.
         // `force_unwrap` is safe: `flock` is a libSystem symbol present on
