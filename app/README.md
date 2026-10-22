@@ -219,28 +219,47 @@ signature, notarizes via `xcrun notarytool` (keychain profile
 extension **without** the "Allow Unsigned Extensions" toggle.
 
 The script prints `git describe --tags --dirty` before building and in its
-summary. A dirty source tree is rejected unless `--allow-dirty` is explicit;
-that escape is for development, not reproducible releases. After `bun run
-build` and `xcodegen generate`, source changes cause an error listing the
-files, including when `--allow-dirty` was used. Commit/fix generator output
-before rebuilding.
+summary; a checkout without a reachable tag gets a clear error. A dirty tree
+is rejected unless `--allow-dirty` is explicit (development only). If only
+untracked files make it dirty, the displayed source version also carries
+`+untracked`; the bundle version remains the git description. Untracked
+symlinks/directories/nested repos that cannot be fingerprinted are rejected
+with a path-specific message rather than silently hashing outside the tree.
+Source fingerprints are checked after `bun run build` / `xcodegen generate`
+**and after archive/export**, before notarization: the archive's pre-build
+script regenerates the TS bundle too. HEAD must not move, and both exported
+app/appex short versions must equal the git version captured at startup.
+Commit/fix any reported generator drift before rebuilding, even when using
+`--allow-dirty`.
 
-After notarization, immediately before replacement, it lists browser hosts
-(Safari and conservatively any Safari Technology Preview), connector UI,
-worker, appex, and stdio shims with PIDs and parent clients, then asks once
-to close them. Browsers are quit gracefully, the worker job is booted out,
-and connector processes receive TERM then KILL if needed. Retries handle
-respawns; an appex-only respawn loop does not strand the install. A browser
-that refuses to quit stops installation rather than losing unsaved work.
-Without a TTY, live processes require `--yes`. Cancelling shutdown retains
-the notarized export.
+A cheap preflight validates wait settings and rejects live processes without
+`--yes` when stdin **and stdout** are not both TTYs, before building/notarizing.
+It does not stop anything. After notarization, immediately before replacement,
+it inventories executable paths (not an argv-based prefilter), lists browser
+hosts (Safari and conservatively any Safari Technology Preview), connector
+UI, worker, appex, and shims with PIDs/parent clients, and asks once to close
+them. Non-/Applications connector processes from other builds/test hosts are
+shown in a separate labelled group; approving also stops those listed copies.
+Browsers quit gracefully through a bounded Apple Event, only if still running.
+The worker job is booted out and connector processes receive TERM then KILL
+if needed. Retries handle respawns; an appex-only respawn loop does not strand
+the install. A browser refusing to quit stops installation rather than losing
+unsaved work. Piped output (including `| tee`) requires `--yes` if shutdown is
+needed, avoiding a hidden prompt. Cancelling requires re-running the installer;
+there is no exported-build reuse mode.
 
 Stale LaunchServices registrations are cleaned before building and again
-**after copying**. Archive/export app and appex products under the build
-directory are explicitly unregistered; temporary bundles are then removed
-to prevent re-registration. The installed app and appex are force-registered,
-and `lsregister -dump` plus `pluginkit` verify only `/Applications` remains.
-The notarized zip is retained under `$TMPDIR`. Optional flags:
+**after copying**. Discovered stray bundles are **unregistered, never deleted**,
+including other agents' `$TMPDIR` build products. Only this invocation's
+explicitly recreated archive/export output directories are removed after
+copying. The installed app and appex are force-registered, then
+`lsregister -dump` and all-version `pluginkit` listings are checked with a
+bounded retry for registration-election lag. Only `/Applications` may remain.
+If verification never succeeds, installation reports failure and an optional
+`--reset-tcc` request is **not** performed; resolve registrations and rerun.
+If macOS refuses to unregister another build, that build is still never
+deleted: retire its products manually before retrying.
+The notarized zip remains under `$TMPDIR`. Optional flags:
 
 ```bash
 app/scripts/build-and-install.sh --dry-run-processes # read-only process inventory; no build
@@ -254,9 +273,12 @@ After installation, reopen Safari and check Settings → Extensions →
 **MCP Connector** is enabled. Reconnect MCP clients (Claude Desktop,
 ChatGPT, Claude Code `/mcp`) because stopping shims disconnects sessions.
 Approve any Automation, Accessibility, and background-helper prompts.
-For deterministic shutdown tests, `INSTALL_PROCESS_POLL_SECONDS` (default
-1), `INSTALL_PROCESS_WAIT_POLLS` (10), and `INSTALL_PROCESS_MAX_ATTEMPTS`
-(5) control bounded waits; set the interval to 0 with fake processes only.
+Bounded waits use `INSTALL_PROCESS_POLL_SECONDS` (default 1),
+`INSTALL_PROCESS_WAIT_POLLS` (10), `INSTALL_PROCESS_MAX_ATTEMPTS` (5),
+`INSTALL_BROWSER_QUIT_TIMEOUT_SECONDS` (5), `INSTALL_REGISTRATION_MAX_ATTEMPTS`
+(5), and `INSTALL_REGISTRATION_POLL_SECONDS` (1). Poll intervals may be 0
+for deterministic tests with fake processes/services; counts/timeouts must
+be positive integers. All settings are validated before building.
 `bun run test:scripts` runs the committed installer regression tests plus
 ShellCheck (also included in `test:full`). It requires `shellcheck`; the
 tests use fake processes/build tools, an injected TTY predicate, zero-time

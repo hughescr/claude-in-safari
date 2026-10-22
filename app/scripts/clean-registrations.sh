@@ -19,50 +19,26 @@
 #
 # Idempotent and safe to run repeatedly.
 #
-# Attempts lsregister -u for every stray bundle. TMPDIR products are then
-# removed and garbage-collected too: some macOS releases return -10814 for
-# unindexed temporary paths. Only the /Applications install is retained.
-# --verify-only prints LS + pluginkit registrations without changing them.
-
-set -euo pipefail
+# Attempts lsregister -u for every stray bundle, then garbage-collects orphaned
+# records. It NEVER deletes discovered bundles: other builds may be using them.
+# --verify-only prints/checks LS + pluginkit without changing registrations.
+# --unregister-only defers verification until the caller registers its install.
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 VERIFY_ONLY=0
-case "${1:-}" in
-    --verify-only) VERIFY_ONLY=1; shift ;;
-    --help|-h) echo "Usage: clean-registrations.sh [--verify-only]"; exit 0 ;;
-    "") ;;
-    *) echo "error: unknown option: $1" >&2; exit 1 ;;
-esac
-[[ $# -eq 0 ]] || { echo "error: unexpected arguments: $*" >&2; exit 1; }
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
-# Resolve TMPDIR to its canonical /private/... path so comparisons work.
-TMPDIR_REAL="${TMPDIR%/}"
-TMPDIR_REAL="$(cd "$TMPDIR_REAL" 2>/dev/null && pwd -P || echo "$TMPDIR_REAL")"
-
-# ---------------------------------------------------------------------------
-# Classify a path as "under TMPDIR" or not.  TMPDIR on macOS typically
-# resolves to /private/var/folders/..., which Spotlight excludes from
-# indexing — lsregister -u fails with -10814 there.
-# ---------------------------------------------------------------------------
-is_tmpdir_path() {
-    local p="$1"
-    # Resolve symlinks in the given path for a reliable prefix check.
-    local real_p
-    real_p="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P || echo "$p")"
-    [[ "$real_p" == "${TMPDIR_REAL}" || "$real_p" == "${TMPDIR_REAL}/"* ]] \
-        || [[ "$real_p" == "/private/var/folders/"* ]] \
-        || [[ "$p" == "/private/var/folders/"* ]] \
-        || [[ "$p" == "/tmp/claude"* ]] \
-        || [[ "$p" == "/private/tmp/claude"* ]]
+UNREGISTER_ONLY=0
+parse_args() {
+    case "${1:-}" in
+        --verify-only) VERIFY_ONLY=1; shift ;;
+        --unregister-only) UNREGISTER_ONLY=1; shift ;;
+        --help|-h) echo "Usage: clean-registrations.sh [--verify-only|--unregister-only]"; exit 0 ;;
+        "") ;;
+        *) echo "error: unknown option: $1" >&2; exit 1 ;;
+    esac
+    [[ $# -eq 0 ]] || { echo "error: unexpected arguments: $*" >&2; exit 1; }
 }
 
-# Track state for the gc pass and summary.
 found_any=0
-need_gc=0
 
 # ---------------------------------------------------------------------------
 # Unregister a .app or .appex via the correct mechanism for its location.
@@ -73,15 +49,6 @@ unregister_bundle() {
     [[ "$path" != "/Applications/MCP Connector.app" && "$path" != "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]] || return 0
     echo "  lsregister -u: $path"
     "$LSREGISTER" -u "$path" 2>/dev/null || true
-    if is_tmpdir_path "$path"; then
-        if [[ -d "$path" ]]; then
-            echo "  rm -rf (temporary build product; prevents re-registration): $path"
-            rm -rf "$path" 2>/dev/null || echo "  warning: rm -rf failed for $path" >&2
-        else
-            echo "  already removed (will gc): $path"
-        fi
-        need_gc=1
-    fi
     found_any=1
 }
 
@@ -114,7 +81,7 @@ scan_dir() {
 # grep -A2 identifier loses the path entirely. Match exact IDs, not prefixes.
 registered_paths() {
     awk '
-        /^bundle id:/ { path = "" }
+        /^(bundle|plugin) id:/ { path = "" }
         /^[[:space:]]*path:/ {
             path = $0
             sub(/^[[:space:]]*path:[[:space:]]*/, "", path)
@@ -185,6 +152,11 @@ verify_registrations() {
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi
+set -euo pipefail
+parse_args "$@"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TMPDIR_REAL="$(cd "${TMPDIR%/}" && pwd -P)"
 if [[ ! -x "$LSREGISTER" ]]; then
     echo "error: lsregister not found at expected path:" >&2
     echo "  $LSREGISTER" >&2
@@ -209,7 +181,7 @@ scan_dir "${PROJECT_DIR}/build"
 scan_dir "${HOME}/Library/Developer/Xcode/DerivedData"
 
 # ---------------------------------------------------------------------------
-# TMPDIR-based build paths. These need rm -rf + lsregister -gc (not -u).
+# TMPDIR-based build paths are unregistered, never deleted.
 # ---------------------------------------------------------------------------
 
 echo "Scanning TMPDIR build directories..."
@@ -230,17 +202,16 @@ done
 scan_ls_dump
 
 # ---------------------------------------------------------------------------
-# Run lsregister -gc once to sweep orphaned entries (path-less records left
-# behind by rm -rf of TMPDIR bundles, or stale entries from the dump scan).
+# Sweep orphaned entries left by build outputs the caller already removed.
 # ---------------------------------------------------------------------------
-if [[ "$need_gc" -eq 1 ]] || [[ "$found_any" -eq 0 ]]; then
-    echo "Running lsregister -gc to sweep orphaned entries..."
-    "$LSREGISTER" -gc 2>/dev/null || true
-fi
+echo "Running lsregister -gc to sweep orphaned entries..."
+"$LSREGISTER" -gc 2>/dev/null || true
 
 if [[ "$found_any" -eq 0 ]]; then
     echo "No stray MCP Connector.app registrations found."
 fi
 
-echo
-verify_registrations
+if [[ "$UNREGISTER_ONLY" -ne 1 ]]; then
+    echo
+    verify_registrations
+fi

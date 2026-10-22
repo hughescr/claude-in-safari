@@ -25,15 +25,6 @@
 #                  after install (use when consent was attributed to a stale
 #                  build artifact; the app will re-prompt on next tool call).
 
-set -euo pipefail
-
-# ---------------------------------------------------------------------------
-# Anchor at repo root regardless of where the script is invoked from.
-# ---------------------------------------------------------------------------
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-cd "${REPO_ROOT}"
-
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
@@ -68,17 +59,19 @@ Options:
 USAGE
 }
 
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --skip-clean)  SKIP_CLEAN=1; shift ;;
-        --reset-tcc)   RESET_TCC=1;  shift ;;
-        --allow-dirty) ALLOW_DIRTY=1; shift ;;
-        --yes)        ASSUME_YES=1; shift ;;
-        --dry-run-processes) DRY_RUN_PROCESSES=1; shift ;;
-        --help|-h)     usage; exit 0 ;;
-        *)             echo "error: unknown flag: $1" >&2; usage >&2; exit 1 ;;
-    esac
-done
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --skip-clean)  SKIP_CLEAN=1; shift ;;
+            --reset-tcc)   RESET_TCC=1; shift ;;
+            --allow-dirty) ALLOW_DIRTY=1; shift ;;
+            --yes)        ASSUME_YES=1; shift ;;
+            --dry-run-processes) DRY_RUN_PROCESSES=1; shift ;;
+            --help|-h)    usage; exit 0 ;;
+            *)            echo "error: unknown flag: $1" >&2; usage >&2; exit 1 ;;
+        esac
+    done
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -92,22 +85,69 @@ die()  { echo "error: $*" >&2; exit 1; }
 PROCESS_POLL_SECONDS="${INSTALL_PROCESS_POLL_SECONDS:-1}"
 PROCESS_WAIT_POLLS="${INSTALL_PROCESS_WAIT_POLLS:-10}"
 PROCESS_MAX_ATTEMPTS="${INSTALL_PROCESS_MAX_ATTEMPTS:-5}"
+BROWSER_QUIT_TIMEOUT_SECONDS="${INSTALL_BROWSER_QUIT_TIMEOUT_SECONDS:-5}"
+REGISTRATION_MAX_ATTEMPTS="${INSTALL_REGISTRATION_MAX_ATTEMPTS:-5}"
+REGISTRATION_POLL_SECONDS="${INSTALL_REGISTRATION_POLL_SECONDS:-1}"
 CLOSED_PROCESSES=()
 PROCESS_PIDS=()
 PROCESS_KINDS=()
 PROCESS_COMMANDS=()
 PROCESS_PARENTS=()
+PROCESS_EXECUTABLES=()
+PROCESS_SCOPES=()
 
 source_fingerprint() (
-    cd "$REPO_ROOT"
+    set -o pipefail
+    cd "$REPO_ROOT" || return 1
     {
-        git status --porcelain
-        git diff --binary HEAD
-        while IFS= read -r -d '' path; do
-            git hash-object -- "$path"
-        done < <(git ls-files --others --exclude-standard -z)
+        git status --porcelain || return 1
+        git diff --binary HEAD || return 1
+        git ls-files --others --exclude-standard -z | while IFS= read -r -d '' path; do
+            if [[ -L "$path" || ! -f "$path" ]]; then
+                echo "error: cannot fingerprint untracked path '$path': directory, symlink, or nested repository. Commit/remove it or add an explicit ignore rule before building." >&2
+                return 1
+            fi
+            git hash-object -- "$path" 2>/dev/null || {
+                echo "error: cannot fingerprint untracked file '$path'; check its readability before building." >&2
+                return 1
+            }
+        done
     } | git hash-object --stdin
 )
+
+capture_source_identity() {
+    GIT_VERSION="$(git describe --tags --dirty 2>/dev/null)" || die "Cannot determine a git version. Ensure this checkout has a reachable release tag (fetch/create tags), then retry."
+    GIT_REVISION="$(git rev-parse HEAD)" || die "Cannot read the source revision."
+    DISPLAY_VERSION="$GIT_VERSION"
+    local untracked
+    untracked="$(git ls-files --others --exclude-standard)" || die "Cannot list untracked source files."
+    [[ -z "$untracked" ]] || DISPLAY_VERSION+="+untracked"
+}
+
+assert_source_unchanged() {
+    local phase="$1" fingerprint
+    fingerprint="$(source_fingerprint)" || die "Source fingerprint failed ${phase}; fix the paths listed above before rebuilding."
+    if [[ "$fingerprint" != "$INITIAL_FINGERPRINT" ]]; then
+        echo "Source status ${phase}:" >&2
+        git -C "$REPO_ROOT" status --short >&2
+        git -C "$REPO_ROOT" diff --name-only HEAD >&2
+        die "Build changed source files ${phase}. Commit/fix generator drift, then rebuild; --allow-dirty does not bypass this check."
+    fi
+}
+
+bundle_short_version() {
+    /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist"
+}
+
+assert_exported_identity() {
+    assert_source_unchanged "after archive/export, before notarization"
+    [[ "$(git rev-parse HEAD)" == "$GIT_REVISION" ]] || die "HEAD moved during the build; rebuild the checked-out version before notarizing."
+    local bundle version
+    for bundle in "$APP_PATH" "$APPEX_PATH"; do
+        version="$(bundle_short_version "$bundle")" || die "Cannot read exported version at $bundle."
+        [[ "$version" == "$GIT_VERSION" ]] || die "Exported version '$version' at '$bundle' does not match starting git version '$GIT_VERSION'. Source/version changed during the build; refusing notarization."
+    done
+}
 
 # Follow ancestors to show a shim's client, not just its shell/helper process.
 parent_client() {
@@ -136,60 +176,75 @@ is_browser() {
 
 enumerate_processes() {
     PROCESS_PIDS=(); PROCESS_KINDS=(); PROCESS_COMMANDS=(); PROCESS_PARENTS=()
-    local candidates status pid command executable kind parent
-    # Filter by executable path again below: pgrep's full-command matches can
-    # otherwise include an editor/test whose arguments merely mention the app.
-    if candidates="$(pgrep -u "$(id -u)" -f '/Contents/(MacOS/(MCP Connector|Safari)|PlugIns/Extension.appex/Contents/MacOS/Extension)')"; then
-        :
-    else
-        status=$?
-        [[ "$status" -eq 1 ]] || die "pgrep failed; cannot safely enumerate running processes."
-        return 0
-    fi
-    while IFS= read -r pid; do
-        [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        command="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || continue
-        executable="$(ps -ww -p "$pid" -o comm= 2>/dev/null)" || continue
+    PROCESS_EXECUTABLES=(); PROCESS_SCOPES=()
+    local snapshot current_uid pid uid command executable kind parent scope
+    # Enumerate executable identities, not argv: symlinks / exec -a can make
+    # a pgrep full-command prefilter miss otherwise relevant processes.
+    snapshot="$(ps -axww -o pid=,uid=,comm=)" || die "ps failed; cannot safely enumerate running processes."
+    current_uid="$(id -u)"
+    while read -r pid uid executable; do
+        [[ "$pid" =~ ^[0-9]+$ && "$uid" == "$current_uid" ]] || continue
+        if [[ -L "$executable" ]]; then
+            executable="$(realpath "$executable")" || continue
+        fi
+        scope="installed"
         case "$executable" in
             */Safari.app/Contents/MacOS/Safari) kind="Safari" ;;
             */Safari\ Technology\ Preview.app/Contents/MacOS/Safari\ Technology\ Preview) kind="Safari Technology Preview (potential extension host)" ;;
             */MCP\ Connector.app/Contents/PlugIns/Extension.appex/Contents/MacOS/Extension) kind="Safari Web Extension" ;;
-            */MCP\ Connector.app/Contents/MacOS/MCP\ Connector)
-                if [[ " $command " == *" --worker "* ]]; then
-                    kind="launchd worker"
-                else
-                    parent="$(ps -p "$pid" -o ppid= 2>/dev/null)" || continue
-                    if [[ "${parent//[[:space:]]/}" == 1 ]]; then
-                        kind="MCP Connector app UI"
-                    else
-                        kind="MCP Connector stdio shim / app"
-                    fi
-                fi ;;
+            */MCP\ Connector.app/Contents/MacOS/MCP\ Connector) kind="MCP Connector" ;;
             *) continue ;;
         esac
+        command="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || continue
+        if [[ "$kind" == "MCP Connector" ]]; then
+            if [[ " $command " == *" --worker "* ]]; then
+                kind="launchd worker"
+            else
+                parent="$(ps -p "$pid" -o ppid= 2>/dev/null)" || continue
+                if [[ "${parent//[[:space:]]/}" == 1 ]]; then
+                    kind="MCP Connector app UI"
+                else
+                    kind="MCP Connector stdio shim / app"
+                fi
+            fi
+        fi
+        if ! is_browser "$kind" && [[ "$executable" != /Applications/MCP\ Connector.app/* ]]; then
+            scope="other"
+        fi
         PROCESS_PIDS+=("$pid")
         PROCESS_KINDS+=("$kind")
         PROCESS_COMMANDS+=("$command")
+        PROCESS_EXECUTABLES+=("$executable")
+        PROCESS_SCOPES+=("$scope")
         PROCESS_PARENTS+=("$(parent_client "$pid")")
-    done <<< "$candidates"
+    done <<< "$snapshot"
 }
 
 list_processes() {
-    local i
+    local i scope
     if [[ "${#PROCESS_PIDS[@]}" -eq 0 ]]; then
         echo "  No running browser/connector processes found."
         return
     fi
-    for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
-        printf '  PID %s — %s' "${PROCESS_PIDS[$i]}" "${PROCESS_KINDS[$i]}"
-        [[ -z "${PROCESS_PARENTS[$i]}" ]] || printf ' — parent client: %s' "${PROCESS_PARENTS[$i]}"
-        printf '\n    %s\n' "${PROCESS_COMMANDS[$i]}"
+    for scope in installed other; do
+        if [[ "$scope" == installed ]]; then
+            echo "  Browser hosts and /Applications connector processes:"
+        else
+            echo "  Non-/Applications connector processes (other builds/test hosts; also stopped if approved):"
+        fi
+        for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+            [[ "${PROCESS_SCOPES[$i]}" == "$scope" ]] || continue
+            printf '    PID %s — %s' "${PROCESS_PIDS[$i]}" "${PROCESS_KINDS[$i]}"
+            [[ -z "${PROCESS_PARENTS[$i]}" ]] || printf ' — parent client: %s' "${PROCESS_PARENTS[$i]}"
+            printf '\n      %s\n      executable: %s\n' "${PROCESS_COMMANDS[$i]}" "${PROCESS_EXECUTABLES[$i]}"
+        done
     done
 }
 
-# A small predicate seam lets sourced tests cover prompting without needing
-# a pseudo-terminal device (unavailable in some sandboxes).
-stdin_is_tty() { [[ -t 0 ]]; }
+# Predicate seams cover both terminal descriptors without needing a pty.
+# Requiring stdout too avoids a hidden prompt when output is piped to tee.
+fd_is_tty() { [[ -t "$1" ]]; }
+stdin_is_tty() { fd_is_tty 0 && fd_is_tty 1; }
 
 approve_process_shutdown() {
     [[ "$ASSUME_YES" -eq 1 ]] && return 0
@@ -199,11 +254,67 @@ approve_process_shutdown() {
     IFS= read -r answer || answer=""
     case "$answer" in
         y|Y|yes|YES) return 0 ;;
-        *) die "Install cancelled; no processes were stopped. The notarized export is retained." ;;
+        *) die "Install cancelled; no processes were stopped. Re-run the installer when ready." ;;
     esac
 }
 
+validate_install_settings() {
+    local value
+    for value in "$PROCESS_WAIT_POLLS" "$PROCESS_MAX_ATTEMPTS" "$BROWSER_QUIT_TIMEOUT_SECONDS" "$REGISTRATION_MAX_ATTEMPTS"; do
+        [[ "$value" =~ ^[1-9][0-9]*$ ]] || die "Install wait/retry/Apple Event timeout counts must be positive integers."
+    done
+    for value in "$PROCESS_POLL_SECONDS" "$REGISTRATION_POLL_SECONDS"; do
+        [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "Install poll intervals must be non-negative numbers."
+    done
+}
+
+preflight_install_processes() {
+    validate_install_settings
+    enumerate_processes
+    if [[ "${#PROCESS_PIDS[@]}" -gt 0 && "$ASSUME_YES" -ne 1 ]] && ! stdin_is_tty; then
+        list_processes
+        die "Running processes require shutdown approval, but stdin/stdout are not both TTYs. Re-run interactively or pass --yes before building/notarizing."
+    fi
+}
+
 process_wait() { sleep "$PROCESS_POLL_SECONDS"; }
+registration_wait() { sleep "$REGISTRATION_POLL_SECONDS"; }
+verify_registration_once() { bash "${SCRIPT_DIR}/clean-registrations.sh" --verify-only; }
+# These directories were explicitly recreated by this invocation before
+# archive/export. Never delete other discovered dev/test products.
+remove_created_build_products() { rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"; }
+verify_installed_registrations() {
+    local attempt
+    for ((attempt = 1; attempt <= REGISTRATION_MAX_ATTEMPTS; attempt++)); do
+        if verify_registration_once; then return 0; fi
+        [[ "$attempt" -ge "$REGISTRATION_MAX_ATTEMPTS" ]] || registration_wait
+    done
+    die "Installed, but registration verification failed after ${REGISTRATION_MAX_ATTEMPTS} attempts. Resolve stale registrations before reconnecting. Any --reset-tcc request was NOT performed."
+}
+
+verify_then_reset_tcc() {
+    verify_installed_registrations
+    # Do not erase consent while registration election is still ambiguous.
+    if [[ "$RESET_TCC" -eq 1 ]]; then
+        step "Resetting TCC consent for Apple Events and Accessibility (--reset-tcc)"
+        echo "Resetting: tccutil reset AppleEvents com.rungie.claude-in-safari"
+        tccutil reset AppleEvents com.rungie.claude-in-safari 2>/dev/null || \
+            echo "warning: tccutil reset AppleEvents failed (may require sudo on some systems)" >&2
+        echo "Resetting: tccutil reset Accessibility com.rungie.claude-in-safari"
+        tccutil reset Accessibility com.rungie.claude-in-safari 2>/dev/null || \
+            echo "warning: tccutil reset Accessibility failed (may require sudo on some systems)" >&2
+        echo "TCC consent reset. The app will re-prompt for Apple Events and Accessibility"
+        echo "permissions on the next tool call that requires them (resize_window, computer, etc.)."
+    fi
+}
+
+quit_browser_if_running() {
+    local index="$1" browser="$2" current
+    current="$(ps -ww -p "${PROCESS_PIDS[$index]}" -o comm= 2>/dev/null)" || return 0
+    [[ "$current" == "${PROCESS_EXECUTABLES[$index]}" ]] || return 0
+    osascript -e "with timeout of ${BROWSER_QUIT_TIMEOUT_SECONDS} seconds" \
+        -e "quit app \"${browser}\"" -e 'end timeout' || true
+}
 
 # Never signal a reused PID whose command no longer matches the snapshot.
 # `builtin kill` deliberately avoids trusting a third-party kill executable.
@@ -234,11 +345,8 @@ wait_for_browser_quit() {
 }
 
 prepare_install_processes() {
-    local i attempt poll value
-    for value in "$PROCESS_WAIT_POLLS" "$PROCESS_MAX_ATTEMPTS"; do
-        [[ "$value" =~ ^[1-9][0-9]*$ ]] || die "Process wait/retry counts must be positive integers."
-    done
-    [[ "$PROCESS_POLL_SECONDS" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "Process poll interval must be a non-negative number."
+    local i attempt poll
+    validate_install_settings
     step "Checking running browser and MCP Connector processes"
     enumerate_processes
     list_processes
@@ -247,8 +355,8 @@ prepare_install_processes() {
         for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
             CLOSED_PROCESSES+=("${PROCESS_KINDS[$i]} (PID ${PROCESS_PIDS[$i]})")
             case "${PROCESS_KINDS[$i]}" in
-                Safari) osascript -e 'quit app "Safari"' || true ;;
-                Safari\ Technology\ Preview*) osascript -e 'quit app "Safari Technology Preview"' || true ;;
+                Safari) quit_browser_if_running "$i" Safari ;;
+                Safari\ Technology\ Preview*) quit_browser_if_running "$i" 'Safari Technology Preview' ;;
             esac
         done
         wait_for_browser_quit
@@ -290,7 +398,7 @@ prepare_install_processes() {
     if [[ "${#PROCESS_PIDS[@]}" -gt 0 ]]; then
         list_processes
         for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
-            [[ "${PROCESS_KINDS[$i]}" == "Safari Web Extension" ]] || die "Processes keep respawning after ${PROCESS_MAX_ATTEMPTS} attempts. Disconnect MCP clients and retry; the notarized export is retained."
+            [[ "${PROCESS_KINDS[$i]}" == "Safari Web Extension" ]] || die "Processes keep respawning after ${PROCESS_MAX_ATTEMPTS} attempts. Disconnect MCP clients and re-run the installer."
         done
         # ExtensionKit may relaunch an appex even with both browsers closed.
         # Do not strand an already-notarized install on that system behavior.
@@ -303,6 +411,11 @@ prepare_install_processes() {
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "$REPO_ROOT"
+parse_args "$@"
 if [[ "$DRY_RUN_PROCESSES" -eq 1 ]]; then
     step "Dry run: would close these processes immediately before install"
     enumerate_processes
@@ -311,15 +424,16 @@ if [[ "$DRY_RUN_PROCESSES" -eq 1 ]]; then
     exit 0
 fi
 
-GIT_VERSION="$(git describe --tags --dirty)"
-step "Building MCP Connector ${GIT_VERSION}"
+capture_source_identity
+step "Building MCP Connector ${DISPLAY_VERSION}"
 INITIAL_STATUS="$(git status --porcelain)"
 if [[ -n "$INITIAL_STATUS" && "$ALLOW_DIRTY" -ne 1 ]]; then
     printf '%s\n' "$INITIAL_STATUS" >&2
     die "Source tree is not clean. Commit changes first, or use --allow-dirty for a non-reproducible development build."
 fi
 [[ "$ALLOW_DIRTY" -ne 1 ]] || echo "warning: --allow-dirty permits non-reproducible source changes."
-INITIAL_FINGERPRINT="$(source_fingerprint)"
+preflight_install_processes
+INITIAL_FINGERPRINT="$(source_fingerprint)" || die "Cannot fingerprint the source tree; fix the paths listed above before building."
 
 # ---------------------------------------------------------------------------
 # clean_stale_registrations — remove all LaunchServices entries for the
@@ -327,14 +441,17 @@ INITIAL_FINGERPRINT="$(source_fingerprint)"
 # com.rungie.claude-in-safari.Extension except the canonical
 # /Applications/MCP Connector.app install.
 #
-# Attempts lsregister -u for all stray paths. Temporary build bundles are
-# also removed and garbage-collected to prevent auto-registration and handle
-# macOS versions that cannot unregister unindexed TMPDIR paths (-10814).
+# Unregistering is reversible. The cleaner never deletes discovered bundles;
+# only this installer's explicitly recreated archive/export outputs may be
+# deleted, after copying, to prevent those outputs being re-registered.
 # ---------------------------------------------------------------------------
 clean_stale_registrations() {
     step "Cleaning stale LaunchServices registrations (pre-build)"
-    bash "${SCRIPT_DIR}/clean-registrations.sh" || true
-    echo "Stale registration cleanup complete."
+    if bash "${SCRIPT_DIR}/clean-registrations.sh" --unregister-only; then
+        echo "Stale registration sweep complete; final verification follows install."
+    else
+        echo "warning: pre-build registration sweep could not complete; mandatory post-install verification still applies." >&2
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -368,12 +485,7 @@ if ! command -v xcodegen &>/dev/null; then
 fi
 xcodegen generate
 
-if [[ "$(source_fingerprint)" != "$INITIAL_FINGERPRINT" ]]; then
-    echo "Source status after bun run build / xcodegen generate:" >&2
-    git status --short >&2
-    git diff --name-only HEAD >&2
-    die "Build generators changed source files. Commit the generator outputs/fix the drift, then rebuild; --allow-dirty does not bypass generator drift."
-fi
+assert_source_unchanged 'after bun run build / xcodegen generate'
 
 # ---------------------------------------------------------------------------
 # 3. Archive + export with Developer ID via Xcode's automatic signing.
@@ -443,6 +555,8 @@ step "Verifying exported build output"
 [[ -d "${APPEX_PATH}" ]] \
     || die "Expected .appex not found at: ${APPEX_PATH}"
 echo "Found: ${APP_PATH}"
+step "Checking source and exported app/appex versions before notarization"
+assert_exported_identity
 
 step "Verifying code signature (codesign --verify --deep --strict)"
 codesign --verify --deep --strict --verbose=2 "${APP_PATH}" \
@@ -550,7 +664,7 @@ echo "Staple: valid"
 # respawns after the new copy has been installed.
 # ---------------------------------------------------------------------------
 INSTALL_PATH="/Applications/MCP Connector.app"
-step "Preparing to install ${GIT_VERSION} to ${INSTALL_PATH}"
+step "Preparing to install ${DISPLAY_VERSION} to ${INSTALL_PATH}"
 prepare_install_processes
 # Remove any existing /Applications copy first — ditto is additive (it
 # overwrites existing files but does not delete files in dst that are
@@ -566,8 +680,8 @@ ditto "${APP_PATH}" "${INSTALL_PATH}" \
     || die "ditto install failed."
 echo "Installed."
 
-# Remove the archive/export registrations AFTER copying: temporary bundles
-# can be deleted by the cleanup fallback and are no longer needed now.
+# Unregister all discovered build-dir paths reversibly. Delete only our own
+# archive/export outputs, which were explicitly recreated above.
 step "Unregistering this build's archive/export app and appex products"
 if [[ -x "${LSREGISTER}" ]]; then
     while IFS= read -r -d '' bundle; do
@@ -575,8 +689,10 @@ if [[ -x "${LSREGISTER}" ]]; then
         "${LSREGISTER}" -u "${bundle}" 2>/dev/null || true
     done < <(find "${BUILD_DIR}" \( -name 'MCP Connector.app' -o -name 'Extension.appex' \) \( -type d -o -type l \) -print0)
 fi
-bash "${SCRIPT_DIR}/clean-registrations.sh" \
-    || die "Installed, but stale-registration cleanup/verification failed. Run app/scripts/clean-registrations.sh before reconnecting clients."
+remove_created_build_products \
+    || die "Installed, but could not remove this invocation's archive/export outputs. Check their permissions before reconnecting."
+bash "${SCRIPT_DIR}/clean-registrations.sh" --unregister-only \
+    || die "Installed, but stale-registration cleanup failed. Run app/scripts/clean-registrations.sh before reconnecting clients."
 
 # ---------------------------------------------------------------------------
 # 13. Force LaunchServices to re-register the /Applications copy.
@@ -596,26 +712,7 @@ else
 fi
 
 step "Verifying only the /Applications app and appex remain registered"
-bash "${SCRIPT_DIR}/clean-registrations.sh" --verify-only \
-    || die "Installed, but registration verification failed — see paths above. Do not reconnect until stale registrations are cleared."
-
-# ---------------------------------------------------------------------------
-# 13a. Optional: reset TCC consent for Apple Events and Accessibility.
-#      Use --reset-tcc if consent was attributed to a stale build artifact
-#      (detectable when System Settings → Privacy → Automation shows an entry
-#      pointing at a path other than /Applications/MCP Connector.app).
-# ---------------------------------------------------------------------------
-if [[ "${RESET_TCC}" -eq 1 ]]; then
-    step "Resetting TCC consent for Apple Events and Accessibility (--reset-tcc)"
-    echo "Resetting: tccutil reset AppleEvents com.rungie.claude-in-safari"
-    tccutil reset AppleEvents com.rungie.claude-in-safari 2>/dev/null || \
-        echo "warning: tccutil reset AppleEvents failed (may require sudo on some systems)" >&2
-    echo "Resetting: tccutil reset Accessibility com.rungie.claude-in-safari"
-    tccutil reset Accessibility com.rungie.claude-in-safari 2>/dev/null || \
-        echo "warning: tccutil reset Accessibility failed (may require sudo on some systems)" >&2
-    echo "TCC consent reset. The app will re-prompt for Apple Events and Accessibility"
-    echo "permissions on the next tool call that requires them (resize_window, computer, etc.)."
-fi
+verify_then_reset_tcc
 
 # ---------------------------------------------------------------------------
 # Done.
@@ -628,7 +725,7 @@ VERSION="$(/usr/libexec/PlistBuddy \
 echo
 echo "================================================================"
 echo "  MCP Connector ${VERSION} installed to /Applications"
-echo "  Git version: ${GIT_VERSION}"
+echo "  Git version: ${DISPLAY_VERSION}"
 echo "  Notary submission: ${SUBMISSION_ID:-unknown} (Accepted; staple valid)"
 echo "================================================================"
 echo
