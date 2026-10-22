@@ -194,6 +194,17 @@ final class IPCMailbox: @unchecked Sendable {
         self.socketURL = socketURL
     }
 
+    deinit {
+        // Safety net for a mailbox released without `stop()` (or while a
+        // client is still attached): nothing else can reference us now, so
+        // cancel the dispatch sources (their by-value cancel handlers close
+        // the listen/client fds) and close the plain fds directly.
+        listenSource?.cancel()
+        readSource?.cancel()
+        for fd in _pendingClientFds { close(fd) }
+        if lockFd >= 0 { close(lockFd) }
+    }
+
     /// Initialize a mailbox for a specific MCP server instance.
     ///
     /// Resolves the socket path via `MailboxLocation.socketURL(appGroupId:mcpUUID:)`.
@@ -469,11 +480,16 @@ final class IPCMailbox: @unchecked Sendable {
         src.setEventHandler { [weak self] in
             self?.handleAccept()
         }
-        src.setCancelHandler { [weak self] in
-            if let self, self.listenFd >= 0 {
-                close(self.listenFd)
-                self.listenFd = -1
-            }
+        // IMPORTANT: capture `fd` by value and do NOT touch `self`. The cancel
+        // handler runs asynchronously on ipcQueue, typically AFTER the
+        // mailbox has been deallocated (the worker drops its last reference
+        // right after `stop()`), so a `[weak self]` capture is nil by then
+        // and the fd would leak — one per finished MCP session. The cancel
+        // handler is the SOLE closer of the listen fd: `stop()`/`deinit`
+        // only cancel the source (and reset `listenFd` to -1 so a stale
+        // number is never used for accept()).
+        src.setCancelHandler {
+            close(fd)
         }
         listenSource = src
         src.resume()
@@ -581,6 +597,11 @@ final class IPCMailbox: @unchecked Sendable {
             self._closeClientLocked()
             self.listenSource?.cancel()
             self.listenSource = nil
+            // The cancel handler closes the fd (captured by value). Reset the
+            // field now so handleAccept() can't accept() on a number that is
+            // about to be closed (and possibly recycled), and so a later
+            // start() on this instance isn't confused by a stale value.
+            self.listenFd = -1
             try? FileManager.default.removeItem(at: self.socketURL)
             // Fix-up #15: release the advisory lock LAST. Order matters:
             // any peer waiting for ownership of this path (blocked on
