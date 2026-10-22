@@ -287,7 +287,11 @@ Selected at launch in `App.swift` `main()`:
    An unexpectedly closed/invalid listener also clears readiness, then exits
    non-zero for launchd recovery on the next wake. This drops live sessions
    rather than attempting an in-process rebind over suspect fd lifecycle
-   state; resource-pressure errors do not trigger that recovery path.
+   state; resource-pressure errors do not trigger that recovery path. The
+   worker process also hosts the SwiftUI window, so this fatal exit closes any
+   open connector window too (deliberate), and launchd's default
+   `ThrottleInterval` (10 s) after a non-zero exit can delay the relaunch by up
+   to ~10 s; the shim's bounded not-accepting retry covers that.
    After its **last** session drops, the worker **idle-exits** (`exit(0)`, ~5 s grace via
    `WorkerSessionManager`; gated on a `mayIdleExit` predicate so it never
    exits while a connector UI window is open — the timer re-arms when the
@@ -730,28 +734,42 @@ shim gives up on a live worker after `notAcceptingMaxMisses` (3) accept misses.
 Every accept miss logs the last `connect()` errno: `ENOENT` (no socket file),
 `ECONNREFUSED` (file present, nothing accepting or backlog full).
 
-**Timing.** One `ensureRelayConnected` call runs under a 50 s deadline
-(`relayConnectBudget`). Accept windows are capped to the time remaining, and a
-heal only starts if ≥ 24 s remain (heal probe 5 s + `unregister`/`register` 12 s
-+ settle 0.75 s + re-wake 5 s). Worst cases: invalidated fast wedge ≈ 40 s;
-`.timedOut` fallback wedge ≈ 50 s (post-heal window shrinks to what is left);
-not-accepting ≈ 18 s. All sit under Claude Code's 60 s MCP tool-call timeout
-(`MCP_TOOL_TIMEOUT`), so a wedge either recovers within budget OR emits a
-within-budget error the client's next request retries (the **two-request
-recovery contract**). The three client-facing error texts are distinct: "was
-unloaded … re-submitting" (transient heal), "Approve … in Login Items"
-(post-heal approval needed), and "running but not accepting connections"
-(live worker, no heal). An already-connected accept handshake `receive()` is
-not covered by the deadline (`MCPSocketClient` has no read timeout).
+**Timing.** One `ensureRelayConnected` call runs under a single 50 s deadline
+(`relayConnectBudget`) that is threaded through EVERY stage: each XPC wake reply
+wait, every accept window and the relay connect (`MCPShim.connectWithRetry`
+stops at the deadline), the accept-handshake `{ready}` receive, the
+not-accepting back-offs, and the heal. A heal only starts if ≥ 24 s remain
+(heal probe 5 s + `unregister`/`register` 12 s + settle 0.75 s + re-wake 5 s),
+and `healWedgedJob` re-checks that ≥ 12.75 s (`minRemainingToResubmit`) remain
+after taking the heal lock and again after its probe, before it will
+`unregister()`. Worst cases: invalidated fast wedge ≈ 40 s; `.timedOut` fallback
+wedge ≈ 50 s (post-heal window shrinks to what is left); not-accepting ≈ 18 s.
+The only overshoot is bounded 0.5 s floors on the final step. All sit under
+Claude Code's 60 s MCP tool-call timeout (`MCP_TOOL_TIMEOUT`), so a wedge either
+recovers within budget OR emits a within-budget error the client's next request
+retries (the **two-request recovery contract**). The three client-facing error
+texts are distinct: "was unloaded … re-submitting" (transient heal), "Approve …
+in Login Items" (post-heal approval needed), and "running but not accepting
+connections" (live worker, no heal). The long-lived relay reader's `receive()`
+is intentionally unbounded.
 
 **Concurrency & safety.**
 
-- The heal holds a **blocking** `LOCK_EX` flock at `worker.heal.lock` in the
-  App-Group container across the entire `unregister()`→`register()`→status-
-  confirm, so concurrent shims serialize behind a single re-submit; a loser
-  blocks rather than running its own heal. The lock path **hard-gates** on the
-  App-Group container (nil ⇒ refuse, never a `$TMPDIR` fallback — mirrors the
-  worker's gate).
+- The heal holds a `LOCK_EX` flock at `worker.heal.lock` in the App-Group
+  container across the entire `unregister()`→`register()`→status-confirm, so
+  concurrent shims serialize behind a single re-submit. The wait is **bounded
+  by the call deadline** (a `LOCK_EX|LOCK_NB` poll loop, never an unbounded
+  blocking `flock`): a cohort queued behind slow heals, or a suspended holder,
+  gets `.notAttempted` (transient error, no cooldown) instead of hanging past
+  the client timeout. The lock path **hard-gates** on the App-Group container
+  (nil ⇒ refuse, never a `$TMPDIR` fallback — mirrors the worker's gate).
+- A loser decides "a winner already healed" from real evidence, never from a
+  probe timeout. The winner bumps a **heal generation** (a fixed-width counter
+  stored in the lock file) after each completed `unregister()`+`register()`;
+  every caller records it before waiting, and skips its own re-submit only if
+  it changed while waiting, or if its probe got a worker reply (`.replied` /
+  `.repliedUnbound`). A `.timedOut` probe with no generation change is
+  inconclusive (in the hung-lookup wedge nothing replies) and the caller heals.
 - A shim process heals at most once per 60 s (`healCooldown`). A long-lived MCP
   client keeps one shim for its whole session, so there is no permanent
   per-process latch: after the cooldown a persisting wedge is healed again.

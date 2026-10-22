@@ -70,6 +70,12 @@ enum WorkerHealOutcome: Equatable {
     /// flock failure, or an `smd` call timed out). Transient — the shim
     /// surfaces the "re-submitting; retry" text.
     case failed
+    /// No heal was attempted and none was needed to be recorded: the call-budget
+    /// deadline expired while waiting for the cross-process heal lock, or too
+    /// little budget remained to finish an `unregister()`+`register()` pair. The
+    /// shim surfaces the same transient text but does NOT start its heal
+    /// cooldown (nothing was healed, so the next request should try again).
+    case notAttempted
 }
 
 // ## The three-place naming invariant
@@ -230,12 +236,29 @@ enum WorkerService {
     ///
     /// Concurrency: acquires a `LOCK_EX` flock at `worker.heal.lock` in the
     /// App-Group container and holds it across `probeWake()` → `unregister()` →
-    /// `register()`. A loser BLOCKS on the flock until the winner completes, then
-    /// uses `probeWake()` to test whether the winner already re-armed the port:
-    ///   - `.invalidated` (port still absent) → the winner's heal failed, or this
-    ///     IS the first single-shim caller → run our own unregister()+register().
-    ///   - `.replied`, `.repliedUnbound` or `.timedOut` (port now reachable) → winner re-armed it;
-    ///     skip our own heal to avoid a bootout, return `.resubmittedEnabled`.
+    /// `register()`. The wait for the lock is BOUNDED by `deadline` (a poll loop
+    /// over `LOCK_EX|LOCK_NB`, never an unbounded blocking `flock`), so a cohort
+    /// of shims queued behind slow heals, or a suspended lock holder, cannot push
+    /// the shim past its call budget; on expiry the result is `.notAttempted`.
+    ///
+    /// A loser decides whether a concurrent winner already healed using REAL
+    /// evidence, in this order:
+    ///   1. HEAL GENERATION. The winner bumps a monotonic counter stored in the
+    ///      lock file after each completed `unregister()`+`register()`. Every
+    ///      caller records the counter BEFORE waiting for the lock; if it differs
+    ///      once the lock is held, a heal completed while we waited → skip and
+    ///      return `.resubmittedEnabled`.
+    ///   2. PORT PROBE (`probeWake()`), only when the generation did not move:
+    ///      `.replied` / `.repliedUnbound` → the port is armed and a worker
+    ///      answered (healed by someone else, or never wedged) → skip.
+    ///      `.invalidated` or `.timedOut` → NO proof of a heal. A timeout is
+    ///      INCONCLUSIVE (the lookup can hang rather than fail in the wedge), so
+    ///      it must not be mistaken for "a winner healed": run our own
+    ///      unregister()+register().
+    ///
+    /// Budget: after the lock is held, and again after the probe, at least
+    /// `minRemainingToResubmit` must remain before `deadline` or the heal is
+    /// skipped with `.notAttempted` (never unregister without time to register).
     ///
     /// IMPORTANT: `SMAppService.status == .enabled` is NEVER used as a proxy for
     /// "the launchd job is loaded / the Mach port is armed" inside this function.
@@ -265,6 +288,15 @@ enum WorkerService {
     ///     path even for unentitled group ids, so a fabricated id does NOT yield
     ///     nil; the seam lets the test exercise the refuse-path directly.
     ///   - runWithTimeout: injectable for deterministic tests.
+    ///   - deadline: the caller's call-budget deadline. Bounds the heal-lock
+    ///     wait and gates starting the `unregister()`+`register()` pair (see
+    ///     "Budget" above). The default is a fresh `MCPShim.relayConnectBudget`
+    ///     from now, so even a bare call can never wait unboundedly.
+    ///   - now / sleep: injectable clock and sleeper (lock-poll wait and the
+    ///     post-register settle) so the deadline plumbing is testable without
+    ///     real waiting.
+    ///   - onWaitingForLock: test seam fired after the pre-wait heal generation
+    ///     is recorded and before the first lock attempt.
     /// - Returns: the heal outcome the shim maps to its re-wake / error-text
     ///   decision.
     @discardableResult
@@ -273,7 +305,11 @@ enum WorkerService {
         probeWake: () -> MCPShim.WakeOutcome = { MCPShim.probeWakeForHeal() },
         appGroupId: String = AppConstants.appGroupId,
         resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:),
-        runWithTimeout: (TimeInterval, @escaping () -> Void) -> Bool = WorkerService.runBoundedOnUtilityQueue
+        runWithTimeout: (TimeInterval, @escaping () -> Void) -> Bool = WorkerService.runBoundedOnUtilityQueue,
+        deadline: Date = Date().addingTimeInterval(MCPShim.relayConnectBudget),
+        now: () -> Date = Date.init,
+        sleep: (useconds_t) -> Void = { usleep($0) },
+        onWaitingForLock: () -> Void = {}
     ) -> WorkerHealOutcome {
         // HARD-GATE on the App-Group container (mirrors App.swift:441-447): the
         // heal lock MUST live beside the worker sockets in the shared container.
@@ -296,32 +332,64 @@ enum WorkerService {
         }
         let lockURL = mailboxesDir.appendingPathComponent(healLockFileName)
 
-        // Acquire the heal flock (LOCK_EX, BLOCKING — losers wait for the winner
-        // to finish, they do NOT run their own heal).
-        guard let lockFd = acquireBlockingFlock(at: lockURL.path) else {
+        // Record the heal generation BEFORE waiting: a bump observed once we hold
+        // the lock proves a concurrent winner completed a re-submit meanwhile.
+        let generationBefore = readHealGeneration(atPath: lockURL.path)
+        onWaitingForLock()
+
+        // Acquire the heal flock (LOCK_EX|LOCK_NB polled until `deadline` —
+        // losers wait for the winner to finish, but never past the call budget).
+        let lockFd: Int32
+        switch acquireFlock(at: lockURL.path, deadline: deadline, now: now, sleep: sleep) {
+        case .acquired(let fd):
+            lockFd = fd
+        case .timedOut:
+            log.error("heal: heal-lock wait hit the call-budget deadline; not healing (transient)")
+            return .notAttempted
+        case .failed:
             log.error("heal: could not acquire heal lock at \(lockURL.path, privacy: .public); treating as transient")
             return .failed
         }
         defer { releaseFlock(lockFd) }
 
-        // Loser idempotency check — probe the ACTUAL Mach-port reachability.
+        // Loser idempotency check #1 — heal generation (real evidence).
+        let generationNow = readHealGeneration(fd: lockFd)
+        if generationNow != generationBefore {
+            log.info("heal: lock acquired; heal generation advanced \(generationBefore, privacy: .public) → \(generationNow, privacy: .public) while waiting; winner already healed; skipping re-submit")
+            return .resubmittedEnabled
+        }
+
+        guard hasBudgetToResubmit(deadline: deadline, now: now) else {
+            log.error("heal: lock acquired but < \(minRemainingToResubmit, privacy: .public)s of call budget left; not healing (transient)")
+            return .notAttempted
+        }
+
+        // Loser idempotency check #2 — probe the ACTUAL Mach-port reachability.
         //
         // SMAppService.status CANNOT distinguish "winner already healed" from
         // "still wedged": both read .enabled (that is the entire bug premise).
         // Instead we probe the Mach port via probeWake():
-        //   .invalidated → port still absent (no winner healed it, or winner's
-        //     heal failed) → proceed with our own unregister()+register().
-        //   .replied / .repliedUnbound / .timedOut → port now reachable → a concurrent winner
-        //     already re-submitted and re-armed it; skip our heal to avoid a
-        //     bootout, return .resubmittedEnabled so the shim re-wakes.
+        //   .replied / .repliedUnbound → a worker answered: the port is armed
+        //     (healed by someone else, or never wedged) → skip our heal to
+        //     avoid a bootout, return .resubmittedEnabled so the shim re-wakes.
+        //   .invalidated → port still absent → proceed with our heal.
+        //   .timedOut → INCONCLUSIVE. With no generation advance there is no
+        //     evidence anyone healed; treating it as proof left a hung-lookup
+        //     wedge permanently unhealed. Proceed with our heal.
         let portProbe = probeWake()
         switch portProbe {
-        case .replied, .repliedUnbound, .timedOut:
-            log.info("heal: lock acquired; port now reachable (probe=\(String(describing: portProbe), privacy: .public)); winner already healed; skipping re-submit")
+        case .replied, .repliedUnbound:
+            log.info("heal: lock acquired; port reachable (probe=\(String(describing: portProbe), privacy: .public)); skipping re-submit")
             return .resubmittedEnabled
-        case .invalidated:
-            // Port still absent — proceed with unregister()+register().
-            log.info("heal: lock acquired; port still absent (probe=.invalidated); re-submitting job")
+        case .invalidated, .timedOut:
+            log.info("heal: lock acquired; no heal evidence (probe=\(String(describing: portProbe), privacy: .public), generation unchanged); re-submitting job")
+        }
+
+        // The probe may have consumed budget; never start unregister() without
+        // the time to finish register() as well.
+        guard hasBudgetToResubmit(deadline: deadline, now: now) else {
+            log.error("heal: < \(minRemainingToResubmit, privacy: .public)s of call budget left after probe; not healing (transient)")
+            return .notAttempted
         }
 
         log.info("heal: re-submitting job (unregister → register)")
@@ -356,11 +424,15 @@ enum WorkerService {
             log.info("heal: register() returned \(String(describing: registerErr), privacy: .public) (benign; confirming status)")
         }
 
+        // The pair completed: publish the new generation (still under the flock)
+        // so any caller that queued behind us skips its own re-submit.
+        writeHealGeneration(fd: lockFd, value: generationNow &+ 1)
+
         // S1: Short settle after register() so smd can arm the Mach port before
         // the shim sends the XPC re-wake. Without this, a very fast re-wake can
         // arrive before launchd has re-registered the MachServices entry and miss
         // the demand-launch. 750 ms is well within the generous accept window.
-        usleep(750_000)  // 750 ms
+        sleep(healSettleMicros)  // 750 ms
 
         // Confirm via the live status (still under the flock so a loser can't
         // observe a torn-down mid-window). Success == .enabled.
@@ -466,11 +538,9 @@ enum WorkerService {
         return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
     }()
 
-    /// Open `path` (O_CREAT|O_NOFOLLOW|O_CLOEXEC, mirroring IPCMailbox lockfile
-    /// hardening) and take a BLOCKING `LOCK_EX` flock. Returns the held fd (the
-    /// caller MUST `releaseFlock` it) or nil on failure. Blocking is deliberate
-    /// (§3): a loser waits for the winner rather than running its own heal.
-    static func acquireBlockingFlock(at path: String) -> Int32? {
+    /// lstat type-guard + open of a lock file (O_CREAT|O_NOFOLLOW|O_CLOEXEC);
+    /// nil (logged) on a symlink or open failure.
+    private static func openLockFile(at path: String) -> Int32? {
         // lstat type-guard: a symlink at the lock path is an attack tell —
         // refuse rather than follow (mirrors IPCMailbox / App.reaperSweep).
         var st = stat()
@@ -483,6 +553,15 @@ enum WorkerService {
             log.error("flock: open failed errno=\(errno, privacy: .public) at \(path, privacy: .public)")
             return nil
         }
+        return fd
+    }
+
+    /// Open `path` (O_CREAT|O_NOFOLLOW|O_CLOEXEC, mirroring IPCMailbox lockfile
+    /// hardening) and take a BLOCKING `LOCK_EX` flock. Returns the held fd (the
+    /// caller MUST `releaseFlock` it) or nil on failure. Blocking is deliberate
+    /// (§3): a loser waits for the winner rather than running its own heal.
+    static func acquireBlockingFlock(at path: String) -> Int32? {
+        guard let fd = openLockFile(at: path) else { return nil }
         if flockSyscall(fd, LOCK_EX) != 0 {
             let e = errno
             log.error("flock: LOCK_EX failed errno=\(e, privacy: .public) at \(path, privacy: .public)")
@@ -490,6 +569,99 @@ enum WorkerService {
             return nil
         }
         return fd
+    }
+
+    /// Result of a deadline-bounded flock attempt.
+    enum FlockAcquire: Equatable {
+        case acquired(Int32)
+        /// The deadline passed while another holder kept the lock.
+        case timedOut
+        /// Open/flock failed for a reason other than contention (symlink at
+        /// the path, EACCES, ...).
+        case failed
+    }
+
+    /// Poll interval while waiting for a contended heal lock.
+    static let lockPollMicros: useconds_t = 50_000
+
+    /// Like `acquireBlockingFlock`, but the wait is bounded by `deadline`: it
+    /// polls `LOCK_EX|LOCK_NB`, sleeping `lockPollMicros` (capped to the time
+    /// left) between attempts, and returns `.timedOut` once `deadline` passes.
+    /// At least one attempt is always made. `now` / `sleep` are injectable so
+    /// tests can drive the wait with a fake clock instead of real time.
+    static func acquireFlock(
+        at path: String,
+        deadline: Date,
+        now: () -> Date = Date.init,
+        sleep: (useconds_t) -> Void = { usleep($0) }
+    ) -> FlockAcquire {
+        guard let fd = openLockFile(at: path) else { return .failed }
+        while true {
+            if flockSyscall(fd, LOCK_EX | LOCK_NB) == 0 { return .acquired(fd) }
+            let e = errno
+            if e == EINTR { continue }
+            if e != EWOULDBLOCK {
+                log.error("flock: LOCK_EX|LOCK_NB failed errno=\(e, privacy: .public) at \(path, privacy: .public)")
+                Darwin.close(fd)
+                return .failed
+            }
+            // A pause that rounds to 0 µs means the deadline is spent.
+            let pause = MCPShim.cappedSleepMicros(lockPollMicros, remaining: deadline.timeIntervalSince(now()))
+            if pause == 0 {
+                Darwin.close(fd)
+                return .timedOut
+            }
+            sleep(pause)
+        }
+    }
+
+    // MARK: - Heal generation (loser-skip evidence)
+
+    /// Fixed-width so an in-place `pwrite` is a single, same-length overwrite and
+    /// an unlocked reader can never observe a torn / truncated value.
+    private static let generationWidth = 20
+
+    /// Heal generation stored in the lock file itself; 0 when absent/garbled.
+    /// Safe to call WITHOUT holding the flock (lock-free read of a fixed-width
+    /// value).
+    static func readHealGeneration(atPath path: String) -> UInt64 {
+        guard let data = FileManager.default.contents(atPath: path) else { return 0 }
+        return parseGeneration(data)
+    }
+
+    /// Read the generation through the already-open lock fd.
+    static func readHealGeneration(fd: Int32) -> UInt64 {
+        var buf = [UInt8](repeating: 0, count: generationWidth)
+        let n = pread(fd, &buf, buf.count, 0)
+        guard n > 0 else { return 0 }
+        return parseGeneration(Data(buf.prefix(n)))
+    }
+
+    /// Persist `value` as the heal generation via the held lock fd.
+    static func writeHealGeneration(fd: Int32, value: UInt64) {
+        let digits = String(value)
+        let padded = String(repeating: "0", count: max(0, generationWidth - digits.count)) + digits
+        let bytes = Array(padded.utf8)
+        if pwrite(fd, bytes, bytes.count, 0) != bytes.count {
+            log.error("heal: could not persist heal generation errno=\(errno, privacy: .public)")
+        }
+    }
+
+    private static func parseGeneration(_ data: Data) -> UInt64 {
+        guard let text = String(data: data, encoding: .utf8) else { return 0 }
+        return UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
+    /// Settle sleep after `register()` (S1) in microseconds.
+    static let healSettleMicros: useconds_t = 750_000
+
+    /// Minimum call budget needed to START a re-submit: both `smd` round trips
+    /// at their timeout plus the settle sleep. Never `unregister()` without the
+    /// time to `register()` again.
+    static let minRemainingToResubmit: TimeInterval = 2 * smdCallTimeout + Double(healSettleMicros) / 1_000_000
+
+    static func hasBudgetToResubmit(deadline: Date, now: () -> Date) -> Bool {
+        deadline.timeIntervalSince(now()) >= minRemainingToResubmit
     }
 
     /// Release a flock acquired by `acquireBlockingFlock` and close the fd.
