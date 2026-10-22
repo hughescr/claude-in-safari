@@ -2445,47 +2445,33 @@ final class ToolDispatcherTests: XCTestCase {
     /// transient .appex disconnect). The pre-check now gates only on
     /// `!safariRunning`; warm-Safari calls fall straight through to the
     /// `dispatchMessage` normal path.
-    func testColdLaunchPreCheck_doesNotFireWhenSafariIsRunning() async throws {
-        let safariRunning = !NSRunningApplication.runningApplications(
-            withBundleIdentifier: "com.apple.Safari"
-        ).isEmpty
-        try XCTSkipUnless(safariRunning,
-                          "Safari is not running — pre-check test requires Safari to be live")
-
-        let shortID = UUID().uuidString.prefix(8)
-        let socketURL = URL(fileURLWithPath: "/tmp/csc-pc-\(shortID).sock")
-        let mailbox = IPCMailbox(socketURL: socketURL)
-        try mailbox.start()
-        defer { mailbox.stop() }
-
-        XCTAssertTrue(mailbox.isListening, "mailbox must be listening for this test to be meaningful")
-        XCTAssertFalse(mailbox.isBgPageReady, "isBgPageReady must be false to exercise the fix")
-
-        let registry = try ToolRegistry(bundle: .main)
-        let dispatcher = ToolDispatcher(
-            mailbox: mailbox,
-            registry: registry,
-            inputBridge: nil,
-            windowBridge: nil,
-            requestTimeout: 30.0
+    ///
+    /// Pinned through the pure decision function `needsColdLaunchPreCheck`
+    /// (the exact predicate `dispatchViaSafari` branches on), so the test needs
+    /// no running Safari, no socket, and no timers. The previous version
+    /// skipped unless the real Safari was running and then spent ~16 s in the
+    /// real launch-and-retry path against it.
+    func testColdLaunchPreCheck_doesNotFireWhenSafariIsRunning() {
+        XCTAssertFalse(
+            ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: true, safariRunning: true),
+            "warm Safari must go straight to dispatchMessage, whatever isBgPageReady says"
         )
+        XCTAssertFalse(
+            ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: false, safariRunning: true)
+        )
+    }
 
-        do {
-            _ = try await dispatcher.call(name: "get_page_text", params: params([
-                "tabId": .int(1)
-            ]))
-        } catch let err as ToolDispatcher.DispatchError {
-            if case .browserUnavailable(let msg) = err {
-                XCTAssertFalse(
-                    msg.contains("Safari did not become ready within"),
-                    "cold-launch pre-check fired spuriously when Safari was running (isBgPageReady=false): \(msg)"
-                )
-                XCTAssertFalse(
-                    msg.contains("did not become ready within 15s"),
-                    "retry path still awaiting waitForBgPageReady (deadlock regressed): \(msg)"
-                )
-            }
-        }
+    /// The other half of the truth table: the pre-check fires only for a
+    /// listening mailbox with Safari NOT running (a never-started mailbox would
+    /// wait forever for a hello that cannot arrive).
+    func testColdLaunchPreCheck_firesOnlyWhenListeningAndSafariNotRunning() {
+        XCTAssertTrue(
+            ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: true, safariRunning: false)
+        )
+        XCTAssertFalse(
+            ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: false, safariRunning: false),
+            "unstarted mailbox (native-fast-path unit tests) must skip the pre-check"
+        )
     }
 
     // MARK: - Retry-path waitForBgPageReady (broadcast hello unblocks dispatch)

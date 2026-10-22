@@ -144,6 +144,17 @@ final class ToolDispatcher: @unchecked Sendable {
         self.mcpUuid = mcpUuid
     }
 
+    /// Whether `dispatchViaSafari` must launch Safari proactively and wait for
+    /// the bg page's startup hello before the first `dispatchMessage`.
+    ///
+    /// Deliberately a function of ONLY these two inputs: `isBgPageReady` is false
+    /// after every transient .appex disconnect, so gating on it would stall every
+    /// warm-Safari call (the regression this signature guards against). Pure, so
+    /// tests pin the decision without a running Safari.
+    static func needsColdLaunchPreCheck(mailboxListening: Bool, safariRunning: Bool) -> Bool {
+        mailboxListening && !safariRunning
+    }
+
     /// Test seam for the JS-side dispatch. When non-nil, ALL calls to
     /// `dispatchViaSafari` use this closure instead of the real
     /// `SFSafariApplication.dispatchMessage` IPC path. This includes:
@@ -669,7 +680,8 @@ final class ToolDispatcher: @unchecked Sendable {
         let safariRunning = !NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.apple.Safari"
         ).isEmpty
-        if mailbox.isListening && !safariRunning {
+        if Self.needsColdLaunchPreCheck(mailboxListening: mailbox.isListening,
+                                        safariRunning: safariRunning) {
             logger.info(
                 "Cold-launch pre-check: Safari not running — launching Safari proactively"
             )

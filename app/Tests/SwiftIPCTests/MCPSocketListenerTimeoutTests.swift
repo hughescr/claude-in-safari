@@ -6,7 +6,8 @@ import Darwin
 ///
 /// Coverage:
 ///   - A bounded `accept()` with no connecting peer throws `.timeout` (not
-///     `.closed`/`.io`) after roughly the requested window. This is the guard
+///     `.closed`/`.io`) once the requested window has elapsed (a zero window
+///     is already elapsed, so the test needs no real waiting). This is the guard
 ///     that stops the worker's per-session relay accept from leaking its
 ///     thread + bound `.mcp.sock` listener + flock when the shim never
 ///     connects (WorkerSessionManager.handleAcceptConnection).
@@ -28,13 +29,11 @@ final class MCPSocketListenerTimeoutTests: XCTestCase {
         try listener.start(backlog: 1)
         defer { listener.stop() }
 
-        let start = Date()
-        XCTAssertThrowsError(try listener.accept(timeoutSeconds: 0.02)) { err in
+        // A zero window is an already-expired deadline: the nothing-queued
+        // listener reports `.timeout` (not `.closed`/`.io`) with no real waiting.
+        XCTAssertThrowsError(try listener.accept(timeoutSeconds: 0)) { err in
             XCTAssertEqual(err as? MCPSocketChannelError, .timeout)
         }
-        // Should return near the window, not hang. Generous upper bound to
-        // avoid flakiness on a loaded CI host.
-        XCTAssertLessThan(Date().timeIntervalSince(start), 5.0)
     }
 
     func testBoundedAcceptReturnsConnectionWhenPeerConnects() throws {
@@ -43,25 +42,15 @@ final class MCPSocketListenerTimeoutTests: XCTestCase {
         try listener.start(backlog: 1)
         defer { listener.stop() }
 
-        // Connect a client on a background thread; the bounded accept on the
-        // main thread should return it well before the timeout.
+        // The listener is already listening, so connect() completes at once (the
+        // kernel parks the connection in the backlog) and the bounded accept
+        // then returns it. No thread, no sleep; the 5 s window is a hang guard.
         let client = MCPSocketClient(socketURL: url)
-        let connected = expectation(description: "client connected")
-        Thread.detachNewThread {
-            // Tiny settle so the main thread is already inside accept()/poll().
-            usleep(50_000)
-            do {
-                try client.connect()
-                connected.fulfill()
-            } catch {
-                XCTFail("client.connect() failed: \(error)")
-            }
-        }
+        try client.connect()
+        defer { client.disconnect() }
 
         let conn = try listener.accept(timeoutSeconds: 5)
         conn.close()
-        wait(for: [connected], timeout: 5)
-        client.disconnect()
     }
 
     // MARK: - MCPSocketClient.receive(timeoutSeconds:) — shim accept handshake

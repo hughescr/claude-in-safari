@@ -30,8 +30,10 @@ import os.log
 // `sessions` is still empty. A clean `exit(0)` lets launchd reclaim the job;
 // the next shim XPC wakeup demand-relaunches a fresh process that re-binds the
 // rendezvous. The timer is DISARMED whenever a new session inserts during the
-// grace window. Both knobs are init parameters so idle-exit is unit-testable
-// (inject a flag-flipping `onIdleExit`) while production uses real `exit(0)`.
+// grace window. The exit action and the timer are init parameters so idle-exit
+// is unit-testable with no wall-clock waiting: inject a flag-flipping
+// `onIdleExit` and an `idleScheduler` the test fires by hand, while production
+// uses real `exit(0)` and `asyncAfter` on a private serial queue.
 // The grace interacts intentionally with the per-session 10 s relay-accept
 // bound: a half-built session keeps `sessions` non-empty up to 10 s, correctly
 // deferring idle-exit until that session completes or times out.
@@ -118,6 +120,10 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// Listener identity is also the loop's stop token, guarded by acceptLock.
     private var acceptListener: MCPSocketListener?
     private let acceptLock = NSLock()
+    /// Poll slice of the rendezvous listener: how long `stopAcceptLoop()` can
+    /// go unnoticed by a parked `accept`. Production 1 s; tests shrink it so a
+    /// real bound loop stops without waiting out a slice.
+    private let acceptPollSliceMilliseconds: Int32
     private let acceptConnection: (MCPSocketListener) throws -> MCPSocketConnection
     private let onAcceptFailure: () -> Void
     /// Backoff sleeper for transient accept errors. Injectable so tests record
@@ -129,8 +135,10 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// Pending idle-exit timer; armed when `sessions` empties, cancelled when a
     /// new session inserts. Mutated only under `sessionsLock`.
     private var idleWorkItem: DispatchWorkItem?
-    /// Dedicated serial queue the idle timer fires on (off the accept threads).
-    private let idleQueue = DispatchQueue(label: "com.rungie.claude-in-safari.worker.idle")
+    /// Runs a one-shot work item after a delay. Production: `asyncAfter` on a
+    /// dedicated serial queue (off the accept threads). Tests inject a fake they
+    /// fire by hand, so idle-exit is exercised with zero wall-clock waiting.
+    private let idleScheduler: IdleScheduler
     /// Grace period after the last session drops before exiting. Init param so
     /// tests can shrink it; production default 5 s.
     private let idleGracePeriod: TimeInterval
@@ -159,6 +167,8 @@ final class WorkerSessionManager: @unchecked Sendable {
         idleGracePeriod: TimeInterval = 5.0,
         onIdleExit: @escaping () -> Void = { exit(0) },
         mayIdleExit: (() -> Bool)? = nil,
+        idleScheduler: @escaping IdleScheduler = WorkerSessionManager.dispatchQueueIdleScheduler(),
+        acceptPollSliceMilliseconds: Int32 = 1000,
         acceptConnection: @escaping (MCPSocketListener) throws -> MCPSocketConnection = {
             try $0.accept(timeoutSeconds: 1)
         },
@@ -174,8 +184,23 @@ final class WorkerSessionManager: @unchecked Sendable {
         self.idleGracePeriod = idleGracePeriod
         self.onIdleExit = onIdleExit
         self.mayIdleExit = mayIdleExit
+        self.idleScheduler = idleScheduler
+        self.acceptPollSliceMilliseconds = acceptPollSliceMilliseconds
         self.acceptConnection = acceptConnection
         self.onAcceptFailure = onAcceptFailure
+    }
+
+    /// Schedules `work` to run once, `delay` seconds from now. The returned
+    /// item may be cancelled via `DispatchWorkItem.cancel()` before it runs.
+    typealias IdleScheduler = (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void
+
+    /// Production scheduler: `asyncAfter` on its own serial queue so the idle
+    /// timer never runs on (or blocks) an accept thread.
+    static func dispatchQueueIdleScheduler() -> IdleScheduler {
+        let queue = DispatchQueue(label: "com.rungie.claude-in-safari.worker.idle")
+        return { delay, work in
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     /// Readiness acknowledged by WorkerXPCListener. A bound socket alone is
@@ -191,7 +216,8 @@ final class WorkerSessionManager: @unchecked Sendable {
             guard acceptListener == nil else { return }
             let listener = MCPSocketListener(
                 socketURL: acceptURL,
-                logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerAccept")
+                logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerAccept"),
+                pollSliceMilliseconds: acceptPollSliceMilliseconds
             )
             try listener.start()
             acceptListener = listener
@@ -442,7 +468,7 @@ final class WorkerSessionManager: @unchecked Sendable {
             self.onIdleExit()
         }
         idleWorkItem = item
-        idleQueue.asyncAfter(deadline: .now() + idleGracePeriod, execute: item)
+        idleScheduler(idleGracePeriod, item)
     }
 
     /// Re-arm the idle-exit timer if sessions are empty. Called by the
