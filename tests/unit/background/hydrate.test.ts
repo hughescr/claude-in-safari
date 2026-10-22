@@ -14,11 +14,15 @@
 
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { createMockStorageLocal } from '../../helpers/mock-browser';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { BufferStore } from '@/extension/background/buffers';
 import { hydrateBackgroundState } from '@/extension/background/hydrate';
 import { makeNavTombstone } from '@/extension/background/lifecycle';
 import { makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1 } from '@/extension/background/storage';
-import { refMap, resetRefMapForTesting } from '@/extension/dom';
+import { refMap } from '@/extension/dom';
+
+// Covers buffer-only hydration too: it also receives the live ref-map.
+isolateRefMap();
 
 const MCP_A = 'mcp-a';
 const MCP_B = 'mcp-b';
@@ -32,19 +36,6 @@ function makeStore(): BufferStore {
 // ─────────────────────────── refMap hydration ────────────────────────────────
 
 describe('hydrateBackgroundState — refMap', () => {
-    // refMap is a module singleton shared across every test file. Reset in
-    // beforeEach (not just afterEach) so a test shuffled to run first in this
-    // block starts clean even if an upstream file left the singleton dirty.
-    beforeEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
-    afterEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
     it('restores ref entries from storage and resolves them', async () => {
         const snap = {
             byTab: [
@@ -515,18 +506,6 @@ describe('hydrateBackgroundState — buffers', () => {
 // ─────────────────────────── combined hydration ──────────────────────────────
 
 describe('hydrateBackgroundState — combined', () => {
-    // See the refMap block above: reset in beforeEach so a first-shuffled
-    // test is not contaminated by an upstream file's singleton residue.
-    beforeEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
-    afterEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
     it('hydrates both refMap and buffers in a single call', async () => {
         const refMapSnap = {
             byTab: [
@@ -574,13 +553,9 @@ describe('hydrateBackgroundState — combined', () => {
 describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
     beforeEach(() => {
         jest.useFakeTimers();
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
     });
 
     afterEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
         jest.useRealTimers();
     });
 
@@ -712,16 +687,6 @@ describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
 // tabId, and the hydrator skips any tabId present in the tombstone.
 
 describe('hydrateBackgroundState — navTombstone (navigation-before-hydration race)', () => {
-    beforeEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
-    afterEach(() => {
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
     it('skips restoring refs for a tab whose id is in the tombstone', async () => {
         const snap = {
             byTab: [

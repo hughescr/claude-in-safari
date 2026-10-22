@@ -19,6 +19,7 @@
  */
 
 import { beforeEach, describe, expect, it } from 'bun:test';
+import { isolateRefMap } from '../helpers/ref-map';
 import { ErrorCode, InvalidStateError } from '@/errors';
 import {
     dispatch,
@@ -738,6 +739,8 @@ const CONTRACTS: ToolContract[] = [
 
 // Sanity: every TOOL_NAME has at least one contract case.
 const COVERED_TOOLS = new Set(CONTRACTS.map(c => c.tool));
+
+isolateRefMap();
 
 describe('wire-protocol contract', () => {
     beforeEach(() => {

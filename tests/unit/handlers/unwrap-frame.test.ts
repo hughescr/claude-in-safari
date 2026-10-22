@@ -20,9 +20,12 @@
  */
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { InvariantViolationError, TabNotFoundError } from '@/errors';
 import { refMap, resetRefMapForTesting, buildFindHandler, buildGetPageTextHandler } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
+
+isolateRefMap();
 
 const TEST_CTX = { mcpUuid: 'A1B2C3D4E5F6' };
 

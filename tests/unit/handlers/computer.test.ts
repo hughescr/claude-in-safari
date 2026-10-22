@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'bun:test';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from '@/extension/capture';
 import { refMap, resetRefMapForTesting } from '@/extension/dom';
+
+isolateRefMap();
 
 // MCP UUID used by the test handler context — must match the scope used when
 // pre-allocating refs in the ref-map so that resolve() finds them.

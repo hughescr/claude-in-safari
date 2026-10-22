@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
+
+isolateRefMap();
 
 const MCP_A   = 'test-mcp-a';
 const TEST_CTX = { mcpUuid: MCP_A };

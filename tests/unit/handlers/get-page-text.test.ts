@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildGetPageTextHandler, refMap } from '@/extension/dom';
+
+isolateRefMap();
 
 const TEST_CTX = { mcpUuid: 'A1B2C3D4E5F6' };
 

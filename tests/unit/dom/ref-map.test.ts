@@ -11,17 +11,16 @@
  * the per-entry `generation`, added in N-05 / H-BC).
  */
 
-import { afterEach, describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { MAX_REF_MAP_TABS, refMap, resetRefMapForTesting } from '@/extension/dom';
+
+isolateRefMap();
 
 const MCP_A = 'mcp-a';
 const MCP_B = 'mcp-b';
 
 describe('refMap outer-tab cap', () => {
-    afterEach(() => {
-        resetRefMapForTesting();
-    });
-
     it('FIFO-evicts the oldest tab when allocate would exceed MAX_REF_MAP_TABS', () => {
         // Allocate against MAX_REF_MAP_TABS distinct tabs; each gets its own
         // entry in the outer map.
@@ -68,12 +67,6 @@ describe('refMap outer-tab cap', () => {
 // ─────────────────────────── onMutate / wireOnMutate ─────────────────────────
 
 describe('refMap onMutate', () => {
-    afterEach(() => {
-        // Clear onMutate and refMap state between tests.
-        refMap.wireOnMutate(() => { /* no-op */ });
-        resetRefMapForTesting();
-    });
-
     it('fires onMutate after allocate()', () => {
         let calls = 0;
         refMap.wireOnMutate(() => {
@@ -140,10 +133,6 @@ describe('refMap onMutate', () => {
 // ─────────────────────────── allocateAt ──────────────────────────────────────
 
 describe('refMap.allocateAt', () => {
-    afterEach(() => {
-        resetRefMapForTesting();
-    });
-
     it('inserts the entry and resolves via resolve()', () => {
         const t = Date.now();
         refMap.allocateAt(1, MCP_A, 'ref_5', '#specific', t, 0);
@@ -203,10 +192,6 @@ describe('refMap.allocateAt', () => {
 // ─────────────────────────── snapshot ────────────────────────────────────────
 
 describe('refMap.snapshot', () => {
-    afterEach(() => {
-        resetRefMapForTesting();
-    });
-
     it('returns empty byTab when no refs allocated', () => {
         const snap = refMap.snapshot();
         expect(snap.byTab).toHaveLength(0);
@@ -302,10 +287,6 @@ describe('refMap.snapshot', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('refMap concurrent allocation (M-05)', () => {
-    afterEach(() => {
-        resetRefMapForTesting();
-    });
-
     it('parallel allocate calls within one (tab, mcp) scope produce unique monotonic ids', () => {
         // `RefMapImpl.allocate` is synchronous from the JS engine's POV —
         // there's no Promise involved, so a true OS-level race is
@@ -382,10 +363,6 @@ describe('refMap concurrent allocation (M-05)', () => {
 // world (`probeRefInjected` etc.), which has its own independent counter.
 // ─────────────────────────────────────────────────────────────────────────────
 describe('refMap.bumpGeneration (N-05 / H-BC)', () => {
-    afterEach(() => {
-        resetRefMapForTesting();
-    });
-
     it('starts a fresh scope at generation 0 and bumps to 1 on first call', () => {
         // A scope created by bumpGeneration starts at 0; the bump returns 1.
         expect(refMap.bumpGeneration(1, MCP_A)).toBe(1);

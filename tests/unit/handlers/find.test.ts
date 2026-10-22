@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
+
+isolateRefMap();
 
 // MCP UUID for this test suite — must match what's passed to handler ctx so
 // refMap.resolve() finds entries allocated by refMap.allocate(tabId, MCP_A, ...).
