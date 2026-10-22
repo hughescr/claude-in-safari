@@ -511,7 +511,13 @@ public final class MCPSocketListener: @unchecked Sendable {
     /// poll-readable and accept, `accept(2)` returns EAGAIN/EWOULDBLOCK instead
     /// of parking the thread forever; that is "no connection yet — re-poll", and
     /// the next `poll` blocks, so it cannot hot-spin.
-    public func accept(timeoutSeconds: Double? = nil) throws -> MCPSocketConnection {
+    ///
+    /// `pollForReadability` defaults to the real syscall. Tests can explicitly
+    /// elapse a slice after a coordinated stop without waiting for real time.
+    public func accept(
+        timeoutSeconds: Double? = nil,
+        pollForReadability: (inout pollfd, nfds_t, Int32) -> Int32 = { Darwin.poll(&$0, $1, $2) }
+    ) throws -> MCPSocketConnection {
         let deadlineNanos: UInt64? = timeoutSeconds.map {
             let (sum, overflow) = DispatchTime.now().uptimeNanoseconds
                 .addingReportingOverflow(UInt64(max($0, 0) * 1_000_000_000))
@@ -531,7 +537,7 @@ public final class MCPSocketListener: @unchecked Sendable {
                 waitMs = min(waitMs, Int32(min((deadlineNanos - now + 999_999) / 1_000_000, UInt64(Int32.max))))
             }
             var pfd = pollfd(fd: lfd, events: Int16(POLLIN), revents: 0)
-            let pr = poll(&pfd, 1, waitMs)
+            let pr = pollForReadability(&pfd, 1, waitMs)
             if pr == 0 { continue }   // slice elapsed; loop top re-checks deadline / stop
             if pr < 0 {
                 let e = errno

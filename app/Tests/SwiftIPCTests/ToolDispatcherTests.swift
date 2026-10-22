@@ -286,7 +286,7 @@ final class ToolDispatcherTests: XCTestCase {
         let registry = try ToolRegistry(bundle: .main)
         let socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("ClaudeSafariConnectorTests-\(UUID().uuidString).sock")
-        let mailbox = IPCMailbox(socketURL: socketURL)
+        let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, _ in })
         let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry,
@@ -2482,7 +2482,7 @@ final class ToolDispatcherTests: XCTestCase {
     func testRetryPath_waitForBgPageReadyUnblockedByBroadcastHello() async throws {
         let shortID = UUID().uuidString.prefix(8)
         let socketURL = URL(fileURLWithPath: "/tmp/csc-retry2-\(shortID).sock")
-        let mailbox = IPCMailbox(socketURL: socketURL)
+        let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, _ in })
         try mailbox.start()
         defer { mailbox.stop() }
 
@@ -2493,15 +2493,12 @@ final class ToolDispatcherTests: XCTestCase {
             try await mailbox.waitForBgPageReady(timeout: 5.0)
         }
 
-        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+        await mailbox.waitForTestState { $0.readinessWaiters == 1 }
 
         let peer = try FakeSocketPeer(socketURL: socketURL)
         defer { peer.close() }
 
-        for _ in 0 ..< 50 {
-            if mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await mailbox.waitForTestState { $0.connected }
         XCTAssertTrue(mailbox.isConnected, "mailbox must accept our fake peer")
 
         let undirectedHello = Envelope.hello(Hello(
@@ -2514,16 +2511,12 @@ final class ToolDispatcherTests: XCTestCase {
         ))
         try peer.send(undirectedHello)
 
-        let start = Date()
         do {
             try await waitTask.value
         } catch {
             XCTFail("waitForBgPageReady should have resolved, got \(error)")
             return
         }
-        let elapsed = Date().timeIntervalSince(start)
-        XCTAssertLessThan(elapsed, 2.0,
-                          "waitForBgPageReady should resolve promptly after hello, took \(elapsed)s")
         XCTAssertTrue(mailbox.isBgPageReady,
                       "isBgPageReady should be true after hello — retry path can proceed to dispatchMessage")
     }
@@ -2600,7 +2593,7 @@ final class ToolDispatcherTests: XCTestCase {
         let socketURL = screenshotsDir
             .deletingLastPathComponent()
             .appendingPathComponent("test-\(UUID().uuidString).sock")
-        let mailbox = IPCMailbox(socketURL: socketURL)
+        let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, _ in })
         let dispatcher = ToolDispatcher(
             mailbox: mailbox,
             registry: registry

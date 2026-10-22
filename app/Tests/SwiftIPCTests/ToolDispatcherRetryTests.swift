@@ -11,15 +11,15 @@ import CoreGraphics
 /// `CheckedContinuation<Void, Error>`. The function is called when the
 /// FIRST dispatchMessage attempt fails in `dispatchViaSafari`.
 ///
-/// Three test seams enable isolated testing without a running Safari process:
+/// Injected seams enable isolated testing without a running Safari process:
 ///   - `openApplicationOverride`: bypasses `NSWorkspace.openApplication`.
 ///   - `dispatchMessageOverride`: substitutes a synchronous closure for every
 ///     `SFSafariApplication.dispatchMessage` call — both the initial attempt in
 ///     `dispatchViaSafari` and each retry-loop attempt in
 ///     `launchSafariAndRetryDispatch`.
-///   - `retryInitialReadinessTimeout` / `retryBetweenAttemptReadinessTimeout`:
-///     set to 0.05s so `waitForBgPageReady` times out quickly (no Hello is sent
-///     in these tests) and the loop falls through to dispatch without blocking.
+///   - The mailbox timeout scheduler explicitly fires every scheduled deadline
+///     (no Hello or response is sent), and `retrySleep` completes immediately.
+///     Production readiness budgets and jitter bounds are retained.
 ///
 /// ## Testing strategy
 ///
@@ -29,7 +29,7 @@ import CoreGraphics
 /// these unit tests, so `call()` throws `mailboxTimeout`. A `mailboxTimeout`
 /// error therefore means the retry loop succeeded (the continuation was resumed
 /// without error). A `browserUnavailable` error means the retry loop exhausted
-/// all attempts. `requestTimeout` is set to 0.1s to keep tests fast.
+/// all attempts. No wall-clock deadline or backoff is awaited.
 ///
 /// ## What is tested
 ///
@@ -54,13 +54,12 @@ final class ToolDispatcherRetryTests: XCTestCase {
 
     /// Builds a ToolDispatcher wired for the retry-loop tests:
     ///   - `openApplicationOverride`: controlled by `launchError` parameter
-    ///   - `retryInitialReadinessTimeout`: 0.05s (no Hello arrives → fast timeout)
-    ///   - `retryBetweenAttemptReadinessTimeout`: 0.05s (same)
     ///   - `dispatchMessageOverride`: caller-supplied via `dispatchResults`
-    ///   - `requestTimeout`: 0.1s so mailbox awaits time out quickly
+    ///   - `retrySleep`: validates the jitter request, completes without waiting
+    ///   - mailbox timeout scheduler: explicitly fires scheduled work items
     ///
-    /// The mailbox is NOT started: `waitForBgPageReady` times out quickly
-    /// and `mailbox.awaitResponse` times out after `requestTimeout`.
+    /// The mailbox is NOT started: no Hello or response can arrive, and the
+    /// fake scheduler advances every requested deadline without real waiting.
     private func makeRetryDispatcher(
         dispatchResults: [(Error?)],
         launchError: Error? = nil
@@ -68,17 +67,10 @@ final class ToolDispatcherRetryTests: XCTestCase {
         let registry = try ToolRegistry(bundle: .main)
         let socketURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("csc-retry-\(UUID().uuidString.prefix(8)).sock")
-        let mailbox = IPCMailbox(socketURL: socketURL)
-        // Do NOT start the mailbox: `waitForBgPageReady` will time out
-        // quickly (retryInitialReadinessTimeout = 0.05s) and fall through.
-
-        // Short requestTimeout so mailbox.awaitResponse times out fast on the
-        // success path (mailboxTimeout is our signal that dispatch succeeded).
-        let dispatcher = ToolDispatcher(
-            mailbox: mailbox,
-            registry: registry,
-            requestTimeout: 0.1
-        )
+        // Explicitly advance every requested mailbox deadline. Scheduling only
+        // queues the timeout behind its registration, so no real timer runs.
+        let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, work in work.perform() })
+        let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry)
 
         // Bypass NSWorkspace.openApplication.
         if let err = launchError {
@@ -87,9 +79,11 @@ final class ToolDispatcherRetryTests: XCTestCase {
             dispatcher.openApplicationOverride = { nil }
         }
 
-        // Make waitForBgPageReady time out immediately so the loop doesn't stall.
-        dispatcher.retryInitialReadinessTimeout = 0.05
-        dispatcher.retryBetweenAttemptReadinessTimeout = 0.05
+        var sleepCount = 0
+        dispatcher.retrySleep = { delay in
+            XCTAssertTrue((100_000_000...200_000_000).contains(delay))
+            sleepCount += 1
+        }
 
         // Control per-attempt outcomes via a shared counter.
         var callCount = 0
@@ -100,7 +94,10 @@ final class ToolDispatcherRetryTests: XCTestCase {
             return idx < results.count ? results[idx] : nil
         }
 
-        return (dispatcher, { callCount })
+        return (dispatcher, {
+            XCTAssertEqual(sleepCount, max(0, callCount - 2), "one jitter sleep before each retry after the first")
+            return callCount
+        })
     }
 
     /// Drives `call()` through the retry path using a known tool (`navigate`).

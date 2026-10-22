@@ -77,8 +77,14 @@ public final class CGEventBridge: InputEventBridge {
     /// modifier masks are applied to the synthesized events.
     public var mouseEventRecorderForTest: ((CGEventType, CGPoint, CGEventFlags) -> Void)?
 
-    public init(source: CGEventSource? = CGEventSource(stateID: .hidSystemState)) {
+    private let cursorSettle: (TimeInterval) -> Void
+
+    public init(
+        source: CGEventSource? = CGEventSource(stateID: .hidSystemState),
+        cursorSettle: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) {
         self.source = source
+        self.cursorSettle = cursorSettle
     }
 
     /// Post `event` of type `type` at `location` via the HID tap, OR hand it
@@ -397,7 +403,7 @@ public final class CGEventBridge: InputEventBridge {
         }
         // Success path: settle 10 ms so WebKit dequeues the click at the
         // warped target position before the cursor returns to its origin.
-        Thread.sleep(forTimeInterval: 0.010)
+        cursorSettle(0.010)
         if let original {
             warpOrSkipCursor(to: original)
         }

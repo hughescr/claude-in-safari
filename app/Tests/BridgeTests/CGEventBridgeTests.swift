@@ -42,13 +42,13 @@ final class CGEventBridgeTests: XCTestCase {
     }
 
     func testKeyCodeForNameIsCaseInsensitive() throws {
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertEqual(try bridge.keyCode(forName: "Return"), 0x24)
         XCTAssertEqual(try bridge.keyCode(forName: "ESC"), 0x35)
     }
 
     func testKeyCodeForUnknownNameThrows() {
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.keyCode(forName: "frobnitz")) { error in
             guard case .unsupportedKey(let name) = error as? BridgeError else {
                 XCTFail("expected unsupportedKey, got \(error)")
@@ -163,7 +163,7 @@ final class CGEventBridgeTests: XCTestCase {
     /// because the historical API doesn't return implicit modifiers.
     /// Callers needing shift-aware decoding must use `decodeKeyName`.
     func testKeyCodeForName_shiftedPunctuationStillThrows() {
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.keyCode(forName: "?")) { error in
             guard case .unsupportedKey = error as? BridgeError else {
                 XCTFail("expected unsupportedKey from keyCode(forName: \"?\"), got \(error)")
@@ -176,7 +176,7 @@ final class CGEventBridgeTests: XCTestCase {
     /// (added in the same pass that introduced `keyDecodeMap`) — `/` and
     /// `;` are valid base-key names now.
     func testKeyCodeForName_unshiftedPunctuationResolves() throws {
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertEqual(try bridge.keyCode(forName: "/"), 0x2C)
         XCTAssertEqual(try bridge.keyCode(forName: ";"), 0x29)
         XCTAssertEqual(try bridge.keyCode(forName: ","), 0x2B)
@@ -195,7 +195,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testLeftClickThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.leftClick(at: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -203,7 +203,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testTypeTextThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.type(text: "hello", targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -211,7 +211,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testPressKeyThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.pressKey(0x24, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -219,7 +219,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testMouseDragThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.mouseDrag(from: .zero, to: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -227,7 +227,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testRightClickThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.rightClick(at: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -235,7 +235,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testDoubleClickThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.doubleClick(at: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -243,7 +243,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testTripleClickThrowsWhenAccessibilityDenied() {
         PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.tripleClick(at: .zero, targetPid: placeholderPid)) { error in
             XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
         }
@@ -251,7 +251,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     func testPressKeyRejectsZeroTimes() {
         PermissionsHelper.accessibilityOverride = true
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         XCTAssertThrowsError(try bridge.pressKey(0x24, times: 0, targetPid: placeholderPid)) { error in
             guard case .invalidInput = error as? BridgeError else {
                 XCTFail("expected invalidInput, got \(error)")
@@ -274,7 +274,7 @@ final class CGEventBridgeTests: XCTestCase {
     /// strictly increasing from start toward end (the last landing on end).
     func testMouseDrag_emitsDownDraggedUpSequence() throws {
         PermissionsHelper.accessibilityOverride = true
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
         bridge.mouseEventRecorderForTest = { type, point, flags in
             recorded.append((type, point, flags))
@@ -320,7 +320,7 @@ final class CGEventBridgeTests: XCTestCase {
     /// the requested mask and this test would fail.
     func testMouseDrag_withModifiers_stillEmitsFullSequence() throws {
         PermissionsHelper.accessibilityOverride = true
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         let modifiers: CGEventFlags = [.maskShift, .maskCommand]
         var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
         bridge.mouseEventRecorderForTest = { type, point, flags in
@@ -353,7 +353,7 @@ final class CGEventBridgeTests: XCTestCase {
     /// click-like degenerate drags don't crash or no-op the down/up.
     func testMouseDrag_zeroLengthDrag_stillEmitsDownAndUp() throws {
         PermissionsHelper.accessibilityOverride = true
-        let bridge = CGEventBridge()
+        let bridge = CGEventBridge(cursorSettle: { delay in XCTAssertEqual(delay, 0.010) })
         var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
         bridge.mouseEventRecorderForTest = { type, point, flags in
             recorded.append((type, point, flags))

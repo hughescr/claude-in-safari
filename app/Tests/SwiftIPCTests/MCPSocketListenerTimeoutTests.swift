@@ -219,22 +219,22 @@ final class MCPSocketListenerTimeoutTests: XCTestCase {
         XCTAssertEqual(try conn.receive(), Data("ping".utf8))
     }
 
-    /// An unbounded accept (`timeoutSeconds == nil`) must notice `stop()` even
-    /// though close(2) does not wake a poller: it polls in slices (here 1 ms) and
-    /// re-reads the listener state each time, then reports `.closed`.
+    /// An unbounded accept must re-read stop state after each poll slice. The
+    /// injected poll stops the listener and explicitly elapses the slice, so
+    /// this exercises the loop rather than racing stop against thread startup.
     func testUnboundedAcceptEndsWithClosedAfterStop() throws {
-        let listener = MCPSocketListener(socketURL: tempSocketURL(), pollSliceMilliseconds: 1)
+        let listener = MCPSocketListener(socketURL: tempSocketURL())
         try listener.start(backlog: 1)
-        let outcome = DispatchSemaphore(value: 0)
-        var thrown: Error?
-        // Same QoS as the waiting test thread (avoids a priority-inversion report).
-        DispatchQueue.global(qos: .userInteractive).async {
-            do { _ = try listener.accept() } catch { thrown = error }
-            outcome.signal()
+        defer { listener.stop() }
+        var polls = 0
+        XCTAssertThrowsError(try listener.accept(pollForReadability: { _, _, milliseconds in
+            polls += 1
+            XCTAssertEqual(milliseconds, 1000)
+            listener.stop()
+            return 0
+        })) { error in
+            XCTAssertEqual(error as? MCPSocketChannelError, .closed)
         }
-        listener.stop()
-        // Event-based: returns as soon as the accept thread observes the stop.
-        XCTAssertEqual(outcome.wait(timeout: .now() + 30), .success, "unbounded accept never noticed stop()")
-        XCTAssertEqual(thrown as? MCPSocketChannelError, .closed)
+        XCTAssertEqual(polls, 1)
     }
 }

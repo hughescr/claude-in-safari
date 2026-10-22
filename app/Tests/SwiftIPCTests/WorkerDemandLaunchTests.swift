@@ -85,6 +85,8 @@ final class WorkerDemandLaunchTests: XCTestCase {
         var count: Int { lock.withLock { n } }
     }
 
+    private let releaseAccept = DispatchSemaphore(value: 0)
+
     private func makeManager(
         mailboxesDir: URL,
         idleGracePeriod: TimeInterval = 5,
@@ -102,9 +104,12 @@ final class WorkerDemandLaunchTests: XCTestCase {
             onIdleExit: onIdleExit,
             mayIdleExit: mayIdleExit,
             idleScheduler: scheduler,
-            // 1 ms poll slice: a real bound accept loop notices stopAcceptLoop()
-            // at once instead of after up to a 1 s production slice.
-            acceptPollSliceMilliseconds: 1
+            // These tests prove bind/idle state, not accept I/O. Park until the
+            // test signals stop instead of waiting for a real poll slice.
+            acceptConnection: { [releaseAccept] _ in
+                XCTAssertEqual(releaseAccept.wait(timeout: .now() + 2), .success)
+                throw MCPSocketChannelError.closed
+            }
         )
     }
 
@@ -131,6 +136,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         try mgr.startAcceptLoop(acceptURL: acceptURL)
         defer {
             mgr.stopAcceptLoop()
+            releaseAccept.signal()
             XCTAssertTrue(mgr.testHookWaitForAcceptLoopExit(timeout: 2))
         }
         XCTAssertTrue(mgr.isAcceptListenerBound, "bound after startAcceptLoop")
@@ -155,6 +161,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         try mgr.startAcceptLoop(acceptURL: acceptURL)
         defer {
             mgr.stopAcceptLoop()
+            releaseAccept.signal()
             XCTAssertTrue(mgr.testHookWaitForAcceptLoopExit(timeout: 2))
         }
 

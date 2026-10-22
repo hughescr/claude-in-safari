@@ -189,12 +189,16 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Timeout (seconds) for the initial `waitForBgPageReady` call inside
     /// `launchSafariAndRetryDispatch`. Defaults to 15.0s (production). Tests
-    /// override to a short value (e.g. 0.05s) to avoid blocking.
+    /// fire the mailbox's injected timeout scheduler without real waiting.
     var retryInitialReadinessTimeout: TimeInterval = 15.0
+
+    /// Production retains the jittered Task sleep; tests explicitly complete
+    /// this seam without advancing wall-clock time.
+    var retrySleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
 
     /// Timeout (seconds) for the between-attempt `waitForBgPageReady` re-checks
     /// inside the retry loop in `launchSafariAndRetryDispatch`. Defaults to 0.5s
-    /// (production). Tests override to a short value (e.g. 0.05s).
+    /// (production). Tests fire the injected mailbox timeout scheduler.
     ///
     /// 0.5s is chosen because the bg page either re-readies quickly after a
     /// failed attempt or it's a deeper failure that a long wait won't fix.
@@ -984,7 +988,7 @@ final class ToolDispatcher: @unchecked Sendable {
                 if attempt > 1 {
                     // 150ms ± 50ms jitter: uniform random in [100ms, 200ms].
                     let jitterNs = UInt64.random(in: 100_000_000...200_000_000)
-                    try? await Task.sleep(nanoseconds: jitterNs)
+                    try? await self.retrySleep(jitterNs)
 
                     // Short re-synchronisation wait so we re-confirm the bg page
                     // is still ready after the sleep. A timeout here is non-fatal

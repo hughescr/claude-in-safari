@@ -36,9 +36,6 @@ final class WorkerSelfHealTests: XCTestCase {
         var statusAfterRegister: SMAppService.Status = .enabled
         var unregisterError: Error?
         var registerError: Error?
-        /// Optional artificial delay (seconds) inside each smd call, to exercise
-        /// the per-call timeout bound and flock serialization.
-        var callDelay: TimeInterval = 0
 
         private var didRegister = false
 
@@ -47,13 +44,11 @@ final class WorkerSelfHealTests: XCTestCase {
         }
 
         func unregister() throws {
-            if callDelay > 0 { Thread.sleep(forTimeInterval: callDelay) }
             lock.withLock { calls.append("unregister") }
             if let unregisterError { throw unregisterError }
         }
 
         func register() throws {
-            if callDelay > 0 { Thread.sleep(forTimeInterval: callDelay) }
             lock.withLock {
                 calls.append("register")
                 didRegister = true
@@ -186,22 +181,27 @@ final class WorkerSelfHealTests: XCTestCase {
     func testHealReturnsFailedWhenSmdCallTimesOut() throws {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
-        let control = FakeControl()
-        // Runner that reports overrun on the FIRST (unregister) call.
-        var callIndex = 0
-        let runner: (TimeInterval, @escaping () -> Void) -> Bool = { _, _ in
-            defer { callIndex += 1 }
-            return callIndex != 0  // first call "times out"
+        for failedCall in 0...1 {
+            let control = FakeControl()
+            var callIndex = 0
+            let runner: (TimeInterval, @escaping () -> Void) -> Bool = { timeout, body in
+                XCTAssertEqual(timeout, WorkerService.smdCallTimeout)
+                defer { callIndex += 1 }
+                if callIndex == failedCall { return false } // explicitly elapse the deadline
+                body()
+                return true
+            }
+            let outcome = WorkerService.healWedgedJob(
+                control: control,
+                probeWake: { .invalidated },
+                resolveMailboxesDir: { _ in container },
+                runWithTimeout: runner,
+                sleep: { _ in XCTFail("a timed-out heal must not settle") }
+            )
+            XCTAssertEqual(outcome, .failed, "either smd-call timeout ⇒ transient .failed")
+            XCTAssertEqual(callIndex, failedCall + 1)
+            XCTAssertEqual(control.callsSnapshot, failedCall == 0 ? [] : ["unregister"])
         }
-
-        let outcome = WorkerService.healWedgedJob(
-            control: control,
-            probeWake: { .invalidated },
-            resolveMailboxesDir: { _ in container },
-            runWithTimeout: runner,
-            sleep: noSleep
-        )
-        XCTAssertEqual(outcome, .failed, "an smd-call timeout ⇒ transient .failed")
     }
 
     // MARK: - M1: Loser idempotency — port-probe based, NOT status-based
@@ -1036,6 +1036,7 @@ final class WorkerSelfHealTests: XCTestCase {
         }
         // The loser has recorded its generation and is about to wait.
         let loserWaiting = DispatchSemaphore(value: 0)
+        let winnerFinished = DispatchSemaphore(value: 0)
 
         let group = DispatchGroup()
         var outcomes: [WorkerHealOutcome] = []
@@ -1059,9 +1060,15 @@ final class WorkerSelfHealTests: XCTestCase {
                     probeWake: { control === controlA ? portState.probe() : .timedOut },
                     resolveMailboxesDir: { _ in container },
                     runWithTimeout: runner,
-                    sleep: { _ in sched_yield() },   // poll without real waiting
+                    sleep: { _ in
+                        if control === controlB {
+                            loserWaiting.signal() // flock was actually contended
+                            XCTAssertEqual(winnerFinished.wait(timeout: .now() + 30), .success)
+                        }
+                    },
                     onWaitingForLock: onWaiting
                 )
+                if control === controlA { winnerFinished.signal() }
                 outcomesLock.withLock { outcomes.append(outcome) }
                 group.leave()
             }
@@ -1069,7 +1076,7 @@ final class WorkerSelfHealTests: XCTestCase {
 
         launch(controlA, onWaiting: {})
         XCTAssertEqual(winnerInHeal.wait(timeout: .now() + 30), .success, "winner reached unregister()")
-        launch(controlB, onWaiting: { loserWaiting.signal() })
+        launch(controlB, onWaiting: {})
         XCTAssertEqual(loserWaiting.wait(timeout: .now() + 30), .success, "loser queued behind the lock")
         releaseWinner.signal()
         XCTAssertEqual(group.wait(timeout: .now() + 30), .success, "both heals completed")

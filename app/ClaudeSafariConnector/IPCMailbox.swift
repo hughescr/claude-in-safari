@@ -185,13 +185,26 @@ final class IPCMailbox: @unchecked Sendable {
 
     // MARK: - Init / start
 
+    /// Same one-shot work-item seam as WorkerSessionManager.IdleScheduler.
+    /// Production schedules on a global queue; tests explicitly fire the item.
+    typealias TimeoutScheduler = (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void
+    private let timeoutScheduler: TimeoutScheduler
+
     /// Initialize a mailbox targeting a specific socket URL.
     /// The lock file will be at `<socketURL.path>.lock`.
-    ///
-    /// This is the primary test seam — production code uses
-    /// `init(appGroupId:mcpUUID:)`.
-    init(socketURL: URL) {
+    /// Production uses `init(appGroupId:mcpUUID:)` with real timeout scheduling.
+    init(
+        socketURL: URL,
+        timeoutScheduler: @escaping TimeoutScheduler = { delay, work in
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    ) {
         self.socketURL = socketURL
+        self.timeoutScheduler = timeoutScheduler
+    }
+
+    private func scheduleTimeout(_ delay: TimeInterval, action: @escaping () -> Void) {
+        timeoutScheduler(delay, DispatchWorkItem(block: action))
     }
 
     deinit {
@@ -210,6 +223,42 @@ final class IPCMailbox: @unchecked Sendable {
     /// cancel handlers) run on. Lets fd-leak tests drain pending cancel handlers
     /// deterministically (`queue.sync {}`) instead of polling a wall-clock window.
     var testHookIPCQueue: DispatchQueue { ipcQueue }
+
+    struct TestState {
+        let connected: Bool
+        let ready: Bool
+        let pendingClients: Int
+        let receiveWaiters: Int
+        let responseWaiters: Int
+        let connectionWaiters: Int
+        let readinessWaiters: Int
+        let deliveries: Int
+        let connections: Int
+    }
+    private var testDeliveries = 0
+    private var testConnections = 0
+    private var testObservers: [(predicate: (TestState) -> Bool, done: () -> Void)] = []
+
+    /// Observe on the I/O queue, including the current state. Unlike a queue
+    /// drain, this also waits for child Tasks that have not submitted work yet.
+    func testHookObserveState(_ predicate: @escaping (TestState) -> Bool, done: @escaping () -> Void) {
+        ipcQueue.async {
+            self.testObservers.append((predicate, done))
+            self.testHookStateChanged()
+        }
+    }
+
+    private func testHookStateChanged() {
+        let state = TestState(
+            connected: isConnected, ready: isBgPageReady, pendingClients: _pendingClientFds.count,
+            receiveWaiters: nextEnvelopeWaiters.count, responseWaiters: pendingResponses.count,
+            connectionWaiters: firstConnectionWaiters.count, readinessWaiters: bgPageReadyWaiters.count,
+            deliveries: testDeliveries, connections: testConnections
+        )
+        let completed = testObservers.filter { $0.predicate(state) }
+        testObservers.removeAll { $0.predicate(state) }
+        for observer in completed { observer.done() }
+    }
     #endif
 
     /// Initialize a mailbox for a specific MCP server instance.
@@ -692,10 +741,13 @@ final class IPCMailbox: @unchecked Sendable {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Envelope, Error>) in
                 ipcQueue.async {
                     self.nextEnvelopeWaiters.append(EnvelopeWaiter(id: waiterId, continuation: cont))
+                    #if DEBUG
+                    self.testHookStateChanged()
+                    #endif
                 }
                 // Schedule the timeout on a separate queue so it can race the
                 // delivery without holding the IPC queue.
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                scheduleTimeout(timeout) { [weak self] in
                     guard let self else { return }
                     self.ipcQueue.async {
                         // Resume our own waiter, NOT the FIFO head. If an
@@ -755,8 +807,11 @@ final class IPCMailbox: @unchecked Sendable {
                         existing.resume(throwing: POSIXError(.EALREADY))
                     }
                     self.pendingResponses[id] = cont
+                    #if DEBUG
+                    self.testHookStateChanged()
+                    #endif
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                scheduleTimeout(timeout) { [weak self] in
                     guard let self else { return }
                     self.ipcQueue.async {
                         if let pending = self.pendingResponses.removeValue(forKey: id) {
@@ -807,8 +862,11 @@ final class IPCMailbox: @unchecked Sendable {
                     }
                     // Park until onConnect fires.
                     self.firstConnectionWaiters.append(FirstConnectionWaiter(id: waiterId, continuation: cont))
+                    #if DEBUG
+                    self.testHookStateChanged()
+                    #endif
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                scheduleTimeout(timeout) { [weak self] in
                     guard let self else { return }
                     self.ipcQueue.async {
                         guard let idx = self.firstConnectionWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
@@ -860,8 +918,11 @@ final class IPCMailbox: @unchecked Sendable {
                     }
                     // Park until a Hello envelope is delivered.
                     self.bgPageReadyWaiters.append(BgPageReadyWaiter(id: waiterId, continuation: cont))
+                    #if DEBUG
+                    self.testHookStateChanged()
+                    #endif
                 }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+                scheduleTimeout(timeout) { [weak self] in
                     guard let self else { return }
                     self.ipcQueue.async {
                         guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
@@ -913,6 +974,9 @@ final class IPCMailbox: @unchecked Sendable {
     }
 
     private func handleAccept() {
+        #if DEBUG
+        defer { testHookStateChanged() }
+        #endif
         // We only support one client at a time, but the listen backlog
         // can hold multiple queued connections under a single dispatch
         // readiness edge. Drain in a loop: accept until EAGAIN /
@@ -1011,6 +1075,9 @@ final class IPCMailbox: @unchecked Sendable {
             rsrc.resume()
 
             logger.info("Mailbox client connected")
+            #if DEBUG
+            testConnections += 1
+            #endif
             onConnect?()
             // Continue draining the accept backlog. Any additional pending
             // connections will be queued in `pendingClientFds` by the
@@ -1123,6 +1190,10 @@ final class IPCMailbox: @unchecked Sendable {
     }
 
     private func deliver(_ env: Envelope) {
+        #if DEBUG
+        testDeliveries += 1
+        defer { testHookStateChanged() }
+        #endif
         // 0) Hello envelopes mark the background page as ready. Set the flag
         //    and wake any `waitForBgPageReady` waiters. This happens before
         //    the generic delivery routing below — the Hello is a handshake
@@ -1214,6 +1285,9 @@ final class IPCMailbox: @unchecked Sendable {
     /// timeout fires (via `awaitResponse` / `receiveAny` timeout handlers) or
     /// when a matching response actually arrives.
     private func _closeClientLocked() {
+        #if DEBUG
+        defer { testHookStateChanged() }
+        #endif
         guard isConnected else { return }
         isConnected = false
         // Reset bg-page readiness: the .appex disconnect means the current
@@ -1277,6 +1351,9 @@ final class IPCMailbox: @unchecked Sendable {
         rsrc.resume()
 
         logger.info("Mailbox promoted queued client")
+        #if DEBUG
+        testConnections += 1
+        #endif
         onConnect?()
     }
 }

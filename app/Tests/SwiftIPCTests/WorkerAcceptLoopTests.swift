@@ -47,23 +47,33 @@ final class WorkerAcceptLoopTests: XCTestCase {
         // Accessed only by the single accept thread. No process-wide fd exhaustion.
         var errors: [Int32] = [EINTR, ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM, EAGAIN]
         let sleeps = SleepRecorder()
+        let connected = DispatchSemaphore(value: 0)
+        let releaseFinalAccept = DispatchSemaphore(value: 0)
+        var didAccept = false
         let manager = try makeManager(directory: directory, accept: { listener in
             if !errors.isEmpty { throw MCPSocketChannelError.io(errno: errors.removeFirst()) }
-            // A queued connection returns at once; the timeout is only the poll
-            // slice length while waiting for the client to connect.
-            let connection = try listener.accept(timeoutSeconds: 0.1)
+            if didAccept {
+                XCTAssertEqual(releaseFinalAccept.wait(timeout: .now() + 2), .success)
+                throw MCPSocketChannelError.closed
+            }
+            XCTAssertEqual(connected.wait(timeout: .now() + 2), .success)
+            // The kernel connection is already queued; no poll timeout elapses.
+            let connection = try listener.accept()
+            didAccept = true
             accepted.fulfill()
             return connection
         }, onFailure: { XCTFail("transient errors must not exit the worker") },
         retrySleep: { sleeps.record($0) })
         defer {
             manager.stopAcceptLoop()
+            releaseFinalAccept.signal()
             XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
         }
         let url = directory.appendingPathComponent(MailboxLocation.acceptSocketFileName)
         try manager.startAcceptLoop(acceptURL: url)
         let client = MCPSocketClient(socketURL: url)
         try client.connect()
+        connected.signal()
         defer { client.disconnect() }
         // A malformed request is rejected by the real connection handler. EOF
         // proves the loop not only accepted but dispatched the later connection.
@@ -109,20 +119,19 @@ final class WorkerAcceptLoopTests: XCTestCase {
         let directory = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let entered = expectation(description: "real accept poll entered")
-        // The loop re-enters the closure on every elapsed poll slice; fulfil the
-        // expectation exactly once (the closure runs only on the accept thread).
-        var didEnter = false
+        let releasePoll = DispatchSemaphore(value: 0)
         let manager = try makeManager(directory: directory, accept: { listener in
-            if !didEnter {
-                didEnter = true
+            try listener.accept(pollForReadability: { _, _, milliseconds in
+                XCTAssertEqual(milliseconds, 1000)
                 entered.fulfill()
-            }
-            // Tiny poll slice: stop() is then noticed within milliseconds.
-            return try listener.accept(timeoutSeconds: 0.005)
+                XCTAssertEqual(releasePoll.wait(timeout: .now() + 2), .success)
+                return 0 // explicitly elapse one poll slice AFTER stop()
+            })
         }, onFailure: { XCTFail("stop must not be fatal") })
         try manager.startAcceptLoop(acceptURL: directory.appendingPathComponent(MailboxLocation.acceptSocketFileName))
         wait(for: [entered], timeout: 2)
         manager.stopAcceptLoop()
+        releasePoll.signal()
         XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
         XCTAssertFalse(manager.isAcceptListenerBound)
     }

@@ -15,6 +15,8 @@ import Darwin
 /// own waiter regardless of FIFO position.
 final class IPCMailboxTests: XCTestCase {
 
+    private let timeouts = ManualMailboxTimeouts()
+
     // MARK: - Tiny in-test client
 
     /// Minimal Unix-socket client used to drive the .app-side `IPCMailbox`.
@@ -97,7 +99,7 @@ final class IPCMailboxTests: XCTestCase {
     /// Returns both so tests can drive each side.
     private func makeConnectedPair() async throws -> (IPCMailbox, FakeMailboxPeer) {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
 
         // Spin briefly until the listener has bound the path. `start()` is
@@ -106,10 +108,7 @@ final class IPCMailboxTests: XCTestCase {
 
         // Wait until IPCMailbox observes the accept (handleAccept is
         // dispatched on the ipc queue and not synchronous to the connect).
-        for _ in 0 ..< 50 {
-            if mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)  // 20ms
-        }
+        await mailbox.waitForTestState { $0.connected }
         XCTAssertTrue(mailbox.isConnected, "mailbox did not accept the peer in time")
         return (mailbox, peer)
     }
@@ -127,6 +126,11 @@ final class IPCMailboxTests: XCTestCase {
 
         async let r1: Envelope = mailbox.receiveAny(timeout: 0.5)
         async let r2: Envelope = mailbox.receiveAny(timeout: 0.5)
+        await mailbox.waitForTestState { $0.receiveWaiters == 2 }
+        await timeouts.waitForCount(2)
+        XCTAssertEqual(timeouts.delay(0), 0.5)
+        timeouts.fire(1) // trailing waiter first: must not consume the FIFO head
+        timeouts.fire(0)
 
         do {
             _ = try await r1
@@ -155,18 +159,13 @@ final class IPCMailboxTests: XCTestCase {
         let (mailbox, peer) = try await makeConnectedPair()
         defer { mailbox.stop(); peer.close() }
 
-        // Launch r1 first and give it time to register on `ipcQueue` before
-        // launching r2. `async let` does NOT guarantee start order, and the
-        // registration is dispatched via `ipcQueue.async`, so two concurrent
-        // launches can race and end up appending in either order. We need
-        // r1 at the FIFO head deterministically (that's what this test is
-        // checking). Sleeping briefly between launches lets r1's
-        // `ipcQueue.async { append }` block drain before r2's runs.
+        // Prove FIFO order rather than assuming child Task start order.
         let t1 = Task { try await mailbox.receiveAny(timeout: 4.0) }
-        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms — registration drain
+        await mailbox.waitForTestState { $0.receiveWaiters == 1 }
+        await timeouts.waitForCount(1)
         let t2 = Task { try await mailbox.receiveAny(timeout: 0.6) }
-        // Give r2 time to register too. Total pre-send delay ~250ms.
-        try await Task.sleep(nanoseconds: 200_000_000)
+        await mailbox.waitForTestState { $0.receiveWaiters == 2 }
+        await timeouts.waitForCount(2)
 
         try peer.send(.toolRequest(ToolRequest(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", tool: "x", params: .null)))
 
@@ -177,6 +176,9 @@ final class IPCMailboxTests: XCTestCase {
             default:
                 XCTFail("expected toolRequest, got \(env1)")
         }
+        timeouts.fire(0) // obsolete t1 timeout must not wake t2
+        await mailbox.waitForTestState { $0.receiveWaiters == 1 }
+        timeouts.fire(1)
         do {
             _ = try await t2.value
             XCTFail("expected r2 timeout")
@@ -194,23 +196,24 @@ final class IPCMailboxTests: XCTestCase {
     /// the extension), so `receiveAny` must park its continuation and wait.
     func testReceiveAnyTimesOutWhenDisconnected() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
-        // No peer connected. The call should park and eventually time out.
-        let start = Date()
+        let receive = Task { try await mailbox.receiveAny(timeout: 0.1) }
+        await mailbox.waitForTestState { $0.receiveWaiters == 1 }
+        await timeouts.waitForCount(1)
+        XCTAssertEqual(timeouts.delay(0), 0.1)
+        timeouts.fire(0)
         do {
-            _ = try await mailbox.receiveAny(timeout: 0.1)
+            _ = try await receive.value
             XCTFail("expected ETIMEDOUT")
         } catch let err as POSIXError where err.code == .ETIMEDOUT {
             // ok — timed out as expected
         } catch {
             XCTFail("expected ETIMEDOUT, got \(error)")
         }
-        // Should have waited roughly the timeout, not returned instantly.
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05,
-                                    "receiveAny returned too quickly — should wait for client")
+        XCTAssertEqual(mailbox.pendingResponsesCount, 0)
     }
 
     /// `awaitResponse` on a mailbox with no peer connected must time out and
@@ -221,22 +224,24 @@ final class IPCMailboxTests: XCTestCase {
     /// `mailboxTimeout` at the MCP layer (not `browserUnavailable`).
     func testAwaitResponseTimesOutWhenDisconnected() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
-        let start = Date()
+        let response = Task { try await mailbox.awaitResponse(id: "missing", timeout: 0.1) }
+        await mailbox.waitForTestState { $0.responseWaiters == 1 }
+        await timeouts.waitForCount(1)
+        XCTAssertEqual(timeouts.delay(0), 0.1)
+        timeouts.fire(0)
         do {
-            _ = try await mailbox.awaitResponse(id: "missing", timeout: 0.1)
+            _ = try await response.value
             XCTFail("expected ETIMEDOUT")
         } catch let err as POSIXError where err.code == .ETIMEDOUT {
             // ok — timed out as expected
         } catch {
             XCTFail("expected ETIMEDOUT, got \(error)")
         }
-        // Should have waited roughly the timeout, not returned instantly.
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05,
-                                    "awaitResponse returned too quickly — should wait for client")
+        XCTAssertEqual(mailbox.pendingResponsesCount, 0)
     }
 
     /// `handleAccept` drains the backlog on a single readiness edge AND the
@@ -252,16 +257,13 @@ final class IPCMailboxTests: XCTestCase {
     /// mailbox should STAY connected (peer2 inherits the slot without a gap).
     func testAcceptDrainsBacklogAndPromotesQueuedPeer() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
         // First peer connects and gets accepted.
         let peer1 = try FakeMailboxPeer(socketURL: url)
-        for _ in 0 ..< 50 {
-            if mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await mailbox.waitForTestState { $0.connected }
         XCTAssertTrue(mailbox.isConnected, "first peer should accept")
 
         // Second peer connects while peer1 is still active. It will be
@@ -269,20 +271,13 @@ final class IPCMailboxTests: XCTestCase {
         let peer2 = try FakeMailboxPeer(socketURL: url)
         defer { peer2.close() }
 
-        // Give the accept loop time to process and queue peer2.
-        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+        await mailbox.waitForTestState { $0.pendingClients == 1 }
 
         // First peer disconnects. _closeClientLocked should promote peer2
         // immediately, so the mailbox stays connected.
         peer1.close()
 
-        // Poll briefly; the mailbox may cycle through a very short
-        // disconnected window as peer1 EOF is processed → peer2 promoted.
-        // Allow up to 2s for the promotion to be observable.
-        for _ in 0 ..< 100 {
-            if mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await mailbox.waitForTestState { $0.connections == 2 && $0.pendingClients == 0 }
         XCTAssertTrue(mailbox.isConnected,
                       "mailbox should be connected to peer2 after peer1 disconnects (queue promotion)")
     }
@@ -294,7 +289,7 @@ final class IPCMailboxTests: XCTestCase {
     /// validating mode bits here gives us a regression guard for free.
     func testSocketFileModeIs0600AfterBind() throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
         var st = stat()
@@ -333,7 +328,7 @@ final class IPCMailboxTests: XCTestCase {
     /// worse than a clean EADDRINUSE error.
     func testSecondBindFailsWithEADDRINUSEAndDoesNotUnlinkLiveSocket() throws {
         let url = makeSocketURL()
-        let mailbox1 = IPCMailbox(socketURL: url)
+        let mailbox1 = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox1.start()
         defer { mailbox1.stop() }
 
@@ -344,7 +339,7 @@ final class IPCMailboxTests: XCTestCase {
         // Try to start a second mailbox at the same path. With #14 the
         // bind-error path captures errno before close() and refuses to
         // unlink when errno == EADDRINUSE.
-        let mailbox2 = IPCMailbox(socketURL: url)
+        let mailbox2 = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         do {
             try mailbox2.start()
             XCTFail("second IPCMailbox.start() should have thrown EADDRINUSE")
@@ -392,9 +387,12 @@ final class IPCMailboxTests: XCTestCase {
         // MUST time out — the envelope below should land on `onEnvelope`,
         // not on this waiter.
         let receiveTask = Task { try await mailbox.receiveAny(timeout: 0.6) }
-        try await Task.sleep(nanoseconds: 100_000_000)  // give the waiter time to register
+        await mailbox.waitForTestState { $0.receiveWaiters == 1 }
+        await timeouts.waitForCount(1)
         try peer.send(.heartbeat(Heartbeat(v: mailboxProtocolVersion, id: UUID().uuidString, kind: "heartbeat", uptimeMs: 0)))
 
+        await mailbox.waitForTestState { $0.deliveries == 1 }
+        timeouts.fire(0)
         // The receiveAny waiter should time out; the hook should have fired.
         do {
             _ = try await receiveTask.value
@@ -438,7 +436,7 @@ final class IPCMailboxTests: XCTestCase {
 
         let id = UUID().uuidString
         async let received: Envelope = mailbox.receiveAny(timeout: 2.0)
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await mailbox.waitForTestState { $0.receiveWaiters == 1 }
         try peer.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "x", params: .null)))
         let env = try await received
         guard case .toolRequest(let req) = env else {
@@ -477,11 +475,7 @@ final class IPCMailboxTests: XCTestCase {
         mailbox.onEnvelope = { _ in hookCounter.increment() }
         let orphanId = "orphan-\(UUID().uuidString)"
         try peer.send(.toolResponse(.okResponse(id: orphanId, mcpUuid: "A1B2C3D4E5F6", result: .null)))
-        // Wait briefly for the read source + deliver() to run on ipcQueue.
-        for _ in 0 ..< 50 {
-            if hookCounter.value >= 1 { break }
-            try await Task.sleep(nanoseconds: 20_000_000)  // 20ms
-        }
+        await mailbox.waitForTestState { $0.deliveries == 1 }
         XCTAssertEqual(hookCounter.value, 1,
                        "orphan tool_response should reach onEnvelope, not be dropped")
     }
@@ -507,7 +501,7 @@ final class IPCMailboxTests: XCTestCase {
         // its `queue.async { ... pendingResponses[id] = cont }` block
         // before we send the matching response.
         let respTask = Task { try await mailbox.awaitResponse(id: pendingId, timeout: 2.0) }
-        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms — registration drain
+        await mailbox.waitForTestState { $0.responseWaiters == 1 }
         try peer.send(.toolResponse(.okResponse(id: pendingId, mcpUuid: "A1B2C3D4E5F6", result: .null)))
         let received = try await respTask.value
         XCTAssertEqual(received.id, pendingId,
@@ -534,8 +528,7 @@ final class IPCMailboxTests: XCTestCase {
         let id = UUID().uuidString
         async let received: Envelope = mailbox.receiveAny(timeout: 2.0)
 
-        // Brief pause so the receiver is registered before we push.
-        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+        await mailbox.waitForTestState { $0.receiveWaiters == 1 }
 
         try peer.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "tabs_context", params: .object([:]))))
 
@@ -594,7 +587,7 @@ final class IPCMailboxTests: XCTestCase {
                       "stale socket file should exist before recovery")
 
         // The new mailbox must clean up the stale file and bind successfully.
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
@@ -603,10 +596,7 @@ final class IPCMailboxTests: XCTestCase {
         // path had no listen queue, so connect would return ECONNREFUSED).
         let peer = try FakeMailboxPeer(socketURL: url)
         defer { peer.close() }
-        for _ in 0 ..< 50 {
-            if mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await mailbox.waitForTestState { $0.connected }
         XCTAssertTrue(mailbox.isConnected,
                       "mailbox should accept the peer after recovering the stale socket")
     }
@@ -640,7 +630,7 @@ final class IPCMailboxTests: XCTestCase {
                        "couldn't flock test-side lockfile")
 
         // First start: must throw EADDRINUSE. Lock is contended.
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         do {
             try mailbox.start()
             XCTFail("start() should have thrown EADDRINUSE while lock is held")
@@ -679,7 +669,7 @@ final class IPCMailboxTests: XCTestCase {
         let r = symlink(target, url.path)
         XCTAssertEqual(r, 0, "couldn't create symlink at socket path")
 
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         defer {
             // Clean up the symlink we planted, regardless of test outcome.
             // start() must NOT have removed it; stop() likewise leaves it
@@ -750,7 +740,7 @@ final class IPCMailboxTests: XCTestCase {
             unlink(lockPath)
         }
 
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         do {
             try mailbox.start()
             XCTFail("start() should have refused to open a symlinked lockfile")
@@ -785,21 +775,24 @@ final class IPCMailboxTests: XCTestCase {
     /// client actually connects or the deadline fires.
     func testWaitForFirstConnectionTimesOutWhenNoPeer() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
-        let start = Date()
+        let connection = Task { try await mailbox.waitForFirstConnection(timeout: 0.1) }
+        await mailbox.waitForTestState { $0.connectionWaiters == 1 }
+        await timeouts.waitForCount(1)
+        XCTAssertEqual(timeouts.delay(0), 0.1)
+        timeouts.fire(0)
         do {
-            try await mailbox.waitForFirstConnection(timeout: 0.1)
+            try await connection.value
             XCTFail("expected ETIMEDOUT")
         } catch let err as POSIXError where err.code == .ETIMEDOUT {
             // ok — timed out as expected
         } catch {
             XCTFail("expected ETIMEDOUT, got \(error)")
         }
-        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.05,
-                                    "waitForFirstConnection returned too quickly — should wait for client")
+        XCTAssertFalse(mailbox.isConnected)
     }
 
     /// `waitForFirstConnection` returns immediately when a peer connects before
@@ -807,24 +800,20 @@ final class IPCMailboxTests: XCTestCase {
     /// extension background script connected to the mailbox.
     func testWaitForFirstConnectionReturnsWhenPeerConnects() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
         // Start the wait concurrently with the delayed connect.
         let waitTask = Task { try await mailbox.waitForFirstConnection(timeout: 5.0) }
 
-        // Pause briefly so the waiter is parked before we connect.
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await mailbox.waitForTestState { $0.connectionWaiters == 1 }
 
         let peer = try FakeMailboxPeer(socketURL: url)
         defer { peer.close() }
 
-        // The wait should resolve within a reasonable window after the connect.
-        let start = Date()
+        // No deadline is fired: only the connection event can resolve this.
         try await waitTask.value
-        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0,
-                          "waitForFirstConnection should return promptly after peer connects")
     }
 
     /// `waitForFirstConnection` returns immediately when the mailbox is already
@@ -833,11 +822,8 @@ final class IPCMailboxTests: XCTestCase {
         let (mailbox, peer) = try await makeConnectedPair()
         defer { mailbox.stop(); peer.close() }
 
-        // Already connected — should return without delay.
-        let start = Date()
+        // Already connected; completion without firing a timeout proves the fast path.
         try await mailbox.waitForFirstConnection(timeout: 5.0)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5,
-                          "waitForFirstConnection should return immediately when already connected")
     }
 
     // MARK: - Large-frame round-trip (EAGAIN / chunked-write regression guard)
@@ -875,7 +861,7 @@ final class IPCMailboxTests: XCTestCase {
         // Register an awaitResponse waiter BEFORE the peer sends, so the
         // continuation is in place when the large frame lands.
         let responseTask = Task { try await mailbox.awaitResponse(id: requestId, timeout: 10.0) }
-        try await Task.sleep(nanoseconds: 50_000_000) // 50ms — registration drain
+        await mailbox.waitForTestState { $0.responseWaiters == 1 }
 
         // The peer sends a large tool_response. With the pre-fix code,
         // writeAll on the non-blocking fd would hit EAGAIN mid-write for
@@ -906,7 +892,7 @@ final class IPCMailboxTests: XCTestCase {
     /// must be resolved when the first connection arrives (not just one).
     func testWaitForFirstConnectionResolvesAllConcurrentWaiters() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
@@ -915,16 +901,13 @@ final class IPCMailboxTests: XCTestCase {
         async let w2: Void = mailbox.waitForFirstConnection(timeout: 5.0)
         async let w3: Void = mailbox.waitForFirstConnection(timeout: 5.0)
 
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await mailbox.waitForTestState { $0.connectionWaiters == 3 }
 
         let peer = try FakeMailboxPeer(socketURL: url)
         defer { peer.close() }
 
-        // All three must resolve without throwing.
-        let start = Date()
+        // All three must resolve without firing any deadline.
         _ = try await (w1, w2, w3)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0,
-                          "all waiters should be resolved once the first connection arrives")
     }
 
     // MARK: - stop() fd-leak regression (MAJOR-1)
@@ -961,7 +944,7 @@ final class IPCMailboxTests: XCTestCase {
     /// is cancelled; peer2's write hits EPIPE; zero envelopes are delivered.
     func testStopClosesAllPendingAndActiveFds() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         // No `defer mailbox.stop()` — we call stop() explicitly to test it.
 
@@ -971,25 +954,15 @@ final class IPCMailboxTests: XCTestCase {
 
         // Connect the first peer (becomes the active client).
         let peer1 = try FakeMailboxPeer(socketURL: url)
-        for _ in 0 ..< 50 {
-            if mailbox.isConnected { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await mailbox.waitForTestState { $0.connected }
         XCTAssertTrue(mailbox.isConnected, "peer1 should be the active client")
 
         // Connect the second peer while peer1 is still active. It lands in
         // `pendingClientFds` (not yet promoted).
         let peer2 = try FakeMailboxPeer(socketURL: url)
 
-        // Poll until peer2 appears in pendingClientFds — up to 50 × 20ms = 1s.
-        // This is a PRECONDITION for the test: we are specifically exercising the
-        // pendingClientFds drain path inside stop(). If peer2 was never queued
-        // (e.g. the accept loop hasn't run yet on a slow CI machine), stop() has
-        // nothing to drain and the regression would go undetected.
-        for _ in 0 ..< 50 {
-            if mailbox.pendingClientFds.count >= 1 { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+        // Require the queued-fd precondition before exercising stop().
+        await mailbox.waitForTestState { $0.pendingClients == 1 }
         XCTAssertEqual(mailbox.pendingClientFds.count, 1,
             "peer2 must be queued in pendingClientFds (not yet promoted) before stop() — precondition for testing the drain path")
 
@@ -1034,10 +1007,10 @@ final class IPCMailboxTests: XCTestCase {
         let id = UUID().uuidString
         // Intentionally ignore the send error (peer2's write may fail with EPIPE
         // because the server side is already closed — that's the expected outcome).
-        _ = try? peer2.send(.toolRequest(ToolRequest(id: id, mcpUuid: "A1B2C3D4E5F6", tool: "probe", params: .null)))
-
-        // Give any spurious in-flight delivery time to surface (if the fd leaked).
-        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
+        mailbox.testHookIPCQueue.sync {} // cancel handlers have closed the fds
+        XCTAssertThrowsError(try peer2.send(.toolRequest(ToolRequest(
+            id: id, mcpUuid: "A1B2C3D4E5F6", tool: "probe", params: .null
+        ))))
 
         XCTAssertEqual(deliveryCounter.value, 0,
             "No envelope should be delivered after stop() — server-side fds must all be closed")
@@ -1060,7 +1033,7 @@ final class IPCMailboxTests: XCTestCase {
     /// `awaitResponse` continuations complete before the test timeout.
     func testConcurrentConnectBothEnvelopesDelivered() async throws {
         let url = makeSocketURL()
-        let mailbox = IPCMailbox(socketURL: url)
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
         try mailbox.start()
         defer { mailbox.stop() }
 
@@ -1070,8 +1043,7 @@ final class IPCMailboxTests: XCTestCase {
         // Register both awaitResponse waiters before any peer connects.
         let t1 = Task { try await mailbox.awaitResponse(id: id1, timeout: 10.0) }
         let t2 = Task { try await mailbox.awaitResponse(id: id2, timeout: 10.0) }
-        // Let both registrations drain onto ipcQueue before connecting.
-        try await Task.sleep(nanoseconds: 50_000_000)  // 50ms
+        await mailbox.waitForTestState { $0.responseWaiters == 2 }
 
         // Peer A connects, sends its response, disconnects.
         let peerA = try FakeMailboxPeer(socketURL: url)
@@ -1082,8 +1054,7 @@ final class IPCMailboxTests: XCTestCase {
         try peerA.send(.toolResponse(.okResponse(id: id1, mcpUuid: "A1B2C3D4E5F6", result: .string("from-A"))))
         peerA.close()  // disconnect A → mailbox promotes B
 
-        // Give the mailbox time to process A's envelope and promote B.
-        try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
+        await mailbox.waitForTestState { $0.deliveries == 1 && $0.connections == 2 }
 
         try peerB.send(.toolResponse(.okResponse(id: id2, mcpUuid: "A1B2C3D4E5F6", result: .string("from-B"))))
         peerB.close()
@@ -1097,4 +1068,52 @@ final class IPCMailboxTests: XCTestCase {
         XCTAssertEqual(r1.result, .string("from-A"), "first response payload mismatch")
         XCTAssertEqual(r2.result, .string("from-B"), "second response payload mismatch")
     }
+}
+
+/// Shared deterministic I/O barrier. The timeout is only a defect/hang guard;
+/// success is driven by state transitions on the mailbox queue, never time.
+extension IPCMailbox {
+    func waitForTestState(
+        _ predicate: @escaping (TestState) -> Bool,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        let reached = XCTestExpectation(description: "mailbox state reached")
+        testHookObserveState(predicate) { reached.fulfill() }
+        let result = await XCTWaiter.fulfillment(of: [reached], timeout: 2)
+        XCTAssertEqual(result, .completed, file: file, line: line)
+    }
+}
+
+/// Stores exactly the production timeout work items. Tests explicitly fire
+/// them (including obsolete callbacks); registration itself never advances time.
+final class ManualMailboxTimeouts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(TimeInterval, DispatchWorkItem)] = []
+    private var observers: [(Int, XCTestExpectation)] = []
+
+    func schedule(_ delay: TimeInterval, _ work: DispatchWorkItem) {
+        lock.lock()
+        entries.append((delay, work))
+        let ready = observers.filter { entries.count >= $0.0 }
+        observers.removeAll { entries.count >= $0.0 }
+        lock.unlock()
+        for (_, expectation) in ready { expectation.fulfill() }
+    }
+
+    func waitForCount(_ count: Int) async {
+        let registered = XCTestExpectation(description: "timeout work registered")
+        lock.withLock {
+            if entries.count >= count { registered.fulfill() }
+            else { observers.append((count, registered)) }
+        }
+        let result = await XCTWaiter.fulfillment(of: [registered], timeout: 2)
+        XCTAssertEqual(result, .completed)
+    }
+
+    func fire(_ index: Int) {
+        let work = lock.withLock { entries[index].1 }
+        work.perform()
+    }
+
+    func delay(_ index: Int) -> TimeInterval { lock.withLock { entries[index].0 } }
 }
