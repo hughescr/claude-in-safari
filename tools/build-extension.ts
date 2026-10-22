@@ -428,18 +428,13 @@ async function bundleOne({ entrypoint, outFile, format, define, plugins }: Bundl
     const result = await Bun.build({
         entrypoints: [entrypoint],
         outdir:      OUT_DIR,
-        // Anchor the bundle's relative-path comments (`// src/extension/...`)
-        // to the repo root instead of the process cwd, so the output is the
-        // same whichever directory the build is launched from.
-        root:        REPO_ROOT,
         target:      'browser',
         format,
         splitting:   false,
         sourcemap:   'none',
         minify:      false,
-        // Flat output: `outFile` directly under `outdir`. (`[dir]` would be
-        // relative to `root` above and recreate `src/extension/...` subdirs.)
-        naming:      outFile,
+        // Bun emits `<basename>.js` next to outdir; we rename below if needed.
+        naming:      `[dir]/${outFile}`,
         define,
         plugins,
     });
@@ -453,6 +448,12 @@ async function bundleOne({ entrypoint, outFile, format, define, plugins }: Bundl
 }
 
 export async function runBuildExtension(): Promise<BuildSummary> {
+    // Bun prints each bundled module's path as a `// <path>` comment RELATIVE
+    // TO THE PROCESS CWD (e.g. `// ../src/...` when launched from `app/`), and
+    // `Bun.build`'s `root` option does not change that. Pin the cwd so the
+    // bundles are byte-identical whichever directory the build starts from
+    // (Xcode scripts, `cd app && bun ../tools/...`, CI).
+    process.chdir(REPO_ROOT);
     await ensureOutDir();
 
     // ── 1. page-world.js ────────────────────────────────────────────────────

@@ -136,10 +136,10 @@ interface CommandResult {
     stderr:   string
 }
 
-async function runCommand(cmd: readonly string[]): Promise<CommandResult> {
+async function runCommand(cmd: readonly string[], cwd: string = REPO_ROOT): Promise<CommandResult> {
     const proc = Bun.spawn({
         cmd:    [...cmd],
-        cwd:    REPO_ROOT,
+        cwd,
         stdout: 'pipe',
         stderr: 'pipe',
     });
@@ -191,6 +191,7 @@ describe('build pipeline smoke', () => {
     let changesAfter: string | undefined;
     let firstBuildHashes: Record<string, string> = {};
     let secondBuildHashes: Record<string, string> = {};
+    let otherCwdBuildHashes: Record<string, string> = {};
 
     beforeAll(async () => {
         changesBefore = await trackedChangesSnapshot();
@@ -201,6 +202,10 @@ describe('build pipeline smoke', () => {
         firstBuildHashes = await hashResources();
         await runCommand(['bun', 'run', 'tools/build.ts']);
         secondBuildHashes = await hashResources();
+        // Launched from a different directory (as `cd app && bun ../tools/build.ts`
+        // or an Xcode script might): Bun's bundle path comments are cwd-relative.
+        await runCommand(['bun', path.resolve(REPO_ROOT, 'tools/build.ts')], path.resolve(REPO_ROOT, 'app'));
+        otherCwdBuildHashes = await hashResources();
         changesAfter = await trackedChangesSnapshot();
     }, 120_000);
 
@@ -216,6 +221,10 @@ describe('build pipeline smoke', () => {
     it('produces byte-identical output on consecutive builds', () => {
         expect(Object.keys(firstBuildHashes).length).toBeGreaterThan(0);
         expect(secondBuildHashes).toEqual(firstBuildHashes);
+    });
+
+    it('produces byte-identical output regardless of the launch directory', () => {
+        expect(otherCwdBuildHashes).toEqual(firstBuildHashes);
     });
 
     /** Bundles are emitted flat; only `icons/` may be a subdirectory (a `root`/`[dir]` regression would nest `src/...`). */
