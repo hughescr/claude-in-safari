@@ -578,6 +578,17 @@ final class WorkerSelfHealTests: XCTestCase {
         XCTAssertEqual(MCPShim.attemptsFitting(requested: 10, remaining: 99), 10)
     }
 
+    func testHandshakeReceiveTimeoutFitsRemainingBudget() {
+        // Plenty of budget → the 5 s cap.
+        XCTAssertEqual(MCPShim.handshakeReceiveTimeout(remaining: 50), MCPShim.handshakeReceiveMaxSeconds)
+        // Tight budget → capped to what is left.
+        XCTAssertEqual(MCPShim.handshakeReceiveTimeout(remaining: 2.0), 2.0)
+        // Spent / negative budget → the floor, never 0 or negative.
+        XCTAssertEqual(MCPShim.handshakeReceiveTimeout(remaining: 0), MCPShim.handshakeReceiveMinSeconds)
+        XCTAssertEqual(MCPShim.handshakeReceiveTimeout(remaining: -7), MCPShim.handshakeReceiveMinSeconds)
+        XCTAssertLessThan(MCPShim.handshakeReceiveMaxSeconds, MCPShim.relayConnectBudget)
+    }
+
     // MARK: - Heal cooldown (replaces the permanent per-process latch)
 
     func testHealAllowedHonoursCooldown() {

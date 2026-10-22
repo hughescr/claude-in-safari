@@ -108,11 +108,17 @@ enum MCPSocketFrameIO {
 
     /// Read exactly `count` bytes (blocking), or throw `.closed` on EOF before
     /// `count` is satisfied. `.io` on a hard read error.
-    private static func readExactly(fd: Int32, count: Int) throws -> Data {
+    ///
+    /// With a non-nil `deadlineNanos` (monotonic `DispatchTime` uptime
+    /// nanoseconds), `poll(2)`s for readability before every `read(2)` and
+    /// throws `.timeout` once the deadline passes, so a peer that never writes
+    /// (or stalls mid-frame) cannot block the caller forever.
+    private static func readExactly(fd: Int32, count: Int, deadlineNanos: UInt64? = nil) throws -> Data {
         guard count > 0 else { return Data() }
         var out = Data(capacity: count)
         var buf = [UInt8](repeating: 0, count: min(count, 65_536))
         while out.count < count {
+            if let deadlineNanos { try waitReadable(fd: fd, deadlineNanos: deadlineNanos) }
             let want = min(buf.count, count - out.count)
             let n = buf.withUnsafeMutableBufferPointer { p -> Int in
                 guard let base = p.baseAddress else { return 0 }
@@ -136,7 +142,40 @@ enum MCPSocketFrameIO {
     /// (the length prefix is consumed and discarded). Throws `.closed` on a
     /// clean EOF at a frame boundary, `.frameTooLarge` on an oversized prefix.
     static func readFrame(fd: Int32) throws -> Data {
-        let prefixData = try readExactly(fd: fd, count: 4)
+        try readFrame(fd: fd, deadlineNanos: nil)
+    }
+
+    /// Like `readFrame(fd:)` but throws `.timeout` if the whole frame has not
+    /// arrived within `timeoutSeconds` (monotonic clock; the budget covers the
+    /// prefix AND the body, not each read).
+    static func readFrame(fd: Int32, timeoutSeconds: Double) throws -> Data {
+        let window = UInt64(max(timeoutSeconds, 0) * 1_000_000_000)
+        let (deadline, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(window)
+        return try readFrame(fd: fd, deadlineNanos: overflow ? UInt64.max : deadline)
+    }
+
+    /// Block (via `poll(2)`) until `fd` is readable or `deadlineNanos` passes.
+    /// POLLHUP/POLLERR/POLLNVAL fall through so the following `read(2)` reports
+    /// the real EOF/errno rather than masquerading as a timeout.
+    private static func waitReadable(fd: Int32, deadlineNanos: UInt64) throws {
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadlineNanos else { throw MCPSocketChannelError.timeout }
+            // Round the remaining time UP to whole ms so we never spin on a
+            // sub-millisecond remainder; clamp to Int32.
+            let remainingMs = min((deadlineNanos - now + 999_999) / 1_000_000, UInt64(Int32.max))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let pr = poll(&pfd, 1, Int32(remainingMs))
+            if pr > 0 { return }
+            if pr == 0 { throw MCPSocketChannelError.timeout }
+            let e = errno
+            if e == EINTR { continue }
+            throw MCPSocketChannelError.io(errno: e)
+        }
+    }
+
+    private static func readFrame(fd: Int32, deadlineNanos: UInt64?) throws -> Data {
+        let prefixData = try readExactly(fd: fd, count: 4, deadlineNanos: deadlineNanos)
         let length = prefixData.withUnsafeBytes { ptr -> UInt32 in
             ptr.loadUnaligned(as: UInt32.self).bigEndian
         }
@@ -144,7 +183,7 @@ enum MCPSocketFrameIO {
         guard len <= MailboxFraming.maxFrameBytes else {
             throw MCPSocketChannelError.frameTooLarge
         }
-        return try readExactly(fd: fd, count: len)
+        return try readExactly(fd: fd, count: len, deadlineNanos: deadlineNanos)
     }
 }
 
@@ -540,6 +579,22 @@ public final class MCPSocketClient: @unchecked Sendable {
         lock.unlock()
         guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
         return try MCPSocketFrameIO.readFrame(fd: f)
+    }
+
+    /// Bounded read of the next frame body: throws `.timeout` if the whole frame
+    /// has not arrived within `timeoutSeconds`. Used by the shim's accept
+    /// handshake, where a connect() that lands in the backlog of a listener
+    /// whose accept loop is not servicing it would otherwise block `receive()`
+    /// forever. A timeout leaves the stream mid-frame-undefined, so the caller
+    /// must `disconnect()` the client afterwards. The no-argument `receive()`
+    /// (long-lived relay reader) is unchanged and still blocks.
+    public func receive(timeoutSeconds: Double) throws -> Data {
+        lock.lock()
+        let isDisconnected = disconnected
+        let f = fd
+        lock.unlock()
+        guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
+        return try MCPSocketFrameIO.readFrame(fd: f, timeoutSeconds: timeoutSeconds)
     }
 
     /// Idempotent close. Calls `shutdown(SHUT_RDWR)` to unblock concurrent

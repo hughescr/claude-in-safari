@@ -158,8 +158,16 @@ final class MCPShim: @unchecked Sendable {
     //     = 42.75 s elapsed; recover window capped to the remaining ≈ 7 s → ≈ 50 s.
     //   • not-accepting: ≤ `notAcceptingMaxMisses` (3) × (≤5 s window + 1 s
     //     back-off + wake RTT) ≈ 18 s.
-    // An accept-handshake `receive()` on an already-connected socket is not
-    // covered by this deadline (MCPSocketClient has no read timeout).
+    //   • connected-but-silent listener (connect() lands in a backlog nobody
+    //     accepts): the {ready} receive is bounded by `handshakeReceiveTimeout`
+    //     (min(5 s, remaining budget), floor 0.5 s). Each such timeout counts as
+    //     a live-worker miss (no launchd heal): ≤ 3 × (5 s receive + 1 s
+    //     back-off + wake RTT ≤ 5 s) ≤ 33 s. The 0.5 s floor can overshoot the
+    //     deadline by at most 0.5 s on the final attempt (attempts > 0 also
+    //     require ≥ 1 s left), still inside the 60 s MCP tool-call timeout.
+    //     Only the accept handshake is bounded; the long-lived relay reader keeps
+    //     the blocking `receive()`. The ~40-byte {mcpUuid} `send` fits in the
+    //     socket buffer and cannot block.
 
     /// PRIMARY generous accept window: ~15 s (150 × 100 ms). Must exceed the
     /// documented 7–15 s worker cold-launch time so a healthy slow launch is
@@ -186,6 +194,13 @@ final class MCPShim: @unchecked Sendable {
     /// Max accept misses against a LIVE worker (replied / repliedUnbound) before
     /// giving up with `.workerNotAccepting`.
     static let notAcceptingMaxMisses = 3
+
+    /// Upper bound on the accept-handshake {ready} receive. connect() already
+    /// succeeded, so a healthy worker answers in milliseconds; 5 s is generous.
+    static let handshakeReceiveMaxSeconds: TimeInterval = 5.0
+
+    /// Floor on the {ready} receive when the budget is nearly spent.
+    static let handshakeReceiveMinSeconds: TimeInterval = 0.5
 
     /// Deadline for one `ensureRelayConnected` call (see budget comment above).
     static let relayConnectBudget: TimeInterval = 50.0
@@ -238,6 +253,14 @@ final class MCPShim: @unchecked Sendable {
         case .invalidated, .timedOut: requested = acceptGenerousAttempts
         }
         return attemptsFitting(requested: requested, remaining: remaining)
+    }
+
+    /// Bound for the accept-handshake {ready} receive: `handshakeReceiveMaxSeconds`
+    /// capped to the time left in the call budget, but never below
+    /// `handshakeReceiveMinSeconds` (so an almost-spent budget still gives a
+    /// healthy worker a fair chance to answer instead of a 0 s poll).
+    static func handshakeReceiveTimeout(remaining: TimeInterval) -> TimeInterval {
+        min(handshakeReceiveMaxSeconds, max(remaining, handshakeReceiveMinSeconds))
     }
 
     /// Cap `requested` 100 ms ticks to the `remaining` seconds (min 1 attempt).
@@ -451,7 +474,7 @@ final class MCPShim: @unchecked Sendable {
                 if let recovered = recoverFromWedgeAndRetryAccept(
                     acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline
                 ) {
-                    if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge") {
+                    if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge", deadline: deadline) {
                         if result { handshakeOK = true; break handshakeLoop }
                     }
                 }
@@ -483,7 +506,7 @@ final class MCPShim: @unchecked Sendable {
                     if let recovered = recoverFromWedgeAndRetryAccept(
                         acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline
                     ) {
-                        if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge") {
+                        if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge", deadline: deadline) {
                             if result { handshakeOK = true; break handshakeLoop }
                         }
                     }
@@ -492,11 +515,15 @@ final class MCPShim: @unchecked Sendable {
                 }
             }
 
-            // Send {mcpUuid}, await {ready:true}.
+            // Send {mcpUuid}, await {ready:true} — the receive is bounded: a
+            // connect() that landed in the backlog of a listener whose accept
+            // loop is not servicing it would otherwise block forever.
             do {
                 let req = try JSONEncoder().encode(["mcpUuid": mcpUuid])
                 try accepted.send(req)
-                let readyBody = try accepted.receive()
+                let readyBody = try accepted.receive(
+                    timeoutSeconds: Self.handshakeReceiveTimeout(remaining: deadline.timeIntervalSinceNow)
+                )
                 accepted.disconnect()
                 guard
                     let ready = try? JSONDecoder().decode([String: Bool].self, from: readyBody),
@@ -514,6 +541,19 @@ final class MCPShim: @unchecked Sendable {
                 // Re-send the XPC wakeup and retry the whole handshake.
                 accepted.disconnect()
                 logger.info("[shim] handshake EOF after connect (attempt \(attempt, privacy: .public)); re-waking worker")
+                continue handshakeLoop
+            } catch MCPSocketChannelError.timeout {
+                // connect() succeeded (a listener owns the socket) but no
+                // {ready} arrived: the worker is alive-but-not-accepting (the
+                // connection sits in the kernel backlog). Same class as a live
+                // worker's accept miss — never heal launchd; back off so a
+                // worker with a dead accept loop can exit and be relaunched,
+                // then re-wake (bounded).
+                accepted.disconnect()
+                liveWorkerMisses += 1
+                logger.error("[shim] accept handshake timed out waiting for {ready} (attempt \(attempt, privacy: .public), wake=\(String(describing: wake), privacy: .public)); worker not accepting; NOT healing launchd (miss \(liveWorkerMisses, privacy: .public)/\(Self.notAcceptingMaxMisses, privacy: .public))")
+                if liveWorkerMisses >= Self.notAcceptingMaxMisses { break handshakeLoop }
+                usleep(Self.unboundRewakeBackoffMicros)
                 continue handshakeLoop
             } catch {
                 accepted.disconnect()
@@ -647,11 +687,17 @@ final class MCPShim: @unchecked Sendable {
     /// Run the {mcpUuid}→{ready} handshake on an already-connected accept client.
     /// Returns true on success, false if the reply was non-ready (retry loop),
     /// nil on a fatal I/O error (caller should surface transient error).
-    private func tryHandshakeOnAccepted(_ accepted: MCPSocketClient, attempt: Int, phase: String) -> Bool? {
+    /// The {ready} receive is bounded by `handshakeReceiveTimeout` (capped to the
+    /// time left in `deadline`); a timeout is reported as nil (transient).
+    private func tryHandshakeOnAccepted(
+        _ accepted: MCPSocketClient, attempt: Int, phase: String, deadline: Date
+    ) -> Bool? {
         do {
             let req = try JSONEncoder().encode(["mcpUuid": mcpUuid])
             try accepted.send(req)
-            let readyBody = try accepted.receive()
+            let readyBody = try accepted.receive(
+                timeoutSeconds: Self.handshakeReceiveTimeout(remaining: deadline.timeIntervalSinceNow)
+            )
             accepted.disconnect()
             guard
                 let ready = try? JSONDecoder().decode([String: Bool].self, from: readyBody),
