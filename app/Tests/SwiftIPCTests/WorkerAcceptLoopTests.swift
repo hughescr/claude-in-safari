@@ -11,10 +11,20 @@ final class WorkerAcceptLoopTests: XCTestCase {
         return dir
     }
 
+    /// Thread-safe recorder for the injected backoff sleeper: the accept loop runs
+    /// on its own thread, the test reads after an expectation has synchronised.
+    private final class SleepRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var delays: [TimeInterval] = []
+        func record(_ delay: TimeInterval) { lock.lock(); delays.append(delay); lock.unlock() }
+        var recorded: [TimeInterval] { lock.lock(); defer { lock.unlock() }; return delays }
+    }
+
     private func makeManager(
         directory: URL,
         accept: @escaping (MCPSocketListener) throws -> MCPSocketConnection,
-        onFailure: @escaping () -> Void
+        onFailure: @escaping () -> Void,
+        retrySleep: @escaping (TimeInterval) -> Void = { _ in }
     ) throws -> WorkerSessionManager {
         WorkerSessionManager(
             registry: try ToolRegistry(),
@@ -24,7 +34,9 @@ final class WorkerAcceptLoopTests: XCTestCase {
             logger: Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "WorkerAcceptLoop"),
             onIdleExit: {},
             acceptConnection: accept,
-            onAcceptFailure: onFailure
+            onAcceptFailure: onFailure,
+            // Default: no real backoff wait. Tests that care record the delays.
+            acceptRetrySleep: retrySleep
         )
     }
 
@@ -34,12 +46,16 @@ final class WorkerAcceptLoopTests: XCTestCase {
         let accepted = expectation(description: "real connection accepted after transient failures")
         // Accessed only by the single accept thread. No process-wide fd exhaustion.
         var errors: [Int32] = [EINTR, ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM, EAGAIN]
+        let sleeps = SleepRecorder()
         let manager = try makeManager(directory: directory, accept: { listener in
             if !errors.isEmpty { throw MCPSocketChannelError.io(errno: errors.removeFirst()) }
+            // A queued connection returns at once; the timeout is only the poll
+            // slice length while waiting for the client to connect.
             let connection = try listener.accept(timeoutSeconds: 0.1)
             accepted.fulfill()
             return connection
-        }, onFailure: { XCTFail("transient errors must not exit the worker") })
+        }, onFailure: { XCTFail("transient errors must not exit the worker") },
+        retrySleep: { sleeps.record($0) })
         defer {
             manager.stopAcceptLoop()
             XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
@@ -53,7 +69,7 @@ final class WorkerAcceptLoopTests: XCTestCase {
         // proves the loop not only accepted but dispatched the later connection.
         try client.send(Data("invalid request".utf8))
         let rejected = expectation(description: "real handler rejects malformed request")
-        Thread.detachNewThread {
+        DispatchQueue.global(qos: .userInteractive).async {
             do {
                 _ = try client.receive()
                 XCTFail("malformed request must close the connection")
@@ -64,6 +80,8 @@ final class WorkerAcceptLoopTests: XCTestCase {
         }
         wait(for: [accepted, rejected], timeout: 10)
         XCTAssertTrue(manager.isAcceptListenerBound)
+        // Seven consecutive transient errors: doubling from 100 ms, capped at 1 s.
+        XCTAssertEqual(sleeps.recorded, [0.1, 0.2, 0.4, 0.8, 1, 1, 1])
     }
 
     func testDeliberateStopEndsLoopAndClearsReadiness() throws {
@@ -91,9 +109,16 @@ final class WorkerAcceptLoopTests: XCTestCase {
         let directory = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let entered = expectation(description: "real accept poll entered")
+        // The loop re-enters the closure on every elapsed poll slice; fulfil the
+        // expectation exactly once (the closure runs only on the accept thread).
+        var didEnter = false
         let manager = try makeManager(directory: directory, accept: { listener in
-            entered.fulfill()
-            return try listener.accept(timeoutSeconds: 0.2)
+            if !didEnter {
+                didEnter = true
+                entered.fulfill()
+            }
+            // Tiny poll slice: stop() is then noticed within milliseconds.
+            return try listener.accept(timeoutSeconds: 0.005)
         }, onFailure: { XCTFail("stop must not be fatal") })
         try manager.startAcceptLoop(acceptURL: directory.appendingPathComponent(MailboxLocation.acceptSocketFileName))
         wait(for: [entered], timeout: 2)

@@ -120,6 +120,9 @@ final class WorkerSessionManager: @unchecked Sendable {
     private let acceptLock = NSLock()
     private let acceptConnection: (MCPSocketListener) throws -> MCPSocketConnection
     private let onAcceptFailure: () -> Void
+    /// Backoff sleeper for transient accept errors. Injectable so tests record
+    /// the delay sequence instead of waiting it out in real time.
+    private let acceptRetrySleep: (TimeInterval) -> Void
     private let acceptLoopFinished = DispatchGroup()
 
     // ── Idle-exit state (plan §5) ────────────────────────────────────────────
@@ -159,8 +162,10 @@ final class WorkerSessionManager: @unchecked Sendable {
         acceptConnection: @escaping (MCPSocketListener) throws -> MCPSocketConnection = {
             try $0.accept(timeoutSeconds: 1)
         },
-        onAcceptFailure: @escaping () -> Void = { exit(EXIT_FAILURE) }
+        onAcceptFailure: @escaping () -> Void = { exit(EXIT_FAILURE) },
+        acceptRetrySleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
+        self.acceptRetrySleep = acceptRetrySleep
         self.registry = registry
         self.inputBridge = inputBridge
         self.windowBridge = windowBridge
@@ -524,7 +529,7 @@ private extension WorkerSessionManager {
                     logger.error("[worker] accept failed errno=\(code, privacy: .public); retrying in \(retryDelay, privacy: .public)s (errors limited to one per 5s)")
                     nextErrorLog = now + 5_000_000_000
                 }
-                Thread.sleep(forTimeInterval: retryDelay)
+                acceptRetrySleep(retryDelay)
                 retryDelay = min(retryDelay * 2, 1)
             }
         }
@@ -543,6 +548,12 @@ private extension WorkerSessionManager {
         // launchd process over rebinding inside potentially corrupted fd state.
         // This deliberately drops live sessions, but only on fatal failure;
         // EMFILE/ENFILE/etc. keep the listener AND existing sessions alive.
+        // The same process also hosts the SwiftUI window when the UI role runs
+        // in the worker, so exiting here closes that window too (deliberate:
+        // rebinding in a process with corrupted fd state is the worse failure).
+        // A non-zero exit also engages launchd's ThrottleInterval (default
+        // 10 s), so the relaunch on the next wake can be delayed by up to ~10 s;
+        // the shim's not-accepting back-off/retry budget covers that.
         // Clear readiness/close first, then exit non-zero so the next XPC wake
         // demand-launches a healthy worker. Injectable to spare the XCTest host.
         logger.error("[worker] accept loop unexpectedly ended: \(String(describing: failure), privacy: .public); exiting for launchd recovery")
