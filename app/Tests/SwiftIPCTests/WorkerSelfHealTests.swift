@@ -410,12 +410,12 @@ final class WorkerSelfHealTests: XCTestCase {
         let path = container.appendingPathComponent("gen.lock").path
         XCTAssertEqual(WorkerService.readHealRecord(atPath: path), .none, "absent file ⇒ none")
         let fd = try XCTUnwrap(WorkerService.acquireBlockingFlock(at: path))
-        defer { WorkerService.releaseFlock(fd) }
         XCTAssertEqual(WorkerService.readHealRecord(fd: fd), .none, "empty file ⇒ none")
         WorkerService.writeHealRecord(fd: fd, Rec(generation: 41, completedAtMillis: 1_000))
         WorkerService.writeHealRecord(fd: fd, Rec(generation: 42, completedAtMillis: 2_000))
         let want = WorkerService.HealRecordRead.record(Rec(generation: 42, completedAtMillis: 2_000))
         XCTAssertEqual(WorkerService.readHealRecord(fd: fd), want)
+        WorkerService.releaseFlock(fd)  // the path reader needs the lock free
         XCTAssertEqual(WorkerService.readHealRecord(atPath: path), want)
         let size = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: path)[.size] as? Int)
         XCTAssertEqual(size, WorkerService.healRecordLength, "exactly the fixed-width record")
@@ -456,9 +456,9 @@ final class WorkerSelfHealTests: XCTestCase {
         try Data(("00000000000000000001" + String(repeating: "junk", count: 100)).utf8)
             .write(to: URL(fileURLWithPath: path))
         let fd = try XCTUnwrap(WorkerService.acquireBlockingFlock(at: path))
-        defer { WorkerService.releaseFlock(fd) }
         XCTAssertEqual(WorkerService.readHealRecord(fd: fd), .malformed)
         XCTAssertTrue(WorkerService.writeHealRecord(fd: fd, Rec(generation: 7, completedAtMillis: 99)))
+        WorkerService.releaseFlock(fd)  // the path reader needs the lock free
         XCTAssertEqual(WorkerService.readHealRecord(atPath: path),
                        .record(Rec(generation: 7, completedAtMillis: 99)))
         let size = try XCTUnwrap(try FileManager.default.attributesOfItem(atPath: path)[.size] as? Int)
@@ -633,8 +633,80 @@ final class WorkerSelfHealTests: XCTestCase {
         let container = try tempContainerDir()
         defer { try? FileManager.default.removeItem(at: container) }
         let clock = FakeClock()
-        try healRecordBytes(generation: 4, completedAt: clock.now.addingTimeInterval(3600))
-            .write(to: container.appendingPathComponent(WorkerService.healLockFileName))
+        let lockURL = container.appendingPathComponent(WorkerService.healLockFileName)
+        // Baseline unknown, equal to the record's generation, and (E2) DIFFERENT
+        // from it: a future-dated record is no evidence for either test.
+        for baseline: UInt64? in [nil, 4, 2] {
+            try healRecordBytes(generation: 4, completedAt: clock.now.addingTimeInterval(3600)).write(to: lockURL)
+            let control = FakeControl()
+            let outcome = WorkerService.healWedgedJob(
+                control: control,
+                probeWake: { .timedOut },
+                resolveMailboxesDir: { _ in container },
+                runWithTimeout: runImmediate,
+                deadline: clock.now.addingTimeInterval(30),
+                generationBaseline: baseline,
+                now: { clock.now },
+                sleep: noSleep
+            )
+            XCTAssertEqual(outcome, .resubmittedEnabled, "baseline=\(String(describing: baseline))")
+            XCTAssertEqual(control.callsSnapshot, ["unregister", "register"],
+                           "baseline=\(String(describing: baseline)): future-dated record must not skip the heal")
+        }
+    }
+
+    /// E2 at the decision level: validity (incl. the timestamp) is checked before
+    /// the generation comparison, not only before the recency test.
+    func testPriorHealEvidenceIgnoresFutureDatedRecordForEveryBranch() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let ms = WorkerService.epochMillis(now)
+        let future = WorkerService.HealRecordRead.record(Rec(generation: 3, completedAtMillis: ms + 1_000))
+        XCTAssertEqual(WorkerService.priorHealEvidence(baseline: 2, current: future, now: now), .none,
+                       "changed generation but future-dated ⇒ no evidence")
+        XCTAssertEqual(WorkerService.priorHealEvidence(baseline: 3, current: future, now: now), .none)
+        XCTAssertEqual(WorkerService.priorHealEvidence(baseline: nil, current: future, now: now), .none)
+        let justNow = WorkerService.HealRecordRead.record(Rec(generation: 3, completedAtMillis: ms))
+        XCTAssertEqual(WorkerService.priorHealEvidence(baseline: 2, current: justNow, now: now),
+                       .generationAdvanced(from: 2, to: 3), "stamped exactly now is valid")
+    }
+
+    // MARK: - E1: the baseline read never sees a writer's intermediate image
+
+    /// The writer treats `gen 19 + junk` as malformed and `ftruncate`s to 41
+    /// bytes, leaving a VALID generation-19 prefix, before it `pwrite`s
+    /// generation 1. A lock-free reader in that gap used to baseline 19 and
+    /// later call 1 an "advance". Under the shared flock it gets `.unavailable`.
+    func testBaselineReadIsUnavailableWhileWriterHoldsTheLock() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let clock = FakeClock()
+        let lockURL = container.appendingPathComponent(WorkerService.healLockFileName)
+        let path = lockURL.path
+        let old = WorkerService.encodeHealRecord(Rec(generation: 19, completedAtMillis: 1_000))
+        try (Data(old) + Data("junk".utf8)).write(to: lockURL)
+
+        // Writer A: holds LOCK_EX, truncates (valid gen-19 prefix remains).
+        let writerFd = try XCTUnwrap(WorkerService.acquireBlockingFlock(at: path))
+        XCTAssertEqual(WorkerService.readHealRecord(fd: writerFd), .malformed, "old file is malformed")
+        XCTAssertEqual(ftruncate(writerFd, off_t(WorkerService.healRecordLength)), 0)
+        XCTAssertEqual(WorkerService.readHealRecord(fd: writerFd).generation, 19,
+                       "precondition: the intermediate image is a valid generation-19 record")
+
+        // Reader B's baseline in the gap: unknown, not 19.
+        XCTAssertEqual(WorkerService.readHealRecord(atPath: path), .unavailable)
+        let baseline = WorkerService.healGenerationBaseline(resolveMailboxesDir: { _ in container })
+        XCTAssertNil(baseline)
+
+        // Writer A finishes: generation 1, long enough ago to be stale.
+        XCTAssertTrue(WorkerService.writeHealRecord(
+            fd: writerFd,
+            Rec(generation: 1, completedAtMillis: WorkerService.epochMillis(clock.now.addingTimeInterval(-60)))
+        ))
+        WorkerService.releaseFlock(writerFd)
+        XCTAssertEqual(WorkerService.readHealRecord(atPath: path).generation, 1)
+
+        // B enters the heal with the unknown baseline: 19 → 1 must NOT read as
+        // an advance, and with a stale record there is no recency skip either.
         let control = FakeControl()
         let outcome = WorkerService.healWedgedJob(
             control: control,
@@ -642,11 +714,107 @@ final class WorkerSelfHealTests: XCTestCase {
             resolveMailboxesDir: { _ in container },
             runWithTimeout: runImmediate,
             deadline: clock.now.addingTimeInterval(30),
+            generationBaseline: baseline,
             now: { clock.now },
             sleep: noSleep
         )
         XCTAssertEqual(outcome, .resubmittedEnabled)
-        XCTAssertEqual(control.callsSnapshot, ["unregister", "register"])
+        XCTAssertEqual(control.callsSnapshot, ["unregister", "register"],
+                       "an unknown baseline must not turn the writer's intermediate image into a skip")
+    }
+
+    /// The shared-lock read never creates the file, and drops its lock on return
+    /// (a writer can take LOCK_EX immediately afterwards).
+    func testBaselineReadDoesNotCreateFileAndReleasesItsSharedLock() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let lockURL = container.appendingPathComponent(WorkerService.healLockFileName)
+        XCTAssertEqual(WorkerService.readHealRecord(atPath: lockURL.path), .none)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lockURL.path), "baseline read must not create the lock file")
+
+        try Data(WorkerService.encodeHealRecord(Rec(generation: 3, completedAtMillis: 5))).write(to: lockURL)
+        XCTAssertEqual(WorkerService.readHealRecord(atPath: lockURL.path).generation, 3)
+        let outcome = WorkerService.acquireFlock(at: lockURL.path, deadline: Date(timeIntervalSince1970: 0))
+        guard case .acquired(let fd) = outcome else { return XCTFail("shared lock leaked: \(outcome)") }
+        WorkerService.releaseFlock(fd)
+    }
+
+    // MARK: - E3: only an effective heal publishes a record
+
+    private func assertIneffectiveHealPublishesNothing(
+        _ configure: (FakeControl) -> Void,
+        expectedOutcome: WorkerHealOutcome,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let clock = FakeClock()
+        let lockURL = container.appendingPathComponent(WorkerService.healLockFileName)
+        let control = FakeControl()
+        configure(control)
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            probeWake: { .invalidated },
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate,
+            deadline: clock.now.addingTimeInterval(30),
+            now: { clock.now },
+            sleep: noSleep
+        )
+        XCTAssertEqual(outcome, expectedOutcome, file: file, line: line)
+        XCTAssertEqual(control.callsSnapshot, ["unregister", "register"], file: file, line: line)
+        XCTAssertEqual(WorkerService.readHealRecord(atPath: lockURL.path), .none,
+                       "an ineffective heal must not publish a record", file: file, line: line)
+
+        // A second shim is therefore not deferred: it heals for itself at once.
+        let second = FakeControl()
+        let again = WorkerService.healWedgedJob(
+            control: second,
+            probeWake: { .invalidated },
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate,
+            deadline: clock.now.addingTimeInterval(30),
+            now: { clock.now },
+            sleep: noSleep
+        )
+        XCTAssertEqual(again, .resubmittedEnabled, file: file, line: line)
+        XCTAssertEqual(second.callsSnapshot, ["unregister", "register"], file: file, line: line)
+        XCTAssertEqual(WorkerService.readHealRecord(atPath: lockURL.path).generation, 1,
+                       "the effective heal publishes", file: file, line: line)
+    }
+
+    func testFailedRegisterDoesNotPublishAHealRecord() throws {
+        try assertIneffectiveHealPublishesNothing(
+            { $0.registerError = DummyError() },
+            expectedOutcome: .resubmittedEnabled
+        )
+    }
+
+    func testHealThatLeavesJobNotEnabledDoesNotPublishAHealRecord() throws {
+        try assertIneffectiveHealPublishesNothing(
+            { $0.statusAfterRegister = .requiresApproval },
+            expectedOutcome: .resubmittedNeedsApproval(.requiresApproval)
+        )
+    }
+
+    /// A benign unregister() error (job already gone) followed by a register()
+    /// that succeeds and leaves the job enabled IS an effective heal.
+    func testBenignUnregisterErrorStillPublishesWhenRegisterSucceeds() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let control = FakeControl()
+        control.unregisterError = DummyError()
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            probeWake: { .invalidated },
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate,
+            sleep: noSleep
+        )
+        XCTAssertEqual(outcome, .resubmittedEnabled)
+        XCTAssertEqual(WorkerService.readHealRecord(
+            atPath: container.appendingPathComponent(WorkerService.healLockFileName).path
+        ).generation, 1)
     }
 
     func testPriorHealEvidenceDecisionTable() {

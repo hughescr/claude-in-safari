@@ -765,14 +765,20 @@ is intentionally unbounded.
   (nil ⇒ refuse, never a `$TMPDIR` fallback — mirrors the worker's gate).
 - A loser decides "a winner already healed" from real evidence, never from a
   probe timeout. The winner writes a **heal record** into the lock file after
-  each completed `unregister()`+`register()`: exactly 41 ASCII bytes, a 20-digit
+  each *effective* `unregister()`+`register()` (`register()` returned without
+  error and the post-heal status is `.enabled`; an ineffective heal publishes
+  nothing, so it cannot defer other shims): exactly 41 ASCII bytes, a 20-digit
   generation, a space, and 20-digit epoch milliseconds of completion (the write
   `ftruncate`s to that length, then `pwrite`s, so no trailing junk survives).
   Every read goes through ONE bounded, strict decoder; empty or absent means
   generation 0, and anything else that is not a well-formed record (short,
   trailing junk, oversized, non-digit, overflow, non-regular file) is
   *malformed* and counts as **no evidence** — it never causes a skip, and the
-  next completed heal rewrites it cleanly.
+  next completed heal rewrites it cleanly. The lock-free baseline read takes a
+  non-blocking `LOCK_SH` on the file (no `O_CREAT`, `O_NOFOLLOW`, regular
+  files only): while a writer holds `LOCK_EX` it reports *unavailable* (no
+  generation), so it can never see the writer's truncate-then-write
+  intermediate image as a bogus generation advance.
 - The shim snapshots the generation (`WorkerService.healGenerationBaseline`)
   **before its first XPC wake / wedge detection** in `ensureRelayConnected` and
   passes it into `healWedgedJob`, so a heal published at any point since the
@@ -783,7 +789,8 @@ is intentionally unbounded.
   cold-launch ceiling of ≈15 s plus one 5 s wake of slack, so a heal whose
   worker is still launching is not unregistered again), or if its probe got a
   worker reply (`.replied` / `.repliedUnbound`). A record stamped in the future
-  (wall clock moved back) is ignored. A `.timedOut` probe with no such evidence
+  (wall clock moved back) is ignored for both the generation and the recency
+  test. A `.timedOut` probe with no such evidence
   is inconclusive (in the hung-lookup wedge nothing replies) and the caller
   heals.
 - A shim process heals at most once per 60 s (`healCooldown`). A long-lived MCP

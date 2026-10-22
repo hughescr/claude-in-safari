@@ -245,14 +245,18 @@ enum WorkerService {
     /// evidence, in this order:
     ///   1. HEAL RECORD. The winner stores a monotonic generation plus its
     ///      completion time in the lock file after each completed
-    ///      `unregister()`+`register()`. The caller's baseline generation is
+    ///      `unregister()`+`register()` that was effective (register() returned
+    ///      without error and the job is `.enabled`; an ineffective heal
+    ///      publishes nothing, so it cannot defer other shims). The caller's
+    ///      baseline generation is
     ///      snapshotted EARLY (before its first wake, so a winner that finished
     ///      before the caller even reached this function is still seen); once
     ///      the lock is held, a generation that differs from the baseline, or a
     ///      heal completed within `healRecentWindow` (its worker may still be
     ///      cold-launching, 7–15 s), → skip and return `.resubmittedEnabled`.
-    ///      Malformed contents (one strict decoder for every read) are NO
-    ///      evidence and never cause a skip.
+    ///      Malformed contents (one strict decoder for every read) and a
+    ///      record stamped in the future are NO evidence for either test and
+    ///      never cause a skip.
     ///   2. PORT PROBE (`probeWake()`), only when the generation did not move:
     ///      `.replied` / `.repliedUnbound` → the port is armed and a worker
     ///      answered (healed by someone else, or never wedged) → skip.
@@ -302,7 +306,8 @@ enum WorkerService {
     ///     Under the lock, a different current generation proves a heal
     ///     completed since then. nil ⇒ snapshot on entry (a later, weaker
     ///     baseline; the recency check below is the backstop). A malformed
-    ///     file yields a nil generation, i.e. no generation-based skip.
+    ///     file, or one a writer currently holds exclusively, yields a nil
+    ///     generation, i.e. no generation-based skip.
     ///   - now / sleep: injectable clock and sleeper (lock-poll wait, heal
     ///     recency, record timestamp and the post-register settle) so the
     ///     deadline plumbing is testable without real waiting.
@@ -450,13 +455,6 @@ enum WorkerService {
             log.info("heal: register() returned \(String(describing: registerErr), privacy: .public) (benign; confirming status)")
         }
 
-        // The pair completed: publish the next generation + completion time
-        // (still under the flock) so any caller that queued behind us, or that
-        // snapshotted its baseline before this point, skips its own re-submit.
-        var nextGeneration: UInt64 = 1
-        if case .record(let r) = current { nextGeneration = r.generation &+ 1 }
-        writeHealRecord(fd: lockFd, HealRecord(generation: nextGeneration, completedAtMillis: epochMillis(now())))
-
         // S1: Short settle after register() so smd can arm the Mach port before
         // the shim sends the XPC re-wake. Without this, a very fast re-wake can
         // arrive before launchd has re-registered the MachServices entry and miss
@@ -467,6 +465,22 @@ enum WorkerService {
         // observe a torn-down mid-window). Success == .enabled.
         let post = control.status
         log.info("heal: re-submit complete; post-status=\(describe(post), privacy: .public)")
+
+        // Publish the next generation + completion time (still under the flock)
+        // ONLY for an effective heal: register() returned without error AND the
+        // job is `.enabled`. A register() that threw (e.g. AlreadyRegistered ⇒
+        // unregister() did not take effect) or a post-status that is not
+        // `.enabled` re-armed nothing, and recording it would make every other
+        // shim skip its own heal for `healRecentWindow`. A benign unregister()
+        // error does not matter: register() succeeding means the job was absent
+        // and has now been re-submitted.
+        if registerErr == nil, post == .enabled {
+            var nextGeneration: UInt64 = 1
+            if case .record(let r) = current { nextGeneration = r.generation &+ 1 }
+            writeHealRecord(fd: lockFd, HealRecord(generation: nextGeneration, completedAtMillis: epochMillis(now())))
+        } else {
+            log.error("heal: heal was not effective (register error=\(registerErr != nil, privacy: .public), status=\(describe(post), privacy: .public)); not publishing a heal record")
+        }
         switch post {
         case .enabled:
             return .resubmittedEnabled
@@ -646,12 +660,13 @@ enum WorkerService {
 
     // MARK: - Heal record (loser-skip evidence)
     //
-    // The heal lock file doubles as a tiny record of the last COMPLETED heal:
+    // The heal lock file doubles as a tiny record of the last EFFECTIVE heal:
     // exactly `healRecordLength` ASCII bytes, `GGGGGGGGGGGGGGGGGGGG TTTTTTTTTTTTTTTTTTTT`
     // (20-digit zero-padded generation, one space, 20-digit zero-padded epoch
     // milliseconds of completion). ONE bounded, strictly validated decoder
-    // serves every read (lock-free pre-lock baseline and under-lock read), so
-    // the two can never disagree about what a given file means. Anything that
+    // serves every read (pre-lock baseline under a non-blocking shared flock,
+    // and the under-lock read), so the two can never disagree about what a
+    // given file means. Anything that
     // is not exactly an empty file or a well-formed record is `.malformed`,
     // which callers treat as "NO evidence of another heal" — never as a skip.
 
@@ -669,6 +684,9 @@ enum WorkerService {
         /// Wrong length (short / trailing junk / oversized), non-digit bytes,
         /// numeric overflow, or an unreadable / non-regular file.
         case malformed
+        /// A writer holds the exclusive heal lock, so a lock-free reader cannot
+        /// trust what it would see (only `readHealRecord(atPath:)` returns this).
+        case unavailable
 
         /// The generation a baseline may be compared against; nil when the
         /// contents are not trustworthy (so no comparison can ever "advance").
@@ -676,7 +694,7 @@ enum WorkerService {
             switch self {
             case .none: return 0
             case .record(let r): return r.generation
-            case .malformed: return nil
+            case .malformed, .unavailable: return nil
             }
         }
     }
@@ -727,15 +745,30 @@ enum WorkerService {
         return decodeHealRecord(Array(buf.prefix(n)))
     }
 
-    /// Lock-free read by path (the pre-lock baseline). A missing file is `.none`;
-    /// a symlink, non-regular file or open failure is `.malformed`. Opened
-    /// `O_NONBLOCK` so a planted FIFO cannot hang the reader.
+    /// Non-blocking read by path (the pre-lock baseline), taken under a SHARED
+    /// flock (`LOCK_SH|LOCK_NB`) so it can never observe a writer's
+    /// intermediate image (the `ftruncate` → `pwrite` gap can expose a valid
+    /// prefix of the OLD record, e.g. generation 19 after truncating
+    /// `19 + junk` to 41 bytes, just before the new generation lands). If a
+    /// writer holds `LOCK_EX` the result is `.unavailable` (no generation, so
+    /// the caller falls back to its entry snapshot plus the recency check).
+    ///
+    /// Opened read-only WITHOUT `O_CREAT` (a missing file is `.none` and this
+    /// read never creates a file with the wrong mode/owner), `O_NOFOLLOW` (a
+    /// symlink is `.malformed`), `O_NONBLOCK` (a planted FIFO cannot hang the
+    /// reader) and must `fstat` as a regular file. The fd is always closed,
+    /// which also drops the shared lock.
     static func readHealRecord(atPath path: String) -> HealRecordRead {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         if fd < 0 { return errno == ENOENT ? .none : .malformed }
         defer { Darwin.close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return .malformed }
+        while flockSyscall(fd, LOCK_SH | LOCK_NB) != 0 {
+            let e = errno
+            if e == EINTR { continue }
+            return e == EWOULDBLOCK ? .unavailable : .malformed
+        }
         return readHealRecord(fd: fd)
     }
 
@@ -754,9 +787,10 @@ enum WorkerService {
 
     /// Persist `record` through the held lock fd: `ftruncate` to exactly the
     /// record length (drops any trailing junk), then one fixed-width `pwrite`.
-    /// A concurrent lock-free reader sees the old record, the new record, or a
-    /// zero-extended / truncated image that the strict decoder rejects as
-    /// `.malformed` (⇒ no evidence) — never a different VALID record.
+    /// The caller holds `LOCK_EX`; the intermediate images (a truncated VALID
+    /// prefix of the old record, then a zero-extended one) are never visible to
+    /// `readHealRecord(atPath:)`, which takes `LOCK_SH|LOCK_NB` and reports
+    /// `.unavailable` while the writer is in progress.
     @discardableResult
     static func writeHealRecord(fd: Int32, _ record: HealRecord) -> Bool {
         let bytes = encodeHealRecord(record)
@@ -785,19 +819,20 @@ enum WorkerService {
         case none
     }
 
-    /// Pure decision from the under-lock record. Malformed / absent contents,
-    /// an unknown baseline, and a record stamped in the future (clock moved
-    /// back) all yield `.none`: unreadable state must never suppress a heal.
+    /// Pure decision from the under-lock record. The record is validated
+    /// (well-formed AND not stamped in the future) before EITHER evidence
+    /// branch: malformed / absent contents and a future-dated record (wall
+    /// clock moved back) yield `.none` whatever the generation, because
+    /// unreadable or untrustworthy state must never suppress a heal. An unknown
+    /// baseline only disables the generation comparison.
     static func priorHealEvidence(baseline: UInt64?, current: HealRecordRead, now: Date) -> PriorHealEvidence {
-        guard case .record(let r) = current else { return .none }
+        let nowMs = epochMillis(now)
+        guard case .record(let r) = current, nowMs >= r.completedAtMillis else { return .none }
         if let baseline, baseline != r.generation {
             return .generationAdvanced(from: baseline, to: r.generation)
         }
-        let nowMs = epochMillis(now)
-        if r.generation > 0, nowMs >= r.completedAtMillis {
-            let age = Double(nowMs - r.completedAtMillis) / 1000
-            if age < healRecentWindow { return .recentHeal(ageSeconds: age) }
-        }
+        let age = Double(nowMs - r.completedAtMillis) / 1000
+        if r.generation > 0, age < healRecentWindow { return .recentHeal(ageSeconds: age) }
         return .none
     }
 
