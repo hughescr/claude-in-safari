@@ -468,6 +468,12 @@ final class MCPShim: @unchecked Sendable {
         var handshakeOK = false
         var lastWake: WakeOutcome = .timedOut
         let deadline = Date().addingTimeInterval(Self.relayConnectBudget)
+        // Heal-generation baseline, snapshotted BEFORE the first wake / wedge
+        // detection. A concurrent shim may heal (and still hold the heal lock
+        // through its settle) at any point from here on; snapshotting later,
+        // inside healWedgedJob, would miss a heal published before we got there
+        // and let us re-heal the job the winner just re-armed.
+        let healBaseline = WorkerService.healGenerationBaseline()
         // Accept misses against a LIVE worker (replied / repliedUnbound).
         var liveWorkerMisses = 0
         handshakeLoop: for attempt in 0..<Self.handshakeMaxAttempts {
@@ -489,7 +495,7 @@ final class MCPShim: @unchecked Sendable {
             if wake == .invalidated, status == .enabled {
                 logger.error("[shim] WEDGE detected: Mach port gone (wake=.invalidated, status=.enabled, attempt=\(attempt, privacy: .public)); healing immediately")
                 if let recovered = recoverFromWedgeAndRetryAccept(
-                    acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline
+                    acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline, healBaseline: healBaseline
                 ) {
                     if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge", deadline: deadline) {
                         if result { handshakeOK = true; break handshakeLoop }
@@ -521,7 +527,7 @@ final class MCPShim: @unchecked Sendable {
                     // answered. If .enabled this is the wedge variant where the
                     // lookup hangs rather than failing. Heal.
                     if let recovered = recoverFromWedgeAndRetryAccept(
-                        acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline
+                        acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline, healBaseline: healBaseline
                     ) {
                         if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge", deadline: deadline) {
                             if result { handshakeOK = true; break handshakeLoop }
@@ -625,7 +631,7 @@ final class MCPShim: @unchecked Sendable {
     /// path the status check was already done by the caller; for the
     /// `.timedOut` fallback we re-check status here before healing.
     private func recoverFromWedgeAndRetryAccept(
-        acceptURL: URL, wakeOutcome: WakeOutcome, deadline: Date
+        acceptURL: URL, wakeOutcome: WakeOutcome, deadline: Date, healBaseline: UInt64?
     ) -> MCPSocketClient? {
         // Wedge predicate: `.status == .enabled`. For the .invalidated fast path
         // the caller already confirmed this; re-read for the fallback path.
@@ -673,7 +679,8 @@ final class MCPShim: @unchecked Sendable {
             probeWake: { [weak self] in
                 self?.sendWorkerWakeup(timeout: Self.wakeTimeout(remaining: deadline.timeIntervalSinceNow)) ?? .timedOut
             },
-            deadline: deadline
+            deadline: deadline,
+            generationBaseline: healBaseline
         )
         // Record the attempt time on any outcome that actually reached the heal
         // decision (a real heal or a generation/probe-proven loser-skip); the

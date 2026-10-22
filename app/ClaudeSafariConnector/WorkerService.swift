@@ -243,11 +243,16 @@ enum WorkerService {
     ///
     /// A loser decides whether a concurrent winner already healed using REAL
     /// evidence, in this order:
-    ///   1. HEAL GENERATION. The winner bumps a monotonic counter stored in the
-    ///      lock file after each completed `unregister()`+`register()`. Every
-    ///      caller records the counter BEFORE waiting for the lock; if it differs
-    ///      once the lock is held, a heal completed while we waited → skip and
-    ///      return `.resubmittedEnabled`.
+    ///   1. HEAL RECORD. The winner stores a monotonic generation plus its
+    ///      completion time in the lock file after each completed
+    ///      `unregister()`+`register()`. The caller's baseline generation is
+    ///      snapshotted EARLY (before its first wake, so a winner that finished
+    ///      before the caller even reached this function is still seen); once
+    ///      the lock is held, a generation that differs from the baseline, or a
+    ///      heal completed within `healRecentWindow` (its worker may still be
+    ///      cold-launching, 7–15 s), → skip and return `.resubmittedEnabled`.
+    ///      Malformed contents (one strict decoder for every read) are NO
+    ///      evidence and never cause a skip.
     ///   2. PORT PROBE (`probeWake()`), only when the generation did not move:
     ///      `.replied` / `.repliedUnbound` → the port is armed and a worker
     ///      answered (healed by someone else, or never wedged) → skip.
@@ -292,11 +297,17 @@ enum WorkerService {
     ///     wait and gates starting the `unregister()`+`register()` pair (see
     ///     "Budget" above). The default is a fresh `MCPShim.relayConnectBudget`
     ///     from now, so even a bare call can never wait unboundedly.
-    ///   - now / sleep: injectable clock and sleeper (lock-poll wait and the
-    ///     post-register settle) so the deadline plumbing is testable without
-    ///     real waiting.
-    ///   - onWaitingForLock: test seam fired after the pre-wait heal generation
-    ///     is recorded and before the first lock attempt.
+    ///   - generationBaseline: the heal generation the caller snapshotted
+    ///     (`healGenerationBaseline`) BEFORE its first wake / wedge detection.
+    ///     Under the lock, a different current generation proves a heal
+    ///     completed since then. nil ⇒ snapshot on entry (a later, weaker
+    ///     baseline; the recency check below is the backstop). A malformed
+    ///     file yields a nil generation, i.e. no generation-based skip.
+    ///   - now / sleep: injectable clock and sleeper (lock-poll wait, heal
+    ///     recency, record timestamp and the post-register settle) so the
+    ///     deadline plumbing is testable without real waiting.
+    ///   - onWaitingForLock: test seam fired after the baseline is resolved
+    ///     and before the first lock attempt.
     /// - Returns: the heal outcome the shim maps to its re-wake / error-text
     ///   decision.
     @discardableResult
@@ -307,6 +318,7 @@ enum WorkerService {
         resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:),
         runWithTimeout: (TimeInterval, @escaping () -> Void) -> Bool = WorkerService.runBoundedOnUtilityQueue,
         deadline: Date = Date().addingTimeInterval(MCPShim.relayConnectBudget),
+        generationBaseline: UInt64? = nil,
         now: () -> Date = Date.init,
         sleep: (useconds_t) -> Void = { usleep($0) },
         onWaitingForLock: () -> Void = {}
@@ -332,9 +344,11 @@ enum WorkerService {
         }
         let lockURL = mailboxesDir.appendingPathComponent(healLockFileName)
 
-        // Record the heal generation BEFORE waiting: a bump observed once we hold
-        // the lock proves a concurrent winner completed a re-submit meanwhile.
-        let generationBefore = readHealGeneration(atPath: lockURL.path)
+        // Baseline: the caller's EARLY snapshot when it supplied one (taken before
+        // its first wake / wedge detection, so a heal published at any point
+        // since is seen as an advance). Only a bare call falls back to
+        // snapshotting here. nil ⇒ malformed/unknown ⇒ no generation-based skip.
+        let generationBefore = generationBaseline ?? readHealRecord(atPath: lockURL.path).generation
         onWaitingForLock()
 
         // Acquire the heal flock (LOCK_EX|LOCK_NB polled until `deadline` —
@@ -352,11 +366,23 @@ enum WorkerService {
         }
         defer { releaseFlock(lockFd) }
 
-        // Loser idempotency check #1 — heal generation (real evidence).
-        let generationNow = readHealGeneration(fd: lockFd)
-        if generationNow != generationBefore {
-            log.info("heal: lock acquired; heal generation advanced \(generationBefore, privacy: .public) → \(generationNow, privacy: .public) while waiting; winner already healed; skipping re-submit")
+        // Loser idempotency check #1 — prior-heal evidence from the lock file
+        // (real evidence): the generation moved past the early baseline, or the
+        // last completed heal is recent enough to still be cold-launching.
+        // Malformed contents are NO evidence (see `priorHealEvidence`).
+        let current = readHealRecord(fd: lockFd)
+        switch priorHealEvidence(baseline: generationBefore, current: current, now: now()) {
+        case .generationAdvanced(let from, let to):
+            log.info("heal: lock acquired; heal generation advanced \(from, privacy: .public) → \(to, privacy: .public) since baseline; winner already healed; skipping re-submit")
             return .resubmittedEnabled
+        case .recentHeal(let age):
+            log.info("heal: lock acquired; last heal completed \(age, privacy: .public)s ago (< \(healRecentWindow, privacy: .public)s, worker may still be cold-launching); skipping re-submit")
+            return .resubmittedEnabled
+        case .none:
+            break
+        }
+        if current == .malformed {
+            log.error("heal: lock-file contents malformed; ignoring as heal evidence (will be rewritten after the heal)")
         }
 
         guard hasBudgetToResubmit(deadline: deadline, now: now) else {
@@ -424,9 +450,12 @@ enum WorkerService {
             log.info("heal: register() returned \(String(describing: registerErr), privacy: .public) (benign; confirming status)")
         }
 
-        // The pair completed: publish the new generation (still under the flock)
-        // so any caller that queued behind us skips its own re-submit.
-        writeHealGeneration(fd: lockFd, value: generationNow &+ 1)
+        // The pair completed: publish the next generation + completion time
+        // (still under the flock) so any caller that queued behind us, or that
+        // snapshotted its baseline before this point, skips its own re-submit.
+        var nextGeneration: UInt64 = 1
+        if case .record(let r) = current { nextGeneration = r.generation &+ 1 }
+        writeHealRecord(fd: lockFd, HealRecord(generation: nextGeneration, completedAtMillis: epochMillis(now())))
 
         // S1: Short settle after register() so smd can arm the Mach port before
         // the shim sends the XPC re-wake. Without this, a very fast re-wake can
@@ -615,41 +644,161 @@ enum WorkerService {
         }
     }
 
-    // MARK: - Heal generation (loser-skip evidence)
+    // MARK: - Heal record (loser-skip evidence)
+    //
+    // The heal lock file doubles as a tiny record of the last COMPLETED heal:
+    // exactly `healRecordLength` ASCII bytes, `GGGGGGGGGGGGGGGGGGGG TTTTTTTTTTTTTTTTTTTT`
+    // (20-digit zero-padded generation, one space, 20-digit zero-padded epoch
+    // milliseconds of completion). ONE bounded, strictly validated decoder
+    // serves every read (lock-free pre-lock baseline and under-lock read), so
+    // the two can never disagree about what a given file means. Anything that
+    // is not exactly an empty file or a well-formed record is `.malformed`,
+    // which callers treat as "NO evidence of another heal" — never as a skip.
 
-    /// Fixed-width so an in-place `pwrite` is a single, same-length overwrite and
-    /// an unlocked reader can never observe a torn / truncated value.
-    private static let generationWidth = 20
-
-    /// Heal generation stored in the lock file itself; 0 when absent/garbled.
-    /// Safe to call WITHOUT holding the flock (lock-free read of a fixed-width
-    /// value).
-    static func readHealGeneration(atPath path: String) -> UInt64 {
-        guard let data = FileManager.default.contents(atPath: path) else { return 0 }
-        return parseGeneration(data)
+    /// A completed heal: monotonic generation + wall-clock completion time.
+    struct HealRecord: Equatable {
+        var generation: UInt64
+        var completedAtMillis: UInt64
     }
 
-    /// Read the generation through the already-open lock fd.
-    static func readHealGeneration(fd: Int32) -> UInt64 {
-        var buf = [UInt8](repeating: 0, count: generationWidth)
-        let n = pread(fd, &buf, buf.count, 0)
-        guard n > 0 else { return 0 }
-        return parseGeneration(Data(buf.prefix(n)))
-    }
+    /// Result of decoding the lock file's contents.
+    enum HealRecordRead: Equatable {
+        /// Absent or empty: no heal has ever completed (generation 0).
+        case none
+        case record(HealRecord)
+        /// Wrong length (short / trailing junk / oversized), non-digit bytes,
+        /// numeric overflow, or an unreadable / non-regular file.
+        case malformed
 
-    /// Persist `value` as the heal generation via the held lock fd.
-    static func writeHealGeneration(fd: Int32, value: UInt64) {
-        let digits = String(value)
-        let padded = String(repeating: "0", count: max(0, generationWidth - digits.count)) + digits
-        let bytes = Array(padded.utf8)
-        if pwrite(fd, bytes, bytes.count, 0) != bytes.count {
-            log.error("heal: could not persist heal generation errno=\(errno, privacy: .public)")
+        /// The generation a baseline may be compared against; nil when the
+        /// contents are not trustworthy (so no comparison can ever "advance").
+        var generation: UInt64? {
+            switch self {
+            case .none: return 0
+            case .record(let r): return r.generation
+            case .malformed: return nil
+            }
         }
     }
 
-    private static func parseGeneration(_ data: Data) -> UInt64 {
-        guard let text = String(data: data, encoding: .utf8) else { return 0 }
-        return UInt64(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    private static let healFieldWidth = 20
+
+    /// `<20-digit generation> <20-digit epoch ms>`.
+    static let healRecordLength = healFieldWidth * 2 + 1
+
+    /// Strict, bounded decode of lock-file bytes. Callers read at most
+    /// `healRecordLength + 1` bytes, so an oversized file arrives here as
+    /// `healRecordLength + 1` bytes and is rejected on length.
+    static func decodeHealRecord(_ bytes: [UInt8]) -> HealRecordRead {
+        if bytes.isEmpty { return .none }
+        guard bytes.count == healRecordLength, bytes[healFieldWidth] == UInt8(ascii: " ") else {
+            return .malformed
+        }
+        let genBytes = bytes[0..<healFieldWidth]
+        let timeBytes = bytes[(healFieldWidth + 1)...]
+        let isDigit: (UInt8) -> Bool = { $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }
+        guard genBytes.allSatisfy(isDigit), timeBytes.allSatisfy(isDigit),
+              let generation = UInt64(String(decoding: genBytes, as: UTF8.self)),
+              let millis = UInt64(String(decoding: timeBytes, as: UTF8.self))
+        else { return .malformed }
+        return .record(HealRecord(generation: generation, completedAtMillis: millis))
+    }
+
+    static func encodeHealRecord(_ record: HealRecord) -> [UInt8] {
+        func padded(_ v: UInt64) -> String {
+            let digits = String(v)
+            return String(repeating: "0", count: max(0, healFieldWidth - digits.count)) + digits
+        }
+        return Array("\(padded(record.generation)) \(padded(record.completedAtMillis))".utf8)
+    }
+
+    /// Epoch milliseconds for `date`, clamped at 0.
+    static func epochMillis(_ date: Date) -> UInt64 {
+        let ms = (date.timeIntervalSince1970 * 1000).rounded()
+        guard ms.isFinite, ms > 0 else { return 0 }
+        return ms >= Double(UInt64.max) ? UInt64.max : UInt64(ms)
+    }
+
+    /// Read the record through an open fd (bounded to `healRecordLength + 1`).
+    static func readHealRecord(fd: Int32) -> HealRecordRead {
+        var buf = [UInt8](repeating: 0, count: healRecordLength + 1)
+        let n = pread(fd, &buf, buf.count, 0)
+        guard n >= 0 else { return .malformed }
+        return decodeHealRecord(Array(buf.prefix(n)))
+    }
+
+    /// Lock-free read by path (the pre-lock baseline). A missing file is `.none`;
+    /// a symlink, non-regular file or open failure is `.malformed`. Opened
+    /// `O_NONBLOCK` so a planted FIFO cannot hang the reader.
+    static func readHealRecord(atPath path: String) -> HealRecordRead {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 { return errno == ENOENT ? .none : .malformed }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return .malformed }
+        return readHealRecord(fd: fd)
+    }
+
+    /// The generation to use as the loser baseline: `nil` when the lock file is
+    /// malformed or its container cannot be resolved (⇒ no generation-based
+    /// skip is possible). Callers snapshot this BEFORE their first wake /
+    /// wedge detection so a heal published while they were still detecting is
+    /// seen as an advance once they hold the lock.
+    static func healGenerationBaseline(
+        appGroupId: String = AppConstants.appGroupId,
+        resolveMailboxesDir: (String) -> URL? = MailboxLocation.mailboxesDir(appGroupId:)
+    ) -> UInt64? {
+        guard let dir = resolveMailboxesDir(appGroupId) else { return nil }
+        return readHealRecord(atPath: dir.appendingPathComponent(healLockFileName).path).generation
+    }
+
+    /// Persist `record` through the held lock fd: `ftruncate` to exactly the
+    /// record length (drops any trailing junk), then one fixed-width `pwrite`.
+    /// A concurrent lock-free reader sees the old record, the new record, or a
+    /// zero-extended / truncated image that the strict decoder rejects as
+    /// `.malformed` (⇒ no evidence) — never a different VALID record.
+    @discardableResult
+    static func writeHealRecord(fd: Int32, _ record: HealRecord) -> Bool {
+        let bytes = encodeHealRecord(record)
+        guard ftruncate(fd, off_t(bytes.count)) == 0,
+              pwrite(fd, bytes, bytes.count, 0) == bytes.count
+        else {
+            log.error("heal: could not persist heal record errno=\(errno, privacy: .public)")
+            return false
+        }
+        return true
+    }
+
+    /// A heal completed this recently may still be cold-launching its worker:
+    /// the documented cold launch is 7–15 s (`MCPShim.acceptGenerousAttempts`
+    /// ≈ 15 s ceiling) plus up to one 5 s XPC-wake slack
+    /// (`MCPShim.workerWakeupTimeout`). Re-healing inside that window would
+    /// unregister the job the winner just re-armed.
+    static let healRecentWindow: TimeInterval = 20.0
+
+    /// Why a caller holding the lock should skip its own re-submit.
+    enum PriorHealEvidence: Equatable {
+        /// The generation differs from the caller's early baseline.
+        case generationAdvanced(from: UInt64, to: UInt64)
+        /// The last completed heal is younger than `healRecentWindow`.
+        case recentHeal(ageSeconds: TimeInterval)
+        case none
+    }
+
+    /// Pure decision from the under-lock record. Malformed / absent contents,
+    /// an unknown baseline, and a record stamped in the future (clock moved
+    /// back) all yield `.none`: unreadable state must never suppress a heal.
+    static func priorHealEvidence(baseline: UInt64?, current: HealRecordRead, now: Date) -> PriorHealEvidence {
+        guard case .record(let r) = current else { return .none }
+        if let baseline, baseline != r.generation {
+            return .generationAdvanced(from: baseline, to: r.generation)
+        }
+        let nowMs = epochMillis(now)
+        if r.generation > 0, nowMs >= r.completedAtMillis {
+            let age = Double(nowMs - r.completedAtMillis) / 1000
+            if age < healRecentWindow { return .recentHeal(ageSeconds: age) }
+        }
+        return .none
     }
 
     /// Settle sleep after `register()` (S1) in microseconds.
