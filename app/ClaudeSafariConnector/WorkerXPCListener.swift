@@ -33,16 +33,15 @@ import os.log
 // MARK: - XPC interface
 
 /// The Mach-service interface the worker vends and the shim calls. A single
-/// trivial `wake` method: its only contract is "if this reply arrives, the
-/// worker is up and the rendezvous Unix socket is bound; connect to it." The
-/// shim does NOT depend on the reply payload beyond its arrival (a returned
-/// reply means the demand-launch + rendezvous bring-up completed).
+/// trivial `wake` method: if the reply arrives the worker is up, and its `ready`
+/// flag says whether the rendezvous Unix socket is bound (connect to it) or the
+/// accept loop is down (alive-but-not-accepting).
 @objc(WorkerWakeProtocol)
 protocol WorkerWakeProtocol {
     /// Wake/confirm. `ready == true` iff the rendezvous listener is bound. The
-    /// reply block arriving at all is the load-bearing signal; `ready` is an
-    /// extra defensive bit (the worker aborts before vending this service if the
-    /// bind failed, so in practice it is always true when a reply arrives).
+    /// reply arriving at all proves the worker (and its launchd job) is alive;
+    /// `ready == false` means alive-but-not-accepting, which the shim treats as
+    /// "do not heal launchd; back off and re-wake" (`MCPShim.WakeOutcome`).
     func wake(withReply reply: @escaping (_ ready: Bool) -> Void)
 }
 

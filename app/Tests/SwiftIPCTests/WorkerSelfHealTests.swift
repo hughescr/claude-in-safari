@@ -242,12 +242,11 @@ final class WorkerSelfHealTests: XCTestCase {
                        "heal must NOT open Login Items (no popup marker written)")
     }
 
-    // MARK: - One attempt per detection is enforced by the SHIM, not the heal
+    // MARK: - Heal rate-limiting is enforced by the SHIM, not the heal
 
-    // (The "one heal attempt per wedge detection per shim process" guard lives in
-    //  MCPShim via `healAttempted`; `healWedgedJob` itself is callable repeatedly.
-    //  The shim-level guard is covered indirectly by the constant/bounds tests
-    //  below since the heal entry point is process-global-safe by flock.)
+    // (The per-process heal cooldown lives in MCPShim via `lastHealAt` /
+    //  `healAllowed(lastHealAt:now:)`; `healWedgedJob` itself is callable
+    //  repeatedly and process-global-safe by flock. See the cooldown tests below.)
 
     // MARK: - Flock serialization: winner probes .invalidated → heals; loser probes .replied → skips
 
@@ -468,11 +467,35 @@ final class WorkerSelfHealTests: XCTestCase {
         XCTAssertTrue(msg.contains("Allow in Background"))
     }
 
+    func testWorkerUnavailableMessageNotAcceptingText() {
+        let msg = MCPShim.workerUnavailableMessage(for: .workerNotAccepting)
+        XCTAssertTrue(msg.contains("running but not accepting connections"))
+        XCTAssertTrue(msg.contains("retry shortly"))
+        XCTAssertTrue(msg.contains("Activity Monitor"))
+        XCTAssertTrue(msg.contains("Login Items"))
+        XCTAssertFalse(msg.contains("unloaded"), "must not blame the launchd job/sleep")
+        XCTAssertFalse(msg.contains("\""), "unescaped quote would break the spliced JSON-RPC body")
+        // Must splice into a valid JSON-RPC error body.
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"\(msg)\"}}"
+        XCTAssertNotNil(try? JSONSerialization.jsonObject(with: Data(body.utf8)))
+    }
+
+    func testWorkerUnavailableMessagesAllSpliceIntoValidJSON() {
+        for r in [MCPShim.RelayConnectResult.transientRecovering, .needsApproval, .workerNotAccepting] {
+            let msg = MCPShim.workerUnavailableMessage(for: r)
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"\(msg)\"}}"
+            XCTAssertNotNil(try? JSONSerialization.jsonObject(with: Data(body.utf8)), "\(r) message is JSON-safe")
+        }
+    }
+
     func testWorkerUnavailableMessageDiffersByOutcome() {
-        XCTAssertNotEqual(
+        let texts = [
             MCPShim.workerUnavailableMessage(for: .transientRecovering),
             MCPShim.workerUnavailableMessage(for: .needsApproval),
-            "the two failure modes get distinct, mode-appropriate texts")
+            MCPShim.workerUnavailableMessage(for: .workerNotAccepting),
+        ]
+        XCTAssertEqual(Set(texts).count, 3,
+                       "the three failure modes get distinct, mode-appropriate texts")
     }
 
     // MARK: - MCPShim budget / window constants (M2/M3)
@@ -487,21 +510,110 @@ final class WorkerSelfHealTests: XCTestCase {
                                     "primary generous window must be at least as large as the post-heal recover window")
         XCTAssertEqual(MCPShim.acceptBackoffTickMicros, 100_000, "100 ms tick")
 
-        // M2: True worst-case budget (corrected to include 2×smdCallTimeout):
-        //   generous window + 2×smdCallTimeout (unregister+register inside heal)
-        //   + workerWakeupTimeout (re-wake) + recover window.
-        // This must sit under the 60 s MCP tool-call timeout (MCP_TOOL_TIMEOUT).
-        // The connector's own requestTimeout (30 s) is NOT the binding constraint
-        // here — the shim aims to emit a within-budget transient error so the
-        // client's NEXT request succeeds (the two-request recovery contract).
+        // The call is deadline-driven: `relayConnectBudget` bounds one
+        // ensureRelayConnected, with the last-started step (re-wake ≤
+        // workerWakeupTimeout, plus tick overshoot) possibly running past it.
+        // That must sit under the 60 s MCP tool-call timeout (MCP_TOOL_TIMEOUT).
+        XCTAssertLessThanOrEqual(
+            MCPShim.relayConnectBudget + MCPShim.workerWakeupTimeout, 60.0,
+            "deadline + one trailing wake stays under the 60 s MCP tool-call timeout")
+
+        // A heal is only started if it can finish inside the budget:
+        // probe wake + unregister + register + 750 ms settle + re-wake.
+        let healWorst = MCPShim.workerWakeupTimeout + WorkerService.smdCallTimeout * 2
+            + 0.75 + MCPShim.workerWakeupTimeout
+        XCTAssertGreaterThanOrEqual(MCPShim.minRemainingForHeal, healWorst,
+                                    "minRemainingForHeal covers a full heal (≈ \(healWorst) s)")
+        XCTAssertLessThan(MCPShim.minRemainingForHeal, MCPShim.relayConnectBudget)
+
+        // The wake-timeout fallback (wake + generous window) must still leave
+        // room to heal inside the budget.
         let generousSecs = Double(MCPShim.acceptGenerousAttempts) * Double(MCPShim.acceptBackoffTickMicros) / 1_000_000
-        let recoverSecs = Double(MCPShim.acceptRecoverAttempts) * Double(MCPShim.acceptBackoffTickMicros) / 1_000_000
-        let wakeCeiling = MCPShim.workerWakeupTimeout
-        let smdBound = WorkerService.smdCallTimeout * 2  // unregister + register
-        // generous window + 2×smdCallTimeout + re-wake + recover window.
-        let worstCase = generousSecs + smdBound + wakeCeiling + recoverSecs
-        XCTAssertLessThanOrEqual(worstCase, 60.0,
-                                 "phased budget stays under the 60 s MCP tool-call timeout (worst case ≈ \(worstCase) s)")
+        XCTAssertGreaterThanOrEqual(
+            MCPShim.relayConnectBudget - (MCPShim.workerWakeupTimeout + generousSecs),
+            MCPShim.minRemainingForHeal,
+            "timedOut path: wake + generous window leave enough budget for a heal")
+
+        // Live-worker (not-accepting) path worst case.
+        let tick = Double(MCPShim.acceptBackoffTickMicros) / 1_000_000
+        let perMiss = Double(max(MCPShim.acceptRepliedAttempts, MCPShim.acceptUnboundAttempts)) * tick
+            + Double(MCPShim.unboundRewakeBackoffMicros) / 1_000_000
+            + MCPShim.workerWakeupTimeout
+        XCTAssertLessThanOrEqual(Double(MCPShim.notAcceptingMaxMisses) * perMiss, MCPShim.relayConnectBudget,
+                                 "not-accepting path finishes inside the call budget")
+    }
+
+    // MARK: - Wake classification (bound flag threading)
+
+    func testClassifyWakeThreadsBoundFlag() {
+        XCTAssertEqual(MCPShim.classifyWake(replied: true, bound: true, spontaneousInvalidation: false), .replied)
+        XCTAssertEqual(MCPShim.classifyWake(replied: true, bound: false, spontaneousInvalidation: false), .repliedUnbound)
+        XCTAssertEqual(MCPShim.classifyWake(replied: false, bound: false, spontaneousInvalidation: true), .invalidated)
+        XCTAssertEqual(MCPShim.classifyWake(replied: false, bound: false, spontaneousInvalidation: false), .timedOut)
+        // A reply wins over a (late) invalidation.
+        XCTAssertEqual(MCPShim.classifyWake(replied: true, bound: true, spontaneousInvalidation: true), .replied)
+    }
+
+    func testAcceptMissOnlyHealsWhenJobExistenceIsInDoubt() {
+        XCTAssertEqual(MCPShim.classifyAcceptMiss(wake: .invalidated), .healLaunchdJob,
+                       "Mach port gone → real launchd wedge → heal")
+        XCTAssertEqual(MCPShim.classifyAcceptMiss(wake: .timedOut), .healLaunchdJob,
+                       "no worker ever answered → inconclusive → heal fallback")
+        XCTAssertEqual(MCPShim.classifyAcceptMiss(wake: .replied), .rewakeLiveWorker,
+                       "bound=true but accept fails → worker alive → never heal")
+        XCTAssertEqual(MCPShim.classifyAcceptMiss(wake: .repliedUnbound), .rewakeLiveWorker,
+                       "bound=false → worker alive, accept loop down → never heal")
+    }
+
+    func testAcceptWindowSizedByWakeAndCappedByBudget() {
+        XCTAssertEqual(MCPShim.acceptWindowAttempts(for: .timedOut, remaining: 50), MCPShim.acceptGenerousAttempts)
+        XCTAssertEqual(MCPShim.acceptWindowAttempts(for: .replied, remaining: 50), MCPShim.acceptRepliedAttempts)
+        XCTAssertEqual(MCPShim.acceptWindowAttempts(for: .repliedUnbound, remaining: 50), MCPShim.acceptUnboundAttempts)
+        XCTAssertLessThan(MCPShim.acceptRepliedAttempts, MCPShim.acceptGenerousAttempts,
+                          "a live bound worker needs no cold-launch wait")
+        // Capped to the remaining budget (2.0 s → 20 ticks), never below 1.
+        XCTAssertEqual(MCPShim.attemptsFitting(requested: 150, remaining: 2.0), 20)
+        XCTAssertEqual(MCPShim.attemptsFitting(requested: 150, remaining: 0), 1)
+        XCTAssertEqual(MCPShim.attemptsFitting(requested: 150, remaining: -3), 1)
+        XCTAssertEqual(MCPShim.attemptsFitting(requested: 10, remaining: 99), 10)
+    }
+
+    // MARK: - Heal cooldown (replaces the permanent per-process latch)
+
+    func testHealAllowedHonoursCooldown() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(MCPShim.healAllowed(lastHealAt: nil, now: t0), "first heal always allowed")
+        XCTAssertFalse(MCPShim.healAllowed(lastHealAt: t0, now: t0.addingTimeInterval(MCPShim.healCooldown - 1)),
+                       "within the cooldown → no second heal")
+        XCTAssertTrue(MCPShim.healAllowed(lastHealAt: t0, now: t0.addingTimeInterval(MCPShim.healCooldown)),
+                      "after the cooldown a long-lived shim may retry (not a permanent latch)")
+        XCTAssertGreaterThanOrEqual(MCPShim.healCooldown, 60)
+    }
+
+    // MARK: - Connect errno description
+
+    func testDescribeConnectErrnoDistinguishesCauses() {
+        XCTAssertTrue(MCPShim.describeConnectErrno(ENOENT).contains("ENOENT"))
+        XCTAssertTrue(MCPShim.describeConnectErrno(ECONNREFUSED).contains("ECONNREFUSED"))
+        XCTAssertNotEqual(MCPShim.describeConnectErrno(ENOENT), MCPShim.describeConnectErrno(ECONNREFUSED))
+        XCTAssertTrue(MCPShim.describeConnectErrno(nil).contains("none"))
+    }
+
+    // MARK: - Heal loser-skip treats a live-but-unbound worker as "port reachable"
+
+    func testHealSkipsWhenProbeRepliedUnbound() throws {
+        let container = try tempContainerDir()
+        defer { try? FileManager.default.removeItem(at: container) }
+        let control = FakeControl()
+        let outcome = WorkerService.healWedgedJob(
+            control: control,
+            probeWake: { .repliedUnbound },
+            resolveMailboxesDir: { _ in container },
+            runWithTimeout: runImmediate
+        )
+        XCTAssertEqual(outcome, .resubmittedEnabled)
+        XCTAssertTrue(control.callsSnapshot.isEmpty,
+                      "a worker that answered the wake means the job is loaded; no unregister/register")
     }
 
     // MARK: - N4: wakeInvalidationLogLevel pure helper

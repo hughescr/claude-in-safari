@@ -234,7 +234,7 @@ enum WorkerService {
     /// uses `probeWake()` to test whether the winner already re-armed the port:
     ///   - `.invalidated` (port still absent) → the winner's heal failed, or this
     ///     IS the first single-shim caller → run our own unregister()+register().
-    ///   - `.replied` or `.timedOut` (port now reachable) → winner re-armed it;
+    ///   - `.replied`, `.repliedUnbound` or `.timedOut` (port now reachable) → winner re-armed it;
     ///     skip our own heal to avoid a bootout, return `.resubmittedEnabled`.
     ///
     /// IMPORTANT: `SMAppService.status == .enabled` is NEVER used as a proxy for
@@ -311,12 +311,12 @@ enum WorkerService {
         // Instead we probe the Mach port via probeWake():
         //   .invalidated → port still absent (no winner healed it, or winner's
         //     heal failed) → proceed with our own unregister()+register().
-        //   .replied / .timedOut → port now reachable → a concurrent winner
+        //   .replied / .repliedUnbound / .timedOut → port now reachable → a concurrent winner
         //     already re-submitted and re-armed it; skip our heal to avoid a
         //     bootout, return .resubmittedEnabled so the shim re-wakes.
         let portProbe = probeWake()
         switch portProbe {
-        case .replied, .timedOut:
+        case .replied, .repliedUnbound, .timedOut:
             log.info("heal: lock acquired; port now reachable (probe=\(String(describing: portProbe), privacy: .public)); winner already healed; skipping re-submit")
             return .resubmittedEnabled
         case .invalidated:

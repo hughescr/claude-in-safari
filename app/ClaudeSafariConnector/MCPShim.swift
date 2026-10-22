@@ -68,26 +68,25 @@ final class MCPShim: @unchecked Sendable {
 
     /// Guards per-wakeup flags (`replied` / `spontaneousInvalidation` /
     /// `deliberateInvalidate`) written from the XPC reply queue and read by
-    /// the calling thread in `sendWorkerWakeup`, plus `healAttempted` and
+    /// the calling thread in `sendWorkerWakeup`, plus `lastHealAt` and
     /// `lastHealOutcome` written from `recoverFromWedgeAndRetryAccept`
     /// (plan §1/§4 — mirrors the `relayLock` NSLock discipline).
     private let wakeupLock = NSLock()
 
-    /// Tracks whether `WorkerService.healWedgedJob` has already run in this shim
-    /// process: ONE heal attempt per wedge detection per process (plan §3).
-    /// Guarded by `wakeupLock`.
-    private var healAttempted = false
+    /// When `WorkerService.healWedgedJob` last ran in this shim process; a new
+    /// heal is allowed once `healCooldown` has elapsed (plan §3). Guarded by
+    /// `wakeupLock`.
+    private var lastHealAt: Date?
 
     /// Stdin framing buffer (newline-delimited, mirroring MCPServer.run()).
     private var inBuffer = Data()
 
     /// Bounded retry count for the Step-1 XPC-wakeup + accept handshake. Small
-    /// because each attempt already absorbs a full cold-launch via the GENEROUS
-    /// accept window (`acceptGenerousAttempts`, ~15 s) and, on a wedge, the heal
-    /// + recover window (`acceptRecoverAttempts`, ~12 s); the retry only defends
-    /// the narrow idle-exit race where the worker exits between accept() and
-    /// {ready} (plan §4c / critique H2). Each retry re-sends the XPC wakeup, so a
-    /// worker that idle-exited mid-handshake is re-launched.
+    /// because each attempt already absorbs a full cold-launch via the accept
+    /// windows below; the retry only defends the narrow idle-exit race where the
+    /// worker exits between accept() and {ready} (plan §4c / critique H2). Each
+    /// retry re-sends the XPC wakeup, so a worker that idle-exited mid-handshake
+    /// is re-launched. The whole loop also runs under `relayConnectBudget`.
     static let handshakeMaxAttempts = 5
 
     /// Per-wakeup XPC reply timeout. The wakeup is best-effort (it only triggers
@@ -95,16 +94,23 @@ final class MCPShim: @unchecked Sendable {
     /// short bound keeps a wedged Mach service from stalling the relay bring-up.
     static let workerWakeupTimeout: TimeInterval = 5.0
 
-    // MARK: - WakeOutcome — 3-way XPC wakeup result (M3)
+    // MARK: - WakeOutcome — XPC wakeup result (M3)
 
-    /// 3-way outcome of `sendWorkerWakeup`. Distinguishes the fast wedge signal
-    /// (`.invalidated`) from healthy-but-pending (`.replied`, `.timedOut`) so the
-    /// caller can apply the right accept window and avoid false-positive heals on
-    /// slow but healthy cold launches.
+    /// Outcome of `sendWorkerWakeup`. Distinguishes the fast wedge signal
+    /// (`.invalidated`) from a live worker (`.replied` / `.repliedUnbound`) and
+    /// the inconclusive `.timedOut`, so the caller can apply the right accept
+    /// window and heal ONLY a genuinely missing launchd job — never a worker that
+    /// is alive but whose accept loop is down.
     enum WakeOutcome {
-        /// The worker's `wake` reply block ran. launchd demand-launched the
-        /// worker and it acknowledged — the worker is up.
+        /// The worker's `wake` reply block ran with `ready == true`: launchd
+        /// demand-launched the worker and it reports the rendezvous bound.
         case replied
+        /// The worker replied but with `ready == false`: it is ALIVE (so the
+        /// launchd job is loaded and the Mach port armed) but its rendezvous
+        /// accept loop is not running. Healing the SMAppService agent cannot
+        /// help; the worker exits and launchd relaunches it, so re-wake after a
+        /// short back-off.
+        case repliedUnbound
         /// An UNSOLICITED NSXPCConnection invalidation fired before any reply.
         /// Means `bootstrap_look_up` denied the Mach port: the service is absent
         /// (the post-sleep enabled-but-unloaded wedge). Fast wedge signal —
@@ -116,42 +122,151 @@ final class MCPShim: @unchecked Sendable {
         case timedOut
     }
 
-    // MARK: - PROBE → RECOVER → RETRY timing budget (plan §2/§4)
+    // MARK: - Wake classification → accept window → recovery (plan §2/§4)
     //
-    // The wedge path used to spend its ENTIRE ~30 s budget on a single blind
-    // accept backoff BEFORE any recovery, so the MCP client timed out and the
-    // late error write EPIPE'd. `ensureRelayConnected` is now phased:
+    // `ensureRelayConnected` classifies each XPC wake and picks the accept
+    // window + recovery accordingly. Only a missing launchd job is healed:
     //
-    //   Fast path (`.replied`/`.timedOut`): GENEROUS accept window (~15 s).
-    //     A healthy cold demand-launch binds here. If accept binds → success.
-    //     If accept misses after the generous window AND `.status == .enabled`
-    //     → ack-then-die fallback → heal.
+    //   `.invalidated` AND `.status == .enabled` (Mach port gone — the post-sleep
+    //     enabled-but-unloaded wedge): HEAL IMMEDIATELY (unregister+register),
+    //     then re-wake + post-heal recover window (~12 s, budget-capped).
     //
-    //   Fast wedge path (`.invalidated` AND `.status == .enabled`): HEAL
-    //     IMMEDIATELY. No accept window needed — the Mach port is gone, so no
-    //     accept will bind until we re-submit the launchd job. After healing:
-    //     re-wake + post-heal GENEROUS recover window (~12 s).
+    //   `.timedOut` (inconclusive, no reply in 5 s): GENEROUS accept window
+    //     (~15 s, must exceed the documented 7–15 s cold launch). A miss with
+    //     `.status == .enabled` is treated as the wedge → heal (budget-gated).
     //
-    // This removes the old unconditional 3s-probe-miss→heal trigger, which was
-    // a false-positive source: a healthy but slow cold launch (7–15 s, documented)
-    // would miss the 3 s probe and trigger an unnecessary heal.
+    //   `.replied` (worker says rendezvous bound): SHORT accept window (~5 s).
+    //     The worker already finished its cold launch before replying. A miss
+    //     means the worker is alive but not accepting (or died right after the
+    //     ack): NEVER heal launchd — the job is loaded. Re-wake (bounded), then
+    //     report `.workerNotAccepting`.
     //
-    // Worst-case budget (phased):
-    //   generous window + 2×smdCallTimeout + workerWakeupTimeout + recover window
-    //   ≈ 15 + 12 + 5 + 12 = ~44 s, well under the 60 s MCP tool-call timeout.
-    //   (The 2×smdCallTimeout covers unregister+register inside healWedgedJob.)
+    //   `.repliedUnbound` (worker alive, rendezvous down): short window (~3 s),
+    //     back off ~1 s so the worker can exit and launchd relaunch it, re-wake
+    //     (bounded), then `.workerNotAccepting`. NEVER heal launchd.
+    //
+    // Every accept miss logs the last connect() errno (ENOENT = no socket file,
+    // ECONNREFUSED = file exists but nobody accepting / backlog full).
+    //
+    // Hard budget: `relayConnectBudget` (50 s) is a deadline for one
+    // `ensureRelayConnected` call. Accept windows are capped to the time left and
+    // a heal is only started if `minRemainingForHeal` remains, so the call stays
+    // under the 60 s MCP tool-call timeout. Worst cases:
+    //   • invalidated fast wedge: wake 5 + heal (probe 5 + 2×smd 12 + settle 0.75)
+    //     + re-wake 5 + recover 12 ≈ 40 s.
+    //   • timedOut fallback wedge: wake 5 + generous 15 + heal 17.75 + re-wake 5
+    //     = 42.75 s elapsed; recover window capped to the remaining ≈ 7 s → ≈ 50 s.
+    //   • not-accepting: ≤ `notAcceptingMaxMisses` (3) × (≤5 s window + 1 s
+    //     back-off + wake RTT) ≈ 18 s.
+    // An accept-handshake `receive()` on an already-connected socket is not
+    // covered by this deadline (MCPSocketClient has no read timeout).
 
     /// PRIMARY generous accept window: ~15 s (150 × 100 ms). Must exceed the
     /// documented 7–15 s worker cold-launch time so a healthy slow launch is
-    /// never false-positively healed. Used for `.replied`/`.timedOut` paths.
+    /// never false-positively healed. Used for the `.timedOut` path.
     static let acceptGenerousAttempts = 150
 
     /// GENEROUS post-heal accept window: ~12 s (120 × 100 ms). Absorbs the
     /// `smd` re-submit → launchd re-arm → demand-launch latency after a heal.
     static let acceptRecoverAttempts = 120
 
-    /// Per-attempt accept backoff tick (100 ms), shared by both windows.
+    /// Accept window after the worker replied bound=true: ~5 s (50 × 100 ms).
+    static let acceptRepliedAttempts = 50
+
+    /// Accept window after the worker replied bound=false: ~3 s (30 × 100 ms).
+    static let acceptUnboundAttempts = 30
+
+    /// Per-attempt accept backoff tick (100 ms), shared by all windows.
     static let acceptBackoffTickMicros: useconds_t = 100_000
+
+    /// Pause before re-waking a worker that reported bound=false, giving it time
+    /// to exit and launchd to relaunch it.
+    static let unboundRewakeBackoffMicros: useconds_t = 1_000_000
+
+    /// Max accept misses against a LIVE worker (replied / repliedUnbound) before
+    /// giving up with `.workerNotAccepting`.
+    static let notAcceptingMaxMisses = 3
+
+    /// Deadline for one `ensureRelayConnected` call (see budget comment above).
+    static let relayConnectBudget: TimeInterval = 50.0
+
+    /// Minimum time that must remain before a launchd heal may start: heal probe
+    /// (5) + 2×smd (12) + settle (0.75) + re-wake (5) ≈ 23 s, rounded up.
+    static let minRemainingForHeal: TimeInterval = 24.0
+
+    /// Minimum spacing between launchd heals in one shim process. A long-lived
+    /// MCP client keeps a single shim, so a permanent one-shot latch would make
+    /// one failed recovery fatal forever; after the cooldown another attempt is
+    /// allowed. The cross-process flock in `WorkerService.healWedgedJob` still
+    /// serializes concurrent shims.
+    static let healCooldown: TimeInterval = 60.0
+
+    // MARK: - Pure policy helpers (unit-testable)
+
+    /// Fold the XPC wake observations into a `WakeOutcome`.
+    static func classifyWake(replied: Bool, bound: Bool, spontaneousInvalidation: Bool) -> WakeOutcome {
+        if replied { return bound ? .replied : .repliedUnbound }
+        if spontaneousInvalidation { return .invalidated }
+        return .timedOut
+    }
+
+    /// What to do when the accept rendezvous could not be connected.
+    enum AcceptMissAction: Equatable {
+        /// The launchd job may be missing: heal it (subject to `.enabled`,
+        /// cooldown and remaining budget).
+        case healLaunchdJob
+        /// The worker is alive; do NOT heal. Re-wake after a back-off.
+        case rewakeLiveWorker
+    }
+
+    /// Classify an accept miss from the wake that preceded it. Only outcomes that
+    /// leave the job's existence in doubt (`.invalidated`, `.timedOut`) heal.
+    static func classifyAcceptMiss(wake: WakeOutcome) -> AcceptMissAction {
+        switch wake {
+        case .invalidated, .timedOut: return .healLaunchdJob
+        case .replied, .repliedUnbound: return .rewakeLiveWorker
+        }
+    }
+
+    /// Accept window (attempts) for a wake outcome, capped to the time left in
+    /// the call budget (always ≥ 1 attempt).
+    static func acceptWindowAttempts(for wake: WakeOutcome, remaining: TimeInterval) -> Int {
+        let requested: Int
+        switch wake {
+        case .replied: requested = acceptRepliedAttempts
+        case .repliedUnbound: requested = acceptUnboundAttempts
+        case .invalidated, .timedOut: requested = acceptGenerousAttempts
+        }
+        return attemptsFitting(requested: requested, remaining: remaining)
+    }
+
+    /// Cap `requested` 100 ms ticks to the `remaining` seconds (min 1 attempt).
+    static func attemptsFitting(requested: Int, remaining: TimeInterval) -> Int {
+        let tickSecs = Double(acceptBackoffTickMicros) / 1_000_000
+        let fit = Int((max(remaining, 0) / tickSecs).rounded(.down))
+        return max(1, min(requested, fit))
+    }
+
+    /// True iff a heal may run now: never run, or the cooldown has elapsed.
+    static func healAllowed(lastHealAt: Date?, now: Date, cooldown: TimeInterval = healCooldown) -> Bool {
+        guard let lastHealAt else { return true }
+        return now.timeIntervalSince(lastHealAt) >= cooldown
+    }
+
+    /// Human-readable errno for accept-miss logs.
+    static func describeConnectErrno(_ e: Int32?) -> String {
+        guard let e else { return "none (no connect attempted)" }
+        let name: String
+        switch e {
+        case ENOENT: name = "ENOENT (no socket file: rendezvous never bound or removed)"
+        case ECONNREFUSED: name = "ECONNREFUSED (socket file exists but nothing accepting: dead accept loop or full backlog)"
+        case EACCES: name = "EACCES"
+        case ETIMEDOUT: name = "ETIMEDOUT"
+        case EAGAIN: name = "EAGAIN (backlog full)"
+        default: name = String(cString: strerror(e))
+        }
+        return "\(e) \(name)"
+    }
 
     init(mcpUuid: String, logger: Logger) {
         self.mcpUuid = mcpUuid
@@ -271,19 +386,22 @@ final class MCPShim: @unchecked Sendable {
         /// Login Items (post-heal `.requiresApproval`/`.notFound`/`.notRegistered`).
         /// Surface the existing actionable "Approve in Login Items" text.
         case needsApproval
+        /// The worker process is alive (it answered the XPC wake) but is not
+        /// accepting rendezvous connections — its accept loop is down. launchd
+        /// is fine, so no heal was run; the worker is expected to restart on its
+        /// own. Surface the "running but not accepting; retry shortly" text.
+        case workerNotAccepting
     }
 
     /// Idempotently bring up the relay: connect to `worker.accept.sock`,
     /// request the `mcpUuid` session, await ready, then connect the JSON-RPC
     /// relay to `<mcpUuid>.mcp.sock`.
     ///
-    /// Detection is keyed on `WakeOutcome` (M3):
-    ///   - `.invalidated AND .status == .enabled` → fast wedge → heal immediately
-    ///     (the Mach port is gone; no accept attempt is useful before healing).
-    ///   - `.replied` or `.timedOut` → generous accept window (~15 s, exceeding
-    ///     the documented 7–15 s cold-launch time). If accept binds → success.
-    ///     If accept misses the generous window AND `.status == .enabled` → ack-
-    ///     then-die fallback → heal.
+    /// Classification is keyed on `WakeOutcome` (see the budget comment above):
+    ///   - `.invalidated AND .status == .enabled` → Mach port gone → heal at once.
+    ///   - `.timedOut` → generous accept window; a miss + `.enabled` → heal.
+    ///   - `.replied` / `.repliedUnbound` → worker is alive: short accept window,
+    ///     no launchd heal; re-wake (bounded) then `.workerNotAccepting`.
     private func ensureRelayConnected() -> RelayConnectResult {
         relayLock.lock()
         if relayReady, relay != nil {
@@ -309,9 +427,17 @@ final class MCPShim: @unchecked Sendable {
         // idle-exit race) retries the whole unit.
         var handshakeOK = false
         var lastWake: WakeOutcome = .timedOut
+        let deadline = Date().addingTimeInterval(Self.relayConnectBudget)
+        // Accept misses against a LIVE worker (replied / repliedUnbound).
+        var liveWorkerMisses = 0
         handshakeLoop: for attempt in 0..<Self.handshakeMaxAttempts {
+            if attempt > 0, deadline.timeIntervalSinceNow < 1 {
+                logger.error("[shim] relay-connect budget exhausted before attempt \(attempt, privacy: .public)")
+                break handshakeLoop
+            }
             // (Re-)trigger demand-launch. WakeOutcome distinguishes the fast
-            // wedge signal (.invalidated) from healthy paths (.replied/.timedOut).
+            // wedge signal (.invalidated), a live worker (.replied bound=true,
+            // .repliedUnbound bound=false) and the inconclusive .timedOut.
             let wake = sendWorkerWakeup()
             lastWake = wake
 
@@ -323,7 +449,7 @@ final class MCPShim: @unchecked Sendable {
             if wake == .invalidated, status == .enabled {
                 logger.error("[shim] WEDGE detected: Mach port gone (wake=.invalidated, status=.enabled, attempt=\(attempt, privacy: .public)); healing immediately")
                 if let recovered = recoverFromWedgeAndRetryAccept(
-                    acceptURL: acceptURL, wakeOutcome: wake
+                    acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline
                 ) {
                     if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge") {
                         if result { handshakeOK = true; break handshakeLoop }
@@ -332,26 +458,38 @@ final class MCPShim: @unchecked Sendable {
                 return wedgeResultAfterFailedRecovery()
             }
 
-            // Normal path (.replied / .timedOut): try the GENEROUS accept window
-            // (~15 s, must exceed documented 7–15 s cold launch). A healthy cold
-            // launch binds here; a miss here + .enabled is the ack-then-die
-            // fallback wedge.
-            guard let accepted = connectAcceptWithBackoff(
-                acceptURL: acceptURL, maxAttempts: Self.acceptGenerousAttempts
-            ) else {
-                // Accept missed the generous window. If .enabled this is the
-                // ack-then-die variant of the wedge: the worker replied to the
-                // XPC wakeup but died before binding the rendezvous. Heal.
-                logger.error("[shim] accept rendezvous not bound within generous window (attempt \(attempt, privacy: .public), wake=\(String(describing: wake), privacy: .public))")
-                if let recovered = recoverFromWedgeAndRetryAccept(
-                    acceptURL: acceptURL, wakeOutcome: wake
-                ) {
-                    if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge") {
-                        if result { handshakeOK = true; break handshakeLoop }
+            // Accept window sized by the wake classification and capped to the
+            // remaining call budget. A healthy cold launch binds here.
+            let window = Self.acceptWindowAttempts(for: wake, remaining: deadline.timeIntervalSinceNow)
+            let acceptResult = connectAcceptWithBackoff(acceptURL: acceptURL, maxAttempts: window)
+            guard let accepted = acceptResult.client else {
+                logger.error("[shim] accept rendezvous not connectable (attempt \(attempt, privacy: .public), wake=\(String(describing: wake), privacy: .public), window=\(window, privacy: .public) ticks, last connect errno=\(Self.describeConnectErrno(acceptResult.lastErrno), privacy: .public))")
+                switch Self.classifyAcceptMiss(wake: wake) {
+                case .rewakeLiveWorker:
+                    // The worker answered the XPC wake, so the launchd job is
+                    // loaded: an SMAppService heal cannot help. Back off so a
+                    // worker with a dead accept loop can exit and be relaunched,
+                    // then re-wake (bounded).
+                    liveWorkerMisses += 1
+                    logger.error("[shim] worker alive (wake=\(String(describing: wake), privacy: .public)) but not accepting; NOT healing launchd (miss \(liveWorkerMisses, privacy: .public)/\(Self.notAcceptingMaxMisses, privacy: .public))")
+                    if liveWorkerMisses >= Self.notAcceptingMaxMisses { break handshakeLoop }
+                    usleep(Self.unboundRewakeBackoffMicros)
+                    continue handshakeLoop
+                case .healLaunchdJob:
+                    // wake == .timedOut (or .invalidated with a non-.enabled
+                    // status, which the recovery guard rejects): no worker ever
+                    // answered. If .enabled this is the wedge variant where the
+                    // lookup hangs rather than failing. Heal.
+                    if let recovered = recoverFromWedgeAndRetryAccept(
+                        acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline
+                    ) {
+                        if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge") {
+                            if result { handshakeOK = true; break handshakeLoop }
+                        }
                     }
+                    // Heal did not yield a usable accept connection.
+                    return wedgeResultAfterFailedRecovery()
                 }
-                // Heal did not yield a usable accept connection.
-                return wedgeResultAfterFailedRecovery()
             }
 
             // Send {mcpUuid}, await {ready:true}.
@@ -384,8 +522,8 @@ final class MCPShim: @unchecked Sendable {
             }
         }
         guard handshakeOK else {
-            logger.error("[shim] handshake did not complete after \(Self.handshakeMaxAttempts, privacy: .public) attempts (last wake=\(String(describing: lastWake), privacy: .public)); worker unreachable")
-            return .transientRecovering
+            logger.error("[shim] handshake did not complete (max \(Self.handshakeMaxAttempts, privacy: .public) attempts, last wake=\(String(describing: lastWake), privacy: .public), live-worker accept misses=\(liveWorkerMisses, privacy: .public)); worker unreachable")
+            return liveWorkerMisses > 0 ? .workerNotAccepting : .transientRecovering
         }
 
         // ── Step 2: connect the JSON-RPC relay to <mcpUuid>.mcp.sock ─────────
@@ -417,17 +555,20 @@ final class MCPShim: @unchecked Sendable {
 
     /// Phase (c/d) RECOVER + re-wake + GENEROUS accept window.
     ///
-    /// Confirms the wedge predicate (`.status == .enabled`), runs ONE
-    /// `WorkerService.healWedgedJob` per shim process, re-wakes, then connects
-    /// the accept rendezvous in the post-heal generous window. Returns the
-    /// connected accept client on success (caller runs the {mcpUuid} handshake),
-    /// or nil if no heal was warranted / the heal didn't yield a live worker.
+    /// Confirms the wedge predicate (`.status == .enabled`), runs
+    /// `WorkerService.healWedgedJob` (at most once per `healCooldown` per shim
+    /// process, and only if `minRemainingForHeal` of the call budget remains),
+    /// re-wakes, then connects the accept rendezvous in the post-heal window
+    /// (capped to the remaining budget). Returns the connected accept client on
+    /// success (caller runs the {mcpUuid} handshake), or nil if no heal was
+    /// warranted / the heal didn't yield a live worker.
     ///
-    /// For the fast-wedge path (`wakeOutcome == .invalidated`) the status check
-    /// was already done by the caller; for the fallback path (`.replied`/
-    /// `.timedOut` + accept-miss) we re-check status here before healing.
+    /// Only called for `.invalidated` / `.timedOut` wakes — a worker that
+    /// replied (bound or not) is alive and is never healed. For the fast-wedge
+    /// path the status check was already done by the caller; for the
+    /// `.timedOut` fallback we re-check status here before healing.
     private func recoverFromWedgeAndRetryAccept(
-        acceptURL: URL, wakeOutcome: WakeOutcome
+        acceptURL: URL, wakeOutcome: WakeOutcome, deadline: Date
     ) -> MCPSocketClient? {
         // Wedge predicate: `.status == .enabled`. For the .invalidated fast path
         // the caller already confirmed this; re-read for the fallback path.
@@ -437,25 +578,31 @@ final class MCPShim: @unchecked Sendable {
             return nil
         }
 
-        // One ACTUAL heal attempt per wedge detection per shim process. A SKIP
-        // (healWedgedJob returns .resubmittedEnabled because the loser's probe
-        // saw the port as reachable) does NOT count against this budget — only
-        // an actual unregister()+register() attempt consumes it. We distinguish
-        // via the outcome: .resubmittedEnabled from a SKIP never sets healAttempted.
-        // If healWedgedJob ran the real heal and returned anything (including
-        // .resubmittedEnabled from a successful heal), we mark healAttempted.
-        // To handle this properly, we check BEFORE calling (to avoid a race where
-        // two shims both attempt) but only mark AFTER confirming a real heal ran
-        // (probeWake inside healWedgedJob confirms the port was absent).
-        let alreadyAttempted: Bool = wakeupLock.withLock { healAttempted }
-        if alreadyAttempted {
-            logger.error("[shim] wedge persists after a prior heal this process; not retrying heal")
+        // Heal cooldown: a long-lived client keeps ONE shim process, so a
+        // permanent per-process latch would make a single failed recovery fatal
+        // forever. Allow another attempt once `healCooldown` has elapsed since
+        // the last one; within the window don't hammer smd. (Cross-process
+        // serialization is the flock inside healWedgedJob.)
+        let now = Date()
+        let lastHeal: Date? = wakeupLock.withLock { lastHealAt }
+        guard Self.healAllowed(lastHealAt: lastHeal, now: now) else {
+            let since = lastHeal.map { Int(now.timeIntervalSince($0)) } ?? 0
+            logger.error("[shim] wedge persists but last heal was \(since, privacy: .public)s ago (< \(Int(Self.healCooldown), privacy: .public)s cooldown); not retrying heal yet")
+            return nil
+        }
+        // Don't start a heal that cannot finish inside the call budget.
+        guard deadline.timeIntervalSinceNow >= Self.minRemainingForHeal else {
+            logger.error("[shim] only \(Int(max(deadline.timeIntervalSinceNow, 0)), privacy: .public)s of relay-connect budget left (< \(Int(Self.minRemainingForHeal), privacy: .public)s needed for a heal); not healing")
             return nil
         }
 
         switch wakeOutcome {
-        case .replied:
-            logger.error("[shim] WEDGE detected: worker acked wake then died before binding rendezvous (status enabled); healing (re-submit launchd job)")
+        case .replied, .repliedUnbound:
+            // Unreachable by construction (callers only heal for .invalidated /
+            // .timedOut). Log loudly and refuse rather than heal a live worker.
+            assertionFailure("recoverFromWedgeAndRetryAccept called for a live worker (\(wakeOutcome))")
+            logger.error("[shim] refusing to heal: worker replied to wake (\(String(describing: wakeOutcome), privacy: .public)); launchd job is loaded")
+            return nil
         case .invalidated:
             logger.error("[shim] WEDGE detected: Mach port gone (wake=.invalidated, status=.enabled, likely post-sleep unload); healing (re-submit launchd job)")
         case .timedOut:
@@ -467,25 +614,23 @@ final class MCPShim: @unchecked Sendable {
         let outcome = WorkerService.healWedgedJob(
             probeWake: { [weak self] in self?.sendWorkerWakeup() ?? .timedOut }
         )
-        // Mark healAttempted only when a REAL heal ran (probe was .invalidated →
-        // unregister+register attempted). If the probe returned .replied/.timedOut
-        // (loser skip path), healWedgedJob returns .resubmittedEnabled immediately
-        // without calling unregister/register. We can't distinguish "heal ran" vs
-        // "skipped" from the outside here, so we mark healAttempted on ANY
-        // outcome to avoid a second bootout attempt from this shim process.
-        // (A fresh shim process — a new MCP connection — can retry if needed.)
+        // Record the attempt time on ANY outcome (we can't tell a real heal from
+        // a loser-skip from out here); the cooldown above bounds the next one.
         wakeupLock.withLock {
-            healAttempted = true
+            lastHealAt = Date()
             lastHealOutcome = outcome
         }
         switch outcome {
         case .resubmittedEnabled:
-            // Phase (d): re-wake + post-heal GENEROUS accept window.
+            // Phase (d): re-wake + post-heal accept window, capped to the
+            // remaining call budget.
             let reWake = sendWorkerWakeup()  // N2: capture and include in failure log
-            guard let accepted = connectAcceptWithBackoff(
-                acceptURL: acceptURL, maxAttempts: Self.acceptRecoverAttempts
-            ) else {
-                logger.error("[shim] re-submitted but Mach port still absent after post-heal accept window (re-wake=\(String(describing: reWake), privacy: .public)); transient")
+            let recoverWindow = Self.attemptsFitting(
+                requested: Self.acceptRecoverAttempts, remaining: deadline.timeIntervalSinceNow
+            )
+            let recoverResult = connectAcceptWithBackoff(acceptURL: acceptURL, maxAttempts: recoverWindow)
+            guard let accepted = recoverResult.client else {
+                logger.error("[shim] re-submitted but accept rendezvous still not connectable after post-heal window (re-wake=\(String(describing: reWake), privacy: .public), window=\(recoverWindow, privacy: .public) ticks, last connect errno=\(Self.describeConnectErrno(recoverResult.lastErrno), privacy: .public)); transient")
                 return nil
             }
             logger.info("[shim] worker wakeup SUCCEEDED after heal; rendezvous bound")
@@ -567,6 +712,7 @@ final class MCPShim: @unchecked Sendable {
         let connection = NSXPCConnection(machServiceName: WorkerService.machServiceName)
         connection.remoteObjectInterface = NSXPCInterface(with: WorkerWakeProtocol.self)
         var replied = false
+        var bound = false
         var spontaneous = false
         var deliberate = false
         let done = DispatchSemaphore(value: 0)
@@ -580,16 +726,14 @@ final class MCPShim: @unchecked Sendable {
         connection.resume()
         let proxy = connection.remoteObjectProxyWithErrorHandler { _ in done.signal() } as? WorkerWakeProtocol
         if let proxy {
-            proxy.wake { _ in replied = true; done.signal() }
+            proxy.wake { ready in bound = ready; replied = true; done.signal() }
         } else {
             done.signal()
         }
         _ = done.wait(timeout: .now() + workerWakeupTimeout)
         deliberate = true
         connection.invalidate()
-        if replied { return .replied }
-        if spontaneous { return .invalidated }
-        return .timedOut
+        return classifyWake(replied: replied, bound: bound, spontaneousInvalidation: spontaneous)
     }
 
     // MARK: - XPC demand-launch wakeup
@@ -606,7 +750,9 @@ final class MCPShim: @unchecked Sendable {
     /// service cannot stall relay bring-up. Tears the connection down before
     /// returning (a fresh wakeup is created per retry attempt).
     /// - Returns: A `WakeOutcome` indicating what happened:
-    ///   - `.replied`: the worker acked — launchd demand-launched it successfully.
+    ///   - `.replied`: the worker acked with `ready == true` (rendezvous bound).
+    ///   - `.repliedUnbound`: the worker acked with `ready == false` — alive, but
+    ///     its accept loop is down; do not heal launchd.
     ///   - `.invalidated`: unsolicited invalidation before any reply — the Mach
     ///     port is gone (the fast wedge signal: do not wait for accept, heal now).
     ///   - `.timedOut`: wait timed out without reply or invalidation — inconclusive
@@ -624,6 +770,7 @@ final class MCPShim: @unchecked Sendable {
         // `deliberateInvalidate`: set by the calling thread BEFORE
         // `connection.invalidate()` so the handler can tell the two apart.
         var replied = false
+        var workerBound = false   // the reply's `ready` flag (rendezvous bound)
         var spontaneousInvalidation = false
         var deliberateInvalidate = false
 
@@ -665,8 +812,12 @@ final class MCPShim: @unchecked Sendable {
         if let proxy {
             proxy.wake { [weak self] ready in
                 guard let self else { done.signal(); return }
-                self.wakeupLock.withLock { replied = true }
-                self.logger.info("[shim] worker wakeup SUCCEEDED on \(WorkerService.machServiceName, privacy: .public) (rendezvous bound=\(ready, privacy: .public))")
+                self.wakeupLock.withLock { workerBound = ready; replied = true }
+                if ready {
+                    self.logger.info("[shim] worker wakeup SUCCEEDED on \(WorkerService.machServiceName, privacy: .public) (rendezvous bound=true)")
+                } else {
+                    self.logger.error("[shim] worker wakeup answered on \(WorkerService.machServiceName, privacy: .public) but rendezvous bound=false (worker alive, accept loop down)")
+                }
                 done.signal()
             }
         } else {
@@ -677,53 +828,63 @@ final class MCPShim: @unchecked Sendable {
 
         // Bounded wait so a never-answering Mach service does not stall us. The
         // Unix handshake retry is the real correctness net, not this reply.
-        let waitResult = done.wait(timeout: .now() + Self.workerWakeupTimeout)
+        _ = done.wait(timeout: .now() + Self.workerWakeupTimeout)
         // Mark the teardown deliberate BEFORE invalidating so the handler
         // (which re-enters on invalidate()) classifies it as a normal teardown.
         wakeupLock.withLock { deliberateInvalidate = true }
         connection.invalidate()
 
-        let (didReply, wasSpontaneousInvalidation) = wakeupLock.withLock { (replied, spontaneousInvalidation) }
-        if didReply {
-            return .replied
-        } else if wasSpontaneousInvalidation {
-            return .invalidated
-        } else if waitResult == .timedOut {
-            return .timedOut
-        } else {
-            // interrupted or proxy-cast-failure: treat as timedOut (inconclusive)
-            return .timedOut
+        let (didReply, didBind, wasSpontaneousInvalidation) = wakeupLock.withLock {
+            (replied, workerBound, spontaneousInvalidation)
         }
+        // interrupted / proxy-cast-failure / wait timeout all fold to .timedOut
+        // (inconclusive).
+        return Self.classifyWake(
+            replied: didReply, bound: didBind, spontaneousInvalidation: wasSpontaneousInvalidation
+        )
+    }
+
+    /// Result of `connectAcceptWithBackoff`: the connected client, or nil plus the
+    /// errno of the LAST failed `connect()` (nil if no connect was attempted)
+    /// so the caller's miss log can tell ENOENT (no socket file) from
+    /// ECONNREFUSED (file present, nothing accepting / backlog full).
+    struct AcceptConnectResult {
+        let client: MCPSocketClient?
+        let lastErrno: Int32?
     }
 
     /// Connect to `worker.accept.sock` with bounded backoff.
-    /// `.connectFailed(ENOENT)` means the worker hasn't bound yet — keep
-    /// retrying. Other errors abort immediately.
+    /// `.connectFailed(ENOENT/ECONNREFUSED)` means the worker hasn't bound yet
+    /// (or isn't accepting) — keep retrying. Other errors abort immediately.
     ///
-    /// `maxAttempts × 100 ms` is the window: `acceptGenerousAttempts` (~15 s)
-    /// for the primary generous window (must exceed the documented 7–15 s cold
-    /// launch) and `acceptRecoverAttempts` (~12 s) for the post-heal window.
-    /// A miss after the generous window with `.status == .enabled` is the
-    /// fallback wedge signal (plan §1/§2).
-    private func connectAcceptWithBackoff(acceptURL: URL, maxAttempts: Int) -> MCPSocketClient? {
+    /// `maxAttempts × 100 ms` is the window; callers size it from the wake
+    /// classification (`acceptWindowAttempts(for:remaining:)`) and the post-heal
+    /// `acceptRecoverAttempts`. The classification of a miss (heal vs. leave the
+    /// launchd job alone) is `classifyAcceptMiss`.
+    private func connectAcceptWithBackoff(acceptURL: URL, maxAttempts: Int) -> AcceptConnectResult {
         let client = MCPSocketClient(socketURL: acceptURL)
+        var lastErrno: Int32?
         for attempt in 0..<maxAttempts {
             do {
                 try client.connect()
-                return client
+                return AcceptConnectResult(client: client, lastErrno: nil)
             } catch MCPSocketChannelError.connectFailed(let e) where e == ENOENT || e == ECONNREFUSED {
-                // Worker not up yet / mid-rebind — back off and retry.
+                // Worker not up yet / mid-rebind / not accepting — back off, retry.
+                lastErrno = e
                 if attempt == 0 {
-                    logger.info("[shim] worker not up yet; backing off (cold launch)")
+                    logger.info("[shim] accept connect failed errno=\(Self.describeConnectErrno(e), privacy: .public); backing off")
                 }
                 usleep(Self.acceptBackoffTickMicros)  // 100 ms
                 continue
+            } catch MCPSocketChannelError.connectFailed(let e) {
+                logger.error("[shim] accept connect fatal errno=\(Self.describeConnectErrno(e), privacy: .public)")
+                return AcceptConnectResult(client: nil, lastErrno: e)
             } catch {
                 logger.error("[shim] accept connect fatal: \(String(describing: error), privacy: .public)")
-                return nil
+                return AcceptConnectResult(client: nil, lastErrno: lastErrno)
             }
         }
-        return nil
+        return AcceptConnectResult(client: nil, lastErrno: lastErrno)
     }
 
     /// Connect the relay to `<mcpUuid>.mcp.sock` with a short bounded retry
@@ -830,6 +991,15 @@ final class MCPShim: @unchecked Sendable {
             // is being re-submitted. The next request usually succeeds (the
             // two-request recovery contract, plan §6).
             return "Background helper was unloaded (likely after sleep); re-submitting — retry the request."
+        case .workerNotAccepting:
+            // The worker process answered the XPC wake (launchd is fine, no heal
+            // was run) but its rendezvous is not accepting connections. It is
+            // expected to restart on its own; the escape hatch is quitting the
+            // helper or toggling it in Login Items.
+            return "Background helper is running but not accepting connections; " +
+                "it will restart automatically — retry shortly. " +
+                "If this persists, quit MCP Connector's background helper (Activity Monitor) " +
+                "or toggle it in System Settings → Login Items."
         case .connected:
             // This case is unreachable: workerUnavailableMessage is only called
             // when connectResult != .connected. Assert in debug; return the

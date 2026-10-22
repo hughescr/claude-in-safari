@@ -704,25 +704,38 @@ re-arm the Mach port. Verified safe + effective on-device (macOS 26,
   `unregister()`+`register()` **re-arms** the Mach port and a subsequent XPC
   wake demand-launches the worker (`ppid==1`).
 
-**Detection (`MCPShim.ensureRelayConnected`).** The wedge predicate is a SHORT
-accept-probe miss (`worker.accept.sock` never bound within ~3 s) **AND**
-`SMAppService.status == .enabled` (the lying-status precondition). It does **not**
-trigger on a single failed wake, the invalidation handler firing, the XPC 4099
-proxy error, or `.status` alone. The wakeup's `gotReply` bit is a **diagnostic
-only** (tunes log/error text: no reply ⇒ "port gone"; reply-then-accept-miss ⇒
-"acked then died") — it is **not** an AND-condition for healing, so the
-ack-then-die variant is healed too.
+**Detection (`MCPShim.ensureRelayConnected`).** Each XPC `wake` is classified
+into a `WakeOutcome`, and the reply's `ready` (rendezvous-bound) flag is part of
+that classification. Only a wake that leaves the launchd job's existence in doubt
+leads to a heal:
 
-**Timing (PROBE → RECOVER → RETRY).** The single long accept backoff was
-replaced with phases under a ~25 s total budget: (a) a ~2 s wake probe (5 s
-ceiling), (b) a ~3 s SHORT accept probe (a healthy cold launch binds here so the
-happy path is unchanged), (c) on a probe miss + stale `.enabled`, the bounded
-`healWedgedJob` re-submit, (d) a re-wake + a ~12 s GENEROUS accept window to
-absorb the post-resubmit demand-launch. ~25 s sits below the connector's own
-internal 30 s `requestTimeout` (see `docs/PROTOCOL.md`) and Claude Code's 60 s
-MCP tool-call timeout (`MCP_TOOL_TIMEOUT`), so a wedge either recovers within
-budget OR emits a within-budget transient error the client's next request
-retries (the **two-request recovery contract**).
+| Wake outcome | Meaning | Accept window | On accept miss |
+|---|---|---|---|
+| `.invalidated` (+ `.status == .enabled`) | Mach port gone: the real enabled-but-unloaded wedge | none — heal immediately | heal, re-wake, post-heal window |
+| `.timedOut` | no reply within 5 s: inconclusive | ~15 s generous (covers the 7–15 s cold launch) | heal if `.status == .enabled` |
+| `.replied` (`ready == true`) | worker alive, rendezvous reported bound | ~5 s | **no heal** — re-wake (bounded), then "running but not accepting" |
+| `.repliedUnbound` (`ready == false`) | worker alive, accept loop down | ~3 s, ~1 s back-off before re-wake | **no heal** — re-wake (bounded), then "running but not accepting" |
+
+A worker that answered the wake proves the launchd job is loaded and the Mach
+port armed, so an `unregister()`+`register()` re-submit cannot help; the worker
+exits when its accept loop dies and launchd relaunches it on the next wake. The
+shim gives up on a live worker after `notAcceptingMaxMisses` (3) accept misses.
+Every accept miss logs the last `connect()` errno: `ENOENT` (no socket file),
+`ECONNREFUSED` (file present, nothing accepting or backlog full).
+
+**Timing.** One `ensureRelayConnected` call runs under a 50 s deadline
+(`relayConnectBudget`). Accept windows are capped to the time remaining, and a
+heal only starts if ≥ 24 s remain (heal probe 5 s + `unregister`/`register` 12 s
++ settle 0.75 s + re-wake 5 s). Worst cases: invalidated fast wedge ≈ 40 s;
+`.timedOut` fallback wedge ≈ 50 s (post-heal window shrinks to what is left);
+not-accepting ≈ 18 s. All sit under Claude Code's 60 s MCP tool-call timeout
+(`MCP_TOOL_TIMEOUT`), so a wedge either recovers within budget OR emits a
+within-budget error the client's next request retries (the **two-request
+recovery contract**). The three client-facing error texts are distinct: "was
+unloaded … re-submitting" (transient heal), "Approve … in Login Items"
+(post-heal approval needed), and "running but not accepting connections"
+(live worker, no heal). An already-connected accept handshake `receive()` is
+not covered by the deadline (`MCPSocketClient` has no read timeout).
 
 **Concurrency & safety.**
 
@@ -732,7 +745,9 @@ retries (the **two-request recovery contract**).
   blocks rather than running its own heal. The lock path **hard-gates** on the
   App-Group container (nil ⇒ refuse, never a `$TMPDIR` fallback — mirrors the
   worker's gate).
-- One heal attempt per wedge detection per shim process.
+- A shim process heals at most once per 60 s (`healCooldown`). A long-lived MCP
+  client keeps one shim for its whole session, so there is no permanent
+  per-process latch: after the cooldown a persisting wedge is healed again.
 - The heal path **never** opens System Settings, even on a post-heal
   `.requiresApproval` — the actionable "Approve in Login Items" text is surfaced
   by the shim's client-facing JSON-RPC error instead, and any shim-path
