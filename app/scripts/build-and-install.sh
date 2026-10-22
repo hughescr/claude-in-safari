@@ -30,7 +30,7 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 # Anchor at repo root regardless of where the script is invoked from.
 # ---------------------------------------------------------------------------
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -187,9 +187,13 @@ list_processes() {
     done
 }
 
+# A small predicate seam lets sourced tests cover prompting without needing
+# a pseudo-terminal device (unavailable in some sandboxes).
+stdin_is_tty() { [[ -t 0 ]]; }
+
 approve_process_shutdown() {
     [[ "$ASSUME_YES" -eq 1 ]] && return 0
-    [[ -t 0 ]] || die "Processes must be closed before installing. Re-run on a TTY to approve, or pass --yes."
+    stdin_is_tty || die "Processes must be closed before installing. Re-run on a TTY to approve, or pass --yes."
     local answer
     printf 'Quit these browser hosts and stop connector processes (TERM, then KILL if needed)? [y/N] '
     IFS= read -r answer || answer=""

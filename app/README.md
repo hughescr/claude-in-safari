@@ -257,6 +257,12 @@ Approve any Automation, Accessibility, and background-helper prompts.
 For deterministic shutdown tests, `INSTALL_PROCESS_POLL_SECONDS` (default
 1), `INSTALL_PROCESS_WAIT_POLLS` (10), and `INSTALL_PROCESS_MAX_ATTEMPTS`
 (5) control bounded waits; set the interval to 0 with fake processes only.
+`bun run test:scripts` runs the committed installer regression tests plus
+ShellCheck (also included in `test:full`). It requires `shellcheck`; the
+tests use fake processes/build tools, an injected TTY predicate, zero-time
+waits, isolated `$TMPDIR` directories, and automatic cleanup.
+They never signal real processes, build, notarize, install, or contact
+LaunchServices.
 
 Before the slow notary round-trip the script runs
 `app/scripts/verify-no-private-symbols.sh` against the freshly-exported

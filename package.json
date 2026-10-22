@@ -29,7 +29,8 @@
     "test": "bun test ${CI:+--timeout 60}",
     "test:contract": "bun test tests/contract",
     "test:e2e": "BUN_CONFIG_PATH=./e2e/bunfig.toml bun test ./e2e --preload ./e2e/preload.ts --timeout 60000 --seed 1",
-    "test:full": "bun run check:ast-grep && bun run lint && bun run typecheck && bun test && bun run validate:swift-fixtures && bun run dead-code && bun run clones",
+    "test:full": "bun run check:ast-grep && bun run lint && bun run test:scripts && bun run typecheck && bun test && bun run validate:swift-fixtures && bun run dead-code && bun run clones",
+    "test:scripts": "shellcheck app/scripts/build-and-install.sh app/scripts/clean-registrations.sh app/scripts/tests/*.sh && bash app/scripts/tests/install-process-tests.sh && bash app/scripts/tests/install-gate-tests.sh",
     "test:watch": "bun test --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.src.json",
     "validate:swift-fixtures": "swift app/scripts/validate-fixtures.swift tests/contract/fixtures/*.json"

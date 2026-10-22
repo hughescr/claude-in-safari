@@ -36,13 +36,7 @@ case "${1:-}" in
 esac
 [[ $# -eq 0 ]] || { echo "error: unexpected arguments: $*" >&2; exit 1; }
 
-if [[ ! -x "$LSREGISTER" ]]; then
-    echo "error: lsregister not found at expected path:" >&2
-    echo "  $LSREGISTER" >&2
-    exit 1
-fi
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 # Resolve TMPDIR to its canonical /private/... path so comparisons work.
@@ -190,6 +184,11 @@ verify_registrations() {
 # Test harnesses can source the parser/cleanup helpers without mutating LS.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
+fi
+if [[ ! -x "$LSREGISTER" ]]; then
+    echo "error: lsregister not found at expected path:" >&2
+    echo "  $LSREGISTER" >&2
+    exit 1
 fi
 if [[ "$VERIFY_ONLY" -eq 1 ]]; then
     verify_registrations
