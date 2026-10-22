@@ -441,7 +441,8 @@ attributed; no work needed there).
    not residency-dependent, so a re-launched worker keeps prior grants, and
    idle-exit avoids a permanently-resident login agent for an on-demand stdio
    server. The shim hardens the narrow idle-exit/mid-handshake race with a
-   bounded XPC-wakeup-then-handshake retry (`MCPShim.handshakeMaxAttempts`).
+   deadline-bounded XPC-wakeup-then-handshake retry with exponential back-off
+   (`MCPShim.driveHandshake`).
    Reuse `UIWindowClaim`-style `flock` so concurrent shims coalesce onto one
    demand-launched worker.
 
@@ -488,10 +489,29 @@ attributed; no work needed there).
    in-flight entry; the next launch continues the sweep). A refused session gets
    its accept connection closed with no `{ready}` (before binding anything if
    the latch is already set, or after tearing the freshly built quartet down if
-   the latch was set during construction). `MCPShim` treats that EOF as the
-   idle-exit race: it re-sends the XPC wakeup (launchd relaunches the exited
-   worker) and repeats the handshake, up to `handshakeMaxAttempts` while the
-   call deadline has at least a second left.
+   the latch was set during construction).
+
+   **Shutdown stops advertising readiness.** The same commit that latches
+   `shuttingDown` also calls `stopAcceptLoop()` (before `onIdleExit` can block),
+   and `isAcceptListenerBound` is false once the latch is set. So while the
+   worker is parked cancelling the sweep, its XPC `wake` replies `ready ==
+   false` (the shim classifies `.repliedUnbound`) and the rendezvous socket is
+   closed and unlinked, so a racing connect fails fast (ENOENT/ECONNREFUSED)
+   instead of handshaking into EOF. The stop goes through the explicit stop
+   token, so the accept loop ends as a requested stop, never the fatal
+   "unexpected end" exit, and admission atomicity is unchanged (the latch is
+   still the gate).
+
+   **Shim retry.** `MCPShim` treats a pre-`{ready}` refusal (EOF, a non-ready
+   reply, a reset, or the sweep briefly holding a reused uuid's sidecar flock
+   so the bind reports `addressInUse`) as transient: it re-sends the XPC wakeup
+   (launchd relaunches the exited worker) and repeats the handshake. The retry
+   is bounded by the shared 50 s call deadline, not by an attempt count:
+   `MCPShim.driveHandshake` pauses 100 ms after the first refusal, doubling to a
+   1 s cap (`transientBackoffMicros`, capped to the time left), and gives up when
+   under 1 s remains (or after the `handshakeMaxIterations` = 64 spin guard) with
+   the transient "retry" error. The clock and sleeper are injected, so the tests
+   run the whole sequence with recorded sleeps.
 
 8. **Empirical private-symbol verification in CI.** After removing
    `DisclaimRelaunch.swift` and the `CSC_DISCLAIMED` sentinel, run
@@ -787,13 +807,16 @@ Every accept miss logs the last `connect()` errno: `ENOENT` (no socket file),
 **Timing.** One `ensureRelayConnected` call runs under a single 50 s deadline
 (`relayConnectBudget`) that is threaded through EVERY stage: each XPC wake reply
 wait, every accept window and the relay connect (`MCPShim.connectWithRetry`
-stops at the deadline), the accept-handshake `{ready}` receive, the
-not-accepting back-offs, and the heal. A heal only starts if ≥ 24 s remain
+stops at the deadline), the accept-handshake `{ready}` receive, the transient
+pre-ready-refusal back-offs (100 ms doubling to 1 s), the not-accepting
+back-offs, and the heal. A heal only starts if ≥ 24 s remain
 (heal probe 5 s + `unregister`/`register` 12 s + settle 0.75 s + re-wake 5 s),
 and `healWedgedJob` re-checks that ≥ 12.75 s (`minRemainingToResubmit`) remain
 after taking the heal lock and again after its probe, before it will
 `unregister()`. Worst cases: invalidated fast wedge ≈ 40 s; `.timedOut` fallback
-wedge ≈ 50 s (post-heal window shrinks to what is left); not-accepting ≈ 18 s.
+wedge ≈ 50 s (post-heal window shrinks to what is left); not-accepting ≈ 18 s;
+transient pre-ready refusals (worker shutting down, sweep holding a flock) up
+to the whole 50 s, ending with the transient "retry" error.
 The only overshoot is bounded 0.5 s floors on the final step. All sit under
 Claude Code's 60 s MCP tool-call timeout (`MCP_TOOL_TIMEOUT`), so a wedge either
 recovers within budget OR emits a within-budget error the client's next request

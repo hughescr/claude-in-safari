@@ -81,13 +81,24 @@ final class MCPShim: @unchecked Sendable {
     /// Stdin framing buffer (newline-delimited, mirroring MCPServer.run()).
     private var inBuffer = Data()
 
-    /// Bounded retry count for the Step-1 XPC-wakeup + accept handshake. Small
-    /// because each attempt already absorbs a full cold-launch via the accept
-    /// windows below; the retry only defends the narrow idle-exit race where the
-    /// worker exits between accept() and {ready} (plan §4c / critique H2). Each
-    /// retry re-sends the XPC wakeup, so a worker that idle-exited mid-handshake
-    /// is re-launched. The whole loop also runs under `relayConnectBudget`.
-    static let handshakeMaxAttempts = 5
+    /// Spin guard on the Step-1 XPC-wakeup + accept handshake loop. The loop is
+    /// bounded by the shared `relayConnectBudget` deadline (not by this count);
+    /// this only keeps a pathological clock or a zero-length backoff from
+    /// spinning. At the 1 s backoff cap the 50 s budget needs ~50 iterations, so
+    /// 64 never bites in practice. Each iteration re-sends the XPC wakeup, so a
+    /// worker that idle-exited mid-handshake is re-launched (plan §4c / H2).
+    static let handshakeMaxIterations = 64
+
+    /// First pause after a transient pre-ready refusal (EOF before `{ready}`, a
+    /// non-ready reply, a reset): 100 ms, doubling per consecutive refusal up to
+    /// `transientRetryCapMicros`. Without it the refusals of a worker that is
+    /// shutting down (or whose sweep briefly holds a reused uuid's sidecar flock)
+    /// return in milliseconds and would burn every retry long before the worker
+    /// has exited and been relaunched.
+    static let transientRetryInitialMicros: useconds_t = 100_000
+
+    /// Cap on the transient-refusal backoff (1 s).
+    static let transientRetryCapMicros: useconds_t = 1_000_000
 
     /// Per-wakeup XPC reply timeout. The wakeup is best-effort (it only triggers
     /// the demand-launch; the real readiness signal is the Unix handshake), so a
@@ -153,12 +164,24 @@ final class MCPShim: @unchecked Sendable {
     // Every accept miss logs the last connect() errno (ENOENT = no socket file,
     // ECONNREFUSED = file exists but nobody accepting / backlog full).
     //
+    // Transient pre-ready refusals (EOF before {ready}, a non-ready reply, a
+    // reset: the worker is shutting down, or its sweep briefly holds a reused
+    // uuid's sidecar flock) are retried by `driveHandshake` with an exponential
+    // back-off (100 ms doubling to a 1 s cap, `transientBackoffMicros`) until
+    // the shared call deadline, never by a bare attempt count: the worker's wake
+    // reply and a refused connect both return in milliseconds, so a count alone
+    // is spent long before the old worker has exited and launchd relaunched it.
+    // The worker also stops advertising readiness (wake bound=false, accept
+    // listener closed) the moment it commits to idle-exit, so a shim that races
+    // the shutdown sees `.repliedUnbound` and a refused connect (a live-worker
+    // miss, below), not a handshake that parks in EOF.
+    //
     // Hard budget: `relayConnectBudget` (50 s) is ONE deadline threaded through
     // EVERY stage of an `ensureRelayConnected` call: the XPC wake reply wait
     // (`wakeTimeout`), each accept window and the relay connect
     // (`connectWithRetry` stops retrying and caps its pause at the deadline),
-    // the {ready} receive (`handshakeReceiveTimeout`), the not-accepting
-    // back-offs (`cappedSleepMicros`), and the heal (`WorkerService.healWedgedJob`
+    // the {ready} receive (`handshakeReceiveTimeout`), the transient-refusal and
+    // not-accepting back-offs (`cappedSleepMicros`), and the heal (`WorkerService.healWedgedJob`
     // bounds its heal-lock wait by the deadline and refuses to START an
     // unregister()+register() pair with < `minRemainingToResubmit` left; the shim
     // itself only enters the heal with `minRemainingForHeal` left). The only
@@ -171,6 +194,11 @@ final class MCPShim: @unchecked Sendable {
     //     = 42.75 s elapsed; recover window capped to the remaining ≈ 7 s → ≈ 50 s.
     //   • not-accepting: ≤ `notAcceptingMaxMisses` (3) × (≤5 s window + 1 s
     //     back-off + wake RTT) ≈ 18 s.
+    //   • transient pre-ready refusals (worker shutting down / sweep holding a
+    //     sidecar flock): each iteration is wake RTT + the back-off above, the
+    //     last pause is capped to the time left, and the loop gives up once < 1 s
+    //     remains (or after `handshakeMaxIterations`) with `.transientRecovering`,
+    //     so it ends inside the budget like every other stage.
     //   • connected-but-silent listener (connect() lands in a backlog nobody
     //     accepts): the {ready} receive is bounded by `handshakeReceiveTimeout`
     //     (min(5 s, remaining budget), floor 0.5 s). Each such timeout counts as
@@ -285,6 +313,76 @@ final class MCPShim: @unchecked Sendable {
         let tickSecs = Double(acceptBackoffTickMicros) / 1_000_000
         let fit = Int((max(remaining, 0) / tickSecs).rounded(.down))
         return max(1, min(requested, fit))
+    }
+
+    /// Verdict of ONE wake→connect→{mcpUuid}→{ready} attempt, as seen by
+    /// `driveHandshake`.
+    enum HandshakeStep: Equatable {
+        /// `{ready:true}` received: the session is up.
+        case established
+        /// Refused before `{ready}` (EOF, a non-ready reply, a reset): the worker
+        /// is shutting down or briefly cannot admit this uuid. Retry after the
+        /// exponential `transientBackoffMicros`.
+        case transientRefusal
+        /// A worker that answered the wake is not accepting (connect miss, or
+        /// connected but silent). Counts toward `notAcceptingMaxMisses`; retried
+        /// after `unboundRewakeBackoffMicros`. Never heals launchd.
+        case liveWorkerMiss
+        /// Stop now with this result (wedge heal ran, or a hard I/O failure).
+        case finished(RelayConnectResult)
+    }
+
+    /// How `driveHandshake` ended.
+    enum HandshakeLoopOutcome: Equatable {
+        case established
+        case finished(RelayConnectResult)
+        /// Budget or iterations ran out, or `notAcceptingMaxMisses` was reached.
+        case gaveUp(liveWorkerMisses: Int)
+    }
+
+    /// Pause before retrying after the `refusal`-th consecutive transient
+    /// pre-ready refusal (1-based): 100 ms, doubling, capped at 1 s.
+    static func transientBackoffMicros(refusal: Int) -> useconds_t {
+        let doublings = min(max(refusal - 1, 0), 20)
+        let micros = Int(transientRetryInitialMicros) << doublings
+        return useconds_t(min(micros, Int(transientRetryCapMicros)))
+    }
+
+    /// The Step-1 retry loop, with the clock and the sleeper injected. Runs
+    /// `attempt` (index 0, 1, …) until it establishes the session or finishes,
+    /// pausing between attempts with a deadline-capped back-off
+    /// (`transientBackoffMicros` after a transient refusal,
+    /// `unboundRewakeBackoffMicros` after a live-worker miss). Gives up when
+    /// fewer than 1 s of the call budget remains before a further attempt, after
+    /// `notAcceptingMaxMisses` live-worker misses, or after
+    /// `handshakeMaxIterations` attempts.
+    static func driveHandshake(
+        deadline: Date,
+        now: () -> Date = Date.init,
+        sleep: (useconds_t) -> Void = { usleep($0) },
+        attempt: (Int) -> HandshakeStep
+    ) -> HandshakeLoopOutcome {
+        var liveWorkerMisses = 0
+        var refusals = 0
+        for index in 0..<handshakeMaxIterations {
+            if index > 0, deadline.timeIntervalSince(now()) < 1 {
+                return .gaveUp(liveWorkerMisses: liveWorkerMisses)
+            }
+            switch attempt(index) {
+            case .established:
+                return .established
+            case .finished(let result):
+                return .finished(result)
+            case .liveWorkerMiss:
+                liveWorkerMisses += 1
+                if liveWorkerMisses >= notAcceptingMaxMisses { return .gaveUp(liveWorkerMisses: liveWorkerMisses) }
+                sleep(cappedSleepMicros(unboundRewakeBackoffMicros, remaining: deadline.timeIntervalSince(now())))
+            case .transientRefusal:
+                refusals += 1
+                sleep(cappedSleepMicros(transientBackoffMicros(refusal: refusals), remaining: deadline.timeIntervalSince(now())))
+            }
+        }
+        return .gaveUp(liveWorkerMisses: liveWorkerMisses)
     }
 
     /// True iff a heal may run now: never run, or the cooldown has elapsed.
@@ -464,8 +562,8 @@ final class MCPShim: @unchecked Sendable {
         // {ready} reply. Each attempt sends the XPC wakeup (re-launches a stopped
         // worker via launchd) then runs the full connect→{mcpUuid}→{ready}
         // handshake. A clean connect followed by EOF/decode-failure (the
-        // idle-exit race) retries the whole unit.
-        var handshakeOK = false
+        // idle-exit race) retries the whole unit after a deadline-capped
+        // exponential back-off (`driveHandshake`).
         var lastWake: WakeOutcome = .timedOut
         let deadline = Date().addingTimeInterval(Self.relayConnectBudget)
         // Heal-generation baseline, snapshotted BEFORE the first wake / wedge
@@ -474,13 +572,7 @@ final class MCPShim: @unchecked Sendable {
         // inside healWedgedJob, would miss a heal published before we got there
         // and let us re-heal the job the winner just re-armed.
         let healBaseline = WorkerService.healGenerationBaseline()
-        // Accept misses against a LIVE worker (replied / repliedUnbound).
-        var liveWorkerMisses = 0
-        handshakeLoop: for attempt in 0..<Self.handshakeMaxAttempts {
-            if attempt > 0, deadline.timeIntervalSinceNow < 1 {
-                logger.error("[shim] relay-connect budget exhausted before attempt \(attempt, privacy: .public)")
-                break handshakeLoop
-            }
+        let outcome = Self.driveHandshake(deadline: deadline) { attempt -> HandshakeStep in
             // (Re-)trigger demand-launch. WakeOutcome distinguishes the fast
             // wedge signal (.invalidated), a live worker (.replied bound=true,
             // .repliedUnbound bound=false) and the inconclusive .timedOut.
@@ -498,10 +590,10 @@ final class MCPShim: @unchecked Sendable {
                     acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline, healBaseline: healBaseline
                 ) {
                     if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge", deadline: deadline) {
-                        if result { handshakeOK = true; break handshakeLoop }
+                        if result { return .established }
                     }
                 }
-                return wedgeResultAfterFailedRecovery()
+                return .finished(wedgeResultAfterFailedRecovery())
             }
 
             // Accept window sized by the wake classification and capped to the
@@ -514,13 +606,10 @@ final class MCPShim: @unchecked Sendable {
                 case .rewakeLiveWorker:
                     // The worker answered the XPC wake, so the launchd job is
                     // loaded: an SMAppService heal cannot help. Back off so a
-                    // worker with a dead accept loop can exit and be relaunched,
-                    // then re-wake (bounded).
-                    liveWorkerMisses += 1
-                    logger.error("[shim] worker alive (wake=\(String(describing: wake), privacy: .public)) but not accepting; NOT healing launchd (miss \(liveWorkerMisses, privacy: .public)/\(Self.notAcceptingMaxMisses, privacy: .public))")
-                    if liveWorkerMisses >= Self.notAcceptingMaxMisses { break handshakeLoop }
-                    usleep(Self.cappedSleepMicros(Self.unboundRewakeBackoffMicros, remaining: deadline.timeIntervalSinceNow))
-                    continue handshakeLoop
+                    // worker with a dead accept loop (or one that is shutting
+                    // down) can exit and be relaunched, then re-wake (bounded).
+                    logger.error("[shim] worker alive (wake=\(String(describing: wake), privacy: .public)) but not accepting; NOT healing launchd")
+                    return .liveWorkerMiss
                 case .healLaunchdJob:
                     // wake == .timedOut (or .invalidated with a non-.enabled
                     // status, which the recovery guard rejects): no worker ever
@@ -530,11 +619,11 @@ final class MCPShim: @unchecked Sendable {
                         acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline, healBaseline: healBaseline
                     ) {
                         if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge", deadline: deadline) {
-                            if result { handshakeOK = true; break handshakeLoop }
+                            if result { return .established }
                         }
                     }
                     // Heal did not yield a usable accept connection.
-                    return wedgeResultAfterFailedRecovery()
+                    return .finished(wedgeResultAfterFailedRecovery())
                 }
             }
 
@@ -555,16 +644,15 @@ final class MCPShim: @unchecked Sendable {
                     // Connected cleanly but got a non-ready / unparseable reply.
                     // Treat as a transient worker-state miss and retry (re-wakeup).
                     logger.info("[shim] handshake reply not ready (attempt \(attempt, privacy: .public)); re-waking worker")
-                    continue handshakeLoop
+                    return .transientRefusal
                 }
-                handshakeOK = true
-                break handshakeLoop
+                return .established
             } catch MCPSocketChannelError.closed {
                 // Clean connect, then EOF before {ready} — the idle-exit race.
                 // Re-send the XPC wakeup and retry the whole handshake.
                 accepted.disconnect()
                 logger.info("[shim] handshake EOF after connect (attempt \(attempt, privacy: .public)); re-waking worker")
-                continue handshakeLoop
+                return .transientRefusal
             } catch MCPSocketChannelError.timeout {
                 // connect() succeeded (a listener owns the socket) but no
                 // {ready} arrived: the worker is alive-but-not-accepting (the
@@ -573,19 +661,25 @@ final class MCPShim: @unchecked Sendable {
                 // worker with a dead accept loop can exit and be relaunched,
                 // then re-wake (bounded).
                 accepted.disconnect()
-                liveWorkerMisses += 1
-                logger.error("[shim] accept handshake timed out waiting for {ready} (attempt \(attempt, privacy: .public), wake=\(String(describing: wake), privacy: .public)); worker not accepting; NOT healing launchd (miss \(liveWorkerMisses, privacy: .public)/\(Self.notAcceptingMaxMisses, privacy: .public))")
-                if liveWorkerMisses >= Self.notAcceptingMaxMisses { break handshakeLoop }
-                usleep(Self.cappedSleepMicros(Self.unboundRewakeBackoffMicros, remaining: deadline.timeIntervalSinceNow))
-                continue handshakeLoop
+                logger.error("[shim] accept handshake timed out waiting for {ready} (attempt \(attempt, privacy: .public), wake=\(String(describing: wake), privacy: .public)); worker not accepting; NOT healing launchd")
+                return .liveWorkerMiss
             } catch {
+                // A reset/EPIPE before {ready} is how a listener that is torn
+                // down with our connection still queued shows up (the worker
+                // closes its rendezvous when it commits to idle-exit): the same
+                // transient refusal as a clean EOF.
                 accepted.disconnect()
-                logger.error("[shim] accept handshake I/O failed: \(String(describing: error), privacy: .public)")
-                return .transientRecovering
+                logger.info("[shim] accept handshake I/O failed (attempt \(attempt, privacy: .public)): \(String(describing: error), privacy: .public); re-waking worker")
+                return .transientRefusal
             }
         }
-        guard handshakeOK else {
-            logger.error("[shim] handshake did not complete (max \(Self.handshakeMaxAttempts, privacy: .public) attempts, last wake=\(String(describing: lastWake), privacy: .public), live-worker accept misses=\(liveWorkerMisses, privacy: .public)); worker unreachable")
+        switch outcome {
+        case .established:
+            break
+        case .finished(let result):
+            return result
+        case .gaveUp(let liveWorkerMisses):
+            logger.error("[shim] handshake did not complete (budget or \(Self.handshakeMaxIterations, privacy: .public) iterations exhausted, last wake=\(String(describing: lastWake), privacy: .public), live-worker accept misses=\(liveWorkerMisses, privacy: .public)); worker unreachable")
             return liveWorkerMisses > 0 ? .workerNotAccepting : .transientRecovering
         }
 

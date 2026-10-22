@@ -538,20 +538,26 @@ final class WorkerStartupSweepTests: XCTestCase {
         XCTAssertEqual(manager?.testHookIsShuttingDown, true)
     }
 
-    /// End to end through the real connection handler: a shim handshake that
-    /// lands while the exit is committed gets a clean EOF with no `{ready}`,
-    /// which `MCPShim` retries (re-wake, launchd relaunches the worker).
+    /// End to end through the real connection handler: a shim handshake that was
+    /// accepted before the commit but whose request lands after it gets a clean
+    /// EOF with no `{ready}`, which `MCPShim` retries with back-off (re-wake,
+    /// launchd relaunches the worker). A connect AFTER the commit fails fast
+    /// instead (the rendezvous is closed at commit).
     func testHandshakeDuringShutdownIsClosedWithoutReady() throws {
         let dir = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let acceptURL = dir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
-        let clientQueued = DispatchSemaphore(value: 0)
+        let handlerSpawned = expectation(description: "accept loop spawned the handler for the first connection")
         let releaseLoop = DispatchSemaphore(value: 0)
         var firstAccept = true
         var manager: WorkerSessionManager?
         defer { manager = nil }
         var pending: DispatchWorkItem?
         var outcome: String?
+        var connectAfterCommit: String?
+        // Connected (and sitting in the accept backlog) before the commit.
+        let client = MCPSocketClient(socketURL: acceptURL)
+        defer { client.disconnect() }
         manager = WorkerSessionManager(
             registry: try ToolRegistry(),
             inputBridge: CGEventBridge(),
@@ -559,13 +565,18 @@ final class WorkerStartupSweepTests: XCTestCase {
             mailboxesDir: dir,
             logger: logger,
             onIdleExit: {
-                // The worker is committed to exiting. A shim handshake arrives now.
-                let client = MCPSocketClient(socketURL: acceptURL)
-                defer { client.disconnect() }
+                // The worker is committed to exiting: new connects are refused fast.
                 do {
-                    try client.connect()
+                    try MCPSocketClient(socketURL: acceptURL).connect()
+                    connectAfterCommit = "connected"
+                } catch MCPSocketChannelError.connectFailed(let e) {
+                    connectAfterCommit = "connectFailed \(e)"
+                } catch {
+                    connectAfterCommit = "error \(error)"
+                }
+                // The already-accepted handshake's request arrives now.
+                do {
                     try client.send(try JSONEncoder().encode(["mcpUuid": "ABCDEFGHJKMN"]))
-                    clientQueued.signal()
                     let reply = try client.receive(timeoutSeconds: 10)
                     outcome = "replied \(String(decoding: reply, as: UTF8.self))"
                 } catch MCPSocketChannelError.closed {
@@ -578,9 +589,11 @@ final class WorkerStartupSweepTests: XCTestCase {
             acceptConnection: { listener in
                 if firstAccept {
                     firstAccept = false
-                    XCTAssertEqual(clientQueued.wait(timeout: .now() + 5), .success)
-                    return try listener.accept()   // the handshake is already queued
+                    return try listener.accept()   // the client is already connected
                 }
+                // Second call: the loop passed its ownership check and spawned
+                // the handler thread for the first connection.
+                handlerSpawned.fulfill()
                 _ = releaseLoop.wait(timeout: .now() + 5)
                 throw MCPSocketChannelError.closed
             }
@@ -591,12 +604,15 @@ final class WorkerStartupSweepTests: XCTestCase {
             releaseLoop.signal()
             manager?.waitForTestAcceptLoopExit()
         }
+        try client.connect()
+        wait(for: [handlerSpawned], timeout: 5)
 
         manager?.testHookInsertSession(mcpUuid: "FIRST0000000")
         manager?.testHookDropSession(mcpUuid: "FIRST0000000")
         pending?.perform()
 
         XCTAssertEqual(outcome, "closed", "refused with EOF before {ready}, never a session")
+        XCTAssertEqual(connectAfterCommit, "connectFailed \(ENOENT)", "rendezvous closed at commit")
         XCTAssertEqual(manager?.testHookSessionCount, 0)
     }
 }

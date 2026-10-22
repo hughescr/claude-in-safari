@@ -236,8 +236,10 @@ sandboxed-TCC permission model are documented in
   next wakeup.
   Grants persist across re-launch (bundle-attributed, not residency-dependent),
   so the old resident-`KeepAlive` grant-persistence concern is moot. The
-  shim hardens the idle-exit/mid-handshake race with a bounded
-  XPC-wakeup-then-handshake retry (`MCPShim.handshakeMaxAttempts`), and keeps
+  shim hardens the idle-exit/mid-handshake race with a deadline-bounded
+  XPC-wakeup-then-handshake retry (`MCPShim.driveHandshake`: 100 ms doubling
+  to a 1 s back-off until the 50 s call budget; the worker stops advertising
+  readiness the moment idle-exit commits), and keeps
   a generous (~30 s) accept backoff for worker cold-launch. SMAppService
   `.status`/registration and the heartbeat read run OFF the main thread (the
   shim, not the UI, is the registrar) to avoid the first-launch UI hang. This

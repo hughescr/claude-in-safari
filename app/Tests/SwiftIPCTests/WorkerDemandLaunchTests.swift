@@ -92,6 +92,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         idleGracePeriod: TimeInterval = 5,
         scheduler: @escaping WorkerSessionManager.IdleScheduler,
         mayIdleExit: (() -> Bool)? = nil,
+        onAcceptFailure: @escaping () -> Void = { exit(EXIT_FAILURE) },
         onIdleExit: @escaping () -> Void
     ) throws -> WorkerSessionManager {
         WorkerSessionManager(
@@ -109,7 +110,8 @@ final class WorkerDemandLaunchTests: XCTestCase {
             acceptConnection: { [releaseAccept] _ in
                 XCTAssertEqual(releaseAccept.wait(timeout: .now() + 2), .success)
                 throw MCPSocketChannelError.closed
-            }
+            },
+            onAcceptFailure: onAcceptFailure
         )
     }
 
@@ -401,14 +403,309 @@ final class WorkerDemandLaunchTests: XCTestCase {
     /// not a cold-launch loop) and the per-wakeup XPC timeout is bounded so a
     /// wedged Mach service cannot stall relay bring-up.
     func testShimHandshakeConstantsAreBounded() {
-        XCTAssertGreaterThan(MCPShim.handshakeMaxAttempts, 1,
+        XCTAssertGreaterThan(MCPShim.handshakeMaxIterations, 1,
                              "must retry the mid-handshake EOF race at least once")
-        XCTAssertLessThanOrEqual(MCPShim.handshakeMaxAttempts, 10,
-                                 "retry bound stays small; each attempt absorbs a full cold-launch")
+        XCTAssertGreaterThanOrEqual(
+            Double(MCPShim.handshakeMaxIterations),
+            MCPShim.relayConnectBudget / (Double(MCPShim.transientRetryCapMicros) / 1_000_000),
+            "the spin guard must not cut the deadline-bounded retry short at the backoff cap")
         XCTAssertGreaterThan(MCPShim.workerWakeupTimeout, 0,
                              "wakeup wait is bounded, not infinite")
         XCTAssertLessThanOrEqual(MCPShim.workerWakeupTimeout, 30,
                                  "wakeup wait is short; the Unix handshake is the real readiness signal")
+    }
+
+    // MARK: - Worker stops advertising readiness once idle-exit commits
+
+    /// While `onIdleExit` is parked (production: `SweepControl.cancel()` waiting
+    /// for the sweep's in-flight entry), the worker must already report
+    /// bound=false on the XPC wake, refuse new connects fast, refuse admission,
+    /// and the accept loop must end as a REQUESTED stop (no fatal-exit path).
+    func testIdleExitCommitStopsAdvertisingReadinessWhileCancelIsParked() throws {
+        let dir = try tempMailboxesDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = ManualIdleScheduler()
+        let sweep = SweepControl()
+        let sweepEntryParked = DispatchSemaphore(value: 0)
+        let releaseSweepEntry = DispatchSemaphore(value: 0)
+        let onIdleExitEntered = DispatchSemaphore(value: 0)
+        let processExited = DispatchSemaphore(value: 0)
+        let fatalAcceptExits = ExitCounter()
+        let terminate = WorkerStartup.idleExit(cancelling: sweep, then: { processExited.signal() })
+        let mgr = try makeManager(
+            mailboxesDir: dir, scheduler: clock.scheduler,
+            onAcceptFailure: { fatalAcceptExits.hit() }
+        ) {
+            onIdleExitEntered.signal()   // the commit (latch + stop) has happened
+            terminate()                  // blocks in cancel() behind the parked entry
+        }
+        let acceptURL = dir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
+        try mgr.startAcceptLoop(acceptURL: acceptURL)
+        let wake = WorkerXPCListener(
+            machServiceName: "com.rungie.claude-in-safari.test.\(UUID().uuidString)",
+            rendezvousIsBound: { mgr.isAcceptListenerBound },
+            logger: Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "XPCWake")
+        )
+        func wakeReply() -> Bool? {
+            var reply: Bool?
+            wake.wake { reply = $0 }
+            return reply
+        }
+
+        // A sweep entry is in flight, exactly what makes cancel() block.
+        DispatchQueue.global().async {
+            _ = sweep.runEntry {
+                sweepEntryParked.signal()
+                _ = releaseSweepEntry.wait(timeout: .now() + 5)
+            }
+        }
+        XCTAssertEqual(sweepEntryParked.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(wakeReply(), true, "healthy worker advertises the rendezvous")
+
+        mgr.testHookInsertSession(mcpUuid: "A1B2C3D4E5F6")
+        mgr.testHookDropSession(mcpUuid: "A1B2C3D4E5F6")      // arms the idle timer
+        DispatchQueue.global().async { clock.fire() }          // commit; blocks in cancel()
+        XCTAssertEqual(onIdleExitEntered.wait(timeout: .now() + 5), .success)
+
+        // cancel() is still parked behind the sweep entry (the process is alive).
+        XCTAssertEqual(processExited.wait(timeout: .now()), .timedOut)
+        XCTAssertTrue(mgr.testHookIsShuttingDown)
+        XCTAssertEqual(wakeReply(), false, "wake reports bound=false once shutdown commits")
+        XCTAssertFalse(mgr.isAcceptListenerBound)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: acceptURL.path),
+                       "rendezvous closed: a racing connect fails fast instead of handshaking into EOF")
+        XCTAssertThrowsError(try MCPSocketClient(socketURL: acceptURL).connect())
+        XCTAssertFalse(mgr.testHookInsertSession(mcpUuid: "B1C2D3E4F5A6"), "admission stays refused")
+
+        releaseSweepEntry.signal()
+        XCTAssertEqual(processExited.wait(timeout: .now() + 5), .success)
+        releaseAccept.signal()
+        mgr.waitForTestAcceptLoopExit()
+        XCTAssertEqual(fatalAcceptExits.count, 0, "the commit's stop is requested, never the fatal accept exit")
+    }
+
+    /// The readiness bit also drops on the latch alone (a commit that has not yet
+    /// closed the listener must never ack bound=true).
+    func testAcceptListenerBoundIsFalseOnceShuttingDownEvenIfListenerLingers() throws {
+        let dir = try tempMailboxesDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = ManualIdleScheduler()
+        let mgr = try makeManager(
+            mailboxesDir: dir, scheduler: clock.scheduler, onAcceptFailure: { XCTFail("not fatal") }, onIdleExit: {}
+        )
+        try mgr.startAcceptLoop(acceptURL: dir.appendingPathComponent(MailboxLocation.acceptSocketFileName))
+        defer {
+            releaseAccept.signal()
+            mgr.waitForTestAcceptLoopExit()
+        }
+        XCTAssertTrue(mgr.isAcceptListenerBound)
+        mgr.testHookInsertSession(mcpUuid: "A1B2C3D4E5F6")
+        mgr.testHookDropSession(mcpUuid: "A1B2C3D4E5F6")
+        XCTAssertEqual(clock.fire(), 1)
+        XCTAssertTrue(mgr.testHookIsShuttingDown)
+        XCTAssertFalse(mgr.isAcceptListenerBound)
+    }
+
+    // MARK: - Shim: transient pre-ready refusals back off to the call deadline
+
+    /// Injected clock + sleeper: sleeping advances the clock, nothing waits.
+    private final class FakeClock {
+        var current = Date(timeIntervalSinceReferenceDate: 1_000)
+        var sleeps: [useconds_t] = []
+        func now() -> Date { current }
+        func sleep(_ micros: useconds_t) {
+            sleeps.append(micros)
+            current = current.addingTimeInterval(Double(micros) / 1_000_000)
+        }
+    }
+
+    func testTransientBackoffDoublesFromHundredMillisToOneSecondCap() {
+        XCTAssertEqual((1...8).map { MCPShim.transientBackoffMicros(refusal: $0) },
+                       [100_000, 200_000, 400_000, 800_000, 1_000_000, 1_000_000, 1_000_000, 1_000_000])
+        XCTAssertEqual(MCPShim.transientBackoffMicros(refusal: 0), 100_000)
+        XCTAssertEqual(MCPShim.transientBackoffMicros(refusal: 10_000), 1_000_000, "no shift overflow")
+    }
+
+    /// Refusals are retried with the recorded back-off and the session is
+    /// established the moment the worker admits it; nothing slept for real.
+    func testDriveHandshakeBacksOffThenEstablishes() {
+        let fake = FakeClock()
+        let deadline = fake.current.addingTimeInterval(MCPShim.relayConnectBudget)
+        var attempts = 0
+        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in
+            attempts += 1
+            return attempts <= 6 ? .transientRefusal : .established
+        }
+        XCTAssertEqual(outcome, .established)
+        XCTAssertEqual(attempts, 7)
+        XCTAssertEqual(fake.sleeps, [100_000, 200_000, 400_000, 800_000, 1_000_000, 1_000_000])
+        XCTAssertLessThan(fake.current.timeIntervalSince(deadline), 0, "established inside the call budget")
+    }
+
+    /// Endless refusals stop at the shared deadline (last pause capped to what is
+    /// left, never overshooting it) and map to the transient result, not a count.
+    func testDriveHandshakeStopsAtDeadlineNotAtFiveAttempts() {
+        let fake = FakeClock()
+        let start = fake.current
+        let deadline = start.addingTimeInterval(MCPShim.relayConnectBudget)
+        var attempts = 0
+        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in
+            attempts += 1
+            return .transientRefusal
+        }
+        XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 0))
+        XCTAssertGreaterThan(attempts, 5, "a bare attempt count no longer ends the loop")
+        XCTAssertLessThanOrEqual(attempts, MCPShim.handshakeMaxIterations)
+        XCTAssertEqual(Array(fake.sleeps.prefix(5)), [100_000, 200_000, 400_000, 800_000, 1_000_000])
+        XCTAssertTrue(fake.sleeps.allSatisfy { $0 <= MCPShim.transientRetryCapMicros })
+        let elapsed = fake.current.timeIntervalSince(start)
+        XCTAssertLessThanOrEqual(elapsed, MCPShim.relayConnectBudget, "never sleeps past the deadline")
+        XCTAssertGreaterThan(elapsed, MCPShim.relayConnectBudget - 2, "uses the whole budget before giving up")
+    }
+
+    func testDriveHandshakeCapsLastPauseToRemainingBudget() {
+        let fake = FakeClock()
+        let deadline = fake.current.addingTimeInterval(0.3)
+        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in .transientRefusal }
+        XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 0))
+        XCTAssertEqual(fake.sleeps, [100_000], "one capped pause, then < 1 s left ends the loop")
+    }
+
+    func testDriveHandshakeSpinGuardBoundsIterations() {
+        let fake = FakeClock()
+        var attempts = 0
+        // A clock that never advances and a no-op sleeper: only the guard stops it.
+        let outcome = MCPShim.driveHandshake(
+            deadline: fake.current.addingTimeInterval(1_000_000), now: fake.now, sleep: { _ in }
+        ) { _ in
+            attempts += 1
+            return .transientRefusal
+        }
+        XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 0))
+        XCTAssertEqual(attempts, MCPShim.handshakeMaxIterations)
+    }
+
+    /// A live worker that is not accepting still ends as `.workerNotAccepting`'s
+    /// input (3 misses, 1 s back-offs), independent of interleaved refusals.
+    func testDriveHandshakeLiveWorkerMissesStillEndAtThree() {
+        let fake = FakeClock()
+        let deadline = fake.current.addingTimeInterval(MCPShim.relayConnectBudget)
+        var script: [MCPShim.HandshakeStep] = [.liveWorkerMiss, .transientRefusal, .liveWorkerMiss, .liveWorkerMiss, .established]
+        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in script.removeFirst() }
+        XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 3))
+        XCTAssertEqual(fake.sleeps, [1_000_000, 100_000, 1_000_000], "no pause after the miss that ends the loop")
+        XCTAssertEqual(script, [.established], "stopped before attempting again")
+    }
+
+    /// The heal/needs-approval verdicts bypass every back-off.
+    func testDriveHandshakeFinishedResultPassesThroughUnchanged() {
+        let fake = FakeClock()
+        let deadline = fake.current.addingTimeInterval(MCPShim.relayConnectBudget)
+        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in
+            .finished(.needsApproval)
+        }
+        XCTAssertEqual(outcome, .finished(.needsApproval))
+        XCTAssertEqual(fake.sleeps, [])
+    }
+
+    // MARK: - Shim vs. a worker that is shutting down / a sweep holding the flock
+
+    /// The old worker has committed to idle-exit and is parked in cancel(): the
+    /// real admission latch refuses every handshake. The shim backs off through
+    /// several refusals; once the old worker is released and launchd's relaunch
+    /// (a fresh manager) admits the uuid, the session is established inside the
+    /// call budget.
+    func testSessionEstablishedAfterShutdownRefusalsOnceWorkerIsRelaunched() throws {
+        let dir = try tempMailboxesDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = ManualIdleScheduler()
+        let releaseExit = DispatchSemaphore(value: 0)
+        let committed = DispatchSemaphore(value: 0)
+        let oldWorker = try makeManager(mailboxesDir: dir, scheduler: clock.scheduler) {
+            committed.signal()
+            _ = releaseExit.wait(timeout: .now() + 5)   // cancel() parked
+        }
+        oldWorker.testHookInsertSession(mcpUuid: "A1B2C3D4E5F6")
+        oldWorker.testHookDropSession(mcpUuid: "A1B2C3D4E5F6")
+        DispatchQueue.global().async { clock.fire() }
+        XCTAssertEqual(committed.wait(timeout: .now() + 5), .success)
+
+        var relaunched: WorkerSessionManager?
+        let fake = FakeClock()
+        let start = fake.current
+        let deadline = start.addingTimeInterval(MCPShim.relayConnectBudget)
+        var refusals = 0
+        let outcome = MCPShim.driveHandshake(
+            deadline: deadline, now: fake.now,
+            sleep: { micros in
+                fake.sleep(micros)
+                if fake.sleeps.count == 4 {          // cancel() finishes; launchd relaunches
+                    releaseExit.signal()
+                    relaunched = try? self.makeManager(mailboxesDir: dir, scheduler: ManualIdleScheduler().scheduler) {}
+                }
+            }
+        ) { _ in
+            let admitted = (relaunched ?? oldWorker).testHookInsertSession(mcpUuid: "C1D2E3F4A5B6")
+            if !admitted { refusals += 1 }
+            return admitted ? .established : .transientRefusal
+        }
+        XCTAssertEqual(outcome, .established)
+        XCTAssertEqual(refusals, 4, "the old worker refused every handshake while cancel() was parked")
+        XCTAssertEqual(fake.sleeps, [100_000, 200_000, 400_000, 800_000])
+        XCTAssertLessThan(fake.current.timeIntervalSince(start), MCPShim.relayConnectBudget)
+        XCTAssertEqual(relaunched?.testHookSessionCount, 1)
+    }
+
+    /// A sweep holds the reused uuid's sidecar flock, so the worker's real
+    /// listener bind reports addressInUse and the handshake is refused. The
+    /// shim keeps backing off while the flock is parked; once it is released the
+    /// real bind succeeds and the session is established inside the budget.
+    func testSessionEstablishedOnceSweepReleasesParkedSidecarFlock() throws {
+        let dir = try tempMailboxesDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sockURL = dir.appendingPathComponent("C1D2E3F4A5B6.mcp.sock")
+        guard case .locked(let sweepFd) = SocketLockFile.openLocked(path: sockURL.path + ".lock") else {
+            return XCTFail("could not take the sidecar flock the sweep would hold")
+        }
+        var sweepFdOpen = true
+        defer { if sweepFdOpen { Darwin.close(sweepFd) } }
+
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "WorkerDemandLaunch")
+        var listener: MCPSocketListener?
+        defer { listener?.stop() }
+        let fake = FakeClock()
+        let start = fake.current
+        var refusals = 0
+        let outcome = MCPShim.driveHandshake(
+            deadline: start.addingTimeInterval(MCPShim.relayConnectBudget), now: fake.now,
+            sleep: { micros in
+                fake.sleep(micros)
+                if fake.sleeps.count == 3 {          // the sweep's in-flight entry finishes
+                    Darwin.close(sweepFd)
+                    sweepFdOpen = false
+                }
+            }
+        ) { _ in
+            let candidate = MCPSocketListener(socketURL: sockURL, logger: logger)
+            do {
+                try candidate.start(backlog: 1)
+                listener = candidate
+                return .established
+            } catch MCPSocketChannelError.addressInUse {
+                refusals += 1
+                return .transientRefusal
+            } catch {
+                return .finished(.transientRecovering)
+            }
+        }
+        XCTAssertEqual(outcome, .established)
+        XCTAssertEqual(refusals, 3, "refused while the sweep held the flock")
+        XCTAssertEqual(fake.sleeps, [100_000, 200_000, 400_000])
+        XCTAssertLessThan(fake.current.timeIntervalSince(start), MCPShim.relayConnectBudget)
     }
 
 }

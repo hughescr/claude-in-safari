@@ -211,9 +211,11 @@ final class WorkerSessionManager: @unchecked Sendable {
     }
 
     /// Readiness acknowledged by WorkerXPCListener. A bound socket alone is
-    /// insufficient: the loop must still own it and be accepting/retrying.
+    /// insufficient: the loop must still own it and be accepting/retrying, and
+    /// the worker must not have committed to idle-exit (a process that is about
+    /// to exit must not tell the shim the rendezvous is up).
     var isAcceptListenerBound: Bool {
-        acceptLock.withLock { acceptListener != nil }
+        acceptLock.withLock { acceptListener != nil } && !isShuttingDown
     }
 
     /// Bind the accept listener and run its accept loop on a detached thread.
@@ -470,14 +472,19 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// refused afterwards, and `onIdleExit` may block (it cancels the startup
     /// sweep and waits for its in-flight entry) with no admission window.
     ///
+    /// Committing also stops advertising readiness at once (`stopAcceptLoop`,
+    /// before `onIdleExit` can block): the XPC wake reports bound=false and the
+    /// rendezvous stops accepting, so a shim that arrives after the commit sees
+    /// `.repliedUnbound` and a refused connect rather than a handshake into EOF.
+    ///
     /// What remains is the accept→insert gap on the OTHER side of the latch: a
     /// connection accepted before the latch whose quartet is still being built
     /// is refused at `admitSession` (resources torn down, no {ready}), and one
-    /// that arrives after is refused up front. Either way the shim sees a clean
-    /// EOF before {ready}, which MCPShim's bounded handshake retry
-    /// (`handshakeMaxAttempts`, within the call deadline) treats as the idle-exit
-    /// race: it re-sends the XPC wakeup, so launchd relaunches the worker, and
-    /// repeats the handshake (plan §4c).
+    /// already in flight is refused up front. Either way the shim sees a clean
+    /// EOF (or reset) before {ready}, which MCPShim treats as a transient
+    /// pre-ready refusal: it re-sends the XPC wakeup, so launchd relaunches the
+    /// worker, and repeats the handshake under an exponential back-off bounded
+    /// by the call deadline (`MCPShim.driveHandshake`, plan §4c).
     private func armIdleExitLocked() {
         idleWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -503,6 +510,14 @@ final class WorkerSessionManager: @unchecked Sendable {
                 return true
             }
             guard committed else { return }
+            // Stop advertising readiness BEFORE `onIdleExit` can block (it
+            // cancels the startup sweep and waits for its in-flight entry): the
+            // wake reply now says bound=false and new connects to the
+            // rendezvous fail fast, so a racing shim backs off and waits for the
+            // relaunch instead of handshaking into EOF. `stopAcceptLoop` clears
+            // the ownership token first, so the accept loop ends as a requested
+            // stop, never as the fatal "unexpected" exit.
+            self.stopAcceptLoop()
             self.logger.info("[worker] idle \(self.idleGracePeriod, privacy: .public)s; exiting for launchd re-launch")
             self.onIdleExit()
         }
