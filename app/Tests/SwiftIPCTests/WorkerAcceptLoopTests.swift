@@ -1,0 +1,129 @@
+import XCTest
+import Darwin
+import os.log
+@testable import ClaudeSafariConnector
+
+final class WorkerAcceptLoopTests: XCTestCase {
+    private func tempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("csc-accept-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func makeManager(
+        directory: URL,
+        accept: @escaping (MCPSocketListener) throws -> MCPSocketConnection,
+        onFailure: @escaping () -> Void
+    ) throws -> WorkerSessionManager {
+        WorkerSessionManager(
+            registry: try ToolRegistry(),
+            inputBridge: CGEventBridge(),
+            windowBridge: AppleScriptBridge(),
+            mailboxesDir: directory,
+            logger: Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "WorkerAcceptLoop"),
+            onIdleExit: {},
+            acceptConnection: accept,
+            onAcceptFailure: onFailure
+        )
+    }
+
+    func testTransientErrorsRetryThenAcceptRealConnection() throws {
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let accepted = expectation(description: "real connection accepted after transient failures")
+        // Accessed only by the single accept thread. No process-wide fd exhaustion.
+        var errors: [Int32] = [EINTR, ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM, EAGAIN]
+        let manager = try makeManager(directory: directory, accept: { listener in
+            if !errors.isEmpty { throw MCPSocketChannelError.io(errno: errors.removeFirst()) }
+            let connection = try listener.accept(timeoutSeconds: 0.1)
+            accepted.fulfill()
+            return connection
+        }, onFailure: { XCTFail("transient errors must not exit the worker") })
+        defer {
+            manager.stopAcceptLoop()
+            XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+        }
+        let url = directory.appendingPathComponent(MailboxLocation.acceptSocketFileName)
+        try manager.startAcceptLoop(acceptURL: url)
+        let client = MCPSocketClient(socketURL: url)
+        try client.connect()
+        defer { client.disconnect() }
+        // A malformed request is rejected by the real connection handler. EOF
+        // proves the loop not only accepted but dispatched the later connection.
+        try client.send(Data("invalid request".utf8))
+        let rejected = expectation(description: "real handler rejects malformed request")
+        Thread.detachNewThread {
+            do {
+                _ = try client.receive()
+                XCTFail("malformed request must close the connection")
+            } catch {
+                XCTAssertEqual(error as? MCPSocketChannelError, .closed)
+            }
+            rejected.fulfill()
+        }
+        wait(for: [accepted, rejected], timeout: 10)
+        XCTAssertTrue(manager.isAcceptListenerBound)
+    }
+
+    func testDeliberateStopEndsLoopAndClearsReadiness() throws {
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let entered = expectation(description: "accept operation entered")
+        let release = DispatchSemaphore(value: 0)
+        let manager = try makeManager(directory: directory, accept: { _ in
+            entered.fulfill()
+            _ = release.wait(timeout: .now() + 2)
+            // EBADF/EINVAL are normal only AFTER the explicit stop token.
+            throw MCPSocketChannelError.io(errno: EINVAL)
+        }, onFailure: { XCTFail("deliberate stop must not trigger process recovery") })
+        let url = directory.appendingPathComponent(MailboxLocation.acceptSocketFileName)
+        try manager.startAcceptLoop(acceptURL: url)
+        wait(for: [entered], timeout: 2)
+        manager.stopAcceptLoop()
+        XCTAssertFalse(manager.isAcceptListenerBound)
+        release.signal()
+        XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testStopDuringRealAcceptPollEndsLoop() throws {
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let entered = expectation(description: "real accept poll entered")
+        let manager = try makeManager(directory: directory, accept: { listener in
+            entered.fulfill()
+            return try listener.accept(timeoutSeconds: 0.2)
+        }, onFailure: { XCTFail("stop must not be fatal") })
+        try manager.startAcceptLoop(acceptURL: directory.appendingPathComponent(MailboxLocation.acceptSocketFileName))
+        wait(for: [entered], timeout: 2)
+        manager.stopAcceptLoop()
+        XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+        XCTAssertFalse(manager.isAcceptListenerBound)
+    }
+
+    func testUnexpectedListenerFailureClearsReadinessAndRequestsRecovery() throws {
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let failures: [MCPSocketChannelError] = [.closed, .io(errno: EBADF), .io(errno: EINVAL), .io(errno: ENOTSOCK)]
+        for failure in failures {
+            let recovery = expectation(description: "fatal \(failure) requests process recovery")
+            let manager = try makeManager(directory: directory, accept: { _ in
+                throw failure
+            }, onFailure: { recovery.fulfill() })
+            let url = directory.appendingPathComponent(MailboxLocation.acceptSocketFileName)
+            try manager.startAcceptLoop(acceptURL: url)
+            wait(for: [recovery], timeout: 2)
+            XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+            XCTAssertFalse(manager.isAcceptListenerBound)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            // The exact XPC wake contract must now report false, not a stale bind.
+            let wake = WorkerXPCListener(
+                machServiceName: "com.rungie.claude-in-safari.test.\(UUID().uuidString)",
+                rendezvousIsBound: { manager.isAcceptListenerBound },
+                logger: Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "WorkerAcceptLoop")
+            )
+            wake.wake { XCTAssertFalse($0) }
+        }
+    }
+}

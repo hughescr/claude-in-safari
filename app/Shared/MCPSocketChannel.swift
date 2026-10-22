@@ -383,12 +383,12 @@ public final class MCPSocketListener: @unchecked Sendable {
                 if pr < 0 {
                     let e = errno
                     if e == EINTR { continue }
-                    logger.error("MCPSocketListener poll fatal: \(e, privacy: .public)")
                     throw MCPSocketChannelError.io(errno: e)
                 }
-                // POLLNVAL means the fd was closed under us by stop().
                 if (pfd.revents & Int16(POLLNVAL)) != 0 {
-                    throw MCPSocketChannelError.closed
+                    // Do not disguise an unexpectedly invalid fd as a stop.
+                    if lock.withLock({ !started }) { throw MCPSocketChannelError.closed }
+                    throw MCPSocketChannelError.io(errno: EBADF)
                 }
             }
 
@@ -410,11 +410,11 @@ public final class MCPSocketListener: @unchecked Sendable {
             switch e {
             case EINTR, ECONNABORTED:
                 continue
-            case EBADF, EINVAL:
-                // Listener was closed under us by stop().
-                throw MCPSocketChannelError.closed
             default:
-                logger.error("MCPSocketListener accept fatal: \(e, privacy: .public)")
+                // Preserve errno unless stop() actually closed the listener.
+                // The long-lived worker loop owns retry/backoff/rate-limited
+                // logging; per-session callers already log their failures.
+                if lock.withLock({ !started }) { throw MCPSocketChannelError.closed }
                 throw MCPSocketChannelError.io(errno: e)
             }
         }

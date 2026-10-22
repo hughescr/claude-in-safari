@@ -68,6 +68,10 @@ final class WorkerDemandLaunchTests: XCTestCase {
 
         let acceptURL = dir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
         try mgr.startAcceptLoop(acceptURL: acceptURL)
+        defer {
+            mgr.stopAcceptLoop()
+            XCTAssertTrue(mgr.testHookWaitForAcceptLoopExit(timeout: 2))
+        }
         XCTAssertTrue(mgr.isAcceptListenerBound, "bound after startAcceptLoop")
         XCTAssertTrue(FileManager.default.fileExists(atPath: acceptURL.path),
                       "rendezvous socket file bound on disk")
@@ -88,6 +92,10 @@ final class WorkerDemandLaunchTests: XCTestCase {
         let mgr = try makeManager(mailboxesDir: dir, idleGracePeriod: 0.2) { fired.fulfill() }
         let acceptURL = dir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
         try mgr.startAcceptLoop(acceptURL: acceptURL)
+        defer {
+            mgr.stopAcceptLoop()
+            XCTAssertTrue(mgr.testHookWaitForAcceptLoopExit(timeout: 2))
+        }
 
         wait(for: [fired], timeout: 0.6)
     }

@@ -115,7 +115,12 @@ final class WorkerSessionManager: @unchecked Sendable {
     private var sessions: [String: SessionHandle] = [:]
     private let sessionsLock = NSLock()
 
+    /// Listener identity is also the loop's stop token, guarded by acceptLock.
     private var acceptListener: MCPSocketListener?
+    private let acceptLock = NSLock()
+    private let acceptConnection: (MCPSocketListener) throws -> MCPSocketConnection
+    private let onAcceptFailure: () -> Void
+    private let acceptLoopFinished = DispatchGroup()
 
     // ── Idle-exit state (plan §5) ────────────────────────────────────────────
     /// Pending idle-exit timer; armed when `sessions` empties, cancelled when a
@@ -150,7 +155,11 @@ final class WorkerSessionManager: @unchecked Sendable {
         logger: Logger,
         idleGracePeriod: TimeInterval = 5.0,
         onIdleExit: @escaping () -> Void = { exit(0) },
-        mayIdleExit: (() -> Bool)? = nil
+        mayIdleExit: (() -> Bool)? = nil,
+        acceptConnection: @escaping (MCPSocketListener) throws -> MCPSocketConnection = {
+            try $0.accept(timeoutSeconds: 1)
+        },
+        onAcceptFailure: @escaping () -> Void = { exit(EXIT_FAILURE) }
     ) {
         self.registry = registry
         self.inputBridge = inputBridge
@@ -160,50 +169,54 @@ final class WorkerSessionManager: @unchecked Sendable {
         self.idleGracePeriod = idleGracePeriod
         self.onIdleExit = onIdleExit
         self.mayIdleExit = mayIdleExit
+        self.acceptConnection = acceptConnection
+        self.onAcceptFailure = onAcceptFailure
     }
 
-    /// Whether the rendezvous accept listener is currently bound. Read by the
-    /// MachServices wakeup seam (WorkerXPCListener via runWorkerMode) to ack the
-    /// shim only once the rendezvous is up. `startAcceptLoop` sets this on a
-    /// successful bind; it throws (and aborts the worker) otherwise, so in
-    /// practice this is `true` for the worker's whole lifetime.
+    /// Readiness acknowledged by WorkerXPCListener. A bound socket alone is
+    /// insufficient: the loop must still own it and be accepting/retrying.
     var isAcceptListenerBound: Bool {
-        acceptListener != nil
+        acceptLock.withLock { acceptListener != nil }
     }
 
     /// Bind the accept listener and run its accept loop on a detached thread.
     /// Throws synchronously if the bind fails (so the caller can exit).
     func startAcceptLoop(acceptURL: URL) throws {
-        let listener = MCPSocketListener(
-            socketURL: acceptURL,
-            logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerAccept")
-        )
-        try listener.start()
-        acceptListener = listener
-
-        Thread.detachNewThread { [weak self] in
-            guard let self else { return }
-            self.acceptLoop(listener: listener)
-        }
-    }
-
-    /// Blocking accept loop. Each accepted connection is a shim asking for a
-    /// session; handle it on its own detached thread so a slow handshake never
-    /// stalls the next shim.
-    private func acceptLoop(listener: MCPSocketListener) {
-        while true {
-            let conn: MCPSocketConnection
-            do {
-                conn = try listener.accept()
-            } catch {
-                logger.error("[worker] accept loop ended: \(String(describing: error), privacy: .public)")
-                return
-            }
-            Thread.detachNewThread { [weak self] in
-                self?.handleAcceptConnection(conn)
+        try acceptLock.withLock {
+            guard acceptListener == nil else { return }
+            let listener = MCPSocketListener(
+                socketURL: acceptURL,
+                logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerAccept")
+            )
+            try listener.start()
+            acceptListener = listener
+            acceptLoopFinished.enter()
+            Thread.detachNewThread { [self] in
+                defer { acceptLoopFinished.leave() }
+                acceptLoop(listener: listener)
             }
         }
     }
+
+    /// Explicit stop token: clear readiness before closing the socket. The
+    /// finite accept poll also bounds stop detection if close doesn't wake it.
+    func stopAcceptLoop() {
+        acceptLock.withLock {
+            let listener = acceptListener
+            acceptListener = nil
+            listener?.stop()
+        }
+    }
+
+    private func ownsAcceptListener(_ listener: MCPSocketListener) -> Bool {
+        acceptLock.withLock { acceptListener === listener }
+    }
+
+    #if DEBUG
+    func testHookWaitForAcceptLoopExit(timeout: TimeInterval) -> Bool {
+        acceptLoopFinished.wait(timeout: .now() + timeout) == .success
+    }
+    #endif
 
     /// Read the `{mcpUuid}` request, bring up the quartet, reply `{ready:true}`,
     /// then close the accept connection (its job is done; the JSON-RPC relay
@@ -477,12 +490,72 @@ final class WorkerSessionManager: @unchecked Sendable {
     #endif
 }
 
+// MARK: - Accept-loop resilience
+
+private extension WorkerSessionManager {
+    /// Resource pressure must not strand a bound-but-unserviced rendezvous.
+    /// Retry with bounded backoff and at most one error log per five seconds.
+    func acceptLoop(listener: MCPSocketListener) {
+        var retryDelay: TimeInterval = 0.1
+        var nextErrorLog = DispatchTime.now().uptimeNanoseconds
+        var failure: Error?
+        defer { acceptLoopEnded(listener: listener, failure: failure) }
+        while ownsAcceptListener(listener) {
+            do {
+                let conn = try acceptConnection(listener)
+                retryDelay = 0.1
+                guard ownsAcceptListener(listener) else {
+                    conn.close()
+                    return
+                }
+                Thread.detachNewThread { [weak self] in
+                    self?.handleAcceptConnection(conn)
+                }
+            } catch {
+                guard ownsAcceptListener(listener) else { return }
+                if (error as? MCPSocketChannelError) == .timeout { continue }
+                guard case let MCPSocketChannelError.io(code) = error,
+                      code != EBADF, code != EINVAL, code != ENOTSOCK else {
+                    failure = error
+                    return
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= nextErrorLog {
+                    logger.error("[worker] accept failed errno=\(code, privacy: .public); retrying in \(retryDelay, privacy: .public)s (errors limited to one per 5s)")
+                    nextErrorLog = now + 5_000_000_000
+                }
+                Thread.sleep(forTimeInterval: retryDelay)
+                retryDelay = min(retryDelay * 2, 1)
+            }
+        }
+    }
+
+    func acceptLoopEnded(listener: MCPSocketListener, failure: Error?) {
+        let unexpected = acceptLock.withLock {
+            guard acceptListener === listener else { return false }
+            acceptListener = nil
+            listener.stop()
+            return true
+        }
+        guard unexpected else { return }
+        // An invalid/closed listener without our stop token indicates broken
+        // lifecycle state, not transient resource pressure. Prefer a fresh
+        // launchd process over rebinding inside potentially corrupted fd state.
+        // This deliberately drops live sessions, but only on fatal failure;
+        // EMFILE/ENFILE/etc. keep the listener AND existing sessions alive.
+        // Clear readiness/close first, then exit non-zero so the next XPC wake
+        // demand-launches a healthy worker. Injectable to spare the XCTest host.
+        logger.error("[worker] accept loop unexpectedly ended: \(String(describing: failure), privacy: .public); exiting for launchd recovery")
+        onAcceptFailure()
+    }
+}
+
 // MARK: - NSLock convenience
 
 private extension NSLock {
-    func withLock<T>(_ body: () -> T) -> T {
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
         lock()
         defer { unlock() }
-        return body()
+        return try body()
     }
 }

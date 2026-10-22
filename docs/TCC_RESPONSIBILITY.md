@@ -280,8 +280,15 @@ Selected at launch in `App.swift` `main()`:
    well-known socket, and one per-session quartet (`IPCMailbox` on
    `<mcpUuid>.sock`, an `MCPSocketListener` on `<mcpUuid>.mcp.sock`, a
    `ToolDispatcher` keyed on that same `mcpUuid`, and an `MCPServer` over a
-   `MailboxTransport`) built per shim session. After its **last** session
-   drops, the worker **idle-exits** (`exit(0)`, ~5 s grace via
+   `MailboxTransport`) built per shim session. Transient accept failures
+   (including fd/memory pressure) retain the listener and retry with 100 ms
+   exponential backoff capped at 1 s; errno-bearing error logs are limited
+   to one per 5 s. An explicit stop clears XPC readiness before closing.
+   An unexpectedly closed/invalid listener also clears readiness, then exits
+   non-zero for launchd recovery on the next wake. This drops live sessions
+   rather than attempting an in-process rebind over suspect fd lifecycle
+   state; resource-pressure errors do not trigger that recovery path.
+   After its **last** session drops, the worker **idle-exits** (`exit(0)`, ~5 s grace via
    `WorkerSessionManager`; gated on a `mayIdleExit` predicate so it never
    exits while a connector UI window is open — the timer re-arms when the
    window closes) so launchd reclaims it; the next XPC wakeup
