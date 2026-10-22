@@ -156,8 +156,20 @@ Functions serialized into the page world via `Function.prototype.toString`
 (the `*Injected*` / shim functions) cannot share helpers across the
 `executeScript` boundary — there is no shared scope. Duplication between
 them is **intentional**. It is fenced with `// jscpd:ignore-start` /
-`// jscpd:ignore-end` markers, and `**/_generated/**` is excluded from the
-jscpd gate wholesale (`.jscpd.json`). Do not DRY these out.
+`// jscpd:ignore-end` markers. Do not DRY these out.
+
+## Reproducible builds (no tracked build output)
+
+No build, test or lint command may modify a tracked file — otherwise
+`git describe --tags --dirty` stamps the product `-dirty`. In particular the
+page-world bootstrap (`installPageWorldShim`) is a fixed stub in
+`src/extension/background/page-world-fn.ts`; `tools/build-extension.ts`
+generates the real module under `node_modules/.cache/csc-build/` and swaps it
+in only while bundling `background.js` (Bun plugin), failing the build if the
+stub survives. Never write generated text into `src/`.
+`CFBundleShortVersionString` comes from `git describe --tags --dirty`; a
+dirty tree must stay visibly `-dirty`. `CFBundleVersion` is intentionally a
+build-time stamp (monotonic for App Store uploads) and differs per build.
 
 ## Build & run quickstart
 

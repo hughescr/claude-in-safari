@@ -38,7 +38,7 @@
  * because the page-world bundle is a closure-free IIFE.
  *
  * The function passed in is produced by the build pipeline (see
- * `tools/build-extension.ts` and `./_generated/page-world-fn.ts`): the
+ * `tools/build-extension.ts` and `./page-world-fn.ts`): the
  * bundled `page-world.js` IIFE source is pasted verbatim inside
  * `installPageWorldShim`'s body, so its `.toString()` includes everything.
  *
@@ -125,8 +125,8 @@ interface InjectDeps {
     /**
      * Self-contained function whose `.toString()` body contains the entire
      * page-world bundle IIFE. Built by `tools/build-extension.ts` from
-     * `page-world.js` and exported from
-     * `./_generated/page-world-fn.ts`. Passed in as a dep so tests can
+     * `page-world.js` and substituted for the stub exported from
+     * `./page-world-fn.ts`. Passed in as a dep so tests can
      * substitute a fake without importing the build-time-generated module.
      *
      * MUST NOT capture any free variables — the runtime serialises only the

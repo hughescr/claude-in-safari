@@ -81,6 +81,7 @@
 
 import { mkdir, readdir } from 'node:fs/promises';
 import path from 'node:path';
+import { PAGE_WORLD_FN_STUB_SENTINEL } from '../src/extension/background/page-world-fn';
 
 interface BuiltArtifact {
     /** Absolute path written. */
@@ -115,20 +116,27 @@ const CONTENT_ENTRY_REAL = path.resolve(SRC_EXT, 'content/index.ts');
 const REGEX_WORKER_ENTRY = path.resolve(SRC_EXT, 'shims/regex-worker/index.ts');
 
 /**
- * Auto-generated wrapper TS file. Its `installPageWorldShim` export is
- * passed as `func:` to `chrome.scripting.executeScript({world: 'MAIN'})`
- * in `background/index.ts`. The build step below pastes the entire
+ * Generated wrapper TS module. Its `installPageWorldShim` export is passed as
+ * `func:` to `chrome.scripting.executeScript({world: 'MAIN'})` in
+ * `background/index.ts`. The build step below pastes the entire
  * `page-world.js` IIFE source inside the function body so the runtime's
  * `.toString()` serialisation includes the bundle verbatim — no `files:`
  * load, no `<script src>` fetch, no page-CSP attack surface.
  *
- * The stub committed at this path makes typecheck / lint / unit tests
- * resolve the import on a clean checkout (before the first build). The
- * idempotent write below leaves the file untouched if the regenerated
- * source is byte-for-byte identical, so a clean build does NOT mark the
- * tree dirty.
+ * It is written under `node_modules/.cache/` (untracked), NOT into `src/`.
+ * Bun's output text (identifier renaming, path comments) varies with the Bun
+ * version and the working directory; when this file was tracked in the repo,
+ * a rebuild with a different Bun rewrote it and `git describe --dirty`
+ * stamped the product `-dirty` although nothing had been edited. The tracked
+ * stub `src/extension/background/page-world-fn.ts` is what typecheck / lint /
+ * unit tests see; {@link pageWorldFnPlugin} swaps in this generated module
+ * only while bundling `background.js`.
  */
-const PAGE_WORLD_FN_OUT = path.resolve(SRC_EXT, 'background/_generated/page-world-fn.ts');
+const PAGE_WORLD_FN_STUB = path.resolve(SRC_EXT, 'background/page-world-fn.ts');
+
+/** Untracked scratch dir for generated wrapper modules (inside the project root so Bun's resolver finds `node_modules`). */
+const WRAPPER_DIR = path.resolve(REPO_ROOT, 'node_modules/.cache/csc-build');
+const PAGE_WORLD_FN_GENERATED = path.resolve(WRAPPER_DIR, 'page-world-fn.ts');
 
 /**
  * Source directory for static asset files (PNGs, SVGs, etc.) that
@@ -285,6 +293,7 @@ interface BundleOneArgs {
     outFile:    string
     format:     'esm' | 'iife'
     define?:    Record<string, string>
+    plugins?:   Bun.BunPlugin[]
 }
 
 /**
@@ -379,35 +388,60 @@ function renderPageWorldFnModule(pageWorldSource: string): string {
 }
 
 /**
- * Write `contents` to `outPath` only if the existing file content differs.
- * Skipping the write when nothing changed keeps the working tree clean
- * (`git describe --tags --dirty` would otherwise stamp every Release build
- * with `-dirty` because the generated wrapper TS file is tracked in the
- * repository).
+ * Bun plugin that redirects the background bundle's import of the tracked
+ * stub (`background/page-world-fn.ts`) to the generated wrapper module, so
+ * the shipped `background.js` carries the real page-world bootstrap while the
+ * source tree stays untouched. Matches the resolved import specifier
+ * (`./page-world-fn`) and only redirects when it lands in `background/`.
  */
-async function writeIfChanged(outPath: string, contents: string): Promise<void> {
-    const file = Bun.file(outPath);
-    if(await file.exists()) {
-        const existing = await file.text();
-        if(existing === contents) {
-            return;
-        }
-    }
-    await Bun.write(outPath, contents);
+function pageWorldFnPlugin(): Bun.BunPlugin {
+    return {
+        name:  'csc-page-world-fn',
+        setup: (build) => {
+            build.onResolve({ filter: /(^|\/)page-world-fn$/ }, (args) => {
+                const resolved = path.resolve(args.resolveDir, args.path);
+                if(`${resolved}.ts` !== PAGE_WORLD_FN_STUB) {
+                    return undefined;
+                }
+                return { path: PAGE_WORLD_FN_GENERATED };
+            });
+        },
+    };
 }
 
-async function bundleOne({ entrypoint, outFile, format, define }: BundleOneArgs): Promise<BuiltArtifact> {
+/**
+ * Fail the build if the tracked stub leaked into `background.js` — that would
+ * ship an extension whose page-world bootstrap throws instead of installing
+ * the shim (silently losing console/network capture on strict-CSP sites).
+ */
+async function assertStubReplaced(backgroundPath: string): Promise<void> {
+    const source = await Bun.file(backgroundPath).text();
+    if(source.includes(PAGE_WORLD_FN_STUB_SENTINEL)) {
+        throw new Error(
+            `${backgroundPath} still contains the page-world stub (${PAGE_WORLD_FN_STUB_SENTINEL}); `
+            + 'the pageWorldFnPlugin redirect did not apply'
+        );
+    }
+}
+
+async function bundleOne({ entrypoint, outFile, format, define, plugins }: BundleOneArgs): Promise<BuiltArtifact> {
     const result = await Bun.build({
         entrypoints: [entrypoint],
         outdir:      OUT_DIR,
+        // Anchor the bundle's relative-path comments (`// src/extension/...`)
+        // to the repo root instead of the process cwd, so the output is the
+        // same whichever directory the build is launched from.
+        root:        REPO_ROOT,
         target:      'browser',
         format,
         splitting:   false,
         sourcemap:   'none',
         minify:      false,
-        // Bun emits `<basename>.js` next to outdir; we rename below if needed.
-        naming:      `[dir]/${outFile}`,
+        // Flat output: `outFile` directly under `outdir`. (`[dir]` would be
+        // relative to `root` above and recreate `src/extension/...` subdirs.)
+        naming:      outFile,
         define,
+        plugins,
     });
     if(!result.success) {
         const messages = result.logs.map(log => log.message).join('\n');
@@ -449,26 +483,20 @@ export async function runBuildExtension(): Promise<BuildSummary> {
         format:     'iife',
     });
 
-    // ── 1b. _generated/page-world-fn.ts ─────────────────────────────────────
-    // Emit the `installPageWorldShim` wrapper TS file with the page-world
+    // ── 1b. generated page-world-fn.ts ──────────────────────────────────────
+    // Emit the `installPageWorldShim` wrapper TS module with the page-world
     // IIFE pasted verbatim into its body. The background bundle (built next)
-    // imports this wrapper and passes the function as `func:` to
+    // gets it in place of the tracked stub (see {@link pageWorldFnPlugin}) and
+    // passes the function as `func:` to
     // `chrome.scripting.executeScript({world: 'MAIN'})`, bypassing page CSP.
     //
-    // `writeIfChanged` keeps the working tree clean on no-op rebuilds — the
-    // generated file is tracked (so clean-checkout typecheck / lint / unit
-    // tests resolve the import) and `git describe --tags --dirty` would
-    // otherwise stamp every Release build with `-dirty`.
-    const pageWorldFnSource = renderPageWorldFnModule(pageWorldSource);
-    await mkdir(path.dirname(PAGE_WORLD_FN_OUT), { recursive: true });
-    await writeIfChanged(PAGE_WORLD_FN_OUT, pageWorldFnSource);
-
     // Wrappers live under `node_modules/.cache/` so they (a) sit inside the
     // project root where Bun's resolver finds `webextension-polyfill`, and
     // (b) stay out of `src/` and out of git (the `node_modules/` ignore covers
     // it). `mkdir({ recursive: true })` is idempotent across runs.
-    const wrapperDir = path.resolve(REPO_ROOT, 'node_modules/.cache/csc-build');
+    const wrapperDir = WRAPPER_DIR;
     await mkdir(wrapperDir, { recursive: true });
+    await Bun.write(PAGE_WORLD_FN_GENERATED, renderPageWorldFnModule(pageWorldSource));
 
     // ── 2. background.js ────────────────────────────────────────────────────
     // IIFE format: the manifest declares `background.scripts`, so Safari runs
@@ -486,7 +514,9 @@ export async function runBuildExtension(): Promise<BuildSummary> {
         entrypoint: bgWrapper,
         outFile:    'background.js',
         format:     'iife',
+        plugins:    [pageWorldFnPlugin()],
     });
+    await assertStubReplaced(background.path);
 
     // ── 3. content.js ───────────────────────────────────────────────────────
     // ESM with the polyfill prepended (Safari content scripts can run modules

@@ -54,10 +54,6 @@ const eslintConfig = [
             // the extension bundle (e.g. popup.js). They are not TypeScript
             // sources; linting them produces false positives (no-console, etc.).
             'src/extension/assets/**/*.js',
-            // Codegen output: page-world-fn.ts is built by tools/build-extension.ts
-            // wrapping bundled page-world JS verbatim. It carries // @ts-nocheck and
-            // a blanket eslint-disable; lint the source it derives from, not this.
-            'src/extension/background/_generated/**',
             // Xcode build products and derived data — machine-generated, not source
             'app/build/',
             'app/.derivedData/**',

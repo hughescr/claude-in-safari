@@ -1,7 +1,7 @@
 {
   "threshold": 5,
   "reporters": ["console", "json"],
-  "ignore": ["**/*.test.ts", "**/_generated/**", "node_modules/**", ".stryker-tmp/**", "dist/**"],
+  "ignore": ["**/*.test.ts","node_modules/**", ".stryker-tmp/**", "dist/**"],
   "format": ["typescript"],
   "minLines": 8,
   "minTokens": 50,

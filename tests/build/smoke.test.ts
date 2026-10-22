@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
 import path from 'node:path';
 import vm from 'node:vm';
+import { PAGE_WORLD_FN_STUB_SENTINEL } from '../../src/extension/background/page-world-fn';
 
 /**
  * End-to-end smoke test for the P7 build pipeline.
@@ -129,29 +130,129 @@ function evalBundleGifGlobal(source: string): unknown {
     return sandbox.GIF;
 }
 
+interface CommandResult {
+    exitCode: number
+    stdout:   string
+    stderr:   string
+}
+
+async function runCommand(cmd: readonly string[]): Promise<CommandResult> {
+    const proc = Bun.spawn({
+        cmd:    [...cmd],
+        cwd:    REPO_ROOT,
+        stdout: 'pipe',
+        stderr: 'pipe',
+    });
+    const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+    ]);
+    return { exitCode, stdout, stderr };
+}
+
+/**
+ * Snapshot of every tracked-file modification (staged or not) relative to
+ * HEAD, or `undefined` when git/HEAD is unavailable (tarball checkout). The
+ * build must leave this string unchanged: any tracked file it rewrites would
+ * make `git describe --dirty` stamp the shipped product `-dirty`.
+ */
+async function trackedChangesSnapshot(): Promise<string | undefined> {
+    try {
+        const result = await runCommand(['git', 'diff', 'HEAD']);
+        return result.exitCode === 0 ? result.stdout : undefined;
+    } catch{
+        return undefined;
+    }
+}
+
+/** SHA-256 of every file the build leaves under `app/Extension/Resources`, keyed by relative path. */
+async function hashResources(): Promise<Record<string, string>> {
+    const hashes: Record<string, string> = {};
+    const glob = new Bun.Glob('**/*');
+    for await (const rel of glob.scan({ cwd: RESOURCES_DIR, dot: false, onlyFiles: true })) {
+        const bytes = await Bun.file(path.resolve(RESOURCES_DIR, rel)).arrayBuffer();
+        hashes[rel] = new Bun.CryptoHasher('sha256').update(bytes).digest('hex');
+    }
+    return hashes;
+}
+
 describe('build pipeline smoke', () => {
     // Bun's test runner randomizes test order (see `bunfig.toml`), so we run
     // the build once in `beforeAll` and let each `it` block validate a
     // different property of the output. This keeps the slow step (the
     // actual bundle) from being repeated and avoids order-dependent setup.
+    // The build runs a second time so the reproducibility gates can compare
+    // two consecutive builds of the same tree.
     let buildExitCode = -1;
     let buildStdout = '';
     let buildStderr = '';
+    let changesBefore: string | undefined;
+    let changesAfter: string | undefined;
+    let firstBuildHashes: Record<string, string> = {};
+    let secondBuildHashes: Record<string, string> = {};
 
     beforeAll(async () => {
-        const proc = Bun.spawn({
-            cmd:    ['bun', 'run', 'tools/build.ts'],
-            cwd:    REPO_ROOT,
-            stdout: 'pipe',
-            stderr: 'pipe',
-        });
-        buildExitCode = await proc.exited;
-        buildStdout = await new Response(proc.stdout).text();
-        buildStderr = await new Response(proc.stderr).text();
-    }, 60_000);
+        changesBefore = await trackedChangesSnapshot();
+        const first = await runCommand(['bun', 'run', 'tools/build.ts']);
+        buildExitCode = first.exitCode;
+        buildStdout = first.stdout;
+        buildStderr = first.stderr;
+        firstBuildHashes = await hashResources();
+        await runCommand(['bun', 'run', 'tools/build.ts']);
+        secondBuildHashes = await hashResources();
+        changesAfter = await trackedChangesSnapshot();
+    }, 120_000);
 
     it('runs `bun run build` to a clean exit code', () => {
         expect(buildExitCode, `build failed:\n--- stdout ---\n${buildStdout}\n--- stderr ---\n${buildStderr}`).toBe(0);
+    });
+
+    /**
+     * Reproducibility gate: "check out a version, build, get the same
+     * product". Two consecutive builds of one tree must be byte-identical
+     * (the manifest `version` derives from git, not from the clock).
+     */
+    it('produces byte-identical output on consecutive builds', () => {
+        expect(Object.keys(firstBuildHashes).length).toBeGreaterThan(0);
+        expect(secondBuildHashes).toEqual(firstBuildHashes);
+    });
+
+    /** Bundles are emitted flat; only `icons/` may be a subdirectory (a `root`/`[dir]` regression would nest `src/...`). */
+    it('emits a flat Resources tree (no nested bundle output)', () => {
+        const nested = Object.keys(firstBuildHashes).filter(rel => rel.includes('/') && !rel.startsWith('icons/'));
+        expect(nested).toEqual([]);
+    });
+
+    /**
+     * Cleanliness gate: building must never rewrite a tracked file, or every
+     * build would be stamped `-dirty` by `git describe --dirty`. (This is the
+     * regression the page-world generated-file move fixed.)
+     */
+    it('does not modify any tracked file', () => {
+        if(changesBefore === undefined) {
+            return;
+        }
+        expect(changesAfter).toBe(changesBefore);
+    });
+
+    /**
+     * The tracked `page-world-fn.ts` is a throwing stub; the build must
+     * redirect the background bundle to the generated module that carries the
+     * page-world IIFE. If the stub survived, `executeScript({func})` would
+     * throw at runtime and CSP-strict sites would silently lose console and
+     * network capture.
+     */
+    it('replaces the page-world stub in background.js with the generated bootstrap', async () => {
+        const source = await Bun.file(path.resolve(RESOURCES_DIR, 'background.js')).text();
+        expect(source).not.toContain(PAGE_WORLD_FN_STUB_SENTINEL);
+        const fnStart = source.indexOf('function installPageWorldShim');
+        expect(fnStart, 'installPageWorldShim must be present in background.js').toBeGreaterThan(-1);
+        // The pasted page-world bundle opens with the shim port-setup marker
+        // constants, so they must follow the function header closely (the
+        // transpiler drops comments inside the wrapper, so match code).
+        const body = source.slice(fnStart, fnStart + 2048);
+        expect(body).toContain('__claude-safari-connector-port__');
     });
 
     it('produces all required artefacts under app/Extension/Resources', async () => {
