@@ -443,6 +443,24 @@ attributed; no work needed there).
    Reuse `UIWindowClaim`-style `flock` so concurrent shims coalesce onto one
    demand-launched worker.
 
+   **Startup order (`runWorkerMode`):** the worker serves first and reaps
+   second. It binds `worker.accept.sock`, resumes the XPC wakeup listener, and
+   only then hands the bulk socket/lock sweep (`reaperSweep`) to a utility-QoS
+   queue (`WorkerStartup.serveThenSweep`), so a cold launch accepts sessions
+   immediately however many orphans have accumulated (66k stale files once took
+   ~21 s, long enough to time out the first shim). Nothing has to precede the
+   bind: `MCPSocketListenerBringup.bind` replaces a stale `worker.accept.sock`
+   itself under the rendezvous flock, and a live prior worker makes the bind
+   fail instead. Only the two-unlink legacy `mailbox.sock` removal stays
+   synchronous. The concurrent sweep is safe beside live sessions: it never
+   probes `worker.accept.sock` (`workerStartupSweepFilter`), skips sockets born
+   since process start (so a probe is never accepted as a session's relay),
+   leaves sidecars younger than five minutes alone, and still takes the flock
+   plus inode-identity check before any unlink. Idle-exit cancels it
+   (`SweepControl`, after the in-flight entry); the next launch continues. It
+   logs one summary line (listed, scanned, sockets/locks removed, skipped by
+   reason, duration).
+
 8. **Empirical private-symbol verification in CI.** After removing
    `DisclaimRelaunch.swift` and the `CSC_DISCLAIMED` sentinel, run
    `nm -u`, `strings`, and `otool -L` on the final Release MAS binary

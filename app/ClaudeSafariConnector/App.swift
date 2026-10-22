@@ -474,26 +474,27 @@ struct ClaudeSafariConnectorApp {
             try? FileManager.default.removeItem(at: legacyURL.appendingPathExtension("lock"))
         }
 
-        // ── Startup reapers — BOTH families (§7) ─────────────────────────────
-        // Appex `<uuid>.sock` stragglers (from dead MCP servers / prior worker
-        // sessions) AND worker-owned `<uuid>.mcp.sock` + `worker.accept.sock`
-        // stragglers (from a SIGKILL'd prior worker). The two predicates never
-        // overlap, so neither sweep can cross-unlink the other's live sockets.
-        // Under demand-launch these sweeps run on EVERY launchd re-launch (a new
-        // process per wakeup), which is desirable: a worker that idle-exits
-        // cleanly self-unlinks its rendezvous, but a SIGKILL'd prior worker
-        // leaves stragglers that this fresh process reaps before re-binding. The
-        // predicates are UNCHANGED from the pre-demand-launch design — a live worker holds
-        // its rendezvous flock for its (now idle-bounded) process lifetime, so the
-        // connect-probe leaves a live accept socket alone; only a truly dead
-        // peer's socket is reclaimed. No wake-probe hazard exists because the
-        // worker self-owns `worker.accept.sock` (not launchd-owned).
-        // One enumeration even when months of orphan sidecars have accumulated.
-        // Launch-only: sessions normally idle-exit after five seconds; scanning a
-        // large directory on every teardown would put cleanup on a hot path.
-        reaperSweep(mailboxesDir: mailboxesDir, logger: logger) { url in
-            appexSockPredicate(url) || workerSockPredicate(url)
-        }
+        // ── Startup reapers — BOTH families (§7), run AFTER serving ──────────
+        // The bulk sweep (appex `<uuid>.sock` + worker `<uuid>.mcp.sock`
+        // stragglers and their orphan sidecars) is O(directory size): ~21 s with
+        // 66k stale files. It is NOT a precondition for serving, so it is
+        // scheduled at the bottom of this function, on a utility-QoS queue,
+        // once the accept listener is bound and the XPC listener is resumed
+        // (`WorkerStartup.serveThenSweep`). Nothing here has to precede the
+        // bind: `MCPSocketListenerBringup.bind` itself replaces a stale
+        // `worker.accept.sock` under the rendezvous flock (a live prior worker
+        // makes the bind fail instead). The only sync cleanup is the two-unlink
+        // legacy `mailbox.sock` removal above.
+        //
+        // Concurrency: the sweep skips sockets born since process start (the
+        // cut-off below), so it never connect-probes a live session's socket;
+        // fresh sidecars are under the 5-minute age floor; flock + inode
+        // identity guard everything else. Idle-exit stops it via `sweepControl`.
+        // Runs on EVERY launchd re-launch (a new process per wakeup): a
+        // SIGKILL'd prior worker's stragglers are reaped by the next launch;
+        // anything an idle-exit cut short is continued by the one after.
+        let sweepControl = SweepControl()
+        let sweepCutoff = Date()
 
         // ── Shared native bridges (stateless w.r.t. routing) ─────────────────
         let inputBridge: InputEventBridge = CGEventBridge()
@@ -549,6 +550,7 @@ struct ClaudeSafariConnectorApp {
             windowBridge: windowBridge,
             mailboxesDir: mailboxesDir,
             logger: logger,
+            onIdleExit: WorkerStartup.idleExit(cancelling: sweepControl),
             mayIdleExit: mayIdleExitForWorker
         )
 
@@ -569,8 +571,42 @@ struct ClaudeSafariConnectorApp {
             // linger indefinitely after the window closes.
             manager?.rearmIdleExitIfNeeded()
         }
+        // ── Demand-launch wakeup seam (MachServices) ─────────────────────────
+        // Vend the Mach service launchd registered for us (File 1's MachServices
+        // dict) so launchd's demand-launch check-in has a delegate to hand the
+        // first XPC connection to. MUST be resumed AFTER the accept listener is
+        // bound so any wakeup that arrives finds the rendezvous already bound —
+        // the XPC ack tells the shim "rendezvous is up; connect to it." XPC
+        // carries ONLY the wakeup signal; no JSON-RPC rides it (see
+        // WorkerXPCListener). Retain for the worker's process lifetime: dropping
+        // it tears down the Mach service and breaks the next re-launch wakeup.
+        let xpcListener = WorkerXPCListener(
+            rendezvousIsBound: { [weak manager] in manager?.isAcceptListenerBound ?? false },
+            logger: logger
+        )
+
+        // Bind → resume XPC → schedule the bulk sweep, in that order. A cold
+        // launch accepts sessions immediately however large the directory is.
         do {
-            try manager.startAcceptLoop(acceptURL: acceptURL)
+            try WorkerStartup.serveThenSweep(
+                manager: manager,
+                acceptURL: acceptURL,
+                resumeWakeupListener: {
+                    logger.info("[worker] accept loop running at \(acceptURL.path, privacy: .public)")
+                    xpcListener.resume()
+                    ClaudeSafariConnectorApp.retainedWorkerXPCListener = xpcListener
+                },
+                scheduleSweep: WorkerStartup.utilitySweepScheduler(),
+                sweep: {
+                    reaperSweep(
+                        mailboxesDir: mailboxesDir,
+                        logger: logger,
+                        skipEntriesCreatedAtOrAfter: sweepCutoff,
+                        filter: workerStartupSweepFilter,
+                        runEntry: sweepControl.runEntry
+                    )
+                }
+            )
         } catch {
             logger.error("[worker] Failed to bind accept listener: \(String(describing: error), privacy: .public)")
             FileHandle.standardError.write(
@@ -578,24 +614,6 @@ struct ClaudeSafariConnectorApp {
             )
             exit(4)
         }
-
-        logger.info("[worker] accept loop running at \(acceptURL.path, privacy: .public)")
-
-        // ── Demand-launch wakeup seam (MachServices) ─────────────────────────
-        // Vend the Mach service launchd registered for us (File 1's MachServices
-        // dict) so launchd's demand-launch check-in has a delegate to hand the
-        // first XPC connection to. MUST be resumed AFTER startAcceptLoop above so
-        // any wakeup that arrives finds the rendezvous already bound — the XPC
-        // ack tells the shim "rendezvous is up; connect to it." XPC carries ONLY
-        // the wakeup signal; no JSON-RPC rides it (see WorkerXPCListener). Retain
-        // for the worker's process lifetime: dropping it tears down the Mach
-        // service and breaks the next re-launch wakeup.
-        let xpcListener = WorkerXPCListener(
-            rendezvousIsBound: { [weak manager] in manager?.isAcceptListenerBound ?? false },
-            logger: logger
-        )
-        xpcListener.resume()
-        ClaudeSafariConnectorApp.retainedWorkerXPCListener = xpcListener
 
         // Run the AppKit event loop on the main thread so tccd has a UI session
         // for Apple-Events / Post-Event consent dialogs, and so the show-UI
@@ -690,36 +708,89 @@ struct ClaudeSafariConnectorApp {
     /// locks are stable rendezvous names and must NEVER be unlinked here.
     static let reaperLockMinimumAge: TimeInterval = 5 * 60
 
-    /// - Parameter filter: which directory entries this sweep owns. Defaults to
-    ///   `appexSockPredicate` so the existing MCP-server call site is unchanged.
+    /// Outcome of trying to remove one orphan `.lock` sidecar.
+    private enum LockReapOutcome { case removed, recent, held, reserved, other, absent }
+
+    /// The worker's startup-sweep filter: appex `<uuid>.sock` and worker
+    /// `<uuid>.mcp.sock` stragglers, but NEVER `worker.accept.sock`. By the time
+    /// the sweep runs the worker owns and serves that socket (and its bind already
+    /// replaced any stale one under the rendezvous flock), so probing it would
+    /// only connect the worker to itself.
+    static func workerStartupSweepFilter(_ url: URL) -> Bool {
+        url.lastPathComponent != MailboxLocation.acceptSocketFileName
+            && (appexSockPredicate(url) || workerSockPredicate(url))
+    }
+
+    /// - Parameters:
+    ///   - skipEntriesCreatedAtOrAfter: when set, sockets created at/after this
+    ///     instant are skipped (counted `skippedRecent`). A sweep that runs
+    ///     CONCURRENTLY with live sessions (the worker's) passes its process-start
+    ///     time so it never connect-probes a session socket created since launch:
+    ///     a probe could be accepted as the session's relay connection.
+    ///   - filter: which directory entries this sweep owns. Defaults to
+    ///     `appexSockPredicate` so the existing MCP-server call site is unchanged.
+    ///   - runEntry: runs one candidate's work; returning false stops the sweep
+    ///     (idle-exit cancellation, see `SweepControl`). Defaults to always run.
+    ///   - monotonicNow: clock for the summary's duration; injectable for tests.
+    /// - Returns: what the sweep did; the same summary is logged.
+    @discardableResult
     static func reaperSweep(
         mailboxesDir: URL,
         logger: Logger,
-        filter: (URL) -> Bool = ClaudeSafariConnectorApp.appexSockPredicate
+        skipEntriesCreatedAtOrAfter: Date? = nil,
+        filter: (URL) -> Bool = ClaudeSafariConnectorApp.appexSockPredicate,
+        runEntry: (() -> Void) -> Bool = { $0(); return true },
+        monotonicNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) -> ReaperSummary {
+        let startedAt = monotonicNow()
+        var summary = ReaperSummary()
+        sweepDirectory(
+            mailboxesDir: mailboxesDir, logger: logger, summary: &summary,
+            skipEntriesCreatedAtOrAfter: skipEntriesCreatedAtOrAfter,
+            filter: filter, runEntry: runEntry
+        )
+        summary.duration = monotonicNow() - startedAt
+        logger.info("\(summary.logLine, privacy: .public)")
+        return summary
+    }
+
+    private static func sweepDirectory(
+        mailboxesDir: URL,
+        logger: Logger,
+        summary: inout ReaperSummary,
+        skipEntriesCreatedAtOrAfter: Date?,
+        filter: (URL) -> Bool,
+        runEntry: (() -> Void) -> Bool
     ) {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
             at: mailboxesDir,
             includingPropertiesForKeys: nil
-        ) else { return }
+        ) else {
+            logger.warning("Reaper: cannot list \(mailboxesDir.path, privacy: .public); nothing swept")
+            return
+        }
+        summary.listed = contents.count
 
         let cutoff = Date().timeIntervalSince1970 - reaperLockMinimumAge
+        let createdCutoff = skipEntriesCreatedAtOrAfter.map { Int($0.timeIntervalSince1970) }
         let flockFn: @convention(c) (Int32, Int32) -> Int32 = unsafeBitCast(
             dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!,
             to: (@convention(c) (Int32, Int32) -> Int32).self
         )
-        func reapOldLock(socketURL: URL, heldFD: Int32? = nil) {
-            guard socketURL.lastPathComponent != MailboxLocation.acceptSocketFileName else { return }
+        func reapOldLock(socketURL: URL, heldFD: Int32? = nil) -> LockReapOutcome {
+            guard socketURL.lastPathComponent != MailboxLocation.acceptSocketFileName else { return .reserved }
             let lockPath = socketURL.path + ".lock"
             var before = stat()
-            guard lstat(lockPath, &before) == 0,
-                  before.st_mode & S_IFMT == S_IFREG,
-                  Double(before.st_mtimespec.tv_sec) < cutoff else { return }
+            guard lstat(lockPath, &before) == 0, before.st_mode & S_IFMT == S_IFREG else { return .absent }
+            guard Double(before.st_mtimespec.tv_sec) < cutoff else { return .recent }
             // Never create a missing sidecar solely to clean it up.
             let fd = heldFD ?? Darwin.open(lockPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { return }
+            guard fd >= 0 else { return .other }
             defer { if heldFD == nil { Darwin.close(fd) } }
-            guard heldFD != nil || flockFn(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+            if heldFD == nil, flockFn(fd, LOCK_EX | LOCK_NB) != 0 {
+                return errno == EWOULDBLOCK ? .held : .other
+            }
             var opened = stat()
             var current = stat()
             var companion = stat()
@@ -727,8 +798,18 @@ struct ClaudeSafariConnectorApp {
                   opened.st_dev == current.st_dev, opened.st_ino == current.st_ino,
                   current.st_mode & S_IFMT == S_IFREG,
                   Double(current.st_mtimespec.tv_sec) < cutoff,
-                  lstat(socketURL.path, &companion) != 0, errno == ENOENT else { return }
-            _ = Darwin.unlink(lockPath) // still holding LOCK_EX
+                  lstat(socketURL.path, &companion) != 0, errno == ENOENT else { return .other }
+            return Darwin.unlink(lockPath) == 0 ? .removed : .other // still holding LOCK_EX
+        }
+        func tally(_ outcome: LockReapOutcome) {
+            switch outcome {
+            case .removed: summary.locksRemoved += 1
+            case .recent: summary.skippedRecent += 1
+            case .held: summary.skippedHeld += 1
+            case .reserved: summary.skippedReserved += 1
+            case .other: summary.skippedOther += 1
+            case .absent: break
+            }
         }
 
         // The old socket-only filter missed every orphan .sock.lock after stop()
@@ -738,21 +819,26 @@ struct ClaudeSafariConnectorApp {
             let companion = url.pathExtension == "lock" ? url.deletingPathExtension() : url
             return filter(companion) ? companion : nil
         })
-        for sockURL in sockFiles {
+
+        func sweepEntry(_ sockURL: URL) {
             var socketStat = stat()
             if lstat(sockURL.path, &socketStat) != 0 {
-                if errno == ENOENT { reapOldLock(socketURL: sockURL) }
-                continue
+                if errno == ENOENT { tally(reapOldLock(socketURL: sockURL)) }
+                return
             }
-            guard socketStat.st_mode & S_IFMT == S_IFSOCK else { continue }
+            guard socketStat.st_mode & S_IFMT == S_IFSOCK else { return }
+            if let createdCutoff, socketStat.st_birthtimespec.tv_sec >= createdCutoff {
+                summary.skippedRecent += 1
+                return
+            }
             let path = sockURL.path
             let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-            guard s >= 0 else { continue }
+            guard s >= 0 else { summary.skippedOther += 1; return }
 
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
             guard path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else {
-                close(s); continue
+                close(s); summary.skippedOther += 1; return
             }
             withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: path.utf8.count + 1) { cptr in
@@ -773,9 +859,11 @@ struct ClaudeSafariConnectorApp {
             }
 
             let shouldUnlink: Bool
+            var peerAlive = false
             if result == 0 {
                 // Immediate connect — peer is alive. Leave it alone.
                 close(s)
+                peerAlive = true
                 shouldUnlink = false
             } else {
                 let e = errno
@@ -793,6 +881,7 @@ struct ClaudeSafariConnectorApp {
                         var soErrorLen = socklen_t(MemoryLayout<Int32>.size)
                         getsockopt(s, SOL_SOCKET, SO_ERROR, &soError, &soErrorLen)
                         close(s)
+                        peerAlive = soError == 0
                         shouldUnlink = soError == ECONNREFUSED
                     } else {
                         // Timeout or poll error — conservative: leave alone.
@@ -828,10 +917,6 @@ struct ClaudeSafariConnectorApp {
                 // (`struct flock` used by fcntl F_SETLK) rather than the BSD
                 // `flock(2)` function. Disambiguate via dlsym, matching the
                 // same pattern used in `mcpFlockSyscall` (MCPSocketChannel.swift).
-                let flockFn: @convention(c) (Int32, Int32) -> Int32 = {
-                    let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!
-                    return unsafeBitCast(sym, to: (@convention(c) (Int32, Int32) -> Int32).self)
-                }()
                 let lockPath = path + ".lock"
 
                 // lstat type-guard: mirror the check in IPCMailbox.unlinkIfPlausibleStale.
@@ -844,7 +929,8 @@ struct ClaudeSafariConnectorApp {
                         logger.warning(
                             "Reaper: symlink at lockfile path \(lockPath, privacy: .public); skipping (attack tell)"
                         )
-                        continue
+                        summary.skippedOther += 1
+                        return
                     }
                     // Any other existing type (regular file, socket oddity) is fine —
                     // the flock probe below will arbitrate ownership correctly.
@@ -861,7 +947,8 @@ struct ClaudeSafariConnectorApp {
                     logger.warning(
                         "Reaper: open(.lock) errno=\(e, privacy: .public) for \(path, privacy: .public); skipping"
                     )
-                    continue
+                    summary.skippedOther += 1
+                    return
                 }
                 let flockResult = flockFn(lockFd, LOCK_EX | LOCK_NB)
                 if flockResult == 0 {
@@ -871,12 +958,17 @@ struct ClaudeSafariConnectorApp {
                     // protect starters in the open→flock window.
                     // Closing the fd releases the lock atomically.
                     logger.info("Reaper: unlinking stale socket at \(path, privacy: .public)")
-                    try? fm.removeItem(atPath: path)
-                    reapOldLock(socketURL: sockURL, heldFD: lockFd)
+                    if (try? fm.removeItem(atPath: path)) != nil {
+                        summary.socketsRemoved += 1
+                    } else {
+                        summary.skippedOther += 1
+                    }
+                    tally(reapOldLock(socketURL: sockURL, heldFD: lockFd))
                     Darwin.close(lockFd)
                 } else if errno == EWOULDBLOCK {
                     // Peer is alive and holds the lock — leave it alone.
                     Darwin.close(lockFd)
+                    summary.skippedHeld += 1
                     logger.info(
                         "Reaper: lock held by live peer at \(path, privacy: .public); skipping"
                     )
@@ -884,10 +976,26 @@ struct ClaudeSafariConnectorApp {
                     // Unexpected flock error — unknown state; do NOT unlink.
                     let e = errno
                     Darwin.close(lockFd)
+                    summary.skippedOther += 1
                     logger.warning(
                         "Reaper: flock errno=\(e, privacy: .public) for \(path, privacy: .public); skipping (unknown state)"
                     )
                 }
+            } else if peerAlive {
+                summary.skippedHeld += 1
+            } else {
+                summary.skippedOther += 1
+            }
+        }
+
+        for sockURL in sockFiles {
+            let ran = runEntry {
+                summary.scanned += 1
+                sweepEntry(sockURL)
+            }
+            if !ran {
+                summary.cancelled = true
+                break
             }
         }
     }
