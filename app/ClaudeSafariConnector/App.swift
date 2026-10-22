@@ -409,6 +409,7 @@ struct ClaudeSafariConnectorApp {
 
         let logger = Logger(subsystem: "com.rungie.claude-in-safari", category: "Worker")
         logger.info("Starting in worker mode (SMAppService launchd agent)")
+        raiseWorkerFileLimit(logger: logger)
 
         // --- Identity diagnostics (logged before any work) -------------------
         logger.info("[worker] getppid()=\(getppid(), privacy: .public) (expect 1 == launchd)")
@@ -487,10 +488,12 @@ struct ClaudeSafariConnectorApp {
         // connect-probe leaves a live accept socket alone; only a truly dead
         // peer's socket is reclaimed. No wake-probe hazard exists because the
         // worker self-owns `worker.accept.sock` (not launchd-owned).
-        reaperSweep(mailboxesDir: mailboxesDir, logger: logger,
-                    filter: ClaudeSafariConnectorApp.appexSockPredicate)
-        reaperSweep(mailboxesDir: mailboxesDir, logger: logger,
-                    filter: ClaudeSafariConnectorApp.workerSockPredicate)
+        // One enumeration even when months of orphan sidecars have accumulated.
+        // Launch-only: sessions normally idle-exit after five seconds; scanning a
+        // large directory on every teardown would put cleanup on a hot path.
+        reaperSweep(mailboxesDir: mailboxesDir, logger: logger) { url in
+            appexSockPredicate(url) || workerSockPredicate(url)
+        }
 
         // ── Shared native bridges (stateless w.r.t. routing) ─────────────────
         let inputBridge: InputEventBridge = CGEventBridge()
@@ -607,7 +610,9 @@ struct ClaudeSafariConnectorApp {
     /// socket whose peer is no longer accepting connections. This is the
     /// authoritative cleanup path for processes killed with SIGKILL.
     ///
-    /// - ECONNREFUSED or ENOENT → peer gone; unlink `.sock` and `.sock.lock`.
+    /// - ECONNREFUSED or ENOENT → peer gone; unlink `.sock` under flock.
+    ///   Remove its sidecar only when old, unlocked, and the socket is absent.
+    /// - Orphan `.sock.lock` → same age/flock checks, without a connect probe.
     /// - Successful connect → peer alive; close immediately, leave alone.
     /// - Other errors → log and leave alone (conservative).
     /// Internal visibility so tests can call this directly via `@testable import`.
@@ -633,6 +638,48 @@ struct ClaudeSafariConnectorApp {
             || url.lastPathComponent == MailboxLocation.acceptSocketFileName
     }
 
+    /// Safety margin, NOT a substitute for fixing descriptor leaks. Only the
+    /// soft limit changes. Darwin can reject values above OPEN_MAX even when
+    /// rlim_max is infinity; kern.maxfilesperproc can impose a lower ceiling.
+    static func raiseWorkerFileLimit(logger: Logger) {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else {
+            logger.warning("[worker] getrlimit(NOFILE) failed: \(errno, privacy: .public)")
+            return
+        }
+        let old = limit.rlim_cur
+        var kernelMax: Int32 = 0
+        var size = MemoryLayout.size(ofValue: kernelMax)
+        let hasKernelMax = sysctlbyname("kern.maxfilesperproc", &kernelMax, &size, nil, 0) == 0
+        var target = min(limit.rlim_max, rlim_t(4096))
+        if hasKernelMax && kernelMax > 0 { target = min(target, rlim_t(kernelMax)) }
+        if target > old {
+            limit.rlim_cur = target
+            if setrlimit(RLIMIT_NOFILE, &limit) != 0 {
+                let firstError = errno
+                // OPEN_MAX is a conservative fallback, never lower an existing limit.
+                target = min(target, rlim_t(OPEN_MAX))
+                if target > old {
+                    limit.rlim_cur = target
+                    if setrlimit(RLIMIT_NOFILE, &limit) != 0 {
+                        logger.warning("[worker] setrlimit(NOFILE) fallback failed: \(errno, privacy: .public)")
+                    }
+                }
+                logger.warning("[worker] setrlimit(NOFILE) initial attempt failed: \(firstError, privacy: .public)")
+            }
+        }
+        if getrlimit(RLIMIT_NOFILE, &limit) == 0 {
+            logger.info("[worker] RLIMIT_NOFILE soft \(old, privacy: .public) → \(limit.rlim_cur, privacy: .public), hard \(limit.rlim_max, privacy: .public)")
+        }
+    }
+
+    /// Sidecars are UUID-scoped and not reused by normal session startup. Leave
+    /// recent files alone to protect a concurrent starter between open and flock;
+    /// flock alone cannot detect that window. Hold the lock through unlink and
+    /// verify inode identity so a replaced path is never removed. Reserved worker
+    /// locks are stable rendezvous names and must NEVER be unlinked here.
+    static let reaperLockMinimumAge: TimeInterval = 5 * 60
+
     /// - Parameter filter: which directory entries this sweep owns. Defaults to
     ///   `appexSockPredicate` so the existing MCP-server call site is unchanged.
     static func reaperSweep(
@@ -646,8 +693,48 @@ struct ClaudeSafariConnectorApp {
             includingPropertiesForKeys: nil
         ) else { return }
 
-        let sockFiles = contents.filter(filter)
+        let cutoff = Date().timeIntervalSince1970 - reaperLockMinimumAge
+        let flockFn: @convention(c) (Int32, Int32) -> Int32 = unsafeBitCast(
+            dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!,
+            to: (@convention(c) (Int32, Int32) -> Int32).self
+        )
+        func reapOldLock(socketURL: URL, heldFD: Int32? = nil) {
+            guard socketURL.lastPathComponent != MailboxLocation.acceptSocketFileName else { return }
+            let lockPath = socketURL.path + ".lock"
+            var before = stat()
+            guard lstat(lockPath, &before) == 0,
+                  before.st_mode & S_IFMT == S_IFREG,
+                  Double(before.st_mtimespec.tv_sec) < cutoff else { return }
+            // Never create a missing sidecar solely to clean it up.
+            let fd = heldFD ?? Darwin.open(lockPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return }
+            defer { if heldFD == nil { Darwin.close(fd) } }
+            guard heldFD != nil || flockFn(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+            var opened = stat()
+            var current = stat()
+            var companion = stat()
+            guard fstat(fd, &opened) == 0, lstat(lockPath, &current) == 0,
+                  opened.st_dev == current.st_dev, opened.st_ino == current.st_ino,
+                  current.st_mode & S_IFMT == S_IFREG,
+                  Double(current.st_mtimespec.tv_sec) < cutoff,
+                  lstat(socketURL.path, &companion) != 0, errno == ENOENT else { return }
+            _ = Darwin.unlink(lockPath) // still holding LOCK_EX
+        }
+
+        // The old socket-only filter missed every orphan .sock.lock after stop()
+        // removed its companion. Normalize sidecars to their companion path and
+        // deduplicate so a socket + sidecar is probed only once.
+        let sockFiles = Set(contents.compactMap { url -> URL? in
+            let companion = url.pathExtension == "lock" ? url.deletingPathExtension() : url
+            return filter(companion) ? companion : nil
+        })
         for sockURL in sockFiles {
+            var socketStat = stat()
+            if lstat(sockURL.path, &socketStat) != 0 {
+                if errno == ENOENT { reapOldLock(socketURL: sockURL) }
+                continue
+            }
+            guard socketStat.st_mode & S_IFMT == S_IFSOCK else { continue }
             let path = sockURL.path
             let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard s >= 0 else { continue }
@@ -769,12 +856,13 @@ struct ClaudeSafariConnectorApp {
                 let flockResult = flockFn(lockFd, LOCK_EX | LOCK_NB)
                 if flockResult == 0 {
                     // We acquired the lock — the previous owner is gone.
-                    // Keep the lock held until AFTER both unlinks so a racing
-                    // peer cannot bind between our unlock and our unlink.
+                    // Keep the lock held through socket removal and optional
+                    // old-sidecar removal. Recent sidecars remain on disk to
+                    // protect starters in the open→flock window.
                     // Closing the fd releases the lock atomically.
                     logger.info("Reaper: unlinking stale socket at \(path, privacy: .public)")
                     try? fm.removeItem(atPath: path)
-                    try? fm.removeItem(atPath: lockPath)
+                    reapOldLock(socketURL: sockURL, heldFD: lockFd)
                     Darwin.close(lockFd)
                 } else if errno == EWOULDBLOCK {
                     // Peer is alive and holds the lock — leave it alone.

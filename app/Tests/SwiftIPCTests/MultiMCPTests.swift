@@ -114,6 +114,10 @@ final class MultiMCPTests: XCTestCase {
         // Create the lock file too (reaper should also unlink it).
         FileManager.default.createFile(atPath: lockPath, contents: nil)
 
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: lockPath
+        )
+
         // Verify both files exist before the reaper.
         XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath), "socket file should exist before reaper")
         XCTAssertTrue(FileManager.default.fileExists(atPath: lockPath), "lock file should exist before reaper")
@@ -216,6 +220,54 @@ final class MultiMCPTests: XCTestCase {
                       "Reaper must NOT unlink socket when lock is held by a live peer")
         XCTAssertTrue(FileManager.default.fileExists(atPath: lockPath),
                       "Reaper must NOT unlink lock when lock is held by a live peer")
+    }
+
+    func testReaperRemovesOldOrphansButPreservesRecentHeldAndReservedLocks() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("csc-orphans-\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let oldNames = ["OLD.sock.lock", "OLD.mcp.sock.lock", "HELD.sock.lock",
+                        "worker.accept.sock.lock", "worker.heal.lock"]
+        for name in oldNames {
+            let path = dir.appendingPathComponent(name).path
+            XCTAssertTrue(fm.createFile(atPath: path, contents: nil))
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: path)
+        }
+        let recent = dir.appendingPathComponent("RECENT.sock.lock").path
+        XCTAssertTrue(fm.createFile(atPath: recent, contents: nil))
+        let held = Darwin.open(dir.appendingPathComponent("HELD.sock.lock").path, O_RDWR)
+        XCTAssertGreaterThanOrEqual(held, 0)
+        defer { Darwin.close(held) }
+        let flockFn = unsafeBitCast(dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!,
+                                   to: (@convention(c) (Int32, Int32) -> Int32).self)
+        XCTAssertEqual(flockFn(held, LOCK_EX | LOCK_NB), 0)
+        let logger = Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "ReaperTest")
+        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir, logger: logger) { url in
+            ClaudeSafariConnectorApp.appexSockPredicate(url) || ClaudeSafariConnectorApp.workerSockPredicate(url)
+        }
+        for name in ["OLD.sock.lock", "OLD.mcp.sock.lock"] {
+            XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent(name).path), name)
+        }
+        for name in ["HELD.sock.lock", "RECENT.sock.lock", "worker.accept.sock.lock", "worker.heal.lock"] {
+            XCTAssertTrue(fm.fileExists(atPath: dir.appendingPathComponent(name).path), name)
+        }
+    }
+
+    func testReaperPreservesSymlinkLockAndTarget() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("csc-link-\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let target = dir.appendingPathComponent("target")
+        XCTAssertTrue(fm.createFile(atPath: target.path, contents: nil))
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: target.path)
+        let link = dir.appendingPathComponent("OLD.sock.lock")
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir,
+            logger: Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "ReaperTest"))
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: link.path), target.path)
+        XCTAssertTrue(fm.fileExists(atPath: target.path))
     }
 
     // MARK: - Per-instance flock
