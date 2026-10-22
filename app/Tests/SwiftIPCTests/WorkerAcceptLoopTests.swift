@@ -67,7 +67,7 @@ final class WorkerAcceptLoopTests: XCTestCase {
         defer {
             manager.stopAcceptLoop()
             releaseFinalAccept.signal()
-            XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+            manager.waitForTestAcceptLoopExit()
         }
         let url = directory.appendingPathComponent(MailboxLocation.acceptSocketFileName)
         try manager.startAcceptLoop(acceptURL: url)
@@ -111,7 +111,7 @@ final class WorkerAcceptLoopTests: XCTestCase {
         manager.stopAcceptLoop()
         XCTAssertFalse(manager.isAcceptListenerBound)
         release.signal()
-        XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+        manager.waitForTestAcceptLoopExit()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
 
@@ -132,7 +132,7 @@ final class WorkerAcceptLoopTests: XCTestCase {
         wait(for: [entered], timeout: 2)
         manager.stopAcceptLoop()
         releasePoll.signal()
-        XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+        manager.waitForTestAcceptLoopExit()
         XCTAssertFalse(manager.isAcceptListenerBound)
     }
 
@@ -148,7 +148,7 @@ final class WorkerAcceptLoopTests: XCTestCase {
             let url = directory.appendingPathComponent(MailboxLocation.acceptSocketFileName)
             try manager.startAcceptLoop(acceptURL: url)
             wait(for: [recovery], timeout: 2)
-            XCTAssertTrue(manager.testHookWaitForAcceptLoopExit(timeout: 2))
+            manager.waitForTestAcceptLoopExit()
             XCTAssertFalse(manager.isAcceptListenerBound)
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
             // The exact XPC wake contract must now report false, not a stale bind.
@@ -159,5 +159,14 @@ final class WorkerAcceptLoopTests: XCTestCase {
             )
             wake.wake { XCTAssertFalse($0) }
         }
+    }
+}
+
+extension WorkerSessionManager {
+    func waitForTestAcceptLoopExit(file: StaticString = #filePath, line: UInt = #line) {
+        let exited = XCTestExpectation(description: "accept loop exited")
+        testHookNotifyAcceptLoopExit { exited.fulfill() }
+        // The group notification drives success; the timeout is a hang guard.
+        XCTAssertEqual(XCTWaiter.wait(for: [exited], timeout: 2), .completed, file: file, line: line)
     }
 }

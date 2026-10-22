@@ -244,8 +244,10 @@ final class WorkerSessionManager: @unchecked Sendable {
     }
 
     #if DEBUG
-    func testHookWaitForAcceptLoopExit(timeout: TimeInterval) -> Bool {
-        acceptLoopFinished.wait(timeout: .now() + timeout) == .success
+    /// Notify tests without blocking a high-QoS XCTest thread on the default-
+    /// QoS production accept thread. Production thread scheduling is unchanged.
+    func testHookNotifyAcceptLoopExit(_ done: @escaping () -> Void) {
+        acceptLoopFinished.notify(queue: .global(qos: .userInteractive), execute: done)
     }
     #endif
 

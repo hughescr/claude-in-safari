@@ -137,7 +137,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         defer {
             mgr.stopAcceptLoop()
             releaseAccept.signal()
-            XCTAssertTrue(mgr.testHookWaitForAcceptLoopExit(timeout: 2))
+            mgr.waitForTestAcceptLoopExit()
         }
         XCTAssertTrue(mgr.isAcceptListenerBound, "bound after startAcceptLoop")
         XCTAssertTrue(FileManager.default.fileExists(atPath: acceptURL.path),
@@ -162,7 +162,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         defer {
             mgr.stopAcceptLoop()
             releaseAccept.signal()
-            XCTAssertTrue(mgr.testHookWaitForAcceptLoopExit(timeout: 2))
+            mgr.waitForTestAcceptLoopExit()
         }
 
         XCTAssertEqual(clock.scheduledDelays, [], "startup must not arm the idle timer")

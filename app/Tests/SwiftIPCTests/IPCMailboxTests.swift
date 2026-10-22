@@ -989,24 +989,10 @@ final class IPCMailboxTests: XCTestCase {
             // Expected: ENOENT (path unlinked) or ECONNREFUSED (no listener)
         }
 
-        // Assertion 3: server-side fd teardown — the key regression check.
-        //
-        // Send an envelope from peer2. With the pre-fix code, peer2's fd was
-        // promoted into the active slot during stop(), so the read-source
-        // remains armed and the envelope lands in `onEnvelope` — deliveryCounter
-        // increments and the assertion below fails.
-        //
-        // With the fix, peer2's server-side fd is closed before stop() returns.
-        // peer2's write hits EPIPE / ECONNRESET (no panic — the write may silently
-        // fail from peer2's perspective); no read-source processes it; the counter
-        // stays at 0.
-        //
-        // The delivery counter was wired before stop() (above). Any in-flight
-        // envelope from peer1 that raced with stop() would already have been
-        // delivered or dropped; we are only interested in post-stop deliveries.
+        // Assertion 3: after the queued cancel handlers close the server fds,
+        // peer2's write MUST fail. A leaked promoted fd would let it succeed.
+        // This proves teardown without waiting to see whether a delivery occurs.
         let id = UUID().uuidString
-        // Intentionally ignore the send error (peer2's write may fail with EPIPE
-        // because the server side is already closed — that's the expected outcome).
         mailbox.testHookIPCQueue.sync {} // cancel handlers have closed the fds
         XCTAssertThrowsError(try peer2.send(.toolRequest(ToolRequest(
             id: id, mcpUuid: "A1B2C3D4E5F6", tool: "probe", params: .null
