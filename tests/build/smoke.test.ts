@@ -184,9 +184,10 @@ describe('build pipeline smoke', () => {
     // actual bundle) from being repeated and avoids order-dependent setup.
     // The build runs a second time so the reproducibility gates can compare
     // two consecutive builds of the same tree.
-    let buildExitCode = -1;
-    let buildStdout = '';
-    let buildStderr = '';
+    const failedBuild: CommandResult = { exitCode: -1, stdout: '', stderr: 'build did not run' };
+    let firstBuild = failedBuild;
+    let secondBuild = failedBuild;
+    let otherCwdBuild = failedBuild;
     let changesBefore: string | undefined;
     let changesAfter: string | undefined;
     let firstBuildHashes: Record<string, string> = {};
@@ -195,22 +196,24 @@ describe('build pipeline smoke', () => {
 
     beforeAll(async () => {
         changesBefore = await trackedChangesSnapshot();
-        const first = await runCommand(['bun', 'run', 'tools/build.ts']);
-        buildExitCode = first.exitCode;
-        buildStdout = first.stdout;
-        buildStderr = first.stderr;
+        firstBuild = await runCommand(['bun', 'run', 'tools/build.ts']);
         firstBuildHashes = await hashResources();
-        await runCommand(['bun', 'run', 'tools/build.ts']);
+        secondBuild = await runCommand(['bun', 'run', 'tools/build.ts']);
         secondBuildHashes = await hashResources();
         // Launched from a different directory (as `cd app && bun ../tools/build.ts`
         // or an Xcode script might): Bun's bundle path comments are cwd-relative.
-        await runCommand(['bun', path.resolve(REPO_ROOT, 'tools/build.ts')], path.resolve(REPO_ROOT, 'app'));
+        otherCwdBuild = await runCommand(['bun', path.resolve(REPO_ROOT, 'tools/build.ts')], path.resolve(REPO_ROOT, 'app'));
         otherCwdBuildHashes = await hashResources();
         changesAfter = await trackedChangesSnapshot();
     }, 120_000);
 
+    /** A failed build leaves partial or stale output, so comparing hashes proves nothing. */
+    function buildFailure(label: string, build: CommandResult): string {
+        return `${label} build failed:\n--- stdout ---\n${build.stdout}\n--- stderr ---\n${build.stderr}`;
+    }
+
     it('runs `bun run build` to a clean exit code', () => {
-        expect(buildExitCode, `build failed:\n--- stdout ---\n${buildStdout}\n--- stderr ---\n${buildStderr}`).toBe(0);
+        expect(firstBuild.exitCode, buildFailure('first', firstBuild)).toBe(0);
     });
 
     /**
@@ -219,11 +222,15 @@ describe('build pipeline smoke', () => {
      * (the manifest `version` derives from git, not from the clock).
      */
     it('produces byte-identical output on consecutive builds', () => {
+        expect(firstBuild.exitCode, buildFailure('first', firstBuild)).toBe(0);
+        expect(secondBuild.exitCode, buildFailure('second', secondBuild)).toBe(0);
         expect(Object.keys(firstBuildHashes).length).toBeGreaterThan(0);
         expect(secondBuildHashes).toEqual(firstBuildHashes);
     });
 
     it('produces byte-identical output regardless of the launch directory', () => {
+        expect(firstBuild.exitCode, buildFailure('first', firstBuild)).toBe(0);
+        expect(otherCwdBuild.exitCode, buildFailure('other-directory', otherCwdBuild)).toBe(0);
         expect(otherCwdBuildHashes).toEqual(firstBuildHashes);
     });
 
