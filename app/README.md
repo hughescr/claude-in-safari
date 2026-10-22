@@ -218,15 +218,45 @@ signature, notarizes via `xcrun notarytool` (keychain profile
 `/Applications`. After it completes, Safari loads the embedded
 extension **without** the "Allow Unsigned Extensions" toggle.
 
-The script also automatically cleans stale LaunchServices registrations
-of `com.rungie.claude-in-safari` from all known dev build paths before
-building, so TCC consent is always attributed to the canonical
-`/Applications` copy. Optional flags:
+The script prints `git describe --tags --dirty` before building and in its
+summary. A dirty source tree is rejected unless `--allow-dirty` is explicit;
+that escape is for development, not reproducible releases. After `bun run
+build` and `xcodegen generate`, source changes cause an error listing the
+files, including when `--allow-dirty` was used. Commit/fix generator output
+before rebuilding.
+
+After notarization, immediately before replacement, it lists browser hosts
+(Safari and conservatively any Safari Technology Preview), connector UI,
+worker, appex, and stdio shims with PIDs and parent clients, then asks once
+to close them. Browsers are quit gracefully, the worker job is booted out,
+and connector processes receive TERM then KILL if needed. Retries handle
+respawns; an appex-only respawn loop does not strand the install. A browser
+that refuses to quit stops installation rather than losing unsaved work.
+Without a TTY, live processes require `--yes`. Cancelling shutdown retains
+the notarized export.
+
+Stale LaunchServices registrations are cleaned before building and again
+**after copying**. Archive/export app and appex products under the build
+directory are explicitly unregistered; temporary bundles are then removed
+to prevent re-registration. The installed app and appex are force-registered,
+and `lsregister -dump` plus `pluginkit` verify only `/Applications` remains.
+The notarized zip is retained under `$TMPDIR`. Optional flags:
 
 ```bash
-app/scripts/build-and-install.sh --skip-clean   # skip LS cleanup (CI)
+app/scripts/build-and-install.sh --dry-run-processes # read-only process inventory; no build
+app/scripts/build-and-install.sh --yes          # approve process shutdown without prompting
+app/scripts/build-and-install.sh --allow-dirty  # development-only dirty source escape
+app/scripts/build-and-install.sh --skip-clean   # skip pre-build LS cleanup only (CI)
 app/scripts/build-and-install.sh --reset-tcc    # also reset TCC consent
 ```
+
+After installation, reopen Safari and check Settings → Extensions →
+**MCP Connector** is enabled. Reconnect MCP clients (Claude Desktop,
+ChatGPT, Claude Code `/mcp`) because stopping shims disconnects sessions.
+Approve any Automation, Accessibility, and background-helper prompts.
+For deterministic shutdown tests, `INSTALL_PROCESS_POLL_SECONDS` (default
+1), `INSTALL_PROCESS_WAIT_POLLS` (10), and `INSTALL_PROCESS_MAX_ATTEMPTS`
+(5) control bounded waits; set the interval to 0 with fake processes only.
 
 Before the slow notary round-trip the script runs
 `app/scripts/verify-no-private-symbols.sh` against the freshly-exported

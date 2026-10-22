@@ -19,19 +19,22 @@
 #
 # Idempotent and safe to run repeatedly.
 #
-# IMPORTANT — Spotlight / TMPDIR gotcha:
-#   Spotlight excludes /private/var/folders/ (the real path of $TMPDIR) from
-#   indexing. For bundles under TMPDIR, `lsregister -u <path>` fails with
-#   -10814 because LS cannot resolve the path via the index. The correct
-#   pattern for TMPDIR entries is:
-#     1. rm -rf <path>           ← delete the file so LS has no anchor
-#     2. lsregister -gc          ← garbage-collect pathless entries
-#   For non-TMPDIR paths (DerivedData, app/build/), lsregister -u <path>
-#   works directly.
+# Attempts lsregister -u for every stray bundle. TMPDIR products are then
+# removed and garbage-collected too: some macOS releases return -10814 for
+# unindexed temporary paths. Only the /Applications install is retained.
+# --verify-only prints LS + pluginkit registrations without changing them.
 
 set -euo pipefail
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+VERIFY_ONLY=0
+case "${1:-}" in
+    --verify-only) VERIFY_ONLY=1; shift ;;
+    --help|-h) echo "Usage: clean-registrations.sh [--verify-only]"; exit 0 ;;
+    "") ;;
+    *) echo "error: unknown option: $1" >&2; exit 1 ;;
+esac
+[[ $# -eq 0 ]] || { echo "error: unexpected arguments: $*" >&2; exit 1; }
 
 if [[ ! -x "$LSREGISTER" ]]; then
     echo "error: lsregister not found at expected path:" >&2
@@ -56,7 +59,7 @@ is_tmpdir_path() {
     # Resolve symlinks in the given path for a reliable prefix check.
     local real_p
     real_p="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P || echo "$p")"
-    [[ "$real_p" == "${TMPDIR_REAL}"* ]] \
+    [[ "$real_p" == "${TMPDIR_REAL}" || "$real_p" == "${TMPDIR_REAL}/"* ]] \
         || [[ "$real_p" == "/private/var/folders/"* ]] \
         || [[ "$p" == "/private/var/folders/"* ]] \
         || [[ "$p" == "/tmp/claude"* ]] \
@@ -73,17 +76,17 @@ need_gc=0
 # ---------------------------------------------------------------------------
 unregister_bundle() {
     local path="$1"
+    [[ "$path" != "/Applications/MCP Connector.app" && "$path" != "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]] || return 0
+    echo "  lsregister -u: $path"
+    "$LSREGISTER" -u "$path" 2>/dev/null || true
     if is_tmpdir_path "$path"; then
         if [[ -d "$path" ]]; then
-            echo "  rm -rf (TMPDIR path, lsregister -u not supported): $path"
+            echo "  rm -rf (temporary build product; prevents re-registration): $path"
             rm -rf "$path" 2>/dev/null || echo "  warning: rm -rf failed for $path" >&2
         else
             echo "  already removed (will gc): $path"
         fi
         need_gc=1
-    else
-        echo "  lsregister -u: $path"
-        "$LSREGISTER" -u "$path" 2>/dev/null || true
     fi
     found_any=1
 }
@@ -112,37 +115,86 @@ scan_dir() {
 # a record — particularly important for TMPDIR entries whose directories were
 # removed by a previous run.
 # ---------------------------------------------------------------------------
+# Parse the FULL dump: path precedes identifier by many lines on current
+# macOS, and paths have a trailing LS metadata suffix such as " (0x7f68)".
+# grep -A2 identifier loses the path entirely. Match exact IDs, not prefixes.
+registered_paths() {
+    awk '
+        /^bundle id:/ { path = "" }
+        /^[[:space:]]*path:/ {
+            path = $0
+            sub(/^[[:space:]]*path:[[:space:]]*/, "", path)
+            sub(/[[:space:]]+\(0x[[:xdigit:]]+\)[[:space:]]*$/, "", path)
+            sub(/[[:space:]]+$/, "", path)
+        }
+        /^[[:space:]]*identifier:[[:space:]]*com\.rungie\.claude-in-safari(\.Extension)?[[:space:]]*$/ {
+            if (path ~ /^\//) print path
+        }
+    ' | sort -u
+}
+
+read_ls_paths() {
+    local dump
+    dump="$("$LSREGISTER" -dump)" || { echo "error: cannot read LaunchServices database" >&2; return 1; }
+    printf '%s\n' "$dump" | registered_paths
+}
+
 scan_ls_dump() {
     echo "Scanning LaunchServices database for stale registrations..."
-    local bundle_path=""
-    while IFS= read -r line; do
-        # lsregister -dump uses "path:" lines to indicate a registered path.
-        if [[ "$line" =~ ^[[:space:]]*path:[[:space:]]*(.*) ]]; then
-            bundle_path="${BASH_REMATCH[1]}"
-            bundle_path="${bundle_path%"${bundle_path##*[![:space:]]}"}"  # rtrim
-            # Skip the canonical /Applications install.
-            if [[ "$bundle_path" == "/Applications/MCP Connector.app" \
-               || "$bundle_path" == "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]]; then
-                continue
-            fi
-            # Only act on paths that are related to our bundle IDs and are
-            # NOT under /Applications.
-            if [[ "$bundle_path" != /* ]]; then
-                continue
-            fi
-        fi
-        # Look for identifier lines that match our bundle IDs.
-        if [[ "$line" =~ identifier:[[:space:]]*com\.rungie\.claude-in-safari ]]; then
-            if [[ -n "$bundle_path" \
-               && "$bundle_path" != "/Applications/MCP Connector.app" \
-               && "$bundle_path" != "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]]; then
-                echo "  Found stale LS entry: $bundle_path"
-                unregister_bundle "$bundle_path"
-                bundle_path=""
-            fi
-        fi
-    done < <("$LSREGISTER" -dump 2>/dev/null | grep -A2 "com\.rungie\.claude-in-safari" || true)
+    local paths bundle_path
+    paths="$(read_ls_paths)" || return 1
+    while IFS= read -r bundle_path; do
+        [[ -n "$bundle_path" ]] || continue
+        unregister_bundle "$bundle_path"
+    done <<< "$paths"
 }
+
+verify_registrations() {
+    local paths path plugin_output plugin_paths stale=0
+    paths="$(read_ls_paths)" || return 1
+    echo "LaunchServices paths for connector bundle IDs:"
+    printf '%s\n' "${paths:-  (none)}"
+    if [[ "$VERIFY_ONLY" -eq 1 ]]; then
+        grep -Fxq '/Applications/MCP Connector.app' <<< "$paths" || stale=1
+        grep -Fxq '/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex' <<< "$paths" || stale=1
+    fi
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        if [[ "$path" != "/Applications/MCP Connector.app" && "$path" != "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]]; then
+            stale=1
+        fi
+    done <<< "$paths"
+    echo "pluginkit -m -i com.rungie.claude-in-safari.Extension:"
+    plugin_output="$(pluginkit -m -i com.rungie.claude-in-safari.Extension 2>&1)" || {
+        printf '%s\n' "$plugin_output" >&2
+        return 1
+    }
+    printf '%s\n' "${plugin_output:-  (none)}"
+    if [[ "$VERIFY_ONLY" -eq 1 && -z "$plugin_output" ]]; then stale=1; fi
+    # The default listing omits paths. -A includes all versions, -v adds
+    # tab-separated paths, so a stale older copy cannot hide behind the winner.
+    echo "pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension:"
+    plugin_output="$(pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension 2>&1)" || {
+        printf '%s\n' "$plugin_output" >&2
+        return 1
+    }
+    printf '%s\n' "${plugin_output:-  (none)}"
+    plugin_paths="$(printf '%s\n' "$plugin_output" | awk -F '\t' '/com[.]rungie[.]claude-in-safari[.]Extension/ { print $NF }')"
+    if [[ "$VERIFY_ONLY" -eq 1 && -z "$plugin_paths" ]]; then stale=1; fi
+    while IFS= read -r path; do
+        [[ -z "$path" || "$path" == "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]] || stale=1
+    done <<< "$plugin_paths"
+    [[ "$stale" -eq 0 ]] || { echo "error: stale connector registrations remain" >&2; return 1; }
+}
+
+# Test harnesses can source the parser/cleanup helpers without mutating LS.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+if [[ "$VERIFY_ONLY" -eq 1 ]]; then
+    verify_registrations
+    exit
+fi
 
 # ---------------------------------------------------------------------------
 # Known dev build locations (non-TMPDIR).
@@ -191,10 +243,5 @@ if [[ "$found_any" -eq 0 ]]; then
     echo "No stray MCP Connector.app registrations found."
 fi
 
-# Verify what's left registered (informational).
 echo
-echo "Currently registered Safari Web Extensions matching this connector:"
-pluginkit -mAvvv -p com.apple.Safari.web-extension 2>/dev/null \
-    | grep -A2 "com.rungie.claude-in-safari" \
-    | grep -E "Path|Display Name" \
-    || echo "  (none)"
+verify_registrations

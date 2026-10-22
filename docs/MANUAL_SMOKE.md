@@ -22,17 +22,51 @@ app/scripts/build-and-install.sh
 This is the **recommended install path** for release testing and
 day-to-day use. The script:
 
-1. Rebuilds the TypeScript extension bundle (`bun run build`).
-2. Regenerates the Xcode project (`xcodegen generate`).
+1. Prints `git describe --tags --dirty` and refuses a dirty source tree.
+   Commit changes first; `--allow-dirty` is an explicit development-only escape.
+2. Cleans stale LaunchServices registrations, rebuilds the TypeScript bundle
+   (`bun run build`), and regenerates the Xcode project (`xcodegen generate`).
+   If these generators change source files, it stops and lists the files even
+   with `--allow-dirty`; commit/fix the generated output before retrying.
 3. Builds the **Release** configuration, signed with the
    `Developer ID Application` cert.
 4. Notarizes the .app via `xcrun notarytool` (keychain profile
    `claude-safari-notary`). The `--wait` flag blocks until Apple
    finishes — typically **30 seconds to 5 minutes**.
 5. Staples the notarization ticket and validates it.
-6. Unregisters stale build artifacts from LaunchServices.
-7. Installs to `/Applications/MCP Connector.app`.
-8. Refreshes the LaunchServices registration for the new copy.
+6. Immediately before installation, lists Safari, Safari Technology Preview
+   (conservatively included as a potential extension host), connector UI,
+   worker, appex, and stdio shims with PIDs and parent clients. It asks once
+   to close them. Browsers quit gracefully; a browser that will not quit
+   (for example, an unsaved-work dialog) stops installation rather than being
+   force-killed. The worker is booted out; remaining connector processes get
+   TERM, then KILL after a bounded wait. Respawns are rechecked/retried;
+   an appex-only respawn loop is stopped once more and replacement proceeds.
+7. Installs to `/Applications/MCP Connector.app`, unregisters this build's
+   archive/export app and appex paths, and runs the stale-registration cleanup
+   again. Temporary build bundles are removed after copying to prevent
+   re-registration; the notarized zip remains under `$TMPDIR`.
+8. Force-registers the installed app and appex, then prints and checks
+   `lsregister -dump` and `pluginkit` results. Only the `/Applications` copy
+   may remain. A newly respawned appex process does not fail this check.
+9. Summarizes the git version, installed version, notary submission ID,
+   stopped processes, and reconnection/permission next steps.
+
+Use `--yes` to approve shutdown without a TTY (otherwise a non-interactive
+run with live processes fails without stopping anything). To inspect what
+would be closed without building or changing anything:
+
+```bash
+app/scripts/build-and-install.sh --dry-run-processes
+```
+
+`--skip-clean` skips only the pre-build cleanup; post-install cleanup and
+verification always run. `--reset-tcc` still opts into resetting Automation
+and Accessibility consent after installation. Closing shims disconnects MCP
+sessions: reconnect Claude Desktop, ChatGPT, and Claude Code (`/mcp`) after
+installing. Reopen Safari and check Settings → Extensions → **MCP Connector**
+is enabled, then approve any Automation, Accessibility, or background-helper
+permission prompts.
 
 After this completes, Safari loads the extension **WITHOUT** the
 "Develop → Allow Unsigned Extensions" toggle. Skip steps 1–2 below

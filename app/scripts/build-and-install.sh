@@ -15,7 +15,8 @@
 #   3. bun on PATH (https://bun.sh).
 #
 # Usage (from any directory):
-#   app/scripts/build-and-install.sh [--skip-clean] [--reset-tcc]
+#   app/scripts/build-and-install.sh [--skip-clean] [--reset-tcc] [--allow-dirty] [--yes]
+#   app/scripts/build-and-install.sh --dry-run-processes
 #
 # Flags:
 #   --skip-clean   Skip the pre-build LaunchServices stale-registration
@@ -38,12 +39,20 @@ cd "${REPO_ROOT}"
 # ---------------------------------------------------------------------------
 SKIP_CLEAN=0
 RESET_TCC=0
+ALLOW_DIRTY=0
+ASSUME_YES=0
+DRY_RUN_PROCESSES=0
 
 usage() {
     cat <<'USAGE'
 Usage: app/scripts/build-and-install.sh [OPTIONS]
 
 Options:
+  --allow-dirty  Allow an already-dirty source tree (not a reproducible release).
+                 Generator changes during the build still cause an error.
+  --yes          Approve closing the listed browser/connector processes without a prompt.
+  --dry-run-processes
+                 List what would be closed and exit without building or stopping anything.
   --skip-clean   Skip the pre-build LaunchServices stale-registration cleanup.
                  Useful in CI environments or when you know your machine is clean.
   --reset-tcc    (OPTIONAL — off by default) After installing, reset TCC consent
@@ -63,6 +72,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --skip-clean)  SKIP_CLEAN=1; shift ;;
         --reset-tcc)   RESET_TCC=1;  shift ;;
+        --allow-dirty) ALLOW_DIRTY=1; shift ;;
+        --yes)        ASSUME_YES=1; shift ;;
+        --dry-run-processes) DRY_RUN_PROCESSES=1; shift ;;
         --help|-h)     usage; exit 0 ;;
         *)             echo "error: unknown flag: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -76,19 +88,244 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Framewo
 step() { echo; echo "==> $*"; }
 die()  { echo "error: $*" >&2; exit 1; }
 
+# Timeouts are poll counts, so tests can set the interval to zero without sleeping.
+PROCESS_POLL_SECONDS="${INSTALL_PROCESS_POLL_SECONDS:-1}"
+PROCESS_WAIT_POLLS="${INSTALL_PROCESS_WAIT_POLLS:-10}"
+PROCESS_MAX_ATTEMPTS="${INSTALL_PROCESS_MAX_ATTEMPTS:-5}"
+CLOSED_PROCESSES=()
+PROCESS_PIDS=()
+PROCESS_KINDS=()
+PROCESS_COMMANDS=()
+PROCESS_PARENTS=()
+
+source_fingerprint() (
+    cd "$REPO_ROOT"
+    {
+        git status --porcelain
+        git diff --binary HEAD
+        while IFS= read -r -d '' path; do
+            git hash-object -- "$path"
+        done < <(git ls-files --others --exclude-standard -z)
+    } | git hash-object --stdin
+)
+
+# Follow ancestors to show a shim's client, not just its shell/helper process.
+parent_client() {
+    local pid="$1" parent command depth fallback=""
+    for ((depth = 0; depth < 12; depth++)); do
+        parent="$(ps -p "$pid" -o ppid= 2>/dev/null)" || break
+        parent="${parent//[[:space:]]/}"
+        [[ "$parent" =~ ^[0-9]+$ && "$parent" -gt 1 ]] || break
+        command="$(ps -p "$parent" -o comm= 2>/dev/null)" || break
+        if [[ "$command" == *.app/Contents/* ]]; then
+            command="${command%%.app/Contents/*}"
+            printf '%s (PID %s)' "${command##*/}" "$parent"
+            return
+        fi
+        if [[ "$depth" -eq 0 ]]; then
+            fallback="${command##*/} (PID ${parent})"
+        fi
+        pid="$parent"
+    done
+    printf '%s' "$fallback"
+}
+
+is_browser() {
+    [[ "$1" == Safari || "$1" == "Safari Technology Preview (potential extension host)" ]]
+}
+
+enumerate_processes() {
+    PROCESS_PIDS=(); PROCESS_KINDS=(); PROCESS_COMMANDS=(); PROCESS_PARENTS=()
+    local candidates status pid command executable kind parent
+    # Filter by executable path again below: pgrep's full-command matches can
+    # otherwise include an editor/test whose arguments merely mention the app.
+    if candidates="$(pgrep -u "$(id -u)" -f '/Contents/(MacOS/(MCP Connector|Safari)|PlugIns/Extension.appex/Contents/MacOS/Extension)')"; then
+        :
+    else
+        status=$?
+        [[ "$status" -eq 1 ]] || die "pgrep failed; cannot safely enumerate running processes."
+        return 0
+    fi
+    while IFS= read -r pid; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        command="$(ps -ww -p "$pid" -o command= 2>/dev/null)" || continue
+        executable="$(ps -ww -p "$pid" -o comm= 2>/dev/null)" || continue
+        case "$executable" in
+            */Safari.app/Contents/MacOS/Safari) kind="Safari" ;;
+            */Safari\ Technology\ Preview.app/Contents/MacOS/Safari\ Technology\ Preview) kind="Safari Technology Preview (potential extension host)" ;;
+            */MCP\ Connector.app/Contents/PlugIns/Extension.appex/Contents/MacOS/Extension) kind="Safari Web Extension" ;;
+            */MCP\ Connector.app/Contents/MacOS/MCP\ Connector)
+                if [[ " $command " == *" --worker "* ]]; then
+                    kind="launchd worker"
+                else
+                    parent="$(ps -p "$pid" -o ppid= 2>/dev/null)" || continue
+                    if [[ "${parent//[[:space:]]/}" == 1 ]]; then
+                        kind="MCP Connector app UI"
+                    else
+                        kind="MCP Connector stdio shim / app"
+                    fi
+                fi ;;
+            *) continue ;;
+        esac
+        PROCESS_PIDS+=("$pid")
+        PROCESS_KINDS+=("$kind")
+        PROCESS_COMMANDS+=("$command")
+        PROCESS_PARENTS+=("$(parent_client "$pid")")
+    done <<< "$candidates"
+}
+
+list_processes() {
+    local i
+    if [[ "${#PROCESS_PIDS[@]}" -eq 0 ]]; then
+        echo "  No running browser/connector processes found."
+        return
+    fi
+    for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+        printf '  PID %s — %s' "${PROCESS_PIDS[$i]}" "${PROCESS_KINDS[$i]}"
+        [[ -z "${PROCESS_PARENTS[$i]}" ]] || printf ' — parent client: %s' "${PROCESS_PARENTS[$i]}"
+        printf '\n    %s\n' "${PROCESS_COMMANDS[$i]}"
+    done
+}
+
+approve_process_shutdown() {
+    [[ "$ASSUME_YES" -eq 1 ]] && return 0
+    [[ -t 0 ]] || die "Processes must be closed before installing. Re-run on a TTY to approve, or pass --yes."
+    local answer
+    printf 'Quit these browser hosts and stop connector processes (TERM, then KILL if needed)? [y/N] '
+    IFS= read -r answer || answer=""
+    case "$answer" in
+        y|Y|yes|YES) return 0 ;;
+        *) die "Install cancelled; no processes were stopped. The notarized export is retained." ;;
+    esac
+}
+
+process_wait() { sleep "$PROCESS_POLL_SECONDS"; }
+
+# Never signal a reused PID whose command no longer matches the snapshot.
+# `builtin kill` deliberately avoids trusting a third-party kill executable.
+signal_connector_processes() {
+    local signal="$1" i current
+    for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+        if is_browser "${PROCESS_KINDS[$i]}"; then continue; fi
+        current="$(ps -ww -p "${PROCESS_PIDS[$i]}" -o command= 2>/dev/null)" || continue
+        [[ "$current" == "${PROCESS_COMMANDS[$i]}" ]] || continue
+        echo "  SIG${signal}: ${PROCESS_KINDS[$i]} (PID ${PROCESS_PIDS[$i]})"
+        builtin kill "-$signal" "${PROCESS_PIDS[$i]}" 2>/dev/null || true
+    done
+}
+
+wait_for_browser_quit() {
+    local poll i found
+    for ((poll = 0; poll < PROCESS_WAIT_POLLS; poll++)); do
+        enumerate_processes
+        found=0
+        for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+            if is_browser "${PROCESS_KINDS[$i]}"; then found=1; fi
+        done
+        [[ "$found" -eq 1 ]] || return 0
+        process_wait
+    done
+    list_processes
+    die "A browser did not quit in time (possibly an unsaved-work dialog). Quit it manually and retry; it was not force-killed."
+}
+
+prepare_install_processes() {
+    local i attempt poll value
+    for value in "$PROCESS_WAIT_POLLS" "$PROCESS_MAX_ATTEMPTS"; do
+        [[ "$value" =~ ^[1-9][0-9]*$ ]] || die "Process wait/retry counts must be positive integers."
+    done
+    [[ "$PROCESS_POLL_SECONDS" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "Process poll interval must be a non-negative number."
+    step "Checking running browser and MCP Connector processes"
+    enumerate_processes
+    list_processes
+    if [[ "${#PROCESS_PIDS[@]}" -gt 0 ]]; then
+        approve_process_shutdown
+        for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+            CLOSED_PROCESSES+=("${PROCESS_KINDS[$i]} (PID ${PROCESS_PIDS[$i]})")
+            case "${PROCESS_KINDS[$i]}" in
+                Safari) osascript -e 'quit app "Safari"' || true ;;
+                Safari\ Technology\ Preview*) osascript -e 'quit app "Safari Technology Preview"' || true ;;
+            esac
+        done
+        wait_for_browser_quit
+        echo "MCP clients (Claude Desktop, ChatGPT, Claude Code /mcp) will need to reconnect."
+    fi
+    # Unload even an idle job: otherwise the next client can demand-launch the
+    # old worker during replacement. bootout is harmless for an unloaded job.
+    launchctl bootout "gui/$(id -u)/com.rungie.claude-in-safari.worker" 2>/dev/null || true
+    for ((attempt = 1; attempt <= PROCESS_MAX_ATTEMPTS; attempt++)); do
+        enumerate_processes
+        [[ "${#PROCESS_PIDS[@]}" -gt 0 ]] || return 0
+        # A browser relaunched by its user must not be killed under old consent.
+        for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+            if is_browser "${PROCESS_KINDS[$i]}"; then
+                die "A browser reopened during install preparation. Close it and retry."
+            fi
+        done
+        # If nothing was running at the consent check, a process can still race
+        # in afterwards. Obtain approval before the first actual termination.
+        if [[ "${#CLOSED_PROCESSES[@]}" -eq 0 ]]; then
+            list_processes
+            approve_process_shutdown
+        fi
+        for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+            CLOSED_PROCESSES+=("${PROCESS_KINDS[$i]} (PID ${PROCESS_PIDS[$i]})")
+        done
+        signal_connector_processes TERM
+        for ((poll = 0; poll < PROCESS_WAIT_POLLS; poll++)); do
+            process_wait
+            enumerate_processes
+            [[ "${#PROCESS_PIDS[@]}" -gt 0 ]] || return 0
+        done
+        signal_connector_processes KILL
+        process_wait
+        # Re-check immediately before the caller's rm/ditto window. An appex
+        # that respawns is retried, not mistaken for an app the user forgot.
+    done
+    enumerate_processes
+    if [[ "${#PROCESS_PIDS[@]}" -gt 0 ]]; then
+        list_processes
+        for ((i = 0; i < ${#PROCESS_PIDS[@]}; i++)); do
+            [[ "${PROCESS_KINDS[$i]}" == "Safari Web Extension" ]] || die "Processes keep respawning after ${PROCESS_MAX_ATTEMPTS} attempts. Disconnect MCP clients and retry; the notarized export is retained."
+        done
+        # ExtensionKit may relaunch an appex even with both browsers closed.
+        # Do not strand an already-notarized install on that system behavior.
+        echo "warning: only the system-respawned appex remains; stopping it once more and replacing immediately." >&2
+        signal_connector_processes KILL
+    fi
+}
+
+# Functions can be sourced by a test harness without building or installing.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+if [[ "$DRY_RUN_PROCESSES" -eq 1 ]]; then
+    step "Dry run: would close these processes immediately before install"
+    enumerate_processes
+    list_processes
+    echo "No build, shutdown, registration change, or installation performed."
+    exit 0
+fi
+
+GIT_VERSION="$(git describe --tags --dirty)"
+step "Building MCP Connector ${GIT_VERSION}"
+INITIAL_STATUS="$(git status --porcelain)"
+if [[ -n "$INITIAL_STATUS" && "$ALLOW_DIRTY" -ne 1 ]]; then
+    printf '%s\n' "$INITIAL_STATUS" >&2
+    die "Source tree is not clean. Commit changes first, or use --allow-dirty for a non-reproducible development build."
+fi
+[[ "$ALLOW_DIRTY" -ne 1 ]] || echo "warning: --allow-dirty permits non-reproducible source changes."
+INITIAL_FINGERPRINT="$(source_fingerprint)"
+
 # ---------------------------------------------------------------------------
 # clean_stale_registrations — remove all LaunchServices entries for the
 # bundle IDs com.rungie.claude-in-safari and
 # com.rungie.claude-in-safari.Extension except the canonical
 # /Applications/MCP Connector.app install.
 #
-# Two mechanisms are needed (see docs/ENTITLEMENTS.md §7):
-#   - Non-TMPDIR paths (DerivedData, app/build/): lsregister -u <path>
-#   - TMPDIR paths (/private/var/folders/...): rm -rf <path> + lsregister -gc
-#
-# Spotlight excludes /private/var/folders/ from indexing, so
-# `lsregister -u` returns -10814 for TMPDIR bundles.  Deleting the
-# bundle first removes the LS anchor; -gc then sweeps the orphaned record.
+# Attempts lsregister -u for all stray paths. Temporary build bundles are
+# also removed and garbage-collected to prevent auto-registration and handle
+# macOS versions that cannot unregister unindexed TMPDIR paths (-10814).
 # ---------------------------------------------------------------------------
 clean_stale_registrations() {
     step "Cleaning stale LaunchServices registrations (pre-build)"
@@ -126,6 +363,13 @@ if ! command -v xcodegen &>/dev/null; then
     die "xcodegen is not on PATH. Install it with: brew install xcodegen"
 fi
 xcodegen generate
+
+if [[ "$(source_fingerprint)" != "$INITIAL_FINGERPRINT" ]]; then
+    echo "Source status after bun run build / xcodegen generate:" >&2
+    git status --short >&2
+    git diff --name-only HEAD >&2
+    die "Build generators changed source files. Commit the generator outputs/fix the drift, then rebuild; --allow-dirty does not bypass generator drift."
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Archive + export with Developer ID via Xcode's automatic signing.
@@ -297,49 +541,13 @@ xcrun stapler validate "${APP_PATH}" \
 echo "Staple: valid"
 
 # ---------------------------------------------------------------------------
-# 10. Pre-install: unregister the build artifact we just created.
-#     The TMPDIR build artifact (${APP_PATH}) cannot be unregistered with
-#     `lsregister -u` — Spotlight excludes /private/var/folders/ from indexing
-#     so LS returns -10814. The correct pattern is rm -rf + lsregister -gc,
-#     but here we don't remove the artifact yet (we still need it to install).
-#     Instead, we rely on the --skip-clean=0 pre-build sweep (step 0) having
-#     already pruned prior TMPDIR artifacts, and we note that the TMPDIR build
-#     is about to be superseded by the /Applications install below.
-#     The post-install lsregister -f in step 13 ensures the canonical copy
-#     wins in the LS database. No further action needed here.
-# ---------------------------------------------------------------------------
-step "Noting build artifact location (will be superseded by /Applications install)"
-echo "Build artifact: ${APP_PATH}"
-echo "(TMPDIR-based; LS registration will be superseded by /Applications install below)"
-
-# ---------------------------------------------------------------------------
-# 11. Check whether the app is currently running; bail if so.
-# ---------------------------------------------------------------------------
-step "Checking for running MCP Connector instance"
-# Boot out any registered SMAppService worker agent first. If a previous
-# install's launchd agent (com.rungie.claude-in-safari.worker) is still loaded,
-# it pins the OLD binary — a reinstall would otherwise leave the stale worker
-# running and pgrep below would also trip on it. bootout is idempotent and
-# harmless when no agent is loaded.
-echo "Booting out any registered worker agent (com.rungie.claude-in-safari.worker)"
-launchctl bootout "gui/$(id -u)/com.rungie.claude-in-safari.worker" 2>/dev/null || true
-if pgrep -f "MCP Connector" &>/dev/null; then
-    echo >&2
-    echo "MCP Connector is currently running." >&2
-    echo "Please quit the app before installing the new version." >&2
-    echo >&2
-    echo "  To quit from the command line:" >&2
-    echo "    osascript -e 'quit app \"MCP Connector\"'" >&2
-    echo >&2
-    echo "Re-run this script after quitting." >&2
-    exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# 12. Install to /Applications.
+# 10–12. Consent + shutdown AFTER the slow notary round-trip. Keep the final
+# process re-check adjacent to replacement; never re-check/fail on appex
+# respawns after the new copy has been installed.
 # ---------------------------------------------------------------------------
 INSTALL_PATH="/Applications/MCP Connector.app"
-step "Installing to ${INSTALL_PATH}"
+step "Preparing to install ${GIT_VERSION} to ${INSTALL_PATH}"
+prepare_install_processes
 # Remove any existing /Applications copy first — ditto is additive (it
 # overwrites existing files but does not delete files in dst that are
 # absent from src), so a previous install with stale plug-ins (e.g.
@@ -353,6 +561,18 @@ fi
 ditto "${APP_PATH}" "${INSTALL_PATH}" \
     || die "ditto install failed."
 echo "Installed."
+
+# Remove the archive/export registrations AFTER copying: temporary bundles
+# can be deleted by the cleanup fallback and are no longer needed now.
+step "Unregistering this build's archive/export app and appex products"
+if [[ -x "${LSREGISTER}" ]]; then
+    while IFS= read -r -d '' bundle; do
+        echo "  lsregister -u: ${bundle}"
+        "${LSREGISTER}" -u "${bundle}" 2>/dev/null || true
+    done < <(find "${BUILD_DIR}" \( -name 'MCP Connector.app' -o -name 'Extension.appex' \) \( -type d -o -type l \) -print0)
+fi
+bash "${SCRIPT_DIR}/clean-registrations.sh" \
+    || die "Installed, but stale-registration cleanup/verification failed. Run app/scripts/clean-registrations.sh before reconnecting clients."
 
 # ---------------------------------------------------------------------------
 # 13. Force LaunchServices to re-register the /Applications copy.
@@ -370,6 +590,10 @@ if [[ -x "${LSREGISTER}" ]]; then
 else
     echo "warning: lsregister not found at expected path — skipping registration refresh" >&2
 fi
+
+step "Verifying only the /Applications app and appex remain registered"
+bash "${SCRIPT_DIR}/clean-registrations.sh" --verify-only \
+    || die "Installed, but registration verification failed — see paths above. Do not reconnect until stale registrations are cleared."
 
 # ---------------------------------------------------------------------------
 # 13a. Optional: reset TCC consent for Apple Events and Accessibility.
@@ -400,20 +624,26 @@ VERSION="$(/usr/libexec/PlistBuddy \
 echo
 echo "================================================================"
 echo "  MCP Connector ${VERSION} installed to /Applications"
+echo "  Git version: ${GIT_VERSION}"
+echo "  Notary submission: ${SUBMISSION_ID:-unknown} (Accepted; staple valid)"
 echo "================================================================"
 echo
+echo "Closed / stopped (including respawned processes):"
+if [[ "${#CLOSED_PROCESSES[@]}" -gt 0 ]]; then
+    printf '  %s\n' "${CLOSED_PROCESSES[@]}" | sort -u
+else
+    echo "  None were running."
+fi
+echo "  Worker launchd job bootout requested (also safe if already unloaded)."
+echo
 echo "Next steps:"
-echo "  1. Quit Safari if it is running."
-echo "  2. Open Safari — the MCP Connector extension should be"
-echo "     listed in Safari Settings → Extensions WITHOUT needing the"
-echo "     'Develop → Allow Unsigned Extensions' toggle."
-echo "  3. Launch MCP Connector from /Applications to complete"
-echo "     the onboarding / MCP registration if not already done."
-echo "  4. The first time Claude launches the connector from a terminal,"
-echo "     macOS registers a background helper (the SMAppService worker"
-echo "     that re-homes TCC grants to MCP Connector). Approve the one-time"
-echo "     'Allow in Background' Login Item prompt — or enable it in"
-echo "     System Settings → General → Login Items & Extensions. Until it"
-echo "     is approved, Apple Events / Accessibility prompts may still be"
-echo "     attributed to the launching terminal. See docs/TCC_RESPONSIBILITY.md."
+echo "  1. Reopen Safari. In Settings → Extensions, check 'MCP Connector'"
+echo "     is enabled. No 'Develop → Allow Unsigned Extensions' toggle is needed."
+echo "  2. Reconnect MCP clients (Claude Desktop, ChatGPT, Claude Code /mcp)."
+echo "  3. Launch MCP Connector from /Applications for onboarding if needed."
+echo "  4. Approve permission prompts for Automation, Accessibility and the"
+echo "     background helper ('Allow in Background'). If needed, enable it in"
+echo "     System Settings → General → Login Items & Extensions. The worker"
+echo "     cannot perform protected work until the required grants are approved."
+echo "     See docs/TCC_RESPONSIBILITY.md."
 echo
