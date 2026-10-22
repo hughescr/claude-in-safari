@@ -44,6 +44,24 @@ final class SocketLockHardeningTests: XCTestCase {
         XCTAssertEqual(SocketLockFile.openLocked(path: path), .contended)
     }
 
+    /// A reaper acquires with `createIfMissing: false`: a missing sidecar is
+    /// reported, never created (creating it would make a starting owner see a
+    /// contended lock).
+    func testOpenLockedWithoutCreateNeverCreatesTheSidecar() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let path = dir.appendingPathComponent("a.sock.lock").path
+        XCTAssertEqual(SocketLockFile.openLocked(path: path, createIfMissing: false), .failed(errno: ENOENT))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+
+        FileManager.default.createFile(atPath: path, contents: nil)
+        guard case .locked(let fd) = SocketLockFile.openLocked(path: path, createIfMissing: false) else {
+            return XCTFail("an existing sidecar is locked as usual")
+        }
+        defer { Darwin.close(fd) }
+        XCTAssertEqual(SocketLockFile.openLocked(path: path, createIfMissing: false), .contended)
+    }
+
     func testOpenLockedRefusesSymlink() throws {
         let dir = try tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

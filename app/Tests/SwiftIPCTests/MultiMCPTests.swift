@@ -243,9 +243,9 @@ final class MultiMCPTests: XCTestCase {
                                    to: (@convention(c) (Int32, Int32) -> Int32).self)
         XCTAssertEqual(flockFn(held, LOCK_EX | LOCK_NB), 0)
         let logger = Logger(subsystem: "com.rungie.claude-in-safari.Tests", category: "ReaperTest")
-        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir, logger: logger) { url in
+        ClaudeSafariConnectorApp.reaperSweep(mailboxesDir: dir, logger: logger, filter: { url in
             ClaudeSafariConnectorApp.appexSockPredicate(url) || ClaudeSafariConnectorApp.workerSockPredicate(url)
-        }
+        })
         for name in ["OLD.sock.lock", "OLD.mcp.sock.lock"] {
             XCTAssertFalse(fm.fileExists(atPath: dir.appendingPathComponent(name).path), name)
         }

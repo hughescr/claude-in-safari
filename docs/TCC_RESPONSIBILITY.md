@@ -295,7 +295,9 @@ Selected at launch in `App.swift` `main()`:
    After its **last** session drops, the worker **idle-exits** (`exit(0)`, ~5 s grace via
    `WorkerSessionManager`; gated on a `mayIdleExit` predicate so it never
    exits while a connector UI window is open — the timer re-arms when the
-   window closes) so launchd reclaims it; the next XPC wakeup
+   window closes; the exit decision latches a `shuttingDown` flag under the
+   session lock so no session can be admitted once it is made — see §7) so
+   launchd reclaims it; the next XPC wakeup
    demand-relaunches a fresh process that re-binds the rendezvous. Grant
    persistence does NOT depend on residency: a re-launched worker carries the
    same `AssociatedBundleIdentifiers`, so prior Apple-Events / Post-Event TCC
@@ -452,14 +454,44 @@ attributed; no work needed there).
    bind: `MCPSocketListenerBringup.bind` replaces a stale `worker.accept.sock`
    itself under the rendezvous flock, and a live prior worker makes the bind
    fail instead. Only the two-unlink legacy `mailbox.sock` removal stays
-   synchronous. The concurrent sweep is safe beside live sessions: it never
-   probes `worker.accept.sock` (`workerStartupSweepFilter`), skips sockets born
-   since process start (so a probe is never accepted as a session's relay),
-   leaves sidecars younger than five minutes alone, and still takes the flock
-   plus inode-identity check before any unlink. Idle-exit cancels it
-   (`SweepControl`, after the in-flight entry); the next launch continues. It
-   logs one summary line (listed, scanned, sockets/locks removed, skipped by
-   reason, duration).
+   synchronous. The concurrent sweep (`ReaperStrategy.lockOnly`) is safe beside
+   live sessions because it **never connect-probes** (a probe could be accepted
+   as a live `<uuid>.mcp.sock` listener's one relay connection, which then reads
+   EOF and tears the real session down) and decides ownership with the sidecar
+   flock alone. Every live socket owner (`IPCMailbox`, `MCPSocketListener`)
+   takes `<sock>.lock` before it creates the socket and holds it until after it
+   has unlinked it, so the sweep: lstats the socket; takes the sidecar lock with
+   `SocketLockFile.openLocked(createIfMissing: false)` (flock `LOCK_EX|LOCK_NB`
+   plus the inode-identity re-check); a contended lock means a live owner and
+   the entry is skipped; holding the lock it re-lstats and unlinks the socket
+   (a socket an owner recreated after the first lstat is covered, because that
+   owner holds the lock), then applies the five-minute sidecar age rule and
+   releases. A socket with no sidecar is skipped: nothing proves it has no
+   owner, and creating a sidecar would make a starting owner see a contended
+   lock. Owners create the sidecar before the socket and only remove it with
+   the socket already gone, so this state is not produced in practice. A
+   starting owner that races the few syscalls the sweep holds the lock for sees
+   a contended lock and its `{mcpUuid}` request is closed without `{ready}`;
+   the shim retries. The sweep also never touches `worker.accept.sock`
+   (`workerStartupSweepFilter`). The synchronous MCP-server-mode reaper keeps
+   the probe-then-lock strategy, which is safe only because it runs before that
+   process creates its own sockets. It logs one summary line (listed, scanned,
+   sockets/locks removed, skipped by reason, duration).
+
+   **Idle-exit versus session admission.** The idle timer decides to exit and
+   `handleAcceptConnection` admits a session under the same `sessionsLock`. When
+   the timer fires it re-checks `sessions.isEmpty` and latches a one-way
+   `shuttingDown` flag in one critical section; session admission checks the
+   flag and inserts in one critical section. A session therefore either is in
+   the map when the decision is made (no exit) or is refused afterwards, however
+   long `onIdleExit` blocks cancelling the sweep (`SweepControl`, after the
+   in-flight entry; the next launch continues the sweep). A refused session gets
+   its accept connection closed with no `{ready}` (before binding anything if
+   the latch is already set, or after tearing the freshly built quartet down if
+   the latch was set during construction). `MCPShim` treats that EOF as the
+   idle-exit race: it re-sends the XPC wakeup (launchd relaunches the exited
+   worker) and repeats the handshake, up to `handshakeMaxAttempts` while the
+   call deadline has at least a second left.
 
 8. **Empirical private-symbol verification in CI.** After removing
    `DisclaimRelaunch.swift` and the `CSC_DISCLAIMED` sentinel, run

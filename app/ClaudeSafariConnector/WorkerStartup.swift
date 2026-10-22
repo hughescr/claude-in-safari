@@ -18,6 +18,21 @@ import Foundation
 // the bind fail with `addressInUse` instead. The sweep therefore never touches
 // the accept socket in worker mode (`workerStartupSweepFilter`).
 
+/// How a reaper sweep decides that a socket has no live owner.
+enum ReaperStrategy: Equatable {
+    /// Connect-probe the socket, and only when the probe says the peer is gone
+    /// take the sidecar flock and unlink. For callers that sweep synchronously,
+    /// before they create sockets of their own (the MCP-server startup reaper).
+    /// A probe can be accepted by a live listener as a client connection, so this
+    /// is NOT safe beside owners that are starting up.
+    case probeThenLock
+    /// Never probe. Take the sidecar flock (identity-verified, never created)
+    /// and unlink under it; a contended lock means a live owner, so skip. A
+    /// socket with no sidecar is skipped. Safe to run concurrently with live
+    /// session owners: it is the worker's startup sweep.
+    case lockOnly
+}
+
 /// What a reaper sweep did. `skipped*` count files, not candidates: a removed
 /// socket whose sidecar was too recent counts once in `socketsRemoved` and once
 /// in `skippedRecent`.
@@ -31,13 +46,12 @@ struct ReaperSummary: Equatable {
     var locksRemoved = 0
     /// A live peer: the connect-probe succeeded or it holds the sidecar flock.
     var skippedHeld = 0
-    /// Created after the sweep's cut-off, or a sidecar younger than
-    /// `reaperLockMinimumAge`.
+    /// A sidecar younger than `reaperLockMinimumAge`.
     var skippedRecent = 0
     /// Stable rendezvous names that are never unlinked (`worker.accept.sock`).
     var skippedReserved = 0
     /// Unknown state (probe timeout, unexpected errno, symlink, identity
-    /// mismatch): left alone.
+    /// mismatch, or, in `.lockOnly`, a socket with no lockable sidecar): left alone.
     var skippedOther = 0
     /// The sweep stopped early (idle-exit); the next launch continues.
     var cancelled = false
@@ -56,7 +70,7 @@ struct ReaperSummary: Equatable {
 /// Lets the idle-exit path stop a running sweep safely. The sweep runs each
 /// entry through `runEntry`, which holds the lock for that entry; `cancel()`
 /// takes the same lock, so it returns only once the in-flight entry has
-/// finished (a probe is bounded at ~100 ms) and no further entry will start.
+/// finished (a few syscalls, with no probe) and no further entry will start.
 /// `exit(0)` after `cancel()` therefore never lands mid-unlink. Whatever the
 /// sweep did not reach stays on disk for the next launch.
 final class SweepControl: @unchecked Sendable {
@@ -93,6 +107,10 @@ enum WorkerStartup {
     /// The worker's idle-exit action: stop the sweep first (returns once its
     /// in-flight entry finished, so the exit never lands mid-unlink), then
     /// terminate. Whatever the sweep did not reach is left for the next launch.
+    /// `WorkerSessionManager` has already latched `shuttingDown` under its
+    /// session lock before calling this, so it refuses new sessions for the
+    /// whole time `cancel()` may block: nothing can be admitted into a process
+    /// that is about to exit.
     static func idleExit(cancelling control: SweepControl, then terminate: @escaping () -> Void = { exit(0) }) -> () -> Void {
         {
             control.cancel()

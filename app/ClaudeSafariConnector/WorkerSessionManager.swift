@@ -135,6 +135,13 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// Pending idle-exit timer; armed when `sessions` empties, cancelled when a
     /// new session inserts. Mutated only under `sessionsLock`.
     private var idleWorkItem: DispatchWorkItem?
+    /// One-way latch, set under `sessionsLock` in the same critical section that
+    /// observes `sessions` empty and commits to idle-exit. Once set the process
+    /// is going to exit, so session admission (`admitSession`) refuses: the
+    /// check and the insert share the lock, hence no session can be admitted
+    /// after the exit decision, however long `onIdleExit` blocks (it cancels the
+    /// startup sweep and waits for its in-flight entry). Never cleared.
+    private var shuttingDown = false
     /// Runs a one-shot work item after a delay. Production: `asyncAfter` on a
     /// dedicated serial queue (off the accept threads). Tests inject a fake they
     /// fire by hand, so idle-exit is exercised with zero wall-clock waiting.
@@ -271,6 +278,15 @@ final class WorkerSessionManager: @unchecked Sendable {
         }
         let mcpUuid = request.mcpUuid
 
+        // The worker has committed to idle-exit: refuse before binding anything.
+        // The request is already read, so the shim sees a clean EOF (no ready),
+        // which it treats as the idle-exit race: re-wake (launchd relaunches the
+        // exited worker) and retry the handshake.
+        if isShuttingDown {
+            logger.info("[worker] shutting down; refusing session \(mcpUuid, privacy: .public)")
+            return
+        }
+
         // Crockford-validate via the canonical resolvers: a bad uuid yields
         // nil socket URLs and we reject without binding anything.
         guard
@@ -318,11 +334,14 @@ final class WorkerSessionManager: @unchecked Sendable {
         let handle = SessionHandle(mcpUuid: mcpUuid, mailbox: mailbox, mcpListener: mcpListener)
         // Insert AND disarm any pending idle-exit atomically under the lock: a
         // new session means the worker is no longer idle, so cancel the timer
-        // armed by a prior last-session drop (plan §5).
-        sessionsLock.withLock {
-            sessions[mcpUuid] = handle
-            idleWorkItem?.cancel()
-            idleWorkItem = nil
+        // armed by a prior last-session drop (plan §5). The same critical
+        // section checks `shuttingDown`: if idle-exit committed first, this
+        // session is refused (resources torn down, no {ready} sent, accept
+        // connection closed by the defer above) and the shim retries.
+        guard admitSession(handle) else {
+            logger.info("[worker] shutting down; refusing session \(mcpUuid, privacy: .public) at admission")
+            handle.teardown()
+            return
         }
 
         // Reply {ready:true} on the accept connection.
@@ -444,16 +463,26 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// re-armed so the worker still exits eventually once the window closes and
     /// the AppDelegate calls `rearmIdleExitIfNeeded()`.
     ///
-    /// The narrow accept→insert TOCTOU window (idle-exit firing while a new
-    /// accept is post-`accept()`, pre-`sessions[]=`) is defended primarily in
-    /// the SHIM (MCPShim's bounded handshake retry re-launches the worker on a
-    /// mid-handshake EOF, plan §4c); the 5 s grace makes this window — vs a
-    /// sub-millisecond handshake — extremely unlikely.
+    /// The exit decision is made under `sessionsLock`: the timer re-checks that
+    /// `sessions` is empty and latches `shuttingDown` in ONE critical section, and
+    /// `admitSession` checks the latch and inserts in one critical section. So a
+    /// session is either in the map when the decision is made (no exit) or is
+    /// refused afterwards, and `onIdleExit` may block (it cancels the startup
+    /// sweep and waits for its in-flight entry) with no admission window.
+    ///
+    /// What remains is the accept→insert gap on the OTHER side of the latch: a
+    /// connection accepted before the latch whose quartet is still being built
+    /// is refused at `admitSession` (resources torn down, no {ready}), and one
+    /// that arrives after is refused up front. Either way the shim sees a clean
+    /// EOF before {ready}, which MCPShim's bounded handshake retry
+    /// (`handshakeMaxAttempts`, within the call deadline) treats as the idle-exit
+    /// race: it re-sends the XPC wakeup, so launchd relaunches the worker, and
+    /// repeats the handshake (plan §4c).
     private func armIdleExitLocked() {
         idleWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let stillEmpty = self.sessionsLock.withLock { self.sessions.isEmpty }
+            let stillEmpty = self.sessionsLock.withLock { self.sessions.isEmpty && !self.shuttingDown }
             guard stillEmpty else { return }
             // Check the UI-window veto (never on main thread — the predicate
             // reads an atomic flag maintained by AppDelegate).
@@ -466,11 +495,36 @@ final class WorkerSessionManager: @unchecked Sendable {
                 self.sessionsLock.withLock { self.armIdleExitLocked() }
                 return
             }
+            // Commit. The veto above ran outside the lock, so a session may have
+            // been admitted since the check; re-verify and latch atomically.
+            let committed = self.sessionsLock.withLock { () -> Bool in
+                guard self.sessions.isEmpty, !self.shuttingDown else { return false }
+                self.shuttingDown = true
+                return true
+            }
+            guard committed else { return }
             self.logger.info("[worker] idle \(self.idleGracePeriod, privacy: .public)s; exiting for launchd re-launch")
             self.onIdleExit()
         }
         idleWorkItem = item
         idleScheduler(idleGracePeriod, item)
+    }
+
+    private var isShuttingDown: Bool {
+        sessionsLock.withLock { shuttingDown }
+    }
+
+    /// Admission gate: insert `handle` and disarm any pending idle-exit unless
+    /// idle-exit has already committed. Returns false (nothing inserted) when
+    /// the worker is shutting down; the caller refuses the session.
+    private func admitSession(_ handle: SessionHandle) -> Bool {
+        sessionsLock.withLock {
+            guard !shuttingDown else { return false }
+            sessions[handle.mcpUuid] = handle
+            idleWorkItem?.cancel()
+            idleWorkItem = nil
+            return true
+        }
     }
 
     /// Re-arm the idle-exit timer if sessions are empty. Called by the
@@ -501,16 +555,19 @@ final class WorkerSessionManager: @unchecked Sendable {
     // `armIdleExitLocked` (plan §5 / File 10, critique H3). Not used in
     // production; only `@testable` callers reach them.
     #if DEBUG
-    /// Simulate a session insert (mirrors the `sessions[mcpUuid] = handle`
-    /// disarm-under-lock in `handleAcceptConnection`). Uses a nil-bearing
-    /// sentinel handle so no sockets are bound.
-    func testHookInsertSession(mcpUuid: String) {
-        sessionsLock.withLock {
-            sessions[mcpUuid] = SessionHandle.testSentinel(mcpUuid: mcpUuid)
-            idleWorkItem?.cancel()
-            idleWorkItem = nil
-        }
+    /// Simulate a session admission through the production `admitSession` gate
+    /// (insert + disarm under the lock, refused once idle-exit committed). Uses
+    /// a sentinel handle so no sockets are bound. Returns whether it was admitted.
+    @discardableResult
+    func testHookInsertSession(mcpUuid: String) -> Bool {
+        admitSession(SessionHandle.testSentinel(mcpUuid: mcpUuid))
     }
+
+    /// Whether idle-exit has committed (the `shuttingDown` latch).
+    var testHookIsShuttingDown: Bool { isShuttingDown }
+
+    /// Number of live sessions in the map.
+    var testHookSessionCount: Int { sessionsLock.withLock { sessions.count } }
 
     /// Simulate a session drop (mirrors `removeAndTeardown`'s arm-on-empty),
     /// without the real teardown (the sentinel owns no resources).

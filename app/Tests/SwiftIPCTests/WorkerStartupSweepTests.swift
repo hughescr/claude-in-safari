@@ -22,6 +22,7 @@ final class WorkerStartupSweepTests: XCTestCase {
     }
 
     private func makeManager(directory: URL, onIdleExit: @escaping () -> Void = {},
+                             mayIdleExit: (() -> Bool)? = nil,
                              idleScheduler: @escaping WorkerSessionManager.IdleScheduler = { _, _ in }) throws -> WorkerSessionManager {
         WorkerSessionManager(
             registry: try ToolRegistry(),
@@ -30,6 +31,7 @@ final class WorkerStartupSweepTests: XCTestCase {
             mailboxesDir: directory,
             logger: logger,
             onIdleExit: onIdleExit,
+            mayIdleExit: mayIdleExit,
             idleScheduler: idleScheduler,
             // Park the accept loop: these tests prove ordering and sweep
             // results, not accept I/O. A queued kernel connection still succeeds.
@@ -123,7 +125,7 @@ final class WorkerStartupSweepTests: XCTestCase {
             },
             sweep: { [logger] in
                 summary = ClaudeSafariConnectorApp.reaperSweep(
-                    mailboxesDir: dir, logger: logger,
+                    mailboxesDir: dir, logger: logger, strategy: .lockOnly,
                     filter: ClaudeSafariConnectorApp.workerStartupSweepFilter
                 )
             }
@@ -240,29 +242,157 @@ final class WorkerStartupSweepTests: XCTestCase {
 
     // MARK: - Concurrency safety
 
-    /// A sweep running beside live sessions must not connect-probe a socket born
-    /// since the worker started (it could be accepted as a session's relay).
-    func testSweepSkipsSocketsCreatedSinceTheCutoff() throws {
+    // The worker sweep runs beside live session owners, so it decides ownership
+    // with the sidecar flock only and never connect-probes: a probe can be
+    // accepted by a live `<uuid>.mcp.sock` listener as the session's one relay
+    // connection, which then reads EOF and tears the real session down.
+
+    /// A live owner as `MCPSocketListenerBringup` creates it: flock held, socket
+    /// bound and listening (non-blocking), so a stray probe shows up as a
+    /// pending connection.
+    private struct LiveOwner {
+        let listenFd: Int32
+        let lockFd: Int32
+
+        /// Whether a client connected to the listener since it started.
+        func hasPendingConnection() -> Bool {
+            let c = Darwin.accept(listenFd, nil, nil)
+            if c >= 0 { Darwin.close(c); return true }
+            return false
+        }
+
+        func close() { Darwin.close(listenFd); Darwin.close(lockFd) }
+    }
+
+    private func startOwner(_ url: URL) throws -> LiveOwner {
+        let bound = try MCPSocketListenerBringup.bind(socketURL: url, backlog: 1, logger: logger)
+        return LiveOwner(listenFd: bound.listenFd, lockFd: bound.lockFd)
+    }
+
+    private func lockOnlySweep(
+        _ dir: URL, afterInspect: @escaping (URL) -> Void = { _ in }
+    ) -> ReaperSummary {
+        ClaudeSafariConnectorApp.reaperSweep(
+            mailboxesDir: dir, logger: logger, strategy: .lockOnly,
+            filter: ClaudeSafariConnectorApp.workerStartupSweepFilter, afterInspect: afterInspect
+        )
+    }
+
+    func testLockOnlySweepRemovesAStaleSocketUnderItsLockAndKeepsAYoungSidecar() throws {
         let dir = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
-        try makeStaleSocket(dir.appendingPathComponent("NEW.mcp.sock"))
+        try makeStaleSocket(dir.appendingPathComponent("YOUNG.mcp.sock"))
+        try makeLock(dir.appendingPathComponent("YOUNG.mcp.sock.lock"), ageSeconds: 1)
+        try makeStaleSocket(dir.appendingPathComponent("OLD.mcp.sock"))
+        try makeLock(dir.appendingPathComponent("OLD.mcp.sock.lock"), ageSeconds: 600)
 
-        let skipped = ClaudeSafariConnectorApp.reaperSweep(
-            mailboxesDir: dir, logger: logger,
-            skipEntriesCreatedAtOrAfter: Date(timeIntervalSinceNow: -3600),
-            filter: ClaudeSafariConnectorApp.workerStartupSweepFilter
-        )
-        XCTAssertEqual(skipped.skippedRecent, 1)
-        XCTAssertEqual(skipped.socketsRemoved, 0)
-        XCTAssertTrue(exists(dir, "NEW.mcp.sock"))
+        let summary = lockOnlySweep(dir)
 
-        let reaped = ClaudeSafariConnectorApp.reaperSweep(
-            mailboxesDir: dir, logger: logger,
-            skipEntriesCreatedAtOrAfter: Date(timeIntervalSinceNow: 3600),
-            filter: ClaudeSafariConnectorApp.workerStartupSweepFilter
+        XCTAssertEqual(summary.socketsRemoved, 2)
+        XCTAssertEqual(summary.locksRemoved, 1)
+        XCTAssertEqual(summary.skippedRecent, 1)
+        XCTAssertFalse(exists(dir, "YOUNG.mcp.sock"))
+        XCTAssertTrue(exists(dir, "YOUNG.mcp.sock.lock"), "a young sidecar protects a starter between open and flock")
+        XCTAssertFalse(exists(dir, "OLD.mcp.sock"))
+        XCTAssertFalse(exists(dir, "OLD.mcp.sock.lock"))
+    }
+
+    func testLockOnlySweepSkipsASocketWhoseOwnerHoldsTheLockWithoutProbingIt() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sock = dir.appendingPathComponent("LIVE.mcp.sock")
+        let owner = try startOwner(sock)
+        defer { owner.close() }
+        // Age the sidecar past the floor: only the held lock may protect it.
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: sock.path + ".lock"
         )
-        XCTAssertEqual(reaped.socketsRemoved, 1)
-        XCTAssertFalse(exists(dir, "NEW.mcp.sock"))
+
+        let summary = lockOnlySweep(dir)
+
+        XCTAssertEqual(summary.skippedHeld, 1)
+        XCTAssertEqual(summary.socketsRemoved, 0)
+        XCTAssertEqual(summary.locksRemoved, 0)
+        XCTAssertTrue(exists(dir, "LIVE.mcp.sock"))
+        XCTAssertTrue(exists(dir, "LIVE.mcp.sock.lock"))
+        XCTAssertFalse(owner.hasPendingConnection(), "the sweep must never connect to a live listener")
+    }
+
+    /// The race from the review: the sweep lstats the previous worker's stale
+    /// socket, then the shim's retry (same uuid) makes a new owner recreate that
+    /// path and listen for its one relay connection. The sweep must find the
+    /// owner's lock held, leave the new socket alone, and never connect to it.
+    func testSocketRecreatedBetweenInspectionAndActionIsNeitherProbedNorRemoved() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sock = dir.appendingPathComponent("SAME.mcp.sock")
+        try makeStaleSocket(sock)
+        try makeLock(dir.appendingPathComponent("SAME.mcp.sock.lock"), ageSeconds: 600)
+
+        var owner: LiveOwner?
+        defer { owner?.close() }
+        var inspected: [String] = []
+        let summary = lockOnlySweep(dir) { url in
+            inspected.append(url.lastPathComponent)
+            do { owner = try self.startOwner(url) } catch { XCTFail("owner bind failed: \(error)") }
+        }
+
+        XCTAssertEqual(inspected, ["SAME.mcp.sock"])
+        XCTAssertNotNil(owner)
+        XCTAssertEqual(summary.skippedHeld, 1)
+        XCTAssertEqual(summary.socketsRemoved, 0)
+        XCTAssertEqual(summary.locksRemoved, 0)
+        XCTAssertTrue(exists(dir, "SAME.mcp.sock"), "the new owner's socket survives")
+        XCTAssertTrue(exists(dir, "SAME.mcp.sock.lock"))
+        XCTAssertEqual(owner?.hasPendingConnection(), false, "the new owner's relay accept saw no probe")
+    }
+
+    /// Same race for the appex-family socket, and the owner holding the lock
+    /// through the sweep's whole scan (IPCMailbox as the session builds it).
+    func testSweepBesideALiveIPCMailboxLeavesItAlone() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let mailbox = IPCMailbox(socketURL: dir.appendingPathComponent("MBOX.sock"))
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        let summary = lockOnlySweep(dir)
+
+        XCTAssertEqual(summary.skippedHeld, 1)
+        XCTAssertTrue(exists(dir, "MBOX.sock"))
+        XCTAssertTrue(exists(dir, "MBOX.sock.lock"))
+    }
+
+    /// No sidecar means nothing proves the socket has no owner, and the only
+    /// other evidence is the probe this path must never make. It is skipped, and
+    /// the sweep does not create a sidecar a starting owner would then contend on.
+    func testLockOnlySweepSkipsASocketWithNoSidecarAndCreatesNone() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try makeStaleSocket(dir.appendingPathComponent("BARE.mcp.sock"))
+
+        let summary = lockOnlySweep(dir)
+
+        XCTAssertEqual(summary.skippedOther, 1)
+        XCTAssertEqual(summary.socketsRemoved, 0)
+        XCTAssertTrue(exists(dir, "BARE.mcp.sock"))
+        XCTAssertFalse(exists(dir, "BARE.mcp.sock.lock"))
+    }
+
+    func testLockOnlySweepDoesNotFollowASymlinkedSidecar() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try makeStaleSocket(dir.appendingPathComponent("EVIL.mcp.sock"))
+        let target = dir.appendingPathComponent("target")
+        XCTAssertTrue(FileManager.default.createFile(atPath: target.path, contents: nil))
+        try FileManager.default.createSymbolicLink(
+            at: dir.appendingPathComponent("EVIL.mcp.sock.lock"), withDestinationURL: target
+        )
+
+        let summary = lockOnlySweep(dir)
+
+        XCTAssertEqual(summary.skippedOther, 1)
+        XCTAssertTrue(exists(dir, "EVIL.mcp.sock"))
     }
 
     func testWorkerStartupFilterOwnsBothFamiliesButNotTheRendezvous() {
@@ -329,5 +459,144 @@ final class WorkerStartupSweepTests: XCTestCase {
         pending?.perform()                                      // grace period "elapses"
 
         XCTAssertEqual(cancelledAtExit, true, "the sweep is cancelled before the process terminates")
+    }
+
+    // MARK: - Idle-exit racing session admission
+    //
+    // `onIdleExit` blocks while the sweep's in-flight entry finishes. The exit
+    // decision (sessions empty -> latch `shuttingDown`) and session admission
+    // (latch clear -> insert) are each one critical section under the session
+    // lock, so a session is either in the map when the decision is made (no
+    // exit) or refused afterwards: the process never exits with a live session.
+
+    /// A session that arrives while `onIdleExit` is blocked (cancelling the
+    /// sweep) is refused, and nothing is left in the map.
+    func testAdmissionAfterTheExitDecisionIsRefused() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var manager: WorkerSessionManager?
+        defer { manager = nil }     // break the closure -> manager cycle
+        var pending: DispatchWorkItem?
+        var exits = 0
+        var admittedDuringExit: Bool?
+        manager = try makeManager(
+            directory: dir,
+            onIdleExit: {
+                exits += 1
+                admittedDuringExit = manager?.testHookInsertSession(mcpUuid: "LATE00000000")
+            },
+            idleScheduler: { _, work in pending = work }
+        )
+
+        manager?.testHookInsertSession(mcpUuid: "FIRST0000000")
+        manager?.testHookDropSession(mcpUuid: "FIRST0000000")
+        XCTAssertEqual(manager?.testHookIsShuttingDown, false)
+        pending?.perform()
+
+        XCTAssertEqual(exits, 1)
+        XCTAssertEqual(manager?.testHookIsShuttingDown, true)
+        XCTAssertEqual(admittedDuringExit, false, "a session arriving after the exit decision is refused")
+        XCTAssertEqual(manager?.testHookSessionCount, 0, "no session lives in a process that is exiting")
+        XCTAssertEqual(manager?.testHookInsertSession(mcpUuid: "AFTER0000000"), false)
+    }
+
+    /// A session admitted after the timer's first empty-check but before it
+    /// commits (the veto predicate runs in that gap) cancels the exit.
+    func testSessionAdmittedBeforeTheCommitCancelsTheExit() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var manager: WorkerSessionManager?
+        defer { manager = nil }
+        var pending: DispatchWorkItem?
+        var exits = 0
+        var racing = true
+        var admittedInGap: Bool?
+        manager = try makeManager(
+            directory: dir,
+            onIdleExit: { exits += 1 },
+            mayIdleExit: {
+                if racing { admittedInGap = manager?.testHookInsertSession(mcpUuid: "RACER0000000") }
+                return true
+            },
+            idleScheduler: { _, work in pending = work }
+        )
+
+        manager?.testHookInsertSession(mcpUuid: "FIRST0000000")
+        manager?.testHookDropSession(mcpUuid: "FIRST0000000")
+        pending?.perform()
+
+        XCTAssertEqual(admittedInGap, true)
+        XCTAssertEqual(exits, 0, "the process must not exit with a live session")
+        XCTAssertEqual(manager?.testHookIsShuttingDown, false)
+        XCTAssertEqual(manager?.testHookSessionCount, 1)
+
+        // The racer ends: idle-exit re-arms and, with the map empty, now commits.
+        racing = false
+        manager?.testHookDropSession(mcpUuid: "RACER0000000")
+        pending?.perform()
+        XCTAssertEqual(exits, 1)
+        XCTAssertEqual(manager?.testHookIsShuttingDown, true)
+    }
+
+    /// End to end through the real connection handler: a shim handshake that
+    /// lands while the exit is committed gets a clean EOF with no `{ready}`,
+    /// which `MCPShim` retries (re-wake, launchd relaunches the worker).
+    func testHandshakeDuringShutdownIsClosedWithoutReady() throws {
+        let dir = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let acceptURL = dir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
+        let clientQueued = DispatchSemaphore(value: 0)
+        let releaseLoop = DispatchSemaphore(value: 0)
+        var firstAccept = true
+        var manager: WorkerSessionManager?
+        defer { manager = nil }
+        var pending: DispatchWorkItem?
+        var outcome: String?
+        manager = WorkerSessionManager(
+            registry: try ToolRegistry(),
+            inputBridge: CGEventBridge(),
+            windowBridge: AppleScriptBridge(),
+            mailboxesDir: dir,
+            logger: logger,
+            onIdleExit: {
+                // The worker is committed to exiting. A shim handshake arrives now.
+                let client = MCPSocketClient(socketURL: acceptURL)
+                defer { client.disconnect() }
+                do {
+                    try client.connect()
+                    try client.send(try JSONEncoder().encode(["mcpUuid": "ABCDEFGHJKMN"]))
+                    clientQueued.signal()
+                    let reply = try client.receive(timeoutSeconds: 10)
+                    outcome = "replied \(String(decoding: reply, as: UTF8.self))"
+                } catch MCPSocketChannelError.closed {
+                    outcome = "closed"
+                } catch {
+                    outcome = "error \(error)"
+                }
+            },
+            idleScheduler: { _, work in pending = work },
+            acceptConnection: { listener in
+                if firstAccept {
+                    firstAccept = false
+                    XCTAssertEqual(clientQueued.wait(timeout: .now() + 5), .success)
+                    return try listener.accept()   // the handshake is already queued
+                }
+                _ = releaseLoop.wait(timeout: .now() + 5)
+                throw MCPSocketChannelError.closed
+            }
+        )
+        try manager?.startAcceptLoop(acceptURL: acceptURL)
+        defer {
+            manager?.stopAcceptLoop()
+            releaseLoop.signal()
+            manager?.waitForTestAcceptLoopExit()
+        }
+
+        manager?.testHookInsertSession(mcpUuid: "FIRST0000000")
+        manager?.testHookDropSession(mcpUuid: "FIRST0000000")
+        pending?.perform()
+
+        XCTAssertEqual(outcome, "closed", "refused with EOF before {ready}, never a session")
+        XCTAssertEqual(manager?.testHookSessionCount, 0)
     }
 }

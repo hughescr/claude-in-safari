@@ -226,16 +226,23 @@ enum SocketLockFile {
         case raced
     }
 
-    /// - Parameter afterFlock: test seam, called with the 0-based attempt number
-    ///   right after a successful flock and before the identity check, to
-    ///   simulate a reaper unlink/recreate landing in that window.
+    /// - Parameters:
+    ///   - createIfMissing: owners create the sidecar (`true`, the default). A
+    ///     reaper must NOT: creating it would make a starting owner see a
+    ///     contended lock, and a socket with no sidecar has no owner we can
+    ///     prove dead. With `false`, a missing sidecar is `.failed(errno: ENOENT)`.
+    ///   - afterFlock: test seam, called with the 0-based attempt number
+    ///     right after a successful flock and before the identity check, to
+    ///     simulate a reaper unlink/recreate landing in that window.
     static func openLocked(
         path: String,
+        createIfMissing: Bool = true,
         maxAttempts: Int = 5,
         afterFlock: (Int) -> Void = { _ in }
     ) -> Outcome {
+        let openFlags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | (createIfMissing ? O_CREAT : 0)
         for attempt in 0..<maxAttempts {
-            let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            let fd = Darwin.open(path, openFlags, 0o600)
             guard fd >= 0 else {
                 let e = errno
                 return e == ELOOP ? .symlink : .failed(errno: e)

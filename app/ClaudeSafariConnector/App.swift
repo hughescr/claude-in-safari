@@ -486,15 +486,17 @@ struct ClaudeSafariConnectorApp {
         // makes the bind fail instead). The only sync cleanup is the two-unlink
         // legacy `mailbox.sock` removal above.
         //
-        // Concurrency: the sweep skips sockets born since process start (the
-        // cut-off below), so it never connect-probes a live session's socket;
-        // fresh sidecars are under the 5-minute age floor; flock + inode
-        // identity guard everything else. Idle-exit stops it via `sweepControl`.
+        // Concurrency: the sweep runs in `ReaperStrategy.lockOnly`. It NEVER
+        // connect-probes (a probe could be accepted as a live session's one
+        // relay connection). Every live socket owner holds its `<sock>.lock`
+        // flock for its whole life, so the sweep takes that lock first
+        // (identity-verified, no create): contended = live, skip; held = no
+        // owner can exist, so unlink under it. Fresh sidecars are under the
+        // 5-minute age floor. Idle-exit stops it via `sweepControl`.
         // Runs on EVERY launchd re-launch (a new process per wakeup): a
         // SIGKILL'd prior worker's stragglers are reaped by the next launch;
         // anything an idle-exit cut short is continued by the one after.
         let sweepControl = SweepControl()
-        let sweepCutoff = Date()
 
         // ── Shared native bridges (stateless w.r.t. routing) ─────────────────
         let inputBridge: InputEventBridge = CGEventBridge()
@@ -601,7 +603,7 @@ struct ClaudeSafariConnectorApp {
                     reaperSweep(
                         mailboxesDir: mailboxesDir,
                         logger: logger,
-                        skipEntriesCreatedAtOrAfter: sweepCutoff,
+                        strategy: .lockOnly,
                         filter: workerStartupSweepFilter,
                         runEntry: sweepControl.runEntry
                     )
@@ -722,32 +724,34 @@ struct ClaudeSafariConnectorApp {
     }
 
     /// - Parameters:
-    ///   - skipEntriesCreatedAtOrAfter: when set, sockets created at/after this
-    ///     instant are skipped (counted `skippedRecent`). A sweep that runs
-    ///     CONCURRENTLY with live sessions (the worker's) passes its process-start
-    ///     time so it never connect-probes a session socket created since launch:
-    ///     a probe could be accepted as the session's relay connection.
+    ///   - strategy: how a socket's liveness is decided (see `ReaperStrategy`).
+    ///     A sweep that runs CONCURRENTLY with live session owners (the
+    ///     worker's) must use `.lockOnly`; the default `.probeThenLock` is for
+    ///     callers that run synchronously before they create sockets of their own.
     ///   - filter: which directory entries this sweep owns. Defaults to
     ///     `appexSockPredicate` so the existing MCP-server call site is unchanged.
     ///   - runEntry: runs one candidate's work; returning false stops the sweep
     ///     (idle-exit cancellation, see `SweepControl`). Defaults to always run.
     ///   - monotonicNow: clock for the summary's duration; injectable for tests.
+    ///   - afterInspect: test seam for `.lockOnly`, called with the socket path
+    ///     after the sweep's first lstat and before it takes the sidecar lock,
+    ///     to simulate an owner replacing the socket in that window.
     /// - Returns: what the sweep did; the same summary is logged.
     @discardableResult
     static func reaperSweep(
         mailboxesDir: URL,
         logger: Logger,
-        skipEntriesCreatedAtOrAfter: Date? = nil,
+        strategy: ReaperStrategy = .probeThenLock,
         filter: (URL) -> Bool = ClaudeSafariConnectorApp.appexSockPredicate,
         runEntry: (() -> Void) -> Bool = { $0(); return true },
-        monotonicNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        monotonicNow: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        afterInspect: @escaping (URL) -> Void = { _ in }
     ) -> ReaperSummary {
         let startedAt = monotonicNow()
         var summary = ReaperSummary()
         sweepDirectory(
             mailboxesDir: mailboxesDir, logger: logger, summary: &summary,
-            skipEntriesCreatedAtOrAfter: skipEntriesCreatedAtOrAfter,
-            filter: filter, runEntry: runEntry
+            strategy: strategy, filter: filter, runEntry: runEntry, afterInspect: afterInspect
         )
         summary.duration = monotonicNow() - startedAt
         logger.info("\(summary.logLine, privacy: .public)")
@@ -758,9 +762,10 @@ struct ClaudeSafariConnectorApp {
         mailboxesDir: URL,
         logger: Logger,
         summary: inout ReaperSummary,
-        skipEntriesCreatedAtOrAfter: Date?,
+        strategy: ReaperStrategy,
         filter: (URL) -> Bool,
-        runEntry: (() -> Void) -> Bool
+        runEntry: (() -> Void) -> Bool,
+        afterInspect: @escaping (URL) -> Void
     ) {
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(
@@ -773,7 +778,6 @@ struct ClaudeSafariConnectorApp {
         summary.listed = contents.count
 
         let cutoff = Date().timeIntervalSince1970 - reaperLockMinimumAge
-        let createdCutoff = skipEntriesCreatedAtOrAfter.map { Int($0.timeIntervalSince1970) }
         let flockFn: @convention(c) (Int32, Int32) -> Int32 = unsafeBitCast(
             dlsym(UnsafeMutableRawPointer(bitPattern: -2), "flock")!,
             to: (@convention(c) (Int32, Int32) -> Int32).self
@@ -820,6 +824,46 @@ struct ClaudeSafariConnectorApp {
             return filter(companion) ? companion : nil
         })
 
+        // `.lockOnly` removal for a socket that exists: ownership is decided by the
+        // sidecar flock alone, never by a probe. Every live owner (IPCMailbox,
+        // MCPSocketListener via `SocketLockFile.openLocked`) takes that lock
+        // BEFORE it creates or replaces the socket and holds it until after it has
+        // unlinked the socket, so while we hold it no live owner can exist and a
+        // socket we find now cannot be one. Socket replacement between our first
+        // lstat and the lock is harmless: an owner that recreated it holds the
+        // lock (we are contended and leave it alone), and we re-lstat under the lock.
+        //
+        // A socket with NO sidecar is skipped, not created-and-locked as the probing
+        // sweep does: without the sidecar nothing proves the socket has no owner,
+        // creating one would make a starting owner see a contended lock, and the
+        // only way to learn more is the probe this path must never do. Owners
+        // create the sidecar before the socket and only ever remove it while
+        // holding the lock with the socket already gone, so a socket without
+        // a sidecar is not something this code base produces.
+        func lockOnlyReap(_ sockURL: URL) {
+            let path = sockURL.path
+            switch SocketLockFile.openLocked(path: path + ".lock", createIfMissing: false) {
+            case .contended:
+                summary.skippedHeld += 1
+                logger.info("Reaper: lock held by live owner at \(path, privacy: .public); skipping")
+            case .locked(let lockFd):
+                defer { Darwin.close(lockFd) }
+                var current = stat()
+                if lstat(path, &current) == 0 {
+                    guard current.st_mode & S_IFMT == S_IFSOCK, Darwin.unlink(path) == 0 else {
+                        summary.skippedOther += 1
+                        return
+                    }
+                    logger.info("Reaper: unlinked stale socket at \(path, privacy: .public)")
+                    summary.socketsRemoved += 1
+                }
+                tally(reapOldLock(socketURL: sockURL, heldFD: lockFd))
+            case .failed, .symlink, .raced:
+                summary.skippedOther += 1
+                logger.info("Reaper: no lockable sidecar for \(path, privacy: .public); skipping")
+            }
+        }
+
         func sweepEntry(_ sockURL: URL) {
             var socketStat = stat()
             if lstat(sockURL.path, &socketStat) != 0 {
@@ -827,8 +871,9 @@ struct ClaudeSafariConnectorApp {
                 return
             }
             guard socketStat.st_mode & S_IFMT == S_IFSOCK else { return }
-            if let createdCutoff, socketStat.st_birthtimespec.tv_sec >= createdCutoff {
-                summary.skippedRecent += 1
+            if strategy == .lockOnly {
+                afterInspect(sockURL)
+                lockOnlyReap(sockURL)
                 return
             }
             let path = sockURL.path
