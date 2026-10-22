@@ -238,8 +238,8 @@ final class AppState: ObservableObject {
                 withName: "csc:probe",
                 toExtensionWithIdentifier: AppConstants.extensionBundleId,
                 userInfo: nil
-            ) { error in
-                Task { @MainActor [weak self] in
+            ) { [weak self] error in
+                Task { @MainActor in
                     guard let self else { continuation.resume(); return }
                     if let nsErr = error as NSError?, nsErr.code == 1 {
                         // Error code 1 is the canonical "extension not found /
