@@ -566,7 +566,7 @@ codesign --verify --deep --strict --verbose=2 "${APPEX_PATH}" \
 
 step "Confirming Developer ID signature"
 SIGNING_INFO="$(codesign -dvvv "${APP_PATH}" 2>&1)"
-if ! echo "${SIGNING_INFO}" | grep -q "Authority=Developer ID Application:"; then
+if ! grep -q "Authority=Developer ID Application:" <<<"${SIGNING_INFO}"; then
     echo "Signing info dump:" >&2
     echo "${SIGNING_INFO}" >&2
     die "The .app is NOT signed with a Developer ID Application cert."
@@ -591,7 +591,7 @@ echo "Embedded profiles present in both .app and .appex"
 # (it disappears from Develop → Web Extension Background Content entirely).
 step "Confirming the .appex profile authorizes App Groups"
 APPEX_PROFILE_XML="$(security cms -D -i "${APPEX_PROFILE}" 2>/dev/null)"
-if ! echo "${APPEX_PROFILE_XML}" | grep -q "com.apple.security.application-groups"; then
+if ! grep -q "com.apple.security.application-groups" <<<"${APPEX_PROFILE_XML}"; then
     echo "Profile entitlements:" >&2
     echo "${APPEX_PROFILE_XML}" | sed -n '/<key>Entitlements<\/key>/,/<\/dict>/p' >&2
     die "Extension's profile does not authorize com.apple.security.application-groups. \
@@ -637,7 +637,7 @@ echo "${NOTARY_OUTPUT}"
 SUBMISSION_ID="$(echo "${NOTARY_OUTPUT}" | grep -E "^\s*id:" | head -1 | awk '{print $2}')"
 
 # Check for Accepted status.
-if ! echo "${NOTARY_OUTPUT}" | grep -q "status: Accepted"; then
+if ! grep -q "status: Accepted" <<<"${NOTARY_OUTPUT}"; then
     echo >&2
     echo "Notarization was NOT accepted. Fetching Apple log for details..." >&2
     if [[ -n "${SUBMISSION_ID}" ]]; then

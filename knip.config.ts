@@ -26,8 +26,11 @@ const config: KnipConfig = {
     // The `validate:swift-fixtures` script shells out to `swift` (Apple's Swift
     // toolchain), which is provided by Xcode/CommandLineTools, not npm. Tell
     // knip not to flag it as a missing binary.
+    // The `test:scripts` script runs `shellcheck` (Homebrew), not an npm
+    // package, for the same reason.
     ignoreBinaries: [
         'swift',
+        'shellcheck',
     ],
     ignoreDependencies: [
         // Required by ESLint config plugins via peer relationships
