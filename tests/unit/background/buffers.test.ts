@@ -348,6 +348,14 @@ describe('BufferStore.snapshot', () => {
         expect(snap.network[2]).toHaveLength(1);
     });
 
+    it('network entries keep the optional captureError field through push/drain/snapshot', () => {
+        const store = new BufferStore();
+        const entry: CapturedNetworkRequest = { t: 1, type: 'fetch', method: 'POST', url: 'https://x', captureError: 'request-clone: boom' };
+        store.push(3, { kind: 'captured', channel: 'network', entry });
+        expect(store.drainNetwork(3)[0]?.captureError).toBe('request-clone: boom');
+        expect(store.snapshot().network[3]?.[0]?.captureError).toBe('request-clone: boom');
+    });
+
     it('snapshot is a copy — mutations do not affect the live store', () => {
         const store = new BufferStore();
         store.push(1, consolePayload('original'));

@@ -51,6 +51,12 @@ export interface DrainConsoleEntry {
  * Both flag whether the corresponding body string was cut to fit
  * MAX_BODY_BYTES; readers can distinguish a body that legitimately ends at
  * the cap from one that overflowed.
+ *
+ * `captureError` (`<stage>: <reason>` from a fixed vocabulary that never
+ * carries page text, `; `-joined, at most 256 characters) is set when the
+ * shim skipped or failed an observation of the request; it is distinct
+ * from `error` (the request's own failure). It is request-side/diagnostic and
+ * is therefore kept by every `details` projection.
  */
 export interface DrainNetworkEntry {
     t:                  number
@@ -66,6 +72,7 @@ export interface DrainNetworkEntry {
     responseBody?:      string
     responseTruncated?: boolean
     error?:             string
+    captureError?:      string
 }
 
 /**

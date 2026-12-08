@@ -166,15 +166,21 @@ function findRuntime(): RuntimeLike | undefined {
  * Send a runtime message and silently swallow any rejection from the
  * returned promise. The `chrome.runtime.sendMessage` polyfill returns a
  * Promise; the raw `chrome` API returns undefined. Either way we don't await.
+ *
+ * Returns `false` only when the send threw synchronously. An asynchronous
+ * rejection arrives after the caller has moved on, so it is swallowed here
+ * and cannot be reported in-band.
  */
-function sendAndSwallow(runtime: RuntimeLike, payload: CapturedPayload): void {
+function sendAndSwallow(runtime: RuntimeLike, payload: CapturedPayload): boolean {
     try {
         const result = runtime.sendMessage(payload);
         if(isPromiseLike(result)) {
             (result as Promise<unknown>).catch(swallowAsyncReject);
         }
+        return true;
     } catch{
-        // Sync throw — swallow per docstring.
+        // Sync throw — swallowed, reported to the caller as not delivered.
+        return false;
     }
 }
 
@@ -212,17 +218,29 @@ function swallowAsyncReject(err: unknown): void {
  *      content-script world forwards it to the background.
  *
  * Errors at the boundary are swallowed: the shim is a best-effort capture and
- * must never break page execution. We deliberately do not log here — the only
- * available logger would be `console.*`, which we are in the middle of
- * overriding.
+ * must never break page execution, so this function never throws. We
+ * deliberately do not log here — the only available logger would be
+ * `console.*`, which we are in the middle of overriding.
+ *
+ * Returns whether the payload was handed off: `false` when every synchronous
+ * delivery step threw (e.g. a `DataCloneError` from `postMessage` on an entry
+ * that cannot be structured-cloned) or no delivery path exists, so a caller
+ * can retry with a smaller payload. `true` means the synchronous hand-off
+ * succeeded; an asynchronous `runtime.sendMessage` rejection that happens
+ * later is swallowed and cannot be reported back.
  */
-export function dispatchCaptured(channel: ShimChannel, entry: CapturedConsoleMessage | CapturedNetworkRequest): void {
+export function dispatchCaptured(channel: ShimChannel, entry: CapturedConsoleMessage | CapturedNetworkRequest): boolean {
     const payload: CapturedPayload = { kind: 'captured', channel, entry };
 
-    const runtime = findRuntime();
+    let runtime: RuntimeLike | undefined;
+    try {
+        runtime = findRuntime();
+    } catch{
+        // A hostile `chrome` global (throwing getter): no delivery path.
+        return false;
+    }
     if(runtime !== undefined) {
-        sendAndSwallow(runtime, payload);
-        return;
+        return sendAndSwallow(runtime, payload);
     }
 
     // M3: use the dedicated port when available. Port messages only reach the
@@ -233,10 +251,12 @@ export function dispatchCaptured(channel: ShimChannel, entry: CapturedConsoleMes
     if(pageWorldPort !== undefined) {
         try {
             pageWorldPort.postMessage(payload);
+            return true;
         } catch{
-            // Swallow — port may have been closed (e.g. extension reload).
+            // Port may have been closed (e.g. extension reload), or the entry
+            // is not cloneable.
+            return false;
         }
-        return;
     }
 
     // Page-world fallback: broadcast postMessage. The content-script trampoline
@@ -244,7 +264,7 @@ export function dispatchCaptured(channel: ShimChannel, entry: CapturedConsoleMes
     // party listeners will also wake and must filter our marker out.
     const win = (globalThis as { window?: { postMessage?: (msg: unknown, target: string) => void } }).window;
     if(win?.postMessage === undefined) {
-        return;
+        return false;
     }
     const envelope: MarkerEnvelope = {
         [POSTMESSAGE_MARKER]: true,
@@ -252,8 +272,9 @@ export function dispatchCaptured(channel: ShimChannel, entry: CapturedConsoleMes
     };
     try {
         win.postMessage(envelope, '*');
+        return true;
     } catch{
-        // Swallow.
+        return false;
     }
 }
 

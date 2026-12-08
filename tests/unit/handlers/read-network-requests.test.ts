@@ -319,6 +319,16 @@ describe('read_network_requests', () => {
                 return result.requests[0]!; // toHaveLength(1) asserted above
             }
 
+            it('captureError is passed through untouched under every details mode', async () => {
+                const flagged: DrainNetworkEntry = { ...makeRich('https://api.example.com/c'), captureError: 'headers: boom' };
+                const store = makeStore({ '8': [flagged] });
+                const handler = buildReadNetworkRequestsHandler(store.source);
+                for(const details of ['all', 'headers', 'none'] as const) {
+                    const entry = only(await handler({ tabId: 8, details }, {}));
+                    expect(entry.captureError).toBe('headers: boom');
+                }
+            });
+
             it('defaults to "all" when details is omitted (backward compatibility)', async () => {
                 const store = makeStore({ '8': [makeRich('https://api.example.com/x')] });
                 const handler = buildReadNetworkRequestsHandler(store.source);

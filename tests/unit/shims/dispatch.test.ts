@@ -69,6 +69,61 @@ describe('dispatchCaptured', () => {
         expect(payload.channel).toBe('console');
         expect(payload.entry).toEqual(sampleConsole);
     });
+
+    it('returns true when the payload is handed off via window.postMessage', () => {
+        env = setupPageEnv();
+        expect(dispatchCaptured('console', sampleConsole)).toBe(true);
+        expect(env.window._posted).toHaveLength(1);
+    });
+
+    it('returns true when the payload is handed off via runtime.sendMessage', () => {
+        env = setupPageEnv({ withRuntime: true });
+        expect(dispatchCaptured('console', sampleConsole)).toBe(true);
+        expect(env.runtime?._sent).toHaveLength(1);
+    });
+
+    it('returns false (and does not throw) when window.postMessage throws synchronously', () => {
+        env = setupPageEnv();
+        env.window.postMessage = () => {
+            throw new Error('DataCloneError');
+        };
+        let result: boolean | undefined;
+        expect(() => {
+            result = dispatchCaptured('console', sampleConsole);
+        }).not.toThrow();
+        expect(result).toBe(false);
+    });
+
+    it('returns false when runtime.sendMessage throws synchronously', () => {
+        env = setupPageEnv({ withRuntime: true });
+        const runtime = env.runtime;
+        if(runtime === undefined) {
+            throw new Error('expected a fake runtime');
+        }
+        runtime.sendMessage = () => {
+            throw new Error('Extension context invalidated');
+        };
+        expect(dispatchCaptured('console', sampleConsole)).toBe(false);
+    });
+
+    it('returns true for an asynchronous runtime.sendMessage rejection (cannot be reported)', async () => {
+        env = setupPageEnv({ withRuntime: true });
+        const runtime = env.runtime;
+        if(runtime === undefined) {
+            throw new Error('expected a fake runtime');
+        }
+        let settled = false;
+        runtime.sendMessage = async () => {
+            await Promise.resolve();
+            settled = true;
+            throw new Error('async reject');
+        };
+        expect(dispatchCaptured('console', sampleConsole)).toBe(true);
+        // The rejection is swallowed inside dispatch (no unhandled rejection).
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(settled).toBe(true);
+    });
 });
 
 describe('installPostMessageTrampoline', () => {

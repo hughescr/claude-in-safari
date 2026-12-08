@@ -9,6 +9,14 @@
  *
  * Idempotent: a repeat install on the same window is a no-op.
  *
+ * **Transparency beats capture (fetch).** The page's request, result, error
+ * and timing must be exactly what they would be without the shim. The fetch
+ * capture observes only through natives captured from the target realm at
+ * install and through plain own data properties; when an observation would
+ * need a page-visible side effect it is skipped and the entry says so in
+ * `captureError` (fixed vocabulary, never page text). See the fetch section
+ * below for the exact rules.
+ *
  * **Scope of capture (and what we deliberately miss).** Only the page-world
  * `fetch` and `XMLHttpRequest` APIs are monkey-patched here. The following
  * are intentionally **NOT** intercepted, because Safari Web Extensions
@@ -39,9 +47,13 @@
  *
  * For request and response bodies declared as
  * `application/x-www-form-urlencoded`, the same parameter-name set used for
- * URL queries is redacted within the body. JSON, multipart, and other
- * content types are NOT redacted (the keys vary too widely to do safely);
- * the body cap is the only mitigation for those.
+ * URL queries is redacted within the body. A fetch request or response body
+ * whose effective content type is UNKNOWN (absent, or unreadable without a
+ * page-visible side effect) is treated the same way (it is redacted only if
+ * it parses as form data with a sensitive key); the fetch section below says
+ * how the effective type is derived. JSON, multipart, and
+ * other content types are NOT redacted (the keys vary too widely to do
+ * safely); the body cap is the only mitigation for those.
  */
 
 import { dispatchCaptured } from './dispatch';
@@ -50,23 +62,22 @@ import { dispatchCaptured } from './dispatch';
 export const MAX_BODY_BYTES = 64 * 1024;
 
 /**
- * Maximum time (ms) the capture pipeline is allowed to hold a cloned response
- * body reader open. Open-ended / streamed responses that never deliver `done:
- * true` would otherwise keep the clone tee alive indefinitely; this bound
- * ensures they are cancelled and the accumulated bytes dispatched promptly.
- * Placed next to {@link MAX_BODY_BYTES} so both budget constants stay together.
+ * Maximum time (ms) the capture pipeline is allowed to hold a cloned body
+ * reader open. Open-ended / streamed bodies that never deliver `done: true`
+ * would otherwise keep the clone tee alive indefinitely; this bound ensures
+ * they are cancelled and the accumulated bytes dispatched promptly. Placed
+ * next to {@link MAX_BODY_BYTES} so both budget constants stay together.
  */
 export const CAPTURE_TIMEOUT_MS = 5000;
 
 /**
  * H-05: cadence (ms) at which the fetch shim re-checks whether the page has
  * reassigned `window.fetch` above our wrapper. When a reassignment is detected,
- * we re-wrap the page's wrapper so capture continues — without writing back to
- * `window.fetch` (which would retrigger the page's own setter and the
- * c681fdc-era Next.js TypeError).
+ * we re-wrap the page's wrapper so capture continues (see
+ * {@link installFetchRewrapPoll} for the exact rules).
  *
  * 750 ms is a deliberate balance: long enough that the per-tick overhead is
- * negligible (one strict-equality check per page per second on average); short
+ * negligible (one descriptor lookup per page per tick); short
  * enough that capture is restored before the typical AJAX-heavy SPA bootstrap
  * (which on GitHub/MDN finishes its initial `fetch` flurry within ~1-2 s of
  * first paint).
@@ -159,6 +170,17 @@ const SENSITIVE_QUERY_PARAMS: ReadonlySet<string> = new Set([
 
 /** Sentinel placeholder substituted for redacted values. */
 export const REDACTED_PLACEHOLDER = '<redacted>';
+
+/**
+ * Shared encoder/decoder used to measure UTF-8 byte length and truncate
+ * strings on a character boundary. Both are stateless so module-level
+ * instances are fine. Mirrors the philosophy from `console.ts` — we
+ * deliberately measure *bytes* (not JS string `.length`, which counts
+ * UTF-16 code units) so a body of mostly multi-byte characters can't
+ * smuggle 2× to 4× the apparent size through the cap.
+ */
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8');
 
 /**
  * Redact sensitive query parameters in a URL string. Returns the input
@@ -289,7 +311,8 @@ function redactUrlFragment(hashWithLeadingHash: string): string {
  * Redact sensitive header values in-place on the supplied dict. Returns the
  * same reference for chaining. Header-name comparison is case-insensitive
  * but the dict is expected to already be lowercased by the caller (which
- * matches how `mergeHeaders` and `parseRawHeaders` build their output).
+ * matches how the fetch header readers and `parseRawHeaders` build their
+ * output).
  *
  * Both credential-bearing headers ({@link SENSITIVE_HEADERS}) and PII-bearing
  * headers ({@link PII_HEADERS}) are redacted. They're tracked in separate
@@ -368,24 +391,21 @@ function isFormEncoded(contentType: string | undefined): boolean {
 }
 
 /**
- * Apply form-encoded body redaction if `headers` indicates the body is
+ * XHR: apply form-encoded body redaction if `headers` indicates the body is
  * form-encoded. Returns the (possibly redacted) body. A `null`/`undefined`
- * body or a non-string body sentinel (e.g. `[unread body: Blob]`) is passed
- * through untouched.
+ * body, or a body that is our own `[unread body: …]` placeholder
+ * (`isPlaceholder`, carried as an explicit flag — never inferred from the
+ * text, so a real body that happens to start with that text is still
+ * redacted), is passed through untouched.
  */
-function maybeRedactBody(body: string | null | undefined, headers: Record<string, string> | undefined): string | null | undefined {
-    if(typeof body !== 'string' || body === '') {
+function maybeRedactBody(body: string | null | undefined, headers: Record<string, string> | undefined, isPlaceholder: boolean): string | null | undefined {
+    if(typeof body !== 'string' || body === '' || isPlaceholder) {
         return body;
     }
     if(headers === undefined) {
         return body;
     }
     if(!isFormEncoded(headers['content-type'])) {
-        return body;
-    }
-    // Sentinels emitted by readInitBody / serializeXhrBody for unreadable
-    // bodies start with `[unread body:`. Don't try to redact those.
-    if(body.startsWith('[unread body:')) {
         return body;
     }
     return redactFormEncodedBody(body);
@@ -411,7 +431,7 @@ export interface CapturedNetworkRequest {
      * MAX_BODY_BYTES cap. Mirrors {@link responseTruncated} so callers can
      * distinguish a body that legitimately ends at the cap from one that
      * was cut. Only applies to readable string bodies — `[unread body: …]`
-     * sentinels are never truncated and do not set this flag.
+     * placeholders are never truncated and do not set this flag.
      */
     requestTruncated?:  boolean
     status?:            number
@@ -420,6 +440,17 @@ export interface CapturedNetworkRequest {
     responseTruncated?: boolean
     /** Network error / aborted, if the request never produced a response. */
     error?:             string
+    /**
+     * Set when OUR capture machinery skipped or failed an observation of this
+     * request (as opposed to {@link error}, which is the request's own
+     * failure). Format: `<stage>: <reason>`, multiple failures joined with
+     * `; `, capped at 256 characters (whole items only). Both parts come from
+     * the fixed vocabulary in {@link CaptureStage} / {@link CaptureReason};
+     * it never carries page-supplied text. The page's request/response were
+     * NOT affected; fields the failing stage would have populated may be
+     * missing or partial.
+     */
+    captureError?:      string
 }
 
 const INSTALL_MARKER_FETCH = Symbol.for('csc.shims.network.fetch.installed');
@@ -427,9 +458,10 @@ const INSTALL_MARKER_XHR = Symbol.for('csc.shims.network.xhr.installed');
 
 /**
  * Slice of the global `fetch` we override. The native signature accepts
- * `RequestInfo | URL`; we type loosely to avoid pulling DOM lib.
+ * `RequestInfo | URL`; we type loosely to avoid pulling DOM lib, and the
+ * return is `unknown` because a page wrapper may return anything.
  */
-type FetchFn = (input: unknown, init?: unknown) => Promise<unknown>;
+type FetchFn = (...args: unknown[]) => unknown;
 
 interface FetchTarget {
     fetch?:              FetchFn
@@ -483,54 +515,1708 @@ export function installNetworkShim(
 }
 
 // ─────────────────────────── fetch ───────────────────────────────────────
+//
+// TRANSPARENCY BEATS CAPTURE. The page's request, result, error and timing
+// must be exactly what they would be without the shim.
+//
+//   - Observation goes only through natives captured from the target realm
+//     at install (`Request.prototype` url/method/headers/bodyUsed/body
+//     getters and `clone`; `Response.prototype` status/headers/body/bodyUsed
+//     getters and `clone`; the `URL.prototype.href` getter;
+//     `Headers.prototype.forEach`; `Promise.prototype.then`; the stream
+//     reader methods; the `DOMException.prototype` name/message getters; the
+//     `Date.now` clock and the timer pair), invoked with `Reflect.apply`. A
+//     native accessor throws a TypeError for anything that is not a genuine
+//     instance — a Proxy included, without running its traps — so the call
+//     doubles as the brand check. Capture never invokes page getters,
+//     `toString`, iterators or an overridden `clone` on requests, responses,
+//     `init` or rejection reasons, and never reads `.then` off the page's
+//     result. Exception: a Proxy passed as `init`, as `init.headers` or as a
+//     rejection reason observes its `getOwnPropertyDescriptor`, `ownKeys` and
+//     `getPrototypeOf` traps (descriptor reads cannot avoid them), and a
+//     Proxy returned as the result observes `getPrototypeOf` / `ownKeys`.
+//   - `init` members are read with `Object.getOwnPropertyDescriptor`; only
+//     own DATA properties are used. An accessor, or a member found only on
+//     the prototype chain, is skipped (the native fetch still reads it as
+//     usual); a skipped `init.method` makes the entry's method `<unknown>`.
+//     `init.headers` is read as a genuine array of pairs, a native Headers
+//     or a plain record; any other iterable (e.g. a Map) is skipped, never
+//     iterated.
+//   - Whatever is skipped or fails is recorded in `captureError` with a
+//     fixed `<stage>: <reason>` vocabulary ({@link CaptureStage} ×
+//     {@link CaptureReason}). Page-supplied text (error messages, header
+//     values, URLs, bodies) never goes into it. Fixed placeholders in other
+//     fields: `url` `<unreadable>`, `method` `<unknown>`, `error`
+//     `<non-error rejection>`. The request's own `error` is built only from
+//     an own data `message` string (or a native DOMException's), the `name`
+//     found as a data property, or a string reason, as `name: message`
+//     capped at 256 characters; anything else is `<non-error rejection>`.
+//   - `response: natives unavailable` means the Response natives could not
+//     be captured at install, so no response is observed;
+//     `response: not a native Response` means the fulfilment value failed the
+//     brand check and was handed back untouched; `response: non-native
+//     promise` means the page's fetch returned something other than a native
+//     promise, so its outcome was not observed at all.
+//   - Redaction uses the effective content type, derived as Fetch does: an
+//     explicit content-type in the effective (replacement) headers, else for
+//     an own-data `init.body` the body kind's type (URLSearchParams → form,
+//     string → text/plain). Unreadable replacement headers or an unobservable
+//     response content type make the type UNKNOWN, and an unknown or absent
+//     type is redacted conservatively (as form data, if it parses as such).
+//   - The whole capture setup before the inner call sits in one outer
+//     try/catch whose handler only disables capture for that call; `inner`
+//     is then called exactly once with the original receiver and arguments.
+//     Everything after the inner call is fenced too; nothing in capture can
+//     throw into, or delay, the page.
+//
+// Accepted side effects and limits (also in docs/PROTOCOL.md):
+//   - On the normal path the page gets a promise derived with the native
+//     `then`: one extra reaction (a microtask); the fulfilment value and the
+//     rejection reason are the very same objects. A fulfilment value that
+//     itself has a `then` member is re-assimilated per the Promise spec.
+//   - A native Request with a body is cloned with the captured native
+//     `clone`, which tees its stream: afterwards `request.body` is a NEW
+//     stream object (still unlocked, `bodyUsed` still false, every byte
+//     still sent), the stream object the page obtained earlier is locked to
+//     the tee, and a later cancellation reaches the underlying source with
+//     the tee's combined reasons and timing. With N stacked wrappers of ours
+//     the Request is teed N times; the outer wrappers cancel their branches
+//     immediately.
+//   - The clone of a request or response is used only when it is a different
+//     object whose captured `body` stream differs from the original's (both
+//     before and after the clone); otherwise it is neither read nor
+//     cancelled (`clone unavailable`). No clone is taken when the stream
+//     reader / cancel natives needed to read and release it are missing.
+//   - The size and time bounds rely on the native timers and stream readers
+//     captured at install. If the shim is installed after the page replaced
+//     those natives, the affected observation is skipped where that is
+//     detectable (the alias checks above) but it cannot always be detected.
+//   - Layered wrappers are de-duplicated by a synchronous frame stack (see
+//     {@link FetchShimState.frame}): the INNERMOST wrapper of ours reached
+//     captures and the enclosing ones discard. A page wrapper that forwards
+//     to an inner wrapper of ours ASYNCHRONOUSLY yields two entries; one that
+//     synchronously issues a DIFFERENT fetch through an inner wrapper and
+//     forwards the main call elsewhere or later loses the outer entry for the
+//     main call; and with no inner wrapper reached, a non-native promise from
+//     the page's fetch leaves the entry without response fields
+//     (`response: non-native promise`).
 
 /**
- * Build and dispatch an error-shaped network entry for a failed fetch. Used
- * by both the original-fetch-rejected path and the capture-pipeline-error path
- * so both emit a consistent entry shape to `read_network_requests`.
- *
- * Extracted to a standalone function so `installFetchShim` can call it from
- * inside `.then()` handlers without creating nested promise chains (the
- * `promise/no-nesting` rule fires when `.catch()` is chained on a promise
- * created inside a `.then()` callback).
+ * Intrinsic `Promise` constructor, taken when this bundle evaluates (before
+ * any page script can replace `window.Promise`, as zone.js does). Capture
+ * code builds its own promises from it and never calls `.then`/`.catch` on a
+ * promise (zone.js also patches `Promise.prototype.then`); it uses `await`,
+ * which does not go through the patchable method.
  */
-function dispatchFetchError(err: unknown, meta: FetchMeta, start: number): void {
-    const entry: CapturedNetworkRequest = {
-        t:          start,
-        durationMs: Date.now() - start,
-        type:       'fetch',
-        method:     meta.method,
-        url:        meta.url,
-        error:      err instanceof Error ? err.message : String(err),
+const IntrinsicPromise = Promise;
+
+/*
+ * Intrinsics taken when this bundle evaluates (document start, before any page
+ * script), so a page that later replaces `Reflect.apply`, `Object.*` or a
+ * `String.prototype` method cannot run code inside capture through them.
+ * Capture code also avoids `Array.prototype` methods and array iteration
+ * (index loops and index assignment only).
+ */
+const reflectApply = Reflect.apply;
+const reflectOwnKeys = Reflect.ownKeys;
+const getOwnDescriptor = Object.getOwnPropertyDescriptor;
+const getPrototype = Object.getPrototypeOf;
+const defineOwn = Object.defineProperty;
+const hasOwn = Object.hasOwn;
+const isArray = Array.isArray;
+// Detached on purpose: only ever invoked through `reflectApply` with an explicit receiver.
+// eslint-disable-next-line @typescript-eslint/unbound-method -- captured intrinsic, always called via Reflect.apply with a string receiver
+const stringToLowerCase = String.prototype.toLowerCase;
+// eslint-disable-next-line @typescript-eslint/unbound-method -- captured intrinsic, always called via Reflect.apply with a string receiver
+const stringToUpperCase = String.prototype.toUpperCase;
+// eslint-disable-next-line @typescript-eslint/unbound-method -- captured intrinsic, always called via Reflect.apply with a string receiver
+const stringSlice = String.prototype.slice;
+
+/** Placeholder URL when the input is neither a string, a native URL nor a native Request. */
+const UNREADABLE_URL = '<unreadable>';
+
+/** The entry's method when `init.method` exists but could not be observed (or a Request's method could not be read). */
+const UNKNOWN_METHOD = '<unknown>';
+
+/** The request's `error` text when the rejection reason is neither a string nor an error with an observable message. */
+const NON_ERROR_REJECTION = '<non-error rejection>';
+
+/** Cap on the request's `error` text, in UTF-16 code units (never splitting a surrogate pair). */
+const MAX_ERROR_CHARS = 256;
+
+/** Prototypes walked (beyond the reason itself) when looking for an error's `name` data property. */
+const MAX_ERROR_NAME_DEPTH = 4;
+
+/** Cap on the joined `captureError` string (whole `<stage>: <reason>` items only). */
+const MAX_CAPTURE_ERROR_CHARS = 256;
+
+/** Cap on header entries examined from one `init.headers` value. */
+const MAX_HEADER_ENTRIES = 256;
+
+/** Cap on prototype-chain depth walked when looking for an inherited `init` member or `Symbol.iterator`. */
+const MAX_PROTO_DEPTH = 32;
+
+/** Content type Fetch derives for a URLSearchParams body. */
+const FORM_CONTENT_TYPE = 'application/x-www-form-urlencoded;charset=UTF-8';
+
+/** Content type Fetch derives for a string body. */
+const TEXT_CONTENT_TYPE = 'text/plain;charset=UTF-8';
+
+/** `RequestInit` members capture looks at. */
+type InitKey = 'method' | 'headers' | 'body';
+
+const INIT_KEYS: readonly InitKey[] = ['method', 'headers', 'body'];
+
+/** Fixed capture stages; the first half of every `captureError` item. */
+type CaptureStage
+    = | 'request-meta'
+      | 'request-headers'
+      | 'request-body'
+      | 'response'
+      | 'response-headers'
+      | 'response-body'
+      | 'dispatch'
+      | 'capture';
+
+/** Fixed capture-failure reasons; the second half of every `captureError` item. Never derived from page data. */
+type CaptureReason
+    = | 'threw'
+      | 'natives unavailable'
+      | 'input not a native Request or URL'
+      | `init.${InitKey} skipped (not an own data property)`
+      | `init.${InitKey} skipped (unsupported value)`
+      | 'unsupported value skipped'
+      | 'already used'
+      | 'no readable stream'
+      | 'clone unavailable'
+      | 'timed out'
+      | 'non-native promise'
+      | 'not a native Response';
+
+/** Accumulator for `<stage>: <reason>` items. */
+interface CaptureErrorSink {
+    errors: string[]
+}
+
+/** Record one capture failure (de-duplicated). */
+function noteCaptureError(sink: CaptureErrorSink, stage: CaptureStage, reason: CaptureReason): void {
+    const text = `${stage}: ${reason}`;
+    const errors = sink.errors;
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < errors.length; i++) {
+        if(errors[i] === text) {
+            return;
+        }
+    }
+    errors[errors.length] = text;
+}
+
+/** Join capture failures with `; `, keeping whole items within {@link MAX_CAPTURE_ERROR_CHARS}. */
+function formatCaptureErrors(errors: readonly string[]): string | undefined {
+    let out = '';
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < errors.length; i++) {
+        const text = errors[i];
+        const next = out === '' ? text : `${out}; ${text}`;
+        if(next === undefined || next.length > MAX_CAPTURE_ERROR_CHARS) {
+            break;
+        }
+        out = next;
+    }
+    return out === '' ? undefined : out;
+}
+
+function lowerCase(text: string): string {
+    return reflectApply(stringToLowerCase, text, []);
+}
+
+function upperCase(text: string): string {
+    return reflectApply(stringToUpperCase, text, []);
+}
+
+function isHttpWhitespace(ch: string | undefined): boolean {
+    return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+/** Strip leading and trailing HTTP whitespace (space, tab, CR, LF), as Fetch normalizes header values. */
+function trimHttpWhitespace(value: string): string {
+    let start = 0;
+    let end = value.length;
+    while(start < end && isHttpWhitespace(value[start])) {
+        start++;
+    }
+    while(end > start && isHttpWhitespace(value[end - 1])) {
+        end--;
+    }
+    return start === 0 && end === value.length ? value : reflectApply(stringSlice, value, [start, end]);
+}
+
+/** At most `max` UTF-16 code units of `text`, never ending on the high half of a surrogate pair. */
+function capText(text: string, max: number): string {
+    if(text.length <= max) {
+        return text;
+    }
+    const last = text[max - 1];
+    const cut = last !== undefined && last >= '\uD800' && last <= '\uDBFF' ? max - 1 : max;
+    return reflectApply(stringSlice, text, [0, cut]);
+}
+
+/** A native getter or method captured at install; only ever invoked via `Reflect.apply`. */
+type NativeFn = (...args: unknown[]) => unknown;
+
+/** Returned by {@link callNative} when the native is missing or rejected the receiver. */
+const NOT_NATIVE: unique symbol = Symbol('csc.shims.network.not-native');
+
+/**
+ * Invoke a captured native on `receiver`. A throw (the native's brand check
+ * rejecting a non-instance, or a missing native) yields {@link NOT_NATIVE}.
+ */
+function callNative(fn: NativeFn | undefined, receiver: unknown, args: readonly unknown[] = []): unknown {
+    if(fn === undefined) {
+        return NOT_NATIVE;
+    }
+    try {
+        return reflectApply(fn, receiver, args);
+    } catch{
+        return NOT_NATIVE;
+    }
+}
+
+function isObjectLike(value: unknown): value is object {
+    return (typeof value === 'object' && value !== null) || typeof value === 'function';
+}
+
+/** True for a data descriptor. `hasOwn` so a page-added `Object.prototype.value` cannot fake one. */
+function isDataDescriptor(desc: PropertyDescriptor): boolean {
+    return hasOwn(desc, 'value');
+}
+
+/** Value of an own DATA property, without ever invoking a getter; `undefined` otherwise. */
+function ownDataValue(owner: unknown, key: PropertyKey): unknown {
+    if(!isObjectLike(owner)) {
+        return undefined;
+    }
+    try {
+        const desc = getOwnDescriptor(owner, key);
+        return desc !== undefined && isDataDescriptor(desc) ? desc.value : undefined;
+    } catch{
+        return undefined;
+    }
+}
+
+/** String form of a primitive that converts without running page code; `undefined` for objects and symbols. */
+function primitiveText(value: unknown): string | undefined {
+    if(typeof value === 'string') {
+        return value;
+    }
+    if(typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+        // A template literal converts a primitive without looking anything up on the (page-replaceable) global.
+        return `${value}`;
+    }
+    return undefined;
+}
+
+// ─── natives captured at install ─────────────────────────────────────────
+
+/** Timer pair captured at install for the body-read deadline. */
+interface TimerFns {
+    set:   (handler: () => void, ms: number) => unknown
+    clear: (handle: unknown) => void
+}
+
+/** Recognises one body type through a captured native brand check (for `[unread body: <name>]`). */
+interface BodyKindProbe {
+    name: string
+    test: (value: object) => boolean
+}
+
+/** The body members shared by `Request.prototype` and `Response.prototype`. */
+interface BodyNatives {
+    bodyUsed: NativeFn | undefined
+    body:     NativeFn | undefined
+    clone:    NativeFn | undefined
+}
+
+interface FetchNatives {
+    requestUrl:           NativeFn | undefined
+    requestMethod:        NativeFn | undefined
+    requestHeaders:       NativeFn | undefined
+    request:              BodyNatives
+    responseStatus:       NativeFn | undefined
+    responseHeaders:      NativeFn | undefined
+    response:             BodyNatives
+    urlHref:              NativeFn | undefined
+    headersForEach:       NativeFn | undefined
+    promiseThen:          NativeFn | undefined
+    promiseProto:         object | undefined
+    streamGetReader:      NativeFn | undefined
+    streamCancel:         NativeFn | undefined
+    readerRead:           NativeFn | undefined
+    readerCancel:         NativeFn | undefined
+    readerReleaseLock:    NativeFn | undefined
+    searchParamsToString: NativeFn | undefined
+    exceptionName:        NativeFn | undefined
+    exceptionMessage:     NativeFn | undefined
+    bodyKinds:            readonly BodyKindProbe[]
+    /** Captured `Date.now`; never throws (0 if the clock is unusable). */
+    now:                  () => number
+    timers:               TimerFns | undefined
+}
+
+/** `host[ctorName].prototype`, through own data properties only. */
+function nativePrototype(host: unknown, ctorName: string): object | undefined {
+    const proto = ownDataValue(ownDataValue(host, ctorName), 'prototype');
+    return isObjectLike(proto) ? proto : undefined;
+}
+
+function nativeGetter(proto: object | undefined, key: string): NativeFn | undefined {
+    if(proto === undefined) {
+        return undefined;
+    }
+    try {
+        // Typed as plain data: the getter is only ever invoked via Reflect.apply with an explicit receiver.
+        const desc: { get?: unknown } | undefined = getOwnDescriptor(proto, key);
+        const getter = desc?.get;
+        return typeof getter === 'function' ? getter as NativeFn : undefined;
+    } catch{
+        return undefined;
+    }
+}
+
+function nativeMethod(owner: unknown, key: string): NativeFn | undefined {
+    const value = ownDataValue(owner, key);
+    return typeof value === 'function' ? value as NativeFn : undefined;
+}
+
+function getterKind(name: string, getter: NativeFn | undefined): BodyKindProbe | undefined {
+    if(getter === undefined) {
+        return undefined;
+    }
+    return { name, test: value => callNative(getter, value) !== NOT_NATIVE };
+}
+
+function captureBodyKinds(target: object): BodyKindProbe[] {
+    const isView = nativeMethod(ownDataValue(target, 'ArrayBuffer'), 'isView');
+    const formHas = nativeMethod(nativePrototype(target, 'FormData'), 'has');
+    const probes: (BodyKindProbe | undefined)[] = [
+        getterKind('Blob', nativeGetter(nativePrototype(target, 'Blob'), 'size')),
+        getterKind('ArrayBuffer', nativeGetter(nativePrototype(target, 'ArrayBuffer'), 'byteLength')),
+        isView === undefined ? undefined : { name: 'ArrayBufferView', test: value => callNative(isView, undefined, [value]) === true },
+        getterKind('ReadableStream', nativeGetter(nativePrototype(target, 'ReadableStream'), 'locked')),
+        formHas === undefined ? undefined : { name: 'FormData', test: value => callNative(formHas, value, ['']) !== NOT_NATIVE },
+    ];
+    return probes.filter((probe): probe is BodyKindProbe => probe !== undefined);
+}
+
+function captureClock(): () => number {
+    const dateNow = nativeMethod(Date, 'now');
+    return () => {
+        const t = callNative(dateNow, Date);
+        return typeof t === 'number' ? t : 0;
     };
-    if(meta.requestHeaders !== undefined) {
-        entry.requestHeaders = meta.requestHeaders;
+}
+
+function captureTimers(): TimerFns | undefined {
+    const host = globalThis as { setTimeout?: unknown, clearTimeout?: unknown };
+    const set = host.setTimeout;
+    const clear = host.clearTimeout;
+    if(typeof set !== 'function' || typeof clear !== 'function') {
+        return undefined;
     }
-    if(meta.requestBody !== undefined) {
-        entry.requestBody = meta.requestBody;
-    }
-    if(meta.requestTruncated === true) {
-        entry.requestTruncated = true;
-    }
-    dispatchCaptured('network', entry);
+    return {
+        set: (handler, ms): unknown => {
+            const handle: unknown = reflectApply(set, globalThis, [handler, ms]);
+            return handle;
+        },
+        clear: (handle) => {
+            reflectApply(clear, globalThis, [handle]);
+        },
+    };
+}
+
+function captureBodyNatives(proto: object | undefined): BodyNatives {
+    return {
+        bodyUsed: nativeGetter(proto, 'bodyUsed'),
+        body:     nativeGetter(proto, 'body'),
+        clone:    nativeMethod(proto, 'clone'),
+    };
 }
 
 /**
- * Start a fire-and-forget capture pipeline for a successful response.
- * Errors from the capture pipeline are swallowed into an error-shaped entry
- * so a capture failure never propagates back to the page.
- *
- * Extracted to a standalone function for the same `promise/no-nesting`
- * reason as {@link dispatchFetchError}: building a `.catch()`-terminated
- * promise chain inside a `.then()` handler is flagged by the rule.
+ * Capture every native the fetch shim observes through. Runs once per install
+ * (at document start in production, before any page script). A native that is
+ * missing on the target leaves its field `undefined`; the feature that needs it
+ * is then skipped with a `natives unavailable` captureError, never emulated.
  */
-function startCapture(res: unknown, meta: FetchMeta, start: number): void {
-    void cloneAndCapture(res, meta, start).catch((err: unknown) => {
-        // Capture errors are non-fatal to the page; dispatch an error-shaped
-        // entry so the request at least appears in read_network_requests (even
-        // if the body is missing).
-        dispatchFetchError(err, meta, start);
+function captureFetchNatives(target: object): FetchNatives {
+    const request = nativePrototype(target, 'Request');
+    const response = nativePrototype(target, 'Response');
+    const promise = nativePrototype(target, 'Promise');
+    const stream = nativePrototype(target, 'ReadableStream');
+    const reader = nativePrototype(target, 'ReadableStreamDefaultReader');
+    const exception = nativePrototype(target, 'DOMException');
+    return {
+        requestUrl:           nativeGetter(request, 'url'),
+        requestMethod:        nativeGetter(request, 'method'),
+        requestHeaders:       nativeGetter(request, 'headers'),
+        request:              captureBodyNatives(request),
+        responseStatus:       nativeGetter(response, 'status'),
+        responseHeaders:      nativeGetter(response, 'headers'),
+        response:             captureBodyNatives(response),
+        urlHref:              nativeGetter(nativePrototype(target, 'URL'), 'href'),
+        headersForEach:       nativeMethod(nativePrototype(target, 'Headers'), 'forEach'),
+        promiseThen:          nativeMethod(promise, 'then'),
+        promiseProto:         promise,
+        streamGetReader:      nativeMethod(stream, 'getReader'),
+        streamCancel:         nativeMethod(stream, 'cancel'),
+        readerRead:           nativeMethod(reader, 'read'),
+        readerCancel:         nativeMethod(reader, 'cancel'),
+        readerReleaseLock:    nativeMethod(reader, 'releaseLock'),
+        searchParamsToString: nativeMethod(nativePrototype(target, 'URLSearchParams'), 'toString'),
+        exceptionName:        nativeGetter(exception, 'name'),
+        exceptionMessage:     nativeGetter(exception, 'message'),
+        bodyKinds:            captureBodyKinds(target),
+        now:                  captureClock(),
+        timers:               captureTimers(),
+    };
+}
+
+// ─── per-call request description (runs before the inner call) ──────────
+
+interface FetchCall extends CaptureErrorSink {
+    start:               number
+    method:              string
+    url:                 string
+    requestHeaders?:     Record<string, string>
+    /**
+     * Effective request content type, used for body redaction. `undefined`
+     * when it is unknown or absent: the body is then redacted conservatively.
+     */
+    contentType?:        string
+    requestBody?:        string | null
+    requestTruncated?:   boolean
+    /** Body stream of a native clone of the Request being sent, taken before the inner call; read later. */
+    requestStream?:      object
+    /** In-flight read of {@link requestStream}. Never rejects. */
+    pendingRequestBody?: Promise<void>
+}
+
+/** What `init` supplies: present own-data values, and members that exist but were skipped. */
+interface InitView {
+    values:  Partial<Record<InitKey, unknown>>
+    skipped: Partial<Record<InitKey, true>>
+}
+
+/** Headers read into our own dict. `complete` is false when any entry could not be observed. */
+interface HeaderRead {
+    headers:  Record<string, string>
+    count:    number
+    complete: boolean
+}
+
+/** What a native Request carries, read through the captured getters. */
+interface RequestOwn {
+    method:  string | undefined
+    headers: HeaderRead | undefined
+}
+
+function newHeaderRead(): HeaderRead {
+    return { headers: {}, count: 0, complete: true };
+}
+
+/**
+ * Define (not assign) a header on our own dict, so a `__proto__` header name
+ * stays plain data. The name is lower-cased and the value trimmed of HTTP
+ * whitespace, as Fetch normalizes them.
+ */
+function setHeader(read: HeaderRead, name: string, value: string): void {
+    defineOwn(read.headers, lowerCase(name), { value: trimHttpWhitespace(value), writable: true, enumerable: true, configurable: true });
+    read.count += 1;
+}
+
+/** A header was present but not observed: note it and mark the read incomplete. */
+function skipHeader(call: CaptureErrorSink, read: HeaderRead, reason: CaptureReason): void {
+    read.complete = false;
+    noteCaptureError(call, 'request-headers', reason);
+}
+
+/** Read a native Headers object through the captured `forEach`; `undefined` if it is not one. */
+function readNativeHeaders(natives: FetchNatives, headers: unknown): HeaderRead | undefined {
+    const read = newHeaderRead();
+    const visited = callNative(natives.headersForEach, headers, [(value: unknown, name: unknown): void => {
+        if(typeof name === 'string' && typeof value === 'string') {
+            setHeader(read, name, value);
+        }
+    }]);
+    return visited === NOT_NATIVE ? undefined : read;
+}
+
+/** Resolve the URL from a non-string `input`; returns the input when it is a native Request. */
+function readObjectInput(natives: FetchNatives, call: FetchCall, input: object): object | undefined {
+    const href = callNative(natives.urlHref, input);
+    if(typeof href === 'string') {
+        call.url = redactUrl(href);
+        return undefined;
+    }
+    const url = callNative(natives.requestUrl, input);
+    if(typeof url === 'string') {
+        call.url = redactUrl(url);
+        return input;
+    }
+    const nativesMissing = natives.urlHref === undefined || natives.requestUrl === undefined;
+    noteCaptureError(call, 'request-meta', nativesMissing ? 'natives unavailable' : 'input not a native Request or URL');
+    return undefined;
+}
+
+/**
+ * Resolve the URL from `input`. Strings (and primitives, which convert
+ * without page code) are used as-is; objects only through the native URL /
+ * Request brand checks. Returns the input when it is a native Request.
+ */
+function readFetchInput(natives: FetchNatives, call: FetchCall, input: unknown): object | undefined {
+    if(isObjectLike(input)) {
+        return readObjectInput(natives, call, input);
+    }
+    if(typeof input === 'symbol') {
+        noteCaptureError(call, 'request-meta', 'input not a native Request or URL');
+        return undefined;
+    }
+    // `input` is a non-symbol primitive here; only null and undefined lack a primitiveText form.
+    call.url = redactUrl(primitiveText(input) ?? (input === null ? 'null' : 'undefined'));
+    return undefined;
+}
+
+/** The prototype chain of `obj` (at most {@link MAX_PROTO_DEPTH} entries), via `getPrototypeOf` only. */
+function prototypeChain(obj: object): object[] {
+    const chain: object[] = [];
+    let proto: unknown = getPrototype(obj);
+    while(isObjectLike(proto) && chain.length < MAX_PROTO_DEPTH) {
+        chain[chain.length] = proto;
+        proto = getPrototype(proto);
+    }
+    return chain;
+}
+
+/** True when some object in `chain` has an own property `key` (any kind; never read). */
+function chainHasKey(chain: readonly object[], key: PropertyKey): boolean {
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < chain.length; i++) {
+        const proto = chain[i];
+        if(proto !== undefined && getOwnDescriptor(proto, key) !== undefined) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Examine one `init` member exactly once, by descriptor; never invokes a getter. */
+function readInitKey(call: FetchCall, view: InitView, init: object, key: InitKey, prototypes: () => readonly object[]): void {
+    let desc: PropertyDescriptor | undefined;
+    try {
+        desc = getOwnDescriptor(init, key);
+        if(desc === undefined && !chainHasKey(prototypes(), key)) {
+            return;
+        }
+    } catch{
+        view.skipped[key] = true;
+        noteCaptureError(call, 'request-meta', 'threw');
+        return;
+    }
+    if(desc === undefined || !isDataDescriptor(desc)) {
+        view.skipped[key] = true;
+        noteCaptureError(call, 'request-meta', `init.${key} skipped (not an own data property)`);
+        return;
+    }
+    if(desc.value !== undefined) {
+        view.values[key] = desc.value;
+    }
+}
+
+function readInit(call: FetchCall, init: unknown): InitView {
+    const view: InitView = { values: {}, skipped: {} };
+    if(!isObjectLike(init)) {
+        return view;
+    }
+    let chain: object[] | undefined;
+    const prototypes = (): readonly object[] => {
+        chain ??= prototypeChain(init);
+        return chain;
+    };
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < INIT_KEYS.length; i++) {
+        const key = INIT_KEYS[i];
+        if(key !== undefined) {
+            readInitKey(call, view, init, key, prototypes);
+        }
+    }
+    return view;
+}
+
+function readRequestOwn(natives: FetchNatives, call: FetchCall, request: object): RequestOwn {
+    const method = callNative(natives.requestMethod, request);
+    const headers = callNative(natives.requestHeaders, request);
+    const own: RequestOwn = {
+        method:  typeof method === 'string' ? method : undefined,
+        headers: headers === NOT_NATIVE ? undefined : readNativeHeaders(natives, headers),
+    };
+    if(own.method === undefined || own.headers === undefined) {
+        noteCaptureError(call, 'request-meta', 'natives unavailable');
+    }
+    return own;
+}
+
+/**
+ * Effective method: own-data `init.method`, else the Request's, else GET.
+ * When `init.method` exists but was not observed (accessor, inherited,
+ * unsupported value), or a native Request's method could not be read, the
+ * method is the literal `<unknown>`. Returns whether the method is known.
+ */
+function resolveMethod(call: FetchCall, view: InitView, own: RequestOwn | undefined): boolean {
+    let text: string | undefined;
+    if(view.skipped.method === true) {
+        text = undefined;
+    } else if(hasOwn(view.values, 'method')) {
+        text = primitiveText(view.values.method);
+        if(text === undefined) {
+            noteCaptureError(call, 'request-meta', 'init.method skipped (unsupported value)');
+        }
+    } else {
+        text = own === undefined ? 'GET' : own.method;
+    }
+    call.method = text === undefined ? UNKNOWN_METHOD : upperCase(text);
+    return text !== undefined;
+}
+
+function readHeaderPair(pair: unknown): [string, string] | undefined {
+    if(!isArray(pair) || ownDataValue(pair, 'length') !== 2) {
+        return undefined;
+    }
+    const name = primitiveText(ownDataValue(pair, '0'));
+    const value = primitiveText(ownDataValue(pair, '1'));
+    return name === undefined || value === undefined ? undefined : [name, value];
+}
+
+/** `init.headers` as a genuine array of `[name, value]` pairs, read through own data elements. */
+function collectArrayHeaders(call: FetchCall, list: object): HeaderRead {
+    const read = newHeaderRead();
+    const length = ownDataValue(list, 'length');
+    let count = typeof length === 'number' ? length : 0;
+    if(count > MAX_HEADER_ENTRIES) {
+        count = MAX_HEADER_ENTRIES;
+    }
+    for(let i = 0; i < count; i++) {
+        const pair = readHeaderPair(ownDataValue(list, `${i}`));
+        if(pair === undefined) {
+            skipHeader(call, read, 'unsupported value skipped');
+        } else {
+            setHeader(read, pair[0], pair[1]);
+        }
+    }
+    if(typeof length !== 'number' || length > count) {
+        skipHeader(call, read, 'unsupported value skipped');
+    }
+    return read;
+}
+
+/**
+ * Copy one record member into `read` if it is an own ENUMERABLE string key.
+ * Returns whether it was enumerable (i.e. counts as a header entry).
+ */
+function copyRecordHeader(call: FetchCall, record: object, key: string, read: HeaderRead): boolean {
+    let desc: PropertyDescriptor | undefined;
+    try {
+        desc = getOwnDescriptor(record, key);
+    } catch{
+        skipHeader(call, read, 'threw');
+        return false;
+    }
+    if(desc?.enumerable !== true) {
+        return false;
+    }
+    const text = isDataDescriptor(desc) ? primitiveText(desc.value) : undefined;
+    if(text === undefined) {
+        skipHeader(call, read, 'unsupported value skipped');
+    } else {
+        setHeader(read, key, text);
+    }
+    return true;
+}
+
+/**
+ * `init.headers` as a plain record: own enumerable DATA properties only
+ * (accessors skipped). At most {@link MAX_HEADER_ENTRIES} entries; more is
+ * noted as a truncation, like the array path.
+ */
+function collectRecordHeaders(call: FetchCall, record: object): HeaderRead {
+    const read = newHeaderRead();
+    let keys: (string | symbol)[];
+    try {
+        keys = reflectOwnKeys(record);
+    } catch{
+        skipHeader(call, read, 'threw');
+        return read;
+    }
+    let entries = 0;
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if(typeof key !== 'string') {
+            continue;
+        }
+        if(entries < MAX_HEADER_ENTRIES) {
+            if(copyRecordHeader(call, record, key, read)) {
+                entries++;
+            }
+        } else if(noteExtraRecordEntry(call, record, key, read)) {
+            break;
+        }
+    }
+    return read;
+}
+
+/** Past the entry cap: note the truncation if `key` is a real (enumerable) entry. Returns whether to stop. */
+function noteExtraRecordEntry(call: FetchCall, record: object, key: string, read: HeaderRead): boolean {
+    let desc: PropertyDescriptor | undefined;
+    try {
+        desc = getOwnDescriptor(record, key);
+    } catch{
+        skipHeader(call, read, 'threw');
+        return true;
+    }
+    if(desc?.enumerable !== true) {
+        return false;
+    }
+    skipHeader(call, read, 'unsupported value skipped');
+    return true;
+}
+
+/**
+ * True when `value` (or its prototype chain) has a `Symbol.iterator` member.
+ * Looked up by descriptor only, so no getter or iterator runs. Fetch treats
+ * such a value as a sequence of pairs.
+ */
+function hasIteratorMember(value: object): boolean {
+    return getOwnDescriptor(value, Symbol.iterator) !== undefined || chainHasKey(prototypeChain(value), Symbol.iterator);
+}
+
+/**
+ * Headers from an `init.headers` value: a genuine array of pairs, a native
+ * Headers, or a plain record. Any other iterable (a Map, a generator, an
+ * array-like with `Symbol.iterator`) is skipped, never iterated. `undefined`
+ * when the value could not be read at all.
+ */
+function collectInitHeaders(natives: FetchNatives, call: FetchCall, value: unknown): HeaderRead | undefined {
+    if(!isObjectLike(value)) {
+        noteCaptureError(call, 'request-headers', 'unsupported value skipped');
+        return undefined;
+    }
+    if(isArray(value)) {
+        return collectArrayHeaders(call, value);
+    }
+    if(natives.headersForEach === undefined) {
+        noteCaptureError(call, 'request-headers', 'natives unavailable');
+        return undefined;
+    }
+    const native = readNativeHeaders(natives, value);
+    if(native !== undefined) {
+        return native;
+    }
+    let iterable: boolean;
+    try {
+        iterable = hasIteratorMember(value);
+    } catch{
+        noteCaptureError(call, 'request-headers', 'threw');
+        return undefined;
+    }
+    if(iterable) {
+        noteCaptureError(call, 'request-headers', 'unsupported value skipped');
+        return undefined;
+    }
+    return collectRecordHeaders(call, value);
+}
+
+/** The headers actually sent, as far as they are observable: `undefined` when they are unknown. */
+function effectiveHeaders(natives: FetchNatives, call: FetchCall, view: InitView, own: RequestOwn | undefined): HeaderRead | undefined {
+    if(hasOwn(view.values, 'headers')) {
+        // Fetch spec: a present `init.headers` REPLACES the Request's header list.
+        return collectInitHeaders(natives, call, view.values.headers);
+    }
+    if(view.skipped.headers === true) {
+        return undefined;
+    }
+    // No `init.headers`: a native Request's own headers, or none at all for a URL input.
+    return own === undefined ? newHeaderRead() : own.headers;
+}
+
+/**
+ * The explicit content type among the effective headers, if they are fully
+ * known. `known` is false when the effective headers (or some of them) could
+ * not be observed: the content type is then UNKNOWN, never a fallback.
+ */
+interface ExplicitType {
+    known: boolean
+    value: string | undefined
+}
+
+/** Record the effective request headers (redacted) and return the explicit content type they carry. */
+function resolveRequestHeaders(natives: FetchNatives, call: FetchCall, view: InitView, own: RequestOwn | undefined): ExplicitType {
+    const read = effectiveHeaders(natives, call, view, own);
+    if(read === undefined) {
+        return { known: false, value: undefined };
+    }
+    const type = ownDataValue(read.headers, 'content-type');
+    if(read.count > 0) {
+        call.requestHeaders = redactHeaders(read.headers);
+    }
+    return { known: read.complete, value: read.complete && typeof type === 'string' ? type : undefined };
+}
+
+/** A captured body string plus whether it is our `[unread body: …]` placeholder. */
+interface StringBody {
+    value:       string
+    truncated:   boolean
+    placeholder: boolean
+}
+
+interface CappedText {
+    value:     string
+    truncated: boolean
+}
+
+function unreadBody(kind: string): StringBody {
+    return { value: `[unread body: ${kind}]`, truncated: false, placeholder: true };
+}
+
+function textBody(text: string): StringBody {
+    return { ...capBodyString(text), placeholder: false };
+}
+
+function bodyKindName(natives: FetchNatives, body: object): string {
+    const kinds = natives.bodyKinds;
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < kinds.length; i++) {
+        const kind = kinds[i];
+        if(kind?.test(body) === true) {
+            return kind.name;
+        }
+    }
+    return 'object';
+}
+
+/** An own-data `init.body` described, plus the content type Fetch derives from its kind (if any). */
+interface InitBody extends StringBody {
+    derivedType: string | undefined
+}
+
+/**
+ * Describe an own-data `init.body` without consuming or converting it through
+ * page code. The derived type is what Fetch's body extraction sets when the
+ * headers name none: URLSearchParams → form, string (a primitive converts to
+ * one) → text/plain. Other kinds are never read as text (they become an
+ * `[unread body: …]` placeholder, which is never redacted), so their type does
+ * not matter here.
+ */
+function describeInitBody(natives: FetchNatives, body: unknown): InitBody {
+    if(!isObjectLike(body)) {
+        const text = primitiveText(body);
+        return text === undefined
+            ? { ...unreadBody(typeof body), derivedType: undefined }
+            : { ...textBody(text), derivedType: TEXT_CONTENT_TYPE };
+    }
+    const params = callNative(natives.searchParamsToString, body);
+    if(typeof params === 'string') {
+        return { ...textBody(params), derivedType: FORM_CONTENT_TYPE };
+    }
+    return { ...unreadBody(bodyKindName(natives, body)), derivedType: undefined };
+}
+
+/** Final bound on a STORED body string: at most MAX_BODY_BYTES of UTF-8, flagged when cut. */
+function boundStoredBody(value: string, truncated: boolean): CappedText {
+    const capped = capBodyString(value);
+    return { value: capped.value, truncated: truncated || capped.truncated };
+}
+
+/**
+ * Form-encoded content types are redacted; so is a body whose content type is
+ * unknown or absent (conservative: it is changed only when it parses as form
+ * data with a sensitive key).
+ */
+function redactForType(text: string, contentType: string | undefined): string {
+    return contentType === undefined || isFormEncoded(contentType) ? redactFormEncodedBody(text) : text;
+}
+
+/** Redact then bound a request body. Placeholders pass through. */
+function storeRequestBody(body: StringBody, contentType: string | undefined): CappedText {
+    if(body.placeholder) {
+        return { value: body.value, truncated: body.truncated };
+    }
+    return boundStoredBody(redactForType(body.value, contentType), body.truncated);
+}
+
+function storeResponseBody(body: CappedText, contentType: string | undefined): CappedText {
+    return boundStoredBody(redactForType(body.value, contentType), body.truncated);
+}
+
+/**
+ * Settle the effective content type and, for an own-data `init.body`, the
+ * stored body. An explicit content type wins; with none, an `init.body`'s
+ * kind supplies it (as Fetch does); unknown headers leave it unknown.
+ */
+function resolveInitBody(natives: FetchNatives, call: FetchCall, view: InitView, explicit: ExplicitType): void {
+    if(explicit.value !== undefined) {
+        call.contentType = explicit.value;
+    }
+    if(!hasOwn(view.values, 'body')) {
+        return;
+    }
+    const body = view.values.body;
+    if(body === null) {
+        call.requestBody = null;
+        return;
+    }
+    const described = describeInitBody(natives, body);
+    if(explicit.known && explicit.value === undefined && described.derivedType !== undefined) {
+        call.contentType = described.derivedType;
+    }
+    const stored = storeRequestBody(described, call.contentType);
+    call.requestBody = stored.value;
+    if(stored.truncated) {
+        call.requestTruncated = true;
+    }
+}
+
+/** True when `init` supplies (or may supply) the body that is sent instead of the Request's. */
+function initOverridesBody(view: InitView): boolean {
+    return view.skipped.body === true || (hasOwn(view.values, 'body') && view.values.body !== null);
+}
+
+/** Every stream native a clone's body needs to be read AND released or cancelled. */
+function streamNativesAvailable(natives: FetchNatives): boolean {
+    const { streamGetReader, streamCancel, readerRead, readerCancel, readerReleaseLock } = natives;
+    return streamGetReader !== undefined && streamCancel !== undefined && readerRead !== undefined && readerCancel !== undefined && readerReleaseLock !== undefined;
+}
+
+function bodyNativesAvailable(natives: FetchNatives, kind: BodyNatives): boolean {
+    return kind.bodyUsed !== undefined && kind.body !== undefined && kind.clone !== undefined && streamNativesAvailable(natives);
+}
+
+/**
+ * The body stream of a native clone of `owner`, or `undefined` when the clone
+ * cannot be trusted to be independent: the clone must be a different object,
+ * and its body stream must differ from `owner`'s stream both before
+ * (`original`) and after the clone. An aliased result is neither read nor
+ * cancelled — it may be the page's own object.
+ */
+function cloneBodyStream(kind: BodyNatives, owner: object, original: object): object | undefined {
+    const clone = callNative(kind.clone, owner);
+    if(!isObjectLike(clone) || clone === owner) {
+        return undefined;
+    }
+    const stream = callNative(kind.body, clone);
+    if(!isObjectLike(stream) || stream === original || stream === callNative(kind.body, owner)) {
+        return undefined;
+    }
+    return stream;
+}
+
+/**
+ * Take a native clone of a native Request or Response (`owner`) and return
+ * its body stream, to be read later WITHOUT touching the object the page
+ * holds. Uses the captured native `clone` and `body` — never `owner.clone`,
+ * which a page override could point back at the page's own object. Returns
+ * `undefined` (noting why, except for a null body) when there is nothing to
+ * read or the clone is not trustworthy. Side effect (accepted): the clone
+ * tees the stream, so `owner.body` is a new stream object afterwards.
+ */
+function takeClonedBody(natives: FetchNatives, sink: CaptureErrorSink, stage: 'request-body' | 'response-body', kind: BodyNatives, owner: object): object | undefined {
+    if(!bodyNativesAvailable(natives, kind)) {
+        noteCaptureError(sink, stage, 'natives unavailable');
+        return undefined;
+    }
+    if(callNative(kind.bodyUsed, owner) === true) {
+        noteCaptureError(sink, stage, 'already used');
+        return undefined;
+    }
+    const original = callNative(kind.body, owner);
+    if(original === null) {
+        return undefined;
+    }
+    if(!isObjectLike(original)) {
+        noteCaptureError(sink, stage, 'no readable stream');
+        return undefined;
+    }
+    const stream = cloneBodyStream(kind, owner, original);
+    if(stream === undefined) {
+        noteCaptureError(sink, stage, 'clone unavailable');
+    }
+    return stream;
+}
+
+/**
+ * Clone a native Request before the inner call so its body can be read later.
+ * Only for a known, body-carrying method and when `init` does not supply the
+ * body.
+ */
+function prepareRequestClone(natives: FetchNatives, call: FetchCall, request: object, view: InitView): void {
+    if(call.method === 'GET' || call.method === 'HEAD' || initOverridesBody(view)) {
+        return;
+    }
+    const stream = takeClonedBody(natives, call, 'request-body', natives.request, request);
+    if(stream !== undefined) {
+        call.requestStream = stream;
+    }
+}
+
+function describeRequest(natives: FetchNatives, call: FetchCall, input: unknown, init: unknown): void {
+    const request = readFetchInput(natives, call, input);
+    const view = readInit(call, init);
+    const own = request === undefined ? undefined : readRequestOwn(natives, call, request);
+    const methodKnown = resolveMethod(call, view, own);
+    const explicit = resolveRequestHeaders(natives, call, view, own);
+    resolveInitBody(natives, call, view, explicit);
+    if(request !== undefined && methodKnown) {
+        prepareRequestClone(natives, call, request, view);
+    }
+}
+
+/**
+ * Build the per-call capture state. Everything it does — including its own
+ * error noting — runs inside this one try/catch; ANY throw (e.g. a page that
+ * replaced a method capture relies on) yields `undefined`, which disables
+ * capture for this call and nothing else. NEVER throws.
+ */
+function beginFetchCall(natives: FetchNatives, args: readonly unknown[]): FetchCall | undefined {
+    try {
+        const call: FetchCall = { start: natives.now(), method: 'GET', url: UNREADABLE_URL, errors: [] };
+        describeRequest(natives, call, args[0], args[1]);
+        return call;
+    } catch{
+        return undefined;
+    }
+}
+
+// ─── bounded body reading ────────────────────────────────────────────────
+
+interface ReadResultLike {
+    done?:  unknown
+    value?: unknown
+}
+
+/** Reader over a clone's body stream, built from the captured native reader methods. */
+interface StreamReaderLike {
+    read:        () => unknown
+    cancel:      () => unknown
+    releaseLock: () => unknown
+}
+
+type ReadStep = { kind: 'chunk', value: unknown } | { kind: 'done' } | { kind: 'timeout' } | { kind: 'error' };
+
+const DONE_STEP: ReadStep = { kind: 'done' };
+const TIMEOUT_STEP: ReadStep = { kind: 'timeout' };
+const ERROR_STEP: ReadStep = { kind: 'error' };
+
+/** How a bounded read ended. Anything but `done` cancels the reader. */
+type ReadOutcome = 'done' | 'cap' | 'timeout' | 'error';
+
+interface StreamRead extends CappedText {
+    outcome: ReadOutcome
+}
+
+/** One deadline for the whole read: covers every await in the read loop. */
+interface Deadline {
+    expired: boolean
+    /** Resolver of the in-flight read step; the timer resolves it with `timeout`. */
+    waiter:  ((step: ReadStep) => void) | undefined
+    clear:   () => void
+}
+
+interface ChunkBuffer {
+    chunks: Uint8Array[]
+    total:  number
+}
+
+/**
+ * Wait on `value` (a cancellation promise) only to absorb a rejection, so it
+ * can never surface as an unhandled rejection. Never awaited by callers: a
+ * tee peer can keep a cancellation pending forever.
+ */
+async function absorbSettlement(value: unknown): Promise<void> {
+    try {
+        await value;
+    } catch{
+        // A failed cancellation does not matter to capture.
+    }
+}
+
+function swallowSettlement(value: unknown): void {
+    if(isObjectLike(value)) {
+        void absorbSettlement(value);
+    }
+}
+
+function cancelReaderQuietly(reader: StreamReaderLike): void {
+    try {
+        swallowSettlement(reader.cancel());
+    } catch{
+        // Best-effort: the reader is abandoned either way.
+    }
+}
+
+function releaseReaderQuietly(reader: StreamReaderLike): void {
+    try {
+        reader.releaseLock();
+    } catch{
+        // Best-effort.
+    }
+}
+
+function startDeadline(timers: TimerFns | undefined): Deadline {
+    const deadline: Deadline = { expired: false, waiter: undefined, clear: noop };
+    if(timers === undefined) {
+        return deadline;
+    }
+    try {
+        const handle = timers.set(() => {
+            deadline.expired = true;
+            deadline.waiter?.(TIMEOUT_STEP);
+        }, CAPTURE_TIMEOUT_MS);
+        deadline.clear = () => {
+            fenceCapture(() => {
+                timers.clear(handle);
+            });
+        };
+    } catch{
+        // No timer: the read is still bounded in bytes by the cap.
+    }
+    return deadline;
+}
+
+async function readOneChunk(reader: StreamReaderLike, resolve: (step: ReadStep) => void): Promise<void> {
+    try {
+        const result = await reader.read() as ReadResultLike;
+        resolve(result.done === true ? DONE_STEP : { kind: 'chunk', value: result.value });
+    } catch{
+        resolve(ERROR_STEP);
+    }
+}
+
+/** Next read step, or `timeout` once the deadline expires (whichever comes first). */
+function nextReadStep(reader: StreamReaderLike, deadline: Deadline): Promise<ReadStep> {
+    return new IntrinsicPromise<ReadStep>((resolve) => {
+        if(deadline.expired) {
+            resolve(TIMEOUT_STEP);
+            return;
+        }
+        deadline.waiter = resolve;
+        void readOneChunk(reader, resolve);
     });
+}
+
+/** Append a chunk; returns `true` once the cap is reached. Never retains a view of an oversized chunk. */
+function appendChunk(buffer: ChunkBuffer, value: unknown, maxBytes: number): boolean {
+    if(!(value instanceof Uint8Array) || value.byteLength === 0) {
+        return false;
+    }
+    const room = maxBytes - buffer.total;
+    if(value.byteLength <= room) {
+        buffer.chunks[buffer.chunks.length] = value;
+        buffer.total += value.byteLength;
+        return false;
+    }
+    if(room > 0) {
+        buffer.chunks[buffer.chunks.length] = value.slice(0, room);
+        buffer.total += room;
+    }
+    return true;
+}
+
+async function pumpReader(reader: StreamReaderLike, deadline: Deadline, buffer: ChunkBuffer, maxBytes: number): Promise<ReadOutcome> {
+    for(;;) {
+        // eslint-disable-next-line no-await-in-loop -- stream reads are inherently sequential; each chunk must arrive before the next is requested
+        const step = await nextReadStep(reader, deadline);
+        if(step.kind !== 'chunk') {
+            return step.kind;
+        }
+        if(appendChunk(buffer, step.value, maxBytes)) {
+            return 'cap';
+        }
+    }
+}
+
+/**
+ * Decode the buffered bytes as UTF-8, cutting back to a whole codepoint so a
+ * half-decoded character never becomes U+FFFD.
+ */
+function decodeChunks(buffer: ChunkBuffer): string {
+    const merged = new Uint8Array(buffer.total);
+    let offset = 0;
+    // eslint-disable-next-line @typescript-eslint/prefer-for-of -- index loop on purpose: for-of goes through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < buffer.chunks.length; i++) {
+        const chunk = buffer.chunks[i];
+        if(chunk !== undefined) {
+            merged.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+    }
+    const end = findCleanCutPoint(merged, merged.length);
+    return utf8Decoder.decode(merged.subarray(0, end));
+}
+
+/**
+ * Read at most `maxBytes` from `reader` within CAPTURE_TIMEOUT_MS and decode
+ * as UTF-8. Bounded on every exit: on reaching the cap, on timeout and on a
+ * read error the reader is cancelled — fire-and-forget, never awaited (a tee
+ * peer can keep `cancel()` pending forever) — then released. The decoded
+ * string can still exceed `maxBytes` of UTF-8 (invalid bytes decode to
+ * 3-byte U+FFFD); callers bound the stored string with
+ * {@link boundStoredBody}.
+ */
+async function streamCapBody(reader: StreamReaderLike, maxBytes: number, timers: TimerFns | undefined): Promise<StreamRead> {
+    const deadline = startDeadline(timers);
+    const buffer: ChunkBuffer = { chunks: [], total: 0 };
+    let outcome: ReadOutcome = 'error';
+    try {
+        outcome = await pumpReader(reader, deadline, buffer, maxBytes);
+    } finally {
+        deadline.clear();
+        if(outcome !== 'done') {
+            cancelReaderQuietly(reader);
+        }
+        releaseReaderQuietly(reader);
+    }
+    return { value: decodeChunks(buffer), truncated: outcome !== 'done', outcome };
+}
+
+function noteReadOutcome(sink: CaptureErrorSink, stage: 'request-body' | 'response-body', read: StreamRead): void {
+    if(read.outcome === 'timeout') {
+        noteCaptureError(sink, stage, 'timed out');
+    } else if(read.outcome === 'error') {
+        noteCaptureError(sink, stage, 'threw');
+    }
+}
+
+// ─── clone body streams (request and response) ──────────────────────────
+
+/** A reader over `stream` built from the captured native reader methods; `undefined` if unavailable. */
+function openNativeReader(natives: FetchNatives, stream: object): StreamReaderLike | undefined {
+    const { readerRead: read, readerCancel: cancel, readerReleaseLock: release } = natives;
+    if(read === undefined || cancel === undefined || release === undefined) {
+        return undefined;
+    }
+    const reader = callNative(natives.streamGetReader, stream);
+    if(!isObjectLike(reader)) {
+        return undefined;
+    }
+    return {
+        read:        () => reflectApply(read, reader, []),
+        cancel:      () => reflectApply(cancel, reader, []),
+        releaseLock: () => reflectApply(release, reader, []),
+    };
+}
+
+function cancelStreamQuietly(natives: FetchNatives, stream: object): void {
+    swallowSettlement(callNative(natives.streamCancel, stream));
+}
+
+/**
+ * Read one of OUR clone body streams (capped + timed) through the captured
+ * reader natives. If no reader can be opened the stream is cancelled so the
+ * tee stops buffering for it. Never rejects; `undefined` when nothing was read.
+ */
+async function readCloneStream(natives: FetchNatives, sink: CaptureErrorSink, stage: 'request-body' | 'response-body', stream: object): Promise<StreamRead | undefined> {
+    try {
+        const reader = openNativeReader(natives, stream);
+        if(reader === undefined) {
+            noteCaptureError(sink, stage, 'no readable stream');
+            cancelStreamQuietly(natives, stream);
+            return undefined;
+        }
+        const read = await streamCapBody(reader, MAX_BODY_BYTES, natives.timers);
+        noteReadOutcome(sink, stage, read);
+        return read;
+    } catch{
+        noteCaptureError(sink, stage, 'threw');
+        return undefined;
+    }
+}
+
+/** Read the request clone's body stream and store it (redacted, bounded). Never rejects. */
+async function readRequestStream(natives: FetchNatives, call: FetchCall, stream: object): Promise<void> {
+    const read = await readCloneStream(natives, call, 'request-body', stream);
+    if(read === undefined) {
+        return;
+    }
+    const stored = storeRequestBody({ value: read.value, truncated: read.truncated, placeholder: false }, call.contentType);
+    call.requestBody = stored.value;
+    if(stored.truncated) {
+        call.requestTruncated = true;
+    }
+}
+
+/** After the inner call returned: start reading the request clone (if one was taken). */
+function startRequestBodyRead(natives: FetchNatives, call: FetchCall): void {
+    const stream = call.requestStream;
+    if(stream === undefined) {
+        return;
+    }
+    call.requestStream = undefined;
+    call.pendingRequestBody = readRequestStream(natives, call, stream);
+}
+
+/** The clone will never be read (sync throw, or an inner wrapper captured): cancel our branch now. */
+function cancelRequestClone(natives: FetchNatives, call: FetchCall): void {
+    const stream = call.requestStream;
+    if(stream === undefined) {
+        return;
+    }
+    call.requestStream = undefined;
+    cancelStreamQuietly(natives, stream);
+}
+
+async function awaitRequestBody(call: FetchCall): Promise<void> {
+    const pending = call.pendingRequestBody;
+    if(pending !== undefined) {
+        call.pendingRequestBody = undefined;
+        await pending;
+    }
+}
+
+// ─── response ─────────────────────────────────────────────────────────────
+
+interface ResponsePart {
+    status?:      number
+    headers?:     Record<string, string>
+    contentType?: string
+    body?:        string
+    truncated?:   boolean
+}
+
+/**
+ * Status and headers of a native Response, through the captured getters and
+ * `Headers.forEach`. An unobservable content type stays `undefined` (unknown:
+ * the body is then redacted conservatively).
+ */
+function readResponseHeaders(natives: FetchNatives, call: FetchCall, response: object, part: ResponsePart): void {
+    if(natives.responseHeaders === undefined || natives.headersForEach === undefined) {
+        noteCaptureError(call, 'response-headers', 'natives unavailable');
+        return;
+    }
+    const read = readNativeHeaders(natives, callNative(natives.responseHeaders, response));
+    if(read === undefined) {
+        noteCaptureError(call, 'response-headers', 'threw');
+        return;
+    }
+    const type = ownDataValue(read.headers, 'content-type');
+    if(typeof type === 'string') {
+        part.contentType = type;
+    }
+    part.headers = redactHeaders(read.headers);
+}
+
+/** Read the response clone's body stream into `part` (redacted, bounded). Never rejects. */
+async function readResponseStream(natives: FetchNatives, call: FetchCall, stream: object, part: ResponsePart): Promise<void> {
+    const read = await readCloneStream(natives, call, 'response-body', stream);
+    if(read === undefined) {
+        return;
+    }
+    const stored = storeResponseBody(read, part.contentType);
+    part.body = stored.value;
+    if(stored.truncated) {
+        part.truncated = true;
+    }
+}
+
+/**
+ * Clone the response SYNCHRONOUSLY with the captured native `clone` (in the
+ * fulfilment reaction, before the page's own continuation can consume the
+ * body), then read the clone independently of the request-body read. A null
+ * body yields no response body and no error. Never rejects.
+ */
+function startResponseBodyRead(natives: FetchNatives, call: FetchCall, response: object, part: ResponsePart): Promise<void> | undefined {
+    const stream = takeClonedBody(natives, call, 'response-body', natives.response, response);
+    return stream === undefined ? undefined : readResponseStream(natives, call, stream, part);
+}
+
+// ─── entries and dispatch ─────────────────────────────────────────────────
+
+function requestEntry(call: FetchCall): CapturedNetworkRequest {
+    const entry: CapturedNetworkRequest = { t: call.start, type: 'fetch', method: call.method, url: call.url };
+    if(call.requestHeaders !== undefined) {
+        entry.requestHeaders = call.requestHeaders;
+    }
+    if(call.requestBody !== undefined) {
+        entry.requestBody = call.requestBody;
+    }
+    if(call.requestTruncated === true) {
+        entry.requestTruncated = true;
+    }
+    return entry;
+}
+
+function applyResponsePart(entry: CapturedNetworkRequest, part: ResponsePart): void {
+    if(part.status !== undefined) {
+        entry.status = part.status;
+    }
+    if(part.headers !== undefined) {
+        entry.responseHeaders = part.headers;
+    }
+    if(part.body !== undefined) {
+        entry.responseBody = part.body;
+    }
+    if(part.truncated === true) {
+        entry.responseTruncated = true;
+    }
+}
+
+function tryDispatch(entry: CapturedNetworkRequest): boolean {
+    try {
+        return dispatchCaptured('network', entry);
+    } catch{
+        return false;
+    }
+}
+
+/**
+ * Dispatch a network entry, never throwing. If the full entry cannot be
+ * delivered (e.g. `postMessage` throws a DataCloneError), retry once with a
+ * slim entry (no headers/bodies) whose `captureError` leads with
+ * `dispatch: threw`, so the request still appears and the failure is visible.
+ */
+function emitNetworkEntry(entry: CapturedNetworkRequest, errors: readonly string[]): void {
+    const captureError = formatCaptureErrors(errors);
+    if(captureError !== undefined) {
+        entry.captureError = captureError;
+    }
+    if(tryDispatch(entry)) {
+        return;
+    }
+    const slimErrors: CaptureErrorSink = { errors: [] };
+    noteCaptureError(slimErrors, 'dispatch', 'threw');
+    // eslint-disable-next-line unicorn/no-for-loop, @typescript-eslint/prefer-for-of -- index loop on purpose: spread and for-of go through the page-replaceable Array.prototype[Symbol.iterator]
+    for(let i = 0; i < errors.length; i++) {
+        const text = errors[i];
+        if(text !== undefined) {
+            slimErrors.errors[slimErrors.errors.length] = text;
+        }
+    }
+    const slim: CapturedNetworkRequest = {
+        t:            entry.t,
+        type:         entry.type,
+        method:       entry.method,
+        url:          entry.url,
+        captureError: formatCaptureErrors(slimErrors.errors),
+    };
+    if(entry.durationMs !== undefined) {
+        slim.durationMs = entry.durationMs;
+    }
+    if(entry.status !== undefined) {
+        slim.status = entry.status;
+    }
+    if(entry.error !== undefined) {
+        slim.error = entry.error;
+    }
+    tryDispatch(slim);
+}
+
+/** Last resort when an entry could not even be assembled. */
+function emitLastResort(call: FetchCall): void {
+    fenceCapture(() => {
+        noteCaptureError(call, 'capture', 'threw');
+        emitNetworkEntry({ t: call.start, type: 'fetch', method: call.method, url: call.url }, call.errors);
+    });
+}
+
+/** Join the request-body read and the response-body read, then dispatch. Never rejects. */
+async function finishSuccess(natives: FetchNatives, call: FetchCall, part: ResponsePart, bodyRead: Promise<void> | undefined): Promise<void> {
+    try {
+        await awaitRequestBody(call);
+        if(bodyRead !== undefined) {
+            await bodyRead;
+        }
+        const entry = requestEntry(call);
+        applyResponsePart(entry, part);
+        entry.durationMs = natives.now() - call.start;
+        emitNetworkEntry(entry, call.errors);
+    } catch{
+        emitLastResort(call);
+    }
+}
+
+async function finishRejected(call: FetchCall, error: string, durationMs: number): Promise<void> {
+    try {
+        await awaitRequestBody(call);
+        const entry = requestEntry(call);
+        entry.durationMs = durationMs;
+        entry.error = error;
+        emitNetworkEntry(entry, call.errors);
+    } catch{
+        emitLastResort(call);
+    }
+}
+
+async function finishWithoutResponse(call: FetchCall): Promise<void> {
+    try {
+        await awaitRequestBody(call);
+        emitNetworkEntry(requestEntry(call), call.errors);
+    } catch{
+        emitLastResort(call);
+    }
+}
+
+/**
+ * The `name` an error would print with: the first `name` property found on the
+ * reason or at most {@link MAX_ERROR_NAME_DEPTH} prototypes up, used only when
+ * it is a string DATA property (an accessor there means "unknown": its getter
+ * is never run).
+ */
+function findDataName(reason: object): string | undefined {
+    let owner: unknown = reason;
+    for(let depth = 0; depth <= MAX_ERROR_NAME_DEPTH && isObjectLike(owner); depth++) {
+        const desc = getOwnDescriptor(owner, 'name');
+        if(desc !== undefined) {
+            return isDataDescriptor(desc) && typeof desc.value === 'string' ? desc.value : undefined;
+        }
+        owner = getPrototype(owner);
+    }
+    return undefined;
+}
+
+function formatError(name: string | undefined, message: string): string {
+    return capText(name === undefined || name === '' ? message : `${name}: ${message}`, MAX_ERROR_CHARS);
+}
+
+/** A native DOMException (e.g. AbortError) described through the captured getters; `undefined` for anything else. */
+function describeNativeException(natives: FetchNatives, reason: object): string | undefined {
+    const message = callNative(natives.exceptionMessage, reason);
+    if(typeof message !== 'string') {
+        return undefined;
+    }
+    const name = callNative(natives.exceptionName, reason);
+    return formatError(typeof name === 'string' ? name : undefined, message);
+}
+
+/**
+ * The request's own `error` text, built without running page code: never
+ * `toString`, never a getter. A string reason is used directly; a native
+ * DOMException through the captured getters; an object with an OWN DATA
+ * `message` string as `name: message` (name per {@link findDataName}).
+ * Anything else is {@link NON_ERROR_REJECTION}. Capped at
+ * {@link MAX_ERROR_CHARS}. Never throws.
+ */
+function describeError(natives: FetchNatives, reason: unknown): string {
+    try {
+        if(typeof reason === 'string') {
+            return capText(reason, MAX_ERROR_CHARS);
+        }
+        if(!isObjectLike(reason)) {
+            return NON_ERROR_REJECTION;
+        }
+        const native = describeNativeException(natives, reason);
+        if(native !== undefined) {
+            return native;
+        }
+        const message = ownDataValue(reason, 'message');
+        return typeof message === 'string' ? formatError(findDataName(reason), message) : NON_ERROR_REJECTION;
+    } catch{
+        return NON_ERROR_REJECTION;
+    }
+}
+
+/**
+ * Fulfilment reaction. The value is brand-checked with the captured
+ * `Response.prototype.status` getter; anything that is not a native Response
+ * is left completely untouched (entry carries `response: not a native
+ * Response`). For a native Response: status and headers are read, and the
+ * body is cloned synchronously; the entry is finished asynchronously.
+ */
+function captureResponse(natives: FetchNatives, call: FetchCall, response: unknown): void {
+    const part: ResponsePart = {};
+    const status = callNative(natives.responseStatus, response);
+    if(typeof status !== 'number' || !isObjectLike(response)) {
+        noteCaptureError(call, 'response', natives.responseStatus === undefined ? 'natives unavailable' : 'not a native Response');
+        void finishSuccess(natives, call, part, undefined);
+        return;
+    }
+    part.status = status;
+    readResponseHeaders(natives, call, response, part);
+    const bodyRead = startResponseBodyRead(natives, call, response, part);
+    void finishSuccess(natives, call, part, bodyRead);
+}
+
+function captureRejection(natives: FetchNatives, call: FetchCall, reason: unknown): void {
+    void finishRejected(call, describeError(natives, reason), natives.now() - call.start);
+}
+
+function captureSyncThrow(natives: FetchNatives, call: FetchCall, error: unknown): void {
+    cancelRequestClone(natives, call);
+    void finishRejected(call, describeError(natives, error), natives.now() - call.start);
+}
+
+/**
+ * True when `value` is shaped like an undecorated promise of the target realm:
+ * prototype exactly `Promise.prototype` and no own keys. (A Proxy here sees its
+ * `getPrototypeOf` / `ownKeys` traps.) The brand check itself is the captured
+ * `then` call that follows.
+ */
+function isUndecoratedPromiseShape(value: unknown, proto: object): boolean {
+    if(typeof value !== 'object' || value === null) {
+        return false;
+    }
+    try {
+        return getPrototype(value) === proto && reflectOwnKeys(value).length === 0;
+    } catch{
+        return false;
+    }
+}
+
+/**
+ * For an undecorated native promise: the promise derived with the captured
+ * native `then(onOk, onErr)` (two-argument form, so a failure in `onOk` never
+ * reaches `onErr`; `onOk` returns the same value and `onErr` rethrows the same
+ * reason). A derived promise rather than a side branch: a side branch with a
+ * rejection handler would mark the page's promise handled and suppress its
+ * `unhandledrejection`. Returns {@link NOT_NATIVE} for anything else; `.then`
+ * is never read off the page's object.
+ */
+function deriveFromNativePromise(natives: FetchNatives, call: FetchCall, result: unknown): unknown {
+    const { promiseThen: then, promiseProto: proto } = natives;
+    if(then === undefined || proto === undefined || !isUndecoratedPromiseShape(result, proto)) {
+        return NOT_NATIVE;
+    }
+    const onFulfilled = (response: unknown): unknown => {
+        fenceCapture(() => {
+            captureResponse(natives, call, response);
+        });
+        return response;
+    };
+    const onRejected = (reason: unknown): never => {
+        fenceCapture(() => {
+            captureRejection(natives, call, reason);
+        });
+        throw reason;
+    };
+    return callNative(then, result, [onFulfilled, onRejected]);
+}
+
+/**
+ * What the wrapper returns: the derived promise for an undecorated native
+ * promise, otherwise the ORIGINAL object untouched (with an entry carrying
+ * `response: non-native promise`). NEVER throws.
+ */
+function settleInnerResult(natives: FetchNatives, call: FetchCall, result: unknown): unknown {
+    try {
+        startRequestBodyRead(natives, call);
+        const derived = deriveFromNativePromise(natives, call, result);
+        if(derived !== NOT_NATIVE) {
+            return derived;
+        }
+        const nativesMissing = natives.promiseThen === undefined || natives.promiseProto === undefined;
+        noteCaptureError(call, 'response', nativesMissing ? 'natives unavailable' : 'non-native promise');
+        void finishWithoutResponse(call);
+    } catch{
+        // Capture must never change what the page gets back.
+    }
+    return result;
 }
 
 /**
@@ -538,12 +2224,15 @@ function startCapture(res: unknown, meta: FetchMeta, start: number): void {
  * detectors (DataDome, PerimeterX, Cloudflare) commonly test:
  *   - `fetch.toString().includes('[native code]')`
  *   - `fetch.name === 'fetch'`
- *   - `Object.getOwnPropertyDescriptor(window,'fetch').get` presence
+ *   - `fetch.length === 1`
+ *   - `Object.getOwnPropertyDescriptor(window,'fetch')` being a plain
+ *     writable/enumerable/configurable DATA property (native `window.fetch`
+ *     has no accessor)
  *
- * We satisfy the first two by overriding `name` and `toString` on the
- * wrapper. The getter-descriptor check is satisfied by using
- * `Object.defineProperty` with a `get` accessor rather than a plain
- * value assignment.
+ * We satisfy the first three by overriding `name`, `length` and `toString` on
+ * the wrapper (an arrow function, so it also has no `prototype` like native);
+ * the descriptor shape is satisfied by installing the wrapper as a data
+ * property exactly like native — see `installFetchShim`.
  */
 const FETCH_NATIVE_TOSTRING = 'function fetch() {\n    [native code]\n}';
 
@@ -551,10 +2240,15 @@ const FETCH_NATIVE_TOSTRING = 'function fetch() {\n    [native code]\n}';
  * Apply fingerprint-resistance properties to a wrapped method so that
  * bot-detectors see `[native code]` in `toString()` and the correct name.
  * Uses non-enumerable, configurable descriptors to stay close to native.
+ * When `length` is given it overrides the wrapper's arity (native `fetch`
+ * reports 1; a rest-args wrapper would report 0).
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- widest callable type needed so callers pass any function without a cast
-function disguiseWrapper(fn: (...args: any[]) => unknown, name: string, nativeToString: string): void {
+function disguiseWrapper(fn: (...args: any[]) => unknown, name: string, nativeToString: string, length?: number): void {
     Object.defineProperty(fn, 'name', { value: name, configurable: true });
+    if(length !== undefined) {
+        Object.defineProperty(fn, 'length', { value: length, configurable: true });
+    }
     Object.defineProperty(fn, 'toString', {
         value:        () => nativeToString,
         configurable: true,
@@ -562,46 +2256,141 @@ function disguiseWrapper(fn: (...args: any[]) => unknown, name: string, nativeTo
     });
 }
 
+/** Native `fetch.length`. */
+const FETCH_NATIVE_LENGTH = 1;
+
+/**
+ * One in-progress synchronous `Reflect.apply(inner, …)` by one of our
+ * wrappers. Frames form a stack through `parent` (the nearest enclosing
+ * wrapper of ours, if any).
+ */
+interface FetchFrame {
+    /** Set when another wrapper of ours was entered synchronously inside this frame's inner call. */
+    capturedByInner: boolean
+    parent:          FetchFrame | undefined
+}
+
+/** Per-install state shared by every wrapper this shim instance creates. */
+interface FetchShimState {
+    target:   FetchTarget
+    natives:  FetchNatives
+    /**
+     * Top of the stack of our wrappers' in-progress inner calls. The
+     * INNERMOST wrapper reached captures: a wrapper entered while a frame is
+     * open marks that frame `capturedByInner`, and the enclosing wrapper then
+     * discards its own capture. So a page wrapper that synchronously forwards
+     * to an earlier wrapper of ours yields ONE entry, from the wrapper closest
+     * to the real fetch (it sees the arguments actually sent and, sitting on
+     * native fetch, the native promise — e.g. under zone.js, whose layer
+     * returns a ZoneAwarePromise). Limits:
+     *   - a page wrapper that forwards to an inner wrapper of ours
+     *     asynchronously (after its own synchronous body returned) yields two
+     *     entries, one from each wrapper;
+     *   - a page wrapper that synchronously issues a DIFFERENT fetch through an
+     *     inner wrapper of ours and forwards the main call elsewhere or later
+     *     loses the outer wrapper's entry for the main call;
+     *   - when no inner wrapper of ours is reached and the page's fetch returns
+     *     a non-native promise (e.g. the shim was injected after a
+     *     Promise-replacing library wrapped fetch), the entry has no response
+     *     fields and carries `response: non-native promise`.
+     */
+    frame:    FetchFrame | undefined
+    /** Every wrapper this instance created; the poll never wraps one of these again. */
+    wrappers: WeakSet<FetchFn>
+}
+
+/** Open a frame for a wrapper's inner call, marking the enclosing wrapper's frame (if any) as superseded. */
+function enterFetchFrame(state: FetchShimState): FetchFrame {
+    const parent = state.frame;
+    if(parent !== undefined) {
+        parent.capturedByInner = true;
+    }
+    const frame: FetchFrame = { capturedByInner: false, parent };
+    state.frame = frame;
+    return frame;
+}
+
+/** An inner wrapper of ours captured this request: drop ours (cancel the clone, emit nothing). */
+function discardCapture(natives: FetchNatives, call: FetchCall): void {
+    fenceCapture(() => {
+        cancelRequestClone(natives, call);
+    });
+}
+
+/** `inner` threw synchronously: record an error entry (or discard, if an inner wrapper captured). Never throws. */
+function afterInnerThrew(natives: FetchNatives, call: FetchCall, frame: FetchFrame, error: unknown): void {
+    if(frame.capturedByInner) {
+        discardCapture(natives, call);
+        return;
+    }
+    fenceCapture(() => {
+        captureSyncThrow(natives, call, error);
+    });
+}
+
 /**
  * Build a capture-wrapping fetch around `inner`. Extracted so the H-05 re-wrap
  * detector can wrap the page's reassigned `fetch` after install, reusing the
- * same capture path (`extractFetchMeta` → `startCapture` / `dispatchFetchError`).
- * The wrapper invokes `inner.call(target, input, init)` so a page wrapper that
- * relies on `this` being the original host (window / globalThis) keeps working.
+ * same capture path.
+ *
+ * Transparency contract (the page must not be able to tell we are here):
+ *   - The caller's arguments are forwarded as-is (same objects, same count)
+ *     via rest args + `Reflect.apply(inner, target, args)`; `this` is the
+ *     host (window), preserving page wrappers that depend on it.
+ *   - The result is what {@link settleInnerResult} decides: a derived promise
+ *     that settles exactly as `inner`'s did, or `inner`'s own object.
+ *   - The whole capture setup ({@link beginFetchCall}, including its own error
+ *     noting) is one outer try/catch whose handler only disables capture for
+ *     this call (`call` is `undefined`); `inner` is then called exactly once
+ *     with the original receiver and arguments. Everything after the inner
+ *     call is fenced too. A synchronous throw from `inner` propagates
+ *     unchanged (same object) after recording an error entry.
+ *   - When another wrapper of ours was reached inside `inner` (see
+ *     {@link FetchShimState.frame}), this wrapper's capture is discarded and
+ *     `inner`'s result (or synchronous throw) is passed through untouched.
  */
-function wrapFetch(target: FetchTarget, inner: FetchFn): FetchFn {
-    const wrapped: FetchFn = (input, init) => {
-        const start = Date.now();
-        // H3: wrap extractFetchMeta in try/catch so a hostile/exotic Headers
-        // Proxy (e.g. Apollo HttpLink, GraphQL tracing headers) can throw
-        // without breaking the caller's fetch. Capture is best-effort.
-        let meta: FetchMeta;
+function wrapFetch(state: FetchShimState, inner: FetchFn): FetchFn {
+    const natives = state.natives;
+    const wrapped = (...args: unknown[]): unknown => {
+        const call = beginFetchCall(natives, args);
+        const frame = enterFetchFrame(state);
+        let result: unknown;
         try {
-            meta = extractFetchMeta(input, init);
-        } catch{
-            meta = { method: 'GET', url: '<extraction-failed>' };
+            result = reflectApply(inner, state.target, args);
+        } catch (error) {
+            if(call !== undefined) {
+                afterInnerThrew(natives, call, frame, error);
+            }
+            throw error;
+        } finally {
+            state.frame = frame.parent;
         }
-        const capturedMeta = meta;
-
-        return inner.call(target, input, init)
-            .then((res: unknown) => {
-                // Fire-and-forget: kick off capture without gating the caller's
-                // promise on it. cloneAndCapture may block for up to
-                // CAPTURE_TIMEOUT_MS on open-ended streams; the caller must
-                // not wait for that.
-                startCapture(res, capturedMeta, start);
-                return res;
-            })
-            .catch((err: unknown) => {
-                // Original fetch itself rejected (network error, abort, etc.).
-                // The capture never produced a response; dispatch the error.
-                dispatchFetchError(err, capturedMeta, start);
-                throw err;
-            });
+        if(call === undefined) {
+            return result;
+        }
+        if(frame.capturedByInner) {
+            discardCapture(natives, call);
+            return result;
+        }
+        return settleInnerResult(natives, call, result);
     };
     // H2: disguise the wrapper so fingerprint checks see [native code].
-    disguiseWrapper(wrapped, 'fetch', FETCH_NATIVE_TOSTRING);
+    disguiseWrapper(wrapped, 'fetch', FETCH_NATIVE_TOSTRING, FETCH_NATIVE_LENGTH);
+    state.wrappers.add(wrapped);
     return wrapped;
+}
+
+/**
+ * Run capture work so that nothing it does can escape into the page. The
+ * capture helpers are already total by construction; this is the belt to
+ * their braces.
+ */
+function fenceCapture(work: () => void): void {
+    try {
+        work();
+    } catch{
+        // Capture is best-effort and must never alter the page's behaviour.
+    }
 }
 
 /**
@@ -609,563 +2398,200 @@ function wrapFetch(target: FetchTarget, inner: FetchFn): FetchFn {
  * be installed in any environment that exposes timer-like globals (DOM,
  * jsdom, Node.js, Bun). Both `setInterval` and `clearInterval` are
  * standardized on `globalThis` in every runtime we target, so we look them up
- * lazily off the host.
+ * off the host at install.
  */
 interface TimerHostShape {
-    setInterval?:   (handler: () => void, ms: number) => unknown
-    clearInterval?: (handle: unknown) => void
+    setInterval?:   unknown
+    clearInterval?: unknown
+}
+
+/**
+ * What the H-05 poll sees when it looks at `target.fetch` without invoking any
+ * page code: the current function value iff the own property is still a
+ * WRITABLE DATA property holding a function; `undefined` for an accessor, a
+ * non-writable data property, a missing own property or a non-function value
+ * (all of which the poll leaves alone).
+ */
+function readWritableFetch(target: FetchTarget): FetchFn | undefined {
+    try {
+        const desc = getOwnDescriptor(target, 'fetch');
+        if(desc === undefined || !isDataDescriptor(desc) || desc.writable !== true || typeof desc.value !== 'function') {
+            return undefined;
+        }
+        return desc.value as FetchFn;
+    } catch{
+        // Exotic target (Proxy trap that throws): nothing to compare, nothing to fix.
+        return undefined;
+    }
+}
+
+/** One H-05 tick: wrap a newly assigned foreign `fetch` once, and remember writes that do not stick. */
+function rewrapIfReassigned(state: FetchShimState, rejected: WeakSet<FetchFn>): void {
+    const current = readWritableFetch(state.target);
+    if(current === undefined || state.wrappers.has(current) || rejected.has(current)) {
+        return;
+    }
+    const rewrapped = wrapFetch(state, current);
+    try {
+        state.target.fetch = rewrapped;
+    } catch{
+        // Frozen / exotic target; handled by the read-back below.
+    }
+    if(readWritableFetch(state.target) !== rewrapped) {
+        rejected.add(current);
+    }
 }
 
 /**
  * H-05: install the periodic re-wrap detector. Returns a teardown that clears
  * the interval handle.
  *
- * Background. The fetch property descriptor we install has both a getter and a
- * setter (see `installFetchShim` for the full rationale). The setter stores
- * any page-level `window.fetch = newFn` assignment into the closure-private
- * `currentFetch`. That keeps strict-mode page code from throwing
- * `TypeError: Attempted to assign to readonly property` (commit c681fdc fix
- * for Civitai / Next.js), but it also detaches our capture: the getter
- * returns the page's wrapper, not ours.
+ * Background. On heavy-AJAX sites (GitHub, MDN, Bluesky, Next.js apps) the
+ * page reassigns `window.fetch` during bootstrap to add its own
+ * instrumentation / cache layer (`window.fetch = pageWrapper`). That is a
+ * plain assignment to a writable data property (exactly what native
+ * `window.fetch` is, and what `installFetchShim` installs), so it always
+ * succeeds — in strict mode too — but it replaces our wrapper. Without
+ * detection, every later request bypasses the shim and `read_network_requests`
+ * returns zero entries.
  *
- * On heavy-AJAX sites (GitHub, MDN, Bluesky) the page reassigns `window.fetch`
- * once during bootstrap to add its own instrumentation / cache layer. Without
- * detection, every request after that reassignment bypasses our shim and the
- * `read_network_requests` tool returns zero entries.
+ * Fix: every {@link FETCH_REWRAP_POLL_MS}, look at the own property descriptor
+ * of `target.fetch` (a descriptor lookup, so no page getter ever runs). Only
+ * when it is still a writable data property holding a function that is NOT one
+ * of our own wrappers do we wrap that function and write the wrapper back with
+ * a plain assignment, then read back to check it stuck.
  *
- * Fix: every {@link FETCH_REWRAP_POLL_MS}, check whether `currentFetch` still
- * points to the wrapper we last installed. If not, the page has reassigned —
- * wrap the page's new fetch and replace `currentFetch` directly. Critically
- * we DO NOT write to `target.fetch`, because the property descriptor would
- * invoke our setter, which would re-store the same value and not actually
- * help anyway; worse, on some pages the page may have re-`Object.defineProperty`d
- * the slot above ours (rare but seen on bot-detection JS), and writing to
- * `target.fetch` could throw or trigger the page's own setter that re-detaches.
- * Mutating `currentFetch` directly via the closure is the surgical move: the
- * getter still returns whatever `currentFetch` holds, so the next page call
- * to `window.fetch(…)` goes through our re-wrap.
+ * Leave-alone rules (the page owns the slot; we only observe):
+ *   - accessor property, non-writable data property, missing own property,
+ *     non-function value: do nothing;
+ *   - the value is a wrapper this shim instance created (e.g. the page
+ *     restored an earlier one of ours): do nothing;
+ *   - the write did not stick (a Proxy/exotic host swallowed it, or another
+ *     layer re-replaced it): remember that foreign value — every one, not
+ *     just the last — and never try to wrap it again, so there is no
+ *     repeated wrapping and no unbounded wrapper nesting.
  *
- * Reentrancy. The page may reassign multiple times during its lifetime
- * (rare but happens on lazy-loaded analytics libs). Each tick of the
- * polling loop is independent — we don't track history; we just compare the
- * current closure-private `wrapped` reference against `currentFetch`. After
- * we set `currentFetch = wrapFetch(target, currentFetch)`, the next tick
- * sees the new wrapper as `wrapped` and detects only further reassignments.
- *
- * Cost. One identity comparison per tick when the page hasn't reassigned.
- * When it has, one extra closure allocation and one variable write. Both
- * are O(1) and dominated by the dispatch latency of any actual network
- * request.
+ * Cost. One descriptor lookup per tick; when the page has reassigned, one
+ * closure allocation and one property write.
  */
-function installFetchRewrapPoll(
-    host: TimerHostShape,
-    getCurrent: () => FetchFn,
-    setCurrent: (next: FetchFn) => void,
-    target: FetchTarget,
-    initialWrapper: FetchFn
-): () => void {
-    if(typeof host.setInterval !== 'function' || typeof host.clearInterval !== 'function') {
+function installFetchRewrapPoll(state: FetchShimState): () => void {
+    // boundary cast: timer globals live on the host window at runtime but FetchTarget intentionally omits them; we only want the timer slots if they happen to be present.
+    const host = state.target as unknown as TimerHostShape;
+    const setIntervalFn = host.setInterval;
+    const clearIntervalFn = host.clearInterval;
+    if(typeof setIntervalFn !== 'function' || typeof clearIntervalFn !== 'function') {
         return noop;
     }
-    let lastInstalledWrapper: FetchFn = initialWrapper;
+    const rejected = new WeakSet<FetchFn>();
     const tick = (): void => {
-        let current: FetchFn;
-        try {
-            current = getCurrent();
-        } catch{
-            // The page may have replaced the property descriptor entirely
-            // (rare; some bot-detection JS does this). If the getter throws,
-            // we have nothing to compare and nothing to fix. Bail this tick.
-            return;
-        }
-        if(typeof current !== 'function') {
-            return;
-        }
-        if(current === lastInstalledWrapper) {
-            return;
-        }
-        // Page (or some layer above us) installed a new fetch. Wrap it so
-        // capture continues. The wrapper invokes the page's fetch via
-        // `.call(target, ...)`, preserving any `this`-dependent behaviour.
-        const rewrapped = wrapFetch(target, current);
-        lastInstalledWrapper = rewrapped;
-        try {
-            setCurrent(rewrapped);
-        } catch{
-            // Closure-private set should never throw; if it does, drop this
-            // tick and let the next attempt re-detect.
-        }
-    };
-    const handle = host.setInterval(tick, FETCH_REWRAP_POLL_MS);
-    return () => {
-        // `host.clearInterval` is type-narrowed by the early-out above, but
-        // TS doesn't carry the narrowing across the closure. Re-check.
-        if(typeof host.clearInterval === 'function') {
-            host.clearInterval(handle);
-        }
-    };
-}
-
-function installFetchShim(target: FetchTarget): () => void {
-    const original = target.fetch;
-    if(typeof original !== 'function') {
-        return noop;
-    }
-    if((target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH] === true) {
-        return noop;
-    }
-    const wrapped = wrapFetch(target, original);
-    // H2: install via defineProperty with a getter so
-    // `Object.getOwnPropertyDescriptor(window, 'fetch').get` is present,
-    // which is a common bot-detector check.
-    //
-    // A setter is also installed so that pages which layer their own fetch
-    // wrapper on top of ours (e.g. Next.js / React apps in strict mode that do
-    // `window.fetch = ourWrapper`) can reassign without throwing a TypeError.
-    // In strict mode, assignment to a getter-only (no setter) property throws
-    // "Attempted to assign to readonly property". Without the setter, apps like
-    // Civitai (Next.js/strict-mode) crash with a React tree error on load.
-    //
-    // Trade-off (without H-05): once the page reassigns, `currentFetch` points
-    // to the page's wrapper rather than our capture wrapper — our shim no
-    // longer intercepts those fetches. H-05 (`installFetchRewrapPoll` below)
-    // re-establishes capture by periodically detecting reassignment and
-    // wrapping the page's wrapper in place.
-    let currentFetch: FetchFn = wrapped;
-    Object.defineProperty(target, 'fetch', {
-        get:          () => currentFetch,
-        set:          (newValue: unknown) => { currentFetch = newValue as FetchFn; },
-        configurable: true,
-        enumerable:   true,
-    });
-    (target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH] = true;
-
-    // H-05: poll for page reassignment and re-wrap when detected. The
-    // poll reads `currentFetch` from the closure (not `target.fetch`, which
-    // would go through the getter — same value, but the direct read avoids
-    // an extra property-descriptor traversal on every tick).
-    // boundary cast: timer globals live on globalThis at runtime but our FetchTarget type intentionally omits them so installers don't get tempted to reach for unrelated APIs. The host shape is the same object the caller passed in; we just want the timer slots if they happen to be present.
-    const teardownPoll = installFetchRewrapPoll(
-        target as unknown as TimerHostShape,
-        () => currentFetch,
-        (next: FetchFn) => { currentFetch = next; },
-        target,
-        wrapped
-    );
-
-    return () => {
-        teardownPoll();
-        // Restore original as a plain value (matches how it was before we
-        // installed the getter).
-        Object.defineProperty(target, 'fetch', {
-            value:        original,
-            writable:     true,
-            configurable: true,
-            enumerable:   true,
+        fenceCapture(() => {
+            rewrapIfReassigned(state, rejected);
         });
-        delete (target as Record<PropertyKey, unknown>)[INSTALL_MARKER_FETCH];
+    };
+    const handle: unknown = Reflect.apply(setIntervalFn, host, [tick, FETCH_REWRAP_POLL_MS]);
+    return () => {
+        Reflect.apply(clearIntervalFn, host, [handle]);
     };
 }
 
-interface FetchMeta {
-    method:            string
-    url:               string
-    requestHeaders?:   Record<string, string>
-    requestBody?:      string | null
-    requestTruncated?: boolean
-}
-
-/**
- * Parse the `input` argument (first arg of `fetch`) into `{ url, method }` and
- * merge any headers it carries into `requestHeaders`. Handles `string`,
- * `URL`, and `Request`-shaped objects.
- */
-function applyFetchInput(
-    input: unknown,
-    into: { url: string, method: string },
-    requestHeaders: Record<string, string>
-): void {
-    if(typeof input === 'string') {
-        into.url = input;
-    } else if(input instanceof URL) {
-        into.url = input.toString();
-    } else if(typeof input === 'object' && input !== null) {
-        const r = input as { url?: unknown, method?: unknown, headers?: unknown };
-        if(typeof r.url === 'string') {
-            into.url = r.url;
-        }
-        if(typeof r.method === 'string') {
-            into.method = r.method;
-        }
-        if(r.headers !== undefined) {
-            mergeHeaders(requestHeaders, r.headers);
-        }
-    }
-}
-
-function extractFetchMeta(input: unknown, init: unknown): FetchMeta {
-    const mutable = { method: 'GET', url: '' };
-    const requestHeaders: Record<string, string> = {};
-
-    applyFetchInput(input, mutable, requestHeaders);
-
-    // init: RequestInit overrides
-    if(typeof init === 'object' && init !== null) {
-        const i = init as { method?: unknown, headers?: unknown, body?: unknown };
-        if(typeof i.method === 'string') {
-            mutable.method = i.method;
-        }
-        if(i.headers !== undefined) {
-            mergeHeaders(requestHeaders, i.headers);
-        }
-    }
-
-    const out: FetchMeta = { method: mutable.method.toUpperCase(), url: redactUrl(mutable.url) };
-    if(Object.keys(requestHeaders).length > 0) {
-        out.requestHeaders = redactHeaders(requestHeaders);
-    }
-    const extracted = readInitBody(init);
-    if(extracted.value !== undefined) {
-        // Body redaction reads `Content-Type` from the (already-redacted)
-        // header dict — the redaction itself doesn't touch `content-type`,
-        // so this is safe.
-        out.requestBody = maybeRedactBody(extracted.value, out.requestHeaders);
-    }
-    if(extracted.truncated) {
-        out.requestTruncated = true;
-    }
-    return out;
-}
-
-/**
- * Result of best-effort body extraction. `value` is the captured (possibly
- * truncated) body, or `null` for explicit null bodies, or `undefined` when
- * no body was supplied. `truncated` is `true` only when a readable string
- * body was cut to fit MAX_BODY_BYTES; sentinels (`[unread body: …]`) and
- * absent bodies always report `truncated: false`.
- */
-interface BodyExtraction {
-    value:     string | null | undefined
-    truncated: boolean
-}
-
-/** Best-effort body extraction from a `RequestInit`. We never read a stream. */
-function readInitBody(init: unknown): BodyExtraction {
-    if(typeof init !== 'object' || init === null) {
-        return { value: undefined, truncated: false };
-    }
-    const body = (init as { body?: unknown }).body;
-    if(body === undefined || body === null) {
-        return { value: body === null ? null : undefined, truncated: false };
-    }
-    if(typeof body === 'string') {
-        return capBodyString(body);
-    }
-    if(body instanceof URLSearchParams) {
-        return capBodyString(body.toString());
-    }
-    // Blob / FormData / ArrayBuffer / ReadableStream — don't consume. The
-    // sentinel itself is short and never truncated.
-    const ctor = (body as { constructor?: { name?: string } }).constructor?.name ?? typeof body;
-    return { value: `[unread body: ${ctor}]`, truncated: false };
-}
-
-/**
- * Headers can arrive as `Headers`, `Record<string, string>`, or a `[k, v][]`
- * array. We accept all three and coerce into a flat dict.
- */
-interface IterableHeadersLike {
-    entries: () => Iterable<[string, string]>
-}
-
-/** Merge a `Headers`-like object (has `.entries()`) into `out`. Returns `true` on success. */
-function mergeHeadersEntries(out: Record<string, string>, headers: IterableHeadersLike): boolean {
+function installPollSafely(state: FetchShimState): () => void {
     try {
-        for(const [key, value] of headers.entries()) {
-            if(typeof key === 'string' && typeof value === 'string') {
-                out[key.toLowerCase()] = value;
-            }
-        }
-        return true;
+        return installFetchRewrapPoll(state);
     } catch{
-        return false; // fall through to other shapes
+        return noop;
     }
 }
 
-/** Merge a `[k, v][]` array of header pairs into `out`. */
-function mergeHeadersArray(out: Record<string, string>, headers: unknown[]): void {
-    for(const pair of headers) {
-        if(Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
-            out[pair[0].toLowerCase()] = pair[1];
-        }
+/**
+ * Install the wrapper. Only when `fetch` is an own, writable, configurable
+ * DATA property holding a function (native `window.fetch` is exactly that);
+ * anything else means "do not install".
+ */
+function installFetchShimOnto(target: FetchTarget): () => void {
+    if(ownDataValue(target, INSTALL_MARKER_FETCH) === true) {
+        return noop;
     }
-}
-
-function mergeHeaders(out: Record<string, string>, headers: unknown): void {
-    if(typeof headers !== 'object' || headers === null) {
-        return;
+    const desc = Object.getOwnPropertyDescriptor(target, 'fetch');
+    if(desc === undefined || !isDataDescriptor(desc) || desc.writable !== true || desc.configurable !== true || typeof desc.value !== 'function') {
+        return noop;
     }
-    // Headers instance: prefer `entries()` (typed Iterable<[string,string]>).
-    const maybeEntries = (headers as { entries?: unknown }).entries;
-    if(typeof maybeEntries === 'function' && mergeHeadersEntries(out, headers as IterableHeadersLike)) {
-        return;
-    }
-    if(Array.isArray(headers)) {
-        mergeHeadersArray(out, headers);
-        return;
-    }
-    // H3: Object.entries can throw on exotic Proxy objects (e.g. Apollo
-    // HttpLink's header proxies, GraphQL tracing instrumentation) whose
-    // `ownKeys` trap throws. Wrap in try/catch so capture gets as much as
-    // it can and extraction of the remaining args continues unharmed.
+    const original = desc.value as FetchFn;
+    const enumerable = desc.enumerable === true;
+    const state: FetchShimState = { target, natives: captureFetchNatives(target), frame: undefined, wrappers: new WeakSet() };
+    Object.defineProperty(target, INSTALL_MARKER_FETCH, { value: true, configurable: true });
+    // Install as a plain DATA property with exactly the descriptor native
+    // `window.fetch` has: `{ value, writable: true, enumerable: true,
+    // configurable: true }` (no accessor — native has none).
+    //
+    // Why not an accessor: any library that probes or polyfills `fetch`
+    // through the prototype chain would hit OUR setter instead of creating
+    // an own property. The `cross-fetch` ponyfill does
+    // `function F(){ this.fetch = false } F.prototype = window; new F()`;
+    // with an accessor that assignment invokes our setter and sets
+    // `window.fetch = false`, after which its whatwg-fetch polyfill
+    // installs itself as the real `window.fetch`. With a native-shaped data
+    // property the assignment merely creates an own property on the instance.
+    //
+    // Page code that does `window.fetch = pageWrapper` (even in strict mode)
+    // works as it does natively; H-05 (`installFetchRewrapPoll`) then re-wraps
+    // the page's function so capture continues.
     try {
-        for(const [k, v] of Object.entries(headers as Record<string, unknown>)) {
-            if(typeof v === 'string') {
-                out[k.toLowerCase()] = v;
-            }
-        }
+        Object.defineProperty(target, 'fetch', { value: wrapFetch(state, original), writable: true, configurable: true, enumerable });
     } catch{
-        // best-effort: partial header capture is acceptable
+        Reflect.deleteProperty(target, INSTALL_MARKER_FETCH);
+        return noop;
     }
-}
-
-/**
- * Minimal slice of `ReadableStreamDefaultReader` we touch. Yielded by
- * `Response.body.getReader()` on a real `Response`; tests stub a compatible
- * shape. `cancel` is best-effort — not all stubs implement it.
- */
-interface StreamReaderLike {
-    read:    () => Promise<{ done: boolean, value?: Uint8Array }>
-    cancel?: () => Promise<void> | void
-}
-
-/**
- * Minimal slice of `ReadableStream` we touch. The real `Response.body` is a
- * `ReadableStream<Uint8Array>`; we only need `getReader()`.
- */
-interface ReadableStreamLike {
-    getReader: () => StreamReaderLike
-}
-
-/** Slice of `Response` we read; defined locally to avoid DOM lib types. */
-interface ResponseLike {
-    clone:   () => ResponseLike
-    text:    () => Promise<string>
-    body?:   ReadableStreamLike | null
-    status:  number
-    headers: IterableHeadersLike | undefined
-}
-
-/**
- * Stream-read up to `MAX_BODY_BYTES` bytes from the cloned response body and
- * decode as UTF-8. Cancels the stream as soon as the cap is reached so a
- * malicious page returning a 1 GB body cannot OOM the SW. If the response
- * exposes `body.getReader()` we use that; otherwise we fall back to
- * `cloned.text()` (which materializes the full body — only used when the
- * stream API isn't available, e.g. test stubs and very old browsers).
- *
- * Critical invariant: the read loop walks the buffer until `totalBytes >=
- * MAX_BODY_BYTES`, then breaks. Subsequent chunks are never read; the
- * stream is cancelled so the network layer can stop pulling bytes.
- *
- * Multi-byte safety: we accumulate raw `Uint8Array` chunks and decode the
- * concatenated buffer in one pass with `TextDecoder` (`fatal: false`).
- * The final string may end mid-codepoint when the stream cuts at a
- * continuation byte; `truncateToBytes` then walks back past trailing UTF-8
- * continuation bytes (`10xxxxxx`) so the captured string never contains a
- * U+FFFD replacement char from a half-decoded codepoint.
- */
-// eslint-disable-next-line sonarjs/cognitive-complexity -- streaming read loop has inherent branch density: chunk cap, timeout race, reader cancel, releaseLock, try/finally teardown; extracting sub-functions would require threading reader/chunks/truncated through multiple extra scopes
-async function streamCapBody(
-    body: ReadableStreamLike,
-    maxBytes: number
-): Promise<{ value: string, truncated: boolean }> {
-    const reader = body.getReader();
-    let totalBytes = 0;
-    const chunks: Uint8Array[] = [];
-    let truncated = false;
-
-    // Hard time bound: an open-ended stream (e.g. a server-sent-event feed,
-    // or a Next.js streaming route that never closes) must not hold the clone
-    // tee alive forever. After CAPTURE_TIMEOUT_MS, cancel the reader and
-    // dispatch whatever bytes arrived up to that point, marked as truncated.
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    // `resolveTimeout` lets the read loop clear the timer cleanly on early exit.
-    let resolveTimeout: (() => void) | undefined;
-    const timeoutRace = new Promise<'timeout'>((resolve) => {
-        resolveTimeout = () => {
-            resolve('timeout');
-        };
-        timeoutId = setTimeout(() => {
-            resolve('timeout');
-        }, CAPTURE_TIMEOUT_MS);
-    });
-
-    try {
-        while(true) {
-            // eslint-disable-next-line no-await-in-loop -- stream reader.read() loop is intrinsically sequential; each chunk must be awaited before the next
-            const raceResult = await Promise.race([reader.read(), timeoutRace]);
-            if(raceResult === 'timeout') {
-                // Time limit reached — cancel the reader and mark as truncated.
-                truncated = true;
-                if(typeof reader.cancel === 'function') {
-                    // cancel() may return void (older shims) or Promise<void>;
-                    // wrap in Promise.resolve so .catch is always available.
-                    Promise.resolve(reader.cancel()).catch(() => {
-                        // best-effort: some shims don't support cancellation
-                    });
-                }
-                break;
-            }
-            const result = raceResult;
-            if(result.done) {
-                break;
-            }
-            const value = result.value;
-            if(value === undefined || value.byteLength === 0) {
-                continue;
-            }
-            if(totalBytes + value.byteLength > maxBytes) {
-                const remaining = maxBytes - totalBytes;
-                if(remaining > 0) {
-                    chunks.push(value.subarray(0, remaining));
-                    totalBytes += remaining;
-                }
-                truncated = true;
-                if(typeof reader.cancel === 'function') {
-                    try {
-                        // eslint-disable-next-line no-await-in-loop -- stream cancel() must be awaited to ensure clean teardown before breaking out of the loop
-                        await reader.cancel();
-                    } catch{
-                        // best-effort: some shims don't support cancellation
-                    }
-                }
-                break;
-            }
-            chunks.push(value);
-            totalBytes += value.byteLength;
-        }
-    } finally {
-        // Clear the timeout so the timer doesn't fire after we're done.
-        clearTimeout(timeoutId);
-        if(resolveTimeout !== undefined) {
-            resolveTimeout();
-        }
-        // Best-effort: release any reader lock so the caller can re-read if
-        // they hold a separate clone. Tests sometimes stub readers without
-        // a `releaseLock`, so swallow.
-        try {
-            const release = (reader as { releaseLock?: () => void }).releaseLock;
-            if(typeof release === 'function') {
-                release.call(reader);
-            }
-        } catch{
-            // swallow
-        }
-    }
-    const merged = new Uint8Array(totalBytes);
-    let offset = 0;
-    for(const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    // Truncate to a clean UTF-8 codepoint boundary so the decode never
-    // produces U+FFFD on a half-codepoint cut, but preserves complete
-    // trailing characters even when the cut lands exactly on a boundary.
-    const end = findCleanCutPoint(merged, merged.length);
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(merged.subarray(0, end));
-    return { value: text, truncated };
-}
-
-// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- network capture has inherent branch density: status, headers, body-clone/stream/text, redaction, error handling; each branch is a distinct capture concern
-async function cloneAndCapture(res: unknown, meta: FetchMeta, start: number): Promise<void> {
-    if(typeof res !== 'object' || res === null) {
-        return;
-    }
-    const r = res as Partial<ResponseLike>;
-    const entry: CapturedNetworkRequest = {
-        t:      start,
-        type:   'fetch',
-        method: meta.method,
-        url:    meta.url,
+    const teardownPoll = installPollSafely(state);
+    return () => {
+        fenceCapture(teardownPoll);
+        fenceCapture(() => {
+            // Restore the original as a plain data property (as it was).
+            Object.defineProperty(target, 'fetch', { value: original, writable: true, configurable: true, enumerable });
+            Reflect.deleteProperty(target, INSTALL_MARKER_FETCH);
+        });
     };
-    if(meta.requestHeaders !== undefined) {
-        entry.requestHeaders = meta.requestHeaders;
+}
+
+/** Fenced install: a throwing or exotic `fetch` slot means no install, never an exception into the page-world bundle. */
+function installFetchShim(target: FetchTarget): () => void {
+    try {
+        return installFetchShimOnto(target);
+    } catch{
+        return noop;
     }
-    if(meta.requestBody !== undefined) {
-        entry.requestBody = meta.requestBody;
-    }
-    if(meta.requestTruncated === true) {
-        entry.requestTruncated = true;
-    }
-    if(typeof r.status === 'number') {
-        entry.status = r.status;
-    }
-    if(r.headers !== undefined) {
-        const responseHeaders: Record<string, string> = {};
-        try {
-            for(const [key, value] of r.headers.entries()) {
-                if(typeof key === 'string' && typeof value === 'string') {
-                    responseHeaders[key.toLowerCase()] = value;
-                }
-            }
-            entry.responseHeaders = redactHeaders(responseHeaders);
-        } catch{
-            // fall through; missing response headers is acceptable
-        }
-    }
-    if(typeof r.clone === 'function') {
-        try {
-            const cloned = r.clone();
-            // Prefer streaming via `body.getReader()` so a 1 GB response
-            // never materializes in memory before truncation. Fall back to
-            // `cloned.text()` only when `body` is missing (test stubs and
-            // ancient browsers); the byte-level cap still applies in that
-            // path via `capBodyString`.
-            let captured: { value: string, truncated: boolean };
-            const clonedBody = (cloned as Partial<ResponseLike>).body;
-            if(clonedBody !== undefined && clonedBody !== null && typeof clonedBody.getReader === 'function') {
-                captured = await streamCapBody(clonedBody, MAX_BODY_BYTES);
-            } else if(typeof cloned.text === 'function') {
-                const text = await cloned.text();
-                captured = capBodyString(text);
-            } else {
-                return;
-            }
-            const { value, truncated } = captured;
-            // Form-encoded responses are unusual but possible (e.g. some
-            // legacy auth flows return form-encoded tokens). Redact for
-            // consistency with the request path.
-            const maybeRedacted = maybeRedactBody(value, entry.responseHeaders);
-            entry.responseBody = typeof maybeRedacted === 'string' ? maybeRedacted : value;
-            if(truncated) {
-                entry.responseTruncated = true;
-            }
-        } catch (err) {
-            entry.error = err instanceof Error ? err.message : String(err);
-        }
-    }
-    entry.durationMs = Date.now() - start;
-    dispatchCaptured('network', entry);
 }
 
 // ─────────────────────────── XMLHttpRequest ──────────────────────────────
 
+/**
+ * Result of best-effort XHR body extraction. `value` is the captured
+ * (possibly truncated) body, or `null` for explicit null bodies, or
+ * `undefined` when no body was supplied. `truncated` is `true` only when a
+ * readable string body was cut to fit MAX_BODY_BYTES. `placeholder` marks our
+ * own `[unread body: …]` text (never redacted, never truncated).
+ */
+interface BodyExtraction {
+    value:        string | null | undefined
+    truncated:    boolean
+    placeholder?: boolean
+}
+
 interface XhrPrivateState {
-    method:           string
-    url:              string
-    requestHeaders:   Record<string, string>
-    requestBody:      string | null | undefined
-    requestTruncated: boolean
-    start:            number
-    captured:         boolean
+    method:                 string
+    url:                    string
+    requestHeaders:         Record<string, string>
+    requestBody:            string | null | undefined
+    requestBodyPlaceholder: boolean
+    requestTruncated:       boolean
+    start:                  number
+    captured:               boolean
     /**
      * H5: reference to the `loadend` handler attached by the most recent
      * `patchedSend`. Stored here so `patchedOpen` can remove it before
      * creating a fresh state — prevents stale listeners from firing when
      * a caller catches a `send()` error and retries via `.open()` + `.send()`.
      */
-    loadendHandler:   (() => void) | undefined
+    loadendHandler:         (() => void) | undefined
 }
 
 const XHR_STATE = Symbol.for('csc.shims.network.xhr.state');
@@ -1202,14 +2628,15 @@ function installXhrShim(target: XhrHostShape): () => void {
         const method = typeof args[0] === 'string' ? args[0] : 'GET';
         const url = redactUrl(parseXhrUrl(args[1]));
         const state: XhrPrivateState = {
-            method:           method.toUpperCase(),
+            method:                 method.toUpperCase(),
             url,
-            requestHeaders:   {},
-            requestBody:      undefined,
-            requestTruncated: false,
-            start:            0,
-            captured:         false,
-            loadendHandler:   undefined,
+            requestHeaders:         {},
+            requestBody:            undefined,
+            requestBodyPlaceholder: false,
+            requestTruncated:       false,
+            start:                  0,
+            captured:               false,
+            loadendHandler:         undefined,
         };
         (this as Record<PropertyKey, unknown>)[XHR_STATE] = state;
         originalOpen.apply(this, args);
@@ -1229,6 +2656,7 @@ function installXhrShim(target: XhrHostShape): () => void {
             state.start = Date.now();
             const extracted = serializeXhrBody(body);
             state.requestBody = extracted.value;
+            state.requestBodyPlaceholder = extracted.placeholder === true;
             state.requestTruncated = extracted.truncated;
             const finish = makeXhrFinishHandler(this, state);
             // H5: store the handler reference so patchedOpen can remove it
@@ -1306,7 +2734,7 @@ function serializeXhrBody(body: unknown): BodyExtraction {
         return capBodyString(body.toString());
     }
     const ctor = (body as { constructor?: { name?: string } }).constructor?.name ?? typeof body;
-    return { value: `[unread body: ${ctor}]`, truncated: false };
+    return { value: `[unread body: ${ctor}]`, truncated: false, placeholder: true };
 }
 
 function captureXhrCompletion(xhr: XhrInstance, state: XhrPrivateState): void {
@@ -1321,7 +2749,7 @@ function captureXhrCompletion(xhr: XhrInstance, state: XhrPrivateState): void {
         entry.requestHeaders = redactHeaders({ ...state.requestHeaders });
     }
     if(state.requestBody !== undefined) {
-        entry.requestBody = maybeRedactBody(state.requestBody, entry.requestHeaders);
+        entry.requestBody = maybeRedactBody(state.requestBody, entry.requestHeaders, state.requestBodyPlaceholder);
     }
     if(state.requestTruncated) {
         entry.requestTruncated = true;
@@ -1340,7 +2768,7 @@ function captureXhrCompletion(xhr: XhrInstance, state: XhrPrivateState): void {
     const body = readXhrResponseBody(xhr);
     if(body !== undefined) {
         const { value, truncated } = capBodyString(body);
-        const maybeRedacted = maybeRedactBody(value, entry.responseHeaders);
+        const maybeRedacted = maybeRedactBody(value, entry.responseHeaders, false);
         entry.responseBody = typeof maybeRedacted === 'string' ? maybeRedacted : value;
         if(truncated) {
             entry.responseTruncated = true;
@@ -1384,17 +2812,6 @@ function parseRawHeaders(raw: string): Record<string, string> {
 }
 
 // ─────────────────────────── helpers ─────────────────────────────────────
-
-/**
- * Shared encoder/decoder used to measure UTF-8 byte length and truncate
- * strings on a character boundary. Both are stateless so module-level
- * instances are fine. Mirrors the philosophy from `console.ts` — we
- * deliberately measure *bytes* (not JS string `.length`, which counts
- * UTF-16 code units) so a body of mostly multi-byte characters can't
- * smuggle 2× to 4× the apparent size through the cap.
- */
-const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder('utf-8');
 
 /** UTF-8 byte length of a string. */
 function byteLength(str: string): number {

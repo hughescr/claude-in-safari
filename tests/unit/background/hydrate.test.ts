@@ -360,6 +360,21 @@ describe('hydrateBackgroundState — buffers', () => {
         expect(networkEntries[0]?.url).toBe('https://example.com');
     });
 
+    it('keeps the optional captureError field on restored network entries', async () => {
+        const snap = {
+            console: {},
+            network: { '1': [{ t: 1, method: 'GET', url: 'https://x.com', captureError: 'headers: boom' }] },
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
+        const storage = makeBackgroundStorage(local);
+        const buffers = makeStore();
+
+        await hydrateBackgroundState({ storage, refMap, buffers });
+
+        expect(buffers.drainNetwork(1)[0]?.captureError).toBe('headers: boom');
+    });
+
     it('does NOT fire onMutate during hydration', async () => {
         const snap = {
             console: { '1': [{ t: 1, level: 'log', args: [] }] },

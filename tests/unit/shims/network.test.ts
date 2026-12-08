@@ -21,106 +21,83 @@ interface ReceivedNet {
     entry: CapturedNetworkRequest
 }
 
+/**
+ * The runtime's real `fetch`, captured before any test overwrites it. Tests
+ * here replace `globalThis.fetch` with fakes; they must put the real one back
+ * (not delete it) so other test files in the same process still have `fetch`.
+ */
+const REAL_GLOBAL_FETCH = globalThis.fetch;
+
+function restoreGlobalFetch(): void {
+    (globalThis as { fetch?: unknown }).fetch = REAL_GLOBAL_FETCH;
+}
+
 // ─── Response factory helpers (module-level to satisfy sonarjs/no-nested-functions) ─
+//
+// The shim observes only native Responses (through natives captured at
+// install), so every helper returns a real `Response`; streaming behaviour is
+// controlled through the underlying `ReadableStream` source. A Response body
+// read by capture is a tee branch of that source: the source's `cancel` runs
+// only once BOTH branches (capture's and the page's) are cancelled.
 
-/**
- * Build a fake streaming response whose `read()` callback never settles
- * (simulates an infinite server-push stream). Accepts external callbacks so
- * tests can track cancel without needing closures inside deeply nested
- * function bodies.
- */
-/** A promise that never settles, shared by `makeNeverResolvingResponse`. */
-const neverSettles = new Promise<{ done: boolean, value?: Uint8Array }>(() => { /* intentionally pending */ });
+/** A promise that never settles: a `pull` returning it stalls the stream forever. */
+const neverSettles = new Promise<void>(() => { /* intentionally pending */ });
 
-function makeNeverResolvingResponse(
-    onCancel: () => void
-): unknown {
-    const make = (): unknown => {
-        const body = {
-            getReader(): unknown {
-                return {
-                    read(): Promise<{ done: boolean, value?: Uint8Array }> {
-                        return neverSettles;
-                    },
-                    cancel(): Promise<void> {
-                        onCancel();
-                        return Promise.resolve();
-                    },
-                };
-            },
-        };
-        return { status: 200, headers: { entries: (): Iterable<[string, string]> => [] }, body, clone: () => make() };
-    };
-    return make();
-}
-
-/**
- * Build a fake streaming response that emits one-byte chunks forever (never
- * signals `done: true`). Used to exercise the CAPTURE_TIMEOUT_MS path.
- * Accepts external callbacks so tests can track reads and cancel calls.
- */
-function makeInfiniteChunkResponse(
-    onRead: () => void,
-    onCancel: () => void
-): unknown {
-    const make = (): unknown => {
-        const body = {
-            getReader(): unknown {
-                let readCount = 0;
-                return {
-                    read(): Promise<{ done: boolean, value?: Uint8Array }> {
-                        onRead();
-                        readCount += 1;
-                        return Promise.resolve({
-                            done:  false,
-                            value: new Uint8Array([0x61 + (readCount % 26)]),
-                        });
-                    },
-                    cancel(): Promise<void> {
-                        onCancel();
-                        return Promise.resolve();
-                    },
-                };
-            },
-        };
-        return { status: 200, headers: { entries: (): Iterable<[string, string]> => [] }, body, clone: () => make() };
-    };
-    return make();
-}
-
-/**
- * Build a fake response whose page-branch is a fast `.text()` call while the
- * capture-branch clone reader delivers a single chunk then closes. Used to
- * assert that a slow capture branch cannot block the caller's `.text()`.
- */
-function makeBackpressuredResponse(): unknown {
-    const makeCloneBody = (): { getReader: () => unknown } => ({
-        getReader(): unknown {
-            let sent = false;
-            return {
-                read(): Promise<{ done: boolean, value?: Uint8Array }> {
-                    if(sent) {
-                        return Promise.resolve({ done: true });
-                    }
-                    sent = true;
-                    return Promise.resolve({ done: false, value: new Uint8Array([0x61]) });
-                },
-                cancel(): Promise<void> { return Promise.resolve(); },
-            };
+/** A real Response whose body source never produces a chunk (simulates a silent server-push stream). */
+function makeNeverResolvingResponse(onCancel: () => void): Response {
+    return new Response(new ReadableStream<Uint8Array>({
+        pull:   () => neverSettles,
+        cancel: () => {
+            onCancel();
         },
-    });
-    const makeClone = (): unknown => ({
-        status:  200,
-        headers: { entries: (): Iterable<[string, string]> => [] },
-        body:    makeCloneBody(),
-    });
-    return {
-        status:  200,
-        headers: { entries: (): Iterable<[string, string]> => [] },
-        body:    null,
-        text():  Promise<string> { return Promise.resolve('page-branch-data'); },
-        clone(): unknown { return makeClone(); },
-    };
+    }));
+}
+
+/** One-byte chunks the open-ended source emits before it stalls. */
+const OPEN_ENDED_CHUNKS = 3;
+
+/**
+ * A real Response whose body source emits a few one-byte chunks and then
+ * stalls without ever closing (never `done: true`). It stays far below the
+ * byte cap, so only CAPTURE_TIMEOUT_MS can end the capture read.
+ */
+function makeInfiniteChunkResponse(onRead: () => void, onCancel: () => void): Response {
+    let readCount = 0;
+    return new Response(new ReadableStream<Uint8Array>({
+        pull: (controller) => {
+            onRead();
+            if(readCount >= OPEN_ENDED_CHUNKS) {
+                return neverSettles;
+            }
+            readCount += 1;
+            controller.enqueue(new Uint8Array([0x61 + (readCount % 26)]));
+            return undefined;
+        },
+        cancel: () => {
+            onCancel();
+        },
+    }));
+}
+
+/** A real Response whose body source enqueues `chunks()` results in order, then closes. */
+function makeChunkedResponse(nextChunk: () => Uint8Array | undefined, onCancel: () => void = noopCancel, headers?: Record<string, string>): Response {
+    return new Response(new ReadableStream<Uint8Array>({
+        pull: (controller) => {
+            const chunk = nextChunk();
+            if(chunk === undefined) {
+                controller.close();
+            } else {
+                controller.enqueue(chunk);
+            }
+        },
+        cancel: () => {
+            onCancel();
+        },
+    }), { headers });
+}
+
+function noopCancel(): void {
+    // Nothing to record.
 }
 
 function readPosted(env: PageEnv): ReceivedNet[] {
@@ -139,26 +116,20 @@ function readPosted(env: PageEnv): ReceivedNet[] {
     return out;
 }
 
-interface FakeResponse {
-    status:  number
-    headers: { entries: () => Iterable<[string, string]> }
-    clone:   () => FakeResponse
-    text:    () => Promise<string>
+/**
+ * Drain microtasks until at least `count` network entries have been posted,
+ * bounded at `maxTurns` turns (the capture pipeline settles via microtasks
+ * only once its timers have fired; no wall-clock wait is involved).
+ */
+async function flushUntilPosted(env: PageEnv, count: number, maxTurns = 200): Promise<void> {
+    for(let i = 0; i < maxTurns && readPosted(env).length < count; i++) {
+        await Promise.resolve();
+    }
 }
 
-function makeFakeResponse(opts: { status?: number, body?: string, headers?: Record<string, string> } = {}): FakeResponse {
-    const status = opts.status ?? 200;
-    const body = opts.body ?? '';
-    const headers = opts.headers ?? {};
-    const make = (): FakeResponse => ({
-        status,
-        headers: {
-            entries: () => Object.entries(headers),
-        },
-        clone: () => make(),
-        text:  () => Promise.resolve(body),
-    });
-    return make();
+/** A fresh real Response (the shim captures only native Responses). */
+function makeResponse(opts: { status?: number, body?: string, headers?: Record<string, string> } = {}): Response {
+    return new Response(opts.body ?? '', { status: opts.status ?? 200, headers: opts.headers ?? {} });
 }
 
 describe('installNetworkShim — fetch', () => {
@@ -172,14 +143,14 @@ describe('installNetworkShim — fetch', () => {
         const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
         target.fetch = (input: unknown, init?: unknown) => {
             calls.push({ input, init });
-            return Promise.resolve(makeFakeResponse({ status: 200, body: '{"ok":true}', headers: { 'content-type': 'application/json' } }));
+            return Promise.resolve(makeResponse({ status: 200, body: '{"ok":true}', headers: { 'content-type': 'application/json' } }));
         };
     });
 
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         env.restore();
         jest.restoreAllMocks();
     });
@@ -197,8 +168,7 @@ describe('installNetworkShim — fetch', () => {
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/y', { method: 'POST', body: 'hello' });
         // Wait one microtask for the .then(captureFn).
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         expect(captured.length).toBeGreaterThan(0);
         const last = captured[captured.length - 1];
@@ -213,12 +183,11 @@ describe('installNetworkShim — fetch', () => {
     it('marks responseTruncated when the body exceeds MAX_BODY_BYTES', async () => {
         const huge = 'x'.repeat(MAX_BODY_BYTES + 100);
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ body: huge }));
+        target.fetch = () => Promise.resolve(makeResponse({ body: huge }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/big');
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.responseTruncated).toBe(true);
@@ -236,12 +205,11 @@ describe('installNetworkShim — fetch', () => {
         const rocketsNeeded = Math.ceil(MAX_BODY_BYTES / 4) + 100;
         const huge = '🚀'.repeat(rocketsNeeded);
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ body: huge }));
+        target.fetch = () => Promise.resolve(makeResponse({ body: huge }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/emoji');
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.responseTruncated).toBe(true);
@@ -264,12 +232,11 @@ describe('installNetworkShim — fetch', () => {
         // truncate cleanly (no replacement chars, no half-character).
         const cjkChunk = '中文测试'.repeat(20_000); // 4 chars × 3 bytes × 20k = 240KB
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ body: cjkChunk }));
+        target.fetch = () => Promise.resolve(makeResponse({ body: cjkChunk }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/cjk');
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.responseTruncated).toBe(true);
@@ -313,54 +280,27 @@ describe('installNetworkShim — fetch', () => {
         let readCalls = 0;
         let cancelCalls = 0;
         const fillByte = 'x'.codePointAt(0)!;
-
-        function makeStreamingResponse(): unknown {
-            const make = (): unknown => {
-                const body = {
-                    getReader(): unknown {
-                        let chunkIdx = 0;
-                        return {
-                            read(): Promise<{ done: boolean, value?: Uint8Array }> {
-                                readCalls += 1;
-                                if(chunkIdx >= totalChunks) {
-                                    return Promise.resolve({ done: true });
-                                }
-                                const buf = new Uint8Array(chunkSize);
-                                buf.fill(fillByte);
-                                chunkIdx += 1;
-                                return Promise.resolve({ done: false, value: buf });
-                            },
-                            cancel(): Promise<void> {
-                                cancelCalls += 1;
-                                return Promise.resolve();
-                            },
-                        };
-                    },
-                };
-                return {
-                    status:  200,
-                    headers: { entries: () => [['content-type', 'application/octet-stream']] as Iterable<[string, string]> },
-                    body,
-                    clone:   () => make(),
-                };
-            };
-            return make();
-        }
+        let chunkIdx = 0;
+        const nextChunk = (): Uint8Array | undefined => {
+            readCalls += 1;
+            if(chunkIdx >= totalChunks) {
+                return undefined;
+            }
+            chunkIdx += 1;
+            return new Uint8Array(chunkSize).fill(fillByte);
+        };
+        const markCancel = (): void => {
+            cancelCalls += 1;
+        };
 
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeStreamingResponse());
+        target.fetch = () => Promise.resolve(makeChunkedResponse(nextChunk, markCancel, { 'content-type': 'application/octet-stream' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
-        await fetchFn('https://api.example.com/huge');
-        // Since capture is now fire-and-forget (decoupled from the caller's
-        // promise), we need to drain the microtask queue long enough for the
-        // capture pipeline to read its chunks (~5 reads + cancel + dispatch).
-        // Each `await reader.read()` in streamCapBody costs one microtask turn;
-        // add a generous margin so the test isn't fragile to minor scheduling
-        // differences.
-        for(let i = 0; i < 30; i++) {
-            await Promise.resolve();
-        }
+        const res = await fetchFn('https://api.example.com/huge') as Response;
+        // Capture is fire-and-forget (decoupled from the caller's promise):
+        // drain microtasks until its entry is posted.
+        await flushUntilPosted(env, 1);
 
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
@@ -371,26 +311,12 @@ describe('installNetworkShim — fetch', () => {
         // ceil(MAX_BODY_BYTES / chunkSize) reads = 4-5 means we bailed at
         // the cap. If the bug regresses, readCalls would equal 1024+1.
         expect(readCalls).toBeLessThan(20);
-        // And the stream must have been cancelled so the network layer
-        // can stop pulling bytes.
+        // And our branch must have been cancelled so the network layer can
+        // stop pulling bytes: the source is cancelled once the page cancels
+        // its own branch too (a tee cancels its source only when both are).
+        expect(cancelCalls).toBe(0);
+        await res.body?.cancel();
         expect(cancelCalls).toBe(1);
-    });
-
-    it('falls back to .text() when body.getReader is unavailable (test stubs / old browsers)', async () => {
-        // Existing fakeResponse only stubs `text()`. Make sure the
-        // fallback path still produces a captured entry.
-        const huge = 'q'.repeat(MAX_BODY_BYTES + 10);
-        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ body: huge }));
-        teardown = installNetworkShim(globalThis as never);
-        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
-        await fetchFn('https://api.example.com/fallback');
-        await Promise.resolve();
-        await Promise.resolve();
-        const captured = readPosted(env);
-        const last = captured[captured.length - 1];
-        expect(last?.entry.responseTruncated).toBe(true);
-        expect(last?.entry.responseBody?.length).toBe(MAX_BODY_BYTES);
     });
 
     it('streams multi-byte UTF-8 cleanly across chunk boundaries (no U+FFFD)', async () => {
@@ -405,52 +331,31 @@ describe('installNetworkShim — fetch', () => {
         for(let i = 0; i < rocketsNeeded; i++) {
             all.set(rocket, i * rocket.length);
         }
-        const chunkSize = 3;
+        // An odd chunk size that is not a multiple of 4: nearly every chunk
+        // boundary splits a rocket between two chunks.
+        const chunkSize = 1021;
         const chunkCount = Math.ceil(all.length / chunkSize);
-
-        function makeStreamingResponse(): unknown {
-            const make = (): unknown => {
-                const body = {
-                    getReader(): unknown {
-                        let i = 0;
-                        return {
-                            read(): Promise<{ done: boolean, value?: Uint8Array }> {
-                                if(i >= chunkCount) {
-                                    return Promise.resolve({ done: true });
-                                }
-                                const start = i * chunkSize;
-                                const end = Math.min(start + chunkSize, all.length);
-                                const slice = all.slice(start, end);
-                                i += 1;
-                                return Promise.resolve({ done: false, value: slice });
-                            },
-                            cancel(): Promise<void> {
-                                return Promise.resolve();
-                            },
-                        };
-                    },
-                };
-                return {
-                    status:  200,
-                    headers: { entries: () => [] as Iterable<[string, string]> },
-                    body,
-                    clone:   () => make(),
-                };
-            };
-            return make();
-        }
+        let i = 0;
+        const nextChunk = (): Uint8Array | undefined => {
+            if(i >= chunkCount) {
+                return undefined;
+            }
+            const start = i * chunkSize;
+            i += 1;
+            return all.slice(start, Math.min(start + chunkSize, all.length));
+        };
 
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeStreamingResponse());
+        target.fetch = () => Promise.resolve(makeChunkedResponse(nextChunk));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/stream-emoji');
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1, 2000);
 
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
+        expect(last).toBeDefined();
+        expect(last?.entry.responseTruncated).toBe(true);
         const body = last?.entry.responseBody ?? '';
         const captureBytes = new TextEncoder().encode(body).length;
         expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
@@ -458,53 +363,7 @@ describe('installNetworkShim — fetch', () => {
         expect(body.includes('\u{FFFD}')).toBe(false);
     });
 
-    // ─── async capture decoupling (bug fix: open-ended streams) ──────────
-    //
-    // Before this fix, the wrapped `fetch` gated the caller's promise on
-    // `cloneAndCapture(...)`, which could block indefinitely on streamed
-    // responses. The fix fires capture as a void task so the caller's
-    // `.then((res) => ...)` receives the Response on the same microtask the
-    // original `fetch` resolved, regardless of capture progress.
-
-    it('wrapped fetch resolves on the same microtask as the original, regardless of capture progress', async () => {
-        // Build a response whose body reader never resolves — its `read()`
-        // returns a Promise that stays pending forever. Before the fix, the
-        // wrapped fetch would also stay pending forever. After the fix, the
-        // caller's promise resolves immediately with the Response object.
-        let cancelCalled = false;
-
-        const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        const markCancel = (): void => {
-            cancelCalled = true;
-        };
-        target.fetch = () => Promise.resolve(makeNeverResolvingResponse(markCancel));
-        teardown = installNetworkShim(globalThis as never);
-        const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
-
-        // Race: the wrapped fetch vs. a promise that rejects after a small
-        // number of microtasks. If the wrapped fetch is blocked on capture
-        // it will lose the race.
-        let resolved = false;
-        const fetchPromise = fetchFn('https://api.example.com/never').then((res) => {
-            resolved = true;
-            return res;
-        });
-
-        // Allow microtasks to drain — the wrapped fetch's .then() should have
-        // resolved without waiting for the capture pipeline.
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-
-        expect(resolved).toBe(true);
-
-        // Cleanup: the promise itself should be resolved (not pending).
-        const res = await fetchPromise;
-        expect((res as { status: number }).status).toBe(200);
-        expect(cancelCalled).toBe(false); // capture timeout hasn't fired yet
-    });
-
-    // The capture-timeout test uses fake timers; wrap in a nested describe so
+    // The capture-timeout tests use fake timers; wrap in a nested describe so
     // beforeEach/afterEach hooks satisfy the require-fake-timers-cleanup rule.
     describe('with fake timers (capture timeout)', () => {
         beforeEach(() => {
@@ -513,6 +372,68 @@ describe('installNetworkShim — fetch', () => {
 
         afterEach(() => {
             jest.useRealTimers();
+        });
+
+        // ─── async capture decoupling (open-ended streams) ──────────────
+        //
+        // The wrapped `fetch` must not gate the caller's promise on capture,
+        // which can block indefinitely on streamed responses: the caller's
+        // `.then((res) => ...)` receives the Response a fixed number of
+        // microtasks after the original `fetch` resolved, regardless of
+        // capture progress. The capture read is then bounded by
+        // CAPTURE_TIMEOUT_MS, so no reader or timer is left alive.
+
+        it('wrapped fetch resolves on the same microtask as the original, regardless of capture progress; the stalled reader is cancelled at the timeout', async () => {
+            // A response whose body reader never resolves: `read()` returns a
+            // promise that stays pending forever.
+            let cancelCalls = 0;
+
+            const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+            const markCancel = (): void => {
+                cancelCalls += 1;
+            };
+            target.fetch = () => Promise.resolve(makeNeverResolvingResponse(markCancel));
+            teardown = installNetworkShim(globalThis as never);
+            const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
+            // Timers alive before the request (the re-wrap poll interval).
+            const timersBefore = jest.getTimerCount();
+
+            let resolved = false;
+            const fetchPromise = fetchFn('https://api.example.com/never').then((res) => {
+                resolved = true;
+                return res;
+            });
+
+            // The wrapped fetch's .then() resolves without waiting for the
+            // capture pipeline.
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(resolved).toBe(true);
+            const res = await fetchPromise;
+            expect((res as { status: number }).status).toBe(200);
+            expect(cancelCalls).toBe(0); // the capture timeout has not fired yet
+            expect(readPosted(env)).toHaveLength(0);
+            expect(jest.getTimerCount()).toBe(timersBefore + 1); // the capture deadline
+
+            // Fire the capture timeout: the stalled reader is cancelled once
+            // and the entry is dispatched, flagged truncated and timed out.
+            jest.advanceTimersByTime(CAPTURE_TIMEOUT_MS);
+            await flushUntilPosted(env, 1);
+            const entry = readPosted(env)[0]?.entry;
+            expect(entry?.status).toBe(200);
+            expect(entry?.responseTruncated).toBe(true);
+            expect(entry?.captureError).toBe('response-body: timed out');
+            // The capture deadline timer is gone: only the timers that existed
+            // before the request remain.
+            expect(jest.getTimerCount()).toBe(timersBefore);
+            // Our branch was cancelled: the source's cancel runs once the page
+            // cancels its own branch too (a tee cancels its source only when
+            // both branches are).
+            expect(cancelCalls).toBe(0);
+            await (res as Response).body?.cancel();
+            expect(cancelCalls).toBe(1);
         });
 
         it('open-ended response body (never returns done: true) does not hang the caller, and is cancelled after the capture timeout', async () => {
@@ -537,18 +458,16 @@ describe('installNetworkShim — fetch', () => {
             const res = await fetchFn('https://api.example.com/infinite');
             expect((res as { status: number }).status).toBe(200);
 
-            // Capture is running in background. Advance time past the timeout.
+            // Capture is running in background: let it read what the source
+            // has, then advance time past the timeout.
+            await flushUntilPosted(env, 1, 50);
+            expect(readPosted(env)).toHaveLength(0);
             jest.advanceTimersByTime(CAPTURE_TIMEOUT_MS + 100);
 
-            // Allow microtasks to drain so the timeout promise settles and
-            // the cancel path executes.
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
-            await Promise.resolve();
+            // Allow microtasks to drain so the timeout promise settles, the
+            // cancel path executes and the entry is dispatched.
+            await flushUntilPosted(env, 1);
 
-            // The reader must have been cancelled after the timeout.
-            expect(cancelCalled).toBe(true);
             // readCount > 0 confirms the reader was actually being pumped before timeout.
             expect(readCount).toBeGreaterThan(0);
 
@@ -557,6 +476,14 @@ describe('installNetworkShim — fetch', () => {
             const captured = readPosted(env);
             const last = captured[captured.length - 1];
             expect(last?.entry.responseTruncated).toBe(true);
+            expect(last?.entry.responseBody).toBe('bcd');
+            expect(last?.entry.captureError).toBe('response-body: timed out');
+
+            // Our reader was cancelled after the timeout: the source's cancel
+            // runs once the page cancels its own tee branch too.
+            expect(cancelCalled).toBe(false);
+            await (res as Response).body?.cancel();
+            expect(cancelCalled).toBe(true);
         });
     });
 
@@ -587,7 +514,7 @@ describe('installNetworkShim — fetch', () => {
         // block .json()/.text() on the caller's side.
 
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeBackpressuredResponse());
+        target.fetch = () => Promise.resolve(makeResponse({ body: 'page-branch-data' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
 
@@ -1108,7 +1035,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
         env.restore();
         jest.restoreAllMocks();
@@ -1116,7 +1043,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
 
     it('redacts fetch request headers, response headers, and url query params', async () => {
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({
+        target.fetch = () => Promise.resolve(makeResponse({
             status:  200,
             body:    'ok',
             headers: {
@@ -1131,8 +1058,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
             headers: { Authorization: 'Bearer top-secret', 'X-Trace': 'ok' },
             body:    'hi',
         });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.url).toContain(`token=${encodeURIComponent(REDACTED_PLACEHOLDER)}`);
@@ -1165,12 +1091,11 @@ describe('installNetworkShim — redaction end-to-end', () => {
 
     it('redacts basic-auth credentials in fetch URLs end-to-end', async () => {
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://alice:hunter2@api.example.com/path');
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.url).not.toContain('alice');
@@ -1180,7 +1105,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
 
     it('redacts form-encoded request body in fetch (Content-Type: application/x-www-form-urlencoded)', async () => {
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/oauth/token', {
@@ -1188,8 +1113,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body:    'grant_type=password&username=alice&password=hunter2&client_secret=cs',
         });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         const body = last?.entry.requestBody;
@@ -1206,7 +1130,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
         // Documents the intentional limitation: JSON body redaction is out
         // of scope. A `password` field passes through verbatim.
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         const json = '{"username":"alice","password":"hunter2"}';
@@ -1215,8 +1139,7 @@ describe('installNetworkShim — redaction end-to-end', () => {
             headers: { 'Content-Type': 'application/json' },
             body:    json,
         });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         // Verbatim — no redaction applied to JSON bodies.
@@ -1422,7 +1345,7 @@ describe('requestTruncated symmetry parity', () => {
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
         env.restore();
         jest.restoreAllMocks();
@@ -1431,12 +1354,11 @@ describe('requestTruncated symmetry parity', () => {
     it('marks fetch requestTruncated when body overflows MAX_BODY_BYTES', async () => {
         const huge = 'x'.repeat(MAX_BODY_BYTES + 100);
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/big-req', { method: 'POST', body: huge });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.requestTruncated).toBe(true);
@@ -1449,12 +1371,11 @@ describe('requestTruncated symmetry parity', () => {
     it('does NOT set fetch requestTruncated when body fits within cap', async () => {
         const fits = 'x'.repeat(MAX_BODY_BYTES - 10);
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchFn('https://api.example.com/fits', { method: 'POST', body: fits });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.requestTruncated).toBeUndefined();
@@ -1494,7 +1415,7 @@ describe('requestTruncated symmetry parity', () => {
         // FormData / Blob bodies emit a sentinel; they never overflow our cap
         // because the sentinel is short, so requestTruncated must stay unset.
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         // FormData isn't readable as a string; we'd hit the sentinel branch.
@@ -1504,8 +1425,7 @@ describe('requestTruncated symmetry parity', () => {
             ? { constructor: { name: 'FormData' } }
             : new formDataCtor();
         await fetchFn('https://api.example.com/fd', { method: 'POST', body: fd });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.requestTruncated).toBeUndefined();
@@ -1532,13 +1452,12 @@ describe('requestTruncated symmetry parity', () => {
         // 4-byte emoji that exceeds MAX_BODY_BYTES — request body cap must
         // never end on a partial codepoint.
         const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
-        target.fetch = () => Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+        target.fetch = () => Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
         teardown = installNetworkShim(globalThis as never);
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         const big = '🎉'.repeat(Math.ceil(MAX_BODY_BYTES / 4) + 100);
         await fetchFn('https://api.example.com/emoji-req', { method: 'POST', body: big });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.requestTruncated).toBe(true);
@@ -1552,7 +1471,8 @@ describe('requestTruncated symmetry parity', () => {
 // Bot-detectors (DataDome, PerimeterX, Cloudflare) probe:
 //   - `fetch.toString().includes('[native code]')`
 //   - `fetch.name === 'fetch'`
-//   - `Object.getOwnPropertyDescriptor(window, 'fetch').get` presence
+//   - `Object.getOwnPropertyDescriptor(window, 'fetch')` being the native
+//     plain data property (native `window.fetch` has no accessor)
 //   - Same checks for XMLHttpRequest prototype methods
 //
 // These tests assert that the shim wrapper is invisible to those probes.
@@ -1565,13 +1485,13 @@ describe('H2 — fetch/XHR wrapper fingerprint resistance', () => {
         env = setupPageEnv();
         const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
         target.fetch = (_input: unknown, _init?: unknown) =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+            Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
     });
 
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         delete (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest;
         env.restore();
         jest.restoreAllMocks();
@@ -1589,15 +1509,14 @@ describe('H2 — fetch/XHR wrapper fingerprint resistance', () => {
         expect(fetchFn.name).toBe('fetch');
     });
 
-    it('Object.getOwnPropertyDescriptor(target, "fetch").get is a function (getter present)', () => {
+    it('Object.getOwnPropertyDescriptor(target, "fetch") is the native data shape: no accessor, writable/enumerable/configurable', () => {
         teardown = installNetworkShim(globalThis as never);
         const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
-        expect(typeof descriptor?.get).toBe('function');
-    });
-
-    it('Object.getOwnPropertyDescriptor(target, "fetch").configurable === true', () => {
-        teardown = installNetworkShim(globalThis as never);
-        const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        expect(typeof descriptor?.value).toBe('function');
+        expect(descriptor?.get).toBeUndefined();
+        expect(descriptor?.set).toBeUndefined();
+        expect(descriptor?.writable).toBe(true);
+        expect(descriptor?.enumerable).toBe(true);
         expect(descriptor?.configurable).toBe(true);
     });
 
@@ -1652,16 +1571,11 @@ describe('H2 — fetch/XHR wrapper fingerprint resistance', () => {
 
 // ─────────────── H2b: window.fetch reassignment (Next.js / strict-mode pages) ──
 //
-// Commit a6ae941 introduced a getter-only descriptor for window.fetch to pass
-// bot-detector fingerprint checks. In strict mode (all ES modules and any
-// script that opts in with "use strict"), assignment to a getter-only property
-// throws `TypeError: Attempted to assign to readonly property`, which crashes
-// React trees that layer their own fetch wrapper (e.g. Civitai / Next.js).
-//
-// The fix adds a setter that stores the new value in `currentFetch`. The getter
-// still returns a function (fingerprint checks pass), but the page's wrapper
-// sits above ours. Trade-off: our capture shim no longer fires for fetches made
-// after the page reassigns — the same behaviour as before H2.
+// `window.fetch` is installed as a plain writable data property, exactly like
+// native, so strict-mode page code that layers its own fetch wrapper
+// (`window.fetch = wrapper`; e.g. Civitai / Next.js) never throws. The page's
+// wrapper then sits above ours until the H-05 poll re-wraps it (covered below
+// and in network-fetch-transparency.test.ts).
 
 describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regression)', () => {
     let env: PageEnv;
@@ -1671,13 +1585,13 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
         env = setupPageEnv();
         const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
         target.fetch = (_input: unknown, _init?: unknown) =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+            Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
     });
 
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         env.restore();
         jest.restoreAllMocks();
     });
@@ -1688,7 +1602,7 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
         teardown = installNetworkShim(globalThis as never);
 
         const newFn = function testWrapper(_input: unknown, _init?: unknown): Promise<unknown> {
-            return Promise.resolve(makeFakeResponse({ status: 418, body: 'wrapper' }));
+            return Promise.resolve(makeResponse({ status: 418, body: 'wrapper' }));
         };
 
         // In strict mode, this assignment would throw `TypeError: Attempted to
@@ -1703,12 +1617,13 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
         expect(current).toBe(newFn);
     });
 
-    it('fingerprint properties are preserved after shim install (getter, toString, name)', () => {
+    it('fingerprint properties are preserved after shim install (data descriptor, toString, name)', () => {
         teardown = installNetworkShim(globalThis as never);
 
-        // Getter must be a function (bot-detector check).
+        // Native `window.fetch` is a data property; so is ours.
         const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
-        expect(typeof descriptor?.get).toBe('function');
+        expect(typeof descriptor?.value).toBe('function');
+        expect(descriptor?.get).toBeUndefined();
 
         const fetchFn = (globalThis as { fetch: unknown }).fetch as { toString: () => string, name: string };
         // `toString()` must include [native code].
@@ -1722,8 +1637,7 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
         const fetchFn = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
 
         await fetchFn('https://api.example.com/before-reassign');
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
 
         const captured = readPosted(env);
         expect(captured.length).toBeGreaterThan(0);
@@ -1737,7 +1651,7 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
         let pageWrapperCalled = false;
         const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> => {
             pageWrapperCalled = true;
-            return Promise.resolve(makeFakeResponse({ status: 200, body: 'page-wrapper' }));
+            return Promise.resolve(makeResponse({ status: 200, body: 'page-wrapper' }));
         };
         (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
 
@@ -1762,18 +1676,17 @@ describe('H2b — window.fetch reassignment succeeds (strict-mode / Next.js regr
 
 // ─────────────── H-05: fetch re-wrap detection (Next.js / GitHub / MDN) ──────
 //
-// Background: H2 (commit c681fdc) introduced a setter on the fetch property
-// descriptor so strict-mode page code that does `window.fetch = ourWrapper`
-// no longer throws TypeError. The trade-off was that capture detached after
-// any reassignment — `read_network_requests` returned zero entries on
-// GitHub/MDN/Bluesky once the page's bootstrap installed its own wrapper.
+// Background: pages on GitHub/MDN/Bluesky replace `window.fetch` during
+// bootstrap, which would detach capture (`read_network_requests` returning
+// zero entries).
 //
-// H-05 (this section) reattaches capture by polling `currentFetch` every
-// FETCH_REWRAP_POLL_MS. When the value differs from the wrapper we last
-// installed, we wrap the page's new fetch and replace `currentFetch` directly
-// (NOT via `window.fetch = …`, which would re-trigger the page's own setter
-// and regress c681fdc). The page-level getter still returns `currentFetch`,
-// so the next page call to `window.fetch(…)` flows through our re-wrap.
+// H-05 (this section) reattaches capture by polling the own property of
+// `target.fetch` every FETCH_REWRAP_POLL_MS. When it is still a writable data
+// property holding a function that is not the wrapper we last installed, we
+// wrap the page's new fetch and write the wrapper back with a plain
+// assignment. Accessor / non-writable properties are left alone; the rules
+// for those and for writes that do not stick are covered in
+// network-fetch-transparency.test.ts.
 
 describe('H-05 — fetch re-wrap detection (poll restores capture after page reassignment)', () => {
     let env: PageEnv;
@@ -1787,14 +1700,14 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
         const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
         target.fetch = (_input: unknown, _init?: unknown) => {
             nativeFetchCalls += 1;
-            return Promise.resolve(makeFakeResponse({ status: 200, body: 'native-ok' }));
+            return Promise.resolve(makeResponse({ status: 200, body: 'native-ok' }));
         };
     });
 
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         env.restore();
         jest.useRealTimers();
         jest.restoreAllMocks();
@@ -1811,7 +1724,7 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
         // without touching the real network or the captured fetch.
         const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> => {
             pageWrapperCalls += 1;
-            return Promise.resolve(makeFakeResponse({ status: 200, body: 'page-wrapper' }));
+            return Promise.resolve(makeResponse({ status: 200, body: 'page-wrapper' }));
         };
         (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
 
@@ -1830,9 +1743,7 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
         expect(pageWrapperCalls).toBe(1);
 
         // Drain microtasks so the capture dispatch settles.
-        for(let i = 0; i < 5; i++) {
-            await Promise.resolve();
-        }
+        await flushUntilPosted(env, 1);
 
         // Capture restored: there must be an entry for the after-rewrap fetch.
         const captured = readPosted(env);
@@ -1840,42 +1751,37 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
         expect(afterEntries.length).toBeGreaterThan(0);
     });
 
-    it('does NOT write to window.fetch during re-wrap (preserves c681fdc strict-mode fix)', async () => {
+    it('leaves a page-defined accessor alone (never invokes its setter or getter)', async () => {
         teardown = installNetworkShim(globalThis as never);
 
-        // Install a hostile setter on the page wrapper: it throws if anyone
-        // tries to assign over it. This simulates a strict-mode Next.js page
-        // that defines its own getter/setter pair on top of ours — c681fdc
-        // documents the TypeError pattern.
-        let strictModeViolations = 0;
+        // The page replaces the property with its own accessor pair whose
+        // setter throws on any write and whose getter is counted. The poll
+        // must neither write to it nor read through it.
+        let setterCalls = 0;
+        let getterCalls = 0;
         const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'strict-mode-wrapper' }));
-        (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
-
-        // Mark the property as a getter-only descriptor (after assignment
-        // re-runs our setter, `currentFetch` now holds pageWrapper). Then
-        // tighten the descriptor so any subsequent write throws. The poll
-        // must mutate the closure variable, NOT `target.fetch`, so this
-        // descriptor stays untouched.
-        const original = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+            Promise.resolve(makeResponse({ status: 200, body: 'accessor-wrapper' }));
         Object.defineProperty(globalThis, 'fetch', {
-            get: original?.get ?? ((): unknown => pageWrapper),
+            get: () => {
+                getterCalls += 1;
+                return pageWrapper;
+            },
             set: (_value: unknown) => {
-                strictModeViolations += 1;
+                setterCalls += 1;
                 throw new TypeError('Attempted to assign to readonly property');
             },
             configurable: true,
             enumerable:   true,
         });
 
-        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS * 5);
         for(let i = 0; i < 5; i++) {
             await Promise.resolve();
         }
 
-        // If the re-wrap tried to write `target.fetch = rewrapped`, the
-        // setter would have thrown / been counted. It must not have.
-        expect(strictModeViolations).toBe(0);
+        expect(setterCalls).toBe(0);
+        expect(getterCalls).toBe(0);
+        expect(Object.getOwnPropertyDescriptor(globalThis, 'fetch')?.get).toBeDefined();
     });
 
     it('survives multiple page reassignments — each reassignment gets re-wrapped on the next poll', async () => {
@@ -1883,7 +1789,7 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
 
         // First reassignment.
         const pageWrapperA = (_input: unknown, _init?: unknown): Promise<unknown> =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'wrapper-a' }));
+            Promise.resolve(makeResponse({ status: 200, body: 'wrapper-a' }));
         (globalThis as unknown as { fetch: unknown }).fetch = pageWrapperA;
         jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
         for(let i = 0; i < 5; i++) {
@@ -1892,14 +1798,12 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
 
         const fetchA = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchA('https://api.example.com/after-a');
-        for(let i = 0; i < 5; i++) {
-            await Promise.resolve();
-        }
+        await flushUntilPosted(env, 1);
 
         // Second reassignment (e.g. lazy-loaded analytics layer that wraps
         // again on top of whatever fetch the first bootstrap installed).
         const pageWrapperB = (_input: unknown, _init?: unknown): Promise<unknown> =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'wrapper-b' }));
+            Promise.resolve(makeResponse({ status: 200, body: 'wrapper-b' }));
         (globalThis as unknown as { fetch: unknown }).fetch = pageWrapperB;
         jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS + 50);
         for(let i = 0; i < 5; i++) {
@@ -1908,9 +1812,7 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
 
         const fetchB = (globalThis as { fetch: (input: unknown, init?: unknown) => Promise<unknown> }).fetch;
         await fetchB('https://api.example.com/after-b');
-        for(let i = 0; i < 5; i++) {
-            await Promise.resolve();
-        }
+        await flushUntilPosted(env, 2);
 
         const captured = readPosted(env);
         const aEntries = captured.filter(c => c.entry.url.includes('after-a'));
@@ -1924,31 +1826,37 @@ describe('H-05 — fetch re-wrap detection (poll restores capture after page rea
     });
 
     it('poll is torn down on teardown (no leaking interval)', () => {
+        // The fetch installed by beforeEach: what teardown must restore.
+        const original = (globalThis as { fetch: unknown }).fetch;
+        // Spy (call-through) BEFORE install: the poll reads the timer pair
+        // off the host at install, so it picks up these spies.
+        const setIntervalSpy = jest.spyOn(globalThis, 'setInterval');
+        const clearIntervalSpy = jest.spyOn(globalThis, 'clearInterval');
         teardown = installNetworkShim(globalThis as never);
+        expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+        const pollHandle: unknown = setIntervalSpy.mock.results[0]?.value;
+        expect(pollHandle).toBeDefined();
+        const intervalsAlive = jest.getTimerCount();
+
         // Reassign so a subsequent tick would re-wrap.
         const pageWrapper = (_input: unknown, _init?: unknown): Promise<unknown> =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'pre-teardown' }));
+            Promise.resolve(makeResponse({ status: 200, body: 'pre-teardown' }));
         (globalThis as unknown as { fetch: unknown }).fetch = pageWrapper;
 
         // Tear down BEFORE the poll fires.
         teardown();
         teardown = undefined;
 
-        // Advance time across multiple poll cadences. With the interval
-        // cleared by teardown, none of these ticks may run; if a stale tick
-        // does run, it would observe a different `currentFetch` and the
-        // re-wrap could clobber the restored descriptor.
-        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS * 3);
+        // Teardown cleared exactly the handle that install created.
+        expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+        expect(clearIntervalSpy).toHaveBeenCalledWith(pollHandle);
+        expect(jest.getTimerCount()).toBe(intervalsAlive - 1);
 
-        // After teardown, the property was restored to the original (plain
-        // value descriptor). The poll must not have replaced anything.
-        const currentAfter = (globalThis as { fetch: unknown }).fetch;
-        const currentAfterAgain = (globalThis as { fetch: unknown }).fetch;
-        // Stable across multiple poll cadences = no leaking poll re-attached.
-        expect(currentAfter).toBe(currentAfterAgain);
-        // And the original fetch (set in beforeEach) was reinstalled, not
-        // pageWrapper.
-        expect(currentAfter).not.toBe(pageWrapper);
+        // Advance time across multiple poll cadences. With the interval
+        // cleared, no tick runs, so nothing re-wraps the restored fetch.
+        jest.advanceTimersByTime(FETCH_REWRAP_POLL_MS * 3);
+        expect((globalThis as { fetch: unknown }).fetch).toBe(original);
+        expect(Object.getOwnPropertyDescriptor(globalThis, 'fetch')).toMatchObject({ writable: true, configurable: true });
     });
 });
 
@@ -1967,13 +1875,13 @@ describe('H3 — hostile Headers proxy does not propagate to caller', () => {
         env = setupPageEnv();
         const target = globalThis as unknown as { fetch?: (input: unknown, init?: unknown) => Promise<unknown> };
         target.fetch = (_input: unknown, _init?: unknown) =>
-            Promise.resolve(makeFakeResponse({ status: 200, body: 'ok' }));
+            Promise.resolve(makeResponse({ status: 200, body: 'ok' }));
     });
 
     afterEach(() => {
         teardown?.();
         teardown = undefined;
-        delete (globalThis as { fetch?: unknown }).fetch;
+        restoreGlobalFetch();
         env.restore();
         jest.restoreAllMocks();
     });
@@ -2031,8 +1939,7 @@ describe('H3 — hostile Headers proxy does not propagate to caller', () => {
             method:  'POST',
             headers: hostileHeaders,
         });
-        await Promise.resolve();
-        await Promise.resolve();
+        await flushUntilPosted(env, 1);
 
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
