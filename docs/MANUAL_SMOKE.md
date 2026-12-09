@@ -58,11 +58,20 @@ day-to-day use. The script:
    invocation are deleted after copying. Other discovered build bundles,
    including parallel agents' TMPDIR products, are unregistered but never
    deleted. The notarized zip remains under `$TMPDIR`.
-8. Force-registers the installed app and appex, then prints and checks
-   `lsregister -dump` and all-version `pluginkit` results, retrying briefly for
-   registration-election lag. Only `/Applications` may remain. A newly
-   respawned appex process does not fail this check. Failed verification stops
-   before any requested `--reset-tcc`, leaving existing consent untouched.
+8. Force-registers the installed app and appex (`lsregister -f`, then
+   `pluginkit -a` on the appex), then prints and checks `lsregister -dump` and
+   all-version `pluginkit` results, retrying for registration-election lag.
+   Only `/Applications` may remain. If the `/Applications` appex is still
+   missing after the first check, the installer launches the installed app once
+   hidden in the background (`open -g -j`), which makes PlugInKit discover the
+   appex; it never launches the app when the appex is already registered. The
+   check reports "expected registration missing" and "stale registration
+   present" separately, naming the paths, and the final error gives the matching
+   remedy (launch the app once and re-check with
+   `pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension`, or run
+   `app/scripts/clean-registrations.sh`). A newly respawned appex process does
+   not fail this check. Failed verification stops before any requested
+   `--reset-tcc`, leaving existing consent untouched.
 9. Summarizes the git version, installed version, notary submission ID,
    stopped processes, and reconnection/permission next steps.
 

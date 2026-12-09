@@ -86,7 +86,9 @@ PROCESS_POLL_SECONDS="${INSTALL_PROCESS_POLL_SECONDS:-1}"
 PROCESS_WAIT_POLLS="${INSTALL_PROCESS_WAIT_POLLS:-10}"
 PROCESS_MAX_ATTEMPTS="${INSTALL_PROCESS_MAX_ATTEMPTS:-5}"
 BROWSER_QUIT_TIMEOUT_SECONDS="${INSTALL_BROWSER_QUIT_TIMEOUT_SECONDS:-5}"
-REGISTRATION_MAX_ATTEMPTS="${INSTALL_REGISTRATION_MAX_ATTEMPTS:-5}"
+REGISTRATION_MAX_ATTEMPTS="${INSTALL_REGISTRATION_MAX_ATTEMPTS:-10}"
+INSTALL_PATH="/Applications/MCP Connector.app"
+INSTALL_APPEX_PATH="${INSTALL_PATH}/Contents/PlugIns/Extension.appex"
 REGISTRATION_POLL_SECONDS="${INSTALL_REGISTRATION_POLL_SECONDS:-1}"
 CLOSED_PROCESSES=()
 PROCESS_PIDS=()
@@ -280,16 +282,55 @@ preflight_install_processes() {
 process_wait() { sleep "$PROCESS_POLL_SECONDS"; }
 registration_wait() { sleep "$REGISTRATION_POLL_SECONDS"; }
 verify_registration_once() { bash "${SCRIPT_DIR}/clean-registrations.sh" --verify-only; }
+# clean-registrations.sh --verify-only exits 3 (expected registration missing)
+# or 4 (missing and stale) when the /Applications app/appex is absent from
+# LaunchServices or pluginkit; 1 means stale registrations / unreadable registry.
+registration_status_has_missing() { [[ "$1" -eq 3 || "$1" -eq 4 ]]; }
+registration_status_has_stale() { [[ "$1" -ne 3 ]]; }
+# Ask PlugInKit to add the installed appex explicitly (lsregister alone does not
+# make pluginkit see it). Best-effort: the verify loop is the real gate.
+register_installed_appex() {
+    [[ -d "$INSTALL_APPEX_PATH" ]] || return 0
+    echo "Registering ${INSTALL_APPEX_PATH} with pluginkit"
+    pluginkit -a "$INSTALL_APPEX_PATH" \
+        || echo "warning: pluginkit -a failed; relying on app launch / discovery to register the extension." >&2
+}
+# Launching the app is known to make PlugInKit discover its appex. -g keeps it
+# in the background and -j launches it hidden; it never takes focus from the user.
+launch_installed_app_hidden() {
+    echo "Expected registration missing; launching ${INSTALL_PATH} hidden in the background to trigger discovery."
+    open -g -j "$INSTALL_PATH" \
+        || echo "warning: could not launch ${INSTALL_PATH}; launch it manually once." >&2
+}
+registration_failure_message() {
+    local status="$1" msg="Installed, but registration verification failed after ${REGISTRATION_MAX_ATTEMPTS} attempts."
+    if registration_status_has_missing "$status"; then
+        msg+=" The expected /Applications app/appex registration never appeared (a hidden launch of the app was tried): launch '${INSTALL_PATH}' once, then re-check with: pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension."
+    fi
+    if registration_status_has_stale "$status"; then
+        msg+=" Resolve stale registrations (run app/scripts/clean-registrations.sh) before reconnecting."
+    fi
+    msg+=" Any --reset-tcc request was NOT performed."
+    printf '%s' "$msg"
+}
 # These directories were explicitly recreated by this invocation before
 # archive/export. Never delete other discovered dev/test products.
 remove_created_build_products() { rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"; }
 verify_installed_registrations() {
-    local attempt
+    local attempt status=1 launched=0
     for ((attempt = 1; attempt <= REGISTRATION_MAX_ATTEMPTS; attempt++)); do
-        if verify_registration_once; then return 0; fi
+        status=0
+        verify_registration_once || status=$?
+        [[ "$status" -ne 0 ]] || return 0
+        # Only a missing expected registration triggers the one-shot hidden
+        # launch; never when the appex is already registered.
+        if [[ "$launched" -eq 0 ]] && registration_status_has_missing "$status"; then
+            launched=1
+            launch_installed_app_hidden
+        fi
         [[ "$attempt" -ge "$REGISTRATION_MAX_ATTEMPTS" ]] || registration_wait
     done
-    die "Installed, but registration verification failed after ${REGISTRATION_MAX_ATTEMPTS} attempts. Resolve stale registrations before reconnecting. Any --reset-tcc request was NOT performed."
+    die "$(registration_failure_message "$status")"
 }
 
 verify_then_reset_tcc() {
@@ -663,7 +704,6 @@ echo "Staple: valid"
 # process re-check adjacent to replacement; never re-check/fail on appex
 # respawns after the new copy has been installed.
 # ---------------------------------------------------------------------------
-INSTALL_PATH="/Applications/MCP Connector.app"
 step "Preparing to install ${DISPLAY_VERSION} to ${INSTALL_PATH}"
 prepare_install_processes
 # Remove any existing /Applications copy first — ditto is additive (it
@@ -699,7 +739,6 @@ bash "${SCRIPT_DIR}/clean-registrations.sh" --unregister-only \
 #     Register the parent .app explicitly; also register the embedded .appex
 #     directly because unregistering the parent doesn't always cascade.
 # ---------------------------------------------------------------------------
-INSTALL_APPEX_PATH="${INSTALL_PATH}/Contents/PlugIns/Extension.appex"
 step "Refreshing LaunchServices registration for ${INSTALL_PATH}"
 if [[ -x "${LSREGISTER}" ]]; then
     "${LSREGISTER}" -f "${INSTALL_PATH}" 2>/dev/null || true
@@ -710,6 +749,8 @@ if [[ -x "${LSREGISTER}" ]]; then
 else
     echo "warning: lsregister not found at expected path — skipping registration refresh" >&2
 fi
+
+register_installed_appex
 
 step "Verifying only the /Applications app and appex remain registered"
 verify_then_reset_tcc

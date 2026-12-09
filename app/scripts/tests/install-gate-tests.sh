@@ -304,3 +304,177 @@ HARNESS
 bash --noprofile --norc "$TEST_DIR/source-safety"
 [[ -f "$TEST_DIR/source-safe" ]]
 echo 'PASS sourcing: no cwd, argv, shell-option or OS-service side effects'
+
+# ---------------------------------------------------------------------------
+# Missing-vs-stale diagnostics and the register-then-verify flow. The registry
+# state is a set of files edited by faked pluginkit/open, never the real OS.
+# ---------------------------------------------------------------------------
+APP=/Applications/MCP\ Connector.app
+APPEX="$APP/Contents/PlugIns/Extension.appex"
+export APP APPEX
+cat > "$TEST_DIR/registry-lib" <<'LIB'
+# Registry states the faked lsregister/pluginkit report. "observed" is the
+# exact state seen on macOS 27.2: LS lists only the app; pluginkit prints
+# nothing (plain) and the literal "  (no matches)" (-A -v), exiting 0.
+reg_observed() {
+  cat > "$TEST_DIR/ls-dump" <<DUMP
+bundle id: (0x1)
+path:                       $APP (0x7f68)
+identifier:                 com.rungie.claude-in-safari
+DUMP
+  : > "$TEST_DIR/pk-plain"
+  printf '  (no matches)\n' > "$TEST_DIR/pk-verbose"
+}
+reg_complete() {
+  cat > "$TEST_DIR/ls-dump" <<DUMP
+bundle id: (0x1)
+path:                       $APP (0x7f68)
+identifier:                 com.rungie.claude-in-safari
+bundle id: (0x2)
+path:                       $APPEX (0x7f6c)
+identifier:                 com.rungie.claude-in-safari.Extension
+DUMP
+  printf '+ com.rungie.claude-in-safari.Extension(2.4.2)\n' > "$TEST_DIR/pk-plain"
+  printf '+ com.rungie.claude-in-safari.Extension(2.4.2)\tUUID\tDATE\t%s\n (1 plug-in)\n' "$APPEX" > "$TEST_DIR/pk-verbose"
+}
+reg_add_stale() {
+  printf 'bundle id: (0x9)\npath:                       /stale/Export/MCP Connector.app (0xabcd)\nidentifier:                 com.rungie.claude-in-safari\n' >> "$TEST_DIR/ls-dump"
+}
+LIB
+cat > "$TEST_DIR/bin/pluginkit" <<'FAKE'
+#!/usr/bin/env bash
+if [[ "$1" == -a ]]; then
+  printf 'pluginkit -a %s\n' "$2" >> "$TEST_DIR/actions"
+  if [[ "$REG_ON" == pluginkit-a ]]; then source "$TEST_DIR/registry-lib"; reg_complete; fi
+  exit 0
+fi
+if [[ "$*" == *-v* ]]; then cat "$TEST_DIR/pk-verbose"; else cat "$TEST_DIR/pk-plain"; fi
+FAKE
+cat > "$TEST_DIR/bin/open" <<'FAKE'
+#!/usr/bin/env bash
+printf 'open %s\n' "$*" >> "$TEST_DIR/actions"
+if [[ "$REG_ON" == open ]]; then source "$TEST_DIR/registry-lib"; reg_complete; fi
+FAKE
+chmod +x "$TEST_DIR/bin/pluginkit" "$TEST_DIR/bin/open"
+
+cat > "$TEST_DIR/diag-tests" <<'HARNESS'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$ROOT/app/scripts/clean-registrations.sh" --verify-only
+source "$TEST_DIR/registry-lib"
+export PATH="$TEST_DIR/bin:$PATH"
+VERIFY_ONLY=1
+LSREGISTER="$TEST_DIR/lsregister"
+printf '#!/usr/bin/env bash\n[[ "$1" != -dump ]] || cat "$TEST_DIR/ls-dump"\n' > "$LSREGISTER"
+chmod +x "$LSREGISTER"
+run() { local s=0; verify_registrations > "$TEST_DIR/diag.out" 2> "$TEST_DIR/diag.err" || s=$?; echo "$s"; }
+reg_observed
+[[ "$(run)" == 3 ]]
+grep -Fq '(no matches)' "$TEST_DIR/diag.out"
+grep -Fq "expected connector registrations missing" "$TEST_DIR/diag.err"
+grep -Fq "LaunchServices has no registration for $APPEX" "$TEST_DIR/diag.err"
+grep -Fq "pluginkit has no registration for $APPEX" "$TEST_DIR/diag.err"
+if grep -Fxq "  LaunchServices has no registration for $APP" "$TEST_DIR/diag.err"; then echo 'FAIL app wrongly missing' >&2; exit 1; fi
+if grep -Fq stale "$TEST_DIR/diag.err"; then echo 'FAIL missing state reported as stale' >&2; exit 1; fi
+echo 'PASS diagnostics: observed state (LS app only, pluginkit "(no matches)") is missing, not stale'
+reg_complete; reg_add_stale
+[[ "$(run)" == 1 ]]
+grep -Fq 'stale connector registrations remain' "$TEST_DIR/diag.err"
+grep -Fq 'LaunchServices has a stale registration: /stale/Export/MCP Connector.app' "$TEST_DIR/diag.err"
+if grep -Fq 'missing' "$TEST_DIR/diag.err"; then echo 'FAIL stale state reported as missing' >&2; exit 1; fi
+echo 'PASS diagnostics: stale-only names the stale path, no missing report'
+reg_observed; reg_add_stale
+[[ "$(run)" == 4 ]]
+grep -Fq 'expected connector registrations missing' "$TEST_DIR/diag.err"
+grep -Fq 'stale connector registrations remain' "$TEST_DIR/diag.err"
+echo 'PASS diagnostics: missing and stale reported together'
+reg_complete
+[[ "$(run)" == 0 && ! -s "$TEST_DIR/diag.err" ]]
+echo 'PASS diagnostics: complete registry is clean'
+printf '+ com.rungie.claude-in-safari.Extension(1.0)\tUUID\tDATE\t/stale/Extension.appex\n' >> "$TEST_DIR/pk-verbose"
+[[ "$(run)" == 1 ]]
+grep -Fq 'pluginkit has a stale registration: /stale/Extension.appex' "$TEST_DIR/diag.err"
+echo 'PASS diagnostics: stale pluginkit path named'
+HARNESS
+bash "$TEST_DIR/diag-tests"
+
+cat > "$TEST_DIR/flow-tests" <<'HARNESS'
+#!/usr/bin/env bash
+set -euo pipefail
+source "$ROOT/app/scripts/build-and-install.sh"
+SCRIPT_DIR="$ROOT/app/scripts"
+INSTALL_PATH="$TEST_DIR/fake/MCP Connector.app"
+INSTALL_APPEX_PATH="$INSTALL_PATH/Contents/PlugIns/Extension.appex"
+mkdir -p "$INSTALL_APPEX_PATH"
+source "$TEST_DIR/registry-lib"
+case "$START" in
+  observed) reg_observed ;;
+  complete) reg_complete ;;
+  stale) reg_complete; reg_add_stale ;;
+  both) reg_observed; reg_add_stale ;;
+esac
+# Real verify logic over the faked registries, in a subshell so its helpers
+# (a second parse_args etc.) do not replace the installer's.
+verify_registration_once() {
+  echo verify >> "$TEST_DIR/actions"
+  (
+    source "$ROOT/app/scripts/clean-registrations.sh" --verify-only
+    VERIFY_ONLY=1
+    LSREGISTER="$TEST_DIR/lsregister"
+    verify_registrations
+  )
+}
+printf '#!/usr/bin/env bash\n[[ "$1" != -dump ]] || cat "$TEST_DIR/ls-dump"\n' > "$TEST_DIR/lsregister"
+chmod +x "$TEST_DIR/lsregister"
+register_installed_appex
+verify_installed_registrations
+HARNESS
+run_flow() { # name start reg_on max
+  local name="$1" start="$2" reg_on="$3" max="$4"
+  : > "$TEST_DIR/actions"
+  FLOW_STATUS=0
+  START="$start" REG_ON="$reg_on" INSTALL_REGISTRATION_MAX_ATTEMPTS="$max" INSTALL_REGISTRATION_POLL_SECONDS=0 \
+    PATH="$TEST_DIR/bin:$PATH" bash "$TEST_DIR/flow-tests" > "$TEST_DIR/flow-$name.out" 2>&1 || FLOW_STATUS=$?
+}
+FAKE_APPEX="$TEST_DIR/fake/MCP Connector.app/Contents/PlugIns/Extension.appex"
+FAKE_APP="$TEST_DIR/fake/MCP Connector.app"
+
+run_flow launch observed open 5
+[[ "$FLOW_STATUS" -eq 0 ]] || { cat "$TEST_DIR/flow-launch.out"; exit 1; }
+printf 'pluginkit -a %s\nverify\nopen -g -j %s\nverify\n' "$FAKE_APPEX" "$FAKE_APP" > "$TEST_DIR/flow-expected"
+diff -u "$TEST_DIR/flow-expected" "$TEST_DIR/actions"
+echo 'PASS flow: pluginkit -a first, one hidden launch on missing appex, verification passes once registered'
+
+run_flow pka observed pluginkit-a 5
+[[ "$FLOW_STATUS" -eq 0 ]]
+printf 'pluginkit -a %s\nverify\n' "$FAKE_APPEX" > "$TEST_DIR/flow-expected"
+diff -u "$TEST_DIR/flow-expected" "$TEST_DIR/actions"
+echo 'PASS flow: pluginkit -a alone suffices -> app is never launched'
+
+run_flow present complete none 5
+[[ "$FLOW_STATUS" -eq 0 ]]
+if grep -q '^open ' "$TEST_DIR/actions"; then echo 'FAIL launched app although appex registered' >&2; exit 1; fi
+echo 'PASS flow: appex already registered -> no launch'
+
+run_flow never observed none 4
+[[ "$FLOW_STATUS" -eq 1 ]]
+[[ "$(grep -c '^open ' "$TEST_DIR/actions")" == 1 && "$(grep -c '^verify$' "$TEST_DIR/actions")" == 4 ]]
+grep -Fq 'launch' "$TEST_DIR/flow-never.out"
+grep -Fq 're-check with: pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension' "$TEST_DIR/flow-never.out"
+grep -Fq 'reset-tcc request was NOT performed' "$TEST_DIR/flow-never.out"
+if grep -Fq 'clean-registrations.sh' "$TEST_DIR/flow-never.out"; then echo 'FAIL missing-only gave stale remedy' >&2; exit 1; fi
+echo 'PASS flow: still missing -> exactly one launch, missing remedy, no stale guidance'
+
+run_flow stale stale none 3
+[[ "$FLOW_STATUS" -eq 1 ]]
+if grep -q '^open ' "$TEST_DIR/actions"; then echo 'FAIL launched app for stale-only failure' >&2; exit 1; fi
+grep -Fq 'app/scripts/clean-registrations.sh' "$TEST_DIR/flow-stale.out"
+grep -Fq 'reset-tcc request was NOT performed' "$TEST_DIR/flow-stale.out"
+if grep -Fq 're-check with:' "$TEST_DIR/flow-stale.out"; then echo 'FAIL stale-only gave missing remedy' >&2; exit 1; fi
+echo 'PASS flow: stale only -> no launch, clean-registrations guidance'
+
+run_flow both both none 3
+[[ "$FLOW_STATUS" -eq 1 && "$(grep -c '^open ' "$TEST_DIR/actions")" == 1 ]]
+grep -Fq 're-check with: pluginkit -m -A -v -i' "$TEST_DIR/flow-both.out"
+grep -Fq 'app/scripts/clean-registrations.sh' "$TEST_DIR/flow-both.out"
+echo 'PASS flow: missing and stale -> both remedies'

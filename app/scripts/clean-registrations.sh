@@ -22,6 +22,8 @@
 # Attempts lsregister -u for every stray bundle, then garbage-collects orphaned
 # records. It NEVER deletes discovered bundles: other builds may be using them.
 # --verify-only prints/checks LS + pluginkit without changing registrations.
+# It exits 0 (clean), 1 (stale registration), 3 (expected /Applications
+# registration missing) or 4 (missing and stale); see verify_registrations.
 # --unregister-only defers verification until the caller registers its install.
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
@@ -110,19 +112,32 @@ scan_ls_dump() {
     done <<< "$paths"
 }
 
+# Exit statuses of verify_registrations (the installer keys its remedy on them):
+#   0 clean; 1 stale registration present (or a registry could not be read);
+#   3 expected /Applications registration missing, nothing stale;
+#   4 expected registration missing AND a stale registration present.
+VERIFY_STATUS_STALE=1
+VERIFY_STATUS_MISSING=3
+VERIFY_STATUS_MISSING_AND_STALE=4
+EXPECTED_APP="/Applications/MCP Connector.app"
+EXPECTED_APPEX="/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex"
+
 verify_registrations() {
-    local paths path plugin_output plugin_paths stale=0
+    local paths path plugin_output plugin_paths
+    local missing="" stale="" plugin_missing=0
     paths="$(read_ls_paths)" || return 1
     echo "LaunchServices paths for connector bundle IDs:"
     printf '%s\n' "${paths:-  (none)}"
     if [[ "$VERIFY_ONLY" -eq 1 ]]; then
-        grep -Fxq '/Applications/MCP Connector.app' <<< "$paths" || stale=1
-        grep -Fxq '/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex' <<< "$paths" || stale=1
+        grep -Fxq "$EXPECTED_APP" <<< "$paths" \
+            || missing+="  LaunchServices has no registration for ${EXPECTED_APP}"$'\n'
+        grep -Fxq "$EXPECTED_APPEX" <<< "$paths" \
+            || missing+="  LaunchServices has no registration for ${EXPECTED_APPEX}"$'\n'
     fi
     while IFS= read -r path; do
         [[ -n "$path" ]] || continue
-        if [[ "$path" != "/Applications/MCP Connector.app" && "$path" != "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]]; then
-            stale=1
+        if [[ "$path" != "$EXPECTED_APP" && "$path" != "$EXPECTED_APPEX" ]]; then
+            stale+="  LaunchServices has a stale registration: ${path}"$'\n'
         fi
     done <<< "$paths"
     echo "pluginkit -m -i com.rungie.claude-in-safari.Extension:"
@@ -131,9 +146,13 @@ verify_registrations() {
         return 1
     }
     printf '%s\n' "${plugin_output:-  (none)}"
-    if [[ "$VERIFY_ONLY" -eq 1 && -z "$plugin_output" ]]; then stale=1; fi
+    if [[ "$VERIFY_ONLY" -eq 1 && -z "$plugin_output" ]]; then plugin_missing=1; fi
     # The default listing omits paths. -A includes all versions, -v adds
     # tab-separated paths, so a stale older copy cannot hide behind the winner.
+    # With no match, pluginkit -v exits 0 and prints the literal "(no matches)";
+    # a match prints "+ <id>(<ver>)<TAB>…<TAB><path>" plus a " (N plug-in)"
+    # footer. Only lines naming the extension ID are registrations, so both
+    # sentinel lines yield no path and count as "missing", never as a record.
     echo "pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension:"
     plugin_output="$(pluginkit -m -A -v -i com.rungie.claude-in-safari.Extension 2>&1)" || {
         printf '%s\n' "$plugin_output" >&2
@@ -141,11 +160,25 @@ verify_registrations() {
     }
     printf '%s\n' "${plugin_output:-  (none)}"
     plugin_paths="$(printf '%s\n' "$plugin_output" | awk -F '\t' '/com[.]rungie[.]claude-in-safari[.]Extension/ { print $NF }')"
-    if [[ "$VERIFY_ONLY" -eq 1 && -z "$plugin_paths" ]]; then stale=1; fi
+    if [[ "$VERIFY_ONLY" -eq 1 ]]; then
+        grep -Fxq "$EXPECTED_APPEX" <<< "$plugin_paths" || plugin_missing=1
+    fi
     while IFS= read -r path; do
-        [[ -z "$path" || "$path" == "/Applications/MCP Connector.app/Contents/PlugIns/Extension.appex" ]] || stale=1
+        [[ -z "$path" || "$path" == "$EXPECTED_APPEX" ]] \
+            || stale+="  pluginkit has a stale registration: ${path}"$'\n'
     done <<< "$plugin_paths"
-    [[ "$stale" -eq 0 ]] || { echo "error: stale connector registrations remain" >&2; return 1; }
+    [[ "$plugin_missing" -eq 0 ]] \
+        || missing+="  pluginkit has no registration for ${EXPECTED_APPEX}"$'\n'
+    if [[ -n "$missing" ]]; then
+        printf 'error: expected connector registrations missing:\n%s' "$missing" >&2
+    fi
+    if [[ -n "$stale" ]]; then
+        printf 'error: stale connector registrations remain:\n%s' "$stale" >&2
+    fi
+    if [[ -n "$missing" && -n "$stale" ]]; then return "$VERIFY_STATUS_MISSING_AND_STALE"; fi
+    if [[ -n "$missing" ]]; then return "$VERIFY_STATUS_MISSING"; fi
+    if [[ -n "$stale" ]]; then return "$VERIFY_STATUS_STALE"; fi
+    return 0
 }
 
 # Test harnesses can source the parser/cleanup helpers without mutating LS.
