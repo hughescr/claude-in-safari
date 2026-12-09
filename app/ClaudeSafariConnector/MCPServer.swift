@@ -354,11 +354,11 @@ final class MCPServer {
         //
         // We validate against the OVERLAID schema (the same schema served
         // to clients via `tools/list`) so a Safari client honoring the
-        // documented schema isn't rejected here. Today this only matters
-        // for `form_input.value: string[]` — the snapshot-only schema
-        // would still pass validation because `oneOf` is unsupported by
-        // our minimal validator, but tying validation to the same view
-        // the client sees keeps the two paths from drifting later.
+        // documented schema isn't rejected here, and so the overlay-added
+        // `read_network_requests.details` enum is enforced (a bad value
+        // is rejected with -32602 before the IPC hop). Tying validation
+        // to the same view the client sees keeps the two paths from
+        // drifting.
         if let def = registry.getTool(name: name) {
             let effectiveSchema = ToolRegistry.applyOverlay(name: name, base: def.inputSchema)
             let validation = SchemaValidator.validate(arguments, against: effectiveSchema)

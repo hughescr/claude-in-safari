@@ -288,6 +288,142 @@ final class WireProtocolClarityTests: XCTestCase {
                        "tools with no overlay must pass through unchanged")
     }
 
+    // MARK: - read_network_requests overlay (details + limit)
+
+    /// Extract `properties` and `required` from an `inputSchema`.
+    private func propertiesAndRequired(
+        _ schema: JSONValue?
+    ) -> (properties: [String: JSONValue], required: [JSONValue])? {
+        guard case let .object(dict)? = schema,
+              case let .object(props)? = dict["properties"]
+        else { return nil }
+        var required: [JSONValue] = []
+        if case let .array(r)? = dict["required"] { required = r }
+        return (props, required)
+    }
+
+    /// The served `read_network_requests` schema declares the optional
+    /// Safari-only `details` enum and states the true Safari default for
+    /// `limit`, while the raw snapshot (upstream pin) stays untouched.
+    func testReadNetworkRequestsOverlayDeclaresDetailsAndLimitDefault() throws {
+        let registry = try ToolRegistry(bundle: .main)
+
+        // Upstream pin: no `details`, `limit` still says 100.
+        guard let raw = propertiesAndRequired(registry.getTool(name: "read_network_requests")?.inputSchema) else {
+            XCTFail("upstream read_network_requests schema missing or malformed")
+            return
+        }
+        XCTAssertNil(raw.properties["details"],
+                     "upstream pin must NOT declare `details` (that's the overlay's job)")
+        if case let .object(rawLimit)? = raw.properties["limit"],
+           case let .string(rawDesc)? = rawLimit["description"] {
+            XCTAssertTrue(rawDesc.contains("100"),
+                          "upstream pin keeps the Chrome default of 100; got: \(rawDesc)")
+        } else {
+            XCTFail("upstream limit property missing")
+        }
+
+        // Overlaid view.
+        guard let served = propertiesAndRequired(registry.displayInputSchema(for: "read_network_requests")) else {
+            XCTFail("overlaid read_network_requests schema missing or malformed")
+            return
+        }
+        guard case let .object(details)? = served.properties["details"],
+              case let .array(allowed)? = details["enum"]
+        else {
+            XCTFail("overlaid schema must declare properties.details with an enum")
+            return
+        }
+        XCTAssertEqual(details["type"], .string("string"))
+        XCTAssertEqual(allowed, [.string("none"), .string("headers"), .string("all")])
+        guard case let .string(detailsDesc)? = details["description"] else {
+            XCTFail("details must carry a description")
+            return
+        }
+        XCTAssertTrue(detailsDesc.contains("default"),
+                      "details description must state the default; got: \(detailsDesc)")
+        XCTAssertFalse(served.required.contains(.string("details")),
+                       "details must stay optional")
+        XCTAssertEqual(served.required, raw.required,
+                       "overlay must not alter `required`")
+
+        guard case let .object(limit)? = served.properties["limit"],
+              case let .string(limitDesc)? = limit["description"]
+        else {
+            XCTFail("overlaid limit property missing description")
+            return
+        }
+        XCTAssertTrue(limitDesc.contains("250"),
+                      "limit description must state the Safari default of 250; got: \(limitDesc)")
+        XCTAssertFalse(limitDesc.contains("100"),
+                       "limit description must not repeat the upstream default of 100; got: \(limitDesc)")
+        XCTAssertEqual(limit["type"], .string("number"),
+                       "overlay revises limit's prose only, not its shape")
+
+        // Stored definition not mutated by serving the overlay.
+        XCTAssertNil(propertiesAndRequired(registry.getTool(name: "read_network_requests")?.inputSchema)?
+            .properties["details"])
+    }
+
+    /// `addProperties` only inserts a property the base schema does not
+    /// already declare: an upstream-declared `details` wins untouched.
+    func testAddPropertiesDoesNotOverwriteExistingProperty() {
+        let upstreamDetails: JSONValue = .object([
+            "type": .string("boolean"),
+            "description": .string("upstream-declared details")
+        ])
+        let base: JSONValue = .object([
+            "type": .string("object"),
+            "properties": .object([
+                "tabId": .object(["type": .string("number")]),
+                "details": upstreamDetails
+            ]),
+            "required": .array([.string("tabId")])
+        ])
+        let result = ToolRegistry.applyOverlay(name: "read_network_requests", base: base)
+        guard let parts = propertiesAndRequired(result) else {
+            XCTFail("overlay output malformed")
+            return
+        }
+        XCTAssertEqual(parts.properties["details"], upstreamDetails,
+                       "an existing property must not be overwritten by addProperties")
+        XCTAssertEqual(parts.required, [.string("tabId")],
+                       "addProperties must not touch `required`")
+    }
+
+    /// Pre-IPC validation uses the overlaid schema: `details` absent and
+    /// valid enum values pass, an out-of-enum value is rejected.
+    func testReadNetworkRequestsDetailsValidation() throws {
+        let registry = try ToolRegistry(bundle: .main)
+        guard let schema = registry.displayInputSchema(for: "read_network_requests") else {
+            XCTFail("read_network_requests schema missing")
+            return
+        }
+        XCTAssertEqual(
+            SchemaValidator.validate(.object(["tabId": .int(1)]), against: schema),
+            .valid
+        )
+        for value in ["none", "headers", "all"] {
+            XCTAssertEqual(
+                SchemaValidator.validate(
+                    .object(["tabId": .int(1), "details": .string(value)]),
+                    against: schema
+                ),
+                .valid,
+                "details: \(value) must validate"
+            )
+        }
+        let bogus = SchemaValidator.validate(
+            .object(["tabId": .int(1), "details": .string("bogus")]),
+            against: schema
+        )
+        guard case let .invalid(path, _) = bogus else {
+            XCTFail("details: \"bogus\" must be rejected; got \(bogus)")
+            return
+        }
+        XCTAssertEqual(path, "details")
+    }
+
     /// `displayInputSchema(for:)` returns nil for unknown tools so the
     /// caller can route to the wire `unknown_tool` error rather than
     /// silently emitting an empty schema.

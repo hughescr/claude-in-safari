@@ -630,8 +630,8 @@ for pre-IPC validation must be aware those keywords pass through unchecked.
   unsupported single-instance).
 
 - **`safariSchemaOverlays`** — per-tool `inputSchema` deltas applied
-  via the `SchemaOverlay` / `PropertyOverlay` value types. Today the
-  overlay supports two orthogonal mutations:
+  via the `SchemaOverlay` / `PropertyOverlay` value types. The
+  overlay supports three orthogonal mutations:
     1. `appendOneOf` — append additional arms to an existing
        `properties.<name>.oneOf` array. The upstream property MUST
        already declare `oneOf`; if it doesn't, the append is silently
@@ -644,7 +644,14 @@ for pre-IPC validation must be aware those keywords pass through unchecked.
        (which JSON-Schema XOR rejects against every value matching
        that arm).
     2. `description` — replace the property's description prose with
-       a Safari-aware version that mentions the appended arm.
+       a Safari-aware version (for `form_input.value`, one that mentions
+       the appended arm).
+    3. `addProperties` — add a whole optional property that upstream does
+       not declare (the complete JSON-Schema fragment is supplied by the
+       overlay). A property is inserted ONLY if the base schema does not
+       already declare that name, so a future upstream that declares it
+       itself wins and the overlay degrades to a no-op for it. Added
+       properties are never added to `required`.
 
 Both overlays are pure functions (`ToolRegistry.applyAddendum` and
 `ToolRegistry.applyOverlay`); they return new `JSONValue`s without
@@ -656,6 +663,8 @@ The currently-registered overlay-driven divergences:
 |-------------|---------------------|-----------------------------------------|-----------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `form_input` | `value`            | `oneOf: [string, boolean, number]`      | `oneOf: [string, boolean, number, string[]]` (overlay appends the array arm)                       | The Safari `<select multiple>` REPLACE-semantics path needs an array form to select multiple options in one call; without the overlay the page-world array branch is unreachable dead code. See `src/extension/input/injected-form-input.ts` and the type guard `isStringArray` in `src/extension/input/handlers.ts`. The runtime handler accepts the Safari 4-arm view; the snapshot's 3-arm view is exposed only via `tests/schemas/upstream-pin.test.ts` (the byte-pinning test) so the upstream-pin invariant stays green while the model and pre-IPC validator both see the 4-arm Safari view.  |
 | `computer` | `coordinate`, `start_coordinate` | "pixels from the left/top edge" (ambiguous about which edge — screen, window, viewport) | "pixels from the left/top edge of the browser viewport — same coordinate system as `event.clientX` / `event.clientY`. Coordinates above the viewport (Safari URL bar, tab bar) are NOT supported." | On the trusted CGEvent fast-path, the Swift dispatcher converts the viewport coordinate to screen space (via a JS `_resolveOnly` hop that reads `window.screenX/Y` plus chrome insets) before posting the HID event. When the dual-path predicate falls back to JS synthetic events, the JS handler calls `document.elementFromPoint(x, y)` to resolve the target element. In both cases the coordinate must be in viewport CSS pixels (the same space as `getBoundingClientRect()` and `event.clientX/Y`). The overlay nails this down so the model doesn't ask for clicks at y<0 (which the upstream wording technically permits). |
+| `read_network_requests` | `details` | not declared | `type: "string"`, `enum: ["none", "headers", "all"]`, optional (overlay adds the property; not in `required`) | The TS handler (`ReadNetworkDetails` / `parseDetails` in `src/extension/drains/handlers.ts`) and the Safari description note already implement `details`: `"all"` (default) returns `responseHeaders` + `responseBody`, `"headers"` drops `responseBody`, `"none"` drops both. Declaring it in the served schema lets clients discover it and lets the pre-IPC validator reject out-of-enum values with `-32602`. |
+| `read_network_requests` | `limit` | "Defaults to 100." | "the most recent N after `urlPattern` and `excludeHosts` have been applied. Defaults to 250." | The Safari network default is 250 (`DEFAULT_NETWORK_LIMIT`), and `limit` caps the post-filter result count; the upstream prose states the Chrome default of 100. |
 
 The upstream-pin test (`tests/schemas/upstream-pin.test.ts`) validates
 shape only — name set, count, presence of `description` and `inputSchema`

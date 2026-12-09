@@ -128,8 +128,9 @@ final class ToolRegistry {
     /// 5-arm-with-duplicate `oneOf`. The merge target is required to
     /// already declare a `oneOf`; if it doesn't, the overlay is a no-op.
     /// Similarly the property must exist in the upstream schema or the
-    /// overlay is a no-op (defensive: we never invent a property — that
-    /// would diverge from upstream beyond the documented surface).
+    /// overlay is a no-op (defensive: a `PropertyOverlay` only revises a
+    /// property upstream already declares; properties that are absent
+    /// upstream are introduced via `SchemaOverlay.addProperties`).
     struct PropertyOverlay: Sendable {
         let appendOneOf: [JSONValue]
         let description: String?
@@ -141,14 +142,25 @@ final class ToolRegistry {
     }
 
     /// Top-level overlay applied to a tool's `inputSchema` at `tools/list`
-    /// time. Today we only need property-level overlays; the struct leaves
-    /// room to grow (e.g. `requiredAdditions` or top-level `description`)
-    /// without churning every call site.
+    /// time. Two mutations are supported: `propertyOverlays` revise
+    /// properties upstream already declares, and `addProperties` introduce
+    /// whole optional properties upstream lacks. The struct leaves room to
+    /// grow (e.g. `requiredAdditions` or top-level `description`) without
+    /// churning every call site.
+    ///
+    /// `addProperties` maps a property name to its complete JSON-Schema
+    /// fragment. A property is inserted ONLY if the base schema does not
+    /// already declare that name: if a future upstream snapshot declares it
+    /// itself, upstream wins and the overlay is a no-op for it. Added
+    /// properties are never added to `required`, so they stay optional.
     struct SchemaOverlay: Sendable {
         let propertyOverlays: [String: PropertyOverlay]
+        let addProperties: [String: JSONValue]
 
-        init(propertyOverlays: [String: PropertyOverlay] = [:]) {
+        init(propertyOverlays: [String: PropertyOverlay] = [:],
+             addProperties: [String: JSONValue] = [:]) {
             self.propertyOverlays = propertyOverlays
+            self.addProperties = addProperties
         }
     }
 
@@ -158,13 +170,18 @@ final class ToolRegistry {
     /// produces the Safari-correct schema served to MCP clients while
     /// keeping the upstream pin clean.
     ///
-    /// Today the only schema-shape divergence is `form_input.value`,
-    /// which on Safari additionally accepts `string[]` so the
-    /// `<select multiple>` REPLACE-semantics path in
-    /// `injected-form-input.ts` is reachable from the wire. Without the
-    /// overlay the page-world array branch would be unreachable dead
-    /// code: a model that passes `value: ["a", "b"]` would be rejected
-    /// at the boundary by clients honoring the upstream-only `oneOf`.
+    /// Schema-shape divergences:
+    /// - `form_input.value` additionally accepts `string[]` on Safari so
+    ///   the `<select multiple>` REPLACE-semantics path in
+    ///   `injected-form-input.ts` is reachable from the wire. Without the
+    ///   overlay the page-world array branch would be unreachable dead
+    ///   code: a model that passes `value: ["a", "b"]` would be rejected
+    ///   at the boundary by clients honoring the upstream-only `oneOf`.
+    /// - `computer.coordinate` / `start_coordinate` descriptions state the
+    ///   viewport coordinate system.
+    /// - `read_network_requests` gains the Safari-only optional `details`
+    ///   parameter (absent upstream, implemented by the TS handler) and a
+    ///   `limit` description stating the Safari default of 250.
     ///
     /// See `docs/PROTOCOL.md` "Safari-specific schema differences" for
     /// the public contract.
@@ -195,7 +212,26 @@ final class ToolRegistry {
             "start_coordinate": PropertyOverlay(
                 description: "(x, y): The starting coordinates for `left_click_drag`, in the same viewport coordinate system as `coordinate` — pixels from the top-left of the page content area, matching JavaScript's `event.clientX`/`event.clientY`."
             )
-        ])
+        ]),
+        // `details` is implemented by the TS handler (`ReadNetworkDetails`
+        // in `src/extension/drains/handlers.ts`) and documented in the
+        // Safari description addendum, but absent from the upstream
+        // snapshot. Declare it so clients and the pre-IPC validator see
+        // it. The default limit is 250 on Safari (`DEFAULT_NETWORK_LIMIT`).
+        "read_network_requests": SchemaOverlay(
+            propertyOverlays: [
+                "limit": PropertyOverlay(
+                    description: "Maximum number of requests to return: the most recent N after urlPattern and excludeHosts have been applied. Defaults to 250. Increase only if you need more results."
+                )
+            ],
+            addProperties: [
+                "details": .object([
+                    "type": .string("string"),
+                    "enum": .array([.string("none"), .string("headers"), .string("all")]),
+                    "description": .string("How much of each request to return. 'all' (default) returns every field, including responseHeaders and responseBody. 'headers' omits responseBody but keeps responseHeaders. 'none' omits both responseHeaders and responseBody. Use 'none' or 'headers' to keep the result small on busy pages.")
+                ])
+            ]
+        )
     ]
 
     /// Resolved input-schema used for `tools/list` responses. Returns the
@@ -266,6 +302,13 @@ final class ToolRegistry {
                 propDict["description"] = .string(desc)
             }
             properties[propName] = .object(propDict)
+        }
+        // Introduce properties absent upstream. An existing declaration
+        // always wins, so a future upstream snapshot that declares the
+        // property itself turns this into a no-op. `required` is left
+        // untouched: added properties are optional.
+        for (propName, propSchema) in overlay.addProperties where properties[propName] == nil {
+            properties[propName] = propSchema
         }
         schemaDict["properties"] = .object(properties)
         return .object(schemaDict)
