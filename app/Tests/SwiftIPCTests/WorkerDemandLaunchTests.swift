@@ -536,7 +536,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         var attempts = 0
         let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in
             attempts += 1
-            return attempts <= 6 ? .transientRefusal : .established
+            return attempts <= 6 ? .replied(.refused) : .replied(.ready)
         }
         XCTAssertEqual(outcome, .established)
         XCTAssertEqual(attempts, 7)
@@ -553,7 +553,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         var attempts = 0
         let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in
             attempts += 1
-            return .transientRefusal
+            return .replied(.refused)
         }
         XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 0))
         XCTAssertGreaterThan(attempts, 5, "a bare attempt count no longer ends the loop")
@@ -568,7 +568,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
     func testDriveHandshakeCapsLastPauseToRemainingBudget() {
         let fake = FakeClock()
         let deadline = fake.current.addingTimeInterval(0.3)
-        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in .transientRefusal }
+        let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in .replied(.refused) }
         XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 0))
         XCTAssertEqual(fake.sleeps, [100_000], "one capped pause, then < 1 s left ends the loop")
     }
@@ -581,7 +581,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
             deadline: fake.current.addingTimeInterval(1_000_000), now: fake.now, sleep: { _ in }
         ) { _ in
             attempts += 1
-            return .transientRefusal
+            return .replied(.refused)
         }
         XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 0))
         XCTAssertEqual(attempts, MCPShim.handshakeMaxIterations)
@@ -592,11 +592,11 @@ final class WorkerDemandLaunchTests: XCTestCase {
     func testDriveHandshakeLiveWorkerMissesStillEndAtThree() {
         let fake = FakeClock()
         let deadline = fake.current.addingTimeInterval(MCPShim.relayConnectBudget)
-        var script: [MCPShim.HandshakeStep] = [.liveWorkerMiss, .transientRefusal, .liveWorkerMiss, .liveWorkerMiss, .established]
+        var script: [MCPShim.HandshakeAttempt] = [.acceptMiss, .replied(.refused), .replied(.timedOut), .acceptMiss, .replied(.ready)]
         let outcome = MCPShim.driveHandshake(deadline: deadline, now: fake.now, sleep: fake.sleep) { _ in script.removeFirst() }
         XCTAssertEqual(outcome, .gaveUp(liveWorkerMisses: 3))
         XCTAssertEqual(fake.sleeps, [1_000_000, 100_000, 1_000_000], "no pause after the miss that ends the loop")
-        XCTAssertEqual(script, [.established], "stopped before attempting again")
+        XCTAssertEqual(script, [.replied(.ready)], "stopped before attempting again")
     }
 
     /// The heal/needs-approval verdicts bypass every back-off.
@@ -650,7 +650,7 @@ final class WorkerDemandLaunchTests: XCTestCase {
         ) { _ in
             let admitted = (relaunched ?? oldWorker).testHookInsertSession(mcpUuid: "C1D2E3F4A5B6")
             if !admitted { refusals += 1 }
-            return admitted ? .established : .transientRefusal
+            return admitted ? .replied(.ready) : .replied(.refused)
         }
         XCTAssertEqual(outcome, .established)
         XCTAssertEqual(refusals, 4, "the old worker refused every handshake while cancel() was parked")
@@ -694,10 +694,10 @@ final class WorkerDemandLaunchTests: XCTestCase {
             do {
                 try candidate.start(backlog: 1)
                 listener = candidate
-                return .established
+                return .replied(.ready)
             } catch MCPSocketChannelError.addressInUse {
                 refusals += 1
-                return .transientRefusal
+                return .replied(.refused)
             } catch {
                 return .finished(.transientRecovering)
             }

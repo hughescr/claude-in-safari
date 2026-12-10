@@ -20,12 +20,14 @@ import Foundation
 //   both processes; this is the canonical pattern Apple documents for App-Group
 //   IPC. We avoid `/private/tmp` and `~/Library` because the .appex sandbox
 //   blocks both.
-// - Each direction is one Envelope JSON object preceded by a 4-byte big-endian
+// - Every envelope travels as one or more `Fragment`s (`Fragment.swift`);
+//   each frame is one fragment JSON object preceded by a 4-byte big-endian
 //   unsigned-int length prefix. The length covers the JSON bytes only.
 // - The .appex's `SafariWebExtensionHandler` resolves the destination socket
-//   from the `mcpUuid` field in the response envelope and routes each response
-//   to the originating MCP server's socket. Multiple concurrent MCP servers
-//   are each served by their own socket.
+//   from the fragment's `mcpUuid` (never opening the payload) and forwards
+//   each fragment unchanged to the originating MCP server's socket, or
+//   broadcasts it for the undirected sentinel. Multiple concurrent MCP
+//   servers are each served by their own socket.
 //
 // ## Why a Unix socket and not a file queue
 //
@@ -392,10 +394,10 @@ public enum Envelope: Codable, Sendable, Equatable {
         // via `z.literal(PROTOCOL_VERSION)` in `src/shared/envelope.ts`. Without
         // this guard a drifted peer sending a wrong `v` would be silently
         // accepted and the variant decoder would happily produce a struct with
-        // a `v` field nobody validated. Thrown as a typed `DecodingError` so the
-        // framing layer's `decodeWithFrame` recovery path handles it the same
-        // way it handles any other malformed body — the connection survives
-        // and the dispatcher emits an `envelope_parse_error` keyed to `id`.
+        // a `v` field nobody validated. Thrown as a typed `DecodingError`, so a
+        // reassembled message with a wrong `v` is handled like any other
+        // undecodable message: the receiver logs it and drops it, and the
+        // connection survives.
         let v = try c.decode(Int.self, forKey: .v)
         guard v == mailboxProtocolVersion else {
             throw DecodingError.dataCorrupted(
@@ -436,55 +438,79 @@ public enum Envelope: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Framing (4-byte BE length prefix + UTF-8 JSON)
+// MARK: - Envelope helpers for the fragment layer
 
-/// Wire framing helpers. Each frame is `[u32 BE length][UTF-8 JSON bytes]`.
-/// We cap the length at 16 MiB to bound a malicious peer; practical envelopes
-/// are O(KB).
+public extension Envelope {
+    /// Wire name of the envelope kind (for logs; never payload content).
+    var kindName: String {
+        switch self {
+        case .toolRequest:  return "tool_request"
+        case .toolResponse: return "tool_response"
+        case .hello:        return "hello"
+        case .heartbeat:    return "heartbeat"
+        }
+    }
+
+    /// The envelope's own `id`.
+    var envelopeId: String {
+        switch self {
+        case .toolRequest(let r):  return r.id
+        case .toolResponse(let r): return r.id
+        case .hello(let r):        return r.id
+        case .heartbeat(let r):    return r.id
+        }
+    }
+
+    /// Routing key for this envelope's fragments (mirror of
+    /// `envelopeRouteUuid` in `src/shared/fragment.ts`): the session for a
+    /// request, a response or a directed hello; the undirected sentinel for
+    /// the startup hello and heartbeats, which the appex broadcasts.
+    var routeMcpUuid: String {
+        switch self {
+        case .toolRequest(let r):  return r.mcpUuid
+        case .toolResponse(let r): return r.mcpUuid
+        case .hello(let h):        return h.mcpUuid ?? FragmentLimits.undirectedMcpUuid
+        case .heartbeat:           return FragmentLimits.undirectedMcpUuid
+        }
+    }
+}
+
+// MARK: - Framing (4-byte BE length prefix + one fragment JSON body)
+
+/// Wire framing helpers for the Unix-socket hops (appex → app, shim ↔
+/// worker). Each frame is `[u32 BE length][body]`, and every body is ONE
+/// `Fragment` JSON object (see `Fragment.swift`): a message of any size is
+/// split into fragments by the sender and reassembled by the receiver, so
+/// the per-frame cap below bounds a fragment, not a message.
 public enum MailboxFraming {
-    /// Hard ceiling on a single frame. Anything bigger and we abort the
-    /// connection: the protocol is for tool-call envelopes, not bulk data.
-    public static let maxFrameBytes: Int = 16 * 1024 * 1024
+    /// Hard ceiling on a single frame (one fragment). A sender's 512 KiB
+    /// slice is ~700 KB as base64 JSON, and a receiver accepts at most
+    /// 1 MiB of decoded data per fragment (~1.4 MB on the wire); a longer
+    /// prefix means a broken or hostile peer, and the connection is dropped.
+    public static let maxFrameBytes: Int = 2 * 1024 * 1024
 
     /// Errors thrown by the framing layer. Distinct from envelope/tool
     /// errors because they indicate a transport-level fault.
     public enum FramingError: Error, Equatable {
         case lengthExceedsLimit(length: Int)
-        case truncatedFrame
-        case invalidUTF8
-        /// JSON decode failure where we have no recovery info.
-        case decode(String)
-        /// JSON decode failure carrying the (well-framed) body and the
-        /// number of bytes the caller should consume to advance past it.
-        /// This lets the caller skip a single bad envelope and keep
-        /// reading instead of severing the entire connection.
-        case decodeWithFrame(description: String, frameBody: Data, bytesConsumed: Int)
     }
 
-    /// Encode an envelope to a single `[length][bytes]` Data frame.
-    public static func encode(_ envelope: Envelope) throws -> Data {
-        let encoder = JSONEncoder()
-        // Stable key order helps debugging and contract testing.
-        encoder.outputFormatting = [.sortedKeys]
-        let json = try encoder.encode(envelope)
-        guard json.count <= maxFrameBytes else {
-            throw FramingError.lengthExceedsLimit(length: json.count)
+    /// Length-prefix one body into a frame.
+    public static func frame(_ body: Data) throws -> Data {
+        guard body.count <= maxFrameBytes else {
+            throw FramingError.lengthExceedsLimit(length: body.count)
         }
-        var prefix = UInt32(json.count).bigEndian
-        var out = Data(capacity: 4 + json.count)
+        var prefix = UInt32(body.count).bigEndian
+        var out = Data(capacity: 4 + body.count)
         withUnsafeBytes(of: &prefix) { out.append(contentsOf: $0) }
-        out.append(json)
+        out.append(body)
         return out
     }
 
-    /// Try to peel one frame off the front of `buffer`. On success returns
-    /// the decoded envelope and the number of bytes consumed (so the caller
-    /// can drop them). On `nil` the buffer doesn't yet hold a complete frame.
-    ///
-    /// On a body that fails to JSON-decode we still report the consumed
-    /// frame size via `FramingError.decode(_:bytesConsumed:)` so the caller
-    /// can choose to drop just that frame and keep the connection alive.
-    public static func decodeOne(from buffer: Data) throws -> (Envelope, Int)? {
+    /// Try to peel one frame body off the front of `buffer`. Returns the body
+    /// and the number of bytes consumed, or `nil` if the buffer doesn't yet
+    /// hold a complete frame. Throws on an oversized length prefix.
+    public static func nextBody(from buffer: Data) throws -> (body: Data, consumed: Int)? {
         guard let (length, prefixSize) = peekLength(from: buffer) else { return nil }
         guard length <= maxFrameBytes else {
             throw FramingError.lengthExceedsLimit(length: length)
@@ -497,25 +523,47 @@ public enum MailboxFraming {
             // correct callers; treat as truncated frame rather than trapping.
             return nil
         }
-        let body = buffer.subdata(in: bodyStart ..< bodyEnd)
-        do {
-            let env = try JSONDecoder().decode(Envelope.self, from: body)
-            return (env, prefixSize + length)
-        } catch {
-            throw FramingError.decodeWithFrame(
-                description: String(describing: error),
-                frameBody: body,
-                bytesConsumed: prefixSize + length
-            )
-        }
+        return (buffer.subdata(in: bodyStart ..< bodyEnd), prefixSize + length)
     }
 
-    /// Best-effort extraction of an envelope `id` from a raw JSON body
-    /// whose Envelope-shape decode failed. Used for Bug-3 recovery: if
-    /// the wire frame is well-formed JSON but doesn't satisfy the
-    /// `Envelope` discriminator (e.g. unknown `kind`, missing fields)
-    /// we can still send back a wire-level `envelope_parse_error`
-    /// response keyed to the same id.
+    /// The exact UTF-8 JSON bytes of an envelope (sorted keys for stable
+    /// output). This is the message the fragment layer splits.
+    public static func encodeEnvelope(_ envelope: Envelope) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(envelope)
+    }
+
+    /// Decode a reassembled message as an envelope.
+    public static func decodeEnvelope(_ message: Data) throws -> Envelope {
+        try JSONDecoder().decode(Envelope.self, from: message)
+    }
+
+    /// Split an envelope into fragments (fresh id, routed by
+    /// `routeMcpUuid`).
+    public static func fragments(
+        for envelope: Envelope,
+        sliceBytes: Int = FragmentLimits.sliceBytes
+    ) throws -> [Fragment] {
+        try FragmentCodec.split(
+            try encodeEnvelope(envelope),
+            id: UUID().uuidString,
+            mcpUuid: envelope.routeMcpUuid,
+            sliceBytes: sliceBytes
+        )
+    }
+
+    /// An envelope as the ready-to-write frames of its fragments.
+    public static func fragmentFrames(
+        for envelope: Envelope,
+        sliceBytes: Int = FragmentLimits.sliceBytes
+    ) throws -> [Data] {
+        try fragments(for: envelope, sliceBytes: sliceBytes).map { try frame(FragmentCodec.encode($0)) }
+    }
+
+    /// Best-effort extraction of an `id` from a raw JSON body whose typed
+    /// decode failed, so the failure can be logged (and, in the appex, acked)
+    /// against the right id.
     public static func extractIdLoosely(fromBody body: Data) -> String? {
         guard let any = try? JSONSerialization.jsonObject(with: body, options: []) else {
             return nil
@@ -552,12 +600,6 @@ public enum MailboxLocation {
     /// per-MCP-server socket files. Created by the MCP server on startup.
     public static let mailboxesSubdir = "mailboxes"
 
-    /// Crockford base-32 regex used to validate MCP UUIDs.
-    /// Matches `McpInstanceId.generate()` output: 12 chars from `0-9A-HJKMNPQRSTVWXYZ`.
-    private static let mcpUuidRegex = try! NSRegularExpression(
-        pattern: #"^[0-9A-HJKMNPQRSTVWXYZ]{12}$"#
-    )
-
     /// Resolve the directory that holds all per-MCP socket files:
     /// `<App Group>/mailboxes/`. Returns `nil` if the App Group container
     /// is unreachable.
@@ -575,12 +617,12 @@ public enum MailboxLocation {
     ///
     /// Returns `nil` if:
     ///   - the App Group container is unreachable, or
-    ///   - `mcpUUID` does not match the Crockford base-32 pattern
-    ///     `^[0-9A-HJKMNPQRSTVWXYZ]{12}$`.
+    ///   - `mcpUUID` is not exactly 12 characters of the Crockford base-32
+    ///     alphabet `0-9A-HJKMNPQRSTVWXYZ` (`CrockfordId.isValid`, a
+    ///     full-string check: a trailing newline is refused).
     public static func socketURL(appGroupId: String, mcpUUID: String) -> URL? {
         // Validate UUID format before using it in a file path.
-        let range = NSRange(mcpUUID.startIndex..., in: mcpUUID)
-        guard mcpUuidRegex.firstMatch(in: mcpUUID, range: range) != nil else {
+        guard CrockfordId.isValid(mcpUUID) else {
             return nil
         }
         guard let dir = mailboxesDir(appGroupId: appGroupId) else {
@@ -615,18 +657,17 @@ public enum MailboxLocation {
     /// Resolve the per-session shim↔worker JSON-RPC channel path:
     /// `<App Group>/mailboxes/<mcpUUID>.mcp.sock`.
     ///
-    /// This socket carries raw MCP JSON-RPC bytes (framed by
-    /// `MailboxFraming`'s 4-byte BE length prefix) between the stdio shim
-    /// and the worker — distinct from `<mcpUUID>.sock`, which
-    /// carries `Envelope`-typed appex traffic. Gated by the SAME Crockford
-    /// regex as `socketURL`.
+    /// This socket carries raw MCP JSON-RPC messages (as fragments, each in
+    /// a `MailboxFraming` length-prefixed frame) between the stdio shim and
+    /// the worker — distinct from `<mcpUUID>.sock`, which carries
+    /// fragments of `Envelope`s from the appex. Gated by the SAME Crockford
+    /// check as `socketURL`.
     ///
     /// Returns `nil` if:
     ///   - the App Group container is unreachable, or
-    ///   - `mcpUUID` does not match the Crockford base-32 pattern.
+    ///   - `mcpUUID` is not a valid Crockford id (`CrockfordId.isValid`).
     public static func mcpSocketURL(appGroupId: String, mcpUUID: String) -> URL? {
-        let range = NSRange(mcpUUID.startIndex..., in: mcpUUID)
-        guard mcpUuidRegex.firstMatch(in: mcpUUID, range: range) != nil else {
+        guard CrockfordId.isValid(mcpUUID) else {
             return nil
         }
         guard let dir = mailboxesDir(appGroupId: appGroupId) else {

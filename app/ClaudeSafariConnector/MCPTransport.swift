@@ -57,6 +57,10 @@ enum TransportError: Error, Equatable {
     case writeFailed(errno: Int32)
     /// The peer closed mid-stream (socket path: per-session teardown).
     case closed
+    /// This one message (`bytes` long) is over the fragment layer's safety
+    /// ceiling and was not sent. The stream is intact: `MCPServer` answers
+    /// that request with a JSON-RPC error instead and the session goes on.
+    case messageTooLarge(bytes: Int)
 }
 
 // MARK: - StdioTransport (real stdin/stdout — preserves prior behavior)
@@ -101,15 +105,16 @@ final class StdioTransport: MCPTransport {
 /// demand-launched worker. Each accepted shim session gets ONE `MailboxTransport` + one
 /// `MCPServer`.
 ///
-/// Framing: the shim forwards each MCP JSON-RPC line as one length-prefixed
-/// frame body; the worker forwards each response line back the same way.
-/// `read()` therefore returns one frame body per call, with a trailing `\n`
-/// appended so `MCPServer`'s `extractLines` peels it as a complete line. On a
-/// clean peer EOF (`MCPSocketChannelError.closed`) `read()` returns empty
-/// `Data`, driving `MCPServer`'s EOF teardown (which ends this session's
-/// `run()` loop). `write()` sends the response line bytes verbatim as one
-/// frame (the trailing `\n` rides along; the shim writes it to fd 1, which is
-/// correct MCP stdio).
+/// Framing: the shim forwards each MCP JSON-RPC line as one message; the
+/// worker forwards each response line back the same way. `MCPSocketConnection`
+/// carries each message as fragments and reassembles it, so `read()` returns
+/// one whole message per call (of any size), with a trailing `\n` appended so
+/// `MCPServer`'s `extractLines` peels it as a complete line. On a clean peer
+/// EOF (`MCPSocketChannelError.closed`) `read()` returns empty `Data`, driving
+/// `MCPServer`'s EOF teardown (which ends this session's `run()` loop).
+/// `write()` sends the response line bytes verbatim as one message (the
+/// trailing `\n` rides along; the shim writes it to fd 1, which is correct
+/// MCP stdio).
 final class MailboxTransport: MCPTransport {
     private let connection: MCPSocketConnection
     private let logger: Logger
@@ -141,6 +146,16 @@ final class MailboxTransport: MCPTransport {
             // rather than killing the worker.
             logger.error("MailboxTransport: oversized frame; ending session")
             return Data()
+        } catch let MCPSocketChannelError.badFragment(reason) {
+            // A refused fragment means the stream can't be trusted: end this
+            // session cleanly, as for an oversized frame.
+            logger.error("MailboxTransport: bad fragment (\(reason, privacy: .public)); ending session")
+            return Data()
+        } catch MCPSocketChannelError.notFragment {
+            // The handshake already proved the shim speaks fragments; a raw
+            // frame now is a corrupt stream. End the session.
+            logger.error("MailboxTransport: non-fragment frame from the shim; ending session")
+            return Data()
         }
     }
 
@@ -153,6 +168,17 @@ final class MailboxTransport: MCPTransport {
             throw TransportError.closed
         } catch let MCPSocketChannelError.io(e) {
             throw TransportError.writeFailed(errno: e)
+        } catch let MCPSocketChannelError.messageTooLarge(bytes) {
+            // Over the fragment layer's runaway ceiling (256 MiB): refused
+            // BEFORE any byte was written, so the stream is intact. MCPServer
+            // answers that request id with an error and the session goes on.
+            logger.error("MailboxTransport: message of \(bytes, privacy: .public) bytes is over the safety ceiling; not sent")
+            throw TransportError.messageTooLarge(bytes: bytes)
+        } catch let MCPSocketChannelError.badFragment(reason) {
+            // Not expected (an empty message, or a fragment that would not
+            // encode): end this session rather than the worker.
+            logger.error("MailboxTransport: unsendable message (\(reason, privacy: .public)); ending session")
+            throw TransportError.closed
         }
     }
 }

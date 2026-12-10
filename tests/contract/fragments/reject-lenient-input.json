@@ -1,0 +1,90 @@
+{
+    "description": "Inputs a lenient parser would accept are refused in both languages: an mcpUuid with a trailing newline (a regex `$` matches before it), the hop-4 local literal on a routed reassembler, and base64 with excess padding, padding mid-text, or non-zero unused bits. A well-formed fragment still completes afterwards.",
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "nl",
+                "mcpUuid": "A1B2C3D4E5F6\n",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "local-on-routed",
+                "mcpUuid": "local",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "excess-padding",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 3,
+                "data": "QUJD===="
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "padding-mid-text",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "AB=C"
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "non-canonical-2",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "QR=="
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "non-canonical-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "QUJ="
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "ok",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "QUI="
+            },
+            "expect": "complete",
+            "messageBase64": "QUI="
+        }
+    ]
+}

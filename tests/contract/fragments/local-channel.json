@@ -1,0 +1,69 @@
+{
+    "description": "A local (hop 4) reassembler accepts only the `local` mcpUuid: a Crockford session id, the undirected sentinel and a near-miss are malformed there.",
+    "options": {
+        "channel": "local"
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "m-1",
+                "mcpUuid": "local",
+                "seq": 1,
+                "total": 2,
+                "bytes": 2,
+                "data": "Yg=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "m-1",
+                "mcpUuid": "local",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "YQ=="
+            },
+            "expect": "complete",
+            "messageBase64": "YWI="
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "m-2",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "m-3",
+                "mcpUuid": "000000000000",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "m-4",
+                "mcpUuid": "local\n",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        }
+    ]
+}

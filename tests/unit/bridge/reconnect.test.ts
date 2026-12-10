@@ -6,17 +6,28 @@ import {
     it,
     jest
 } from 'bun:test';
+import { ackFor, dispatchMessagesFor, envelopesFrom, isFragment } from '../../helpers/fragments';
 import { createMockBrowser, type MockBrowser } from '../../helpers/mock-browser';
-import { ReconnectingBridge } from '@/extension/bridge';
+import { ACK_TIMEOUT_MS, MAX_QUEUED_REPLACEMENTS, ReconnectingBridge } from '@/extension/bridge';
 import {
     type Envelope,
+    FRAGMENT_REASSEMBLY_TIMEOUT_MS,
+    FRAGMENT_SLICE_BYTES,
     type Heartbeat,
     type Hello,
     PROTOCOL_VERSION,
-    type ToolRequest
+    type ToolRequest,
+    type ToolResponse
 } from '@/shared';
 
 const BACKOFF = [100, 250, 500] as const;
+
+/** Let queued promise continuations run (no timers involved). */
+async function flushMicrotasks(): Promise<void> {
+    for(let i = 0; i < 10; i++) {
+        await Promise.resolve();
+    }
+}
 
 function buildBridge(
     browser: MockBrowser,
@@ -58,7 +69,7 @@ describe('ReconnectingBridge', () => {
         expect(bridge.getStatus()).toBe('connected');
         expect(statuses).toEqual(['connecting', 'connected']);
 
-        const sent = browser.latestPort().sentMessages;
+        const sent = browser.latestPort().sentEnvelopes();
         expect(sent).toHaveLength(1);
         const hello = sent[0] as Hello;
         expect(hello.kind).toBe('hello');
@@ -81,7 +92,7 @@ describe('ReconnectingBridge', () => {
         now += elapsed;
         bridge.sendHeartbeatTick();
 
-        const sent = browser.latestPort().sentMessages;
+        const sent = browser.latestPort().sentEnvelopes();
         expect(sent).toHaveLength(1);
         const heartbeat = sent[0] as Heartbeat;
         expect(heartbeat.kind).toBe('heartbeat');
@@ -118,7 +129,7 @@ describe('ReconnectingBridge', () => {
 
         // Each new connection re-emits Hello.
         for(const port of browser.ports) {
-            const firstSent = port.sentMessages[0] as Hello | undefined;
+            const firstSent = port.sentEnvelopes()[0] as Hello | undefined;
             expect(firstSent?.kind).toBe('hello');
         }
 
@@ -179,9 +190,329 @@ describe('ReconnectingBridge', () => {
             tool:    'navigate',
             params:  { url: 'https://example.com', tabId: 1 },
         };
-        browser.latestPort()._emitMessage(req);
+        browser.latestPort()._deliverEnvelope(req);
 
         expect(seen).toEqual([req]);
+        bridge.stop();
+    });
+
+    it('reassembles a message whose fragments span a reconnect', () => {
+        const bridge = buildBridge(browser, () => now);
+        const seen: Envelope[] = [];
+        bridge.onMessage(env => seen.push(env));
+        bridge.connect();
+        const req: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id:      'span',
+            kind:    'tool_request',
+            mcpUuid: 'A1B2C3D4E5F6',
+            tool:    'navigate',
+            params:  { url: 'https://example.com/€', tabId: 1 },
+        };
+        const messages = dispatchMessagesFor(req, 16);
+        const half = Math.floor(messages.length / 2);
+        for(const m of messages.slice(0, half)) {
+            browser.latestPort()._emitMessage(m);
+        }
+        browser.latestPort()._emitDisconnect();
+        jest.advanceTimersByTime(BACKOFF[0]);
+        for(const m of messages.slice(half)) {
+            browser.latestPort()._emitMessage(m);
+        }
+        expect(seen).toEqual([req]);
+        bridge.stop();
+    });
+
+    it('drops an incomplete inbound message after the reassembly timeout', () => {
+        const bridge = buildBridge(browser, () => now);
+        const seen: Envelope[] = [];
+        bridge.onMessage(env => seen.push(env));
+        bridge.connect();
+        const req: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id:      'late',
+            kind:    'tool_request',
+            mcpUuid: 'A1B2C3D4E5F6',
+            tool:    'navigate',
+            params:  { url: 'https://example.com/', tabId: 1 },
+        };
+        const messages = dispatchMessagesFor(req, 16);
+        const [first, ...rest] = messages;
+        browser.latestPort()._emitMessage(first);
+        now += FRAGMENT_REASSEMBLY_TIMEOUT_MS;
+        jest.advanceTimersByTime(FRAGMENT_REASSEMBLY_TIMEOUT_MS);
+        for(const m of rest) {
+            browser.latestPort()._emitMessage(m);
+        }
+        expect(seen).toEqual([]);
+        bridge.stop();
+    });
+
+    it('sends a large tool_response as acked fragments that reassemble intact', async () => {
+        const bridge = buildBridge(browser, () => now);
+        bridge.connect();
+        const shots = Array.from({ length: 4 }, (_, i) => ({ dataUrl: `data:image/png;base64,${'A'.repeat(5 * 1024 * 1024 + i)}` }));
+        const response: ToolResponse = {
+            v:       PROTOCOL_VERSION,
+            id:      'big',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  { results: shots },
+        };
+        const port = browser.latestPort();
+        port.sentMessages.length = 0;
+        await bridge.postMessage(response);
+        const fragments = port.sentMessages.filter(isFragment);
+        expect(fragments.length).toBeGreaterThan(32);
+        expect(fragments.every(f => f.mcpUuid === 'A1B2C3D4E5F6' && atob(f.data).length <= FRAGMENT_SLICE_BYTES)).toBe(true);
+        expect(port.sentEnvelopes().at(-1)).toEqual(response);
+        bridge.stop();
+    });
+
+    it('a refused fragment stops the send and sends an error tool_response for the request', async () => {
+        const manual = createMockBrowser({ autoAck: false });
+        const bridge = buildBridge(manual, () => now);
+        bridge.connect();
+        const port = manual.latestPort();
+        const response: ToolResponse = {
+            v:       PROTOCOL_VERSION,
+            id:      'req-9',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  { text: 'x'.repeat(FRAGMENT_SLICE_BYTES * 2) },
+        };
+        port.sentMessages.length = 0;
+        const sending = bridge.postMessage(response);
+        const first = port.sentMessages.find(isFragment);
+        if(first === undefined) {
+            throw new RangeError('nothing sent');
+        }
+        port._emitMessage(ackFor(first, { code: 'browser_unavailable', message: 'mailbox gone' }));
+        await flushMicrotasks();
+        // The replacement error response goes out right away (one fragment).
+        const replacement = port.sentMessages.at(-1);
+        if(!isFragment(replacement)) {
+            throw new RangeError('no replacement fragment');
+        }
+        port._emitMessage(ackFor(replacement));
+        await sending;
+        const fragmentsOfFirst = port.sentMessages.filter(m => isFragment(m) && m.id === first.id);
+        expect(fragmentsOfFirst).toHaveLength(1);
+        const envelopes = envelopesFrom([replacement]);
+        expect(envelopes).toHaveLength(1);
+        expect(envelopes[0]).toMatchObject({ id: 'req-9', kind: 'tool_response', ok: false, error: { code: 'internal_error' } });
+        bridge.stop();
+    });
+
+    it('a response over the ceiling is not sent; an error tool_response goes instead', async () => {
+        const bridge = new ReconnectingBridge({
+            hostName:           'com.example.host',
+            connectNative:      browser.connectNative,
+            reconnectBackoffMs: [...BACKOFF],
+            extensionVersion:   '1.2.3',
+            userAgent:          'TestAgent/1.0',
+            now:                () => now,
+            messageCeiling:     1000,
+        });
+        bridge.connect();
+        const port = browser.latestPort();
+        port.sentMessages.length = 0;
+        await bridge.postMessage({
+            v:       PROTOCOL_VERSION,
+            id:      'huge',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  'y'.repeat(2000),
+        });
+        const sent = port.sentEnvelopes();
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toMatchObject({ id: 'huge', ok: false, error: { code: 'internal_error' } });
+        expect(JSON.stringify(sent[0])).toContain('safety ceiling');
+        bridge.stop();
+    });
+
+    it('a disconnect mid-send fails the pending ack at once and sends the replacement after the next connect\'s hello', async () => {
+        const manual = createMockBrowser({ autoAck: false });
+        const bridge = buildBridge(manual, () => now);
+        bridge.connect();
+        const port = manual.latestPort();
+        const settled = jest.fn();
+        const response: ToolResponse = {
+            v:       PROTOCOL_VERSION,
+            id:      'req-10',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  null,
+        };
+        const sending = bridge.postMessage(response).then(settled);
+        port._emitDisconnect();
+        await sending;
+        expect(settled).toHaveBeenCalledTimes(1);
+        // Nothing more on the dead port: only the hello and the original.
+        expect(port.sentMessages.filter(isFragment)).toHaveLength(2);
+
+        // Reconnect: the hello goes first; once it is acked the replacement follows.
+        jest.advanceTimersByTime(BACKOFF[0]);
+        const next = manual.latestPort();
+        expect(next).not.toBe(port);
+        const [hello, ...rest] = next.sentMessages.filter(isFragment);
+        if(hello === undefined) {
+            throw new RangeError('no hello on the new port');
+        }
+        expect(rest).toHaveLength(0);
+        expect(envelopesFrom([hello])[0]?.kind).toBe('hello');
+        next._emitMessage(ackFor(hello));
+        await flushMicrotasks();
+        const replacement = next.sentMessages.filter(isFragment).at(1);
+        if(replacement === undefined) {
+            throw new RangeError('no replacement after the hello');
+        }
+        expect(envelopesFrom([replacement])[0]).toMatchObject({ id: 'req-10', kind: 'tool_response', ok: false, error: { code: 'internal_error' } });
+        next._emitMessage(ackFor(replacement));
+        await flushMicrotasks();
+        bridge.stop();
+    });
+
+    it('a stale port\'s hello settling after a newer port opened does not flush onto the newer port before its hello', async () => {
+        const manual = createMockBrowser({ autoAck: false });
+        const bridge = buildBridge(manual, () => now);
+        bridge.connect();
+        const stale = manual.latestPort();
+        // The stale port drops with its hello unacked; a replacement is
+        // queued and a newer port opens, all before the stale hello's
+        // settlement (a microtask) has run.
+        stale._emitDisconnect();
+        void bridge.postMessage({
+            v:       PROTOCOL_VERSION,
+            id:      'req-stale',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  null,
+        });
+        bridge.connect();
+        const next = manual.latestPort();
+        expect(next).not.toBe(stale);
+        await flushMicrotasks();
+
+        // Only the newer port's hello is out: the stale hello's settlement
+        // flushed nothing.
+        const [hello, ...early] = next.sentMessages.filter(isFragment);
+        if(hello === undefined) {
+            throw new RangeError('no hello on the new port');
+        }
+        expect(envelopesFrom([hello])[0]?.kind).toBe('hello');
+        expect(early).toHaveLength(0);
+
+        // Once that hello is acked, the replacement follows.
+        next._emitMessage(ackFor(hello));
+        await flushMicrotasks();
+        const after = next.sentMessages.filter(isFragment);
+        expect(after).toHaveLength(2);
+        const replacement = after[1];
+        if(replacement === undefined) {
+            throw new RangeError('no replacement after the hello');
+        }
+        expect(envelopesFrom([replacement])[0]).toMatchObject({ id: 'req-stale', kind: 'tool_response', ok: false });
+        next._emitMessage(ackFor(replacement));
+        await flushMicrotasks();
+        bridge.stop();
+    });
+
+    it('a response posted while disconnected is replaced after the next connect, and the queue is bounded', async () => {
+        const bridge = buildBridge(browser, () => now);
+        bridge.connect();
+        browser.latestPort()._emitDisconnect();
+        for(let i = 0; i < MAX_QUEUED_REPLACEMENTS + 3; i++) {
+            await bridge.postMessage({
+                v:       PROTOCOL_VERSION,
+                id:      `lost-${i.toString()}`,
+                kind:    'tool_response',
+                mcpUuid: 'A1B2C3D4E5F6',
+                ok:      true,
+                result:  null,
+            });
+        }
+        jest.advanceTimersByTime(BACKOFF[0]);
+        await flushMicrotasks();
+        const envelopes = browser.latestPort().sentEnvelopes();
+        expect(envelopes[0]?.kind).toBe('hello');
+        const ids = envelopes.slice(1).map(e => e.id);
+        expect(ids).toHaveLength(MAX_QUEUED_REPLACEMENTS);
+        expect(ids[0]).toBe('lost-3');
+        expect(envelopes.slice(1).every(e => e.kind === 'tool_response' && !e.ok)).toBe(true);
+        bridge.stop();
+    });
+
+    it('an ack is matched by fragment id AND seq, so a duplicate ack cannot release the next fragment', async () => {
+        const manual = createMockBrowser({ autoAck: false });
+        const bridge = buildBridge(manual, () => now);
+        bridge.connect();
+        const port = manual.latestPort();
+        port.sentMessages.length = 0;
+        const response: ToolResponse = {
+            v:       PROTOCOL_VERSION,
+            id:      'req-12',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  { text: 'z'.repeat(FRAGMENT_SLICE_BYTES * 2) },
+        };
+        const sending = bridge.postMessage(response);
+        const first = port.sentMessages.find(isFragment);
+        if(first === undefined) {
+            throw new RangeError('nothing sent');
+        }
+        port._emitMessage(ackFor(first));
+        await flushMicrotasks();
+        const second = port.sentMessages.filter(isFragment).at(1);
+        if(second === undefined) {
+            throw new RangeError('second fragment not sent');
+        }
+        expect(second.seq).toBe(1);
+        // A late duplicate of seq 0's ack must not resolve seq 1's wait.
+        port._emitMessage(ackFor(first));
+        await flushMicrotasks();
+        expect(port.sentMessages.filter(isFragment)).toHaveLength(2);
+        port._emitMessage(ackFor(second));
+        await flushMicrotasks();
+        for(const fragment of port.sentMessages.filter(isFragment).slice(2)) {
+            port._emitMessage(ackFor(fragment));
+            await flushMicrotasks();
+        }
+        await sending;
+        expect(port.sentEnvelopes().at(-1)).toEqual(response);
+        bridge.stop();
+    });
+
+    it('an unacked fragment times out and the response is replaced', async () => {
+        const manual = createMockBrowser({ autoAck: false });
+        const bridge = buildBridge(manual, () => now);
+        bridge.connect();
+        const port = manual.latestPort();
+        port.sentMessages.length = 0;
+        const response: ToolResponse = {
+            v:       PROTOCOL_VERSION,
+            id:      'req-11',
+            kind:    'tool_response',
+            mcpUuid: 'A1B2C3D4E5F6',
+            ok:      true,
+            result:  null,
+        };
+        const sending = bridge.postMessage(response);
+        jest.advanceTimersByTime(ACK_TIMEOUT_MS);
+        await flushMicrotasks();
+        const replacement = port.sentMessages.at(-1);
+        if(!isFragment(replacement)) {
+            throw new RangeError('no replacement fragment');
+        }
+        port._emitMessage(ackFor(replacement));
+        await sending;
+        expect(envelopesFrom([replacement])[0]).toMatchObject({ id: 'req-11', ok: false, error: { code: 'internal_error' } });
         bridge.stop();
     });
 

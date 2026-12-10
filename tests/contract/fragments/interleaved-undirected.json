@@ -1,0 +1,116 @@
+{
+    "description": "Two undirected (sentinel mcpUuid) messages interleaved; each completes independently.",
+    "split": {
+        "message": {
+            "base64": "eyJ2IjoyLCJpZCI6ImgiLCJraW5kIjoiaGVhcnRiZWF0IiwidXB0aW1lTXMiOjV9"
+        },
+        "id": "msg-a",
+        "mcpUuid": "000000000000",
+        "sliceBytes": 20,
+        "fragments": [
+            {
+                "kind": "fragment",
+                "id": "msg-a",
+                "mcpUuid": "000000000000",
+                "seq": 0,
+                "total": 3,
+                "bytes": 48,
+                "data": "eyJ2IjoyLCJpZCI6ImgiLCJraW4="
+            },
+            {
+                "kind": "fragment",
+                "id": "msg-a",
+                "mcpUuid": "000000000000",
+                "seq": 1,
+                "total": 3,
+                "bytes": 48,
+                "data": "ZCI6ImhlYXJ0YmVhdCIsInVwdGk="
+            },
+            {
+                "kind": "fragment",
+                "id": "msg-a",
+                "mcpUuid": "000000000000",
+                "seq": 2,
+                "total": 3,
+                "bytes": 48,
+                "data": "bWVNcyI6NX0="
+            }
+        ]
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "msg-a",
+                "mcpUuid": "000000000000",
+                "seq": 0,
+                "total": 3,
+                "bytes": 48,
+                "data": "eyJ2IjoyLCJpZCI6ImgiLCJraW4="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "msg-b",
+                "mcpUuid": "000000000000",
+                "seq": 1,
+                "total": 3,
+                "bytes": 70,
+                "data": "ZXh0ZW5zaW9uVmVyc2lvbiI6IjEiLCJ1c2VyQWdlbnQ="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "msg-a",
+                "mcpUuid": "000000000000",
+                "seq": 2,
+                "total": 3,
+                "bytes": 48,
+                "data": "bWVNcyI6NX0="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "msg-b",
+                "mcpUuid": "000000000000",
+                "seq": 0,
+                "total": 3,
+                "bytes": 70,
+                "data": "eyJ2IjoyLCJpZCI6ImciLCJraW5kIjoiaGVsbG8iLCI="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "msg-a",
+                "mcpUuid": "000000000000",
+                "seq": 1,
+                "total": 3,
+                "bytes": 48,
+                "data": "ZCI6ImhlYXJ0YmVhdCIsInVwdGk="
+            },
+            "expect": "complete",
+            "messageBase64": "eyJ2IjoyLCJpZCI6ImgiLCJraW5kIjoiaGVhcnRiZWF0IiwidXB0aW1lTXMiOjV9"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "msg-b",
+                "mcpUuid": "000000000000",
+                "seq": 2,
+                "total": 3,
+                "bytes": 70,
+                "data": "IjoieCJ9"
+            },
+            "expect": "complete",
+            "messageBase64": "eyJ2IjoyLCJpZCI6ImciLCJraW5kIjoiaGVsbG8iLCJleHRlbnNpb25WZXJzaW9uIjoiMSIsInVzZXJBZ2VudCI6IngifQ=="
+        }
+    ]
+}

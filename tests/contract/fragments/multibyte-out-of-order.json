@@ -1,0 +1,217 @@
+{
+    "description": "Multi-byte UTF-8 split across 4-byte slices, delivered out of order with an identical duplicate; reassembles byte-exactly.",
+    "split": {
+        "message": {
+            "text": "héllo wörld 🎉 — fragments ✓"
+        },
+        "id": "multi-1",
+        "mcpUuid": "A1B2C3D4E5F6",
+        "sliceBytes": 4,
+        "fragments": [
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 9,
+                "bytes": 36,
+                "data": "aMOpbA=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 9,
+                "bytes": 36,
+                "data": "bG8gdw=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 2,
+                "total": 9,
+                "bytes": 36,
+                "data": "w7ZybA=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 3,
+                "total": 9,
+                "bytes": 36,
+                "data": "ZCDwnw=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 4,
+                "total": 9,
+                "bytes": 36,
+                "data": "jokg4g=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 5,
+                "total": 9,
+                "bytes": 36,
+                "data": "gJQgZg=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 6,
+                "total": 9,
+                "bytes": 36,
+                "data": "cmFnbQ=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 7,
+                "total": 9,
+                "bytes": 36,
+                "data": "ZW50cw=="
+            },
+            {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 8,
+                "total": 9,
+                "bytes": 36,
+                "data": "IOKckw=="
+            }
+        ]
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 3,
+                "total": 9,
+                "bytes": 36,
+                "data": "ZCDwnw=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 9,
+                "bytes": 36,
+                "data": "aMOpbA=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 7,
+                "total": 9,
+                "bytes": 36,
+                "data": "ZW50cw=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 9,
+                "bytes": 36,
+                "data": "bG8gdw=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 9,
+                "bytes": 36,
+                "data": "bG8gdw=="
+            },
+            "expect": "duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 5,
+                "total": 9,
+                "bytes": 36,
+                "data": "gJQgZg=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 2,
+                "total": 9,
+                "bytes": 36,
+                "data": "w7ZybA=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 4,
+                "total": 9,
+                "bytes": 36,
+                "data": "jokg4g=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 6,
+                "total": 9,
+                "bytes": 36,
+                "data": "cmFnbQ=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "multi-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 8,
+                "total": 9,
+                "bytes": 36,
+                "data": "IOKckw=="
+            },
+            "expect": "complete",
+            "messageBase64": "aMOpbGxvIHfDtnJsZCDwn46JIOKAlCBmcmFnbWVudHMg4pyT"
+        }
+    ]
+}

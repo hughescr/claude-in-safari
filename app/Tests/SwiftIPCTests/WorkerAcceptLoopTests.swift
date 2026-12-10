@@ -75,16 +75,18 @@ final class WorkerAcceptLoopTests: XCTestCase {
         try client.connect()
         connected.signal()
         defer { client.disconnect() }
-        // A malformed request is rejected by the real connection handler. EOF
-        // proves the loop not only accepted but dispatched the later connection.
+        // A malformed request is rejected by the real connection handler. Its
+        // `malformed_request` refusal proves the loop not only accepted but
+        // dispatched the later connection.
         try client.send(Data("invalid request".utf8))
         let rejected = expectation(description: "real handler rejects malformed request")
         DispatchQueue.global(qos: .userInteractive).async {
             do {
-                _ = try client.receive()
-                XCTFail("malformed request must close the connection")
+                let reply = try JSONDecoder().decode(WorkerSessionReply.self, from: client.receive())
+                XCTAssertFalse(reply.ready)
+                XCTAssertEqual(reply.reason, "malformed_request")
             } catch {
-                XCTAssertEqual(error as? MCPSocketChannelError, .closed)
+                XCTFail("malformed request must be refused in words, got \(error)")
             }
             rejected.fulfill()
         }

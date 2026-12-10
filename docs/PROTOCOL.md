@@ -11,9 +11,15 @@ The reference implementations are:
 - **Swift:** [`app/Shared/MailboxProtocol.swift`](../app/Shared/MailboxProtocol.swift)
   — `Envelope` enum + `Codable` conformances + `MailboxFraming`.
 
+Every envelope travels below this layer as one or more fragments — see
+[Fragment layer](#fragment-layer) (`src/shared/fragment.ts` ↔
+`app/Shared/Fragment.swift`).
+
 The fixture corpus under [`tests/contract/fixtures/`](../tests/contract/fixtures)
 is the executable spec — every example there must round-trip through both
-parsers (see [Contract tests](#contract-tests) below).
+parsers — and the golden fragments under
+[`tests/contract/fragments/`](../tests/contract/fragments) do the same for the
+fragment layer (see [Contract tests](#contract-tests) below).
 
 ## Envelope versioning
 
@@ -60,7 +66,7 @@ startup via `SecRandomCopyBytes` (Swift) or `crypto.randomUUID`-derived entropy
 
 `mcpUuid` is **required** on `tool_request` and `tool_response`. It is
 **optional** on `hello`: when present, the hello is a "directed hello" — the
-.appex is greeting a specific MCP server for the first time (see
+extension's background page is greeting a specific MCP server for the first time (see
 [Multi-MCP support](#multi-mcp-support) below). It is absent on `heartbeat`.
 
 Example `tool_request` (v=2):
@@ -114,9 +120,9 @@ Each instance:
 3. Holds an advisory `flock(LOCK_EX)` on `<App Group>/mailboxes/<mcpUuid>.sock.lock`
    for the lifetime of the process.
 
-The `.appex` extension handler reads `mcpUuid` from incoming response envelopes
-and routes each response back to the originating MCP server's socket. There is
-no coordinator daemon; routing is purely by `mcpUuid` keying.
+The `.appex` extension handler reads `mcpUuid` from each incoming fragment
+(never the payload) and routes it to the originating MCP server's socket. There
+is no coordinator daemon; routing is purely by `mcpUuid` keying.
 
 **Proactive startup hello (undirected):** when the bg page boots it emits a
 `hello` envelope with `mcpUuid: nil` before any tool request arrives. The
@@ -127,16 +133,21 @@ hello and marks itself ready (`isBgPageReady = true`), unblocking the
 `waitForBgPageReady` call in `ToolDispatcher`'s cold-launch path. Sockets that
 are no longer listening (`ECONNREFUSED` / `ENOENT`) are skipped silently.
 
-**Directed hello:** when the `.appex` encounters a `tool_request` carrying a
-`mcpUuid` it has not seen before, it sends a directed `hello` (with `mcpUuid`
-set) on that MCP server's socket before processing the request. The host's
-`IPCMailbox` receives the directed hello and also marks that instance as ready.
+**Directed hello:** when the extension's background page receives a
+`tool_request` carrying an `mcpUuid` it has not greeted before (its greeted
+set lives in `chrome.storage.session`), it sends a directed `hello` (with
+`mcpUuid` set) to that MCP server before handling the request. The appex
+routes it to that server's socket like any directed message, and the host's
+`IPCMailbox` marks that instance as ready.
 
-**Routing summary:**
+**Routing summary:** the appex routes on the **fragment's** `mcpUuid` and
+never opens the payload (see [Fragment layer](#fragment-layer)). The
+extension sets that routing key from the envelope it splits:
 - Undirected lifecycle envelopes (`hello` with `mcpUuid: nil`, `heartbeat`) →
-  broadcast to every socket in `<App Group>/mailboxes/`.
-- Directed envelopes (`hello` with `mcpUuid` set, `tool_response`) → routed to
-  the specific `<mcpUuid>.sock` identified by the envelope's `mcpUuid` field.
+  fragments carry the sentinel `000000000000` → broadcast to every socket in
+  `<App Group>/mailboxes/`.
+- Directed envelopes (`hello` with `mcpUuid` set, `tool_response`) → fragments
+  carry the envelope's `mcpUuid` → routed to that `<mcpUuid>.sock`.
 
 **Stale socket cleanup:** on startup, each MCP server runs a connect-probe
 reaper that scans `<App Group>/mailboxes/*.sock`. For each socket where
@@ -241,7 +252,7 @@ in System Settings → Privacy & Security → Automation.
 
 **The fix — shim + SMAppService worker:** the terminal-spawned process runs as
 a thin **shim** that owns the stdin/stdout JSON-RPC pipes, answers `initialize`
-locally, and relays every other frame over the App-Group socket to a separate
+locally, and relays every other message over the App-Group socket to a separate
 **worker**. The shim does zero TCC-protected work, so its terminal-attributed
 responsibility is harmless. All Apple Events / `CGEvent` work runs in the
 worker — a direct launchd child registered via `SMAppService.agent(plistName:)`
@@ -330,9 +341,11 @@ the Swift `ToolDispatcher` post-processes the JS result after it returns from
 the Safari extension:
 
 1. The `dataUrl` (`data:image/png;base64,...`) is decoded to raw PNG bytes.
-2. The bytes are written to a newly created file (exclusive create, mode
-   `0600` from the start, never through a symlink; removed again if the write
-   fails) in a `screenshots/` subdirectory inside the
+2. The bytes are written to a hidden temp file (exclusive create, mode `0600`
+   from the start, never through a symlink) and then renamed to the final name
+   without replacing anything (`renameatx_np` with `RENAME_EXCL`), so a final
+   name only ever holds a complete file. A failed write removes the temp file.
+   The file lives in a `screenshots/` subdirectory inside the
    app's sandbox-container Caches directory. The binary is always App-Sandboxed
    (Mac App Store requirement), so the path is:
    `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`.
@@ -371,18 +384,43 @@ logged and ignored — they never fail the overall `save_to_disk` call):
   are deleted. Files whose modification date is unavailable are excluded from
   the age pass but still subject to the count cap.
 - **Count cap:** if more than 100 files remain after the age pass, the oldest
-  files by modification date are deleted until at most 99 remain (leaving room
-  for the just-written file).
+  files by modification date are deleted until 100 remain, the just-written
+  file included.
 
-The just-written file is never deleted by pruning, regardless of the count.
+Pruning never deletes a file written by a tool call that has not returned yet:
+the just-written file, every earlier file of the same call (a `browser_batch`
+is one call), and the files of other calls in flight in the same process. They
+count against the caps, so one call can leave more than 100 files. Pruning also
+removes the store's own hidden temp files (`.saving-…`) older than 24 hours,
+left by a crash or kill between write and rename, and when the worker starts
+it removes every such temp file modified before its start
+(`SavedOutputStore.sweepAtWorkerStart`; the `.png` files keep the retention
+above). Hidden files are never counted.
 Files are written `0600` in a `0700` directory; a name that is already taken
 (including by a symlink, which is never followed) gets a `-1`, `-2`, … suffix.
+The `screenshots/` directory is opened without following symlinks: if a symlink
+stands in its place, nothing is written and the save fails.
 
-**Error policy:** if `save_to_disk: true` is requested but the write fails for
-any reason (e.g. disk full, permissions error), the call throws
-`internal_error` — the schema promises a path and the caller must know
-persistence failed. Pruning errors are best-effort only and do not affect the
-call result.
+**Error policy:** if `save_to_disk: true` is requested but the screenshot cannot
+be saved, the call throws `internal_error` — the schema promises a path and the
+caller must know persistence failed. The message starts with
+`computer.screenshot: ` and then says why:
+
+- `could not create screenshots directory at <path>: <reason>`;
+- `screenshots directory at <path> is not a real directory: <reason>` (a
+  symlink in its place);
+- `failed to write PNG to <path>: <reason>`, where `<reason>` is the system
+  error text (`strerror`, e.g. `No space left on device`);
+- `could not find a free filename after 1000 attempts`;
+- `the saved file was removed before the call returned: <path>` (the file
+  vanished before post-processing finished);
+- the system's description of the error when the Caches directory itself
+  cannot be found;
+- a malformed result (`expected object result for save_to_disk`, no `dataUrl`,
+  a `dataUrl` without the `data:image/png;base64,` prefix, or base64 that does
+  not decode).
+
+Pruning errors are best-effort only and do not affect the call result.
 
 **Inside `browser_batch`:** a `computer` screenshot or zoom step with
 `save_to_disk: true` goes through the same post-processing as a top-level call
@@ -405,11 +443,13 @@ result gains four fields:
 |-----------------------|---------|---------|
 | `fullOutputPath`      | string  | Absolute path of the file. `read_page`: JSON of the tree (`.json`); `get_page_text`: the text (`.txt`). |
 | `fullOutputBytes`     | number  | Size of the file in bytes. |
-| `fullOutputTruncated` | boolean | `true` when even the file hit its cap (about 5 MB, see below). |
+| `fullOutputTruncated` | boolean | `true` when even the file hit its cap (5,000,000, see [Size cap](#result-data-full-output-of-truncated-reads) below). |
 | `fullOutputNote`      | string  | A short instruction for the agent on how to act on what it finds in the file. |
 
-The fields appear together, only when the file was actually written. If the
-write fails, the result is the truncated inline result without them.
+The fields appear together, only when the file was actually written and still
+exists when the call returns. If the write fails, or the file is gone by then
+(its session ended, or something outside the connector removed it), the result
+is the truncated inline result without them.
 
 **No refs in the `read_page` file.** The saved tree is the same scope (same
 `ref_id` root, `depth` and `filter`) walked a second time without allocating
@@ -425,8 +465,8 @@ is cut to 2,000 characters with a visible `…[cut: N more chars]` marker (a
 `data:` URI in `src` can otherwise run to megabytes), and it stops after 3
 seconds on the page's clock, returning what it collected with
 `fullOutputTruncated: true`. If the second walk fails, has not finished after
-5 seconds, returns no tree, or there is no frame room left for it, the call
-still succeeds with the inline result and no file fields.
+5 seconds, or returns no tree, the call still succeeds with the inline result
+and no file fields.
 
 **Where and how long:** `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`,
 named `<mcpUuid>-read_page-<unix-ms>.json` or `<mcpUuid>-get_page_text-<unix-ms>.txt`
@@ -437,12 +477,25 @@ and excluded from backups (`SavedOutputPolicy.pageReads`). Files are deleted:
    of the `--mcp-stdio` process). The store records the session as ended under
    the same lock its writes take, so a tool call still in flight then saves
    nothing (its result has no file fields);
-2. by pruning on every write: older than 1 hour, beyond 50 files, or beyond
-   100 MB in total, oldest first, never the file just written;
+2. by pruning on every write, by any session in the process: older than 1
+   hour, beyond 50 files, or beyond 100 MB in total, oldest first. Pruning
+   never deletes a file of a tool call that has not returned yet (the file
+   just written, earlier files of the same call — a `browser_batch` is one
+   call — and files of other calls in flight); those count against the caps,
+   so one call can exceed them. Once a call has returned, a later read, by
+   this or another session, can remove its file before the session ends. The
+   files are written like screenshots (hidden temp file, then an exclusive
+   rename; see above), and pruning also removes leftover hidden temp files
+   older than 1 hour;
 3. by a sweep when the worker starts, which deletes every file modified before
-   that worker's start time: those belong to sessions of earlier processes
-   (crashed, killed, or exited on a stdout fault), never to a session of this
-   worker.
+   that worker's start time unless its `<mcpUuid>-` prefix names a session
+   this worker has admitted (`WorkerSessionManager.hasAdmittedSession`), so
+   it never deletes a file of a session of this worker, even if the clock
+   stepped back or the sweep runs late. What it deletes belongs to sessions of
+   earlier processes (crashed, killed, or exited on a stdout fault). The same
+   sweep deletes every hidden temp file (`.saving-…`) modified before that
+   worker's start, which holds the full text of a save that a crash or kill
+   cut off between write and rename.
 
 **The side channel.** The extension carries the full content to the app in
 one reserved result field, `_fullOutput: { content: string, ext: "json" | "txt",
@@ -454,26 +507,19 @@ adds the four fields above. A `_fullOutput` that is malformed or arrives on
 another tool is removed and nothing is written. The wire envelope is
 unchanged; results are opaque to it.
 
-**Size cap.** The response frame between the extension and the app is
-limited to 16 MiB (`MailboxFraming.maxFrameBytes`), and JSON escaping can
-grow one UTF-16 code unit to six bytes (`\u0001`). The extension therefore
-budgets in worst-case encoded bytes per code unit (`\b`, `\t`, `\n`, `\f`,
-`\r`, `"`, `\` and `/` 2; other control characters, DEL, U+2028/U+2029 and
-surrogates 6; other ASCII 1; up to U+07FF 2; the rest 3). A read's inline
-result plus its full content must fit its frame share: on its own, 16 MiB −
-512 KiB headroom; inside `browser_batch`, an equal split of the room the batch
-has left between this and the later reads (see
-[Frame sharing between batched reads](#frame-sharing-between-batched-reads)).
-The full content gets what the share leaves after the inline result, at most
-5,000,000 such bytes, and is cut (`fullOutputTruncated: true`) when longer; it
-is not attached at all when the share leaves no room beyond the inline result.
-`browser_batch` then re-checks the whole response and drops full content,
-last attached first, if other steps pushed it over, so `_fullOutput` never
-takes a response over the frame. `src/shared/wire-budget.ts`,
-`src/extension/dom/full-output.ts` and `src/extension/batch/handlers.ts`
-implement this; `SavedOutputStoreTests` checks that Swift's `JSONEncoder`
-stays within those weights and that a worst-case inline + full output still
-frames under 16 MiB.
+**Size cap.** One plain constant, `FULL_OUTPUT_MAX` = 5,000,000
+(`src/extension/dom/full-output.ts`), whatever else is in the response and
+however many reads a `browser_batch` holds — every truncated read gets its
+own file:
+
+- `get_page_text`: the file holds at most 5,000,000 bytes of UTF-8, cut at a
+  code-point boundary (never inside a multi-byte sequence or a surrogate pair).
+- `read_page`: the file holds at most 5,000,000 characters (JavaScript string
+  length) of JSON. A longer tree is cut in document order and the open brackets
+  are closed, so the file is always valid JSON.
+
+Content longer than the cap is cut and reported with `fullOutputTruncated:
+true`. The file is attached only when it holds more than the inline result.
 
 ## Known information leaks
 
@@ -488,7 +534,7 @@ so they are not mistaken for accidental:
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
 | `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `RefStaleError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts` and `src/extension/dom/ref-resolver.ts`. |
-| `read_page` / `get_page_text` full-output files | When a read is truncated, the complete tree or page text of that tab (up to about 5 MB) is written to `Caches/page-reads/` in the app's sandbox container, so it sits on disk outside the conversation. | Low | The content is what the tool already reads; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files / 100 MB), or by the worker's startup sweep. See [Result data: full output of truncated reads](#result-data-full-output-of-truncated-reads). |
+| `read_page` / `get_page_text` full-output files | When a read is truncated, the complete tree or page text of that tab (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON) is written to `Caches/page-reads/` in the app's sandbox container, so it sits on disk outside the conversation. | Low | The content is what the tool already reads; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files / 100 MB; any session's read can prune another's older file, but never one of a call that has not returned), or by the worker's startup sweep. See [Result data: full output of truncated reads](#result-data-full-output-of-truncated-reads). |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
 If a future surface adds a higher-severity leak (e.g. cross-origin DOM
@@ -508,6 +554,7 @@ graceful failures or partial results rather than wire-level errors.
 
 | Limitation                                          | Affected tools                                          | Behavior |
 |-----------------------------------------------------|---------------------------------------------------------|----------|
+| **Very large responses cost one native round-trip per 512 KiB** | Any tool with a multi-MB result (`browser_batch` with screenshots or page reads, big `read_page` / `get_page_text`, `computer` screenshots) | No message size limit applies (see [Fragment layer](#fragment-layer)), but the extension sends a response's fragments one at a time, each acked by the appex before the next, so a 20 MiB response is ~40 sequential `port.postMessage` → appex → mailbox round-trips. If one fragment cannot be delivered the call fails at once with an `internal_error` naming the cause, rather than at the 30 s request timeout; if the native port dropped, that error response goes out right after the extension reconnects. Responses over the 256 MiB safety ceiling are refused the same way, and an MCP result over it (worker → shim) fails only that request with a JSON-RPC error. A large *request* (a long `javascript_tool` text, `upload_image`) sent while Safari is cold-launching has not been verified on device; see [Sending](#sending). |
 | **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `code: "ref_stale"` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors) for the full taxonomy. |
 | **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
 | **`read_network_requests` buffer persists across navigation; `limit` returns newest** | `read_network_requests` | **Safari divergence from Chrome connector.** The per-tab network capture buffer is **not** cleared on navigation, including cross-domain navigation. Entries from before a navigate remain readable until the caller passes `clear: true` or the tab closes. The Chrome connector auto-clears on cross-domain navigation; this connector intentionally does not, since agents typically benefit from seeing pre-navigation requests alongside post-navigation ones. `limit: N` returns the **N most recent** requests (the tail of the FIFO buffer — equivalent to `slice(-N)`), not the N oldest. To get the oldest N entries, drain without a limit and slice client-side. |
@@ -526,7 +573,7 @@ graceful failures or partial results rather than wire-level errors.
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 | **`browser_batch` halts on first failure; `stoppedAt` reports where** | `browser_batch` | The batch executes actions sequentially and halts on the first failure, but the two failure kinds surface differently. A **runtime `ok: false` sub-action** breaks the batch at that entry: the failing entry IS recorded in the `results` array and the envelope carries `stoppedAt: number` (0-indexed position of the action where execution halted). By contrast, an **unknown sub-tool** fails the ENTIRE batch at the TOP LEVEL: the handler throws and the response is a top-level error envelope (`ok: false`, `error.code: "unknown_tool"`, `error.data: {tool, actionIndex}`) with NO `results` array and NO `stoppedAt` — the unknown tool is NOT recorded as a per-item `results` entry. For the runtime-failure case, `stoppedAt` is present **only when the batch did not run all actions to completion**; pre-M-02 callers reading only the `results` array see no behavior change (the field is additive), and when every action returns `ok: true` the field is absent. Use `stoppedAt` to recover and retry from the failing step without re-parsing the `results` tail for the boundary. |
 | **`computer.screenshot` throughput collapses under heavy multi-agent contention** | `computer` (action: `screenshot`) | **N-01 / 4-way contention (2026-05-21 pass-2).** `computer.screenshot` raises the target tab to the front of its window before capture (matching the upstream Chrome connector), then runs a verify-and-retry loop (50 ms × 3 backoff) to confirm the captured tab is still the intended one. Under heavy multi-agent contention — **≥3 agents driving the same Safari instance and all taking screenshots concurrently** — agents continually steal tab-front from each other, so the verify step keeps failing and throughput drops to ~0%: nearly every call returns a structured `tab_activation_lost` error rather than a screenshot. **This is by design** — returning `tab_activation_lost` is strictly better than serving a screenshot of whichever tab happened to be front when the capture fired (silent wrong-tab content). **Recommendation:** when multiple agents share a Safari instance, serialize screenshot calls (a shared lock / queue) so each capture completes its verify window before the next agent raises a different tab. Callers that see `tab_activation_lost` should retry with backoff; the error is transient under contention, not a hard failure. |
-| **Extension-disabled mid-call: 30s timeout**        | All tools routed via `dispatchMessage`                  | If the user disables the Safari extension while a tool call is in flight, the host-side waiter in the MCP server does not detect the disconnect immediately. Instead, the call waits for the full 30-second `requestTimeout` before failing with a timeout error. This is intentional asymmetry: the `.appex` (extension) side fails its pending waiters fast on disconnect (`MailboxClient._disconnectLocked` in `app/Extension/MailboxClient.swift`), since the extension knows it is going away; the host (`.app` MCP-server) side leaves `pendingResponses` intact on disconnect (`IPCMailbox._closeClientLocked` in `app/ClaudeSafariConnector/IPCMailbox.swift`), because most disconnects are transient (Safari sleeping, network blip) and the next request will reconnect and continue. In the rare case where the extension is truly gone (user disabled it), no reconnect happens and the waiter pins for the full timeout. **Mitigation:** if the user disables the extension and immediately notices tool calls hanging, they can quit and relaunch the MCP client (Claude Code / Claude Desktop) to abort the stuck call faster than the 30s timeout. |
+| **Extension-disabled mid-call: 30s timeout**        | All tools routed via `dispatchMessage`                  | If the user disables the Safari extension while a tool call is in flight, the host-side waiter in the MCP server does not detect the disconnect immediately. Instead, the call waits for the full 30-second `requestTimeout` before failing with a timeout error. The host (`.app` MCP-server) side leaves `pendingResponses` intact on disconnect (`IPCMailbox._closeClientLocked` in `app/ClaudeSafariConnector/IPCMailbox.swift`) because the appex opens one transient connection per fragment, so a disconnect is the normal end of every delivery, not a sign that the response is lost. In the rare case where the extension is truly gone (user disabled it), no reconnect happens and the waiter pins for the full timeout. **Mitigation:** if the user disables the extension and immediately notices tool calls hanging, they can quit and relaunch the MCP client (Claude Code / Claude Desktop) to abort the stuck call faster than the 30s timeout. |
 | **`read_console_messages` returns `permission_denied` on privileged URLs** | `read_console_messages` | When the target tab is on a URL scheme where content scripts cannot attach — `safari-web-extension://`, `about:`, `safari-extension://`, `chrome://`, `edge://`, `devtools://`, `data:`, `blob:`, or `view-source:` — `read_console_messages` returns a `permission_denied` wire error instead of an empty drain, but ONLY when the tab's raw console buffer is empty. The drain cannot attach to these frames at all, so there are no entries to return. (A tab that logged on a normal page and then navigated to a privileged URL still has its buffered entries returned — `permission_denied` applies only when there is genuinely nothing to return.) Callers should check for `permission_denied` and inform the user that the connector cannot observe console output on privileged browser pages. |
 
 When adding a new tool, document any new limitation here so callers can
@@ -625,26 +672,267 @@ The recovery in all three cases is the same — re-issue `read_page` /
 `find` on the target tab — but the narrower codes let the model
 diagnose what went wrong on its own behalf.
 
-## Framing
+## Fragment layer
 
-The two transports use different framing because their carriers differ:
+Every message on every hop is sent as one or more **fragments** and
+reassembled on arrival. There is exactly one send path and one receive path,
+exercised by every message (a small message is a single fragment), and no
+message size limit in the protocol. The fragment layer sits *below* the
+envelope: a fragment is not an envelope kind, and the envelope definitions
+above are unchanged.
 
-### TS extension ↔ Swift Safari extension handler
+Implementations (one splitter and one reassembler per language, kept in
+lockstep by the golden fixtures under
+[`tests/contract/fragments/`](../tests/contract/fragments)):
 
-- Carrier: WebExtensions `runtime.connectNative` Port.
-- Framing: managed by Safari/macOS native messaging — every
-  `port.postMessage(obj)` corresponds to exactly one `port.onMessage` callback
-  on the other side. We pass plain JSON-able objects; no length prefix is
-  required at the JS layer.
+- **TypeScript:** [`src/shared/fragment.ts`](../src/shared/fragment.ts) —
+  `Fragment`, `zodFragment`, `splitMessage`, `FragmentReassembler`.
+- **Swift:** [`app/Shared/Fragment.swift`](../app/Shared/Fragment.swift) —
+  `Fragment`, `FragmentCodec`, `FragmentReassembler`.
 
-### Swift app ↔ Swift Safari extension handler
+### Format
 
-- Carrier: Unix domain socket inside the App Group container. Each MCP server
-  instance binds its own socket at
-  `<groupContainer>/mailboxes/<mcpUuid>.sock`.
-- Framing: each frame is `[u32 BE length][UTF-8 JSON bytes]`. Implemented in
-  `MailboxFraming.encode` / `MailboxFraming.decodeOne`. Frames are capped at
-  16 MiB; oversize frames terminate the connection.
+```json
+{ "kind": "fragment", "id": "<unique per split message>",
+  "mcpUuid": "<session id, 000000000000 for undirected, or local on hop 4>",
+  "seq": 0, "total": 3, "bytes": 1234567,
+  "data": "<base64 of this slice of the message's UTF-8 bytes>" }
+```
+
+- The message being split is the exact UTF-8 JSON bytes of the original: an
+  envelope on hops 1-3, a JSON-RPC line (or the small accept-handshake
+  control object) on hop 4.
+- `bytes` is the length of those bytes; `total` is the fragment count; both
+  are identical on every fragment of a message. `seq` is 0-based. `data` is
+  standard base64: padded to a multiple of 4, `=` only as trailing padding,
+  no whitespace, and the unused bits before the padding zero (so `QR==` is
+  refused; `QQ==` is the one encoding of `A`). Foundation and `atob` accept
+  more than this, so both languages check the text first.
+- `mcpUuid` lets the appex route a fragment without opening the payload. On
+  hops 1-3 it is exactly 12 Crockford characters (full-string check: a
+  trailing newline is refused): the session the message is for, or the
+  undirected sentinel `000000000000` for the extension's startup `hello` and
+  its `heartbeat`s. On hop 4 the socket is already per-session (or the accept
+  rendezvous), so nothing routes on it and every fragment there carries the
+  literal `local`, which is deliberately not a Crockford id (see
+  [Versions](#versions)). Each reassembler accepts only its own hop's kind:
+  a hop 1-3 reassembler refuses `local` and a hop-4 reassembler refuses
+  everything else, both as `malformed`. Hop 4 is Swift-only, but the TS
+  reassembler implements the same `channel` option so the golden fixtures
+  pin the rule in both languages.
+
+### Sending
+
+- Senders cut **512 KiB** of raw bytes per fragment (the last may be
+  shorter). A multi-byte UTF-8 character may straddle two fragments.
+- The extension (hop 2) sends one message's fragments **one at a time**,
+  each after the appex has acked the previous one. An error ack, a port
+  disconnect, or 10 s without an ack fails the send at once. If the message
+  was a `tool_response`, the extension then sends a small error
+  `tool_response` (`internal_error`) for the same request id in its place,
+  so the app fails the call promptly instead of at its request timeout. A
+  message over the safety ceiling is never sent; the same error response
+  goes instead. If the port is down (a disconnect cut the send off, or the
+  response came while disconnected), that error response is queued and sent
+  right after the next successful connect's `hello` has settled on that same
+  connection (a `hello` from an older connection settling late never
+  flushes the queue onto a newer one); the queue holds at most 32, oldest
+  dropped first. If the appex refuses the error response itself, the app's
+  request timeout is the last resort.
+  - The queue lives in the background page's memory only. If the
+    non-persistent background page unloads while error responses are
+    queued, they are lost and those calls end at the app's request timeout.
+  - Accepted edge: when a response's final fragment was delivered but its
+    ack was lost to a disconnect, the extension cannot tell it arrived and
+    queues the error response anyway. If that error reaches the app before
+    the real response (for example while the appex is still forwarding the
+    final fragment), the call fails although its result was sent, and the
+    real response is then dropped as unsolicited. Nothing handles this.
+- The app (hop 1) sends a request's fragments as one
+  `SFSafariApplication.dispatchMessage` each, in order; if one fails, the
+  Safari-launch retry re-sends the whole sequence. Fragments the extension
+  already holds are identical duplicates and are ignored, and so is every
+  fragment of a request the extension already completed in the last 60 s,
+  so a re-sent request never runs twice (see the completed-message rule
+  below).
+- **Cold launch, not yet verified on device:** `dispatchMessage` gets no
+  per-fragment acknowledgement from the extension. The appex keeps the
+  `connectNative` port open for a cold-launch `dispatchMessage` only for
+  300 ms after acking the startup hello (see [The ack exception](#the-ack-exception)).
+  A request over 512 KiB (several fragments; in practice a long
+  `javascript_tool` text or an `upload_image`) sent at cold launch may have
+  later fragments dispatched after that window. If Safari drops them, the
+  extension holds an incomplete message that expires after 30 s and the
+  call fails at the app's request timeout (`mailbox_timeout`); it is never
+  half-executed.
+
+### Reassembly rules
+
+A reassembler keys incomplete messages by (`mcpUuid`, `id`). Fragments may
+arrive in any order (hop 3 uses a separate connection per fragment) and
+interleaved with other messages.
+
+- A duplicate `seq` with identical content is ignored.
+- Any inconsistency rejects the fragment **and discards everything held for
+  its message**: `total` or `bytes` differing between fragments of one id,
+  `seq >= total`, a duplicate `seq` with different content, decoded sizes
+  that do not sum to `bytes`, invalid base64, `total < 1`, or a fragment
+  whose `total` is impossible for `bytes` (more fragments than bytes, or too
+  few to carry `bytes` at 1 MiB each).
+- When all `total` fragments are present the slices are concatenated in
+  `seq` order, the length is checked against `bytes`, and the bytes go to
+  the normal decode path exactly as if the message had arrived whole.
+  Receivers log the inner message's kind and id, never its content.
+- Incomplete messages are discarded after **30 s** without a new fragment
+  (checked by a timer that re-arms while anything is incomplete, so a
+  message may linger up to twice that), and when their mailbox, connection
+  or bridge stops.
+- **Completed messages are remembered.** For 60 s after a message completes
+  (at most 4,096 keys, oldest forgotten first; injected clock in both
+  languages) its (`mcpUuid`, `id`) is kept, and any later fragment for it is
+  an ignored duplicate: a re-sent sequence never builds a new message. A
+  hop-1 retry is the only sender that re-sends a sequence, and it does so
+  within seconds. After 60 s the key is new again.
+- A new multi-fragment message is refused (`too_many_incomplete` /
+  `over_budget`) when the reassembler already holds 64 incomplete messages
+  or when its declared `bytes` would take the declared sizes of all
+  incomplete messages over 512 MiB. Single-fragment messages are never held,
+  so they always pass.
+
+### Limits
+
+| Limit | Value | Meaning |
+|---|---|---|
+| Sender slice | 512 KiB raw | What senders cut; receivers must not rely on it. |
+| Max decoded `data` per fragment | 1 MiB | The only per-fragment check a receiver makes. |
+| Safety ceiling per message (`bytes`) | 256 MiB | A runaway guard against a bug or a hostile peer — **not** a protocol limit. No legitimate message comes near it. |
+| Incomplete messages per reassembler | 64 | A new multi-fragment message beyond this is refused; single-fragment messages still pass. |
+| Incomplete bytes per reassembler | 512 MiB | Sum of the declared `bytes` of incomplete messages; a new multi-fragment message that would exceed it is refused. |
+| Reassembly timeout | 30 s idle | See above. |
+| Completed-message memory | 60 s, 4,096 keys | See above. |
+| Mailbox listen queue | `SOMAXCONN` (128) | Hop 3 opens one connection per fragment. The mailbox holds at most 16 accepted connections waiting behind the active one; when those are full it stops accepting (it never accepts and closes), so further connections wait in the kernel queue. |
+| Socket frame (`MailboxFraming.maxFrameBytes`) | 2 MiB | One fragment per frame on hops 3-4; a longer length prefix drops the connection. |
+
+### The ack exception
+
+Each `port.postMessage` from the extension is one `beginRequest` in the
+appex, whose reply comes back on the same port. That reply is a transport
+**acknowledgement of one fragment**, not a message, so it is the one thing
+on the wire that is never fragmented. It keeps the `tool_response` shape
+plus one top-level field, `seq`, echoing the acked fragment's `seq`:
+`{ "v": 2, "id": "<fragment id>", "kind": "tool_response", "mcpUuid": "<fragment mcpUuid>", "seq": 0, "ok": true, "result": null }`
+on success, or `ok: false` with an `error` when the appex could not forward
+the fragment (App Group unreachable, mailbox connect or write failure, or a
+mailbox that keeps refusing). Every fragment of a message shares one `id`,
+so the extension matches an ack to the fragment waiting for it by `id` and
+`seq`: a duplicate or late ack can never release another fragment's wait.
+An ack without `seq` is reported as a parse error and resolves nothing.
+
+The appex tells "session gone" from "session busy" before acking:
+
+- No socket file at `<mcpUuid>.sock` (`ENOENT`, or it disappears while
+  retrying): the session has ended. The fragment is acked OK and dropped:
+  no one is waiting for that session's traffic.
+- The socket file exists but `connect(2)` is refused (`ECONNREFUSED`, which
+  XNU also returns when the listen queue is full): the appex retries after
+  10, 20, 40, 80 and 160 ms (about 0.3 s). If it is still refused while the
+  file exists, the ack is an error (`internal_error`), so the extension
+  fails the send and sends its error response instead of believing the
+  fragment arrived. A socket left behind by a crashed session is reported
+  the same way.
+
+Fragments of the
+startup hello / heartbeats (sentinel `mcpUuid`) are broadcast to every
+session's mailbox and acked after a 300 ms delay that keeps the
+`connectNative` port open for a cold-launch `dispatchMessage` (the same
+fragments that always got that delay; the routing key identifies them
+without opening the payload).
+
+### The four hops
+
+| Hop | Carrier | Per-fragment unit |
+|---|---|---|
+| 1. App → extension | `SFSafariApplication.dispatchMessage`; Safari delivers it on the `connectNative` port wrapped as `{ name, userInfo }` | `userInfo` is one fragment |
+| 2. Extension → appex | `port.postMessage` | one fragment per post; the appex replies with the ack above |
+| 3. Appex → app | Unix socket `<groupContainer>/mailboxes/<mcpUuid>.sock`, one transient connection per fragment | one `[u32 BE length][fragment JSON]` frame |
+| 4. Worker ↔ shim | Unix sockets `<mcpUuid>.mcp.sock` (JSON-RPC) and `worker.accept.sock` (handshake), both directions | one `[u32 BE length][fragment JSON]` frame |
+
+On hop 4 the fragment layer is applied inside `MCPSocketConnection` /
+`MCPSocketClient` `send` / `receive`, so the shim handshake, wake, idle-exit
+and retry logic above it sees whole messages. A frame that is not a fragment
+at all surfaces as `MCPSocketChannelError.notFragment` (an older peer, see
+below). A message over the safety ceiling is refused by `send` before any
+byte is written (`messageTooLarge`), so the worker answers that one request
+with a JSON-RPC error and the session goes on.
+
+The worker answers every session request it has read: `{"ready": true}`, or
+`{"ready": false, "reason": "<shutting_down | duplicate_session | …>"}`. It
+never closes a handshake silently; the shim relies on that (below).
+
+### Versions
+
+The app, the appex and the extension's JavaScript ship in one bundle, and the
+fragment layer has no version field: there is no mixed-version wire
+compatibility to maintain within one installed copy. That is not a guarantee
+that only one copy ever talks: Safari loads the extension from whichever copy
+of the app LaunchServices registered (a Debug build in DerivedData and the
+`/Applications` copy can both be registered), an already-running worker or
+appex process can outlive an upgrade, and a background page loaded before an
+upgrade keeps its old script until Safari reloads it. What happens when a
+pre-fragment build (4187cd8 and earlier) meets this one:
+
+- **New shim, old worker.** The worker is demand-launched and exits only
+  after its last session ends, so an MCP client started before the update
+  keeps the old worker running. The old worker reads the shim's first
+  fragment frame as its `{"mcpUuid": …}` session request; the fragment's
+  `mcpUuid` is `local`, which fails its Crockford check, so it refuses and
+  closes without a reply. It binds nothing, and the refusal does not touch
+  its idle timer. Because this build's worker always replies, the shim
+  treats a raw (unfragmented) reply as an older worker at once. A silent
+  close is first retried like any other refusal (re-wake, then a back-off of
+  100 ms doubling to 1 s, inside the 50 s budget): after the usual update
+  sequence (update the app, restart the MCP client) the old worker's last
+  session has just ended, so it exits by itself 5 s later (its idle grace),
+  launchd starts this build's worker on the next wake, that worker answers,
+  and the call succeeds with no error. Only a silent close at least 8 s
+  (`MCPShim.silentCloseOutdatedAfter`: the 5 s idle grace plus 3 s) after
+  the first silent close of an unbroken run of them means an older worker
+  that is staying; any other attempt outcome (a reply, a refusal in words,
+  an accept miss, a timeout) ends the run, and the next silent close starts
+  a new one. On the back-off above that verdict comes at the silent close
+  about 8.5 s after the first (plus each attempt's wake and connect round
+  trips). The MCP client then gets a JSON-RPC error: "MCP Connector's
+  background helper is still running an older version of the app, so this
+  MCP server cannot use it. Quit MCP Connector's background helper
+  (Activity Monitor) or toggle it in System Settings → Login Items, then
+  retry." The old worker exits by itself once the MCP clients started
+  before the update have exited.
+- **Old shim, new worker.** The old shim sends its request as a raw frame.
+  The worker answers in the old format just long enough to fail fast: a raw
+  `{"ready": true}`, then it accepts the shim's relay on `<mcpUuid>.mcp.sock`
+  (waiting at most 10 s). A fresh old shim connects its relay on its first
+  non-`initialize` line, `notifications/initialized`, so the worker skips
+  lines without an `id` (at most 8) and answers the first request with a
+  JSON-RPC error carrying that request's `id` ("MCP Connector was updated,
+  but this MCP server process is still the older version. Restart Claude
+  Code (or Claude Desktop) to pick up the new MCP server."), then closes.
+  The old shim writes that error to its client and exits on the close, so
+  the client's restart runs this build. The read is bounded: 10 s in total
+  across the skipped lines; if no request arrives in time (or only
+  notifications do) the worker closes without the error and the old shim
+  exits on the close. No mailbox or session is created, a uuid with a live
+  session is left alone, and afterwards the worker re-arms its idle-exit
+  timer (when no session is live), so a worker that only ever answered old
+  shims still exits.
+- **Extension, appex and app (hops 1-3).** The old side cannot parse
+  fragments, so calls fail with parse errors or time out; nothing is
+  misdelivered. Recover by quitting the old processes (or re-running
+  `app/scripts/clean-registrations.sh` for stale registrations) so every hop
+  runs the same build.
+
+Unreleased checkpoints between 4187cd8 and this build (fragments with the
+undirected sentinel on hop 4, acks without `seq`) are not handled: mixing one
+with this build stalls instead of failing fast.
 
 ## Per-tool shapes
 
@@ -797,6 +1085,17 @@ Each successful step's `result` is post-processed exactly like the same tool
 called on its own: truncated page reads get their `fullOutput*` file fields,
 and screenshots / zooms with `save_to_disk: true` are saved and get `path` (or
 `saveError`; see [Result data: `computer` screenshot with `save_to_disk`](#result-data-computer-screenshot-with-save_to_disk)).
+`results[i]` belongs to `actions[i]`, including a stop entry (an `invalid_url`
+navigate stop sits at the navigate's index). A step without a `name` still has
+`_fullOutput` removed; a result that is not an object passes through unchanged.
+
+The whole batch is one call for saved files: every step is saved first, and no
+prune removes any of the batch's files until it returns, even past the
+50-file / 100 MB cap for page reads. Then every saved file is checked: a step
+whose file no longer exists loses its `fullOutput*` fields, or for a screenshot
+its `path`, which becomes `saveError` (`computer.screenshot: the saved file was
+removed before the call returned: <path>`). A returned path always named an
+existing file when the batch returned.
 
 ### MCP content blocks for a batch with images
 
@@ -818,19 +1117,6 @@ So an image always belongs to the step in the text block just before it, and
 no base64 image data is left in any text block. This is the same lifter that
 turns a top-level `dataUrl` into a text block plus an image block
 (`MCPServer.buildContentBlocks`).
-
-### Frame sharing between batched reads
-
-The whole batch response travels from the extension to the app as one frame
-(16 MiB). Each `read_page` / `get_page_text` step gets an equal share of the
-frame room not yet used — split between it and the read steps still to run,
-so room an earlier read leaves unused passes to later ones — and its inline
-result plus saved file must fit that share. A batched read can therefore get a
-smaller file than the same read on its own, flagged `fullOutputTruncated:
-true`. If later steps (such as screenshots, whose size is not known in
-advance) still push the response over, the batch drops saved-file content from
-read steps, last one first, until it fits; those steps simply have no
-`fullOutput*` fields. Their inline results are never touched.
 
 ### `waitedForLoad` flag
 
@@ -891,6 +1177,18 @@ Three layers keep the protocol from drifting:
    The script duplicates the Codable types from `MailboxProtocol.swift` for
    ease of execution outside the Xcode build graph. When `MailboxProtocol.swift`
    changes shape, this script must be updated to match.
+
+4. **Golden fragment fixtures (TS + Swift)** — every file under
+   [`tests/contract/fragments/`](../tests/contract/fragments) gives a message
+   with the exact fragments the splitter must produce for it, and/or a
+   sequence of fragments with the outcome a reassembler must give for each
+   (`pending`, `duplicate`, `complete` + bytes, `rejected:<reason>`). The TS
+   half is
+   [`tests/contract/fragment-fixtures.test.ts`](../tests/contract/fragment-fixtures.test.ts);
+   the Swift half,
+   [`app/scripts/validate-fragment-fixtures/main.swift`](../app/scripts/validate-fragment-fixtures/main.swift),
+   is compiled together with the production `app/Shared/Fragment.swift`
+   (no duplicated types) by `bun run validate:swift-fixtures`.
 
 Running locally:
 

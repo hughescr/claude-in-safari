@@ -66,10 +66,18 @@ final class IPCMailboxTests: XCTestCase {
             if fd >= 0 { Darwin.close(fd); fd = -1 }
         }
 
-        /// Send one framed envelope.
-        func send(_ env: Envelope) throws {
-            let frame = try MailboxFraming.encode(env)
-            var remaining = frame
+        /// Send one envelope through the fragment layer (every fragment on
+        /// this one connection, as the appex never does but the mailbox
+        /// must accept).
+        func send(_ env: Envelope, sliceBytes: Int = FragmentLimits.sliceBytes) throws {
+            for frame in try MailboxFraming.fragmentFrames(for: env, sliceBytes: sliceBytes) {
+                try sendRaw(frame)
+            }
+        }
+
+        /// Write already-framed bytes verbatim.
+        func sendRaw(_ bytes: Data) throws {
+            var remaining = bytes
             while !remaining.isEmpty {
                 let n = remaining.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> Int in
                     guard let base = ptr.baseAddress else { return 0 }
@@ -280,6 +288,41 @@ final class IPCMailboxTests: XCTestCase {
         await mailbox.waitForTestState { $0.connections == 2 && $0.pendingClients == 0 }
         XCTAssertTrue(mailbox.isConnected,
                       "mailbox should be connected to peer2 after peer1 disconnects (queue promotion)")
+    }
+
+    /// F6: with the pending queue full the mailbox stops ACCEPTING (it never
+    /// accepts-and-closes, which would drop a small frame the sender already
+    /// wrote): the next connection waits in the kernel queue, unclosed, and
+    /// is accepted once a slot frees.
+    func testFullPendingQueuePausesAcceptInsteadOfClosing() async throws {
+        let url = makeSocketURL()
+        let mailbox = IPCMailbox(socketURL: url, timeoutScheduler: timeouts.schedule)
+        try mailbox.start()
+        defer { mailbox.stop() }
+
+        let active = try FakeMailboxPeer(socketURL: url)
+        await mailbox.waitForTestState { $0.connected }
+        var queued: [FakeMailboxPeer] = []
+        defer { queued.forEach { $0.close() } }
+        for _ in 0..<16 { queued.append(try FakeMailboxPeer(socketURL: url)) }
+        await mailbox.waitForTestState { $0.pendingClients == 16 }
+        let overflow = try FakeMailboxPeer(socketURL: url)
+        defer { overflow.close() }
+        await mailbox.waitForTestState { $0.acceptPaused }
+
+        // The overflow connection was neither accepted nor closed: no EOF.
+        var byte: UInt8 = 0
+        let flags = fcntl(overflow.fd, F_GETFL, 0)
+        _ = fcntl(overflow.fd, F_SETFL, flags | O_NONBLOCK)
+        let n = Darwin.read(overflow.fd, &byte, 1)
+        XCTAssertEqual(n, -1, "overflow peer must not see EOF")
+        XCTAssertTrue(errno == EAGAIN || errno == EWOULDBLOCK)
+
+        // Freeing a slot (the active peer leaves; the first queued one is
+        // promoted) resumes accept; the overflow peer refills the queue, which
+        // pauses accept again.
+        active.close()
+        await mailbox.waitForTestState { $0.pendingClients == 16 && $0.connections == 2 }
     }
 
     /// Fix-up #12: after `bind(2)` the socket file should be chmod'd to

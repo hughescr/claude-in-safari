@@ -1,0 +1,53 @@
+{
+    "description": "Fragments of one id disagreeing on total or bytes reject and discard the set.",
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 4,
+                "data": "YWI="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 3,
+                "bytes": 4,
+                "data": "Yw=="
+            },
+            "expect": "rejected:inconsistent_set"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 4,
+                "data": "YWI="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 5,
+                "data": "Y2Rl"
+            },
+            "expect": "rejected:inconsistent_set"
+        }
+    ]
+}

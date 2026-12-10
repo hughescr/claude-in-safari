@@ -170,7 +170,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Test seam for every `SFSafariApplication.dispatchMessage` call, including
     /// the initial attempt in `dispatchViaSafari` AND each retry-loop attempt in
     /// `launchSafariAndRetryDispatch`. When non-nil, the closure is invoked
-    /// instead of the real Apple API for every dispatch attempt.
+    /// instead of the real Apple API once per fragment (its argument is the
+    /// fragment's userInfo; a small request is one fragment).
     ///
     /// The closure returns an optional `Error`: `nil` means success (no error),
     /// non-nil simulates a dispatchMessage completion-handler error. This matches
@@ -283,13 +284,49 @@ final class ToolDispatcher: @unchecked Sendable {
     /// its params. A top-level screenshot save failure throws; inside a batch
     /// the step has already succeeded in the extension, so the failure is
     /// reported on that step instead (`saveError`) and the image is kept.
+    ///
+    /// The whole call (every step of a batch) shares one
+    /// `SavedOutputStore.CallScope`: no prune removes a file this call wrote
+    /// until it returns. After all saves, `confirmSavedFiles` drops the file
+    /// fields of any file that has vanished anyway (session end, external
+    /// deletion), so a returned path always existed when the call returned.
     private func postProcess(toolName: String, params: JSONValue, result: JSONValue) throws -> JSONValue {
+        let scope = SavedOutputStore.CallScope()
+        defer { scope.end() }
         if toolName == "browser_batch" {
-            return postProcessBatch(params: params, result: result)
+            return postProcessBatch(params: params, result: result, scope: scope)
         }
-        let (processed, saveError) = postProcessStep(toolName: toolName, params: params, result: result)
-        if let saveError { throw saveError }
+        let (saved, saveError) = postProcessStep(toolName: toolName, params: params, result: result, scope: scope)
+        let (processed, goneError) = confirmSavedFiles(saved, scope: scope)
+        if let error = saveError ?? goneError { throw error }
         return processed
+    }
+
+    /// The `fullOutput*` fields `persistFullOutput` adds together.
+    static let fullOutputFileFields = ["fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote"]
+
+    /// Check, after all of a call's saves, that the files named by one
+    /// result's `fullOutputPath` / `path` (only ones `scope` wrote) still
+    /// exist. A vanished page-read file loses all `fullOutput*` fields, as if
+    /// it had never been written. A vanished screenshot loses `path` and is
+    /// reported as a failed save (the returned error).
+    private func confirmSavedFiles(_ result: JSONValue, scope: SavedOutputStore.CallScope) -> (JSONValue, DispatchError?) {
+        guard case var .object(obj) = result else { return (result, nil) }
+        let isGone: (JSONValue?) -> String? = { value in
+            guard case let .string(path)? = value, scope.wrote(path),
+                  !FileManager.default.fileExists(atPath: path) else { return nil }
+            return path
+        }
+        if let path = isGone(obj["fullOutputPath"]) {
+            logger.warning("saved full output vanished before the call returned: \(path, privacy: .public)")
+            for field in Self.fullOutputFileFields { obj.removeValue(forKey: field) }
+        }
+        var error: DispatchError?
+        if let path = isGone(obj["path"]) {
+            obj.removeValue(forKey: "path")
+            error = .internalError("computer.screenshot: the saved file was removed before the call returned: \(path)")
+        }
+        return (.object(obj), error)
     }
 
     /// The per-result post-processing shared by top-level calls and batch
@@ -301,11 +338,12 @@ final class ToolDispatcher: @unchecked Sendable {
     ///      PNG and add `path` (`postProcessScreenshot`).
     /// Returns the processed result and, when the screenshot save failed, the
     /// error (the result then has no `path`).
-    private func postProcessStep(toolName: String, params: JSONValue, result: JSONValue) -> (JSONValue, DispatchError?) {
-        let stripped = persistFullOutput(toolName: toolName, result: result)
+    private func postProcessStep(toolName: String, params: JSONValue, result: JSONValue,
+                                 scope: SavedOutputStore.CallScope) -> (JSONValue, DispatchError?) {
+        let stripped = persistFullOutput(toolName: toolName, result: result, scope: scope)
         guard toolName == "computer" else { return (stripped, nil) }
         do {
-            return (try postProcessScreenshot(result: stripped, params: params), nil)
+            return (try postProcessScreenshot(result: stripped, params: params, scope: scope), nil)
         } catch let err as DispatchError {
             return (stripped, err)
         } catch {
@@ -313,11 +351,22 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
+    /// One `browser_batch` entry after its saves: the entry (its `result`
+    /// replaced when it was post-processed) and any screenshot save error.
+    private struct BatchStep {
+        var item: JSONValue
+        let processed: Bool
+        let saveError: DispatchError?
+    }
+
     /// Post-process every successful step of a `browser_batch` result
-    /// (`results[i]` ran `actions[i]`). A step whose screenshot could not be
-    /// saved gets `saveError` (the message a top-level call would have thrown)
-    /// on its result and keeps its image.
-    private func postProcessBatch(params: JSONValue, result: JSONValue) -> JSONValue {
+    /// (`results[i]` ran `actions[i]`; a stop entry, such as navigate's
+    /// `invalid_url`, sits at the index of the action that stopped). All
+    /// steps are saved first, then every saved file is confirmed. A step
+    /// whose screenshot could not be saved (or vanished) gets `saveError`
+    /// (the message a top-level call would have thrown) on its result and
+    /// keeps its image.
+    private func postProcessBatch(params: JSONValue, result: JSONValue, scope: SavedOutputStore.CallScope) -> JSONValue {
         guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
             return result
         }
@@ -325,26 +374,50 @@ final class ToolDispatcher: @unchecked Sendable {
         if case let .object(paramsObj) = params, case let .array(list)? = paramsObj["actions"] {
             actions = list
         }
-        batch["results"] = .array(items.enumerated().map { index, item in
-            guard case var .object(entry) = item,
-                  case let .string(stepName)? = entry["name"],
-                  let stepResult = entry["result"] else { return item }
-            var stepParams: JSONValue = .object([:])
-            if index < actions.count, case let .object(action) = actions[index], let input = action["input"] {
-                stepParams = input
-            }
-            var (processed, saveError) = postProcessStep(toolName: stepName, params: stepParams, result: stepResult)
-            if let saveError {
-                logger.error("browser_batch step \(index): \(saveError.message, privacy: .public)")
-                if case var .object(obj) = processed {
-                    obj["saveError"] = .string(saveError.message)
-                    processed = .object(obj)
-                }
-            }
-            entry["result"] = processed
-            return .object(entry)
+        let steps = items.enumerated().map { index, item in
+            saveBatchStep(item, action: index < actions.count ? actions[index] : nil, scope: scope)
+        }
+        batch["results"] = .array(steps.enumerated().map { index, step in
+            confirmBatchStep(step, index: index, scope: scope)
         })
         return .object(batch)
+    }
+
+    /// Pass 1 of a batch: post-process one step's result with its action's
+    /// `input` as params. A step without a string `name` is processed as an
+    /// unknown tool (so `_fullOutput` is still stripped). Entries without a
+    /// `result` pass through.
+    private func saveBatchStep(_ item: JSONValue, action: JSONValue?, scope: SavedOutputStore.CallScope) -> BatchStep {
+        guard case var .object(entry) = item,
+              let stepResult = entry["result"] else { return BatchStep(item: item, processed: false, saveError: nil) }
+        var stepName = ""
+        if case let .string(name)? = entry["name"] { stepName = name }
+        var stepParams: JSONValue = .object([:])
+        if case let .object(actionObj)? = action, let input = actionObj["input"] {
+            stepParams = input
+        }
+        let (processed, saveError) = postProcessStep(toolName: stepName, params: stepParams, result: stepResult, scope: scope)
+        entry["result"] = processed
+        return BatchStep(item: .object(entry), processed: true, saveError: saveError)
+    }
+
+    /// Pass 2 of a batch: confirm one post-processed step's files and attach
+    /// `saveError` when its screenshot was not saved.
+    private func confirmBatchStep(_ step: BatchStep, index: Int, scope: SavedOutputStore.CallScope) -> JSONValue {
+        guard step.processed, case var .object(entry) = step.item, let stepResult = entry["result"] else {
+            return step.item
+        }
+        let (checked, goneError) = confirmSavedFiles(stepResult, scope: scope)
+        var confirmed = checked
+        if let saveError = step.saveError ?? goneError {
+            logger.error("browser_batch step \(index): \(saveError.message, privacy: .public)")
+            if case var .object(obj) = confirmed {
+                obj["saveError"] = .string(saveError.message)
+                confirmed = .object(obj)
+            }
+        }
+        entry["result"] = confirmed
+        return .object(entry)
     }
 
     // MARK: - Full output of truncated page reads
@@ -375,7 +448,7 @@ final class ToolDispatcher: @unchecked Sendable {
     /// session has already ended) is logged without the content and the
     /// result is returned without file fields (its inline part is still
     /// correct).
-    private func persistFullOutput(toolName: String, result: JSONValue) -> JSONValue {
+    private func persistFullOutput(toolName: String, result: JSONValue, scope: SavedOutputStore.CallScope) -> JSONValue {
         guard case var .object(obj) = result,
               let side = obj.removeValue(forKey: Self.fullOutputField) else {
             return result
@@ -391,7 +464,7 @@ final class ToolDispatcher: @unchecked Sendable {
         let data = Data(content.utf8)
         let stem = "\(toolName)-\(pageReadStore.nowMilliseconds)"
         do {
-            let url = try pageReadStore.save(data, stem: stem, ext: ext, session: mcpUuid)
+            let url = try pageReadStore.save(data, stem: stem, ext: ext, session: mcpUuid, scope: scope)
             obj["fullOutputPath"] = .string(url.path)
             obj["fullOutputBytes"] = .int(Int64(data.count))
             obj["fullOutputTruncated"] = .bool(fields["truncated"] == .bool(true))
@@ -427,7 +500,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `pruneOverrideForTest` at fixtures.
     let screenshotStore = SavedOutputStore(policy: .screenshots)
 
-    private func postProcessScreenshot(result: JSONValue, params: JSONValue) throws -> JSONValue {
+    private func postProcessScreenshot(result: JSONValue, params: JSONValue,
+                                       scope: SavedOutputStore.CallScope) throws -> JSONValue {
         // Only act on screenshot/zoom + save_to_disk: true. Both actions
         // return a screenshot-shaped result (imageId + png dataUrl), so the
         // on-disk save path is identical for them.
@@ -444,12 +518,12 @@ final class ToolDispatcher: @unchecked Sendable {
             isSaveableAction = false
         }
         guard isSaveableAction else { return result }
-        return try saveScreenshotToDisk(result: result)
+        return try saveScreenshotToDisk(result: result, scope: scope)
     }
 
     /// Write the screenshot's `dataUrl` PNG bytes to the Caches/screenshots/
     /// directory and return an updated result object with a `path` field added.
-    private func saveScreenshotToDisk(result: JSONValue) throws -> JSONValue {
+    private func saveScreenshotToDisk(result: JSONValue, scope: SavedOutputStore.CallScope) throws -> JSONValue {
         guard case var .object(resultObj) = result else {
             throw DispatchError.internalError(
                 "computer.screenshot: expected object result for save_to_disk"
@@ -504,7 +578,7 @@ final class ToolDispatcher: @unchecked Sendable {
 
         let finalURL: URL
         do {
-            finalURL = try screenshotStore.save(pngData, stem: stem, ext: "png")
+            finalURL = try screenshotStore.save(pngData, stem: stem, ext: "png", scope: scope)
         } catch let err as SavedOutputStore.SaveError {
             throw DispatchError.internalError("computer.screenshot: \(err.message)")
         }
@@ -630,16 +704,16 @@ final class ToolDispatcher: @unchecked Sendable {
         let id = UUID().uuidString
         let request = ToolRequest(id: id, mcpUuid: mcpUuid, tool: name, params: params)
 
-        // Encode the envelope as a JSON-compatible [String: Any] dict.
-        // dispatchMessage's userInfo must be JSON-serialisable (Foundation
-        // objects only). We go through JSONEncoder → JSONSerialization so
-        // the encoding is always consistent with how the .appex currently
-        // encodes ToolResponse envelopes (see SafariWebExtensionHandler).
-        let userInfo: [String: Any]
+        // Every message travels as fragments (app/Shared/Fragment.swift): one
+        // dispatchMessage per fragment, whose userInfo is the fragment's
+        // Foundation-tree form. The extension reassembles them; a small
+        // request is a single fragment, so a single dispatchMessage.
+        let userInfos: [[String: Any]]
         do {
-            userInfo = try Self.encodeEnvelopeAsUserInfo(.toolRequest(request))
+            userInfos = try MailboxFraming.fragments(for: .toolRequest(request))
+                .map(FragmentCodec.foundationObject)
         } catch {
-            throw DispatchError.internalError("Envelope encode failed: \(error)")
+            throw DispatchError.internalError("Request encode failed: \(error)")
         }
 
         // Register the response waiter BEFORE dispatching — eliminates the
@@ -665,51 +739,16 @@ final class ToolDispatcher: @unchecked Sendable {
         // wire-level code.
         async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            // Test seam: dispatchMessageOverride covers both the initial attempt
-            // here and the retry-loop attempts inside launchSafariAndRetryDispatch.
-            // When set, invoke the override directly (synchronously) and handle
-            // the result, so tests can drive the full call() → retry-loop path
-            // without a running Safari process.
-            if let override = dispatchMessageOverride {
-                let error = override(userInfo)
-                if let error {
-                    self.logger.warning(
-                        "dispatchMessage failed (override): \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
-                    )
-                    self.launchSafariAndRetryDispatch(
-                        userInfo: userInfo,
-                        continuation: cont
-                    )
-                } else {
-                    cont.resume()
-                }
-                return
-            }
-            SFSafariApplication.dispatchMessage(
-                withName: "tool_request",
-                toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                userInfo: userInfo
-            ) { [weak self] error in
-                guard let self else {
-                    cont.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
-                    return
-                }
-                if let error {
-                    // dispatchMessage failed — extension not installed/enabled
-                    // or Safari could not be launched. Launch Safari via NSWorkspace
-                    // and retry dispatchMessage up to 3 times with jitter.
-                    self.logger.warning(
-                        "dispatchMessage failed: \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
-                    )
-                    self.launchSafariAndRetryDispatch(
-                        userInfo: userInfo,
-                        continuation: cont
-                    )
-                } else {
-                    cont.resume()
-                }
-            }
+        if let error = await dispatchFragments(userInfos) {
+            // dispatchMessage failed — extension not installed/enabled or
+            // Safari could not be launched. Launch Safari via NSWorkspace and
+            // retry the whole fragment sequence up to 3 times with jitter (an
+            // identical re-sent fragment is ignored by the extension's
+            // reassembler).
+            logger.warning(
+                "dispatchMessage failed: \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
+            )
+            try await launchSafariAndRetryDispatch(userInfos: userInfos)
         }
 
         let resp: ToolResponse
@@ -748,38 +787,63 @@ final class ToolDispatcher: @unchecked Sendable {
 
     // MARK: - dispatchMessage helpers
 
-    /// Encode an `Envelope` as the `[String: Any]` dict that
-    /// `SFSafariApplication.dispatchMessage(userInfo:)` requires. Mirrors
-    /// `SafariWebExtensionHandler.encodeToolResponseAsAny`: JSON-encode
-    /// then re-deserialise through JSONSerialization so we get a pure
-    /// Foundation tree (no Swift-only types).
-    static func encodeEnvelopeAsUserInfo(_ envelope: Envelope) throws -> [String: Any] {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(envelope)
-        guard let dict = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
-            throw NSError(
-                domain: "com.rungie.claude-in-safari",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Envelope did not serialise to a JSON object"]
-            )
+    /// Send a request's fragments in order, one `dispatchMessage` each,
+    /// stopping at (and returning) the first failure. `nil` = all sent.
+    private func dispatchFragments(_ userInfos: [[String: Any]]) async -> Error? {
+        for userInfo in userInfos {
+            if let error = await dispatchOne(userInfo) { return error }
         }
-        return dict
+        return nil
     }
 
-    /// Safari launch + multi-attempt retry of `dispatchMessage`. Called when
-    /// the first `dispatchMessage` attempt returns an error (typically
-    /// because Safari was not running or the extension wasn't found). We
-    /// open Safari via NSWorkspace, wait for the bg page's proactive startup
-    /// hello to arrive (which `SafariWebExtensionHandler` now broadcasts to
-    /// every socket in `<App Group>/mailboxes/`), and then retry
-    /// `dispatchMessage` up to 3 times with jitter between attempts.
+    /// One `SFSafariApplication.dispatchMessage`, or `dispatchMessageOverride`
+    /// when a test set it. Returns the completion handler's error.
+    private func dispatchOne(_ userInfo: [String: Any]) async -> Error? {
+        if let override = dispatchMessageOverride {
+            return override(userInfo)
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
+            SFSafariApplication.dispatchMessage(
+                withName: "tool_request",
+                toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                userInfo: userInfo
+            ) { err in
+                cont.resume(returning: err)
+            }
+        }
+    }
+
+    /// Open Safari via NSWorkspace (or `openApplicationOverride`); returns
+    /// the launch error, if any.
+    private func openSafari() async -> Error? {
+        if let openOverride = openApplicationOverride {
+            return openOverride()
+        }
+        let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.addsToRecentItems = false
+        return await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
+            NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { _, launchError in
+                cont.resume(returning: launchError)
+            }
+        }
+    }
+
+    /// Safari launch + multi-attempt retry of the fragment sequence. Called
+    /// when the first attempt fails (typically because Safari was not running
+    /// or the extension wasn't found). We open Safari via NSWorkspace, wait
+    /// for the bg page's proactive startup hello to arrive (which the appex
+    /// broadcasts to every socket in `<App Group>/mailboxes/`), and then retry
+    /// up to 3 times with jitter between attempts. Each attempt re-sends the
+    /// whole sequence; fragments the extension already holds are identical
+    /// duplicates, which its reassembler ignores.
     ///
     /// The bg-page readiness wait (up to 15s for the initial wait, 0.5s between
     /// subsequent attempts) is the same mechanism as the cold-launch primary
-    /// path: `SafariWebExtensionHandler.broadcastLifecycleEnvelope` fans out
-    /// the undirected hello to all listening MCP servers; `IPCMailbox` receives
-    /// it and flips `isBgPageReady = true`, waking `waitForBgPageReady`.
+    /// path: `AppexForwarder.broadcast` fans out the undirected hello to all
+    /// listening MCP servers; `IPCMailbox` reassembles it and flips
+    /// `isBgPageReady = true`, waking `waitForBgPageReady`.
     ///
     /// 15s timeout for the initial readiness wait (vs. 25s on the primary
     /// path): the primary path's `awaitResponse` is already in-flight with
@@ -792,163 +856,85 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Worst-case additional latency for the retry loop: ~1.3s
     /// (2 jitter sleeps × ~150ms + 2 readiness re-checks × 500ms),
     /// on top of the existing 15s initial launch wait.
-    private func launchSafariAndRetryDispatch(
-        userInfo: [String: Any],
-        continuation: CheckedContinuation<Void, Error>
-    ) {
-        // Test seam: bypass the real NSWorkspace.openApplication call.
-        if let openOverride = openApplicationOverride {
-            let launchError = openOverride()
-            _performRetryTask(
-                userInfo: userInfo,
-                launchError: launchError,
-                continuation: continuation
-            )
-            return
-        }
-
-        let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.addsToRecentItems = false
-
-        NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
-            guard let self else {
-                continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
-                return
-            }
-            self._performRetryTask(
-                userInfo: userInfo,
-                launchError: launchError,
-                continuation: continuation
-            )
-        }
-    }
-
-    /// Inner async retry loop called after the Safari launch attempt completes.
-    /// Factored out so the `openApplicationOverride` test seam can invoke it
-    /// directly (avoiding the NSWorkspace callback).
-    private func _performRetryTask(
-        userInfo: [String: Any],
-        launchError: Error?,
-        continuation: CheckedContinuation<Void, Error>
-    ) {
-        if let launchError {
-            self.logger.error(
+    private func launchSafariAndRetryDispatch(userInfos: [[String: Any]]) async throws {
+        if let launchError = await openSafari() {
+            logger.error(
                 "Safari launch fallback failed: \(String(describing: launchError), privacy: .public)"
             )
-            continuation.resume(throwing: DispatchError.browserUnavailable(
+            throw DispatchError.browserUnavailable(
                 "Safari is not running and could not be launched: \(launchError.localizedDescription)"
-            ))
-            return
+            )
         }
-        // Safari is launching. Wait for the bg page's proactive startup
-        // hello before retrying dispatchMessage. The hello arrives via
-        // SafariWebExtensionHandler.broadcastLifecycleEnvelope which fans
-        // the undirected hello out to every socket in <App Group>/mailboxes/.
-        Task { [weak self] in
-            guard let self else {
-                continuation.resume(throwing: DispatchError.internalError("ToolDispatcher deallocated"))
+
+        // Safari is launching. Wait for the bg page's proactive startup hello
+        // before retrying. Timeout is `retryInitialReadinessTimeout` (15s in
+        // production; tests fire the injected scheduler).
+        do {
+            try await mailbox.waitForBgPageReady(timeout: retryInitialReadinessTimeout)
+            logger.info("launchSafariAndRetryDispatch: bg page ready — beginning dispatch retry loop")
+        } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+            logger.warning(
+                "launchSafariAndRetryDispatch: bg page did not become ready within \(self.retryInitialReadinessTimeout)s — retrying dispatchMessage anyway"
+            )
+        } catch {
+            logger.warning(
+                "launchSafariAndRetryDispatch: waitForBgPageReady error: \(String(describing: error), privacy: .public) — retrying anyway"
+            )
+        }
+
+        // Up to 3 attempts in the retry path.
+        let maxAttempts = 3
+        let retryStart = Date()
+        var lastError: Error?
+
+        for attempt in 1...maxAttempts {
+            if attempt > 1 {
+                // 150ms ± 50ms jitter: uniform random in [100ms, 200ms].
+                let jitterNs = UInt64.random(in: 100_000_000...200_000_000)
+                try? await retrySleep(jitterNs)
+
+                // Short re-synchronisation wait so we re-confirm the bg page
+                // is still ready after the sleep. A timeout here is non-fatal
+                // — we attempt the dispatch regardless.
+                do {
+                    try await mailbox.waitForBgPageReady(timeout: retryBetweenAttemptReadinessTimeout)
+                } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
+                    logger.info(
+                        "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check timed out — proceeding anyway"
+                    )
+                } catch {
+                    logger.info(
+                        "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check error: \(String(describing: error), privacy: .public) — proceeding anyway"
+                    )
+                }
+            }
+
+            let latencyMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+            logger.info(
+                "launchSafariAndRetryDispatch: dispatch attempt \(attempt)/\(maxAttempts) (latency=\(latencyMs)ms)"
+            )
+
+            let dispatchError = await dispatchFragments(userInfos)
+            let latencyAfterMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+            guard let dispatchError else {
+                logger.info(
+                    "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) succeeded (latency=\(latencyAfterMs)ms)"
+                )
                 return
             }
-
-            // Initial readiness wait before the first attempt.
-            // Timeout is `retryInitialReadinessTimeout` (15s in production;
-            // overridden to a short value in tests).
-            do {
-                try await self.mailbox.waitForBgPageReady(timeout: self.retryInitialReadinessTimeout)
-                self.logger.info("launchSafariAndRetryDispatch: bg page ready — beginning dispatch retry loop")
-            } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
-                self.logger.warning(
-                    "launchSafariAndRetryDispatch: bg page did not become ready within \(self.retryInitialReadinessTimeout)s — retrying dispatchMessage anyway"
-                )
-            } catch {
-                self.logger.warning(
-                    "launchSafariAndRetryDispatch: waitForBgPageReady error: \(String(describing: error), privacy: .public) — retrying anyway"
-                )
-            }
-
-            // Up to 3 dispatch attempts in the retry path.
-            let maxAttempts = 3
-            let retryStart = Date()
-            var lastError: Error?
-
-            for attempt in 1...maxAttempts {
-                // Jittered sleep between attempts (skip before the first attempt).
-                if attempt > 1 {
-                    // 150ms ± 50ms jitter: uniform random in [100ms, 200ms].
-                    let jitterNs = UInt64.random(in: 100_000_000...200_000_000)
-                    try? await self.retrySleep(jitterNs)
-
-                    // Short re-synchronisation wait so we re-confirm the bg page
-                    // is still ready after the sleep. A timeout here is non-fatal
-                    // — we attempt the dispatch regardless.
-                    // Timeout is `retryBetweenAttemptReadinessTimeout` (0.5s in
-                    // production; overridden to a short value in tests).
-                    do {
-                        try await self.mailbox.waitForBgPageReady(timeout: self.retryBetweenAttemptReadinessTimeout)
-                    } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
-                        self.logger.info(
-                            "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check timed out — proceeding anyway"
-                        )
-                    } catch {
-                        self.logger.info(
-                            "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check error: \(String(describing: error), privacy: .public) — proceeding anyway"
-                        )
-                    }
-                }
-
-                let latencyMs = Int(Date().timeIntervalSince(retryStart) * 1000)
-                self.logger.info(
-                    "launchSafariAndRetryDispatch: dispatch attempt \(attempt)/\(maxAttempts) (latency=\(latencyMs)ms)"
-                )
-
-                // Attempt dispatchMessage via a nested async/await bridge so the
-                // result is captured before deciding to loop or resume. The
-                // continuation is only resumed once: after the loop exits.
-                // The test seam (`dispatchMessageOverride`) substitutes a
-                // synchronous closure for the real Apple API, allowing tests to
-                // control per-attempt success/failure without a running Safari.
-                let dispatchError: Error?
-                if let override = self.dispatchMessageOverride {
-                    dispatchError = override(userInfo)
-                } else {
-                    dispatchError = await withCheckedContinuation { (innerCont: CheckedContinuation<Error?, Never>) in
-                        SFSafariApplication.dispatchMessage(
-                            withName: "tool_request",
-                            toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                            userInfo: userInfo
-                        ) { err in
-                            innerCont.resume(returning: err)
-                        }
-                    }
-                }
-
-                let latencyAfterMs = Int(Date().timeIntervalSince(retryStart) * 1000)
-                if let dispatchError {
-                    self.logger.info(
-                        "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) failed (latency=\(latencyAfterMs)ms): \(String(describing: dispatchError), privacy: .public)"
-                    )
-                    lastError = dispatchError
-                    // Continue to next attempt (or exit loop if this was the last).
-                } else {
-                    self.logger.info(
-                        "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) succeeded (latency=\(latencyAfterMs)ms)"
-                    )
-                    continuation.resume()
-                    return
-                }
-            }
-
-            // All attempts exhausted.
-            let totalMs = Int(Date().timeIntervalSince(retryStart) * 1000)
-            self.logger.error(
-                "launchSafariAndRetryDispatch: all \(maxAttempts) dispatch attempts failed (total=\(totalMs)ms): \(String(describing: lastError), privacy: .public)"
+            logger.info(
+                "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) failed (latency=\(latencyAfterMs)ms): \(String(describing: dispatchError), privacy: .public)"
             )
-            continuation.resume(throwing: DispatchError.browserUnavailable(
-                "Safari extension is not reachable after launch: \(lastError?.localizedDescription ?? "unknown error")"
-            ))
+            lastError = dispatchError
         }
+
+        let totalMs = Int(Date().timeIntervalSince(retryStart) * 1000)
+        logger.error(
+            "launchSafariAndRetryDispatch: all \(maxAttempts) dispatch attempts failed (total=\(totalMs)ms): \(String(describing: lastError), privacy: .public)"
+        )
+        throw DispatchError.browserUnavailable(
+            "Safari extension is not reachable after launch: \(lastError?.localizedDescription ?? "unknown error")"
+        )
     }
 
     // MARK: - Native bridge fast-path

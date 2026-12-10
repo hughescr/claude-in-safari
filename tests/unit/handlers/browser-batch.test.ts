@@ -3,7 +3,7 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { InvalidParamsError, NotSupportedError, UnknownToolError } from '@/errors';
 import { type BatchHandlerLookup, buildBrowserBatchHandler, type NavWaitFn } from '@/extension/batch';
 import { buildGetPageTextHandler, refMap } from '@/extension/dom';
-import { FRAME_HEADROOM_BYTES, FRAME_MAX_BYTES, type ToolHandlerContext, jsonWireWeight } from '@/shared';
+import type { ToolHandlerContext } from '@/shared';
 
 const TEST_CTX = { mcpUuid: 'test-mcp' };
 
@@ -338,22 +338,21 @@ describe('browser_batch — navigate wait', () => {
     });
 });
 
-describe('browser_batch — sharing the response frame between full outputs', () => {
-    const FRAME_BUDGET = FRAME_MAX_BYTES - FRAME_HEADROOM_BYTES;
-
+describe('browser_batch — full outputs of several truncated reads', () => {
     /** A real `get_page_text` handler over a page of `chars` ASCII characters per tab. */
     function pageTextHandler(charsByTab: Record<string, number>): (params: unknown, ctx: ToolHandlerContext) => Promise<unknown> {
         const browser = createMockBrowserApi({
             executeScriptStub: (details: { target: { tabId: number } }) => {
                 const full = 'x'.repeat(charsByTab[details.target.tabId.toString()] ?? 0);
                 const truncated = full.length > 100_000;
+                // The page-world function caps `full` at 5,000,000 bytes (ASCII here).
                 return [{
                     result: {
                         text:  full.slice(0, 100_000),
                         url:   '',
                         title: '',
                         truncated,
-                        ...(truncated ? { full: { text: full, truncated: false } } : {}),
+                        ...(truncated ? { full: { text: full.slice(0, 5_000_000), truncated: full.length > 5_000_000 } } : {}),
                     },
                 }];
             },
@@ -366,7 +365,7 @@ describe('browser_batch — sharing the response frame between full outputs', ()
         return ((entry as { result?: Record<string, unknown> }).result?._fullOutput) as Side | undefined;
     }
 
-    it('gives every batched large read a file, each cut to its share, and stays inside the frame', async () => {
+    it('gives every truncated read its full file, however many reads the batch has', async () => {
         const lookup = makeLookup({ get_page_text: pageTextHandler({ '1': 6_000_000, '2': 6_000_000, '3': 6_000_000, '4': 6_000_000 }) });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [1, 2, 3, 4].map(tabId => ({ name: 'get_page_text', input: { tabId } })),
@@ -376,42 +375,37 @@ describe('browser_batch — sharing the response frame between full outputs', ()
         for(const entry of result.results) {
             const side = sideOf(entry);
             expect(side).toBeDefined();
+            // Every read keeps its _fullOutput: the 5,000,000-byte cut, flagged truncated.
+            expect(side?.content.length).toBe(5_000_000);
             expect(side?.truncated).toBe(true);
-            // Each gets roughly a quarter of the frame, not 5 MB for the first three.
-            expect(side?.content.length).toBeGreaterThan(3_000_000);
-            expect(side?.content.length).toBeLessThan(FRAME_BUDGET / 4);
         }
-        expect(jsonWireWeight(result)).toBeLessThanOrEqual(FRAME_BUDGET);
     });
 
-    it('rolls a step\'s unused share forward to later reads', async () => {
+    it('leaves a read that was not truncated without a file, and does not disturb the others', async () => {
         const lookup = makeLookup({ get_page_text: pageTextHandler({ '1': 10, '2': 6_000_000 }) });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [{ name: 'get_page_text', input: { tabId: 1 } }, { name: 'get_page_text', input: { tabId: 2 } }],
         }, TEST_CTX);
         expect(sideOf(result.results[0])).toBeUndefined();
-        // The second read gets the whole per-file cap.
         expect(sideOf(result.results[1])?.content.length).toBe(5_000_000);
     });
 
-    it('passes a frame share only to read steps', async () => {
-        const seen: Record<string, number | undefined> = {};
+    it('hands every step the batch context unchanged', async () => {
+        const seen: Record<string, ToolHandlerContext> = {};
         const record = (name: string) => (_p: unknown, ctx: ToolHandlerContext): Promise<unknown> => {
-            seen[name] = ctx.fullOutputFrameShare;
+            seen[name] = ctx;
             return Promise.resolve({ ok: name });
         };
         const lookup = makeLookup({ navigate: record('navigate'), read_page: record('read_page'), get_page_text: record('get_page_text') });
         await buildBrowserBatchHandler(lookup)({
             actions: [{ name: 'navigate', input: {} }, { name: 'read_page', input: {} }, { name: 'get_page_text', input: {} }],
         }, TEST_CTX);
-        expect(seen.navigate).toBeUndefined();
-        expect(seen.read_page).toBeLessThanOrEqual(FRAME_BUDGET / 2);
-        expect(seen.read_page).toBeGreaterThan(FRAME_BUDGET / 2 - 1000);
-        // The first read used almost nothing, so the last one gets nearly everything.
-        expect(seen.get_page_text).toBeGreaterThan(FRAME_BUDGET - 1000);
+        expect(seen.navigate).toBe(TEST_CTX);
+        expect(seen.read_page).toBe(TEST_CTX);
+        expect(seen.get_page_text).toBe(TEST_CTX);
     });
 
-    it('drops full outputs, last attached first, when a later step overflows the frame, keeping every result', async () => {
+    it('keeps every read\'s file when screenshots make the response larger than 16 MiB', async () => {
         const bigImage = `data:image/png;base64,${'A'.repeat(10_000_000)}`;
         const lookup = makeLookup({
             get_page_text: pageTextHandler({ '1': 6_000_000, '2': 6_000_000 }),
@@ -426,12 +420,8 @@ describe('browser_batch — sharing the response frame between full outputs', ()
         }, TEST_CTX);
 
         expect(result.results.map(r => r.ok)).toEqual([true, true, true]);
-        expect(sideOf(result.results[0])).toBeDefined();
-        expect(sideOf(result.results[1])).toBeUndefined();
-        // The dropped step keeps its inline result.
-        expect((result.results[1] as { result: { truncated: boolean, text: string } }).result.truncated).toBe(true);
-        expect((result.results[1] as { result: { text: string } }).result.text).toHaveLength(100_000);
+        expect(sideOf(result.results[0])?.content.length).toBe(5_000_000);
+        expect(sideOf(result.results[1])?.content.length).toBe(5_000_000);
         expect((result.results[2] as { result: { dataUrl: string } }).result.dataUrl).toBe(bigImage);
-        expect(jsonWireWeight(result)).toBeLessThanOrEqual(FRAME_BUDGET);
     });
 });

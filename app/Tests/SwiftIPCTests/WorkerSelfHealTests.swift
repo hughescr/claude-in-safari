@@ -1235,8 +1235,16 @@ final class WorkerSelfHealTests: XCTestCase {
         XCTAssertNotNil(try? JSONSerialization.jsonObject(with: Data(body.utf8)))
     }
 
+    func testWorkerUnavailableMessageOutdatedWorkerText() {
+        let msg = MCPShim.workerUnavailableMessage(for: .workerOutdated)
+        XCTAssertTrue(msg.contains("older version"))
+        XCTAssertTrue(msg.contains("Activity Monitor"))
+        XCTAssertTrue(msg.contains("Login Items"))
+        XCTAssertFalse(msg.contains("\""), "unescaped quote would break the spliced JSON-RPC body")
+    }
+
     func testWorkerUnavailableMessagesAllSpliceIntoValidJSON() {
-        for r in [MCPShim.RelayConnectResult.transientRecovering, .needsApproval, .workerNotAccepting] {
+        for r in [MCPShim.RelayConnectResult.transientRecovering, .needsApproval, .workerNotAccepting, .workerOutdated] {
             let msg = MCPShim.workerUnavailableMessage(for: r)
             let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"\(msg)\"}}"
             XCTAssertNotNil(try? JSONSerialization.jsonObject(with: Data(body.utf8)), "\(r) message is JSON-safe")
@@ -1248,9 +1256,10 @@ final class WorkerSelfHealTests: XCTestCase {
             MCPShim.workerUnavailableMessage(for: .transientRecovering),
             MCPShim.workerUnavailableMessage(for: .needsApproval),
             MCPShim.workerUnavailableMessage(for: .workerNotAccepting),
+            MCPShim.workerUnavailableMessage(for: .workerOutdated),
         ]
-        XCTAssertEqual(Set(texts).count, 3,
-                       "the three failure modes get distinct, mode-appropriate texts")
+        XCTAssertEqual(Set(texts).count, 4,
+                       "the four failure modes get distinct, mode-appropriate texts")
     }
 
     // MARK: - MCPShim budget / window constants (M2/M3)

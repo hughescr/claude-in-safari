@@ -321,8 +321,8 @@ Selected at launch in `App.swift` `main()`:
 
 **IPC.** Reuse `IPCMailbox` / `MailboxClient` verbatim
 (verifier-confirmed: `SOCK_STREAM` `AF_UNIX` in the App-Group container,
-length-prefixed `MailboxFraming`, 16 MiB max frame, already carries
-200–500 KiB screenshots, ~microsecond latency; MCP JSON-RPC is strictly
+length-prefixed `MailboxFraming` carrying the fragment layer, so no message
+size limit, ~microsecond latency per frame; MCP JSON-RPC is strictly
 easier than what it already does). Add a `<mcpUuid>.mcp.sock` naming
 convention for the shim↔worker JSON-RPC channel, distinct from the
 `<mcpUuid>.sock` the appex writes `tool_responses` to — **or** frame
@@ -472,8 +472,9 @@ attributed; no work needed there).
    lock. Owners create the sidecar before the socket and only remove it with
    the socket already gone, so this state is not produced in practice. A
    starting owner that races the few syscalls the sweep holds the lock for sees
-   a contended lock and its `{mcpUuid}` request is closed without `{ready}`;
-   the shim retries. The sweep also never touches `worker.accept.sock`
+   a contended lock and its `{mcpUuid}` request is refused
+   (`{"ready": false, "reason": "mailbox_unavailable"}` or
+   `channel_unavailable`); the shim retries. The sweep also never touches `worker.accept.sock`
    (`workerStartupSweepFilter`). The synchronous MCP-server-mode reaper keeps
    the probe-then-lock strategy, which is safe only because it runs before that
    process creates its own sockets. It logs one summary line (listed, scanned,
@@ -487,9 +488,11 @@ attributed; no work needed there).
    the map when the decision is made (no exit) or is refused afterwards, however
    long `onIdleExit` blocks cancelling the sweep (`SweepControl`, after the
    in-flight entry; the next launch continues the sweep). A refused session gets
-   its accept connection closed with no `{ready}` (before binding anything if
-   the latch is already set, or after tearing the freshly built quartet down if
-   the latch was set during construction).
+   `{"ready": false, "reason": "shutting_down"}` on its accept connection
+   (before binding anything if the latch is already set, or after tearing the
+   freshly built quartet down if the latch was set during construction). The
+   worker never closes a handshake without a reply: the shim reads silent
+   closes as a pre-fragment worker (`docs/PROTOCOL.md` "Versions").
 
    **Shutdown stops advertising readiness.** The same commit that latches
    `shuttingDown` also calls `stopAcceptLoop()` (before `onIdleExit` can block),
@@ -502,9 +505,17 @@ attributed; no work needed there).
    "unexpected end" exit, and admission atomicity is unchanged (the latch is
    still the gate).
 
-   **Shim retry.** `MCPShim` treats a pre-`{ready}` refusal (EOF, a non-ready
-   reply, a reset, or the sweep briefly holding a reused uuid's sidecar flock
-   so the bind reports `addressInUse`) as transient: it re-sends the XPC wakeup
+   **Shim retry.** `MCPShim` treats a pre-`{ready}` refusal (a non-ready
+   reply, a reset, a single EOF from a worker that exited mid-handshake, or
+   the sweep briefly holding a reused uuid's sidecar flock so the bind
+   reports `addressInUse`) as transient. A raw unfragmented reply means the
+   worker is an older build: the shim stops at once with the "older version"
+   error. Silent closes are transient too until 8 s
+   (`MCPShim.silentCloseOutdatedAfter`, the worker's 5 s idle grace + 3 s)
+   have passed since the first silent close of an unbroken run (any other
+   outcome restarts the run); a silent close after that is an older worker
+   that is not idle-exiting, and gets the same error (`MCPShim.SilentCloseRun`,
+   §7 "Timing"). Otherwise it re-sends the XPC wakeup
    (launchd relaunches the exited worker) and repeats the handshake. The retry
    is bounded by the shared 50 s call deadline, not by an attempt count:
    `MCPShim.driveHandshake` pauses 100 ms after the first refusal, doubling to a
@@ -816,14 +827,26 @@ after taking the heal lock and again after its probe, before it will
 `unregister()`. Worst cases: invalidated fast wedge ≈ 40 s; `.timedOut` fallback
 wedge ≈ 50 s (post-heal window shrinks to what is left); not-accepting ≈ 18 s;
 transient pre-ready refusals (worker shutting down, sweep holding a flock) up
-to the whole 50 s, ending with the transient "retry" error.
+to the whole 50 s, ending with the transient "retry" error. An older
+(pre-fragment) worker: a raw unfragmented reply ends the call at once with
+the "older version" error; silent closes (how an older worker refuses this
+build's request) are retried on the same back-off until 8 s
+(`silentCloseOutdatedAfter` = the worker's 5 s idle grace + 3 s) have passed
+since the first silent close of an unbroken run, so an older worker that
+idle-exits within its grace is replaced by launchd's relaunch of this build
+and the call succeeds; one that stays gets the "older version" error at the
+first silent close at or past 8 s, about 8.5 s after the first on the
+100 ms → 1 s back-off (plus each attempt's wake and connect round trips).
+Any other attempt outcome (a reply, a refusal in words, an accept miss, a
+receive timeout, a wedge-heal handshake) ends the run.
 The only overshoot is bounded 0.5 s floors on the final step. All sit under
 Claude Code's 60 s MCP tool-call timeout (`MCP_TOOL_TIMEOUT`), so a wedge either
 recovers within budget OR emits a within-budget error the client's next request
-retries (the **two-request recovery contract**). The three client-facing error
-texts are distinct: "was unloaded … re-submitting" (transient heal), "Approve …
-in Login Items" (post-heal approval needed), and "running but not accepting
-connections" (live worker, no heal). The long-lived relay reader's `receive()`
+retries (the **two-request recovery contract**). The wedge-related
+client-facing error texts are distinct: "was unloaded … re-submitting"
+(transient heal), "Approve … in Login Items" (post-heal approval needed), and
+"running but not accepting connections" (live worker, no heal); the "older
+version" text above is separate. The long-lived relay reader's `receive()`
 is intentionally unbounded.
 
 **Concurrency & safety.**

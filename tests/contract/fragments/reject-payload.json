@@ -1,0 +1,148 @@
+{
+    "description": "Invalid base64, malformed fragments, and decoded sizes that do not sum to bytes.",
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "YW*="
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "YWI"
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "YW I="
+            },
+            "expect": "rejected:invalid_base64"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "x",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "not-a-uuid",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "envelope",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": -1,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 0,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "rejected:malformed"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 3,
+                "data": "YWI="
+            },
+            "expect": "rejected:size_mismatch"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-2",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 3,
+                "data": "YWJj"
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-2",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 3,
+                "data": "ZA=="
+            },
+            "expect": "rejected:size_mismatch"
+        }
+    ]
+}

@@ -33,7 +33,7 @@
     "test:scripts": "shellcheck app/scripts/build-and-install.sh app/scripts/clean-registrations.sh app/scripts/tests/*.sh && bash app/scripts/tests/install-process-tests.sh && bash app/scripts/tests/install-gate-tests.sh",
     "test:watch": "bun test --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.src.json",
-    "validate:swift-fixtures": "swift app/scripts/validate-fixtures.swift tests/contract/fixtures/*.json"
+    "validate:swift-fixtures": "swift app/scripts/validate-fixtures.swift tests/contract/fixtures/*.json && mkdir -p node_modules/.cache/csc-build && swiftc -module-cache-path node_modules/.cache/csc-build/module-cache -o node_modules/.cache/csc-build/validate-fragment-fixtures app/Shared/Fragment.swift app/scripts/validate-fragment-fixtures/main.swift && node_modules/.cache/csc-build/validate-fragment-fixtures tests/contract/fragments/*.json"
   },
   "dependencies": {
     "gif.js": "^0.2.0",

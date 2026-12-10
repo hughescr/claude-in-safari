@@ -1,0 +1,70 @@
+{
+    "description": "Incomplete messages share one byte budget (their declared sizes). A new multi-fragment message that would exceed it is refused; a single-fragment message still completes; once a held message completes its bytes are free again.",
+    "options": {
+        "maxPendingBytes": 4
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "a",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 3,
+                "data": "YWI="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "b",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "YQ=="
+            },
+            "expect": "rejected:over_budget"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "c",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 2,
+                "data": "YWI="
+            },
+            "expect": "complete",
+            "messageBase64": "YWI="
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "a",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 3,
+                "data": "Yw=="
+            },
+            "expect": "complete",
+            "messageBase64": "YWJj"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "b",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "YQ=="
+            },
+            "expect": "pending"
+        }
+    ]
+}

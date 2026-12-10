@@ -40,10 +40,19 @@ export type { RefEntry, RefMap } from './ref-map';
 export { REF_ID_PATTERN, validateRefId } from './ref-map';
 export type { ToolHandlerContext } from './handler-context';
 export {
-    FRAME_HEADROOM_BYTES,
-    FRAME_MAX_BYTES,
-    FULL_OUTPUT_FIELD,
-    jsonWireWeight,
-    trimStringToWireBudget,
-    wireWeight
-} from './wire-budget';
+    FRAGMENT_MAX_DATA_BYTES,
+    FRAGMENT_MAX_ID_LENGTH,
+    FRAGMENT_MAX_INCOMPLETE_SETS,
+    FRAGMENT_MESSAGE_CEILING_BYTES,
+    FRAGMENT_REASSEMBLY_TIMEOUT_MS,
+    FRAGMENT_SLICE_BYTES,
+    FragmentReassembler,
+    FragmentSizeError,
+    UNDIRECTED_MCP_UUID,
+    decodeEnvelopeBytes,
+    encodeEnvelopeBytes,
+    envelopeRouteUuid,
+    splitMessage,
+    zodFragment
+} from './fragment';
+export type { Fragment, FragmentOutcome } from './fragment';

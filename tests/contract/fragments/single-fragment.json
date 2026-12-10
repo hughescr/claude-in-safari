@@ -1,0 +1,36 @@
+{
+    "description": "A small envelope travels as exactly one fragment (total 1) at the default slice size.",
+    "split": {
+        "message": {
+            "text": "{\"v\":2,\"id\":\"req-1\",\"kind\":\"tool_response\",\"mcpUuid\":\"A1B2C3D4E5F6\",\"ok\":true,\"result\":{\"text\":\"hi\"}}"
+        },
+        "id": "6F1A0C2E-1111-4A6B-9C3D-000000000001",
+        "mcpUuid": "A1B2C3D4E5F6",
+        "fragments": [
+            {
+                "kind": "fragment",
+                "id": "6F1A0C2E-1111-4A6B-9C3D-000000000001",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 101,
+                "data": "eyJ2IjoyLCJpZCI6InJlcS0xIiwia2luZCI6InRvb2xfcmVzcG9uc2UiLCJtY3BVdWlkIjoiQTFCMkMzRDRFNUY2Iiwib2siOnRydWUsInJlc3VsdCI6eyJ0ZXh0IjoiaGkifX0="
+            }
+        ]
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "6F1A0C2E-1111-4A6B-9C3D-000000000001",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 101,
+                "data": "eyJ2IjoyLCJpZCI6InJlcS0xIiwia2luZCI6InRvb2xfcmVzcG9uc2UiLCJtY3BVdWlkIjoiQTFCMkMzRDRFNUY2Iiwib2siOnRydWUsInJlc3VsdCI6eyJ0ZXh0IjoiaGkifX0="
+            },
+            "expect": "complete",
+            "messageBase64": "eyJ2IjoyLCJpZCI6InJlcS0xIiwia2luZCI6InRvb2xfcmVzcG9uc2UiLCJtY3BVdWlkIjoiQTFCMkMzRDRFNUY2Iiwib2siOnRydWUsInJlc3VsdCI6eyJ0ZXh0IjoiaGkifX0="
+        }
+    ]
+}

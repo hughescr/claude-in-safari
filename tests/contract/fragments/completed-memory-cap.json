@@ -1,0 +1,71 @@
+{
+    "description": "At most maxCompleted completed keys are remembered; the oldest is forgotten first.",
+    "options": {
+        "maxCompleted": 1
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "first",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "complete",
+            "messageBase64": "YQ=="
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "first",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "second",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yg=="
+            },
+            "expect": "complete",
+            "messageBase64": "Yg=="
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "second",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yg=="
+            },
+            "expect": "duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "first",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "YQ=="
+            },
+            "expect": "complete",
+            "messageBase64": "YQ=="
+        }
+    ]
+}

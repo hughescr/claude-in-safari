@@ -22,7 +22,7 @@
  *     (`#bresult` mirror), never by the batch return value.
  */
 
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { expect } from 'bun:test';
 import {
     expectOk,
@@ -211,8 +211,7 @@ gatedDescribe('browser_batch + real-network', () => {
 
     /**
      * Two multi-MB page reads plus a `save_to_disk` screenshot in ONE batch on
-     * /bigpage (~4.5 MB of text). The whole response is one appex → worker
-     * frame, so the reads share it. Asserts the published batch contract:
+     * /bigpage (~4.5 MB of text). Asserts the published batch contract:
      * every read gets its saved file, the screenshot is saved with a `path`,
      * and its image comes back as an image block right after its step's text
      * block — no base64 left in any text block. Content shape: see
@@ -255,17 +254,13 @@ gatedDescribe('browser_batch + real-network', () => {
                 [2, 'computer', true],
             ]);
 
-            let totalSaved = 0;
             for(const read of steps.slice(0, 2)) {
                 const path = String(read.result.fullOutputPath);
                 const bytes = Number(read.result.fullOutputBytes);
                 expect(read.result).not.toHaveProperty('_fullOutput');
                 expect(bytes).toBeGreaterThan(1_000_000);
                 expect(statSync(path).size).toBe(bytes);
-                totalSaved += bytes;
             }
-            // Both files plus everything else came through one 16 MiB frame.
-            expect(totalSaved).toBeLessThan(16 * 1024 * 1024);
 
             const shot = steps[2]?.result ?? {};
             expect(shot).not.toHaveProperty('dataUrl');
@@ -274,6 +269,135 @@ gatedDescribe('browser_batch + real-network', () => {
             expect(statSync(String(shot.path)).size).toBeGreaterThan(1000);
             expect(blocks[3]?.mimeType).toBe('image/png');
             expect((blocks[3]?.data ?? '').length).toBeGreaterThan(1000);
+        });
+    });
+
+    /**
+     * ONE batch whose response is far larger than 16 MiB: four `get_page_text`
+     * files (3 × ~4.5 MB from /bigpage + one cut at the cap from /hugepage),
+     * two `read_page` files, and three saved screenshots. However large the
+     * response, every truncated read keeps its own full file and every
+     * screenshot is saved. The published caps (docs/PROTOCOL.md
+     * "Result data: full output of truncated reads"):
+     *   - `get_page_text` file: at most 5,000,000 bytes of UTF-8
+     *     (`fullOutputTruncated: true` only when the page text is longer);
+     *   - `read_page` file: at most 5,000,000 characters of JSON, no refs
+     *     (`fullOutputTruncated: true` only when the tree is longer).
+     * /bigpage's text (~4.5 MB) fits its cap while its 50,000-node tree does
+     * not; /hugepage's text (≥ 5.28 MB) does not fit.
+     */
+    gatedIt('a batch whose response exceeds 16 MiB keeps every read\'s full file and every screenshot', async () => {
+        const bigUrl = `${getBaseUrl()}/bigpage`;
+        const hugeUrl = `${getBaseUrl()}/hugepage`;
+        await withTab(async (tabId) => {
+            const client = getClient();
+            expectOk(await client.callTool('navigate', { url: bigUrl, tabId }));
+            await pollUntil(
+                () => readBackString(tabId, "document.querySelectorAll('p').length >= 50000 ? 'ready' : ''"),
+                POLL
+            );
+
+            const text = { name: 'get_page_text', input: { tabId } };
+            const tree = { name: 'read_page', input: { tabId } };
+            const shot = { name: 'computer', input: { action: 'screenshot', tabId, save_to_disk: true } };
+            const res = await client.callTool('browser_batch', {
+                actions: [
+                    text,
+                    tree,
+                    shot,
+                    text,
+                    text,
+                    shot,
+                    { name: 'navigate', input: { url: hugeUrl, tabId } },
+                    text,
+                    tree,
+                    shot,
+                ],
+            });
+            expectOk(res);
+
+            const blocks = res.raw as { type: string, text?: string, data?: string, mimeType?: string }[];
+            // One text block per step; each screenshot's image block follows its step's text block.
+            expect(blocks.map(b => b.type)).toEqual([
+                'text', 'text', 'text', 'image', // steps 0-2 + screenshot
+                'text', 'text', 'text', 'image', // steps 3-5 + screenshot
+                'text', 'text', 'text', 'text', 'image', // steps 6-9 + screenshot
+            ]);
+            for(const block of blocks.filter(b => b.type === 'text')) {
+                expect(block.text).not.toContain('data:image');
+                expect(block.text ?? '').not.toMatch(/[\d+/=a-z]{200,}/i);
+            }
+            const steps = blocks.filter(b => b.type === 'text').map(b => JSON.parse(b.text ?? 'null') as {
+                step:   number
+                ok:     boolean
+                name:   string
+                result: Record<string, unknown>
+            });
+            expect(steps.map(s => [s.step, s.name, s.ok])).toEqual([
+                [0, 'get_page_text', true],
+                [1, 'read_page', true],
+                [2, 'computer', true],
+                [3, 'get_page_text', true],
+                [4, 'get_page_text', true],
+                [5, 'computer', true],
+                [6, 'navigate', true],
+                [7, 'get_page_text', true],
+                [8, 'read_page', true],
+                [9, 'computer', true],
+            ]);
+
+            let textFileBytes = 0;
+            for(const index of [0, 3, 4, 7]) {
+                const result = steps[index]?.result ?? {};
+                const path = String(result.fullOutputPath);
+                const bytes = Number(result.fullOutputBytes);
+                expect(result).not.toHaveProperty('_fullOutput');
+                expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-get_page_text-\d+(-\d+)?\.txt$/);
+                expect(statSync(path).size).toBe(bytes);
+                expect(bytes).toBeLessThanOrEqual(5_000_000);
+                textFileBytes += bytes;
+                if(index === 7) {
+                    // /hugepage: the text is longer than the cap, so the file is cut at exactly it.
+                    expect(bytes).toBe(5_000_000);
+                    expect(result.fullOutputTruncated).toBe(true);
+                } else {
+                    // /bigpage: the whole text fits.
+                    expect(bytes).toBeGreaterThan(4_000_000);
+                    expect(result.fullOutputTruncated).toBe(false);
+                }
+            }
+            // The four text files alone are bigger than 16 MiB.
+            expect(textFileBytes).toBeGreaterThan(16 * 1024 * 1024);
+
+            for(const index of [1, 8]) {
+                const result = steps[index]?.result ?? {};
+                const path = String(result.fullOutputPath);
+                const bytes = Number(result.fullOutputBytes);
+                expect(result).not.toHaveProperty('_fullOutput');
+                expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
+                expect(statSync(path).size).toBe(bytes);
+                expect(bytes).toBeGreaterThan(1_000_000);
+                // ASCII fixture: characters equal bytes. Both trees are over the cap.
+                expect(bytes).toBeLessThanOrEqual(5_000_000);
+                expect(result.fullOutputTruncated).toBe(true);
+                const saved = readFileSync(path, 'utf8');
+                expect((JSON.parse(saved) as { tagName: string }).tagName).toBe('BODY');
+                expect(saved).not.toContain('"refId"');
+            }
+
+            const images = blocks.filter(b => b.type === 'image');
+            expect(images).toHaveLength(3);
+            for(const image of images) {
+                expect(image.mimeType).toBe('image/png');
+                expect((image.data ?? '').length).toBeGreaterThan(1000);
+            }
+            for(const index of [2, 5, 9]) {
+                const result = steps[index]?.result ?? {};
+                expect(result).not.toHaveProperty('dataUrl');
+                expect(result).not.toHaveProperty('saveError');
+                expect(String(result.path)).toMatch(/\/Caches\/screenshots\/[^/]+\.png$/);
+                expect(statSync(String(result.path)).size).toBeGreaterThan(1000);
+            }
         });
     });
 

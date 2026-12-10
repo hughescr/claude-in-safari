@@ -12,6 +12,9 @@
  * `runtime.connectNative` requires no test refactor.
  */
 
+import { ackFor, dispatchMessagesFor, envelopesFrom, isFragment } from './fragments';
+import type { Envelope } from '@/shared';
+
 export interface MockListenerSet<T> {
     addListener(callback: T): void
     removeListener(callback: T): void
@@ -52,8 +55,23 @@ export interface MockPort {
     _emitMessage(env: unknown): void
     /** Test-only: simulate native (or Safari) dropping the connection. */
     _emitDisconnect(): void
+    /**
+     * Test-only: deliver an envelope the way the app does (hop 1): as
+     * fragments, each wrapped `{ name, userInfo }`.
+     */
+    _deliverEnvelope(env: Envelope, sliceBytes?: number): void
+    /** Test-only: the envelopes reassembled from the fragments posted so far. */
+    sentEnvelopes(): Envelope[]
     /** True after `disconnect()` or a simulated drop. */
     readonly disconnected:    boolean
+}
+
+export interface MockBrowserOptions {
+    /**
+     * Ack each posted fragment synchronously the way the appex does (default
+     * `true`). `false` leaves acking to the test (`_emitMessage(ackFor(…))`).
+     */
+    autoAck?: boolean
 }
 
 export interface MockBrowser {
@@ -471,7 +489,8 @@ export function createMockStorageLocal(initial?: Record<string, unknown>): MockS
 /**
  * Build a fresh {@link MockBrowser}. Call once per test so state never bleeds.
  */
-export function createMockBrowser(): MockBrowser {
+export function createMockBrowser(options: MockBrowserOptions = {}): MockBrowser {
+    const autoAck = options.autoAck ?? true;
     const ports: MockPort[] = [];
 
     const connectNative = (applicationName: string): MockPort => {
@@ -490,6 +509,9 @@ export function createMockBrowser(): MockBrowser {
                     return;
                 }
                 sentMessages.push(message);
+                if(autoAck && isFragment(message)) {
+                    onMessage._emit(ackFor(message));
+                }
             },
             disconnect() {
                 if(disconnected) {
@@ -510,6 +532,14 @@ export function createMockBrowser(): MockBrowser {
                 }
                 disconnected = true;
                 onDisconnect._emit(port);
+            },
+            _deliverEnvelope(env, sliceBytes) {
+                for(const message of dispatchMessagesFor(env, sliceBytes)) {
+                    port._emitMessage(message);
+                }
+            },
+            sentEnvelopes() {
+                return envelopesFrom(sentMessages);
             },
             get disconnected() {
                 return disconnected;

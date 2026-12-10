@@ -13,6 +13,7 @@
  */
 
 import { afterEach, describe, expect, it } from 'bun:test';
+import { envelopesFrom } from '../../helpers/fragments';
 import { defaultConnectNative, setupBridge } from '@/extension/background/connect';
 import type { PortLike } from '@/extension/bridge';
 
@@ -109,12 +110,9 @@ describe('setupBridge', () => {
         bridge.connect();
 
         // First message after connect() is always the Hello envelope.
-        const hello = postedMessages.find(
-            (m): m is { kind: string, extensionVersion: string } =>
-                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello'
-        );
+        const hello = envelopesFrom(postedMessages).find(m => m.kind === 'hello');
         expect(hello).toBeDefined();
-        expect(hello?.extensionVersion).toBe(manifestVersion);
+        expect(hello?.kind === 'hello' ? hello.extensionVersion : undefined).toBe(manifestVersion);
 
         bridge.stop();
     });
@@ -133,11 +131,8 @@ describe('setupBridge', () => {
         });
         bridge.connect();
 
-        const hello = postedMessages.find(
-            (m): m is { kind: string, extensionVersion: string } =>
-                typeof m === 'object' && m !== null && (m as { kind?: string }).kind === 'hello'
-        );
-        expect(hello?.extensionVersion).toBe('0.0.0');
+        const hello = envelopesFrom(postedMessages).find(m => m.kind === 'hello');
+        expect(hello?.kind === 'hello' ? hello.extensionVersion : undefined).toBe('0.0.0');
 
         bridge.stop();
     });

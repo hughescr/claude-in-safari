@@ -296,7 +296,7 @@ final class MultiMCPTests: XCTestCase {
 
     // MARK: - Hello mcpUuid optional field
 
-    /// `Hello` with `mcpUuid` round-trips through `MailboxFraming`.
+    /// `Hello` with `mcpUuid` round-trips through the envelope codec.
     func testHelloWithMcpUuidRoundTrips() throws {
         let hello = Hello(
             v: mailboxProtocolVersion,
@@ -307,8 +307,7 @@ final class MultiMCPTests: XCTestCase {
             mcpUuid: "A1B2C3D4E5F6"
         )
         let envelope = Envelope.hello(hello)
-        let frame = try MailboxFraming.encode(envelope)
-        let (decoded, _) = try XCTUnwrap(MailboxFraming.decodeOne(from: frame))
+        let decoded = try MailboxFraming.decodeEnvelope(MailboxFraming.encodeEnvelope(envelope))
 
         guard case .hello(let rt) = decoded else {
             XCTFail("Expected .hello, got \(decoded)")

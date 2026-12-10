@@ -322,11 +322,21 @@ const MODKEYS_HTML = htmlDoc(
 </script>`
 );
 
+/** `count` paragraphs of 88 ASCII characters each (`innerText` adds a blank line between them). */
+function bigParagraphs(count: number): string {
+    return Array.from(
+        { length: count },
+        (_, i) => `<p>Paragraph ${i.toString().padStart(5, '0')}: the quick brown fox jumps over the lazy dog, again and again and again.</p>`
+    ).join('\n');
+}
+
 /**
- * /bigpage — about 5 MB of visible text: 50,000 paragraphs of ~100 ASCII
+ * /bigpage — about 4.5 MB of visible text: 50,000 paragraphs of 88 ASCII
  * characters each. Big enough that a `read_page` / `get_page_text` full output
  * is several MB, so the multi-MB response really crosses Safari native
- * messaging and the extension → app frame. The stable on-page marker is the
+ * messaging and the extension → app transport. The text fits the 5,000,000-byte
+ * `get_page_text` file cap; the `read_page` tree (50,000 nodes, well over
+ * 5,000,000 characters of JSON) does not. The stable on-page marker is the
  * literal text "BIGPAGE_MARKER" in the heading (first in document order).
  */
 const BIGPAGE_MARKER = 'BIGPAGE_MARKER';
@@ -335,10 +345,21 @@ const BIGPAGE_HTML = htmlDoc(
     'E2E Big Page',
     '',
     `<h1>${BIGPAGE_MARKER}</h1>
-${Array.from(
-    { length: BIGPAGE_PARAGRAPHS },
-    (_, i) => `<p>Paragraph ${i.toString().padStart(5, '0')}: the quick brown fox jumps over the lazy dog, again and again and again.</p>`
-).join('\n')}`
+${bigParagraphs(BIGPAGE_PARAGRAPHS)}`
+);
+
+/**
+ * /hugepage — more than 5,000,000 bytes of visible ASCII text: 60,000
+ * paragraphs of 88 characters each (≥ 5.28 MB), so a `get_page_text` file is
+ * cut at exactly the 5,000,000-byte cap. Marker: "HUGEPAGE_MARKER".
+ */
+const HUGEPAGE_MARKER = 'HUGEPAGE_MARKER';
+const HUGEPAGE_PARAGRAPHS = 60_000;
+const HUGEPAGE_HTML = htmlDoc(
+    'E2E Huge Page',
+    '',
+    `<h1>${HUGEPAGE_MARKER}</h1>
+${bigParagraphs(HUGEPAGE_PARAGRAPHS)}`
 );
 
 /** JSON body for `/echo`, echoing the `tag` query param. */
@@ -366,6 +387,7 @@ const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
     ['/manyrefs', MANYREFS_HTML],
     ['/modkeys', MODKEYS_HTML],
     ['/bigpage', BIGPAGE_HTML],
+    ['/hugepage', HUGEPAGE_HTML],
 ]);
 
 function routeResponse(url: URL, origin: string): Response | undefined {

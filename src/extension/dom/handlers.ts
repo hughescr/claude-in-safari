@@ -19,12 +19,11 @@
  */
 
 import { InvalidParamsError, InvariantViolationError, RefStaleError, RefUnknownError, TabNotFoundError } from '../../errors';
-import { type RefMap, type ToolHandlerContext, trimStringToWireBudget, validateRefId } from '../../shared';
+import { type RefMap, type ToolHandlerContext, validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 import {
     FULL_OUTPUT_MAX,
     type FullOutput,
-    fullOutputBudget,
     serializeTreeWithinBudget
 } from './full-output';
 import {
@@ -520,7 +519,7 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
             title:     result.title,
         };
         if(out.truncated) {
-            const full = await fullTreeWithinLimits(deps, parsed.tabId, args, out, ctx);
+            const full = await fullTreeWithinLimits(deps, parsed.tabId, args);
             if(full !== undefined) {
                 out._fullOutput = full;
             }
@@ -530,24 +529,17 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
 }
 
 /**
- * Pass 2 for a truncated `read_page`, bounded in size (the frame share left
- * after `inlineResult`) and time (the page-world deadline plus the handler
+ * Pass 2 for a truncated `read_page`, bounded in size (`FULL_OUTPUT_MAX`
+ * characters of JSON) and time (the page-world deadline plus the handler
  * backstop). `undefined` = attach nothing.
  */
 function fullTreeWithinLimits(
     deps: DomHandlerDeps,
     tabId: number,
-    firstPassArgs: InjectedReadPageArgs,
-    inlineResult: ReadPageResult,
-    ctx: ToolHandlerContext
+    firstPassArgs: InjectedReadPageArgs
 ): Promise<FullOutput | undefined> {
     const limits = deps.fullOutputLimits ?? DEFAULT_FULL_OUTPUT_PASS_LIMITS;
-    const budget = fullOutputBudget(inlineResult, ctx.fullOutputFrameShare);
-    if(budget <= 0) {
-        // No room beyond what the inline result already uses: skip pass 2.
-        return Promise.resolve(undefined);
-    }
-    return withBackstop(readFullTree(deps, tabId, firstPassArgs, budget, limits), limits);
+    return withBackstop(readFullTree(deps, tabId, firstPassArgs, limits), limits);
 }
 
 /**
@@ -577,20 +569,19 @@ function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLim
  * Full-output second pass for a truncated `read_page`.
  *
  * Walks the same scope (same root, depth, filter) again in plain mode within
- * `budget` worst-case wire bytes and the page-world time limit. Plain mode
+ * `FULL_OUTPUT_MAX` characters and the page-world time limit. Plain mode
  * registers no elements and bumps no generation, and this pass never touches
  * the background ref-map, so the first pass's inline refs stay valid. The tree
  * is serialised without refs and never goes through `rewriteTree`.
  *
  * Best-effort: any failure returns `undefined` and the caller returns the
- * first pass's result unchanged. So does an empty plain tree or a budget too
- * small for even the root node. The page may change between the passes.
+ * first pass's result unchanged. So does an empty plain tree. The page may
+ * change between the passes.
  */
 async function readFullTree(
     deps: DomHandlerDeps,
     tabId: number,
     firstPassArgs: InjectedReadPageArgs,
-    budget: number,
     limits: FullOutputPassLimits
 ): Promise<FullOutput | undefined> {
     const args: InjectedReadPageArgs = {
@@ -605,10 +596,10 @@ async function readFullTree(
         if(full.error !== undefined) {
             return undefined;
         }
-        const serialised = serializeTreeWithinBudget(full.root, budget);
+        const serialised = serializeTreeWithinBudget(full.root, FULL_OUTPUT_MAX);
         if(serialised.json === 'null') {
             // No tree (the time limit hit before the root) or not even the
-            // root node fits the budget: nothing worth a file.
+            // root node fits the cap: nothing worth a file.
             return undefined;
         }
         return { content: serialised.json, ext: 'json', truncated: full.truncated || serialised.truncated };
@@ -641,8 +632,8 @@ function parseGetPageTextParams(raw: unknown): GetPageTextParams {
     return { tabId };
 }
 
-export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: ToolHandlerContext) => Promise<GetPageTextResult> {
-    return async (rawParams: unknown, ctx: ToolHandlerContext): Promise<GetPageTextResult> => {
+export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: unknown) => Promise<GetPageTextResult> {
+    return async (rawParams: unknown, _ctx: unknown): Promise<GetPageTextResult> => {
         const { tabId } = parseGetPageTextParams(rawParams);
         const args: InjectedGetPageTextArgs = { maxChars: GET_PAGE_TEXT_MAX, fullMaxBytes: FULL_OUTPUT_MAX };
         let frames: ExecuteScriptFrameResult<InjectedGetPageTextResult>[];
@@ -656,15 +647,11 @@ export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown,
         }
         const { full, ...result } = unwrapFrame(frames, 'get_page_text', tabId);
         const out: GetPageTextResult = result;
-        if(result.truncated && full !== undefined) {
-            // The page-world cap is in UTF-8 bytes; the side channel's budget
-            // is in worst-case wire bytes, so trim again to that budget.
-            const budget = fullOutputBudget(result, ctx.fullOutputFrameShare);
-            const trimmed = trimStringToWireBudget(full.text, Math.max(0, budget));
-            // Attach only when the file would hold more than the inline text.
-            if(trimmed.text.length > result.text.length) {
-                out._fullOutput = { content: trimmed.text, ext: 'txt', truncated: full.truncated || trimmed.truncated };
-            }
+        // The page-world function already cut `full.text` at FULL_OUTPUT_MAX
+        // UTF-8 bytes on a code-point boundary. Attach only when the file
+        // would hold more than the inline text.
+        if(result.truncated && full !== undefined && full.text.length > result.text.length) {
+            out._fullOutput = { content: full.text, ext: 'txt', truncated: full.truncated };
         }
         return out;
     };

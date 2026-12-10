@@ -20,10 +20,11 @@
  * `connectNative` port. Empirical testing confirms that
  * `SFSafariApplication.dispatchMessage` delivers payloads via `port.onMessage`
  * on a `chrome.runtime.connectNative` port, wrapped as
- * `{ name, userInfo }`. `NativePort.handleRawMessage` unwraps this shape
- * before handing off to `parseEnvelope`. Responses are sent back via
+ * `{ name, userInfo }`. Every message travels as fragments (see
+ * `src/shared/fragment.ts`): `NativePort` unwraps each `userInfo` fragment,
+ * reassembles, and decodes the envelope. Responses go back as fragments via
  * `port.postMessage`, which `SafariWebExtensionHandler.beginRequest` in the
- * .appex forwards to the mailbox.
+ * .appex forwards to the mailbox one fragment at a time.
  *
  * NOTE (open question): empirical testing was done with the bg page loaded.
  * Whether `dispatchMessage` wakes an UNLOADED bg page (the nonpersistent
@@ -271,8 +272,8 @@ if(onMessage !== undefined) {
 
 // ─────────────────────────── connectNative bridge path ───────────────────────
 // The bridge maintains a connectNative port. Tool requests from the host app
-// arrive here (via `SFSafariApplication.dispatchMessage` which wraps the
-// envelope as `{ name, userInfo }` — unwrapped by `NativePort.handleRawMessage`).
+// arrive here (via `SFSafariApplication.dispatchMessage`, one fragment per call,
+// each wrapped as `{ name, userInfo }` — reassembled by `NativePort`).
 // Responses are sent back via `bridge.postMessage`, which
 // `SafariWebExtensionHandler.beginRequest` in the .appex forwards to the mailbox.
 
@@ -377,10 +378,10 @@ const bridge = setupBridge({
 
 bridge.onMessage((env) => {
     void dispatch(env, (response) => {
-        bridge.postMessage(response);
+        void bridge.postMessage(response);
     }, {
         ...(registry === undefined ? {} : { registry }),
-        sendHello:        (hello) => { bridge.postMessage(hello); },
+        sendHello:        (hello) => { void bridge.postMessage(hello); },
         greetedSet,
         extensionVersion: bgExtensionVersion,
         userAgent:        bgUserAgent,

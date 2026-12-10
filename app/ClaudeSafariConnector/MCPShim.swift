@@ -36,13 +36,15 @@ import os.log
 //   2. On the FIRST non-initialize request line, the shim sends an XPC wakeup
 //      to the worker's Mach service (demand-launch), then connects an
 //      `MCPSocketClient` to `worker.accept.sock` (bounded backoff to absorb
-//      worker cold launch), sends one frame `{"mcpUuid":"<crockford>"}`, awaits
-//      one frame `{"ready":true}`, closes the accept connection, then connects
-//      a second `MCPSocketClient` to `<mcpUuid>.mcp.sock` for the JSON-RPC relay.
-//      The wakeup→handshake unit is retried on a mid-handshake EOF.
+//      worker cold launch), sends one message `{"mcpUuid":"<crockford>"}`,
+//      awaits one message `{"ready":true}`, closes the accept connection, then
+//      connects a second `MCPSocketClient` to `<mcpUuid>.mcp.sock` for the
+//      JSON-RPC relay. The wakeup→handshake unit is retried on a mid-handshake
+//      EOF. (Every message on these sockets travels as fragments inside
+//      `MCPSocketClient`; the shim only ever sees whole messages.)
 //   3. Thereafter it pumps bidirectionally:
-//        - stdin reader thread: each newline-delimited line → one relay frame.
-//        - relay reader thread: each worker frame body → fd 1 (serialized).
+//        - stdin reader thread: each newline-delimited line → one relay message.
+//        - relay reader thread: each worker message → fd 1 (serialized).
 //   4. On stdin EOF: close the relay write half → worker sees socket EOF and
 //      drops this mcpUuid session → exit 0. On relay EOF/fault: exit (0 on
 //      clean EOF, 1 on fault), preserving the host honest-EOF(0)-vs-fault(1)
@@ -53,7 +55,7 @@ final class MCPShim: @unchecked Sendable {
     private let mcpUuid: String
     private let logger: Logger
 
-    /// fd 1 writer is serialized so multi-MiB worker frames (screenshots) and
+    /// fd 1 writer is serialized so multi-MiB worker messages (screenshots) and
     /// the locally-answered `initialize` reply never interleave.
     private let stdoutQueue = DispatchQueue(label: "com.rungie.claude-in-safari.shim.stdout")
 
@@ -206,6 +208,13 @@ final class MCPShim: @unchecked Sendable {
     //     back-off + wake RTT ≤ 5 s) ≤ 33 s. The 0.5 s floor can overshoot the
     //     deadline by at most 0.5 s on the final attempt (attempts > 0 also
     //     require ≥ 1 s left).
+    //   • an older (pre-fragment) worker: a raw reply ends the call at once
+    //     with `.workerOutdated`. Silent closes are transient refusals until
+    //     `silentCloseOutdatedAfter` (8 s) has passed since the first one of
+    //     the run (any other outcome ends the run), so an older worker that
+    //     idle-exits within its 5 s grace is replaced by this build's worker
+    //     and the call succeeds; one that stays gets `.workerOutdated` at the
+    //     first silent close at or after 8 s (≈ 8.5 s on the back-off above).
     //   • heal-lock contention (a cohort of shims behind slow heals, or a
     //     suspended lock holder): the wait is capped at the deadline and yields
     //     `.notAttempted` (no cooldown started), so the client gets the transient
@@ -340,6 +349,78 @@ final class MCPShim: @unchecked Sendable {
         case gaveUp(liveWorkerMisses: Int)
     }
 
+    /// What one wake→connect→{mcpUuid}→reply attempt observed, before the
+    /// retry policy (`SilentCloseRun`) turns it into a `HandshakeStep`.
+    enum HandshakeAttempt: Equatable {
+        /// The `{mcpUuid}` exchange ran and produced this reply.
+        case replied(HandshakeReply)
+        /// A worker that answered the wake was not connectable.
+        case acceptMiss
+        /// Stop now with this result (a wedge heal ran, or failed).
+        case finished(RelayConnectResult)
+    }
+
+    /// How long after the FIRST silent close of a run of consecutive silent
+    /// closes (`.closedWithoutReply`) a further silent close means an older
+    /// worker: the worker's idle grace (`WorkerSessionManager.defaultIdleGracePeriod`,
+    /// 5 s) plus 3 s for its exit and launchd's relaunch, so 8 s. A
+    /// pre-fragment worker refuses this build's fragment-framed request by
+    /// closing silently, and that refusal does not touch its idle timer, so
+    /// an older worker whose last session just dropped (the user updated the
+    /// app and restarted the MCP client) exits by itself within the grace and
+    /// launchd starts this build's worker, which answers. Only a silent close
+    /// past this floor is an older worker that is not going away.
+    static let silentCloseOutdatedAfter: TimeInterval = WorkerSessionManager.defaultIdleGracePeriod + 3
+
+    /// The retry policy's memory of the current run of consecutive silent
+    /// closes. Any other attempt outcome ends the run.
+    struct SilentCloseRun: Equatable {
+        /// When the first silent close of the current run was observed.
+        private(set) var startedAt: Date?
+
+        /// Map one attempt to the retry loop's next step:
+        ///   - `.replied(.ready)` → established.
+        ///   - `.replied(.olderWorker)` (a raw unfragmented reply) → stop now
+        ///     with `.workerOutdated`; retrying cannot help.
+        ///   - `.replied(.closedWithoutReply)` → a transient refusal (a worker
+        ///     that exited mid-handshake is relaunched by the next wake, and
+        ///     an older worker may be about to idle-exit), unless at least
+        ///     `silentCloseOutdatedAfter` has passed since the first silent
+        ///     close of this run: then `.workerOutdated`.
+        ///   - `.replied(.refused / .ioFailure)` (shutting down, duplicate, a
+        ///     reset) → transient refusal (exponential back-off, re-wake).
+        ///   - `.replied(.timedOut)` (connected but not serviced) and
+        ///     `.acceptMiss` → a live-worker miss: never heal launchd.
+        ///   - `.finished(result)` → stop with `result`.
+        mutating func step(for attempt: HandshakeAttempt, at now: Date) -> HandshakeStep {
+            guard attempt == .replied(.closedWithoutReply) else {
+                startedAt = nil
+                return Self.step(for: attempt)
+            }
+            guard let startedAt else {
+                startedAt = now
+                return .transientRefusal
+            }
+            return now.timeIntervalSince(startedAt) >= MCPShim.silentCloseOutdatedAfter
+                ? .finished(.workerOutdated) : .transientRefusal
+        }
+
+        private static func step(for attempt: HandshakeAttempt) -> HandshakeStep {
+            switch attempt {
+            case .replied(.ready):
+                return .established
+            case .replied(.olderWorker):
+                return .finished(.workerOutdated)
+            case .replied(.closedWithoutReply), .replied(.refused), .replied(.ioFailure):
+                return .transientRefusal
+            case .replied(.timedOut), .acceptMiss:
+                return .liveWorkerMiss
+            case .finished(let result):
+                return .finished(result)
+            }
+        }
+    }
+
     /// Pause before retrying after the `refusal`-th consecutive transient
     /// pre-ready refusal (1-based): 100 ms, doubling, capped at 1 s.
     static func transientBackoffMicros(refusal: Int) -> useconds_t {
@@ -349,9 +430,10 @@ final class MCPShim: @unchecked Sendable {
     }
 
     /// The Step-1 retry loop, with the clock and the sleeper injected. Runs
-    /// `attempt` (index 0, 1, …) until it establishes the session or finishes,
-    /// pausing between attempts with a deadline-capped back-off
-    /// (`transientBackoffMicros` after a transient refusal,
+    /// `attempt` (index 0, 1, …) and maps each result through a
+    /// `SilentCloseRun` (stamped with `now()`) until it establishes the
+    /// session or finishes, pausing between attempts with a deadline-capped
+    /// back-off (`transientBackoffMicros` after a transient refusal,
     /// `unboundRewakeBackoffMicros` after a live-worker miss). Gives up when
     /// fewer than 1 s of the call budget remains before a further attempt, after
     /// `notAcceptingMaxMisses` live-worker misses, or after
@@ -360,15 +442,16 @@ final class MCPShim: @unchecked Sendable {
         deadline: Date,
         now: () -> Date = Date.init,
         sleep: (useconds_t) -> Void = { usleep($0) },
-        attempt: (Int) -> HandshakeStep
+        attempt: (Int) -> HandshakeAttempt
     ) -> HandshakeLoopOutcome {
         var liveWorkerMisses = 0
         var refusals = 0
+        var silentCloses = SilentCloseRun()
         for index in 0..<handshakeMaxIterations {
             if index > 0, deadline.timeIntervalSince(now()) < 1 {
                 return .gaveUp(liveWorkerMisses: liveWorkerMisses)
             }
-            switch attempt(index) {
+            switch silentCloses.step(for: attempt(index), at: now()) {
             case .established:
                 return .established
             case .finished(let result):
@@ -529,6 +612,12 @@ final class MCPShim: @unchecked Sendable {
         /// is fine, so no heal was run; the worker is expected to restart on its
         /// own. Surface the "running but not accepting; retry shortly" text.
         case workerNotAccepting
+        /// The worker that answered is an older (pre-fragment) build: it
+        /// replied with a raw, unfragmented frame, or kept closing the
+        /// handshake without a word for `silentCloseOutdatedAfter` (an older
+        /// worker refuses the fragment-framed request that way; this build
+        /// always replies). Retrying cannot help, so fail with the remedy.
+        case workerOutdated
     }
 
     /// Idempotently bring up the relay: connect to `worker.accept.sock`,
@@ -572,7 +661,7 @@ final class MCPShim: @unchecked Sendable {
         // inside healWedgedJob, would miss a heal published before we got there
         // and let us re-heal the job the winner just re-armed.
         let healBaseline = WorkerService.healGenerationBaseline()
-        let outcome = Self.driveHandshake(deadline: deadline) { attempt -> HandshakeStep in
+        let outcome = Self.driveHandshake(deadline: deadline) { attempt -> HandshakeAttempt in
             // (Re-)trigger demand-launch. WakeOutcome distinguishes the fast
             // wedge signal (.invalidated), a live worker (.replied bound=true,
             // .repliedUnbound bound=false) and the inconclusive .timedOut.
@@ -589,9 +678,8 @@ final class MCPShim: @unchecked Sendable {
                 if let recovered = recoverFromWedgeAndRetryAccept(
                     acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline, healBaseline: healBaseline
                 ) {
-                    if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge", deadline: deadline) {
-                        if result { return .established }
-                    }
+                    let reply = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fast-wedge", deadline: deadline)
+                    if reply == .ready || reply == .olderWorker { return .replied(reply) }
                 }
                 return .finished(wedgeResultAfterFailedRecovery())
             }
@@ -609,7 +697,7 @@ final class MCPShim: @unchecked Sendable {
                     // worker with a dead accept loop (or one that is shutting
                     // down) can exit and be relaunched, then re-wake (bounded).
                     logger.error("[shim] worker alive (wake=\(String(describing: wake), privacy: .public)) but not accepting; NOT healing launchd")
-                    return .liveWorkerMiss
+                    return .acceptMiss
                 case .healLaunchdJob:
                     // wake == .timedOut (or .invalidated with a non-.enabled
                     // status, which the recovery guard rejects): no worker ever
@@ -618,65 +706,31 @@ final class MCPShim: @unchecked Sendable {
                     if let recovered = recoverFromWedgeAndRetryAccept(
                         acceptURL: acceptURL, wakeOutcome: wake, deadline: deadline, healBaseline: healBaseline
                     ) {
-                        if let result = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge", deadline: deadline) {
-                            if result { return .established }
-                        }
+                        let reply = tryHandshakeOnAccepted(recovered, attempt: attempt, phase: "fallback-wedge", deadline: deadline)
+                        if reply == .ready || reply == .olderWorker { return .replied(reply) }
                     }
                     // Heal did not yield a usable accept connection.
                     return .finished(wedgeResultAfterFailedRecovery())
                 }
             }
 
-            // Send {mcpUuid}, await {ready:true} — the receive is bounded: a
+            // Send {mcpUuid}, await the reply — the receive is bounded: a
             // connect() that landed in the backlog of a listener whose accept
             // loop is not servicing it would otherwise block forever.
-            do {
-                let req = try JSONEncoder().encode(["mcpUuid": mcpUuid])
-                try accepted.send(req)
-                let readyBody = try accepted.receive(
-                    timeoutSeconds: Self.handshakeReceiveTimeout(remaining: deadline.timeIntervalSinceNow)
-                )
-                accepted.disconnect()
-                guard
-                    let ready = try? JSONDecoder().decode([String: Bool].self, from: readyBody),
-                    ready["ready"] == true
-                else {
-                    // Connected cleanly but got a non-ready / unparseable reply.
-                    // Treat as a transient worker-state miss and retry (re-wakeup).
-                    logger.info("[shim] handshake reply not ready (attempt \(attempt, privacy: .public)); re-waking worker")
-                    return .transientRefusal
-                }
-                return .established
-            } catch MCPSocketChannelError.closed {
-                // Clean connect, then EOF before {ready} — the idle-exit race.
-                // Re-send the XPC wakeup and retry the whole handshake.
-                accepted.disconnect()
-                logger.info("[shim] handshake EOF after connect (attempt \(attempt, privacy: .public)); re-waking worker")
-                return .transientRefusal
-            } catch MCPSocketChannelError.timeout {
-                // connect() succeeded (a listener owns the socket) but no
-                // {ready} arrived: the worker is alive-but-not-accepting (the
-                // connection sits in the kernel backlog). Same class as a live
-                // worker's accept miss — never heal launchd; back off so a
-                // worker with a dead accept loop can exit and be relaunched,
-                // then re-wake (bounded).
-                accepted.disconnect()
-                logger.error("[shim] accept handshake timed out waiting for {ready} (attempt \(attempt, privacy: .public), wake=\(String(describing: wake), privacy: .public)); worker not accepting; NOT healing launchd")
-                return .liveWorkerMiss
-            } catch {
-                // A reset/EPIPE before {ready} is how a listener that is torn
-                // down with our connection still queued shows up (the worker
-                // closes its rendezvous when it commits to idle-exit): the same
-                // transient refusal as a clean EOF.
-                accepted.disconnect()
-                logger.info("[shim] accept handshake I/O failed (attempt \(attempt, privacy: .public)): \(String(describing: error), privacy: .public); re-waking worker")
-                return .transientRefusal
-            }
+            let reply = Self.exchangeHandshake(
+                accepted, mcpUuid: mcpUuid,
+                timeoutSeconds: Self.handshakeReceiveTimeout(remaining: deadline.timeIntervalSinceNow)
+            )
+            logger.info("[shim] handshake attempt \(attempt, privacy: .public): \(String(describing: reply), privacy: .public) (wake=\(String(describing: wake), privacy: .public))")
+            return .replied(reply)
         }
         switch outcome {
         case .established:
             break
         case .finished(let result):
+            if result == .workerOutdated {
+                logger.error("[shim] the worker is an older build (raw reply, or silent closes for \(Int(Self.silentCloseOutdatedAfter), privacy: .public)s); restart required")
+            }
             return result
         case .gaveUp(let liveWorkerMisses):
             logger.error("[shim] handshake did not complete (budget or \(Self.handshakeMaxIterations, privacy: .public) iterations exhausted, last wake=\(String(describing: lastWake), privacy: .public), live-worker accept misses=\(liveWorkerMisses, privacy: .public)); worker unreachable")
@@ -815,29 +869,64 @@ final class MCPShim: @unchecked Sendable {
     /// Returns true on success, false if the reply was non-ready (retry loop),
     /// nil on a fatal I/O error (caller should surface transient error).
     /// The {ready} receive is bounded by `handshakeReceiveTimeout` (capped to the
-    /// time left in `deadline`); a timeout is reported as nil (transient).
+    /// time left in `deadline`). Only `.ready` establishes the session.
     private func tryHandshakeOnAccepted(
         _ accepted: MCPSocketClient, attempt: Int, phase: String, deadline: Date
-    ) -> Bool? {
+    ) -> HandshakeReply {
+        let reply = Self.exchangeHandshake(
+            accepted, mcpUuid: mcpUuid,
+            timeoutSeconds: Self.handshakeReceiveTimeout(remaining: deadline.timeIntervalSinceNow)
+        )
+        if reply != .ready {
+            logger.info("[shim] \(phase, privacy: .public) handshake did not complete (attempt \(attempt, privacy: .public)): \(String(describing: reply), privacy: .public)")
+        }
+        return reply
+    }
+
+    /// What one `{mcpUuid}` → reply exchange on the accept connection produced.
+    enum HandshakeReply: Equatable {
+        /// `{"ready": true}`: the session is up.
+        case ready
+        /// The worker refused in words (`{"ready": false, "reason": …}`), or
+        /// its fragment-framed reply was not a usable reply object.
+        case refused
+        /// EOF before any reply. This build's worker always answers, so this
+        /// is either an older worker refusing the request or a worker that
+        /// exited mid-handshake (idle-exit, crash).
+        case closedWithoutReply
+        /// A raw, unfragmented frame: the worker is an older build.
+        case olderWorker
+        /// No reply within the timeout (connected, but not being serviced).
+        case timedOut
+        /// A reset/EPIPE or another I/O failure.
+        case ioFailure
+    }
+
+    /// Send this shim's `{mcpUuid}` session request on `accepted`, read the
+    /// reply (bounded by `timeoutSeconds`), disconnect, and classify it.
+    static func exchangeHandshake(
+        _ accepted: MCPSocketClient, mcpUuid: String, timeoutSeconds: Double
+    ) -> HandshakeReply {
+        defer { accepted.disconnect() }
         do {
-            let req = try JSONEncoder().encode(["mcpUuid": mcpUuid])
-            try accepted.send(req)
-            let readyBody = try accepted.receive(
-                timeoutSeconds: Self.handshakeReceiveTimeout(remaining: deadline.timeIntervalSinceNow)
-            )
-            accepted.disconnect()
-            guard
-                let ready = try? JSONDecoder().decode([String: Bool].self, from: readyBody),
-                ready["ready"] == true
-            else {
-                logger.info("[shim] \(phase, privacy: .public) handshake reply not ready (attempt \(attempt, privacy: .public)); transient")
-                return false
-            }
-            return true
+            try accepted.send(try JSONEncoder().encode(WorkerSessionRequest(mcpUuid: mcpUuid)))
         } catch {
-            accepted.disconnect()
-            logger.info("[shim] \(phase, privacy: .public) handshake I/O failed: \(String(describing: error), privacy: .public); transient")
-            return nil
+            // The request never fully went out (a listener torn down with
+            // this connection still queued): not evidence about the version.
+            return .ioFailure
+        }
+        do {
+            let body = try accepted.receive(timeoutSeconds: timeoutSeconds)
+            guard let reply = try? JSONDecoder().decode(WorkerSessionReply.self, from: body) else { return .refused }
+            return reply.ready ? .ready : .refused
+        } catch MCPSocketChannelError.notFragment {
+            return .olderWorker
+        } catch MCPSocketChannelError.closed {
+            return .closedWithoutReply
+        } catch MCPSocketChannelError.timeout {
+            return .timedOut
+        } catch {
+            return .ioFailure
         }
     }
 
@@ -1148,7 +1237,7 @@ final class MCPShim: @unchecked Sendable {
 
     // MARK: - Relay → stdout pump
 
-    /// Dedicated reader thread: drain worker frames and write each to fd 1.
+    /// Dedicated reader thread: drain worker messages and write each to fd 1.
     private func startRelayReader(client: MCPSocketClient) {
         Thread.detachNewThread { [weak self] in
             guard let self else { return }
@@ -1164,7 +1253,7 @@ final class MCPShim: @unchecked Sendable {
                     self.logger.error("[shim] relay read fault: \(String(describing: error), privacy: .public)")
                     self.teardownAndExit(1)
                 }
-                // Worker frames carry the response line (trailing \n rides
+                // Worker messages carry the response line (trailing \n rides
                 // along; MailboxTransport appends one if absent). Write verbatim
                 // to fd 1; ensure exactly one trailing newline for MCP stdio.
                 self.writeStdoutData(Self.ensureTrailingNewline(body))
@@ -1240,6 +1329,15 @@ final class MCPShim: @unchecked Sendable {
                 "it will restart automatically — retry shortly. " +
                 "If this persists, quit MCP Connector's background helper (Activity Monitor) " +
                 "or toggle it in System Settings → Login Items."
+        case .workerOutdated:
+            // The running worker is a build from before the fragment layer
+            // (an MCP client started before the app was updated keeps it
+            // alive). It will not exit on its own while that session lives;
+            // the same escape hatch as above replaces it with this build.
+            return "MCP Connector's background helper is still running an older version of the app, " +
+                "so this MCP server cannot use it. " +
+                "Quit MCP Connector's background helper (Activity Monitor) " +
+                "or toggle it in System Settings → Login Items, then retry."
         case .connected:
             // This case is unreachable: workerUnavailableMessage is only called
             // when connectResult != .connected. Assert in debug; return the

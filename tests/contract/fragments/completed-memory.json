@@ -1,0 +1,109 @@
+{
+    "description": "A completed message's (mcpUuid, id) is remembered for 60 s: every later fragment for it, even the whole sequence re-sent, is an ignored duplicate and never delivers the message again. The same key with another mcpUuid is a different message. Once the memory has expired the key is new again.",
+    "steps": [
+        {
+            "atMs": 0,
+            "fragment": {
+                "kind": "fragment",
+                "id": "req-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "YQ=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "req-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 2,
+                "data": "Yg=="
+            },
+            "expect": "complete",
+            "messageBase64": "YWI="
+        },
+        {
+            "atMs": 1000,
+            "fragment": {
+                "kind": "fragment",
+                "id": "req-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "YQ=="
+            },
+            "expect": "duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "req-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 2,
+                "data": "Yg=="
+            },
+            "expect": "duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "single",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yw=="
+            },
+            "expect": "complete",
+            "messageBase64": "Yw=="
+        },
+        {
+            "atMs": 59999,
+            "fragment": {
+                "kind": "fragment",
+                "id": "single",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yw=="
+            },
+            "expect": "duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "single",
+                "mcpUuid": "B1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yw=="
+            },
+            "expect": "complete",
+            "messageBase64": "Yw=="
+        },
+        {
+            "atMs": 61000,
+            "fragment": {
+                "kind": "fragment",
+                "id": "single",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yw=="
+            },
+            "expect": "complete",
+            "messageBase64": "Yw=="
+        }
+    ]
+}

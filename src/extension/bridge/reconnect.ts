@@ -25,12 +25,53 @@
  * also don't give up). The first reconnect attempt uses `backoffMs[0]`.
  */
 
-import { newId, PROTOCOL_VERSION, type Envelope, type Heartbeat, type Hello  } from '../../shared';
+import { ErrorCode } from '../../errors';
+import {
+    FRAGMENT_REASSEMBLY_TIMEOUT_MS,
+    FragmentReassembler,
+    FragmentSizeError,
+    newId,
+    PROTOCOL_VERSION,
+    type Envelope,
+    type Heartbeat,
+    type Hello,
+    type ToolResponse,
+    type ToolResponseErr
+} from '../../shared';
 import {
     type ConnectNativeFn,
+    defaultTimers,
     NativePort,
-    type ParseErrorHandler
+    type ParseErrorHandler,
+    type TimerFns
 } from './native-port';
+
+/**
+ * The small error `tool_response` sent in place of a response that could
+ * not be delivered, so the app fails the waiting tool call at once instead
+ * of at its request timeout.
+ */
+function undeliverableResponse(original: ToolResponse, err: unknown): ToolResponseErr {
+    const reason = err instanceof Error ? err.message : String(err);
+    const message = err instanceof FragmentSizeError
+        ? `The tool response was ${err.bytes.toString()} bytes, over the connector's safety ceiling; it was not sent.`
+        : `The extension could not deliver the tool response to the app: ${reason}`;
+    return {
+        v:       PROTOCOL_VERSION,
+        id:      original.id,
+        kind:    'tool_response',
+        mcpUuid: original.mcpUuid,
+        ok:      false,
+        error:   { code: ErrorCode.InternalError, message },
+    };
+}
+
+/**
+ * Most replacement error responses held for the next connection (see
+ * {@link ReconnectingBridge.postMessage}); beyond it the oldest is dropped and
+ * that call falls back to the app's request timeout.
+ */
+export const MAX_QUEUED_REPLACEMENTS = 32;
 
 /** Possible bridge states surfaced to subscribers. */
 export type BridgeStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error';
@@ -56,6 +97,12 @@ export interface ReconnectingBridgeOptions {
      * `connect()` call. See `makeRecoverAlarmTrigger` in `alarms.ts`.
      */
     onLongBackoffNeeded?: () => void
+    /** Per-fragment ack wait, forwarded to {@link NativePort}. */
+    ackTimeoutMs?:        number
+    /** Outbound size guard, forwarded to {@link NativePort} (tests only). */
+    messageCeiling?:      number
+    /** Injectable one-shot timers (ack waits, reassembly expiry). */
+    timers?:              TimerFns
 }
 
 export type StatusListener = (status: BridgeStatus) => void;
@@ -68,10 +115,21 @@ export type EnvelopeListener = (env: Envelope) => void;
  * about it.
  */
 export class ReconnectingBridge {
-    private readonly opts: Required<Omit<ReconnectingBridgeOptions, 'onParseError' | 'onLongBackoffNeeded'>> & {
+    private readonly opts: Required<Omit<ReconnectingBridgeOptions, 'onParseError' | 'onLongBackoffNeeded' | 'ackTimeoutMs' | 'messageCeiling'>> & {
         onParseError?:        ParseErrorHandler
         onLongBackoffNeeded?: () => void
+        ackTimeoutMs?:        number
+        messageCeiling?:      number
     };
+
+    /**
+     * Inbound fragments outlive any one port: Safari may deliver the rest of
+     * a message on a reconnected port.
+     */
+    private readonly reassembler: FragmentReassembler;
+
+    /** Armed while the reassembler holds incomplete messages. */
+    private expiryTimer: unknown;
 
     private port: NativePort | undefined;
 
@@ -89,6 +147,9 @@ export class ReconnectingBridge {
 
     private readonly messageListeners = new Set<EnvelopeListener>();
 
+    /** Replacement error responses waiting for the next successful connect. */
+    private readonly queuedReplacements: ToolResponseErr[] = [];
+
     public constructor(options: ReconnectingBridgeOptions) {
         this.opts = {
             hostName:            options.hostName,
@@ -99,7 +160,11 @@ export class ReconnectingBridge {
             now:                 options.now ?? ((): number => Date.now()),
             onParseError:        options.onParseError,
             onLongBackoffNeeded: options.onLongBackoffNeeded,
+            ackTimeoutMs:        options.ackTimeoutMs,
+            messageCeiling:      options.messageCeiling,
+            timers:              options.timers ?? defaultTimers,
         };
+        this.reassembler = new FragmentReassembler({ now: this.opts.now });
     }
 
     public getStatus(): BridgeStatus {
@@ -160,6 +225,9 @@ export class ReconnectingBridge {
     public stop(): void {
         this.stopped = true;
         this.clearReconnectTimer();
+        this.clearExpiryTimer();
+        this.reassembler.clear();
+        this.queuedReplacements.length = 0;
         if(this.port !== undefined) {
             this.port.disconnect();
             this.port = undefined;
@@ -168,11 +236,66 @@ export class ReconnectingBridge {
     }
 
     /**
-     * Forward a raw envelope to native. Drops silently when not connected
-     * (consumers waiting for a response will time out via their mailbox).
+     * Send an envelope to native as fragments. Never rejects. Any other kind
+     * is dropped when it cannot be sent. When a `tool_response` cannot be
+     * sent — not connected, over the safety ceiling, or a fragment refused /
+     * unacked / cut off by a disconnect — a small error `tool_response`
+     * (`internal_error`) for the same request id goes in its place so the app
+     * fails the call promptly. If the port is down (or drops while that
+     * replacement is going out) the replacement is queued, at most
+     * {@link MAX_QUEUED_REPLACEMENTS}, and sent right after the next
+     * successful connect's `hello`. If the appex refuses the replacement
+     * itself, the app's own request timeout is the last resort.
      */
-    public postMessage(env: Envelope): void {
-        this.port?.postMessage(env);
+    public async postMessage(env: Envelope): Promise<void> {
+        const port = this.port;
+        if(port?.getState() !== 'connected') {
+            if(env.kind === 'tool_response') {
+                this.queueReplacement(undeliverableResponse(env, new Error('the native port was not connected')));
+            }
+            return;
+        }
+        try {
+            await port.postMessage(env);
+        } catch (err) {
+            if(env.kind === 'tool_response') {
+                await this.sendReplacement(undeliverableResponse(env, err));
+            }
+        }
+    }
+
+    /** Send a replacement response now, or queue it if the port is down. */
+    private async sendReplacement(replacement: ToolResponseErr): Promise<void> {
+        const port = this.port;
+        if(port?.getState() !== 'connected') {
+            this.queueReplacement(replacement);
+            return;
+        }
+        try {
+            await port.postMessage(replacement);
+        } catch{
+            // Cut off by a disconnect: try again on the next connection. A
+            // refusal on a live port is final; the app times the call out.
+            if(this.port !== port || port.getState() !== 'connected') {
+                this.queueReplacement(replacement);
+            }
+        }
+    }
+
+    private queueReplacement(replacement: ToolResponseErr): void {
+        if(this.stopped) {
+            return;
+        }
+        this.queuedReplacements.push(replacement);
+        if(this.queuedReplacements.length > MAX_QUEUED_REPLACEMENTS) {
+            this.queuedReplacements.shift();
+        }
+    }
+
+    /** Send every queued replacement (called after a connect's hello). */
+    private async flushReplacements(): Promise<void> {
+        const pending = this.queuedReplacements.splice(0);
+        await Promise.all(pending.map(async replacement => this.sendReplacement(replacement)));
     }
 
     private attemptConnect(): void {
@@ -185,9 +308,14 @@ export class ReconnectingBridge {
         this.setStatus('connecting');
 
         const port = new NativePort({
-            hostName:      this.opts.hostName,
-            connectNative: this.opts.connectNative,
-            onParseError:  this.opts.onParseError,
+            hostName:          this.opts.hostName,
+            connectNative:     this.opts.connectNative,
+            onParseError:      this.opts.onParseError,
+            reassembler:       this.reassembler,
+            onFragmentPending: () => { this.armExpiryTimer(); },
+            timers:            this.opts.timers,
+            ...(this.opts.ackTimeoutMs === undefined ? {} : { ackTimeoutMs: this.opts.ackTimeoutMs }),
+            ...(this.opts.messageCeiling === undefined ? {} : { messageCeiling: this.opts.messageCeiling }),
         });
         this.port = port;
 
@@ -230,7 +358,23 @@ export class ReconnectingBridge {
         // `public connect()` call (user-initiated "try again now") still
         // resets `attempt = 0` synchronously per Pass #10.
         this.setStatus('connected');
-        this.sendHello();
+        // Hello first (its first fragment goes out synchronously), then any
+        // replacement responses queued while the port was down.
+        void this.helloThenFlush(port);
+    }
+
+    /**
+     * Send the hello on `port`, then flush the queued replacements only if
+     * `port` is still the live one when ITS hello settles: a stale port's
+     * hello settling after a newer port opened must not flush onto the newer
+     * port ahead of that port's hello (the newer port flushes when its own
+     * hello settles).
+     */
+    private async helloThenFlush(port: NativePort): Promise<void> {
+        await this.sendHello();
+        if(this.port === port) {
+            await this.flushReplacements();
+        }
     }
 
     private handleDisconnect(disconnectedPort: NativePort): void {
@@ -302,7 +446,32 @@ export class ReconnectingBridge {
         }
     }
 
-    private sendHello(): void {
+    /**
+     * Drop incomplete inbound messages that have gone
+     * {@link FRAGMENT_REASSEMBLY_TIMEOUT_MS} without a new fragment. One
+     * timer at a time; it re-arms while anything is still incomplete.
+     */
+    private armExpiryTimer(): void {
+        if(this.expiryTimer !== undefined) {
+            return;
+        }
+        this.expiryTimer = this.opts.timers.set(() => {
+            this.expiryTimer = undefined;
+            this.reassembler.expire();
+            if(this.reassembler.pendingCount > 0) {
+                this.armExpiryTimer();
+            }
+        }, FRAGMENT_REASSEMBLY_TIMEOUT_MS);
+    }
+
+    private clearExpiryTimer(): void {
+        if(this.expiryTimer !== undefined) {
+            this.opts.timers.clear(this.expiryTimer);
+            this.expiryTimer = undefined;
+        }
+    }
+
+    private async sendHello(): Promise<void> {
         const hello: Hello = {
             v:                PROTOCOL_VERSION,
             id:               newId(),
@@ -310,7 +479,7 @@ export class ReconnectingBridge {
             extensionVersion: this.opts.extensionVersion,
             userAgent:        this.opts.userAgent,
         };
-        this.port?.postMessage(hello);
+        await this.postMessage(hello);
     }
 
     /**
@@ -336,7 +505,7 @@ export class ReconnectingBridge {
             kind: 'heartbeat',
             uptimeMs,
         };
-        this.port?.postMessage(heartbeat);
+        void this.postMessage(heartbeat);
         // Reset the backoff counter so a future disconnect starts fresh
         // from `schedule[0]`. Idempotent — we reset on every tick.
         this.attempt = 0;

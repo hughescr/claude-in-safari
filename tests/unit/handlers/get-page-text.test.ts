@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildGetPageTextHandler, refMap } from '@/extension/dom';
-import { jsonWireWeight, wireWeight } from '@/shared';
+import { getPageTextInjected } from '@/extension/dom/injected-get-page-text';
 
 isolateRefMap();
 
@@ -111,26 +111,74 @@ describe('get_page_text', () => {
         expect(new Set(Object.keys(result))).toEqual(new Set(['text', 'title', 'truncated', 'url']));
     });
 
-    function truncatedPage(fullText: string): () => unknown {
-        return () => [{
-            result: { text: fullText.slice(0, 10), url: '', title: '', truncated: true, full: { text: fullText, truncated: false } },
-        }];
-    }
+    // The real page-world function over a fake document, so the byte cut is
+    // exercised end to end through the handler.
+    describe('with the real injected function (5,000,000-byte file cap)', () => {
+        let restore: (() => void) | undefined;
 
-    it('cuts the file to a batch frame share and flags it truncated', async () => {
-        const handler = buildGetPageTextHandler({ browser: createMockBrowserApi({ executeScriptStub: truncatedPage('line\n'.repeat(1000)) }), refMap });
-        const result = await handler({ tabId: 1 }, { ...TEST_CTX, fullOutputFrameShare: 2000 });
-        const { _fullOutput: full, ...inline } = result;
-        expect(full?.truncated).toBe(true);
-        expect(wireWeight(full?.content ?? '')).toBeLessThanOrEqual(2000 - jsonWireWeight(inline));
-        expect(full?.content.length).toBeGreaterThan(10);
-    });
+        afterEach(() => {
+            restore?.();
+            restore = undefined;
+        });
 
-    it('attaches nothing when the frame share would hold no more than the inline text', async () => {
-        const handler = buildGetPageTextHandler({ browser: createMockBrowserApi({ executeScriptStub: truncatedPage('x'.repeat(1000)) }), refMap });
-        // The inline result weighs ~59; 65 leaves room for 6 chars, fewer than the 10 inline.
-        const result = await handler({ tabId: 1 }, { ...TEST_CTX, fullOutputFrameShare: 65 });
-        expect(result._fullOutput).toBeUndefined();
-        expect(result.truncated).toBe(true);
+        async function readPage(innerText: string): Promise<Awaited<ReturnType<ReturnType<typeof buildGetPageTextHandler>>>> {
+            const root = globalThis as Record<string, unknown>;
+            const had = Object.hasOwn(root, 'document');
+            const prev = root.document;
+            root.document = { body: { innerText }, URL: 'https://x.com/', title: 'X' };
+            restore = () => {
+                if(had) {
+                    root.document = prev;
+                } else {
+                    delete root.document;
+                }
+            };
+            const browser = createMockBrowserApi({
+                executeScriptStub: (details) => {
+                    const args = details.args[0] as Parameters<typeof getPageTextInjected>[0];
+                    return [{ result: getPageTextInjected(args) }];
+                },
+            });
+            return buildGetPageTextHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        }
+
+        const utf8Length = (s: string): number => new TextEncoder().encode(s).length;
+
+        it('cuts before a multi-byte character that straddles the 5,000,000-byte boundary', async () => {
+            // 4,999,999 ASCII bytes, then a 3-byte character whose last two bytes would pass the cap.
+            const result = await readPage(`${'a'.repeat(4_999_999)}€tail`);
+            const full = result._fullOutput;
+            expect(result.truncated).toBe(true);
+            expect(full?.ext).toBe('txt');
+            expect(full?.truncated).toBe(true);
+            expect(full?.content).toBe('a'.repeat(4_999_999));
+            expect(utf8Length(full?.content ?? '')).toBeLessThanOrEqual(5_000_000);
+            expect(full?.content).not.toContain('�');
+        });
+
+        it('never splits a surrogate pair at the boundary', async () => {
+            // 4,999,998 ASCII bytes, then a 4-byte emoji (one UTF-16 surrogate pair).
+            const result = await readPage(`${'a'.repeat(4_999_998)}🚀tail`);
+            const content = result._fullOutput?.content ?? '';
+            expect(content).toBe('a'.repeat(4_999_998));
+            expect(utf8Length(content)).toBeLessThanOrEqual(5_000_000);
+        });
+
+        it('keeps a character that ends exactly on the boundary', async () => {
+            const result = await readPage(`${'a'.repeat(4_999_997)}€tail`);
+            const content = result._fullOutput?.content ?? '';
+            expect(content).toBe(`${'a'.repeat(4_999_997)}€`);
+            expect(utf8Length(content)).toBe(5_000_000);
+            expect(result._fullOutput?.truncated).toBe(true);
+        });
+
+        it('is not flagged truncated when the whole page fits the file cap', async () => {
+            const text = 'x'.repeat(200_000);
+            const result = await readPage(text);
+            expect(result.truncated).toBe(true);
+            expect(result.text).toHaveLength(100_000);
+            expect(result._fullOutput?.content).toBe(text);
+            expect(result._fullOutput?.truncated).toBe(false);
+        });
     });
 });

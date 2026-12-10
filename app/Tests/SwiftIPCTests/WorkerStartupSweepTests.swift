@@ -539,11 +539,12 @@ final class WorkerStartupSweepTests: XCTestCase {
     }
 
     /// End to end through the real connection handler: a shim handshake that was
-    /// accepted before the commit but whose request lands after it gets a clean
-    /// EOF with no `{ready}`, which `MCPShim` retries with back-off (re-wake,
-    /// launchd relaunches the worker). A connect AFTER the commit fails fast
-    /// instead (the rendezvous is closed at commit).
-    func testHandshakeDuringShutdownIsClosedWithoutReady() throws {
+    /// accepted before the commit but whose request lands after it gets an
+    /// explicit `shutting_down` refusal (never a silent close, which the shim
+    /// would read as an older worker), which `MCPShim` retries with back-off
+    /// (re-wake, launchd relaunches the worker). A connect AFTER the commit
+    /// fails fast instead (the rendezvous is closed at commit).
+    func testHandshakeDuringShutdownIsRefusedWithoutReady() throws {
         let dir = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let acceptURL = dir.appendingPathComponent(MailboxLocation.acceptSocketFileName)
@@ -554,6 +555,7 @@ final class WorkerStartupSweepTests: XCTestCase {
         defer { manager = nil }
         var pending: DispatchWorkItem?
         var outcome: String?
+        var refusal: WorkerSessionReply?
         var connectAfterCommit: String?
         // Connected (and sitting in the accept backlog) before the commit.
         let client = MCPSocketClient(socketURL: acceptURL)
@@ -578,7 +580,9 @@ final class WorkerStartupSweepTests: XCTestCase {
                 do {
                     try client.send(try JSONEncoder().encode(["mcpUuid": "ABCDEFGHJKMN"]))
                     let reply = try client.receive(timeoutSeconds: 10)
-                    outcome = "replied \(String(decoding: reply, as: UTF8.self))"
+                    // Decode, don't compare bytes: key order is not part of the contract.
+                    refusal = try JSONDecoder().decode(WorkerSessionReply.self, from: reply)
+                    outcome = "replied"
                 } catch MCPSocketChannelError.closed {
                     outcome = "closed"
                 } catch {
@@ -611,7 +615,9 @@ final class WorkerStartupSweepTests: XCTestCase {
         manager?.testHookDropSession(mcpUuid: "FIRST0000000")
         pending?.perform()
 
-        XCTAssertEqual(outcome, "closed", "refused with EOF before {ready}, never a session")
+        XCTAssertEqual(outcome, "replied", "the refusal arrived as a reply, not a close or an error")
+        XCTAssertEqual(refusal?.ready, false, "refused in words before {ready}, never a session")
+        XCTAssertEqual(refusal?.reason, "shutting_down", "refused in words before {ready}, never a session")
         XCTAssertEqual(connectAfterCommit, "connectFailed \(ENOENT)", "rendezvous closed at commit")
         XCTAssertEqual(manager?.testHookSessionCount, 0)
     }

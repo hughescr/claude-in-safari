@@ -15,10 +15,14 @@ import os.log
 //                             / `{ready}` (this file).
 //
 // Wire format on BOTH the accept-listener and the per-session channel is the
-// SAME `[u32-BE length][bytes]` framing as `MailboxFraming`. We deliberately
-// carry RAW bytes (a JSON-RPC line, or a small control JSON object) rather
-// than the TS `Envelope` union, so the Swift↔Swift concern never drags the
-// `tests/contract/fixtures/` corpus into scope (plan §7 decision).
+// SAME fragment layer as the appex mailbox: each message (a JSON-RPC line, or
+// a small control JSON object) is split into `Fragment`s (`Fragment.swift`),
+// each written as one `[u32-BE length][fragment JSON]` frame, and reassembled
+// by the reader. It is applied HERE, inside `send` / `receive`, so the shim
+// handshake, wake, idle-exit and retry logic above sees whole messages
+// exactly as before and no message size limit remains. The payload is RAW
+// bytes rather than the TS `Envelope` union, so the Swift↔Swift concern never
+// drags the `tests/contract/fixtures/` envelope corpus into scope (plan §7).
 //
 // ## Factoring note (flagged per plan §7)
 //
@@ -54,6 +58,18 @@ public enum MCPSocketChannelError: Error, Equatable, Sendable {
     case frameTooLarge
     /// `receive(timeout:)` waited the full timeout without a frame.
     case timeout
+    /// The peer sent a fragment the reassembler refused (the carried raw
+    /// value of `FragmentRejectReason`), or a message over the safety
+    /// ceiling was offered to `send`. The stream can no longer be trusted.
+    case badFragment(String)
+    /// `send` was offered a message over the fragment layer's safety ceiling
+    /// (`FragmentLimits.messageCeilingBytes`). Thrown before anything is
+    /// written, so the stream is intact.
+    case messageTooLarge(bytes: Int)
+    /// The peer sent a frame that is not a fragment at all (the carried frame
+    /// body): it speaks the pre-fragment hop-4 protocol, i.e. it is an older
+    /// build of the app. Never logged with its content.
+    case notFragment(Data)
 }
 
 // MARK: - flock(2) resolved via dlsym (same trick as IPCMailbox)
@@ -182,6 +198,74 @@ enum MCPSocketFrameIO {
             if e == EINTR { continue }
             throw MCPSocketChannelError.io(errno: e)
         }
+    }
+
+    /// Send one message as fragments, one frame each. Fragments on this
+    /// hop carry `FragmentLimits.localChannelMcpUuid`: the socket is already
+    /// per-session (or the accept rendezvous), so nothing routes on it, and
+    /// the value is deliberately not a Crockford id, so a pre-fragment worker
+    /// that reads the first fragment as its `{"mcpUuid": …}` session request
+    /// refuses it instead of binding a session.
+    static func writeMessage(fd: Int32, message: Data) throws {
+        let fragments: [Fragment]
+        do {
+            fragments = try FragmentCodec.split(
+                message, id: UUID().uuidString, mcpUuid: FragmentLimits.localChannelMcpUuid
+            )
+        } catch FragmentCodec.SizeError.overCeiling(let bytes, _) {
+            throw MCPSocketChannelError.messageTooLarge(bytes: bytes)
+        } catch {
+            throw MCPSocketChannelError.badFragment("unsendable message: \(error)")
+        }
+        for fragment in fragments {
+            let body: Data
+            do {
+                body = try FragmentCodec.encode(fragment)
+            } catch {
+                throw MCPSocketChannelError.badFragment("fragment encode failed: \(error)")
+            }
+            try writeFrame(fd: fd, body: body)
+        }
+    }
+
+    /// Read frames until `reassembler` completes a message, and return its
+    /// bytes. A frame that is not a fragment at all throws `.notFragment`
+    /// (an older peer); a refused fragment throws `.badFragment`. With a
+    /// deadline the budget covers every frame of the message, not each one.
+    static func readMessage(
+        fd: Int32,
+        reassembler: FragmentReassembler,
+        deadlineNanos: UInt64? = nil,
+        clock: () -> UInt64 = monotonicNanos
+    ) throws -> Data {
+        while true {
+            let body = try readFrame(fd: fd, deadlineNanos: deadlineNanos, clock: clock)
+            guard let fragment = FragmentCodec.decode(body) else {
+                throw MCPSocketChannelError.notFragment(body)
+            }
+            switch reassembler.accept(fragment) {
+            case .complete(_, _, let message):
+                return message
+            case .pending, .duplicate:
+                continue
+            case .rejected(let reason, _, _):
+                throw MCPSocketChannelError.badFragment(reason.rawValue)
+            }
+        }
+    }
+
+    /// `readMessage` with a whole-message timeout.
+    static func readMessage(
+        fd: Int32,
+        reassembler: FragmentReassembler,
+        timeoutSeconds: Double,
+        clock: () -> UInt64 = monotonicNanos
+    ) throws -> Data {
+        let window = UInt64(max(timeoutSeconds, 0) * 1_000_000_000)
+        let (deadline, overflow) = clock().addingReportingOverflow(window)
+        return try readMessage(
+            fd: fd, reassembler: reassembler, deadlineNanos: overflow ? UInt64.max : deadline, clock: clock
+        )
     }
 
     private static func readFrame(
@@ -395,6 +479,10 @@ enum MCPSocketListenerBringup {
 public final class MCPSocketConnection: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
+    /// Keeps one message's fragments contiguous when writers race.
+    private let sendLock = NSLock()
+    /// Used only by the (single) reader.
+    private let reassembler = FragmentReassembler(channel: .local)
     private var closed = false
 
     init(fd: Int32) {
@@ -406,24 +494,55 @@ public final class MCPSocketConnection: @unchecked Sendable {
     var testHookFd: Int32 { fd }
     #endif
 
-    /// Send one raw frame body. Throws `.closed` if the peer has gone or
-    /// `close()` has already been called.
-    public func send(_ body: Data) throws {
+    /// Send one message (as fragments). Throws `.closed` if the peer has
+    /// gone or `close()` has already been called.
+    public func send(_ message: Data) throws {
         lock.lock()
         let isClosed = closed
         lock.unlock()
         guard !isClosed else { throw MCPSocketChannelError.closed }
-        try MCPSocketFrameIO.writeFrame(fd: fd, body: body)
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        try MCPSocketFrameIO.writeMessage(fd: fd, message: message)
     }
 
-    /// Blocking-read the next frame body. Throws `.closed` at EOF or if
-    /// `close()` has already been called.
+    /// Blocking-read the next whole message. Throws `.closed` at EOF or if
+    /// `close()` has already been called, `.badFragment` on a refused
+    /// fragment, `.notFragment` when the peer is an older (pre-fragment)
+    /// build.
     public func receive() throws -> Data {
         lock.lock()
         let isClosed = closed
         lock.unlock()
         guard !isClosed else { throw MCPSocketChannelError.closed }
-        return try MCPSocketFrameIO.readFrame(fd: fd)
+        return try MCPSocketFrameIO.readMessage(fd: fd, reassembler: reassembler)
+    }
+
+    /// Bounded `receive()`: throws `.timeout` once `deadlineNanos` (on
+    /// `clock`, monotonic nanoseconds) passes. The deadline is absolute, so
+    /// one budget can span several reads (the worker's legacy notice skips
+    /// notifications under one deadline). A timeout leaves the stream
+    /// mid-frame-undefined; the caller must `close()` afterwards.
+    func receive(deadlineNanos: UInt64, clock: () -> UInt64 = MCPSocketFrameIO.monotonicNanos) throws -> Data {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        guard !isClosed else { throw MCPSocketChannelError.closed }
+        return try MCPSocketFrameIO.readMessage(fd: fd, reassembler: reassembler, deadlineNanos: deadlineNanos, clock: clock)
+    }
+
+    /// Write `body` as ONE raw, unfragmented frame — the pre-fragment hop-4
+    /// wire format. Used only to tell an older shim, in words it can read,
+    /// that it must be restarted (`WorkerSessionManager`'s legacy notice);
+    /// everything else goes through `send`.
+    public func sendUnfragmentedToOlderPeer(_ body: Data) throws {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        guard !isClosed else { throw MCPSocketChannelError.closed }
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        try MCPSocketFrameIO.writeFrame(fd: fd, body: body)
     }
 
     /// Idempotent close. Calls `shutdown(SHUT_RDWR)` to unblock concurrent
@@ -629,6 +748,10 @@ public final class MCPSocketClient: @unchecked Sendable {
     private var fd: Int32 = -1
     private var disconnected = false
     private let lock = NSLock()
+    /// Keeps one message's fragments contiguous when writers race.
+    private let sendLock = NSLock()
+    /// Used only by the (single) reader.
+    private let reassembler = FragmentReassembler(channel: .local)
 
     public init(socketURL: URL,
                 logger: Logger = Logger(subsystem: "com.rungie.claude-in-safari",
@@ -636,6 +759,12 @@ public final class MCPSocketClient: @unchecked Sendable {
         self.socketURL = socketURL
         self.logger = logger
     }
+
+    #if DEBUG
+    /// Test hook: the raw fd (-1 until connected), to speak the pre-fragment
+    /// wire format as an older peer would.
+    var testHookFd: Int32 { lock.withLock { fd } }
+    #endif
 
     /// Connect to the socket. Throws `.connectFailed(ENOENT)` when the
     /// socket file isn't there yet (worker not up), so callers can back off
@@ -690,41 +819,44 @@ public final class MCPSocketClient: @unchecked Sendable {
         logger.info("MCPSocketClient connected to \(path, privacy: .public)")
     }
 
-    /// Send one raw frame body. Throws `.closed` if `disconnect()` was called.
-    public func send(_ body: Data) throws {
+    /// Send one message (as fragments). Throws `.closed` if `disconnect()`
+    /// was called.
+    public func send(_ message: Data) throws {
         lock.lock()
         let isDisconnected = disconnected
         let f = fd
         lock.unlock()
         guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
-        try MCPSocketFrameIO.writeFrame(fd: f, body: body)
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        try MCPSocketFrameIO.writeMessage(fd: f, message: message)
     }
 
-    /// Blocking-read the next frame body. Throws `.closed` at EOF or if
-    /// `disconnect()` was called.
+    /// Blocking-read the next whole message. Throws `.closed` at EOF or if
+    /// `disconnect()` was called, `.badFragment` on a refused fragment.
     public func receive() throws -> Data {
         lock.lock()
         let isDisconnected = disconnected
         let f = fd
         lock.unlock()
         guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
-        return try MCPSocketFrameIO.readFrame(fd: f)
+        return try MCPSocketFrameIO.readMessage(fd: f, reassembler: reassembler)
     }
 
-    /// Bounded read of the next frame body: throws `.timeout` if the whole frame
-    /// has not arrived within `timeoutSeconds`. Used by the shim's accept
-    /// handshake, where a connect() that lands in the backlog of a listener
-    /// whose accept loop is not servicing it would otherwise block `receive()`
-    /// forever. A timeout leaves the stream mid-frame-undefined, so the caller
-    /// must `disconnect()` the client afterwards. The no-argument `receive()`
-    /// (long-lived relay reader) is unchanged and still blocks.
+    /// Bounded read of the next whole message: throws `.timeout` if all of
+    /// its fragments have not arrived within `timeoutSeconds`. Used by the
+    /// shim's accept handshake, where a connect() that lands in the backlog
+    /// of a listener whose accept loop is not servicing it would otherwise
+    /// block `receive()` forever. A timeout leaves the stream mid-frame-
+    /// undefined, so the caller must `disconnect()` the client afterwards.
+    /// The no-argument `receive()` (long-lived relay reader) still blocks.
     public func receive(timeoutSeconds: Double) throws -> Data {
         lock.lock()
         let isDisconnected = disconnected
         let f = fd
         lock.unlock()
         guard !isDisconnected, f >= 0 else { throw MCPSocketChannelError.closed }
-        return try MCPSocketFrameIO.readFrame(fd: f, timeoutSeconds: timeoutSeconds)
+        return try MCPSocketFrameIO.readMessage(fd: f, reassembler: reassembler, timeoutSeconds: timeoutSeconds)
     }
 
     /// Idempotent close. Calls `shutdown(SHUT_RDWR)` to unblock concurrent

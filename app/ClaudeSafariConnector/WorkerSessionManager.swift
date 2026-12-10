@@ -15,7 +15,9 @@ import os.log
 //   3. ToolDispatcher    constructed with mcpUuid: <thatSameUuid>
 //   4. MCPServer         over MailboxTransport(<mcpUuid>.mcp.sock connection)
 //
-// and replies `{ "ready": true }` on the accept connection. The shim then
+// and replies `{ "ready": true }` on the accept connection (or, when it
+// refuses, `{ "ready": false, "reason": … }`: it never closes a handshake
+// without a reply; see `WorkerSessionReply`). The shim then
 // connects its relay to <mcpUuid>.mcp.sock; the manager accepts that one
 // connection and runs MCPServer.run() on a detached thread.
 //
@@ -46,13 +48,33 @@ import os.log
 // MARK: - Accept-listener control frames
 
 /// Shim → worker request on the accept connection: which `mcpUuid` to host.
-private struct WorkerSessionRequest: Codable {
+/// Sent as a fragmented message like everything on hop 4 (`MCPShim`).
+struct WorkerSessionRequest: Codable {
     let mcpUuid: String
 }
 
-/// Worker → shim reply on the accept connection once the quartet is up.
-private struct WorkerSessionReady: Codable {
+/// Worker → shim reply on the accept connection. This build ALWAYS replies
+/// to a request it has read: `{"ready": true}` once the quartet is up, or
+/// `{"ready": false, "reason": …}` when it refuses. The shim relies on that:
+/// handshakes that keep closing without any reply for longer than an older
+/// worker's idle grace (`MCPShim.silentCloseOutdatedAfter`) can only be a
+/// pre-fragment worker, which refuses the fragment-framed request silently.
+struct WorkerSessionReply: Codable {
     let ready: Bool
+    /// Why the session was refused (`ready == false` only). For logs.
+    var reason: String?
+
+    static let accepted = WorkerSessionReply(ready: true, reason: nil)
+    static func refused(_ reason: String) -> WorkerSessionReply { WorkerSessionReply(ready: false, reason: reason) }
+
+    /// The wire bytes for this reply. Sorted keys make them deterministic: a
+    /// plain `JSONEncoder` orders keys per process, so anything comparing raw
+    /// reply bytes would flake. Every reply goes through here.
+    func encodedForWire() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(self)
+    }
 }
 
 // MARK: - SessionHandle
@@ -149,8 +171,11 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// fire by hand, so idle-exit is exercised with zero wall-clock waiting.
     private let idleScheduler: IdleScheduler
     /// Grace period after the last session drops before exiting. Init param so
-    /// tests can shrink it; production default 5 s.
+    /// tests can shrink it; production default `defaultIdleGracePeriod`.
     private let idleGracePeriod: TimeInterval
+    /// Production idle grace (5 s). The shim's older-worker floor
+    /// (`MCPShim.silentCloseOutdatedAfter`) is derived from it.
+    static let defaultIdleGracePeriod: TimeInterval = 5.0
     /// What to do when idle-exit fires. Init param so tests inject a flag-flipper
     /// instead of killing the XCTest host; production default `exit(0)`.
     private let onIdleExit: () -> Void
@@ -171,6 +196,10 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// saved page reads (`SavedOutputStore.deleteFiles(forSession:)` for every
     /// session-scoped kind); tests inject a recorder.
     private let onSessionEnded: (String) -> Void
+    /// Monotonic nanoseconds for the legacy notice's bounded relay read
+    /// (`readFirstLegacyRequest`). Injectable so tests drive its deadline
+    /// without waiting.
+    private let legacyNoticeClock: () -> UInt64
 
     /// Production `onSessionEnded` (also called by the `--mcp-stdio` exit
     /// path): for every session-scoped kind, mark the session ended — so a
@@ -187,7 +216,7 @@ final class WorkerSessionManager: @unchecked Sendable {
         windowBridge: WindowControlBridge,
         mailboxesDir: URL,
         logger: Logger,
-        idleGracePeriod: TimeInterval = 5.0,
+        idleGracePeriod: TimeInterval = WorkerSessionManager.defaultIdleGracePeriod,
         onIdleExit: @escaping () -> Void = { exit(0) },
         mayIdleExit: (() -> Bool)? = nil,
         idleScheduler: @escaping IdleScheduler = WorkerSessionManager.dispatchQueueIdleScheduler(),
@@ -197,8 +226,10 @@ final class WorkerSessionManager: @unchecked Sendable {
         },
         onAcceptFailure: @escaping () -> Void = { exit(EXIT_FAILURE) },
         acceptRetrySleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
-        onSessionEnded: @escaping (String) -> Void = WorkerSessionManager.deleteSessionScopedFiles
+        onSessionEnded: @escaping (String) -> Void = WorkerSessionManager.deleteSessionScopedFiles,
+        legacyNoticeClock: @escaping () -> UInt64 = MCPSocketFrameIO.monotonicNanos
     ) {
+        self.legacyNoticeClock = legacyNoticeClock
         self.acceptRetrySleep = acceptRetrySleep
         self.onSessionEnded = onSessionEnded
         self.registry = registry
@@ -287,23 +318,30 @@ final class WorkerSessionManager: @unchecked Sendable {
         let requestBody: Data
         do {
             requestBody = try conn.receive()
+        } catch MCPSocketChannelError.notFragment(let raw) {
+            // A pre-fragment shim (started before the app was updated).
+            answerOlderShim(conn, rawRequest: raw)
+            return
         } catch {
             logger.error("[worker] accept-conn read failed: \(String(describing: error), privacy: .public)")
             return
         }
 
+        // From here on every refusal is SAID (`refuse`), never a silent close:
+        // the shim reads a silent close as "older worker" (WorkerSessionReply).
         guard let request = try? JSONDecoder().decode(WorkerSessionRequest.self, from: requestBody) else {
             logger.error("[worker] malformed session request; rejecting")
+            refuse(conn, "malformed_request")
             return
         }
         let mcpUuid = request.mcpUuid
 
         // The worker has committed to idle-exit: refuse before binding anything.
-        // The request is already read, so the shim sees a clean EOF (no ready),
-        // which it treats as the idle-exit race: re-wake (launchd relaunches the
-        // exited worker) and retry the handshake.
+        // The shim treats the refusal as the idle-exit race: re-wake (launchd
+        // relaunches the exited worker) and retry the handshake.
         if isShuttingDown {
             logger.info("[worker] shutting down; refusing session \(mcpUuid, privacy: .public)")
+            refuse(conn, "shutting_down")
             return
         }
 
@@ -314,15 +352,17 @@ final class WorkerSessionManager: @unchecked Sendable {
             let mcpSockURL = MailboxLocation.mcpSocketURL(appGroupId: AppConstants.appGroupId, mcpUUID: mcpUuid)
         else {
             logger.error("[worker] invalid mcpUuid in session request; rejecting")
+            refuse(conn, "invalid_mcp_uuid")
             return
         }
 
         // Idempotency: if a session for this uuid already exists (a shim
         // reconnect before teardown completed), reject this duplicate rather
-        // than double-bind. The shim treats a closed accept conn as a retry.
+        // than double-bind. The shim treats the refusal as a retry.
         let isDuplicate: Bool = sessionsLock.withLock { sessions[mcpUuid] != nil }
         if isDuplicate {
             logger.error("[worker] session already live for \(mcpUuid, privacy: .public); rejecting duplicate")
+            refuse(conn, "duplicate_session")
             return
         }
 
@@ -333,6 +373,7 @@ final class WorkerSessionManager: @unchecked Sendable {
             try mailbox.start()
         } catch {
             logger.error("[worker] mailbox.start() failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
+            refuse(conn, "mailbox_unavailable")
             return
         }
 
@@ -348,6 +389,7 @@ final class WorkerSessionManager: @unchecked Sendable {
         } catch {
             logger.error("[worker] mcp listener bind failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
             mailbox.stop()
+            refuse(conn, "channel_unavailable")
             return
         }
 
@@ -356,21 +398,21 @@ final class WorkerSessionManager: @unchecked Sendable {
         // new session means the worker is no longer idle, so cancel the timer
         // armed by a prior last-session drop (plan §5). The same critical
         // section checks `shuttingDown`: if idle-exit committed first, this
-        // session is refused (resources torn down, no {ready} sent, accept
+        // session is refused (resources torn down, a refusal sent, accept
         // connection closed by the defer above) and the shim retries.
         guard admitSession(handle) else {
             logger.info("[worker] shutting down; refusing session \(mcpUuid, privacy: .public) at admission")
             handle.teardown()
+            refuse(conn, "shutting_down")
             return
         }
 
         // Reply {ready:true} on the accept connection.
         do {
-            let readyBody = try JSONEncoder().encode(WorkerSessionReady(ready: true))
-            try conn.send(readyBody)
+            try conn.send(try WorkerSessionReply.accepted.encodedForWire())
         } catch {
             logger.error("[worker] failed to send ready for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
-            removeAndTeardown(mcpUuid: mcpUuid)
+            removeAndTeardown(mcpUuid: mcpUuid, sessionRan: false)
             return
         }
 
@@ -403,15 +445,137 @@ final class WorkerSessionManager: @unchecked Sendable {
             relayConn = try mcpListener.accept(timeoutSeconds: 10)
         } catch MCPSocketChannelError.timeout {
             logger.error("[worker] relay accept timed out for \(mcpUuid, privacy: .public); tearing down orphaned session")
-            removeAndTeardown(mcpUuid: mcpUuid)
+            removeAndTeardown(mcpUuid: mcpUuid, sessionRan: false)
             return
         } catch {
             logger.error("[worker] relay accept failed for \(mcpUuid, privacy: .public): \(String(describing: error), privacy: .public)")
-            removeAndTeardown(mcpUuid: mcpUuid)
+            removeAndTeardown(mcpUuid: mcpUuid, sessionRan: false)
             return
         }
 
         runSession(handle: handle, relayConn: relayConn)
+    }
+
+    /// Say why a session request was refused (a fragmented
+    /// `{"ready": false, "reason": …}`), best effort.
+    private func refuse(_ conn: MCPSocketConnection, _ reason: String) {
+        do {
+            try conn.send(try WorkerSessionReply.refused(reason).encodedForWire())
+        } catch {
+            logger.error("[worker] could not send refusal (\(reason, privacy: .public)): \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: - Older shim (pre-fragment build)
+
+    /// How long the legacy notice waits for an older shim's relay connection.
+    static let legacyRelayAcceptTimeout: TimeInterval = 10
+
+    /// How long, in total, the legacy notice waits on the relay for the older
+    /// shim's first request, across every notification it skips.
+    static let legacyRequestReadTimeout: TimeInterval = 10
+
+    /// Most notification frames (no `id`) skipped while waiting for the
+    /// older shim's first request.
+    static let legacyMaxSkippedNotifications = 8
+
+    /// An older shim (started before the app was updated) sent its session
+    /// request as a raw, unfragmented frame. It cannot be served, and left
+    /// alone it retries the handshake for its whole 50 s budget on every
+    /// request. Instead, speak its old protocol just long enough to fail fast
+    /// with the remedy: reply `{"ready": true}` raw; accept its relay on
+    /// `<mcpUuid>.mcp.sock`; skip the notifications it relays first (a fresh
+    /// older shim connects its relay lazily on `notifications/initialized`),
+    /// answer its first request (a line with an `id`) with a JSON-RPC error
+    /// keyed to that id saying to restart the MCP client; close. The older
+    /// shim writes that error to its client, then exits on the EOF, so the
+    /// client's restart runs this build. The relay read is bounded
+    /// (`legacyRequestReadTimeout` in total, `legacyMaxSkippedNotifications`
+    /// notifications); on any failure the relay is closed unanswered and the
+    /// older shim exits on the EOF. Nothing else is bound (no mailbox, no
+    /// session), a uuid with a live session is left alone, and on every exit
+    /// path the idle-exit timer is re-armed (if no session is live), so a
+    /// worker that only ever answered older shims still exits.
+    ///
+    /// The relay socket is `<mailboxesDir>/<mcpUuid>.mcp.sock`; in production
+    /// `mailboxesDir` is the App-Group mailboxes directory, so that is the
+    /// path `MailboxLocation.mcpSocketURL` resolves (and tests can drive this
+    /// path in a temp directory).
+    private func answerOlderShim(_ conn: MCPSocketConnection, rawRequest: Data) {
+        defer { rearmIdleExitIfNeeded() }
+        guard
+            let request = try? JSONDecoder().decode(WorkerSessionRequest.self, from: rawRequest),
+            CrockfordId.isValid(request.mcpUuid),
+            !sessionsLock.withLock({ sessions[request.mcpUuid] != nil })
+        else {
+            logger.error("[worker] unframed session request that is not a usable legacy request; closing")
+            return
+        }
+        logger.error("[worker] shim for \(request.mcpUuid, privacy: .public) is an older build; sending the restart notice")
+        let listener = MCPSocketListener(
+            socketURL: mailboxesDir.appendingPathComponent("\(request.mcpUuid).mcp.sock"),
+            logger: Logger(subsystem: "com.rungie.claude-in-safari", category: "WorkerLegacyNotice")
+        )
+        do {
+            try listener.start(backlog: 1)
+            defer { listener.stop() }
+            try conn.sendUnfragmentedToOlderPeer(Data(#"{"ready":true}"#.utf8))
+            conn.close()
+            let relay = try listener.accept(timeoutSeconds: Self.legacyRelayAcceptTimeout)
+            defer { relay.close() }
+            guard let requestLine = try readFirstLegacyRequest(relay) else {
+                logger.error("[worker] older shim \(request.mcpUuid, privacy: .public) sent only notifications; closing without the notice")
+                return
+            }
+            try relay.sendUnfragmentedToOlderPeer(Self.olderShimNotice(requestLine: requestLine))
+        } catch {
+            logger.error("[worker] legacy notice for \(request.mcpUuid, privacy: .public) failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// The older shim's first request line on `relay`, skipping at most
+    /// `legacyMaxSkippedNotifications` frames that carry no `id`, all within
+    /// one `legacyRequestReadTimeout` deadline (on `legacyNoticeClock`).
+    /// nil when only notifications came (or a fragment, which an older shim
+    /// never sends). Throws `.timeout` when the deadline passes first.
+    private func readFirstLegacyRequest(_ relay: MCPSocketConnection) throws -> Data? {
+        let window = UInt64(Self.legacyRequestReadTimeout * 1_000_000_000)
+        let (deadline, overflow) = legacyNoticeClock().addingReportingOverflow(window)
+        for _ in 0...Self.legacyMaxSkippedNotifications {
+            let line: Data
+            do {
+                _ = try relay.receive(deadlineNanos: overflow ? UInt64.max : deadline, clock: legacyNoticeClock)
+                return nil
+            } catch MCPSocketChannelError.notFragment(let raw) {
+                line = raw
+            }
+            if Self.jsonRPCId(in: line) != nil { return line }
+        }
+        return nil
+    }
+
+    /// The `id` of a JSON-RPC line (a string or a number), nil for a
+    /// notification or a line that is not a JSON object.
+    private static func jsonRPCId(in line: Data) -> Any? {
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let id = object["id"], id is String || id is NSNumber else { return nil }
+        return id
+    }
+
+    /// The JSON-RPC error line an older shim relays to its client, keyed to
+    /// the request's `id` (`null` when there is none).
+    static func olderShimNotice(requestLine: Data) -> Data {
+        let notice: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": jsonRPCId(in: requestLine) ?? NSNull(),
+            "error": [
+                "code": -32603,
+                "message": "MCP Connector was updated, but this MCP server process is still the older version. "
+                    + "Restart Claude Code (or Claude Desktop) to pick up the new MCP server."
+            ] as [String: Any]
+        ]
+        let body = (try? JSONSerialization.data(withJSONObject: notice, options: [.sortedKeys])) ?? Data()
+        return body + Data("\n".utf8)
     }
 
     /// Construct the dispatcher + server for the session and drive
@@ -455,16 +619,22 @@ final class WorkerSessionManager: @unchecked Sendable {
         // timer (plan §5): the worker stays alive for the grace period to serve
         // any imminent reconnect, then exit(0)s for launchd to reclaim.
         relayConn.close()
-        removeAndTeardown(mcpUuid: mcpUuid)
+        removeAndTeardown(mcpUuid: mcpUuid, sessionRan: true)
         logger.info("[worker] session \(mcpUuid, privacy: .public) ended; worker alive pending idle-exit")
     }
 
     /// Remove a session from the map and tear down its resources. Idempotent.
     /// When this drains the LAST session, arm the idle-exit timer (plan §5) so
     /// the demand-launched worker exits cleanly and launchd reclaims it.
-    /// A session that was live also gets `onSessionEnded` (its saved page
-    /// reads are deleted), after its sockets are gone.
-    private func removeAndTeardown(mcpUuid: String) {
+    ///
+    /// `sessionRan` is true only from `runSession` (the session's MCPServer
+    /// ran): only then does the session also get `onSessionEnded` (marked
+    /// ended, so it can never save again, and its saved files deleted), after
+    /// its sockets are gone. A session torn down before it ran (the {ready}
+    /// reply or the relay accept failed) wrote nothing, and the shim keeps
+    /// one `mcpUuid` for its whole life and retries the handshake with it, so
+    /// marking it ended would refuse every save of the retried, live session.
+    private func removeAndTeardown(mcpUuid: String, sessionRan: Bool) {
         let handle: SessionHandle? = sessionsLock.withLock {
             let h = sessions[mcpUuid]
             sessions[mcpUuid] = nil
@@ -473,7 +643,7 @@ final class WorkerSessionManager: @unchecked Sendable {
         }
         guard let handle else { return }
         handle.teardown()
-        onSessionEnded(mcpUuid)
+        if sessionRan { onSessionEnded(mcpUuid) }
     }
 
     /// Arm (or re-arm) the idle-exit timer. CALLER MUST HOLD `sessionsLock`.
@@ -501,12 +671,13 @@ final class WorkerSessionManager: @unchecked Sendable {
     ///
     /// What remains is the accept→insert gap on the OTHER side of the latch: a
     /// connection accepted before the latch whose quartet is still being built
-    /// is refused at `admitSession` (resources torn down, no {ready}), and one
-    /// already in flight is refused up front. Either way the shim sees a clean
-    /// EOF (or reset) before {ready}, which MCPShim treats as a transient
-    /// pre-ready refusal: it re-sends the XPC wakeup, so launchd relaunches the
-    /// worker, and repeats the handshake under an exponential back-off bounded
-    /// by the call deadline (`MCPShim.driveHandshake`, plan §4c).
+    /// is refused at `admitSession` (resources torn down, a `shutting_down`
+    /// refusal sent), and one already in flight is refused up front. Either
+    /// way the shim sees a refusal (or, if `exit` wins the race, an EOF or
+    /// reset) before {ready}, which MCPShim treats as a transient pre-ready
+    /// refusal: it re-sends the XPC wakeup, so launchd relaunches the worker,
+    /// and repeats the handshake under an exponential back-off bounded by the
+    /// call deadline (`MCPShim.driveHandshake`, plan §4c).
     private func armIdleExitLocked() {
         idleWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
@@ -558,10 +729,24 @@ final class WorkerSessionManager: @unchecked Sendable {
         sessionsLock.withLock {
             guard !shuttingDown else { return false }
             sessions[handle.mcpUuid] = handle
+            admittedSessionIds.insert(handle.mcpUuid)
             idleWorkItem?.cancel()
             idleWorkItem = nil
             return true
         }
+    }
+
+    /// Every `mcpUuid` this worker process has ever admitted (live or ended),
+    /// guarded by `sessionsLock`. One short string per session over the
+    /// process's life, so it stays small.
+    private var admittedSessionIds = Set<String>()
+
+    /// True iff this worker process has admitted a session for `mcpUuid` at
+    /// any point (it may since have ended). The startup sweep of saved files
+    /// skips such sessions' files whatever their modification dates. Safe from
+    /// any thread.
+    func hasAdmittedSession(_ mcpUuid: String) -> Bool {
+        sessionsLock.withLock { admittedSessionIds.contains(mcpUuid) }
     }
 
     /// Re-arm the idle-exit timer if sessions are empty. Called by the
@@ -619,7 +804,14 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// sentinel's mailbox/listener were never started, so their `stop()`s are
     /// no-ops), including `onSessionEnded`.
     func testHookEndSession(mcpUuid: String) {
-        removeAndTeardown(mcpUuid: mcpUuid)
+        removeAndTeardown(mcpUuid: mcpUuid, sessionRan: true)
+    }
+
+    /// Tear a session down through the production `removeAndTeardown` path
+    /// the way a failed {ready} reply or relay accept does: before it ran, so
+    /// without `onSessionEnded`.
+    func testHookAbortSessionBeforeRun(mcpUuid: String) {
+        removeAndTeardown(mcpUuid: mcpUuid, sessionRan: false)
     }
     #endif
 }

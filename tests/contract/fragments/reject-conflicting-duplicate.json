@@ -1,0 +1,41 @@
+{
+    "description": "A duplicate seq with different content rejects and discards the set; a later fragment starts a new set.",
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 4,
+                "data": "YWI="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 4,
+                "data": "eno="
+            },
+            "expect": "rejected:conflicting_duplicate"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "f-1",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 4,
+                "data": "Y2Q="
+            },
+            "expect": "pending"
+        }
+    ]
+}

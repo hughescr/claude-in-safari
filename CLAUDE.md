@@ -54,12 +54,29 @@ language — and the two definitions must stay in lockstep:
 - Swift: [`app/Shared/MailboxProtocol.swift`](app/Shared/MailboxProtocol.swift)
   — `Envelope` enum + `Codable` + `MailboxFraming`.
 
+Below the envelope, EVERY message on every hop (app → extension via
+`dispatchMessage`, extension → appex, appex → app mailbox, worker ↔ shim)
+travels as fragments and is reassembled on arrival — one send path, one
+receive path, no message size limit. The fragment layer is part of the same
+lockstep contract, one splitter + one reassembler per language (never add a
+per-hop copy):
+
+- TS: [`src/shared/fragment.ts`](src/shared/fragment.ts) — `Fragment`,
+  `zodFragment`, `splitMessage`, `FragmentReassembler`.
+- Swift: [`app/Shared/Fragment.swift`](app/Shared/Fragment.swift) —
+  `Fragment`, `FragmentCodec`, `FragmentReassembler` (Foundation-only and
+  self-contained: the fixture validator compiles it standalone).
+
 The fixture corpus under
 [`tests/contract/fixtures/`](tests/contract/fixtures/) is the executable
-spec: every example must round-trip through both parsers. The
+spec: every example must round-trip through both parsers. The golden
+fragments under [`tests/contract/fragments/`](tests/contract/fragments/)
+must split and reassemble identically in both languages. The
 cross-language gate is
-[`app/scripts/validate-fixtures.swift`](app/scripts/validate-fixtures.swift),
-runnable as `bun run validate:swift-fixtures`. Any change to one side
+[`app/scripts/validate-fixtures.swift`](app/scripts/validate-fixtures.swift)
+plus [`app/scripts/validate-fragment-fixtures/main.swift`](app/scripts/validate-fragment-fixtures/main.swift)
+(compiled with the production `Fragment.swift`), both run by
+`bun run validate:swift-fixtures`. Any change to one side
 that the other doesn't match makes that script fail.
 
 See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the public protocol
@@ -113,8 +130,11 @@ public entry-point per module; deeper paths are private.
    the fixtures.
 3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
    CLI Swift script that decodes/re-encodes the same fixtures via the
-   Swift `Envelope` Codable. This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 542 tests across 27 suites) —
+   Swift `Envelope` Codable, then a validator compiled with the production
+   `app/Shared/Fragment.swift` that checks the golden fragments under
+   `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
+   checks on the TS side). This is the cross-language drift gate.
+4. **Swift unit tests** (`xcodebuild test`, 617 tests across 33 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -313,7 +333,8 @@ sandboxed-TCC permission model are documented in
   tool".
 - **Change the wire shape** — both `src/shared/envelope.ts` and
   `app/Shared/MailboxProtocol.swift`, then refresh fixtures and run
-  the validator.
+  the validator. For the fragment layer, both `src/shared/fragment.ts`
+  and `app/Shared/Fragment.swift`, plus `tests/contract/fragments/`.
 - **Debug the Safari side** — `src/extension/background/index.ts` is
   the background-page composition root; logs surface in Safari's
   Develop → Web Extension Background Pages inspector.
@@ -339,9 +360,7 @@ sandboxed-TCC permission model are documented in
   `ToolDispatcher.postProcess` / `postProcessStep` is the ONE result
   post-processing path (top-level calls and every `browser_batch` step), and
   `MCPServer.buildContentBlocks` the ONE `dataUrl` → image-block lifter (it
-  also lays out batch steps); never add a parallel copy for batches. Frame
-  budgeting (worst-case wire bytes, batch frame shares) lives in
-  `src/shared/wire-budget.ts`.
+  also lays out batch steps); never add a parallel copy for batches.
 - **Shim / SMAppService worker (TCC attribution)** — the launch
   discriminator is `App.swift main()`; the shim is `MCPShim.swift`; the
   demand-launched multiplex worker + per-session quartet + idle-exit is

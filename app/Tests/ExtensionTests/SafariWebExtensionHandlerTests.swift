@@ -1,6 +1,6 @@
 // MARK: - Why this suite is not wired into ConnectorTests
 //
-// All three files in ExtensionTests/ use `@testable import Extension`.
+// This file (the only one in ExtensionTests/) uses `@testable import Extension`.
 // Linking a test bundle against an `Extension` target that has
 // `PRODUCT_TYPE = bundle.app-extension` requires XCTest's BUNDLE_LOADER /
 // TEST_HOST mechanism to point at the .appex's executable — but that
@@ -10,9 +10,10 @@
 // unreliable even if they build.
 //
 // The wired suites (BridgeTests/, SwiftIPCTests/, UITests/) already cover
-// the shared MailboxFraming round-trip and the bridge / first-launch paths.
-// The gap here is the .appex-side adapter only (SafariWebExtensionHandler,
-// MailboxClient, and the lifecycle-broadcast helper).
+// the fragment layer, the appex's forwarding and broadcast (`AppexForwarder`
+// and `MailboxClient`, which live in app/Shared for that reason), and the
+// bridge / first-launch paths. The gap here is the thin
+// `SafariWebExtensionHandler` adapter only.
 //
 // To wire this suite later, add a second xctest target to project.yml
 // following the ConnectorTests shape, but with:
@@ -35,66 +36,17 @@ import XCTest
 @testable import Extension
 @testable import ClaudeSafariConnector
 
-/// Tests for `SafariWebExtensionHandler.decodeEnvelope` /
-/// `encodeToolResponseAsAny`. These exercise the codable surface
-/// without spinning up a real `NSExtensionContext` (which the test
-/// runner can't fabricate cleanly outside an actual extension host).
+/// Tests for `SafariWebExtensionHandler.encodeToolResponseAsAny` (the
+/// per-fragment ack) and the show-UI helpers, without spinning up a real
+/// `NSExtensionContext` (which the test runner can't fabricate cleanly
+/// outside an actual extension host). The fragment decoding and forwarding
+/// the handler delegates to (`FragmentCodec`, `AppexForwarder`,
+/// `MailboxClient`) live in `app/Shared` and are covered by the wired
+/// `FragmentTests` / `FragmentTransportTests`.
 ///
 /// This suite is not wired into `ConnectorTests` — see the comment at
 /// the top of this file for why and how to enable it.
 final class SafariWebExtensionHandlerTests: XCTestCase {
-
-    // MARK: - decodeEnvelope
-
-    func testDecodeFromDictionary() throws {
-        let id = "abcd"
-        let dict: [String: Any] = [
-            "v": 2,
-            "id": id,
-            "kind": "tool_request",
-            "mcpUuid": "A1B2C3D4E5F6",
-            "tool": "tabs_context",
-            "params": [:]
-        ]
-        let (env, parsedId) = try SafariWebExtensionHandler.decodeEnvelope(fromUserInfoValue: dict)
-        XCTAssertEqual(parsedId, id)
-        guard case .toolRequest(let req) = env else {
-            XCTFail("expected toolRequest, got \(env)")
-            return
-        }
-        XCTAssertEqual(req.id, id)
-        XCTAssertEqual(req.tool, "tabs_context")
-    }
-
-    func testDecodeFromJSONString() throws {
-        let id = "json-id-1"
-        let json = """
-            {"v":2,"id":"\(id)","kind":"tool_request","mcpUuid":"A1B2C3D4E5F6","tool":"navigate","params":{"url":"about:blank"}}
-            """
-        let (env, parsedId) = try SafariWebExtensionHandler.decodeEnvelope(fromUserInfoValue: json)
-        XCTAssertEqual(parsedId, id)
-        guard case .toolRequest = env else {
-            XCTFail("expected toolRequest")
-            return
-        }
-    }
-
-    func testDecodeUnsupportedTypeThrows() {
-        XCTAssertThrowsError(
-            try SafariWebExtensionHandler.decodeEnvelope(fromUserInfoValue: 42)
-        )
-    }
-
-    func testDecodeUnknownKindThrows() {
-        let dict: [String: Any] = [
-            "v": 2,
-            "id": "x",
-            "kind": "not_a_kind"
-        ]
-        XCTAssertThrowsError(
-            try SafariWebExtensionHandler.decodeEnvelope(fromUserInfoValue: dict)
-        )
-    }
 
     // MARK: - encodeToolResponseAsAny
 

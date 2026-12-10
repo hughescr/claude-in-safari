@@ -2,37 +2,12 @@ import { describe, expect, it } from 'bun:test';
 import {
     FULL_OUTPUT_MAX,
     type PlainReadPageNode,
-    fullOutputBudget,
     serializeTreeWithinBudget
 } from '@/extension/dom/full-output';
-import { FRAME_HEADROOM_BYTES, FRAME_MAX_BYTES, jsonWireWeight, wireWeight } from '@/shared';
 
-describe('fullOutputBudget', () => {
-    it('is the 5,000,000 cap for a small inline result', () => {
-        expect(fullOutputBudget({ text: 'small' })).toBe(FULL_OUTPUT_MAX);
-    });
-
-    it('shrinks so inline + full stay inside the 16 MiB frame', () => {
-        // A max_chars = 5,000,000 inline read of CJK text: ~15 MB worst case.
-        const inline = { name: '中'.repeat(4_900_000) };
-        const budget = fullOutputBudget(inline);
-        expect(budget).toBeLessThan(FULL_OUTPUT_MAX);
-        expect(jsonWireWeight(inline) + budget).toBeLessThanOrEqual(FRAME_MAX_BYTES - FRAME_HEADROOM_BYTES);
-    });
-
-    it('defaults the frame share to the whole frame minus headroom', () => {
-        const inline = { text: 'x'.repeat(100) };
-        expect(fullOutputBudget(inline)).toBe(fullOutputBudget(inline, FRAME_MAX_BYTES - FRAME_HEADROOM_BYTES));
-    });
-
-    it('takes a smaller frame share (a batched read) and counts the inline result against it', () => {
-        const inline = { text: 'x'.repeat(100) };
-        expect(fullOutputBudget(inline, 1_000_000)).toBe(1_000_000 - jsonWireWeight(inline));
-        expect(fullOutputBudget(inline, 50)).toBeLessThanOrEqual(0);
-    });
-
-    it('goes to zero or below when the inline result alone fills the frame', () => {
-        expect(fullOutputBudget({ text: '\u0001'.repeat(3_000_000) })).toBeLessThanOrEqual(0);
+describe('FULL_OUTPUT_MAX', () => {
+    it('is 5,000,000', () => {
+        expect(FULL_OUTPUT_MAX).toBe(5_000_000);
     });
 });
 
@@ -64,26 +39,35 @@ describe('serializeTreeWithinBudget', () => {
         expect(serializeTreeWithinBudget(null, 10)).toEqual({ json: 'null', truncated: false });
     });
 
-    it('cuts in document order, keeps valid JSON, and stays within budget', () => {
+    it('cuts in document order, keeps valid JSON, and stays within the character budget', () => {
         const full = serializeTreeWithinBudget(sample, 10_000).json;
-        for(let budget = 0; budget <= wireWeight(full); budget += 7) {
+        for(let budget = 0; budget <= full.length; budget += 7) {
             const out = serializeTreeWithinBudget(sample, budget);
-            // 'null' (weight 4) is the floor when not even the root fits.
-            expect(wireWeight(out.json)).toBeLessThanOrEqual(Math.max(budget, 4));
+            // 'null' (4 characters) is the floor when not even the root fits.
+            expect(out.json.length).toBeLessThanOrEqual(Math.max(budget, 4));
             const parsed = JSON.parse(out.json) as PlainReadPageNode | null;
             if(parsed !== null) {
                 expect(parsed.name).toBe('root');
             }
-            expect(out.truncated).toBe(budget < wireWeight(full));
+            expect(out.truncated).toBe(budget < full.length);
         }
     });
 
     it('drops later siblings before earlier ones (pre-order cut)', () => {
         const full = serializeTreeWithinBudget(sample, 10_000).json;
-        const out = serializeTreeWithinBudget(sample, wireWeight(full) - 10);
+        const out = serializeTreeWithinBudget(sample, full.length - 10);
         const parsed = JSON.parse(out.json) as PlainReadPageNode;
         expect(out.truncated).toBe(true);
         expect(parsed.children.map(c => c.name)).toEqual(['a', 'b']);
         expect(parsed.children[0]?.children.map(c => c.name)).toEqual(['a1', 'a2']);
+    });
+
+    it('measures JS string length, so multi-byte and escaped characters count once per code unit', () => {
+        const tree = node('root', [node('中'.repeat(10)), node('"'.repeat(10))]);
+        const full = serializeTreeWithinBudget(tree, 10_000).json;
+        const out = serializeTreeWithinBudget(tree, full.length);
+        expect(out.truncated).toBe(false);
+        expect(out.json).toBe(full);
+        expect(serializeTreeWithinBudget(tree, full.length - 1).truncated).toBe(true);
     });
 });

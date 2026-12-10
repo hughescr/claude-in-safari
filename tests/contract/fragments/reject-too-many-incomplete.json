@@ -1,0 +1,58 @@
+{
+    "description": "At the incomplete-set limit a new multi-fragment message is refused, but a single-fragment message still completes.",
+    "options": {
+        "maxIncompleteSets": 1
+    },
+    "steps": [
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "a",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "YQ=="
+            },
+            "expect": "pending"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "b",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 2,
+                "bytes": 2,
+                "data": "Yg=="
+            },
+            "expect": "rejected:too_many_incomplete"
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "c",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 0,
+                "total": 1,
+                "bytes": 1,
+                "data": "Yw=="
+            },
+            "expect": "complete",
+            "messageBase64": "Yw=="
+        },
+        {
+            "fragment": {
+                "kind": "fragment",
+                "id": "a",
+                "mcpUuid": "A1B2C3D4E5F6",
+                "seq": 1,
+                "total": 2,
+                "bytes": 2,
+                "data": "QQ=="
+            },
+            "expect": "complete",
+            "messageBase64": "YUE="
+        }
+    ]
+}

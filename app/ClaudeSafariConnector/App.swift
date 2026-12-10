@@ -409,8 +409,8 @@ struct ClaudeSafariConnectorApp {
     /// that launchd uses to demand-spawn this mode.
     private static func runWorkerMode() {
         // Captured once, before any session can be accepted: the startup
-        // sweep deletes session-scoped saved files modified before this, which
-        // no session of this worker can own.
+        // sweep deletes session-scoped saved files modified before this,
+        // except those of sessions this worker has admitted.
         let workerStartedAt = Date()
 
         // .accessory FIRST (mirrors the spike worker + runMCPServerMode): keep
@@ -620,9 +620,16 @@ struct ClaudeSafariConnectorApp {
                     // Saved page reads left by sessions of earlier processes
                     // (crash, SIGKILL, stdout-fault exit): everything modified
                     // before this worker started. Sessions are already being
-                    // served by now, but every one of their files is newer.
+                    // served by now; their files are spared by session id
+                    // (`hasAdmittedSession`), not by date, so a clock step
+                    // back or a late sweep cannot remove them. Also every
+                    // kind's hidden temp files from before this worker
+                    // started (a write cut off between write and rename).
                     _ = sweepControl.runEntry {
-                        SavedOutputStore.sweepSessionScopedKinds(workerStartedAt: workerStartedAt)
+                        SavedOutputStore.sweepAtWorkerStart(
+                            workerStartedAt: workerStartedAt,
+                            isAdmittedSession: manager.hasAdmittedSession
+                        )
                     }
                 }
             )

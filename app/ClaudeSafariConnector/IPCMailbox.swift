@@ -7,14 +7,17 @@ import os.log
 /// Owns a Unix domain socket inside the App Group container. The .app
 /// (this side) `bind`/`listen`s; the .appex's `MailboxClient` (P10) connects.
 /// At most one client at a time per mailbox — which is the correct model:
-/// the .appex opens one transient connection per dispatchMessage response.
-/// Multiple MCP server processes each own their own `IPCMailbox` instance,
-/// bound at distinct per-UUID paths under `<App Group>/mailboxes/`.
+/// the .appex opens one transient connection per FRAGMENT and writes one
+/// frame on it. Multiple MCP server processes each own their own
+/// `IPCMailbox` instance, bound at distinct per-UUID paths under
+/// `<App Group>/mailboxes/`. The mailbox never writes to its peer.
 ///
 /// Threading model:
 ///  - All socket I/O runs on a dedicated `DispatchQueue` (`ipcQueue`).
-///  - Inbound envelopes are pushed into a `[Envelope]` continuation buffer
-///    consumed by `receiveAny()` and the dispatcher's `awaitResponse(id:)`.
+///  - Each frame is one fragment; the mailbox's `FragmentReassembler`
+///    (which outlives the transient connections) rebuilds each envelope,
+///    which is then routed to the dispatcher's `awaitResponse(id:)`, the
+///    `onEnvelope` hook, or a `receiveAny()` waiter.
 ///  - Public surface is `actor`-free for now to keep callsite ergonomics
 ///    simple (Swift 5.9). Internal state mutation is serialized via the
 ///    `ipcQueue`.
@@ -115,15 +118,25 @@ final class IPCMailbox: @unchecked Sendable {
     /// FIFO order is preserved: connections are queued and drained in arrival
     /// order so no sender is indefinitely starved.
     ///
-    /// Capped at `maxPendingClientFds` (16). Realistic steady-state concurrency
-    /// is 2–4 (one parallel-tool-call burst per MCP server). If the queue
-    /// overflows, the incoming fd is closed immediately with a warning log.
-    /// Exceeding 16 pending connections indicates a wedged active peer or a
-    /// pathological client; dropping is preferable to fd exhaustion.
+    /// Capped at `maxPendingClientFds` (16) so a burst cannot exhaust fds.
+    /// When it is full the mailbox stops ACCEPTING (the listen source is
+    /// suspended; see `acceptPaused`) instead of accepting and closing: a
+    /// sender whose small frame fit in the socket buffer would otherwise see
+    /// a successful write while its fragment was dropped unread. Further
+    /// connections wait in the kernel listen queue (`listenBacklog`); when
+    /// that is full too, `connect(2)` fails with `ECONNREFUSED`, which the
+    /// appex retries briefly and then reports as undeliverable.
     private var _pendingClientFds: [Int32] = []
-    /// Maximum number of accepted-but-not-yet-promoted client fds we hold
-    /// before dropping incoming connections. See `pendingClientFds`.
+    /// Maximum number of accepted-but-not-yet-promoted client fds we hold.
+    /// See `_pendingClientFds`.
     private static let maxPendingClientFds = 16
+    /// True while the listen source is suspended because
+    /// `_pendingClientFds` is full. Only touched on `ipcQueue`.
+    private var acceptPaused = false
+    /// Kernel listen queue length (`SOMAXCONN`). Every fragment the appex
+    /// forwards is its own connection, so a burst of concurrent messages can
+    /// queue many connections at once; the old value of 8 refused them.
+    static let listenBacklog: Int32 = SOMAXCONN
 
     private var listenSource: DispatchSourceRead?
     private var readSource: DispatchSourceRead?
@@ -190,17 +203,29 @@ final class IPCMailbox: @unchecked Sendable {
     typealias TimeoutScheduler = (_ delay: TimeInterval, _ work: DispatchWorkItem) -> Void
     private let timeoutScheduler: TimeoutScheduler
 
+    /// Puts the appex's fragments back into envelopes. Fragments of one
+    /// message arrive on separate transient connections, possibly out of
+    /// order, so this outlives every connection; it is cleared on `stop()`.
+    /// Only touched on `ipcQueue`.
+    private let reassembler: FragmentReassembler
+
+    /// True while a reassembly-expiry sweep is scheduled.
+    private var reassemblyExpiryArmed = false
+
     /// Initialize a mailbox targeting a specific socket URL.
     /// The lock file will be at `<socketURL.path>.lock`.
     /// Production uses `init(appGroupId:mcpUUID:)` with real timeout scheduling.
+    /// `clock` drives fragment-reassembly expiry (tests inject a fake one).
     init(
         socketURL: URL,
         timeoutScheduler: @escaping TimeoutScheduler = { delay, work in
             DispatchQueue.global().asyncAfter(deadline: .now() + delay, execute: work)
-        }
+        },
+        clock: @escaping () -> TimeInterval = FragmentReassembler.monotonicSeconds
     ) {
         self.socketURL = socketURL
         self.timeoutScheduler = timeoutScheduler
+        self.reassembler = FragmentReassembler(now: clock)
     }
 
     private func scheduleTimeout(_ delay: TimeInterval, action: @escaping () -> Void) {
@@ -212,6 +237,8 @@ final class IPCMailbox: @unchecked Sendable {
         // client is still attached): nothing else can reference us now, so
         // cancel the dispatch sources (their by-value cancel handlers close
         // the listen/client fds) and close the plain fds directly.
+        // A suspended dispatch source must be resumed before it is released.
+        if acceptPaused { listenSource?.resume() }
         listenSource?.cancel()
         readSource?.cancel()
         for fd in _pendingClientFds { close(fd) }
@@ -234,7 +261,14 @@ final class IPCMailbox: @unchecked Sendable {
         let readinessWaiters: Int
         let deliveries: Int
         let connections: Int
+        /// Incomplete fragment sets held by the reassembler.
+        let pendingFragmentSets: Int
+        /// Fragments seen so far (any outcome).
+        let fragments: Int
+        /// Accept is paused because the pending-connection queue is full.
+        let acceptPaused: Bool
     }
+    private var testFragments = 0
     private var testDeliveries = 0
     private var testConnections = 0
     private var testObservers: [(predicate: (TestState) -> Bool, done: () -> Void)] = []
@@ -253,7 +287,9 @@ final class IPCMailbox: @unchecked Sendable {
             connected: isConnected, ready: isBgPageReady, pendingClients: _pendingClientFds.count,
             receiveWaiters: nextEnvelopeWaiters.count, responseWaiters: pendingResponses.count,
             connectionWaiters: firstConnectionWaiters.count, readinessWaiters: bgPageReadyWaiters.count,
-            deliveries: testDeliveries, connections: testConnections
+            deliveries: testDeliveries, connections: testConnections,
+            pendingFragmentSets: reassembler.pendingCount, fragments: testFragments,
+            acceptPaused: acceptPaused
         )
         let completed = testObservers.filter { $0.predicate(state) }
         testObservers.removeAll { $0.predicate(state) }
@@ -497,16 +533,12 @@ final class IPCMailbox: @unchecked Sendable {
             // in the unified log without aborting startup.
             logger.error("chmod(0o600) on socket failed: \(errno, privacy: .public) at path \(path, privacy: .public)")
         }
-        // Backlog of 8: the kernel queues up to 8 pending connections before
-        // returning ECONNREFUSED to new callers. This matters under Phase 3
-        // parallel tool calls — the .appex JS dispatches multiple
-        // `beginRequest` invocations concurrently, each creating a fresh
-        // `MailboxClient` that connects to post its response. Without a
-        // generous backlog, the second+ concurrent connections would be
-        // refused by the kernel while the host is still reading the first.
-        // Eight is an arbitrary safe bound; typical in-flight tool call
-        // parallelism is 2–4.
-        guard listen(fd, 8) == 0 else {
+        // Backlog `listenBacklog` (SOMAXCONN): the kernel queues that many
+        // pending connections before `connect(2)` fails with ECONNREFUSED.
+        // Every fragment the appex forwards is its own transient connection,
+        // so concurrent messages (parallel tool calls, a broadcast heartbeat)
+        // can queue several at once while the mailbox reads the active one.
+        guard listen(fd, Self.listenBacklog) == 0 else {
             let e = errno
             close(fd)
             // We hold the lock and own the bind on `socketURL`; nothing
@@ -633,6 +665,11 @@ final class IPCMailbox: @unchecked Sendable {
             for fd in self._pendingClientFds { close(fd) }
             self._pendingClientFds.removeAll()
             self._closeClientLocked()
+            // Incomplete messages die with the mailbox.
+            self.reassembler.clear()
+            // A suspended source never runs its cancel handler (which
+            // closes the listen fd), and must be resumed before release.
+            self.resumeAcceptingIfPaused()
             self.listenSource?.cancel()
             self.listenSource = nil
             // The cancel handler closes the fd (captured by value). Reset the
@@ -668,53 +705,6 @@ final class IPCMailbox: @unchecked Sendable {
                 close(self.lockFd)
                 self.lockFd = -1
             }
-        }
-    }
-
-    // MARK: - Write helpers
-
-    // Handle EAGAIN by waiting for write readiness; large frames
-    // (e.g. computer.screenshot's ~200 KiB dataUrl) routinely exceed
-    // the AF_UNIX kernel send buffer (SO_SNDBUF is a no-op on AF_UNIX —
-    // macOS rejects it with EINVAL). The poll(POLLOUT) loop makes
-    // writeAll correct for any frame size up to maxFrameBytes (16 MiB).
-    private static func writeAll(fd: Int32, data: Data) throws {
-        var remaining = data
-        while !remaining.isEmpty {
-            let n = remaining.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> Int in
-                guard let base = ptr.baseAddress else { return 0 }
-                return Darwin.write(fd, base, remaining.count)
-            }
-            if n < 0 {
-                if errno == EINTR { continue }
-                if errno == EAGAIN || errno == EWOULDBLOCK {
-                    // Kernel send buffer full — wait for write readiness
-                    // with a 5s timeout, then retry. This handles frames
-                    // that exceed the AF_UNIX kernel buffer (SO_SNDBUF is
-                    // a no-op on AF_UNIX; the chunked poll loop is the
-                    // sole mechanism that makes large frames work).
-                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    let pollResult = withUnsafeMutablePointer(to: &pfd) { ptr in
-                        Darwin.poll(ptr, 1, 5_000) // 5s timeout in ms
-                    }
-                    if pollResult < 0 {
-                        if errno == EINTR { continue }
-                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
-                    }
-                    if pollResult == 0 {
-                        throw POSIXError(.ETIMEDOUT)
-                    }
-                    // Either POLLOUT or an error revent — retry the write;
-                    // the loop will catch a hard error on the next iteration
-                    // if the socket is genuinely broken.
-                    continue
-                }
-                throw POSIXError(.init(rawValue: errno) ?? .EIO)
-            }
-            if n == 0 {
-                throw POSIXError(.EPIPE)
-            }
-            remaining = remaining.advanced(by: n)
         }
     }
 
@@ -892,9 +882,9 @@ final class IPCMailbox: @unchecked Sendable {
     /// ## Readiness handshake
     ///
     /// On startup the bg page emits a proactive hello (mcpUuid: nil).
-    /// `SafariWebExtensionHandler.broadcastLifecycleEnvelope` fans this out
-    /// to every socket in `<App Group>/mailboxes/`. `IPCMailbox.deliver()`
-    /// receives the hello, sets `isBgPageReady = true`, and wakes all callers
+    /// The appex (`AppexForwarder.broadcast`) fans its fragment out to every
+    /// socket in `<App Group>/mailboxes/`. `IPCMailbox` reassembles and
+    /// delivers the hello, sets `isBgPageReady = true`, and wakes all callers
     /// parked here. This is the correct pre-dispatch gate for cold-launch:
     ///
     /// 1. `ToolDispatcher` detects Safari is not running → launches Safari.
@@ -949,21 +939,13 @@ final class IPCMailbox: @unchecked Sendable {
     /// client — whether it was the first accepted connection or a promoted queued
     /// connection — gets identical socket settings. SO_SNDBUF/SO_RCVBUF are NOT
     /// set here: macOS rejects those setsockopt calls on AF_UNIX sockets with
-    /// EINVAL, so they were always no-ops. Large-frame correctness is provided
-    /// entirely by the writeAll poll(POLLOUT) loop.
+    /// EINVAL, so they were always no-ops; the read loop drains frames of any
+    /// size up to `maxFrameBytes` regardless of kernel buffer size.
     private func configureClientFd(_ cfd: Int32) {
-        // SO_SNDBUF / SO_RCVBUF are intentionally omitted: macOS rejects
-        // setsockopt(SOL_SOCKET, SO_SNDBUF/SO_RCVBUF) on AF_UNIX sockets
-        // with EINVAL (errno 22) and the call is a no-op. Large frames
-        // (e.g. computer.screenshot's 200–500 KiB base64 PNG) are handled
-        // correctly by the writeAll poll(POLLOUT) loop regardless of kernel
-        // buffer size.
-        //
-        // SO_NOSIGPIPE: suppress SIGPIPE on this accepted fd so a write to a
-        // dead peer delivers EPIPE errno instead of killing the process.
-        // Belt-and-braces alongside the process-global signal(SIGPIPE, SIG_IGN)
-        // set in App.swift main(). EPIPE is already handled in writeAll (it
-        // propagates as POSIXError, which the caller treats as a session fault).
+        // SO_NOSIGPIPE: suppress SIGPIPE on this accepted fd (belt-and-braces
+        // alongside the process-global signal(SIGPIPE, SIG_IGN) in App.swift
+        // main()); the mailbox never writes, but a stray write must not kill
+        // the process.
         var nosig: Int32 = 1
         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig,
                    socklen_t(MemoryLayout<Int32>.size))
@@ -986,6 +968,12 @@ final class IPCMailbox: @unchecked Sendable {
         // hygiene; bailing on these errors loses a connection
         // opportunity until the next readiness edge fires.
         acceptLoop: while true {
+            // Pending queue full: stop accepting until a slot frees (see
+            // `_pendingClientFds`). Never accept-and-close.
+            if isConnected && _pendingClientFds.count >= Self.maxPendingClientFds {
+                pauseAccepting()
+                return
+            }
             var addr = sockaddr_un()
             var len = socklen_t(MemoryLayout<sockaddr_un>.size)
             let cfd = withUnsafeMutablePointer(to: &addr) { ptr -> Int32 in
@@ -1023,21 +1011,8 @@ final class IPCMailbox: @unchecked Sendable {
                 // — critical for Phase 3 where multiple in-flight tool calls
                 // post responses via separate transient connections.
                 //
-                // The kernel backlog (listen(fd, 8)) ensures connections are
-                // queued at the OS level before they reach accept(). This
-                // queue is an additional application-level safety net for the
-                // window between accept() and promotion.
-                //
-                // Cap at maxPendingClientFds (16). Above this something is
-                // wrong upstream (wedged active peer or pathological client);
-                // dropping the incoming fd is preferable to fd exhaustion.
-                guard _pendingClientFds.count < Self.maxPendingClientFds else {
-                    logger.warning(
-                        "pendingClientFds overflow (count=\(self._pendingClientFds.count, privacy: .public)); closing incoming fd to prevent fd exhaustion"
-                    )
-                    close(cfd)
-                    continue acceptLoop
-                }
+                // The cap (maxPendingClientFds) is enforced at the top of
+                // the loop by pausing accept, so this append never overflows.
                 _pendingClientFds.append(cfd)
                 continue acceptLoop
             }
@@ -1128,57 +1103,17 @@ final class IPCMailbox: @unchecked Sendable {
         }
     }
 
-    /// Drain as many complete frames as possible from `inboundBuffer`.
-    /// Returns `false` if the connection had to be closed (catastrophic
-    /// framing fault); `true` otherwise. Recoverable JSON-body decode
-    /// errors skip just the bad frame and (when an id can be extracted
-    /// from the raw body) reply with a wire-level `envelope_parse_error`.
+    /// Drain as many complete frames as possible from `inboundBuffer`; each
+    /// frame body is one fragment. Returns `false` if the connection had to
+    /// be closed (oversized length prefix); `true` otherwise. A bad fragment
+    /// or an undecodable reassembled message is logged and dropped — the
+    /// connection survives.
     @discardableResult
     private func drainFrames() -> Bool {
         while true {
+            let next: (body: Data, consumed: Int)?
             do {
-                guard let (env, consumed) = try MailboxFraming.decodeOne(from: inboundBuffer) else {
-                    return true
-                }
-                inboundBuffer.removeFirst(consumed)
-                deliver(env)
-            } catch let MailboxFraming.FramingError.decodeWithFrame(desc, body, consumed) {
-                logger.error(
-                    "Frame body decode error (recovering): \(desc, privacy: .public)"
-                )
-                inboundBuffer.removeFirst(consumed)
-                if let id = MailboxFraming.extractIdLoosely(fromBody: body) {
-                    // "000000000000" (twelve zeros) is the reserved parse-error
-                    // sentinel mcpUuid. It satisfies the Crockford base-32 regex
-                    // ([0-9A-HJKMNPQRSTVWXYZ], digits are valid) so it passes
-                    // schema validation, but is never legitimately generated by
-                    // any MCP server instance (which uses SecRandomCopyBytes).
-                    // `SafariWebExtensionHandler` recognises this value and drops
-                    // the envelope rather than attempting to route it to a mailbox.
-                    let resp = ToolResponse.errResponse(
-                        id: id,
-                        mcpUuid: "000000000000",
-                        error: ToolResponseError(
-                            code: .envelopeParseError,
-                            message: "Failed to decode envelope: \(desc)"
-                        )
-                    )
-                    if let frame = try? MailboxFraming.encode(.toolResponse(resp)),
-                       self.clientFd >= 0 {
-                        do {
-                            try Self.writeAll(fd: self.clientFd, data: frame)
-                        } catch {
-                            logger.error(
-                                "Failed to send envelope_parse_error reply: \(String(describing: error), privacy: .public)"
-                            )
-                        }
-                    }
-                } else {
-                    FileHandle.standardError.write(
-                        Data("Mailbox: dropped malformed envelope (no recoverable id)\n".utf8)
-                    )
-                }
-                continue
+                next = try MailboxFraming.nextBody(from: inboundBuffer)
             } catch {
                 logger.error("Frame decode error: \(String(describing: error), privacy: .public)")
                 // Catastrophic framing fault (length prefix unreadable
@@ -1186,10 +1121,72 @@ final class IPCMailbox: @unchecked Sendable {
                 _closeClientLocked()
                 return false
             }
+            guard let next else { return true }
+            inboundBuffer.removeFirst(next.consumed)
+            acceptFragment(next.body)
+        }
+    }
+
+    /// Feed one fragment frame body to the reassembler; deliver the envelope
+    /// when its message completes. Logs ids and reasons only, never content.
+    private func acceptFragment(_ body: Data) {
+        #if DEBUG
+        testFragments += 1
+        defer { testHookStateChanged() }
+        #endif
+        switch reassembler.accept(frameBody: body) {
+        case .pending:
+            armReassemblyExpiry()
+        case .duplicate:
+            break
+        case .rejected(let reason, let id, let mcpUuid):
+            logger.error(
+                "Fragment rejected (\(reason.rawValue, privacy: .public)) id=\(id ?? "?", privacy: .public) mcpUuid=\(mcpUuid ?? "?", privacy: .public)"
+            )
+        case .complete(let fragmentId, _, let message):
+            do {
+                deliver(try MailboxFraming.decodeEnvelope(message))
+            } catch {
+                let id = MailboxFraming.extractIdLoosely(fromBody: message) ?? "?"
+                logger.error(
+                    "Reassembled message is not a valid envelope (fragment id=\(fragmentId, privacy: .public), envelope id=\(id, privacy: .public)): \(String(describing: error), privacy: .public)"
+                )
+            }
+        }
+    }
+
+    /// Schedule one expiry sweep (if none is pending) that drops incomplete
+    /// messages idle for `FragmentLimits.reassemblyTimeout`; it re-arms
+    /// while anything is still incomplete.
+    private func armReassemblyExpiry() {
+        guard !reassemblyExpiryArmed else { return }
+        reassemblyExpiryArmed = true
+        scheduleTimeout(FragmentLimits.reassemblyTimeout) { [weak self] in
+            guard let self else { return }
+            self.ipcQueue.async {
+                self.reassemblyExpiryArmed = false
+                let dropped = self.reassembler.expire()
+                if dropped > 0 {
+                    self.logger.error("Dropped \(dropped, privacy: .public) incomplete message(s) after the reassembly timeout")
+                }
+                if self.reassembler.pendingCount > 0 { self.armReassemblyExpiry() }
+                #if DEBUG
+                self.testHookStateChanged()
+                #endif
+            }
         }
     }
 
     private func deliver(_ env: Envelope) {
+        logger.debug("Received \(env.kindName, privacy: .public) id=\(env.envelopeId, privacy: .public)")
+        // A tool_request here is an extension-side bug: requests travel app →
+        // extension via dispatchMessage, never back through the appex. (The
+        // appex no longer sees envelope kinds, so this check lives here.)
+        if case .toolRequest(let req) = env {
+            logger.warning(
+                "Unexpected tool_request arrived from the extension; tool_requests travel via dispatchMessage. id=\(req.id, privacy: .public)"
+            )
+        }
         #if DEBUG
         testDeliveries += 1
         defer { testHookStateChanged() }
@@ -1240,16 +1237,8 @@ final class IPCMailbox: @unchecked Sendable {
         //    tool_response arriving after the request timed out), but
         //    when it happens unexpectedly the silence makes the bug
         //    very hard to diagnose. Surface a debug-level breadcrumb.
-        let kindStr: String
-        let idStr: String
-        switch env {
-        case .toolRequest(let r):  kindStr = "tool_request";  idStr = r.id
-        case .toolResponse(let r): kindStr = "tool_response"; idStr = r.id
-        case .hello(let r):        kindStr = "hello";         idStr = r.id
-        case .heartbeat(let r):    kindStr = "heartbeat";     idStr = r.id
-        }
         logger.debug(
-            "Silently dropping unsolicited envelope kind=\(kindStr, privacy: .public) id=\(idStr, privacy: .public)"
+            "Silently dropping unsolicited envelope kind=\(env.kindName, privacy: .public) id=\(env.envelopeId, privacy: .public)"
         )
     }
 
@@ -1323,6 +1312,23 @@ final class IPCMailbox: @unchecked Sendable {
         guard !_pendingClientFds.isEmpty else { return }
         let nextFd = _pendingClientFds.removeFirst()
         _promoteClient(nextFd)
+        // A pending slot just freed: accept again if a full queue paused it.
+        resumeAcceptingIfPaused()
+    }
+
+    /// Suspend the listen source while `_pendingClientFds` is full, leaving
+    /// further connections in the kernel listen queue. Idempotent.
+    private func pauseAccepting() {
+        guard !acceptPaused, let listenSource else { return }
+        acceptPaused = true
+        listenSource.suspend()
+        logger.warning("Mailbox pending-connection queue full (\(Self.maxPendingClientFds, privacy: .public)); pausing accept")
+    }
+
+    private func resumeAcceptingIfPaused() {
+        guard acceptPaused else { return }
+        acceptPaused = false
+        listenSource?.resume()
     }
 
     /// Promote an already-accepted fd to the active client slot.

@@ -60,9 +60,8 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(String(data: buffer, encoding: .utf8), "partial")
     }
 
-    /// `maxLineBytes` is set to 16 MiB to match `MailboxFraming.maxFrameBytes`
-    /// so the two transports have symmetric defenses. Re-asserting the
-    /// constant here is a regression guard — if someone tightens the
+    /// `maxLineBytes` bounds an inbound client line at 16 MiB. Re-asserting
+    /// the constant here is a regression guard — if someone tightens the
     /// cap accidentally the test breaks loudly.
     func testMaxLineBytesIs16MiB() {
         XCTAssertEqual(MCPServer.maxLineBytes, 16 * 1024 * 1024)

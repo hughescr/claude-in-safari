@@ -16,9 +16,10 @@ import os.log
 /// exclusively via `os.log` (which goes to the unified log) and `stderr`.
 final class MCPServer {
 
-    /// Hard ceiling on a single stdin line. JSON-RPC requests are O(KB);
-    /// 16 MiB matches `MailboxFraming.maxFrameBytes` so the two transports
-    /// have symmetric defenses. A peer that streams bytes without ever
+    /// Hard ceiling on a single inbound (client → server) line. JSON-RPC
+    /// requests are O(KB); 16 MiB is a generous bound on what a client may
+    /// send. Outbound responses are not bounded by it — they travel as
+    /// fragments with no size limit. A peer that streams bytes without ever
     /// emitting a `\n` past this limit is treated as malicious or wedged
     /// — we log to stderr and exit non-zero so the host can distinguish
     /// an honest EOF (exit 0) from a fault (exit 1) and relaunch us.
@@ -619,6 +620,9 @@ final class MCPServer {
     private func emit(_ value: JSONValue) {
         let line = jsonString(from: value) + "\n"
         guard let data = line.data(using: .utf8) else { return }
+        // Only the id is kept for the too-large fallback, not the whole value.
+        var requestId: JSONValue = .null
+        if case .object(let obj) = value, let id = obj["id"] { requestId = id }
         // Use `async` (not `sync`) so a client that stops draining during a
         // multi-MiB write does NOT block the calling cooperative thread.
         // With `sync`, a wedged peer could pin up to `toolsCallConcurrencyLimit`
@@ -634,7 +638,13 @@ final class MCPServer {
         writeQueue.async { [weak self] in
             guard let self else { return }
             do {
-                try self.transport.write(data)
+                do {
+                    try self.transport.write(data)
+                } catch let TransportError.messageTooLarge(bytes) {
+                    // Nothing was written and the stream is intact: answer
+                    // THIS request with an error and keep the session.
+                    try self.transport.write(Self.tooLargeErrorLine(id: requestId, bytes: bytes))
+                }
             } catch let fault as TransportError {
                 // Write fault handling is host-policy (plan §6 / G5):
                 //
@@ -671,6 +681,23 @@ final class MCPServer {
                 }
             }
         }
+    }
+
+    /// The small JSON-RPC error line sent in place of a message the transport
+    /// refused as over its safety ceiling, keyed to that message's `id`.
+    static func tooLargeErrorLine(id: JSONValue, bytes: Int) -> Data {
+        let message = "The result was \(bytes) bytes, over the connector's "
+            + "\(FragmentLimits.messageCeilingBytes / (1024 * 1024)) MiB safety ceiling, so it was not sent. "
+            + "Request less at once (for example a smaller batch or a lower max_chars)."
+        let error: JSONValue = .object([
+            "jsonrpc": .string("2.0"),
+            "id": id,
+            "error": .object(["code": .int(-32603), "message": .string(message)])
+        ])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let line = (try? encoder.encode(error)) ?? Data(#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"result too large"}}"#.utf8)
+        return line + Data("\n".utf8)
     }
 
     private func jsonString(from value: JSONValue) -> String {

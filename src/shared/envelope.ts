@@ -112,8 +112,10 @@ const zodId = z.string().min(1);
  *
  * The character class is written as an explicit listing (not a range like
  * `N-T`) to avoid accidentally including `O` (which sits between N and T in
- * ASCII but is excluded by Crockford). Swift's `MailboxLocation.mcpUuidRegex`
- * uses the same explicit listing; the two must stay in lockstep.
+ * ASCII but is excluded by Crockford). Swift's `CrockfordId.isValid`
+ * (`app/Shared/Fragment.swift`) checks the same alphabet over the whole
+ * string; the two must stay in lockstep. JavaScript's `$` (no `m` flag)
+ * matches only at the very end, so a trailing newline is refused here too.
  */
 // eslint-disable-next-line regexp/prefer-range -- explicit listing per Crockford spec (excludes I/L/O/U); ranges would accidentally include those characters
 export const zodMcpUuid = z.string().regex(/^[0-9A-HJKMNPQRSTVWXYZ]{12}$/);

@@ -15,7 +15,7 @@ export {
 } from './alarms';
 export type { AlarmsLike, BridgeLike  } from './alarms';
 
-export { NativePort } from './native-port';
+export { ACK_TIMEOUT_MS, FragmentDeliveryError, NativePort } from './native-port';
 export type {
     ConnectNativeFn,
     DisconnectHandler,
@@ -26,7 +26,7 @@ export type {
     PortLike
 } from './native-port';
 
-export { ReconnectingBridge } from './reconnect';
+export { MAX_QUEUED_REPLACEMENTS, ReconnectingBridge } from './reconnect';
 export type {
     BridgeStatus,
     EnvelopeListener,

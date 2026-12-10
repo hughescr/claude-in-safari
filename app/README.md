@@ -14,11 +14,15 @@ Two targets, one shared bundle:
 | `Extension` | `app-extension` | Safari Web Extension `.appex`. The JavaScript payload (built from `src/extension/` at the repo root) is dropped into `Extension/Resources/` by the TS build pipeline (P7). |
 
 The two communicate over an **App Group** container
-(`group.com.rungie.claude-in-safari`) using a small file-based mailbox
-(`IPCMailbox` in the main app, `MailboxClient` in the extension).
+(`group.com.rungie.claude-in-safari`) using a Unix-socket mailbox
+(`IPCMailbox` in the main app, `MailboxClient` in the extension). Every
+message on every hop travels as fragments (`Shared/Fragment.swift`; see
+`docs/PROTOCOL.md` "Fragment layer").
 
-`Shared/` is consumed by both targets — currently just `Constants.swift`
-(bundle IDs, App Group ID, MCP server name).
+`Shared/` is compiled into both targets: constants, the envelope protocol and
+framing, the fragment layer, the appex's mailbox client and forwarder
+(`MailboxClient.swift`, `AppexForwarder.swift` — here so the wired tests
+cover them), and the shim↔worker socket channel.
 
 ### MCP-server startup: shim + SMAppService worker
 
@@ -465,7 +469,7 @@ with P8 have been replaced; per-phase ownership:
 | --- | --- | --- |
 | **P8** (skeleton) | `project.yml`, Info.plists, `.entitlements`, `Shared/Constants.swift`, `.gitignore`, format/lint config | done |
 | **P9** (MCP server) | `App.swift`, `MCPServer.swift`, `ToolRegistry.swift`, `ToolDispatcher.swift`, `IPCMailbox.swift`, `Shared/MailboxProtocol.swift` | done — `app/test/smoke-mcp.sh` exercises end-to-end |
-| **P10** (extension handler) | `Extension/SafariWebExtensionHandler.swift`, `Extension/MailboxClient.swift` | done |
+| **P10** (extension handler) | `Extension/SafariWebExtensionHandler.swift`, `Shared/MailboxClient.swift`, `Shared/AppexForwarder.swift` | done |
 | **P11** (native bridges) | `Bridges/CGEventBridge.swift`, `Bridges/AppleScriptBridge.swift`, `Bridges/PermissionsHelper.swift`, `Shared/BridgeError.swift` | done — Accessibility / Apple Events gated |
 | **P12** (UI) | `ClaudeSafariConnector/FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift` | done |
 | **P13** (contract tests) | `scripts/validate-fixtures.swift`, fixture corpus under repo's `tests/contract/fixtures/` | done — runs as `bun run validate:swift-fixtures` |
@@ -506,7 +510,11 @@ Two layers of Swift-side gates:
 
    Drives `app/scripts/validate-fixtures.swift` against
    `tests/contract/fixtures/*.json` to confirm the Swift `Envelope`
-   types decode every fixture the TS side produces.
+   types decode every fixture the TS side produces, then compiles
+   `app/scripts/validate-fragment-fixtures/main.swift` with the
+   production `Shared/Fragment.swift` and checks every golden fragment
+   fixture under `tests/contract/fragments/` (same split, same
+   reassembly outcomes as the TS side).
 
 2. **XCTest** — wired via the `ConnectorTests` target in
    `project.yml` and registered on the `ClaudeSafariConnector`
@@ -628,13 +636,15 @@ app/
 ├── Extension/
 │   ├── Info.plist
 │   ├── Extension.entitlements
-│   ├── SafariWebExtensionHandler.swift  # appex entry-point (P10)
-│   ├── MailboxClient.swift              # Unix-socket client (P10)
+│   ├── SafariWebExtensionHandler.swift  # appex entry-point: routes each fragment, acks it (P10)
 │   └── Resources/                       # Populated by `bun run build` (P7)
 ├── Shared/
 │   ├── Constants.swift                  # Bundle IDs / App Group / MCP name
 │   ├── BridgeError.swift                # Shared error -> wire-code mapping (P11)
-│   ├── MCPSocketChannel.swift           # Raw length-prefixed Swift↔Swift JSON-RPC channel (shim↔worker)
+│   ├── Fragment.swift                   # Fragment layer: splitter + reassembler (every hop)
+│   ├── AppexForwarder.swift             # appex fragment routing + undirected broadcast
+│   ├── MailboxClient.swift              # appex send-only Unix-socket client (P10)
+│   ├── MCPSocketChannel.swift           # Fragmented Swift↔Swift JSON-RPC channel (shim↔worker)
 │   └── MailboxProtocol.swift            # Envelope + framing (P9)
 └── Tests/                              # ConnectorTests xctest bundle
     ├── BridgeTests/                     # wired

@@ -370,7 +370,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
     /**
      * Multi-MB full outputs over the REAL native-messaging path. /bigpage has
      * ~4.5 MB of visible text (50,000 paragraphs), so the full output crosses
-     * Safari native messaging and the appex → worker frame as a multi-MB
+     * Safari native messaging and the appex → worker transport as a multi-MB
      * response. The saved file is checked on disk (stat of the absolute path
      * the result names, in the app's sandbox Caches).
      */

@@ -394,6 +394,39 @@ final class SavedOutputStoreTests: XCTestCase {
             .save(Data("late".utf8), stem: "read_page-3", ext: "json", session: session))
     }
 
+    /// S1: a session torn down before it ran (failed {ready} reply or relay
+    /// accept) is NOT marked ended. The shim keeps one mcpUuid for its life
+    /// and retries with it, so the retried, live session must still save; it
+    /// is marked ended only when a session that ran ends.
+    func testSessionTornDownBeforeItRanIsNotMarkedEnded() throws {
+        SavedOutputStore.cachesRootOverrideForTests = tmpDir
+        let session = freshSession()
+        let manager = try makeManager()   // production onSessionEnded
+        manager.testHookInsertSession(mcpUuid: session)
+        manager.testHookAbortSessionBeforeRun(mcpUuid: session)
+
+        // The shim retries with the same id; that session runs and saves.
+        manager.testHookInsertSession(mcpUuid: session)
+        let saved = try SavedOutputStore(policy: .pageReads)
+            .save(Data("ok".utf8), stem: "read_page-1", ext: "json", session: session)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: saved.path))
+
+        manager.testHookEndSession(mcpUuid: session)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: saved.path))
+        XCTAssertThrowsError(try SavedOutputStore(policy: .pageReads)
+            .save(Data("late".utf8), stem: "read_page-2", ext: "json", session: session))
+    }
+
+    func testPreRunTeardownDoesNotCallOnSessionEnded() throws {
+        var ended: [String] = []
+        let manager = try makeManager(onSessionEnded: { ended.append($0) })
+        manager.testHookInsertSession(mcpUuid: "A1B2C3D4E5F6")
+        manager.testHookAbortSessionBeforeRun(mcpUuid: "A1B2C3D4E5F6")
+        XCTAssertEqual(ended, [])
+        XCTAssertTrue(manager.hasAdmittedSession("A1B2C3D4E5F6"))
+        XCTAssertFalse(manager.hasAdmittedSession("B1B2C3D4E5F6"))
+    }
+
     // MARK: - Startup sweep
 
     func testSweepFiles_removesEverythingModifiedBeforeTheCutoff() throws {
@@ -404,22 +437,67 @@ final class SavedOutputStoreTests: XCTestCase {
         try plant("RECENT-read_page-2.json", in: dir, modified: workerStart.addingTimeInterval(-60))
         try plant("LIVE-read_page-3.json", in: dir, modified: workerStart)
         try plant("LIVE-read_page-4.txt", in: dir, modified: workerStart.addingTimeInterval(5))
-        XCTAssertEqual(s.sweepFiles(modifiedBefore: workerStart), 2)
+        XCTAssertEqual(s.sweepFiles(modifiedBefore: workerStart, sparing: { _ in false }), 2)
         XCTAssertEqual(try names(in: dir), ["LIVE-read_page-3.json", "LIVE-read_page-4.txt"])
     }
 
-    func testSweepSessionScopedKinds_sweepsPageReadsOnlyBeforeTheWorkerStart() throws {
+    func testSweepAtWorkerStart_sweepsPageReadsOnlyBeforeTheWorkerStart() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
         let workerStart = baseTime
         try plant("DEAD-read_page-1.json", in: readsDir, modified: workerStart.addingTimeInterval(-30))
         try plant("LIVE-read_page-2.txt", in: readsDir, modified: workerStart.addingTimeInterval(30))
         var asked: [String] = []
-        SavedOutputStore.sweepSessionScopedKinds(workerStartedAt: workerStart) { policy in
+        SavedOutputStore.sweepAtWorkerStart(workerStartedAt: workerStart, isAdmittedSession: { _ in false }) { policy in
             asked.append(policy.subdirectory)
             return self.tmpDir.appendingPathComponent(policy.subdirectory)
         }
-        XCTAssertEqual(asked, ["page-reads"])
+        XCTAssertEqual(asked, ["screenshots", "page-reads"])
         XCTAssertEqual(try names(in: readsDir), ["LIVE-read_page-2.txt"])
+    }
+
+    /// A temp file left by a SIGKILL between write and rename (holding full
+    /// page text) is removed at the next worker start, whatever its age, for
+    /// every kind; a temp file from after the (injected) start is not, and
+    /// real screenshot files keep their 24 h / 100-file retention.
+    func testSweepAtWorkerStart_removesTempFilesFromBeforeTheWorkerStart() throws {
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let shotsDir = tmpDir.appendingPathComponent("screenshots")
+        let workerStart = baseTime
+        let killed = "\(SavedOutputStore.tempFilePrefix)\(UUID().uuidString)"
+        let newer = "\(SavedOutputStore.tempFilePrefix)\(UUID().uuidString)"
+        try plant(killed, in: readsDir, modified: workerStart.addingTimeInterval(-60))   // well under maxAge
+        try plant(newer, in: readsDir, modified: workerStart.addingTimeInterval(1))
+        try plant(killed, in: shotsDir, modified: workerStart.addingTimeInterval(-60))
+        try plant("img_old.png", in: shotsDir, modified: workerStart.addingTimeInterval(-3600))
+        try plant("LIVE-read_page-1.json", in: readsDir, modified: workerStart.addingTimeInterval(5))
+
+        SavedOutputStore.sweepAtWorkerStart(workerStartedAt: workerStart, isAdmittedSession: { _ in false }) { policy in
+            self.tmpDir.appendingPathComponent(policy.subdirectory)
+        }
+
+        XCTAssertEqual(try names(in: readsDir), [newer, "LIVE-read_page-1.json"])
+        XCTAssertEqual(try names(in: shotsDir), ["img_old.png"], "only the temp file goes; the PNG keeps its retention")
+    }
+
+    /// S3: a file of a session this worker admitted survives the sweep even
+    /// when its modification date is before the worker start (the clock
+    /// stepped back, or the sweep ran late); another session's is removed.
+    /// The predicate is the production one, `WorkerSessionManager.hasAdmittedSession`.
+    func testSweep_sparesFilesOfAnAdmittedSessionWhateverTheirDate() throws {
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let workerStart = baseTime
+        let live = freshSession()
+        let manager = try makeManager(onSessionEnded: { _ in })
+        manager.testHookInsertSession(mcpUuid: live)
+        XCTAssertTrue(manager.hasAdmittedSession(live))
+        try plant("\(live)-read_page-1.json", in: readsDir, modified: workerStart.addingTimeInterval(-7200))
+        try plant("DEADDEADDEAD-read_page-2.json", in: readsDir, modified: workerStart.addingTimeInterval(-7200))
+        try plant("nodash.txt", in: readsDir, modified: workerStart.addingTimeInterval(-7200))
+
+        SavedOutputStore.sweepAtWorkerStart(workerStartedAt: workerStart,
+                                            isAdmittedSession: manager.hasAdmittedSession) { _ in readsDir }
+
+        XCTAssertEqual(try names(in: readsDir), ["\(live)-read_page-1.json"])
     }
 
     // MARK: - ToolDispatcher full-output side channel
@@ -712,42 +790,275 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(blocks, [.object(["type": .string("text"), "text": .string(jsonText(result))])])
     }
 
-    // MARK: - Frame bound
+    // MARK: - Atomic appearance (S4)
 
-    /// The extension budgets inline + full output in worst-case bytes per
-    /// UTF-16 unit (`wireWeight` in `src/shared/wire-budget.ts`). This pins
-    /// that Swift's `JSONEncoder` (which writes the appex → worker frame)
-    /// never exceeds those weights, and that the five short-escape controls
-    /// really are 2 bytes.
-    func testJSONEncoderStaysWithinTheExtensionsWireWeights() throws {
-        let cases: [(String, Int)] = [
-            ("\u{00}", 6), ("\u{1F}", 6), ("\u{0B}", 6), ("\u{7F}", 6), ("\"", 2), ("\\", 2), ("/", 2),
-            ("\u{08}", 2), ("\t", 2), ("\n", 2), ("\u{0C}", 2), ("\r", 2),
-            ("\u{2028}", 6), ("\u{2029}", 6), ("a", 1), ("é", 2), ("中", 3), ("🚀", 12)
-        ]
-        for (s, weight) in cases {
-            let bytes = try JSONEncoder().encode([s]).count - 4  // minus `["` and `"]`
-            XCTAssertLessThanOrEqual(bytes, weight, "U+\(String(s.unicodeScalars.first!.value, radix: 16))")
+    func testSave_writeFailureLeavesNeitherTempNorFinalFile() throws {
+        let (s, dir) = store(.pageReads)
+        s.simulatedWriteErrnoForTest = ENOSPC
+        XCTAssertThrowsError(try s.save(Data("x".utf8), stem: "read_page-1", ext: "json", session: "S1")) { error in
+            XCTAssertEqual(error as? SavedOutputStore.SaveError, SavedOutputStore.SaveError(message:
+                "failed to write JSON to \(dir.appendingPathComponent("S1-read_page-1.json").path): \(String(cString: strerror(ENOSPC)))"))
         }
-        for s in ["\u{08}", "\t", "\n", "\u{0C}", "\r"] {
-            XCTAssertEqual(try JSONEncoder().encode([s]).count - 4, 2, "short escape for U+\(String(s.unicodeScalars.first!.value, radix: 16))")
-        }
+        XCTAssertEqual(try names(in: dir), [], "no temp file and no final-named file")
     }
 
-    /// Worst case the budget allows — inline near its limit plus a full
-    /// output sized to the remaining budget — still frames under 16 MiB.
-    func testWorstCaseInlinePlusFullOutputFitsInOneFrame() throws {
-        // Mirror of fullOutputBudget: 16 MiB − 512 KiB headroom − inline weight.
-        let inlineName = String(repeating: "中", count: 4_000_000)                 // weight 12,000,000
-        let inline: JSONValue = .object(["root": .object(["name": .string(inlineName)]), "truncated": .bool(true)])
-        let budget = 16 * 1024 * 1024 - 512 * 1024 - 12_000_000 - 64
-        let content = String(repeating: "\u{01}", count: budget / 6)               // 6 bytes each
-        guard case var .object(obj) = inline else { return XCTFail() }
-        obj["_fullOutput"] = fullOutput(content, ext: "json", truncated: true)
-        let response = ToolResponse.okResponse(id: UUID().uuidString, mcpUuid: "A1B2C3D4E5F6", result: .object(obj))
+    func testSave_noFreeNameRemovesTheTempFile() throws {
+        let (s, dir) = store(.screenshots)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var taken: Set<String> = ["x.png"]
+        XCTAssertTrue(fm.createFile(atPath: dir.appendingPathComponent("x.png").path, contents: Data()))
+        for i in 1 ..< 1000 {
+            XCTAssertTrue(fm.createFile(atPath: dir.appendingPathComponent("x-\(i).png").path, contents: Data()))
+            taken.insert("x-\(i).png")
+        }
+        s.pruneOverrideForTest = { _, _ in }
+        XCTAssertThrowsError(try s.save(Data("png".utf8), stem: "x", ext: "png")) { error in
+            XCTAssertEqual(error as? SavedOutputStore.SaveError,
+                           SavedOutputStore.SaveError(message: "could not find a free filename after 1000 attempts"))
+        }
+        XCTAssertEqual(try names(in: dir), taken, "the temp file is gone and nothing was added")
+    }
 
-        let frame = try MailboxFraming.encode(.toolResponse(response))
-        XCTAssertLessThanOrEqual(frame.count - 4, MailboxFraming.maxFrameBytes)
+    func testSave_takenNamesMoveToTheNextSuffixWithoutTouchingThem() throws {
+        let (s, dir) = store(.screenshots)
+        try plant("img_1.png", in: dir, modified: baseTime)
+        try plant("img_1-1.png", in: dir, modified: baseTime)
+        let url = try s.save(Data("new".utf8), stem: "img_1", ext: "png")
+        XCTAssertEqual(url.lastPathComponent, "img_1-2.png")
+        XCTAssertEqual(try Data(contentsOf: url), Data("new".utf8))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("img_1.png")), Data("seed".utf8))
+        XCTAssertEqual(try names(in: dir), ["img_1.png", "img_1-1.png", "img_1-2.png"], "no temp file left")
+    }
+
+    func testPrune_removesOnlyThisStoresStaleTempFiles() throws {
+        let (s, dir) = store(.pageReads)
+        try plant(".saving-OLD", in: dir, modified: baseTime.addingTimeInterval(-3601))
+        try plant(".saving-NEW", in: dir, modified: baseTime.addingTimeInterval(-60))
+        try plant(".other-hidden", in: dir, modified: baseTime.addingTimeInterval(-99_999))
+        let url = try s.save(Data("n".utf8), stem: "read_page-1", ext: "json", session: "S1")
+        XCTAssertEqual(try names(in: dir), [".saving-NEW", ".other-hidden", url.lastPathComponent])
+    }
+
+    func testPrune_hiddenTempFilesAreNeverCountedAsSavedOutput() throws {
+        let (s, dir) = store(.pageReads)
+        for i in 0 ..< 49 {
+            try plant("f\(i).json", in: dir, modified: baseTime.addingTimeInterval(Double(i) - 100))
+        }
+        for i in 0 ..< 5 {
+            try plant(".saving-T\(i).json", in: dir, modified: baseTime)
+        }
+        _ = try s.save(Data("n".utf8), stem: "read_page-1", ext: "json", session: "S1")
+        let left = try names(in: dir)
+        XCTAssertEqual(left.filter { !$0.hasPrefix(".") }.count, 50, "49 old + the new one: nothing pruned")
+        XCTAssertEqual(left.filter { $0.hasPrefix(".saving-") }.count, 5)
+    }
+
+    // MARK: - Symlinked directory (S5)
+
+    func testSave_symlinkInPlaceOfTheDirectoryIsRefused() throws {
+        let elsewhere = tmpDir.appendingPathComponent("elsewhere", isDirectory: true)
+        try fm.createDirectory(at: elsewhere, withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: NSNumber(value: Int16(0o755))])
+        let session = freshSession()
+        try plant("\(session)-read_page-0.json", in: elsewhere, modified: baseTime.addingTimeInterval(-99_999))
+        let link = tmpDir.appendingPathComponent("page-reads")
+        try fm.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+        let s = SavedOutputStore(policy: .pageReads, directoryOverride: link)
+        s.nowOverride = baseTime
+
+        XCTAssertThrowsError(try s.save(Data("x".utf8), stem: "read_page-1", ext: "json", session: session)) { error in
+            let message = (error as? SavedOutputStore.SaveError)?.message ?? ""
+            XCTAssertTrue(message.hasPrefix("page-reads directory at \(link.path) is not a real directory"), message)
+        }
+        XCTAssertEqual(try names(in: elsewhere), ["\(session)-read_page-0.json"], "nothing written, nothing pruned")
+        XCTAssertEqual(try mode(elsewhere), 0o755, "the target's mode is untouched")
+        // Session cleanup and the sweep do not reach through it either.
+        XCTAssertEqual(s.sweepFiles(modifiedBefore: baseTime, sparing: { _ in false }), 0)
+        XCTAssertEqual(s.deleteFiles(forSession: session), 0)
+        XCTAssertEqual(try names(in: elsewhere), ["\(session)-read_page-0.json"])
+    }
+
+    // MARK: - Files of a call in flight are never pruned (S2)
+
+    func testCallScope_protectsItsFilesFromOtherSessionsPrunesUntilItEnds() throws {
+        let (a, dir) = store(.pageReads)
+        let scope = SavedOutputStore.CallScope()
+        let first = try a.save(Data("1".utf8), stem: "read_page-1", ext: "json", session: "SA", scope: scope)
+        // Two hours old by the clock of another session's save: its prune
+        // would age-prune `first`.
+        try fm.setAttributes([.modificationDate: baseTime.addingTimeInterval(-7200)], ofItemAtPath: first.path)
+        let b = SavedOutputStore(policy: .pageReads, directoryOverride: dir)
+        b.nowOverride = baseTime
+        let other = try b.save(Data("2".utf8), stem: "read_page-2", ext: "json", session: "SB")
+        XCTAssertTrue(fm.fileExists(atPath: first.path), "protected while the call is in flight")
+        XCTAssertTrue(scope.wrote(first.path))
+        XCTAssertFalse(scope.wrote(other.path))
+
+        scope.end()
+        _ = try b.save(Data("3".utf8), stem: "read_page-3", ext: "json", session: "SB")
+        XCTAssertFalse(fm.fileExists(atPath: first.path), "released to normal pruning once the call returned")
+    }
+
+    func testCallScope_capsCanBeExceededWithinOneCall() throws {
+        let tiny = SavedOutputPolicy(
+            subdirectory: "tiny", maxAge: 60, maxCount: 2, maxTotalBytes: 1,
+            fileExtensions: ["txt"], filePermissions: 0o600, directoryPermissions: 0o700, sessionScoped: true
+        )
+        let (s, dir) = store(tiny)
+        try plant("outsider.txt", in: dir, modified: baseTime)
+        let scope = SavedOutputStore.CallScope()
+        defer { scope.end() }
+        let urls = try (1 ... 4).map { try s.save(Data("abc".utf8), stem: "x-\($0)", ext: "txt", session: "S1", scope: scope) }
+        XCTAssertEqual(try names(in: dir), Set(urls.map(\.lastPathComponent)), "all four kept; only the outsider pruned")
+    }
+
+    func testBatch_readsBeyondTheCountCapKeepAllTheirFiles() throws {
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        for i in 0 ..< 10 {
+            try plant("OTHER-read_page-\(i).json", in: readsDir, modified: Date(timeIntervalSince1970: 1_700_000_000 - 60))
+        }
+        let steps = (0 ..< 55).map { i in
+            step("get_page_text", .object(["text": .string("t"), "truncated": .bool(true),
+                                           "_fullOutput": fullOutput("page \(i)", ext: "txt")]))
+        }
+        let d = try dispatcher(returning: .object(["results": .array(steps)]), readsDir: readsDir)
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+
+        var paths: Set<String> = []
+        for i in 0 ..< 55 {
+            let inner = try XCTUnwrap(stepResult(result, i))
+            guard case let .string(path)? = inner["fullOutputPath"] else { return XCTFail("step \(i): no file") }
+            XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "page \(i)")
+            paths.insert(URL(fileURLWithPath: path).lastPathComponent)
+        }
+        XCTAssertEqual(paths.count, 55)
+        XCTAssertEqual(try names(in: readsDir), paths, "every file of the call kept; the other session's pruned")
+    }
+
+    func testBatch_vanishedFilesLoseTheirFields() throws {
+        let raw: JSONValue = .object(["results": .array([
+            step("get_page_text", .object(["text": .string("a"), "truncated": .bool(true),
+                                           "_fullOutput": fullOutput("first", ext: "txt")])),
+            step("get_page_text", .object(["text": .string("b"), "truncated": .bool(true),
+                                           "_fullOutput": fullOutput("second", ext: "txt")])),
+            step("computer", screenshotResult("img_gone", saveRequested: true))
+        ])])
+        let actions: JSONValue = .array([
+            action("get_page_text", ["tabId": .int(1)]),
+            action("get_page_text", ["tabId": .int(1)]),
+            action("computer", ["action": .string("screenshot"), "tabId": .int(1), "save_to_disk": .bool(true)])
+        ])
+        let d = try dispatcher(returning: raw)
+        // Simulate removal outside this call's control (session end, the OS,
+        // the user): the second read's save deletes the first read's file,
+        // and the screenshot is removed right after it is written.
+        var readSaves: [URL] = []
+        d.pageReadStore.pruneOverrideForTest = { _, written in
+            readSaves.append(written)
+            if readSaves.count == 2 { try? FileManager.default.removeItem(at: readSaves[0]) }
+        }
+        d.screenshotStore.pruneOverrideForTest = { _, written in try? FileManager.default.removeItem(at: written) }
+
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
+
+        let first = try XCTUnwrap(stepResult(result, 0))
+        for field in ToolDispatcher.fullOutputFileFields { XCTAssertNil(first[field], field) }
+        XCTAssertEqual(first["text"], .string("a"))
+        let second = try XCTUnwrap(stepResult(result, 1))
+        XCTAssertEqual(second["fullOutputPath"], .string(readSaves[1].path))
+        let shot = try XCTUnwrap(stepResult(result, 2))
+        XCTAssertNil(shot["path"])
+        XCTAssertEqual(shot["dataUrl"], .string(Self.imageDataUrl))
+        let shotPath = tmpDir.appendingPathComponent("screenshots/img_gone.png").path
+        XCTAssertEqual(shot["saveError"], .string(
+            "computer.screenshot: the saved file was removed before the call returned: \(shotPath)"))
+    }
+
+    func testTopLevel_vanishedScreenshotThrowsAndVanishedReadLosesItsFields() throws {
+        let shot = try dispatcher(returning: screenshotResult("img_gone", saveRequested: true))
+        shot.screenshotStore.pruneOverrideForTest = { _, written in try? FileManager.default.removeItem(at: written) }
+        XCTAssertThrowsError(try awaitCall(shot, name: "computer", params: [
+            "action": .string("screenshot"), "tabId": .int(1), "save_to_disk": .bool(true)
+        ])) { error in
+            guard case let .internalError(message)? = error as? ToolDispatcher.DispatchError else {
+                return XCTFail("expected internalError, got \(error)")
+            }
+            XCTAssertTrue(message.hasPrefix("computer.screenshot: the saved file was removed before the call returned: "), message)
+        }
+
+        let read = try dispatcher(returning: .object([
+            "text": .string("abc"), "truncated": .bool(true), "_fullOutput": fullOutput("everything", ext: "txt")
+        ]))
+        read.pageReadStore.pruneOverrideForTest = { _, written in try? FileManager.default.removeItem(at: written) }
+        XCTAssertEqual(try awaitCall(read, name: "get_page_text", params: ["tabId": .int(1)]),
+                       .object(["text": .string("abc"), "truncated": .bool(true)]))
+    }
+
+    // MARK: - browser_batch shapes (S7)
+
+    func testBatch_stoppedAtWithTheNavigateInvalidUrlStopEntry() throws {
+        let stopEntry: JSONValue = .object([
+            "ok": .bool(false), "name": .string("navigate"),
+            "error": .object(["code": .string("invalid_url"),
+                              "message": .string("navigate: tab did not begin loading"),
+                              "data": .object(["reason": .string("no_load_event")])])
+        ])
+        let raw: JSONValue = .object([
+            "results": .array([
+                step("read_page", .object(["truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")])),
+                stopEntry
+            ]),
+            "stoppedAt": .int(1)
+        ])
+        let actions: JSONValue = .array([
+            action("read_page", ["tabId": .int(1)]),
+            action("navigate", ["url": .string("bogus://x"), "tabId": .int(1)]),
+            action("computer", ["action": .string("screenshot"), "tabId": .int(1), "save_to_disk": .bool(true)])
+        ])
+        let d = try dispatcher(returning: raw)
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
+
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"] else {
+            return XCTFail("unexpected batch shape \(result)")
+        }
+        XCTAssertEqual(batch["stoppedAt"], .int(1))
+        XCTAssertEqual(items.count, 2)
+        XCTAssertNotNil(try XCTUnwrap(stepResult(result, 0))["fullOutputPath"])
+        XCTAssertEqual(items[1], stopEntry, "the stop entry passes through untouched")
+        XCTAssertFalse(fm.fileExists(atPath: tmpDir.appendingPathComponent("screenshots").path),
+                       "the action after the stop never ran, so nothing is saved for it")
+    }
+
+    func testBatch_unnamedStepsAndNonObjectResults() throws {
+        let raw: JSONValue = .object(["results": .array([
+            .object(["ok": .bool(true), "result": .object(["v": .int(1), "_fullOutput": fullOutput("leak", ext: "txt")])]),
+            step("computer", .string("not an object")),
+            step("get_page_text", .array([.int(1), .int(2)])),
+            .object(["ok": .bool(true), "name": .string("read_page")]),
+            .string("not an entry")
+        ])])
+        let actions: JSONValue = .array([
+            action("find", ["tabId": .int(1)]),
+            action("computer", ["action": .string("screenshot"), "tabId": .int(1), "save_to_disk": .bool(true)]),
+            action("get_page_text", ["tabId": .int(1)])
+        ])
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
+
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"] else {
+            return XCTFail("unexpected batch shape \(result)")
+        }
+        // An unnamed step still loses `_fullOutput`, and nothing is written for it.
+        XCTAssertEqual(items[0], .object(["ok": .bool(true), "result": .object(["v": .int(1)])]))
+        // Non-object results pass through; a screenshot save that cannot
+        // apply to one does not fail the batch.
+        XCTAssertEqual(items[1], step("computer", .string("not an object")))
+        XCTAssertEqual(items[2], step("get_page_text", .array([.int(1), .int(2)])))
+        XCTAssertEqual(items[3], .object(["ok": .bool(true), "name": .string("read_page")]))
+        XCTAssertEqual(items[4], .string("not an entry"))
+        XCTAssertFalse(fm.fileExists(atPath: readsDir.path))
+        XCTAssertFalse(fm.fileExists(atPath: tmpDir.appendingPathComponent("screenshots").path))
     }
 
     // MARK: - Helpers

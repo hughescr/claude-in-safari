@@ -172,8 +172,9 @@ final class ToolDispatcherTests: XCTestCase {
     }
 
     /// Minimal Unix-socket client used to simulate the broadcast hello
-    /// that `SafariWebExtensionHandler.broadcastLifecycleEnvelope` sends
-    /// to each mailbox socket. Mirrors `BgPageReadinessTests.FakeMailboxPeer`
+    /// fragment that the appex (`AppexForwarder.broadcast`, called from
+    /// `SafariWebExtensionHandler.broadcastUndirected`) writes to each
+    /// mailbox socket. Mirrors `BgPageReadinessTests.FakeMailboxPeer`
     /// but lives here so the retry-path test is self-contained.
     final class FakeSocketPeer {
         private(set) var fd: Int32 = -1
@@ -207,8 +208,7 @@ final class ToolDispatcherTests: XCTestCase {
         deinit { if fd >= 0 { Darwin.close(fd) } }
 
         func send(_ envelope: Envelope) throws {
-            let frame = try MailboxFraming.encode(envelope)
-            var remaining = frame
+            var remaining = Data(try MailboxFraming.fragmentFrames(for: envelope).joined())
             while !remaining.isEmpty {
                 let n = remaining.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> Int in
                     guard let base = ptr.baseAddress else { return 0 }

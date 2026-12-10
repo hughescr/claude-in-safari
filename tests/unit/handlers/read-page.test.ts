@@ -3,7 +3,6 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { type FullOutputPassLimits, buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
-import { jsonWireWeight, wireWeight } from '@/shared';
 
 isolateRefMap();
 
@@ -846,24 +845,35 @@ describe('read_page — full-output second pass', () => {
         expect(result._fullOutput).toBeUndefined();
     });
 
-    it('cuts the file to a batch frame share and flags it truncated', async () => {
+    /** A tree whose JSON is ~`n` million characters: `n` children with 1,000,000-char names. */
+    function hugeTree(n: number): Node {
+        const root = tree(0, false);
+        root.children = Array.from({ length: n }, (_, i) => ({ ...leaf(i, false), name: 'x'.repeat(1_000_000) }));
+        return root;
+    }
+
+    it('cuts the file at 5,000,000 characters, keeps it valid JSON, and flags it truncated', async () => {
         resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(500, false), false)) });
-        const share = 8000;
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, { ...TEST_CTX, fullOutputFrameShare: share });
-        const { _fullOutput: full, ...inline } = result;
+        // Seven ~1 MB children: five would already pass 5,000,000 characters.
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(hugeTree(7), false)) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        const full = result._fullOutput;
+        expect(full?.ext).toBe('json');
         expect(full?.truncated).toBe(true);
-        expect(wireWeight(full?.content ?? '')).toBeLessThanOrEqual(share - jsonWireWeight(inline));
+        expect(full?.content.length).toBeLessThanOrEqual(5_000_000);
+        // Nearly full: only the one child that did not fit is missing.
+        expect(full?.content.length).toBeGreaterThan(4_000_000);
         const parsed = JSON.parse(full?.content ?? 'null') as Node;
-        expect(parsed.children.length).toBeGreaterThan(3);
-        expect(parsed.children.length).toBeLessThan(500);
+        expect(parsed.children).toHaveLength(4);
+        expect(full?.content).not.toContain('refId');
     });
 
-    it('skips pass 2 entirely when the frame share holds no more than the inline result', async () => {
+    it('does not flag a file under the cap truncated', async () => {
         resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(500, false), false)) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, { ...TEST_CTX, fullOutputFrameShare: 100 });
-        expect(browser.calls.executeScript).toHaveLength(1);
-        expect(result._fullOutput).toBeUndefined();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(hugeTree(4), false)) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(result._fullOutput?.truncated).toBe(false);
+        expect(result._fullOutput?.content.length).toBeLessThanOrEqual(5_000_000);
+        expect((JSON.parse(result._fullOutput?.content ?? 'null') as Node).children).toHaveLength(4);
     });
 });
