@@ -15,7 +15,8 @@
  *   - tool names are BARE (`browser_batch`, `read_page`, `form_input`, ...).
  *   - tool-level errors do NOT throw — `callTool` returns `isError` with
  *     `errorCode`/`errorData`; we assert via `expectToolError`.
- *   - `navigate` does NOT await load, so page-content reads poll until visible.
+ *   - `navigate` returns once the page has loaded (or after 10 s with
+ *     `waitedForLoad: false`); page-content reads still poll, for that case.
  *   - never cache a ref across a navigation — the ref is minted (via `read_page`)
  *     in the SAME post-navigation tab immediately before it is consumed.
  *   - the multi-step batch is proven by a PAGE side-effect read-back
@@ -38,7 +39,7 @@ import {
     withTab
 } from '../harness/context';
 
-/** Per-call poll budget. navigate doesn't await load, so reads must ride it out. */
+/** Per-call poll budget. navigate's 10 s load wait can expire, so reads must ride it out. */
 const POLL = { timeoutMs: 20_000, intervalMs: 400 } as const;
 
 /** Shape of a single `browser_batch` sub-result we assert on. */
@@ -127,7 +128,7 @@ gatedDescribe('browser_batch + real-network', () => {
             const client = getClient();
             const url = `${getBaseUrl()}/batch`;
 
-            // navigate does NOT await load → poll until the marker input exists.
+            // Poll until the marker input exists (covers a load slower than navigate's wait).
             expectOk(await client.callTool('navigate', { url, tabId }));
             await pollUntil(
                 () => readBackString(tabId, "document.getElementById('bi') ? 'ready' : ''"),
@@ -385,10 +386,15 @@ gatedDescribe('browser_batch + real-network', () => {
                 expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
                 expect(statSync(path).size).toBe(bytes);
                 expect(bytes).toBeGreaterThan(1_000_000);
-                // ASCII fixture: characters equal bytes. Both trees are over the cap.
-                expect(bytes).toBeLessThanOrEqual(5_000_000);
                 expect(result.fullOutputTruncated).toBe(true);
                 const saved = readFileSync(path, 'utf8');
+                // Both trees are over the cap, which is 5,000,000 characters
+                // (JS string length), not bytes. The fixture text is ASCII,
+                // but every <p> name is cut at 80 characters plus "…" (U+2026:
+                // one character, three UTF-8 bytes), so the file's bytes exceed
+                // its characters (5,059,472 bytes for 5,000,000 characters in
+                // the first run: about 29,700 nodes, two extra bytes each).
+                expect(saved.length).toBeLessThanOrEqual(5_000_000);
                 // The saved tree carries the page's refs.
                 expect((JSON.parse(saved) as { tagName: string, refId: string }).refId).toMatch(/^ref_\d+$/);
                 expect((JSON.parse(saved) as { tagName: string }).tagName).toBe('BODY');
@@ -468,7 +474,8 @@ gatedDescribe('browser_batch + real-network', () => {
                 const client = getClient();
                 expectOk(await client.callTool('navigate', { url: 'https://example.com', tabId }));
 
-                // navigate doesn't await load → poll the page text until it lands.
+                // navigate returns after the load (or its 10 s wait) → poll the
+                // page text for a load that outlasted the wait.
                 const pageText = await pollUntil(
                     async () => {
                         const res = await client.callTool('get_page_text', { tabId });

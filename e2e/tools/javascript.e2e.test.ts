@@ -8,8 +8,8 @@
  * `<script>`-tag CSP fallback (`injected-javascript.ts` `runScriptTagFallback`)
  * is NOT exercised by this suite and the strict-CSP H-04 limit is documented,
  * not tested. Each case opens its own tab via `withTab`, navigates to a
- * CSP-free fixture route, and crosses the load barrier (navigate does NOT await
- * page load) before evaluating.
+ * CSP-free fixture route, and crosses the load barrier (a poll covering a load
+ * that outlasted navigate's 10 s load wait) before evaluating.
  *
  * WIRE-SHAPE facts confirmed against `src/extension/input/handlers.ts`
  * (`parseJavascriptParams` / `buildJavascriptHandler`),
@@ -52,7 +52,7 @@ import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harne
 
 /** Per-call timeout budget — worker cold-launch + accept backoff headroom. */
 const CALL_TIMEOUT_MS = 45_000;
-/** Poll interval while waiting for navigate's (un-awaited) page load. */
+/** Poll interval while waiting for a page that outlasted navigate's load wait. */
 const POLL_INTERVAL_MS = 300;
 
 /** Wire shape of a `javascript_tool` SUCCESS payload. */

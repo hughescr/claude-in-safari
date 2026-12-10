@@ -113,8 +113,11 @@ This tree is excluded from CI two ways, belt-and-braces:
 This suite touches the real OS and a real browser, so it is **best-effort**, not
 hermetic:
 
-- `navigate` does **not** await page load; tests poll a read-back tool until the
-  expected content/URL appears before asserting.
+- `navigate` returns once the new page has loaded, or after a 10 s load wait
+  with `waitedForLoad: false`; tests still poll a read-back until the expected
+  content/URL appears before asserting, to cover that slow case. A readiness
+  poll must not use `get_page_text`'s `text`: on a page whose text is over the
+  50,000-byte inline limit the result carries no `text` (it is filed).
 - `computer` click/type results can **silently** fall back from trusted-native
   delivery to synthetic DOM events; tests prove delivery via a **page
   side-effect** read-back (a counter / input value the fixture records), never

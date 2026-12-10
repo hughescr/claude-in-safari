@@ -5,8 +5,9 @@
  * return a structured snapshot; none of them mutate the DOM or drive native
  * input, so they are the cheapest "real Safari" tier to assert. Every case here
  * opens its own tab via `withTab`, navigates to a CSP-free fixture route, and
- * polls a read-back tool until the expected content appears BEFORE asserting
- * (navigate does NOT await page load — see CLAUDE.md / navigate.ts).
+ * polls a read-back until the expected content appears BEFORE asserting
+ * (`navigate` returns once the page has loaded; the poll covers a load that
+ * outlasted its 10 s wait — see `src/extension/tabs/navigate.ts`).
  *
  * Field-shape facts confirmed against `src/extension/dom/handlers.ts` +
  * `injected-read-page.ts` + `injected-find.ts` and the tool-schema snapshot
@@ -45,12 +46,12 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import { expect } from 'bun:test';
-import { expectOk, expectToolError, pollUntil } from '../harness/assertions';
+import { expectOk, expectToolError, pollUntil, readBackString } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
 
 /** Per-call timeout budget — worker cold-launch + accept backoff headroom. */
 const CALL_TIMEOUT_MS = 45_000;
-/** Poll interval while waiting for navigate's (un-awaited) page load. */
+/** Poll interval while waiting for a page that outlasted navigate's load wait. */
 const POLL_INTERVAL_MS = 300;
 
 /** Shape of a read_page accessibility-tree node (handler-side projection). */
@@ -98,33 +99,29 @@ interface FindData {
 }
 
 /**
- * Navigate `tabId` to `url`, then poll `get_page_text` until its extracted text
- * contains `marker`. Returns the settled `get_page_text` data so the caller can
- * reuse it. This is the load-barrier every case crosses before asserting page
- * content (navigate.ts returns before the page finishes loading).
+ * Navigate `tabId` to `url`, then poll until the page's text contains
+ * `marker`. `navigate` returns once the new page has loaded, so the first
+ * probe normally passes; the poll covers a load that outlasted navigate's
+ * 10 s wait (`waitedForLoad: false`).
+ *
+ * The probe is a small `javascript_tool` read of `document.body.textContent`,
+ * not `get_page_text`: a page whose text is over the 50,000-byte inline
+ * result limit (e.g. /bigpage) gets a `get_page_text` result with no `text`
+ * (the text is filed), so `get_page_text` cannot serve as a readiness probe
+ * for every page.
  */
 async function navigateAndAwait(
     tabId: number,
     url: string,
     marker: string
-): Promise<GetPageTextData> {
+): Promise<void> {
     const nav = await getClient().callTool('navigate', { url, tabId });
     expectOk(nav);
-    // pollUntil returns the first truthy value; the falsy sentinel is `false`,
-    // so its inferred T is `GetPageTextData | false`. At a successful return the
-    // value is always the data object (never `false`), so we narrow it back.
-    const settled = await pollUntil<GetPageTextData | false>(
-        async () => {
-            const res = await getClient().callTool('get_page_text', { tabId });
-            if(res.isError) {
-                return false;
-            }
-            const data = res.data as GetPageTextData;
-            return data.text.includes(marker) ? data : false;
-        },
+    const probe = `document.body !== null && document.body.textContent.includes(${JSON.stringify(marker)}) ? 'ready' : ''`;
+    await pollUntil(
+        async () => (await readBackString(tabId, probe)) === 'ready',
         { timeoutMs: CALL_TIMEOUT_MS, intervalMs: POLL_INTERVAL_MS }
     );
-    return settled as GetPageTextData;
 }
 
 /** Recursively flatten a read_page tree into a depth-first node list. */
@@ -216,10 +213,9 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
     gatedIt('get_page_text extracts text + metadata for /basic', async () => {
         const url = `${getBaseUrl()}/basic`;
         await withTab(async (tabId) => {
-            // pollUntil rides out navigate's un-awaited load until the marker
-            // sentence is present.
-            const data = await navigateAndAwait(tabId, url, 'Hello E2E');
+            await navigateAndAwait(tabId, url, 'Hello E2E');
 
+            const data = expectOk(await getClient().callTool('get_page_text', { tabId })) as GetPageTextData;
             expect(data.text).toContain('Hello E2E');
             expect(data.title).toBe('E2E Basic Page');
             expect(data.url.endsWith('/basic')).toBe(true);
@@ -400,8 +396,14 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             const oldRefs = flattenTree(before.root).map(n => n.refId);
             const highest = Math.max(...oldRefs.map(ref => Number(ref.slice('ref_'.length))));
 
-            // Same URL again: a new document with the same elements.
-            await navigateAndAwait(tabId, `${url}?again=1`, 'Hello E2E');
+            // Same page again: a new document with the same elements. The old
+            // ref is used the moment navigate returns, with no readiness poll
+            // in between: navigate returns once the new document has loaded,
+            // so the old document's registry is already gone. (The old poll
+            // matched "Hello E2E", which the OLD page also has, so it passed
+            // before the navigation had committed and the ref still resolved.)
+            const nav = expectOk(await getClient().callTool('navigate', { url: `${url}?again=1`, tabId })) as Record<string, unknown>;
+            expect(nav).not.toHaveProperty('waitedForLoad');
             const stale = await getClient().callTool('computer', { action: 'scroll_to', ref: oldRefs[0], tabId });
             expectToolError(stale, 'ref_stale');
 
@@ -468,9 +470,13 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
             const bytes = Number(data.fullOutputBytes);
             expect(bytes).toBeGreaterThan(1_000_000);
-            expect(bytes).toBeLessThanOrEqual(5_000_000);
             expect(statSync(path).size).toBe(bytes);
             const saved = readFileSync(path, 'utf8');
+            // The cap is 5,000,000 characters (JS string length), not bytes:
+            // every <p> name is cut at 80 characters plus "…" (U+2026: one
+            // character, three UTF-8 bytes), so the file's bytes exceed its
+            // characters.
+            expect(saved.length).toBeLessThanOrEqual(5_000_000);
             const tree = JSON.parse(saved) as ReadPageNode;
             expect(tree.tagName).toBe('BODY');
             expect(tree.children.length).toBeGreaterThan(1000);

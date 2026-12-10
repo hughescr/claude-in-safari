@@ -153,7 +153,9 @@ async function drainNetwork(tabId: number, args: object = {}): Promise<NetworkEn
 
 /**
  * Navigate `tabId` to `url`, then poll a read-back expression until the page is
- * ready. `navigate` does NOT await load, so the poll rides out the gap;
+ * ready. `navigate` returns once the page has loaded (or after its 10 s wait,
+ * with `waitedForLoad: false`), and the poll covers that slow case and any
+ * script that runs after load;
  * `readyExpr` must evaluate to the string "ready" when the page is done.
  */
 async function navigateAndWait(tabId: number, url: string, readyExpr: string): Promise<void> {

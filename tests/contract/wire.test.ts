@@ -19,6 +19,7 @@
  */
 
 import { beforeEach, describe, expect, it } from 'bun:test';
+import { makeListenerSet, type MockListenerSet, type MockTabChangeInfo, normalLoadEvents } from '../helpers/mock-browser';
 import { isolateRefState } from '../helpers/ref-hwm';
 import { ErrorCode, InvalidStateError } from '@/errors';
 import {
@@ -129,6 +130,8 @@ interface ContractBrowser {
         create:            (props: Record<string, unknown>) => Promise<ContractTabRecord>
         remove:            (tabId: number) => Promise<void>
         captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
+        onUpdated:         MockListenerSet<(tabId: number, changeInfo: MockTabChangeInfo) => void>
+        onRemoved:         MockListenerSet<(tabId: number) => void>
     }
     windows: {
         update: (windowId: number, props: { width: number, height: number }) => Promise<{ id: number, width: number, height: number }>
@@ -156,6 +159,14 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
     let tabsList = opts.tabs === undefined ? [baseTab] : [...opts.tabs];
     const screenshot = opts.screenshot ?? 'data:image/png;base64,AAA';
     const findTab = (tabId: number): ContractTabRecord | undefined => tabsList.find(t => t.id === tabId);
+    const onUpdated = makeListenerSet<(tabId: number, changeInfo: MockTabChangeInfo) => void>();
+    const onRemoved = makeListenerSet<(tabId: number) => void>();
+    // Every navigation loads its new document at once (inside the call).
+    const reportLoad = (tabId: number, url: string | undefined): void => {
+        for(const changeInfo of normalLoadEvents(url)) {
+            onUpdated._emit(tabId, changeInfo);
+        }
+    };
     return {
         tabs: {
             get(tabId) {
@@ -171,20 +182,25 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
                 tab.url = props.url;
+                reportLoad(tabId, props.url);
                 return Promise.resolve({ id: tab.id, url: tab.url });
             },
             goForward(tabId) {
                 if(findTab(tabId) === undefined) {
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
+                reportLoad(tabId, undefined);
                 return Promise.resolve();
             },
             goBack(tabId) {
                 if(findTab(tabId) === undefined) {
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
+                reportLoad(tabId, undefined);
                 return Promise.resolve();
             },
+            onUpdated,
+            onRemoved,
             query(_q) {
                 return Promise.resolve([...tabsList]);
             },

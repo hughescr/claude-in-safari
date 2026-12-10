@@ -115,9 +115,9 @@ function ts(): string {
  * `navigate` tool AFTER creation — `tabs_create` takes NO params and the
  * handler hard-codes `browser.tabs.create({})`
  * (`src/extension/tabs/tabs.ts` `buildTabsCreateHandler`), so a `url` passed to
- * `tabs_create` would be silently dropped. Like `navigate` everywhere else in
- * this suite, the call does NOT await page load — callers poll a readback
- * (`waitForTitle` / `waitForPageText`) for the loaded page themselves.
+ * `tabs_create` would be silently dropped. `navigate` returns once the page has
+ * loaded, or after its 10 s load wait (`waitedForLoad: false`); callers still
+ * poll a readback (`waitForTitle` / `waitForPageText`) for that slow case.
  *
  * Throws if `tabs_create` errors or does not return a numeric tabId, or if the
  * follow-up `navigate` errors.

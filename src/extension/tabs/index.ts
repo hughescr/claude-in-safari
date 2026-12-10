@@ -8,7 +8,7 @@
  */
 
 export type { NavigateBrowserApi } from './navigate';
-export { buildNavigateHandler, InvalidUrlReason, resolveUrl, validateNavigationUrl } from './navigate';
+export { buildNavigateHandler, InvalidUrlReason, isSameDocumentNavigation, resolveUrl, validateNavigationUrl } from './navigate';
 export type { TabsBrowserApi } from './tabs';
 export {
     buildTabsCloseHandler,
@@ -17,5 +17,3 @@ export {
 } from './tabs';
 export type { ResizeBrowserApi } from './resize';
 export { buildResizeWindowHandler } from './resize';
-;
-export { waitForTabComplete } from './wait-for-complete';

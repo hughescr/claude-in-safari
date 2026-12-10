@@ -5,5 +5,5 @@
  * adapter the `ext-bg` composition root implements over its registry.
  */
 
-export type { BatchHandlerLookup, NavWaitFn } from './handlers';
+export type { BatchHandlerLookup } from './handlers';
 export { buildBrowserBatchHandler } from './handlers';

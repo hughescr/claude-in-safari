@@ -7,7 +7,7 @@
  *                                 return the `errorData`.
  *   - `parseToolResult(res)`    — re-parse `res.text` (escape hatch).
  *   - `pollUntil(fn, opts)`     — retry an async predicate until truthy/timeout
- *                                 (rides out `navigate`'s no-await load and a
+ *                                 (rides out a load that outlasted `navigate`'s wait and a
  *                                 transient `tab_activation_lost`).
  *   - `readBackString/Number`   — `javascript_tool` round-trip that evaluates a
  *                                 JS expression in the tab and parses the value.
@@ -78,7 +78,7 @@ export interface PollOptions {
  * Returns the first truthy value `fn` produced. Throws on timeout with the last
  * seen value/error in the message. `fn` rejecting is treated like a falsy
  * attempt (retried) — this is what lets a transient `tab_activation_lost` or a
- * not-yet-loaded page (navigate does NOT await load) ride through instead of
+ * not-yet-loaded page (one that outlasted navigate's load wait) ride through instead of
  * failing the test.
  */
 export async function pollUntil<T>(

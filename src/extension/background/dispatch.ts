@@ -69,8 +69,7 @@ import {
 } from '../drains';
 import {
     buildFormInputHandler,
-    buildJavascriptHandler,
-    type InputBrowserApi
+    buildJavascriptHandler
 } from '../input';
 import {
     buildFileUploadHandler,
@@ -86,8 +85,7 @@ import {
     buildTabsCreateHandler,
     type NavigateBrowserApi,
     type ResizeBrowserApi,
-    type TabsBrowserApi,
-    waitForTabComplete
+    type TabsBrowserApi
 } from '../tabs';
 
 /** A tool handler resolves with the `result` field of `ToolResponseOk`. */
@@ -123,9 +121,11 @@ export const defaultRegistry: ToolRegistry = buildDefaultRegistry();
 
 /**
  * Aggregate browser-API surface required by the production registry. Each
- * sub-shape is the union of slices the per-tool handlers actually call.
+ * sub-shape is the union of slices the per-tool handlers actually call
+ * (`DomBrowserApi` also covers the input handlers: both are the shared
+ * `ExecuteScriptBrowserApi`).
  */
-export type ProductionBrowserApi = NavigateBrowserApi & TabsBrowserApi & ResizeBrowserApi & DomBrowserApi & InputBrowserApi & ComputerBrowserApi;
+export type ProductionBrowserApi = NavigateBrowserApi & TabsBrowserApi & ResizeBrowserApi & DomBrowserApi & ComputerBrowserApi;
 
 interface ProductionRegistryDeps {
     browser:     ProductionBrowserApi
@@ -224,10 +224,10 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
     const composed: Record<ToolName, ToolHandler> = { ...stubs, ...overlay };
     // browser_batch wires last; closing over `composed` so it dispatches into
     // the final overlay (the production handlers, not the default stubs).
-    // Pass `waitForTabComplete` so the batch handler can pause after a navigate
-    // step until the new page finishes loading.
+    // A `navigate` step returns once its new page has loaded, like a
+    // standalone `navigate`, so the next step runs in the new page.
     const lookup: BatchHandlerLookup = name => composed[name as ToolName];
-    composed.browser_batch = buildBrowserBatchHandler(lookup, waitForTabComplete);
+    composed.browser_batch = buildBrowserBatchHandler(lookup);
     return composed;
 }
 

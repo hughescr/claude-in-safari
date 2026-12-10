@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { flushMicrotasks } from '../../helpers/microtasks';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import { InvalidParamsError, NotSupportedError, UnknownToolError } from '@/errors';
-import { type BatchHandlerLookup, buildBrowserBatchHandler, type NavWaitFn } from '@/extension/batch';
+import { type BatchHandlerLookup, buildBrowserBatchHandler } from '@/extension/batch';
 import { buildFindHandler, buildGetPageTextHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
+import { buildNavigateHandler } from '@/extension/tabs';
 
 isolateRefState();
 
@@ -158,9 +160,29 @@ describe('browser_batch', () => {
     });
 });
 
-// ──────────────────────── navigate + navWait integration ─────────────────────
+// ──────────────────────── navigate steps ──────────────────────────────────────
 
-describe('browser_batch — navigate wait', () => {
+describe('browser_batch — navigate steps', () => {
+    const NEXT = 'https://b.example.org/';
+    const navigateStep = { name: 'navigate', input: { url: NEXT, tabId: 1 } };
+    const findStep = { name: 'find', input: { query: 'q', tabId: 1 } };
+
+    /** A batch over the real navigate handler on a tab whose navigation reports nothing by itself. */
+    function batchOverSilentTab(order: string[]) {
+        const browser = createMockBrowserApi({
+            tabs:             [{ id: 1, windowId: 1, index: 0, url: 'https://a.example.org/', title: 'a', active: true }],
+            navigationEvents: () => [],
+        });
+        const handler = buildBrowserBatchHandler(makeLookup({
+            navigate: buildNavigateHandler(browser),
+            find:     (_p) => {
+                order.push('find');
+                return Promise.resolve({ matches: [] });
+            },
+        }));
+        return { browser, handler };
+    }
+
     beforeEach(() => {
         jest.useFakeTimers();
     });
@@ -169,160 +191,51 @@ describe('browser_batch — navigate wait', () => {
         jest.useRealTimers();
     });
 
-    it('calls navWait with the tabId after a navigate step', async () => {
-        const waitedFor: number[] = [];
-        const navWait: NavWaitFn = async (tabId) => {
-            waitedFor.push(tabId);
-            return { ok: true };
-        };
-        const lookup = makeLookup({
-            navigate: _p => Promise.resolve({ tabId: 7, url: 'https://x.com' }),
-        });
-        const handler = buildBrowserBatchHandler(lookup, navWait);
-        const result = await handler({
-            actions: [{ name: 'navigate', input: { url: 'https://x.com', tabId: 7 } }],
-        });
-
-        expect(waitedFor).toEqual([7]);
-        expect(result.results[0]?.ok).toBe(true);
-        // waitedForLoad should be absent (no annotation on success).
-        expect((result.results[0] as { waitedForLoad?: unknown }).waitedForLoad).toBeUndefined();
-    });
-
-    it('waits for navWait before calling the next step', async () => {
+    it('runs the next step only once the navigate step\'s new page has loaded', async () => {
         const order: string[] = [];
-        let resolveWait!: () => void;
-        const navWait: NavWaitFn = () => new Promise<{ ok: true }>((resolve) => {
-            resolveWait = () => resolve({ ok: true });
-        });
-        const lookup = makeLookup({
-            navigate: (_p) => {
-                order.push('navigate');
-                return Promise.resolve({ tabId: 1, url: 'https://x.com' });
-            },
-            javascript_tool: (_p) => {
-                order.push('js');
-                return Promise.resolve({ result: 'x.com' });
-            },
-        });
-        const handler = buildBrowserBatchHandler(lookup, navWait);
-        const batchPromise = handler({
-            actions: [
-                { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
-                { name: 'javascript_tool', input: { script: 'location.host', tabId: 1 } },
-            ],
-        });
+        const { browser, handler } = batchOverSilentTab(order);
+        const batch = handler({ actions: [navigateStep, findStep] });
 
-        // Let navigate run.
-        await Promise.resolve();
-        await Promise.resolve();
-        expect(order).toEqual(['navigate']);
+        await flushMicrotasks();
+        // The navigation is queued but its page has not loaded: the next step must not run.
+        expect(order).toEqual([]);
 
-        // JS step must not have started yet (wait is still pending).
-        expect(order).not.toContain('js');
-
-        // Resolve the wait; now the JS step should proceed.
-        resolveWait();
-        await batchPromise;
-        expect(order).toEqual(['navigate', 'js']);
+        browser.tabs.onUpdated._emit(1, { status: 'loading', url: NEXT });
+        browser.tabs.onUpdated._emit(1, { status: 'complete' });
+        const result = await batch;
+        expect(order).toEqual(['find']);
+        expect(result.results[0]).toEqual({ ok: true, name: 'navigate', result: { tabId: 1, url: NEXT } });
+        expect(result.stoppedAt).toBeUndefined();
     });
 
-    it('annotates navigate step with waitedForLoad: false on timeout and continues', async () => {
-        const navWait: NavWaitFn = async _tabId => ({ ok: false, reason: 'timeout' });
-        let secondRan = false;
-        const lookup = makeLookup({
-            navigate: _p => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
-            find:     (_p) => {
-                secondRan = true;
-                return Promise.resolve({ elements: [] });
-            },
-        });
-        const handler = buildBrowserBatchHandler(lookup, navWait);
-        const result = await handler({
-            actions: [
-                { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
-                { name: 'find', input: { query: 'q', tabId: 1 } },
-            ],
-        });
+    it('stops the batch with invalid_url (no_load_event) when the navigation starts no load', async () => {
+        const order: string[] = [];
+        const { handler } = batchOverSilentTab(order);
+        const batch = handler({ actions: [navigateStep, findStep] });
 
-        // Both steps should have run.
-        expect(result.results).toHaveLength(2);
-        expect(result.results[0]?.ok).toBe(true);
-        // Navigate step must carry the annotation.
-        expect((result.results[0] as { waitedForLoad?: unknown }).waitedForLoad).toBe(false);
-        // Second step also ran.
-        expect(secondRan).toBe(true);
-        expect(result.results[1]?.ok).toBe(true);
+        await flushMicrotasks();
+        jest.advanceTimersByTime(1500);
+        const result = await batch;
+        expect(order).toEqual([]);
+        expect(result.stoppedAt).toBe(0);
+        expect(result.results).toHaveLength(1);
+        const entry = result.results[0] as { ok: false, error: { code: string, data?: unknown } };
+        expect(entry.ok).toBe(false);
+        expect(entry.error.code).toBe('invalid_url');
+        expect(entry.error.data).toEqual({ url: NEXT, reason: 'no_load_event' });
     });
 
-    it('annotates navigate step with waitedForLoad: false on tab_gone and continues', async () => {
-        const navWait: NavWaitFn = async _tabId => ({ ok: false, reason: 'tab_gone' });
-        const lookup = makeLookup({
-            navigate: _p => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
-            find:     _p => Promise.resolve({ elements: [] }),
-        });
-        const handler = buildBrowserBatchHandler(lookup, navWait);
-        const result = await handler({
-            actions: [
-                { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
-                { name: 'find', input: { query: 'q', tabId: 1 } },
-            ],
-        });
+    it('carries waitedForLoad: false in the navigate result when the load times out, and continues', async () => {
+        const order: string[] = [];
+        const { browser, handler } = batchOverSilentTab(order);
+        const batch = handler({ actions: [navigateStep, findStep] });
 
-        expect((result.results[0] as { waitedForLoad?: unknown }).waitedForLoad).toBe(false);
-        expect(result.results[1]?.ok).toBe(true);
-    });
-
-    it('does NOT call navWait for non-navigate steps', async () => {
-        let waitCalled = false;
-        const navWait: NavWaitFn = async (_tabId) => {
-            waitCalled = true;
-            return { ok: true };
-        };
-        const lookup = makeLookup({
-            find: _p => Promise.resolve({ elements: [] }),
-        });
-        const handler = buildBrowserBatchHandler(lookup, navWait);
-        await handler({ actions: [{ name: 'find', input: { query: 'q', tabId: 1 } }] });
-        expect(waitCalled).toBe(false);
-    });
-
-    it('skips navWait gracefully when navigate input lacks tabId', async () => {
-        let waitCalled = false;
-        const navWait: NavWaitFn = async (_tabId) => {
-            waitCalled = true;
-            return { ok: true };
-        };
-        const lookup = makeLookup({
-            // Simulates a navigate call whose input has no tabId (malformed batch).
-            navigate: _p => Promise.resolve({ tabId: 0, url: 'back' }),
-        });
-        const handler = buildBrowserBatchHandler(lookup, navWait);
-        // Pass input without tabId to trigger the defensive branch.
-        const result = await handler({
-            actions: [{ name: 'navigate', input: { url: 'back' } }],
-        });
-        expect(waitCalled).toBe(false);
-        expect(result.results[0]?.ok).toBe(true);
-        expect((result.results[0] as { waitedForLoad?: unknown }).waitedForLoad).toBeUndefined();
-    });
-
-    it('works correctly without navWait (backwards-compatible)', async () => {
-        const lookup = makeLookup({
-            navigate: _p => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
-            find:     _p => Promise.resolve({ elements: [] }),
-        });
-        // No navWait passed — old behaviour.
-        const handler = buildBrowserBatchHandler(lookup);
-        const result = await handler({
-            actions: [
-                { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
-                { name: 'find', input: { query: 'q', tabId: 1 } },
-            ],
-        });
-        expect(result.results).toHaveLength(2);
-        expect(result.results[0]?.ok).toBe(true);
-        expect(result.results[1]?.ok).toBe(true);
+        await flushMicrotasks();
+        browser.tabs.onUpdated._emit(1, { status: 'loading', url: NEXT });
+        jest.advanceTimersByTime(10_000);
+        const result = await batch;
+        expect(result.results[0]).toEqual({ ok: true, name: 'navigate', result: { tabId: 1, url: NEXT, waitedForLoad: false } });
+        expect(order).toEqual(['find']);
     });
 });
 

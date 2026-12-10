@@ -24,7 +24,7 @@ export interface MockListenerSet<T> {
     _emit(...args: unknown[]): void
 }
 
-function makeListenerSet<T extends (...args: never[]) => unknown>(): MockListenerSet<T> {
+export function makeListenerSet<T extends (...args: never[]) => unknown>(): MockListenerSet<T> {
     type AnyListener = (...a: unknown[]) => unknown;
     const listeners = new Set<T>();
     return {
@@ -108,6 +108,24 @@ export interface MockBrowserApiOptions {
      * {@link MockBrowserApi.executeScriptCalls}.
      */
     executeScriptStub?: (details: ExecuteScriptDetailsLike) => unknown
+    /**
+     * What `tabs.update` / `goBack` / `goForward` report through
+     * `tabs.onUpdated` for the tab, synchronously inside the call. Defaults
+     * to a normal load: `{ status: 'loading', url }` then
+     * `{ status: 'complete' }`. `[]` models a navigation that starts no load.
+     */
+    navigationEvents?:  (url: string | undefined) => MockTabChangeInfo[]
+}
+
+/** A `tabs.onUpdated` change record emitted by the mock. */
+export interface MockTabChangeInfo {
+    status?: string
+    url?:    string
+}
+
+/** The load a real navigation reports: `loading` with the new URL, then `complete`. */
+export function normalLoadEvents(url: string | undefined): MockTabChangeInfo[] {
+    return [url === undefined ? { status: 'loading' } : { status: 'loading', url }, { status: 'complete' }];
 }
 
 export interface ExecuteScriptDetailsLike {
@@ -131,6 +149,8 @@ export interface MockBrowserApi {
         query:     (queryInfo: Record<string, unknown>) => Promise<MockTabRecord[]>
         create:    (props: Record<string, unknown>) => Promise<MockTabRecord>
         remove:    (tabId: number) => Promise<void>
+        onUpdated: MockListenerSet<(tabId: number, changeInfo: MockTabChangeInfo) => void>
+        onRemoved: MockListenerSet<(tabId: number) => void>
     }
     windows: {
         update: (windowId: number, props: { width: number, height: number }) => Promise<{ id: number, width: number, height: number }>
@@ -192,6 +212,15 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
         return tabsList.find(t => t.id === tabId);
     }
 
+    const onUpdated = makeListenerSet<(tabId: number, changeInfo: MockTabChangeInfo) => void>();
+    const onRemoved = makeListenerSet<(tabId: number) => void>();
+    const navigationEvents = options.navigationEvents ?? normalLoadEvents;
+    function reportLoad(tabId: number, url: string | undefined): void {
+        for(const changeInfo of navigationEvents(url)) {
+            onUpdated._emit(tabId, changeInfo);
+        }
+    }
+
     return {
         tabs: {
             update(tabId, props) {
@@ -201,6 +230,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
                 tab.url = props.url;
+                reportLoad(tabId, props.url);
                 return Promise.resolve({ id: tab.id, url: tab.url });
             },
             goForward(tabId) {
@@ -208,6 +238,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                 if(findTab(tabId) === undefined) {
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
+                reportLoad(tabId, undefined);
                 return Promise.resolve();
             },
             goBack(tabId) {
@@ -215,8 +246,11 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                 if(findTab(tabId) === undefined) {
                     return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
                 }
+                reportLoad(tabId, undefined);
                 return Promise.resolve();
             },
+            onUpdated,
+            onRemoved,
             get(tabId) {
                 calls.get.push(tabId);
                 const tab = findTab(tabId);

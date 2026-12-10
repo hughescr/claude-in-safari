@@ -1,8 +1,23 @@
-import { describe, expect, it } from 'bun:test';
-import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
+import { flushMicrotasks } from '../../helpers/microtasks';
+import { createMockBrowserApi, makeListenerSet, type MockTabChangeInfo } from '../../helpers/mock-browser';
 import { ErrorCode, InvalidParamsError, InvalidUrlError, TabNotFoundError } from '@/errors';
-import { buildNavigateHandler, InvalidUrlReason, resolveUrl, validateNavigationUrl } from '@/extension/tabs';
+import {
+    buildNavigateHandler,
+    InvalidUrlReason,
+    isSameDocumentNavigation,
+    resolveUrl,
+    validateNavigationUrl
+} from '@/extension/tabs';
 import { PROTOCOL_VERSION, parseEnvelope, type ToolResponseOk } from '@/shared';
+
+/** Tab event sources for a hand-rolled browser stub. */
+function tabEvents() {
+    return {
+        onUpdated: makeListenerSet<(tabId: number, changeInfo: MockTabChangeInfo) => void>(),
+        onRemoved: makeListenerSet<(tabId: number) => void>(),
+    };
+}
 
 describe('navigate', () => {
     describe('resolveUrl', () => {
@@ -83,6 +98,7 @@ describe('navigate', () => {
                     update:    () => Promise.resolve({ id: 0, url: '' }),
                     goForward: () => Promise.resolve(),
                     goBack:    () => Promise.resolve(),
+                    ...tabEvents(),
                 },
             };
             const handler = buildNavigateHandler(browser);
@@ -107,6 +123,7 @@ describe('navigate', () => {
                     },
                     goForward: () => Promise.resolve(),
                     goBack:    () => Promise.resolve(),
+                    ...tabEvents(),
                 },
             };
             const handler = buildNavigateHandler(browser);
@@ -313,6 +330,186 @@ describe('navigate', () => {
             await expect(handler({ url: 'https://foo.invalid', tabId: 1 }))
                 .rejects.toBeInstanceOf(InvalidUrlError);
             expect(browser.calls.update).toEqual([]);
+        });
+    });
+
+    // ── returns only once the new document has loaded ────────────────────────
+
+    describe('load wait', () => {
+        const PAGE = 'https://a.example.org/basic';
+        const NEXT = 'https://a.example.org/basic?again=1';
+        const tab = (): { id: number, windowId: number, index: number, url: string, title: string, active: boolean } =>
+            ({ id: 1, windowId: 1, index: 0, url: PAGE, title: 'a', active: true });
+
+        /** The handler over a tab whose navigations report nothing until the test emits it. */
+        function silentTab() {
+            const browser = createMockBrowserApi({ tabs: [tab()], navigationEvents: () => [] });
+            return { browser, handler: buildNavigateHandler(browser) };
+        }
+
+        /** Start `navigate`, recording when it settles. */
+        function start(handler: ReturnType<typeof buildNavigateHandler>, url: string) {
+            const state: { settled: boolean } = { settled: false };
+            const promise = handler({ url, tabId: 1 }).finally(() => {
+                state.settled = true;
+            });
+            return { state, promise };
+        }
+
+        beforeEach(() => {
+            jest.useFakeTimers();
+        });
+
+        afterEach(() => {
+            jest.useRealTimers();
+        });
+
+        it('does not return while the navigation is only queued; returns once the new document has loaded', async () => {
+            // The e2e defect: `navigate` returned as soon as `tabs.update`
+            // resolved, so the next call ran in the OLD document, where a ref
+            // issued before the navigation still resolved.
+            const { browser, handler } = silentTab();
+            const nav = start(handler, NEXT);
+            await flushMicrotasks();
+            expect(browser.calls.update).toEqual([{ tabId: 1, props: { url: NEXT } }]);
+            expect(nav.state.settled).toBe(false);
+
+            browser.tabs.onUpdated._emit(1, { status: 'loading', url: NEXT });
+            await flushMicrotasks();
+            expect(nav.state.settled).toBe(false);
+
+            browser.tabs.onUpdated._emit(1, { status: 'complete' });
+            expect(await nav.promise).toEqual({ tabId: 1, url: NEXT });
+            expect(browser.tabs.onUpdated._size()).toBe(0);
+            expect(browser.tabs.onRemoved._size()).toBe(0);
+        });
+
+        it('ignores a `complete` with no sign the navigation started (the old document\'s)', async () => {
+            const { browser, handler } = silentTab();
+            const nav = start(handler, NEXT);
+            await flushMicrotasks();
+            browser.tabs.onUpdated._emit(1, { status: 'complete' });
+            await flushMicrotasks();
+            expect(nav.state.settled).toBe(false);
+
+            browser.tabs.onUpdated._emit(1, { status: 'loading' });
+            browser.tabs.onUpdated._emit(1, { status: 'complete' });
+            expect(await nav.promise).toEqual({ tabId: 1, url: NEXT });
+        });
+
+        it('ignores events for other tabs', async () => {
+            const { browser, handler } = silentTab();
+            const nav = start(handler, NEXT);
+            await flushMicrotasks();
+            browser.tabs.onUpdated._emit(2, { status: 'loading', url: NEXT });
+            browser.tabs.onUpdated._emit(2, { status: 'complete' });
+            browser.tabs.onRemoved._emit(2);
+            await flushMicrotasks();
+            expect(nav.state.settled).toBe(false);
+            jest.advanceTimersByTime(10_000);
+            await expect(nav.promise).rejects.toBeInstanceOf(InvalidUrlError);
+        });
+
+        it('counts a load that finished inside the navigation call (events before the call resolved)', async () => {
+            const browser = createMockBrowserApi({ tabs: [tab()] });
+            const result = await buildNavigateHandler(browser)({ url: NEXT, tabId: 1 });
+            expect(result).toEqual({ tabId: 1, url: NEXT });
+        });
+
+        it('throws invalid_url (no_load_event) when a URL navigation starts no load', async () => {
+            const { handler } = silentTab();
+            const nav = start(handler, NEXT);
+            await flushMicrotasks();
+            jest.advanceTimersByTime(1499);
+            await flushMicrotasks();
+            expect(nav.state.settled).toBe(false);
+            jest.advanceTimersByTime(1);
+            const err = await nav.promise.then((): unknown => undefined).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(InvalidUrlError);
+            expect((err as InvalidUrlError).data).toEqual({ url: NEXT, reason: InvalidUrlReason.NoLoadEvent });
+        });
+
+        it('returns waitedForLoad: false when the load does not finish within 10 s', async () => {
+            const { browser, handler } = silentTab();
+            const nav = start(handler, NEXT);
+            await flushMicrotasks();
+            browser.tabs.onUpdated._emit(1, { status: 'loading', url: NEXT });
+            jest.advanceTimersByTime(9999);
+            await flushMicrotasks();
+            expect(nav.state.settled).toBe(false);
+            jest.advanceTimersByTime(1);
+            expect(await nav.promise).toEqual({ tabId: 1, url: NEXT, waitedForLoad: false });
+        });
+
+        it('returns waitedForLoad: false when the tab closes mid-load', async () => {
+            const { browser, handler } = silentTab();
+            const nav = start(handler, NEXT);
+            await flushMicrotasks();
+            browser.tabs.onUpdated._emit(1, { status: 'loading', url: NEXT });
+            browser.tabs.onRemoved._emit(1);
+            expect(await nav.promise).toEqual({ tabId: 1, url: NEXT, waitedForLoad: false });
+            expect(browser.tabs.onUpdated._size()).toBe(0);
+        });
+
+        it('returns a history step that loads nothing after the short window, without an error', async () => {
+            const { handler } = silentTab();
+            const nav = start(handler, 'back');
+            await flushMicrotasks();
+            jest.advanceTimersByTime(1500);
+            expect(await nav.promise).toEqual({ tabId: 1, url: 'back' });
+        });
+
+        it('waits for the document a history step loads', async () => {
+            const { browser, handler } = silentTab();
+            const nav = start(handler, 'forward');
+            await flushMicrotasks();
+            expect(nav.state.settled).toBe(false);
+            browser.tabs.onUpdated._emit(1, { status: 'loading' });
+            browser.tabs.onUpdated._emit(1, { status: 'complete' });
+            expect(await nav.promise).toEqual({ tabId: 1, url: 'forward' });
+        });
+
+        it('returns a same-document fragment navigation at once, with no wait', async () => {
+            const { browser, handler } = silentTab();
+            expect(await handler({ url: `${PAGE}#section`, tabId: 1 })).toEqual({ tabId: 1, url: `${PAGE}#section` });
+            expect(await handler({ url: '#other', tabId: 1 })).toEqual({ tabId: 1, url: '#other' });
+            expect(browser.calls.update).toHaveLength(2);
+            expect(browser.tabs.onUpdated._size()).toBe(0);
+        });
+
+        it('removes its listeners when the navigation call rejects', async () => {
+            const events = tabEvents();
+            const browser = {
+                tabs: {
+                    get:       (tabId: number) => Promise.resolve({ id: tabId, url: PAGE }),
+                    update:    () => Promise.reject(new Error('boom')),
+                    goForward: () => Promise.resolve(),
+                    goBack:    () => Promise.resolve(),
+                    ...events,
+                },
+            };
+            await expect(buildNavigateHandler(browser)({ url: NEXT, tabId: 1 })).rejects.toThrow('boom');
+            expect(events.onUpdated._size()).toBe(0);
+            expect(events.onRemoved._size()).toBe(0);
+        });
+    });
+
+    describe('isSameDocumentNavigation', () => {
+        it('is true for a fragment of the current URL', () => {
+            expect(isSameDocumentNavigation('https://a.org/p?q=1#x', 'https://a.org/p?q=1')).toBe(true);
+            expect(isSameDocumentNavigation('https://a.org/p#y', 'https://a.org/p#x')).toBe(true);
+            expect(isSameDocumentNavigation('https://a.org/p#', 'https://a.org/p')).toBe(true);
+            expect(isSameDocumentNavigation('#x', undefined)).toBe(true);
+            expect(isSameDocumentNavigation('?q=1#x', 'https://a.org/p?q=1')).toBe(true);
+        });
+
+        it('is false for a navigation that loads a new document', () => {
+            expect(isSameDocumentNavigation('https://a.org/p', 'https://a.org/p')).toBe(false);
+            expect(isSameDocumentNavigation('https://a.org/p', 'https://a.org/p#x')).toBe(false);
+            expect(isSameDocumentNavigation('https://a.org/p?again=1', 'https://a.org/p')).toBe(false);
+            expect(isSameDocumentNavigation('https://a.org/q#x', 'https://a.org/p')).toBe(false);
+            expect(isSameDocumentNavigation('/p#x', undefined)).toBe(false);
+            expect(isSameDocumentNavigation('https://a.org/p#x', 'not a url')).toBe(false);
         });
     });
 });

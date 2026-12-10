@@ -99,15 +99,15 @@ interface PageNode {
     children:   PageNode[]
 }
 
-/** Poll budgets — generous enough to ride out navigate's no-await load. */
+/** Poll budgets — generous enough to ride out a load that outlasted navigate's 10 s wait. */
 const READY_POLL = { timeoutMs: 20_000, intervalMs: 250 } as const;
 const EFFECT_POLL = { timeoutMs: 15_000, intervalMs: 200 } as const;
 
 /**
  * Wait until the tab's `document.title` equals `expected`. `withTab(body, url)`
- * creates the tab already pointed at `url`, but neither `tabs_create` nor
- * `navigate` awaits the load — so before reading refs we must poll for the page
- * to actually be present (fact 4).
+ * creates the tab and `navigate`s it to `url`; `navigate` returns after the load
+ * or after its 10 s wait (`waitedForLoad: false`) — so before reading refs we
+ * poll for the page to actually be present (fact 4).
  */
 async function waitForTitle(tabId: number, expected: string): Promise<void> {
     await pollUntil(
@@ -234,6 +234,65 @@ function expectPathMethod(data: unknown, expectNative: boolean): void {
     } else {
         // Synthetic path sets no `method`; assert it is anything-but-native.
         expect(method).not.toBe('native');
+    }
+}
+
+// ─── mouse event field read-back ─────────────────────────────────────────────
+// The /click fixture records `{type, button, buttons, isTrusted}` for every
+// mousedown / mouseup / click / dblclick / contextmenu on #clickme in
+// `window.__e2eMouse`. The click tests assert the UI Events spec values below on
+// BOTH paths (the synthetic path builds them in `synthetic-events.ts`; the native
+// path gets them from the real HID events), plus `isTrusted` (true iff native).
+
+/** One mouse event as recorded by the /click fixture. */
+interface MouseRecord {
+    type:      string
+    button:    number
+    buttons:   number
+    isTrusted: boolean
+}
+
+/** What a test expects of every recorded event of one `type`. */
+interface MouseExpectation {
+    type:     string
+    button:   number
+    /** Omitted when the value is not asserted (see the call site for why). */
+    buttons?: number
+}
+
+/** The fixture's recorded mouse events, in arrival order. */
+async function readMouseLog(tabId: number): Promise<MouseRecord[]> {
+    const json = await readBackString(tabId, 'JSON.stringify(window.__e2eMouse)');
+    return JSON.parse(json) as MouseRecord[];
+}
+
+/**
+ * Wait until the page has recorded at least one event of every expected type
+ * (the listeners fire a tick after the call returns, and the native order of
+ * `contextmenu` vs `mouseup` is Safari's), then assert, for every recorded
+ * event of each expected type, `button`, `buttons` (when given) and
+ * `isTrusted === native`.
+ */
+async function expectMouseLog(
+    tabId: number,
+    native: boolean,
+    expectations: readonly MouseExpectation[]
+): Promise<void> {
+    await pollUntil(async () => {
+        const log = await readMouseLog(tabId);
+        return expectations.every(want => log.some(rec => rec.type === want.type));
+    }, EFFECT_POLL);
+    const log = await readMouseLog(tabId);
+    for(const want of expectations) {
+        const records = log.filter(rec => rec.type === want.type);
+        expect(records.length).toBeGreaterThan(0);
+        for(const rec of records) {
+            expect({ type: rec.type, button: rec.button }).toEqual({ type: want.type, button: want.button });
+            if(want.buttons !== undefined) {
+                expect({ type: rec.type, buttons: rec.buttons }).toEqual({ type: want.type, buttons: want.buttons });
+            }
+            expect({ type: rec.type, isTrusted: rec.isTrusted }).toEqual({ type: want.type, isTrusted: native });
+        }
     }
 }
 
@@ -588,6 +647,11 @@ function computerLeftClickTests(): void {
                         async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1,
                         EFFECT_POLL
                     );
+                    await expectMouseLog(tabId, pathCase.expectNative, [
+                        { type: 'mousedown', button: 0, buttons: 1 },
+                        { type: 'mouseup',   button: 0, buttons: 0 },
+                        { type: 'click',     button: 0, buttons: 0 },
+                    ]);
                 }
             );
         });
@@ -609,6 +673,9 @@ function computerDoubleClickTests(): void {
                         async () => (await readBackNumber(tabId, 'window.__e2eDbl')) >= 1,
                         EFFECT_POLL
                     );
+                    await expectMouseLog(tabId, pathCase.expectNative, [
+                        { type: 'dblclick', button: 0, buttons: 0 },
+                    ]);
                 }
             );
         });
@@ -630,6 +697,18 @@ function computerRightClickTests(): void {
                         async () => (await readBackNumber(tabId, 'window.__e2eCtx')) >= 1,
                         EFFECT_POLL
                     );
+                    // `contextmenu.buttons`: the synthetic path sends 0 (release
+                    // init, `synthetic-events.ts`); on the native path Safari builds
+                    // the event and the UI Events spec does not pin `buttons` for
+                    // `contextmenu` (it differs between engines and with the event's
+                    // position relative to mouseup), so only `button` is asserted.
+                    await expectMouseLog(tabId, pathCase.expectNative, [
+                        { type: 'mousedown',   button: 2, buttons: 2 },
+                        { type: 'mouseup',     button: 2, buttons: 0 },
+                        pathCase.expectNative
+                            ? { type: 'contextmenu', button: 2 }
+                            : { type: 'contextmenu', button: 2, buttons: 0 },
+                    ]);
                 }
             );
         });

@@ -819,7 +819,11 @@ content from the extension is already within it and is never cut by the app:
   sequence or a surrogate pair).
 - `read_page`: the file holds at most 5,000,000 characters (JavaScript string
   length) of JSON. A longer tree is cut in document order and the open brackets
-  are closed, so the file is always valid JSON.
+  are closed, so the file is always valid JSON. The file is UTF-8, so its size
+  in bytes (`fullOutputBytes`) can exceed its character count, up to three
+  bytes per character: every name cut at 80 characters ends in `…` (U+2026,
+  three bytes), so a capped tree of plain-ASCII text is still a little over
+  5,000,000 bytes.
 - A result saved as its own JSON is saved whole (it already arrived whole
   from the extension; `fullOutputTruncated: false`).
 
@@ -872,7 +876,7 @@ graceful failures or partial results rather than wire-level errors.
 | **`gif_creator` lifecycle quirks**                  | `gif_creator`                                           | **L-05 (2026-05-20 E2E pass), extended L-EB (2026-05-21 pass-2).** Two idempotency flags surface in the result envelope so callers can disambiguate the lifecycle without pre-checking state: (1) `start_recording` against a tab that's *already* recording returns `{ok: true, alreadyRecording: true, ...counts}` with counts reflecting the pre-existing session (no new interval is scheduled); (2) `stop_recording` against a tab with no *active* recording returns `{ok: true, notStarted: true, frameCount: 0, durationMs: 0}` (no timer was scheduled or cleared). The `notStarted` case covers BOTH stop-without-start AND **stop-after-stop**: a second `stop_recording` after a normal stop sees state that still exists in the map (frames retained for a potential `export`) but with `recording === false` — it returns the zeroed `notStarted` envelope, NOT the prior session's cached `frameCount` / `durationMs`. Callers wanting the just-stopped session's frame count must read it from the FIRST `stop_recording` response or via `export`. Both flags are absent on the "normal" path — present `=== true` only on the edge case. **`durationMs` semantics:** wall-clock-at-stop minus wall-clock-at-start, accumulated across previous start→stop cycles via `pausedMs`. The timer uses real wall-clock (`Date.now()`) so it INCLUDES service-worker suspension intervals — if Safari unloaded the bg page for 30s mid-recording, that 30s is counted toward `durationMs`. There is no pause/resume API in v1; consecutive `start_recording` → `stop_recording` cycles on the same tab accumulate, but a fresh `start_recording` after `stop_recording` is a clean slate (frames + pausedMs reset). |
 | **Stub tools require native bridge**                | `file_upload`, `upload_image`, `shortcuts_*`            | Documented via the `requires` field on the error response. |
 | **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | **Anomaly (2026-05-21 pass-2).** Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** `javascript_tool` returns a structured `TypeError` envelope on these pages. **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the H-04 strict-CSP eval limit. |
-| **`navigate` to a bare-host URL may land on an unbindable frame** | `navigate` (and the next `read_page` / `find` on that tab) | **L-AA (2026-05-21 pass-2).** Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the navigation was queued and the top-level frame loaded — but the *next* content-script-backed tool call (`read_page`, `find`, `computer` with a `ref`) on that tab fails with `[internal_error] Extension does not have access to this frame`. The connector does NOT auto-detect-and-retry this: the failure mode is a brittle WebKit-error-string match and surfaces only on the follow-up call, not at `navigate` time, and `navigate` is deliberately fire-and-forget (it does not block on load completion — only `browser_batch` waits for `complete`). **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host. If a bare-host `navigate` is followed by a frame-access `internal_error`, re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry the read. |
+| **`navigate` to a bare-host URL may land on an unbindable frame** | `navigate` (and the next `read_page` / `find` on that tab) | **L-AA (2026-05-21 pass-2).** Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the top-level frame loaded — but the *next* content-script-backed tool call (`read_page`, `find`, `computer` with a `ref`) on that tab fails with `[internal_error] Extension does not have access to this frame`. The connector does NOT auto-detect-and-retry this: the failure mode is a brittle WebKit-error-string match and surfaces only on the follow-up call, not at `navigate` time, and `navigate` only waits for the load (see "`navigate` load wait"), it does not probe the frame. **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host. If a bare-host `navigate` is followed by a frame-access `internal_error`, re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry the read. |
 | **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
 | **Element adopted into a same-origin iframe keeps its ref** | All `ref`-based tools | The registry is per document and walks only the top frame, but a ref names the element object. An element moved into a same-origin iframe with `adoptNode` still resolves by its ref (it is connected, in another document); its coordinates are then relative to the iframe, not the top-frame viewport. |
 | **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
@@ -1535,7 +1539,7 @@ in the array is one of:
 
 ```ts
 // Successful step
-{ ok: true, name: string, result: unknown, waitedForLoad?: false }
+{ ok: true, name: string, result: unknown }
 
 // Failed step (batch halts here)
 { ok: false, name: string, error: { code: string, message: string, data?: unknown } }
@@ -1606,37 +1610,43 @@ the saved file. The dispatcher hands those images to the lifter in the
 reserved stand-in field `_inlineImages` (`MCPServer.filedBatchImagesField`),
 which the lifter removes; it never appears in a text block.
 
-### `waitedForLoad` flag
+### `navigate` load wait and the `waitedForLoad` flag
 
-After each `navigate` step in a batch the handler calls `waitForTabComplete`
-(the same completion-wait used by the standalone `navigate` tool) to block
-until the tab finishes loading before executing the next step. This ensures
-subsequent steps — particularly `javascript_tool` or `read_page` — see the
-new page's DOM.
+`navigate` (standalone, or as a `browser_batch` step) returns only once the
+document it loads has finished loading, so the next call or step —
+particularly `javascript_tool`, `read_page`, `find` or a `computer` ref
+action — runs in the new page, never in the old one; a ref issued before the
+navigation is then `ref_stale`. `tabs.update` / `goBack` / `goForward`
+resolve as soon as the navigation is queued, and until the new document
+commits the tab still holds the old one, so the handler arms a listener on
+`tabs.onUpdated` / `tabs.onRemoved` *before* the navigation call
+(`armTabLoadWait` in `src/extension/tabs/wait-for-complete.ts`) and returns
+on the first `status: "complete"` that follows a sign that the navigation
+started (`status: "loading"` or a `url` change). It does not probe the tab's
+current status, which right after the call still describes the old page.
 
-When the post-navigation wait **does not complete** (tab was removed before
-the load finished, or the wait timed out), the step result carries
-`waitedForLoad: false`. This flag is:
+- A fragment navigation within the current document (the URL equals the
+  current one apart from its fragment, and has a fragment; or a bare `#…`)
+  loads nothing: `navigate` returns at once and the page's refs stay valid.
+- No `tabs.onUpdated` event at all within 1.5 s: for a URL, `navigate` fails
+  with `invalid_url` (`data.reason` `"no_load_event"`; Safari accepted the
+  URL but started no load), which also stops a `browser_batch`; for `back` /
+  `forward`, it returns normally (a same-document history entry, or none to
+  go to).
+- A load that showed activity but did not finish within 10 s, or a tab closed
+  mid-load: `navigate` returns with `waitedForLoad: false` in its result. The
+  flag is never `true`; it is absent when the wait succeeded.
 
-- Present and always `false` when set (it is never `true` — absence means
-  "wait succeeded or was not applicable").
-- Absent on all non-`navigate` steps.
-- Absent on `navigate` steps where the wait completed successfully.
-
-Example result when a navigate step's wait timed out:
+Example result when the wait timed out:
 
 ```json
-{
-  "ok": true,
-  "name": "navigate",
-  "result": { "tabId": 42, "url": "https://example.com" },
-  "waitedForLoad": false
-}
+{ "tabId": 42, "url": "https://example.com", "waitedForLoad": false }
 ```
 
-Callers that see `waitedForLoad: false` should treat the page as potentially
-still loading. Adding a `javascript_tool` step that polls
-`document.readyState === "complete"` is the recommended recovery pattern.
+After `waitedForLoad: false` the tab may still show the old page, and its
+refs may still resolve until the new page commits. Polling
+`document.readyState === "complete"` and `location.href` with
+`javascript_tool` is the recommended recovery pattern.
 
 ## Contract tests
 

@@ -42,7 +42,7 @@ import {
     javascriptInjected
 } from './injected-javascript';
 
-export type InputBrowserApi = ExecuteScriptBrowserApi;
+type InputBrowserApi = ExecuteScriptBrowserApi;
 
 interface InputHandlerDeps {
     browser: InputBrowserApi

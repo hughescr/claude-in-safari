@@ -58,7 +58,7 @@ import {
 
 /** Per-call timeout budget — worker cold-launch + accept backoff headroom. */
 const CALL_TIMEOUT_MS = 45_000;
-/** Poll interval while waiting for navigate's (un-awaited) page load. */
+/** Poll interval while waiting for a page that outlasted navigate's load wait. */
 const POLL_INTERVAL_MS = 300;
 
 /** Shape of one `find` match (subset — only the refId is consumed here). */
@@ -73,9 +73,9 @@ interface FindData {
 
 /**
  * Navigate `tabId` to `url`, then poll `get_page_text` until its extracted text
- * contains `marker`. This is the load barrier — navigate does NOT await page
- * load (see CLAUDE.md / navigate.ts), so content reads before this returns can
- * race the empty initial document.
+ * contains `marker`. `navigate` returns once the page has loaded; the poll
+ * covers a load that outlasted its 10 s wait (`waitedForLoad: false`). Only
+ * used on small pages, whose `get_page_text` result carries `text` inline.
  */
 async function navigateAndAwait(
     tabId: number,

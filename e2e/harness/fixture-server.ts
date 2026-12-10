@@ -172,6 +172,19 @@ const CLICK_HTML = htmlDoc(
     window.__e2eCtx++;
     e.preventDefault();
   });
+  // Every mouse event the click tests assert on, in arrival order, with the
+  // fields the UI Events spec pins down (read back as JSON by the tests).
+  window.__e2eMouse = [];
+  ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'].forEach(function (type) {
+    btn.addEventListener(type, function (e) {
+      window.__e2eMouse.push({
+        type: e.type,
+        button: e.button,
+        buttons: e.buttons,
+        isTrusted: e.isTrusted
+      });
+    });
+  });
 })();
 </script>`
 );

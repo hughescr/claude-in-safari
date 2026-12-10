@@ -8,10 +8,11 @@
  * success + tool-error envelope shapes.
  *
  * Two delivery quirks shape every assertion here:
- *   - `navigate` does NOT await page load — it returns immediately after
- *     `tabs.update` resolves (`src/extension/tabs/navigate.ts` ~314-327). So we
- *     assert the immediate result's echoed `url`, then `pollUntil` a readback
- *     (`get_page_text`) shows the new page's content before asserting on it.
+ *   - `navigate` returns once the new document has loaded (or after a 10 s
+ *     load wait, with `waitedForLoad: false`; `src/extension/tabs/navigate.ts`).
+ *     So the page read straight after a URL navigate is the new one (asserted
+ *     via `location.href`); the readback polls (`get_page_text`) remain for
+ *     a load that outlasted the wait.
  *   - tool-level errors do NOT throw at the SDK layer; they come back as a
  *     successful JSON-RPC result with `isError:true` + `errorCode`. We assert
  *     them via `expectToolError(res, code)`, never `expect().toThrow()`.
@@ -52,7 +53,7 @@ import { expect } from 'bun:test';
 import { expectOk, expectToolError, pollUntil, readBackString } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
 
-/** Poll budget for a `navigate` readback (navigate does NOT await load). */
+/** Poll budget for a `navigate` readback (a load that outlasted navigate's wait). */
 const NAV_POLL = { timeoutMs: 20_000, intervalMs: 250 } as const;
 
 /** Shape of a `navigate` success result we assert against. */
@@ -84,7 +85,7 @@ async function navigateTo(tabId: number, url: string, expectPath: string): Promi
 /**
  * Poll `get_page_text` until the page body in `tabId` contains `marker`.
  *
- * `navigate` returns before the load commits, so the readback must retry. The
+ * Retries cover a load that outlasted navigate's 10 s load wait. The
  * `get_page_text` result carries `{text, url, title}`; we match on the unique
  * `<h1>` text (`Hello E2E` / `Page Two`) rather than the title, since the two
  * basic-page titles share a prefix.
@@ -130,8 +131,11 @@ function navigateHappyTest(): void {
     gatedIt('navigates to /basic and the page loads', async () => {
         await withTab(async (tabId) => {
             const url = `${getBaseUrl()}/basic`;
-            await navigateTo(tabId, url, '/basic');
-            // navigate does not await load → poll the readback for the page body.
+            const data = expectOk(await getClient().callTool('navigate', { url, tabId }));
+            expect(data).toEqual({ tabId, url });
+            // navigate returned once the new document loaded (no
+            // `waitedForLoad: false` above): the very next call runs in it.
+            expect(await readBackString(tabId, 'location.href')).toBe(url);
             await waitForPageText(tabId, 'Hello E2E');
         });
     });

@@ -489,14 +489,14 @@ Use mcp__claude-in-safari__browser_batch {
 Expected:
 - The `results` array has two entries, both with `ok: true`.
 - The second entry's `result.result` is `"httpbin.org"` — not the
-  prior page's host. This confirms the batch handler waits for the
-  navigation to complete before executing the JS step.
-- The first entry does **not** carry `waitedForLoad: false`
+  prior page's host. This confirms the `navigate` step returns only once
+  the new page has loaded, before the JS step runs.
+- The first entry's `result` does **not** carry `waitedForLoad: false`
   (absence means the wait succeeded).
 
-If the JS step returns the wrong host, the post-navigate load-wait is
-broken. If the first result carries `waitedForLoad: false`, the tab
-load timed out (increase the timeout or retry).
+If the JS step returns the wrong host, navigate's load wait is broken.
+If the first entry's `result` carries `waitedForLoad: false`, the page
+did not finish loading within 10 s (retry).
 
 ## 19. `read_network_requests` — `limit: N` returns the N most recent [OK]
 

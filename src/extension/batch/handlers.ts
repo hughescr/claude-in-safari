@@ -23,28 +23,8 @@
  * from a top-level dispatch.
  */
 
-import { ErrorCode, InvalidParamsError, SafariConnectorError, UnknownToolError } from '../../errors';
+import { InvalidParamsError, SafariConnectorError, UnknownToolError } from '../../errors';
 import { isObject } from '../../utils';
-
-/**
- * Injectable wait-for-navigation function. The batch handler calls this after
- * every `navigate` step so subsequent steps see the loaded page.
- *
- * The type is intentionally narrow — it accepts only `(tabId, options?)` so
- * the batch module has no dependency on `ext-tabs` types beyond what it needs.
- * The composition root (`ext-bg/dispatch.ts`) passes the real
- * {@link waitForTabComplete} from `ext-tabs`.
- */
-/**
- * Shape returned by the injected post-navigate waiter. The optional `code`
- * field carries the `invalid_url` discriminator when `wait-for-complete`
- * detected a "no event of any kind" timeout (Safari accepted the URL but
- * never started loading it — the H-03 failure mode). The batch handler
- * uses `code === 'invalid_url'` to abort the rest of the batch so a single
- * bad URL doesn't waste the per-step navigation budget for every subsequent
- * step.
- */
-export type NavWaitFn = (tabId: number, options?: { timeoutMs?: number }) => Promise<{ ok: boolean, reason?: string, code?: string }>;
 
 /**
  * Adapter the composition root passes in. Returns the handler for a tool name
@@ -63,15 +43,9 @@ interface BatchParams {
 }
 
 interface BatchOk {
-    ok:             true
-    name:           string
-    result:         unknown
-    /**
-     * Present and `false` on a `navigate` step when the post-navigation
-     * load wait timed out or the tab was removed before completion. Absent
-     * (i.e. implicitly `true`) on all other steps and on successful waits.
-     */
-    waitedForLoad?: false
+    ok:     true
+    name:   string
+    result: unknown
 }
 
 interface BatchErr {
@@ -147,68 +121,6 @@ function parseParams(raw: unknown): BatchParams {
     return { actions: parsed };
 }
 
-/**
- * Outcome of {@link maybeWaitForLoad}. The `code` discriminator is the
- * canonical envelope error code (currently only set to `'invalid_url'`
- * by the H-03 short-no-event path) and is what {@link buildBrowserBatchHandler}
- * checks to decide whether to abort the rest of the batch.
- */
-interface WaitOutcome {
-    ok:      boolean
-    code?:   string
-    reason?: string
-}
-
-/**
- * After a successful `navigate` step, wait for the tab to finish loading.
- * Returns `ok: false` when the wait did not complete (timeout, tab gone, or
- * invalid_url no-event). The caller uses `ok` to annotate the step result
- * with `waitedForLoad: false`, and uses `code === 'invalid_url'` to abort
- * the rest of the batch.
- */
-async function maybeWaitForLoad(action: BatchAction, navWait: NavWaitFn): Promise<WaitOutcome> {
-    if(!isObject(action.input)) {
-        return { ok: true }; // defensive: no input object, skip the wait
-    }
-    const { tabId } = action.input;
-    if(typeof tabId !== 'number') {
-        return { ok: true }; // tabId absent or malformed, skip the wait
-    }
-    const waitResult = await navWait(tabId);
-    return { ok: waitResult.ok, code: waitResult.code, reason: waitResult.reason };
-}
-
-/**
- * After a `navigate` step that succeeded, check whether the wait reported
- * `invalid_url` and, if so, return the error entry to push and a flag to stop.
- * Returns `undefined` when the navigate completed normally (push `entry` as-is
- * and continue).
- */
-async function checkNavigateWait(
-    action: BatchAction,
-    entry:  BatchOk,
-    navWait: NavWaitFn
-): Promise<{ stopEntry: BatchErr } | undefined> {
-    const waitOutcome = await maybeWaitForLoad(action, navWait);
-    if(!waitOutcome.ok) {
-        entry.waitedForLoad = false;
-    }
-    if(waitOutcome.code === ErrorCode.InvalidUrl) {
-        return {
-            stopEntry: {
-                ok:    false,
-                name:  action.name,
-                error: {
-                    code:    ErrorCode.InvalidUrl,
-                    message: 'navigate: tab did not begin loading within the short pre-check window; URL is likely invalid',
-                    data:    { reason: 'no_load_event' },
-                },
-            },
-        };
-    }
-    return undefined;
-}
-
 function shapeError(name: string, err: unknown): BatchErr {
     if(err instanceof SafariConnectorError) {
         return {
@@ -231,7 +143,7 @@ function shapeError(name: string, err: unknown): BatchErr {
     };
 }
 
-export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: NavWaitFn): (params: unknown) => Promise<BatchResult> {
+export function buildBrowserBatchHandler(lookup: BatchHandlerLookup): (params: unknown) => Promise<BatchResult> {
     return async (rawParams: unknown): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
@@ -256,27 +168,12 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
                 );
             }
             try {
+                // A `navigate` step resolves once its new page has loaded (or
+                // throws `invalid_url` when no load started), so the next step
+                // runs in the new page and a bad URL stops the batch here.
                 // eslint-disable-next-line no-await-in-loop -- intentional: actions execute sequentially per the schema description; parallelizing would violate the documented contract.
                 const result = await handler(action.input);
-                const entry: BatchOk = { ok: true, name: action.name, result };
-
-                // After a navigate step, wait for the tab to finish loading so
-                // subsequent batch steps see the new page's DOM.
-                // H-03: `checkNavigateWait` converts an `invalid_url` no-event
-                // outcome into a typed stop — Safari accepted the URL but never
-                // started loading (e.g. `chrome://bogus`); abort the rest of
-                // the batch rather than burning 10 s on every subsequent step.
-                if(action.name === 'navigate' && navWait !== undefined) {
-                    // eslint-disable-next-line no-await-in-loop -- sequential by design; must await before next step.
-                    const stopResult = await checkNavigateWait(action, entry, navWait);
-                    if(stopResult !== undefined) {
-                        results.push(stopResult.stopEntry);
-                        stoppedAt = index;
-                        break;
-                    }
-                }
-
-                results.push(entry);
+                results.push({ ok: true, name: action.name, result });
             } catch (err) {
                 results.push(shapeError(action.name, err));
                 stoppedAt = index;

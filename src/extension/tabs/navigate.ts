@@ -9,10 +9,18 @@
  * `"https://example.com"`). Relative paths starting with `/`, `./`, or `../`,
  * `#`, or `?` are passed through unchanged so the browser resolves them
  * against the tab's current document origin.
+ *
+ * `navigate` returns once the new document has loaded (`armTabLoadWait`,
+ * armed before the navigation call), so the next call runs in the new page,
+ * never in the old one: refs issued before the navigation are then
+ * `ref_stale`. A fragment navigation within the current document loads
+ * nothing and returns at once. A load still unfinished after 10 s, or a tab
+ * closed mid-load, returns with `waitedForLoad: false`.
  */
 
 import { InvalidParamsError, InvalidUrlError, TabNotFoundError } from '../../errors';
 import { isObject } from '../../utils';
+import { armTabLoadWait, type TabLoadEventsApi } from './wait-for-complete';
 
 /**
  * Closed set of `reason` discriminators on {@link InvalidUrlError}. Kept as
@@ -20,7 +28,7 @@ import { isObject } from '../../utils';
  * `switch` over them without resorting to string literals.
  *
  * The codes name *which check* failed during {@link validateNavigationUrl}.
- * `no_load_event` is set by `waitForTabComplete` when no `tabs.onUpdated`
+ * `no_load_event` is set by the handler's load wait when no `tabs.onUpdated`
  * fires within the short-load-wait window (i.e. the URL parsed cleanly but
  * the browser silently refused to load it, typically because the host
  * resolves but the connection hangs — common for `chrome://`-style URLs
@@ -37,7 +45,7 @@ export const InvalidUrlReason = {
     InvalidHostname:  'invalid_hostname',
     /** IPv4 literal had an octet > 255 or was otherwise malformed. */
     InvalidIpLiteral: 'invalid_ip_literal',
-    /** Set by `waitForTabComplete`: no `onUpdated` event within ~1.5 s. */
+    /** Set by the load wait: no `onUpdated` event within ~1.5 s of a URL navigation. */
     NoLoadEvent:      'no_load_event',
 } as const;
 // Pair the runtime const-object with a string-literal union type for static
@@ -53,8 +61,8 @@ export type InvalidUrlReason = typeof InvalidUrlReason[keyof typeof InvalidUrlRe
  * tab → window lookup pattern.
  */
 export interface NavigateBrowserApi {
-    tabs: {
-        get:       (tabId: number) => Promise<{ id?: number } | null | undefined>
+    tabs: TabLoadEventsApi['tabs'] & {
+        get:       (tabId: number) => Promise<{ id?: number, url?: string } | null | undefined>
         update:    (tabId: number, props: { url: string }) => Promise<unknown>
         goForward: (tabId: number) => Promise<unknown>
         goBack:    (tabId: number) => Promise<unknown>
@@ -67,8 +75,14 @@ interface NavigateParams {
 }
 
 interface NavigateResult {
-    tabId: number
-    url:   string
+    tabId:          number
+    url:            string
+    /**
+     * Present, and always `false`, when the new document did not finish
+     * loading before `navigate` returned (the load timed out, or the tab was
+     * closed meanwhile): the tab may still show the old page.
+     */
+    waitedForLoad?: false
 }
 
 const PROTOCOL_RE = /^[a-z][a-z0-9+.-]*:/i;
@@ -309,8 +323,8 @@ function parseParams(params: unknown): NavigateParams {
  * call — is accepted: worst case the mutate rejects untyped, which is the
  * same best-effort surface every other handler carries.
  */
-async function assertTabExists(browser: NavigateBrowserApi, tabId: number): Promise<void> {
-    let tab: { id?: number } | null | undefined;
+async function assertTabExists(browser: NavigateBrowserApi, tabId: number): Promise<{ url?: string }> {
+    let tab: { id?: number, url?: string } | null | undefined;
     try {
         tab = await browser.tabs.get(tabId);
     } catch{
@@ -319,31 +333,89 @@ async function assertTabExists(browser: NavigateBrowserApi, tabId: number): Prom
     if(tab === undefined || tab === null) {
         throw new TabNotFoundError(`navigate: tab ${tabId.toString()} not found`, { tabId });
     }
+    return tab;
+}
+
+/**
+ * True when navigating from `current` to `target` stays in the same document:
+ * a fragment navigation (HTML "navigate to a fragment": the target has a
+ * fragment and equals the current URL apart from fragments). No new document
+ * loads, so there is nothing to wait for and the page's refs stay valid. An
+ * unknown current URL counts only a bare `#…` target as same-document.
+ */
+export function isSameDocumentNavigation(target: string, current: string | undefined): boolean {
+    if(target.startsWith('#')) {
+        return true;
+    }
+    if(current === undefined) {
+        return false;
+    }
+    let next: string;
+    let now: string;
+    try {
+        next = new URL(target, current).href;
+        now = new URL(current).href;
+    } catch{
+        return false;
+    }
+    return next.includes('#') && next.split('#')[0] === now.split('#')[0];
+}
+
+/**
+ * Run `go` (the navigation call) with a load wait armed before it, and return
+ * `result` once the new document has loaded. A load that timed out, or a tab
+ * closed mid-load, adds `waitedForLoad: false`. A navigation that produced no
+ * tab event at all is passed to `onNoLoad`, which returns the result or throws.
+ */
+async function navigateAndWait(
+    browser:  NavigateBrowserApi,
+    go:       () => Promise<unknown>,
+    result:   NavigateResult,
+    onNoLoad: () => NavigateResult
+): Promise<NavigateResult> {
+    const watch = armTabLoadWait(result.tabId, browser);
+    try {
+        await go();
+    } catch (err) {
+        watch.cancel();
+        throw err;
+    }
+    const loaded = await watch.wait();
+    if(loaded.ok) {
+        return result;
+    }
+    return loaded.reason === 'no_load_event' ? onNoLoad() : { ...result, waitedForLoad: false };
 }
 
 export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unknown) => Promise<NavigateResult> {
     return async (rawParams: unknown): Promise<NavigateResult> => {
         const { url, tabId } = parseParams(rawParams);
-        if(url === 'forward') {
+        if(url === 'forward' || url === 'back') {
             await assertTabExists(browser, tabId);
-            await browser.tabs.goForward(tabId);
-            return { tabId, url: 'forward' };
-        }
-        if(url === 'back') {
-            await assertTabExists(browser, tabId);
-            await browser.tabs.goBack(tabId);
-            return { tabId, url: 'back' };
+            const result = { tabId, url };
+            const go = url === 'forward'
+                ? () => browser.tabs.goForward(tabId)
+                : () => browser.tabs.goBack(tabId);
+            // A history step with no load event (a same-document entry, or no
+            // entry to go to) loads nothing: the page is current as it is.
+            return navigateAndWait(browser, go, result, () => result);
         }
         const resolved = resolveUrl(url);
         // H-03: Pre-validate the URL BEFORE handing it to `tabs.update`.
         // A bogus URL passed straight to Safari sat in "navigation queued"
-        // until the 30 s mailbox timeout fired — and the `browser_batch`
-        // sibling fix below depends on this validator throwing a typed
-        // `InvalidUrlError` so it can stop the batch instead of paying that
-        // cost for every subsequent step.
+        // until the 30 s mailbox timeout fired.
         const validated = validateNavigationUrl(resolved);
-        await assertTabExists(browser, tabId);
-        await browser.tabs.update(tabId, { url: validated });
-        return { tabId, url: validated };
+        const tab = await assertTabExists(browser, tabId);
+        const result = { tabId, url: validated };
+        if(isSameDocumentNavigation(validated, tab.url)) {
+            await browser.tabs.update(tabId, { url: validated });
+            return result;
+        }
+        return navigateAndWait(browser, () => browser.tabs.update(tabId, { url: validated }), result, () => {
+            throw new InvalidUrlError(
+                'navigate: tab did not begin loading within the short pre-check window; URL is likely invalid',
+                { url: validated, reason: InvalidUrlReason.NoLoadEvent }
+            );
+        });
     };
 }
