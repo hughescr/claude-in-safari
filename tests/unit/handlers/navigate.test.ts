@@ -243,11 +243,12 @@ describe('navigate', () => {
             }
         });
 
-        it('rejects the never-resolving RFC 6761 TLD .invalid (any case, apex or subdomain)', () => {
+        it('rejects names under the never-resolving RFC 6761 TLD .invalid (any case, any depth, optional trailing root dot)', () => {
             const cases = [
                 'https://foo.invalid',
                 'https://a.b.INVALID/',
-                'https://invalid/',
+                'https://foo.invalid./',
+                'https://Foo.Invalid:8443/x',
             ];
             for(const url of cases) {
                 try {
@@ -258,6 +259,21 @@ describe('navigate', () => {
                     expect(((err as InvalidUrlError).data as { reason: string }).reason).toBe(InvalidUrlReason.ReservedTld);
                     expect((err as InvalidUrlError).message).toContain('".invalid"');
                 }
+            }
+        });
+
+        it('accepts a bare single-label `invalid` (any case, with or without port): not a use of the TLD', () => {
+            // Regression guard: the resolver appends the DNS search domain to a
+            // single-label name, so `invalid` can resolve to `invalid.<search>`.
+            // Rejecting it up front would block a navigation that can succeed.
+            const cases = [
+                'https://invalid/',
+                'https://INVALID/',
+                'https://Invalid:8443/path?q=1',
+                'https://invalid:8443',
+            ];
+            for(const url of cases) {
+                expect(validateNavigationUrl(url)).toBe(url);
             }
         });
 
@@ -350,6 +366,14 @@ describe('navigate', () => {
             const browser = createMockBrowserApi({ tabs: [baseTab] });
             const handler = buildNavigateHandler(browser);
             const url = 'http://localhost:8123/network';
+            expect(await handler({ url, tabId: 1 })).toEqual({ tabId: 1, url });
+            expect(browser.calls.update).toEqual([{ tabId: 1, props: { url } }]);
+        });
+
+        it('navigates to a bare single-label `invalid` host, which resolves through the search domain', async () => {
+            const browser = createMockBrowserApi({ tabs: [baseTab] });
+            const handler = buildNavigateHandler(browser);
+            const url = 'https://invalid/';
             expect(await handler({ url, tabId: 1 })).toEqual({ tabId: 1, url });
             expect(browser.calls.update).toEqual([{ tabId: 1, props: { url } }]);
         });

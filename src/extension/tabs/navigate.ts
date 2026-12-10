@@ -111,10 +111,15 @@ const ALLOWED_SCHEMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * RFC-6761 special-use TLDs that can NEVER resolve. A navigation to one
- * fails at the resolver instead of loading, so it is rejected up front (a
- * fast-fail, not a security gate). Only `.invalid` qualifies: RFC 6761 §6.4
- * has resolvers always answer NXDOMAIN for it.
+ * RFC-6761 special-use TLDs that can NEVER resolve. A navigation to a name
+ * under one fails at the resolver instead of loading, so it is rejected up
+ * front (a fast-fail, not a security gate). Only `.invalid` qualifies: RFC
+ * 6761 §6.4 has resolvers always answer NXDOMAIN for it.
+ *
+ * Only a name that ends in the dotted suffix is rejected. A single-label name
+ * such as `invalid` is not a use of the TLD: the resolver appends the DNS
+ * search domain to it (`invalid` can mean `invalid.corp.example`), so it can
+ * resolve and is accepted.
  *
  * The other RFC-6761 names are deliberately NOT here, because they resolve
  * and are everyday development targets: `localhost` and `*.localhost` resolve
@@ -123,6 +128,16 @@ const ALLOWED_SCHEMES: ReadonlySet<string> = new Set([
  * servers). Nor is `.local` (mDNS / Bonjour, RFC 6762).
  */
 const RESERVED_TLDS: readonly string[] = ['.invalid'];
+
+/**
+ * The entry of {@link RESERVED_TLDS} that `host` ends in, or `undefined`.
+ * A single trailing root dot is dropped first, because `foo.invalid.` names
+ * the same host as `foo.invalid`. Nothing else is normalised.
+ */
+function reservedTldOf(host: string): string | undefined {
+    const name = host.toLowerCase().replace(/\.$/, '');
+    return RESERVED_TLDS.find(tld => name.endsWith(tld));
+}
 
 /**
  * RFC 3986 host character set. The host production allows unreserved
@@ -188,7 +203,6 @@ function looksLikeIpv4Attempt(host: string): boolean {
  * Input is the **post-`resolveUrl`** form (so a bare `example.com` has
  * already been promoted to `https://example.com`).
  */
-// eslint-disable-next-line complexity -- security-sensitive URL allow-list; each branch is a distinct validation rule and restructuring would obscure the intent or risk merging unrelated checks
 export function validateNavigationUrl(resolved: string): string {
     // Allow relative paths through unchanged — the browser resolves them
     // against the tab's current document origin and they cannot
@@ -249,16 +263,14 @@ export function validateNavigationUrl(resolved: string): string {
         );
     }
 
-    // RFC-6761 never-resolving-TLD check. Case-insensitive suffix match against
-    // the hostname (which is already lowercased by `URL` on the host portion).
-    const lowerHost = host.toLowerCase();
-    for(const tld of RESERVED_TLDS) {
-        if(lowerHost === tld.slice(1) || lowerHost.endsWith(tld)) {
-            throw new InvalidUrlError(
-                `navigate: hostname "${host}" uses the reserved TLD "${tld}" (RFC 6761)`,
-                { url: resolved, reason: InvalidUrlReason.ReservedTld, hostname: host, tld }
-            );
-        }
+    // RFC-6761 never-resolving-TLD check: rejects only a name under the dotted
+    // suffix, never a bare single-label name (see RESERVED_TLDS).
+    const tld = reservedTldOf(host);
+    if(tld !== undefined) {
+        throw new InvalidUrlError(
+            `navigate: hostname "${host}" uses the reserved TLD "${tld}" (RFC 6761)`,
+            { url: resolved, reason: InvalidUrlReason.ReservedTld, hostname: host, tld }
+        );
     }
 
     // IP-literal range check: if it looks like a dotted-quad IPv4 but isn't
