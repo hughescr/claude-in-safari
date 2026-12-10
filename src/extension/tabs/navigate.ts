@@ -40,7 +40,7 @@ export const InvalidUrlReason = {
     MalformedUrl:     'malformed_url',
     /** Scheme not in the allow-list (`http`, `https`, `about` (blank only), `data`, `file`). */
     DisallowedScheme: 'disallowed_scheme',
-    /** Hostname ended in an RFC-6761 reserved TLD (`.invalid`, `.test`, `.example`, `.localhost`). */
+    /** Hostname ended in an RFC-6761 TLD that never resolves (`.invalid`). */
     ReservedTld:      'reserved_tld',
     /** Hostname contained characters outside RFC-compliant range, or was empty. */
     InvalidHostname:  'invalid_hostname',
@@ -111,16 +111,18 @@ const ALLOWED_SCHEMES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * RFC-6761 reserved TLDs. The IETF guarantees these names never resolve in
- * the public DNS, so a hostname ending in one of them will time out at the
- * resolver and hang the navigation for the full mailbox window. Rejecting
- * them up front saves the round-trip.
+ * RFC-6761 special-use TLDs that can NEVER resolve. A navigation to one
+ * fails at the resolver instead of loading, so it is rejected up front (a
+ * fast-fail, not a security gate). Only `.invalid` qualifies: RFC 6761 §6.4
+ * has resolvers always answer NXDOMAIN for it.
  *
- * `.local` is intentionally NOT in this list — it's a legitimate mDNS
- * scope used by Bonjour / printers / local dev (`server.local`) and
- * absolutely resolves on a LAN.
+ * The other RFC-6761 names are deliberately NOT here, because they resolve
+ * and are everyday development targets: `localhost` and `*.localhost` resolve
+ * to loopback (§6.3), and `.test` / `.example` resolve wherever the user's
+ * hosts file or local DNS defines them (§6.2, §6.5; e.g. `app.test` dev
+ * servers). Nor is `.local` (mDNS / Bonjour, RFC 6762).
  */
-const RESERVED_TLDS: readonly string[] = ['.invalid', '.test', '.example', '.localhost'];
+const RESERVED_TLDS: readonly string[] = ['.invalid'];
 
 /**
  * RFC 3986 host character set. The host production allows unreserved
@@ -247,8 +249,8 @@ export function validateNavigationUrl(resolved: string): string {
         );
     }
 
-    // RFC-6761 reserved-TLD check. Case-insensitive suffix match against the
-    // hostname (which is already lowercased by `URL` on the host portion).
+    // RFC-6761 never-resolving-TLD check. Case-insensitive suffix match against
+    // the hostname (which is already lowercased by `URL` on the host portion).
     const lowerHost = host.toLowerCase();
     for(const tld of RESERVED_TLDS) {
         if(lowerHost === tld.slice(1) || lowerHost.endsWith(tld)) {

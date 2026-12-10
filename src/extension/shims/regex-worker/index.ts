@@ -42,10 +42,9 @@
  * in the extension Resources. It is spawned by the **background page** via
  * `new Worker(runtime.getURL('regex-worker.js'))`. A worker the background page
  * loads from its own extension-origin URL is permitted by the default MV3
- * extension CSP (`worker-src 'self'` inherits from `script-src 'self'`) and does
- * NOT need a `web_accessible_resources` entry — WAR governs page / content-
- * script access to extension files, not the background page's access to its own
- * packaged resources.
+ * extension CSP (`worker-src 'self'` inherits from `script-src 'self'`), but
+ * Safari still requires the file in `web_accessible_resources`: unlisted, the
+ * worker fired `error` on every call (see `manifest.ts`).
  *
  * This module is intentionally self-contained: it declares the narrow slice of
  * the worker global (`onmessage` / `postMessage`) it uses rather than pulling

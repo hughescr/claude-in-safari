@@ -243,12 +243,11 @@ describe('navigate', () => {
             }
         });
 
-        it('rejects RFC 6761 reserved TLDs (.invalid, .test, .example, .localhost)', () => {
+        it('rejects the never-resolving RFC 6761 TLD .invalid (any case, apex or subdomain)', () => {
             const cases = [
                 'https://foo.invalid',
-                'https://something.test',
-                'http://www.example/',
-                'https://my.localhost',
+                'https://a.b.INVALID/',
+                'https://invalid/',
             ];
             for(const url of cases) {
                 try {
@@ -257,7 +256,22 @@ describe('navigate', () => {
                 } catch (err) {
                     expect(err).toBeInstanceOf(InvalidUrlError);
                     expect(((err as InvalidUrlError).data as { reason: string }).reason).toBe(InvalidUrlReason.ReservedTld);
+                    expect((err as InvalidUrlError).message).toContain('".invalid"');
                 }
+            }
+        });
+
+        it('allows localhost, *.localhost, .test and .example: they resolve (loopback, hosts file, local DNS)', () => {
+            const cases = [
+                'http://localhost:8123/page?x=1',
+                'http://LOCALHOST/',
+                'http://e2e-sub.localhost:8123/echo',
+                'http://a.b.e2e-sub.localhost/',
+                'https://app.test/',
+                'http://www.example/',
+            ];
+            for(const url of cases) {
+                expect(validateNavigationUrl(url)).toBe(url);
             }
         });
 
@@ -330,6 +344,14 @@ describe('navigate', () => {
             await expect(handler({ url: 'https://foo.invalid', tabId: 1 }))
                 .rejects.toBeInstanceOf(InvalidUrlError);
             expect(browser.calls.update).toEqual([]);
+        });
+
+        it('navigates to a localhost dev server', async () => {
+            const browser = createMockBrowserApi({ tabs: [baseTab] });
+            const handler = buildNavigateHandler(browser);
+            const url = 'http://localhost:8123/network';
+            expect(await handler({ url, tabId: 1 })).toEqual({ tabId: 1, url });
+            expect(browser.calls.update).toEqual([{ tabId: 1, props: { url } }]);
         });
     });
 

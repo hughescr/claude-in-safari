@@ -466,4 +466,63 @@ describe('build pipeline smoke', () => {
         // A WAR entry for gif.js would point at a file that does not exist.
         expect(allWarResources).not.toContain('gif.js');
     });
+
+    /**
+     * Safari loads a packaged file the extension resolves with
+     * `runtime.getURL` (a Worker script, the page-world shim) only when it is
+     * in `web_accessible_resources`, even from the background page: the regex
+     * worker shipped unlisted and fired `error` on every `pattern` call on
+     * device, while the listed GIF worker ran. Every name passed as a literal
+     * to `getURL` / `getResourceUrl` anywhere in `src/extension/` must ship and
+     * be listed.
+     */
+    it('ships and lists as web_accessible every resource resolved by runtime.getURL', async () => {
+        const resolved = new Set<string>();
+        const callRe = /\b(?:getURL|getResourceUrl)\(\s*['"]([^'"]+)['"]\s*\)/g;
+        const glob = new Bun.Glob('**/*.ts');
+        for await (const rel of glob.scan({ cwd: path.resolve(REPO_ROOT, 'src/extension') })) {
+            const text = await Bun.file(path.resolve(REPO_ROOT, 'src/extension', rel)).text();
+            for(const match of text.matchAll(callRe)) {
+                resolved.add(match[1]!);
+            }
+        }
+        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif.worker.js', 'page-world.js', 'regex-worker.js']);
+
+        const parsed = JSON.parse(await Bun.file(path.resolve(RESOURCES_DIR, 'manifest.json')).text()) as ManifestShape;
+        const allWarResources = new Set(parsed.web_accessible_resources.flatMap(w => w.resources));
+        for(const name of resolved) {
+            expect(allWarResources.has(name), `${name} is resolved via runtime.getURL, so it must be web_accessible`).toBe(true);
+            const file = Bun.file(path.resolve(RESOURCES_DIR, name));
+            expect(await file.exists(), `${name} should ship in Resources`).toBe(true);
+        }
+    });
+
+    /**
+     * The unit tests drive the regex worker's body through a fake scope; this
+     * runs the SHIPPED `regex-worker.js` as a real dedicated Worker (as the
+     * background page does: classic script, `new Worker(url)`) and
+     * round-trips a pattern, so a bundling change that breaks the worker at
+     * load fails here rather than on device.
+     */
+    it('runs the built regex-worker.js in a real Worker and round-trips a pattern', async () => {
+        const worker = new Worker(path.resolve(RESOURCES_DIR, 'regex-worker.js'));
+        try {
+            const reply = await new Promise<unknown>((resolve, reject) => {
+                worker.addEventListener('message', (ev: MessageEvent) => {
+                    resolve(ev.data);
+                });
+                worker.addEventListener('error', (ev: ErrorEvent) => {
+                    reject(new Error(`regex-worker.js errored: ${ev.message}`));
+                });
+                worker.postMessage({
+                    id:         7,
+                    pattern:    'E2E_(WARN|ERROR)',
+                    candidates: ['E2E_LOG one', 'E2E_WARN two', 'E2E_ERROR three', 'E2E_INFO four'],
+                });
+            });
+            expect(reply).toEqual({ id: 7, ok: true, indices: [1, 2] });
+        } finally {
+            worker.terminate();
+        }
+    });
 });

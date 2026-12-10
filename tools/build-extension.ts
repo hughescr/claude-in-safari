@@ -127,9 +127,9 @@ const CONTENT_ENTRY_REAL = path.resolve(SRC_EXT, 'content/index.ts');
  * `src/extension/shims/regex-worker/`). Bundled as a standalone IIFE
  * (`regex-worker.js`) and spawned by the background page via
  * `new Worker(runtime.getURL('regex-worker.js'))`. It is NOT inlined into any
- * other bundle and needs no `web_accessible_resources` entry — the background
- * page loads it from its own extension origin, which the default MV3 extension
- * CSP (`worker-src 'self'`) permits.
+ * other bundle. Like `gif.worker.js` it is listed in the manifest's
+ * `web_accessible_resources`, which Safari requires before it will load the
+ * worker script, even from the extension's own background page.
  */
 const REGEX_WORKER_ENTRY = path.resolve(SRC_EXT, 'shims/regex-worker/index.ts');
 
@@ -553,8 +553,8 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // `new Worker(runtime.getURL('regex-worker.js'))` from the background page.
     // It runs the read_console_messages regex match off-thread so a catastrophic
     // pattern can be terminated by the handler's watchdog. Standalone — not
-    // inlined into any other bundle, and not a web_accessible_resource (the
-    // background page loads it from its own extension origin).
+    // inlined into any other bundle; listed in web_accessible_resources, which
+    // Safari requires before it loads the worker script.
     const regexWorker = await bundleOne({
         entrypoint: REGEX_WORKER_ENTRY,
         outFile:    'regex-worker.js',

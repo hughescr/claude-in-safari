@@ -169,6 +169,22 @@ describe('read_network_requests', () => {
             expect(result.requests.map(r => r.url)).toEqual(['https://api.example.com/x']);
         });
 
+        it('matches a mixed-case `*.` wildcard against *.localhost subdomains with ports, keeping the apex', async () => {
+            // The on-device e2e shape: two subdomains (one nested) and the apex
+            // of `e2e-sub.localhost`, plus the page's own requests. Exact URL
+            // lists, not substring checks: `tag=E2E_SUB_APEX` contains
+            // `E2E_SUB_A`, so a `url.includes('E2E_SUB_A')` assertion reads the
+            // kept apex as a kept subdomain.
+            const sub = 'http://a.e2e-sub.localhost:8123/echo?tag=E2E_SUB_A';
+            const nested = 'http://b.c.e2e-sub.localhost:8123/echo?tag=E2E_SUB_BC';
+            const apex = 'http://e2e-sub.localhost:8123/echo?tag=E2E_SUB_APEX';
+            const own = 'http://127.0.0.1:8123/echo?tag=E2E_FETCH';
+            const store = makeStore({ '7': [req(own), req(sub), req(nested), req(apex)] });
+            const handler = buildReadNetworkRequestsHandler(store.source);
+            const result = await handler({ tabId: 7, excludeHosts: ['*.E2E-SUB.localhost'] });
+            expect(result.requests.map(r => r.url)).toEqual([own, apex]);
+        });
+
         it('runs the filter BEFORE the limit slice (signal preserved over noise)', async () => {
             // 6 entries: 5 noisy trackers + 1 API call (oldest). With
             // limit=2 and no excludeHosts the tail-slice would return only

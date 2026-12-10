@@ -276,9 +276,12 @@ export type WorkerFactory = () => WorkerLike | undefined;
 
 /**
  * Resolve `runtime.getURL('regex-worker.js')` from whichever extension global
- * is present, then construct a Worker over it. Returns `undefined` when neither
- * `runtime.getURL` nor the `Worker` constructor is available (e.g. a test or a
- * page context) — the caller falls back to a same-thread match.
+ * is present, then construct a Worker over it. Returns `undefined` when either
+ * `runtime.getURL` or the `Worker` constructor is unavailable (e.g. a test or a
+ * page context) — the caller then rejects with {@link workerUnavailableError}.
+ * Safari loads the script only because `regex-worker.js` is listed in the
+ * manifest's `web_accessible_resources`; unlisted, construction succeeds but
+ * the worker's `error` event fires ({@link workerErroredError}).
  */
 function spawnRegexWorker(): WorkerLike | undefined {
     const root = globalThis as Record<string, unknown>;
