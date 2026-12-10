@@ -1,9 +1,10 @@
 /**
  * ISOLATED-world injected function for `form_input`.
  *
- * Locates the element by ISOLATED-world registry key (`inj_<N>`, allocated by
- * `find` / `read_page` and recorded in the per-tab `RefMap`), then sets
- * its value:
+ * Locates the element by its ref number in the ISOLATED-world registry
+ * `globalThis.__csc_ref_registry__v3` (numbered by `find` / `read_page`; see
+ * `src/shared/refs.ts`; with no registry on the page no ref was ever issued
+ * there, so the ref is not found), then sets its value:
  *   - HTMLInputElement type=checkbox/radio  → element.checked = !!value
  *   - HTMLSelectElement (single-select)     → match by option.value first,
  *                                             then by option text content
@@ -37,19 +38,37 @@
  * the array path here would be dead code.
  */
 
+import type { RefLookup, RefRegistryHost } from '../../shared';
+
+/**
+ * Hard ceiling on `form_input.value: string[]` length (review pass #14
+ * Security review). {@link formInputInjected} builds `new Set(requested)`
+ * and walks every `<option>` against it; without a cap, a hostile or
+ * buggy producer that hands us `value: [...10_000_000 strings]` would
+ * blow service-worker memory before the request ever reached the page.
+ *
+ * 64 is comfortably above any realistic `<select multiple>` (the
+ * largest real-world cases — country / time-zone pickers — top out at
+ * ~250 options, and selecting more than a few of them at once is rare).
+ * Pinning the cap below the realistic upper bound on legitimate use is
+ * deliberate: above this size the array form is almost certainly a
+ * mistake or an attack, and the InvalidParamsError lets the caller
+ * notice and fall back to per-option calls.
+ *
+ * One value for both checks: the handler rejects a longer array at the wire
+ * boundary (`parseFormInputParams`), and {@link formInputInjected} re-checks
+ * it in the page as defense in depth (review pass #15 fix #2) for callers
+ * that bypass the handler.
+ */
+export const MAX_FORM_INPUT_ARRAY_LENGTH = 64;
+
 export interface InjectedFormInputArgs {
     /**
-     * Registry key (`inj_<N>`) for the element to update. This is NOT a
-     * CSS selector — it is an opaque ISOLATED-world WeakMap key allocated
-     * by `find` / `read_page` and stored in the background `RefMap`'s
-     * `selector` field (the field name is legacy from before commit b1929ec
-     * moved the registry into ISOLATED). The handler at
-     * `src/extension/input/handlers.ts` forwards the value verbatim and the
-     * lookup happens through `globalThis.__csc_ref_registry__v1.idToRef`
-     * below — never via `document.querySelector`.
+     * Ref number of the element to update (`N` of `ref_N`). Looked up in the
+     * registry's `idToRef` map — never via `document.querySelector`.
      */
-    refKey: string
-    value:  string | number | boolean | string[]
+    ref:   number
+    value: string | number | boolean | string[]
 }
 
 export interface InjectedFormInputResult {
@@ -64,199 +83,141 @@ export interface InjectedFormInputResult {
      * "what's selected now" round-tripped back.
      */
     value:   string | number | boolean
+    /**
+     * Why nothing was applied. `'element-not-found'` / `'disconnected'` mean
+     * the ref did not resolve; the handler turns those into `ref_stale` or
+     * `ref_unknown`.
+     */
     reason?: string
+    /** The registry's counter (highest number it has issued). */
+    counter: number
 }
 
-// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
-export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInputResult {
-    /**
-     * Defense-in-depth array length cap (review pass #15 fix #2).
-     *
-     * The handler at `src/extension/input/handlers.ts` already caps
-     * `form_input.value`-as-array at 64 entries at the wire boundary
-     * (`MAX_FORM_INPUT_ARRAY_LENGTH`). This page-world cap is a redundant
-     * safety net for callers that bypass the handler — direct
-     * `executeScript({ func: formInputInjected })` invocations from a future
-     * test, the dispatch layer, or any code path that wires up a custom
-     * registry without going through `parseFormInputParams`. Without it an
-     * unbounded `args.value` array would flow into the matching loop which
-     * runs `wantSet.has(...)` per option per request — a 1M-entry array
-     * against a 1K-option `<select multiple>` is multi-second wall time.
-     *
-     * Mirrors the wire-boundary value (64 entries) so the two limits stay in
-     * lockstep — if a future change loosens the wire cap, we want the
-     * page-world to follow, and vice versa. Pattern mirrors
-     * `PAGE_WORLD_QUERY_CAP` in `src/extension/dom/injected-find.ts`.
-     *
-     * Kept inside the function body (not module scope) so the entire function
-     * is self-contained under `.toString()` page-world serialization — same
-     * fix class as `javascriptInjected` (commit b1e44e0).
-     */
-    const PAGE_WORLD_VALUE_ARRAY_CAP = 64;
+/**
+ * `v` as a wire-protocol scalar: arrays (only reachable when a future caller
+ * passes one through) are flattened to a comma-separated string for the
+ * round-trip echo.
+ */
+function echoValue(v: string | number | boolean | string[]): string | number | boolean {
+    return Array.isArray(v) ? v.join(',') : v;
+}
 
-    function echoValue(v: string | number | boolean | string[]): string | number | boolean {
-        // The result type is a wire-protocol scalar; arrays (only reachable
-        // when a future caller passes one through) are flattened to a
-        // comma-separated string for the round-trip echo.
-        return Array.isArray(v) ? v.join(',') : v;
+/** Dispatch `input` and `change` so React/Vue/etc. controlled inputs see the change. */
+function fireInputAndChange(target: Element): void {
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+/** Set an `<input>`: `checked = Boolean(value)` for a checkbox / radio, else `value = String(value)`. */
+function setInput(el: HTMLInputElement, value: InjectedFormInputArgs['value'], counter: number): InjectedFormInputResult {
+    if(el.type === 'checkbox' || el.type === 'radio') {
+        const checked = Boolean(value);
+        el.checked = checked;
+        fireInputAndChange(el);
+        return { applied: true, value: checked, counter };
     }
+    const next = String(value);
+    el.value = next;
+    fireInputAndChange(el);
+    return { applied: true, value: next, counter };
+}
+
+/**
+ * Set a `<select multiple>`: REPLACE semantics — every option whose value or
+ * trimmed text matches the requested set is selected, every other option is
+ * deselected. A single-string `value` collapses into a one-element array so
+ * the matching loop is uniform.
+ *
+ * **Two-pass discipline (review pass #14 fix #1).** A single-pass loop that
+ * mutates `opt.selected` while it scans has a correctness bug on a no-match:
+ * by the time we discover no option matched, every option has already been
+ * set to `false`, clearing any pre-existing selection. The model would then
+ * see `applied: false, reason: 'no-matching-option'` but the DOM would have
+ * been silently mutated. Two-pass fixes this:
+ *   1. Pre-pass: collect the indices of matching options without touching
+ *      `selected`.
+ *   2. If zero matches, return early — DOM is untouched.
+ *   3. Otherwise mutate (select matches, deselect non-matches), then dispatch
+ *      `input` + `change` (parity with the single-select branch).
+ */
+function setMultiSelect(el: HTMLSelectElement, value: InjectedFormInputArgs['value'], counter: number): InjectedFormInputResult {
+    const options = [...el.options];
+    const requested: string[] = Array.isArray(value) ? value : [String(value)];
+    const wantSet = new Set(requested);
+    const matchIndices: number[] = [];
+    for(const [i, opt] of options.entries()) {
+        const matchesByValue = wantSet.has(opt.value);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: textContent declared non-optional by DOM lib but can be null in page-world contexts
+        const matchesByText = wantSet.has((opt.textContent ?? '').trim());
+        if(matchesByValue || matchesByText) {
+            matchIndices.push(i);
+        }
+    }
+    if(matchIndices.length === 0) {
+        return { applied: false, value: echoValue(value), reason: 'no-matching-option', counter };
+    }
+    const matchSet = new Set(matchIndices);
+    for(const [i, opt] of options.entries()) {
+        opt.selected = matchSet.has(i);
+    }
+    fireInputAndChange(el);
+    const selectedValues = options.filter(o => o.selected).map(o => o.value);
+    return { applied: true, value: selectedValues.join(','), counter };
+}
+
+/** Set a single-select `<select>`: match by option.value first, then by trimmed textContent. */
+function setSingleSelect(el: HTMLSelectElement, value: InjectedFormInputArgs['value'], counter: number): InjectedFormInputResult {
+    const options = [...el.options];
+    const target = String(value);
+    const byValue = options.find(o => o.value === target);
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: textContent declared non-optional by DOM lib but can be null in page-world contexts
+    const match = byValue ?? options.find(o => (o.textContent ?? '').trim() === target);
+    if(match === undefined) {
+        return { applied: false, value: echoValue(value), reason: 'no-matching-option', counter };
+    }
+    el.value = match.value;
+    fireInputAndChange(el);
+    return { applied: true, value: match.value, counter };
+}
+
+export function formInputInjected(args: InjectedFormInputArgs): InjectedFormInputResult {
+    // This function only looks refs up, so the counter cannot change below.
+    const registry = (globalThis as RefRegistryHost).__csc_ref_registry__v3;
+    const counter = registry?.counter ?? 0;
 
     // Defense-in-depth: bail before any DOM walk if the value array is past
-    // the cap. Returning `{ applied: false, reason: 'value-array-too-long' }`
-    // mirrors the other reject-early paths in this function (no DOM
-    // mutation, no event dispatch).
-    // jscpd:ignore-start
-    if(Array.isArray(args.value) && args.value.length > PAGE_WORLD_VALUE_ARRAY_CAP) {
-        return { applied: false, value: echoValue(args.value), reason: 'value-array-too-long' };
+    // the cap. Without it an unbounded array would flow into the matching
+    // loop, which runs `wantSet.has(...)` per option — a 1M-entry array
+    // against a 1K-option `<select multiple>` is multi-second wall time.
+    // Returning `{ applied: false, reason: 'value-array-too-long' }` mirrors
+    // the other reject-early paths in this function (no DOM mutation, no
+    // event dispatch).
+    if(Array.isArray(args.value) && args.value.length > MAX_FORM_INPUT_ARRAY_LENGTH) {
+        return { applied: false, value: echoValue(args.value), reason: 'value-array-too-long', counter };
     }
-
-    /**
-     * Inline ISOLATED-world registry lookup.
-     *
-     * This block intentionally duplicates the shape used in `findInjected`
-     * and `readPageInjected` (see those files for the canonical doc-comment
-     * on threat model). It MUST stay in lockstep with them — if the
-     * registry shape ever changes, update all three sites together.
-     *
-     * Why inline (not imported / shared helper): `executeScript({func})`
-     * serialises the function body and re-evaluates it in the target
-     * tab's ISOLATED world. Closures over module-scope helpers do not
-     * survive that round-trip — only the function's own source text
-     * does.
-     *
-     * Why NO `??=` here: the registry MUST already exist by the time we
-     * see a `refKey` — `find` / `read_page` allocated the id. If the
-     * registry is undefined (top-frame navigation cleared the ISOLATED
-     * world, the page was reloaded, etc.) the ref is definitionally
-     * stale. Returning `applied:false, reason:'ref-stale'` lets the
-     * handler emit a precise wire code.
-     */
-    interface RegistryEntry {
-        weakRef:    WeakRef<Element>
-        generation: number
+    const hit: RefLookup = registry?.elementForRef(args.ref) ?? { reason: 'element-not-found' };
+    if('reason' in hit) {
+        return { applied: false, value: echoValue(args.value), reason: hit.reason, counter };
     }
-    interface Registry {
-        elToId:     WeakMap<Element, string>
-        idToRef:    Map<string, RegistryEntry>
-        counter:    number
-        generation: number
-    }
-    const REGISTRY_KEY = '__csc_ref_registry__v1';
-    const gThis = globalThis as Record<string, unknown>;
-    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
-    if(registry === undefined) {
-        return { applied: false, value: echoValue(args.value), reason: 'ref-stale' };
-    }
-    const entry = registry.idToRef.get(args.refKey);
-    const candidate = entry?.weakRef.deref() ?? null;
-    if(entry === undefined || candidate?.isConnected !== true) {
-        if(entry !== undefined) {
-            // Drop the dead entry so the WeakMap can release any
-            // remaining references and free memory.
-            registry.idToRef.delete(args.refKey);
-        }
-        return { applied: false, value: echoValue(args.value), reason: 'ref-stale' };
-    }
-    // Generation check (N-05 / H-BC): the element is still attached but a
-    // newer `read_page` / `find` pass superseded this entry. The page
-    // survived a pushState transition without firing a navigation event so
-    // the registry was never wiped — but acting on a stale ref is wrong.
-    // `reason: 'stale_generation'` distinguishes this from the
-    // physically-detached `'ref-stale'` case; the handler maps both to the
-    // wire `ref_stale` code but surfaces the reason in `data.reason`.
-    if(entry.generation < registry.generation) {
-        return { applied: false, value: echoValue(args.value), reason: 'stale_generation' };
-    }
-    // jscpd:ignore-end
-    const el: Element = candidate;
-
-    function fire(target: Element): void {
-        target.dispatchEvent(new Event('input', { bubbles: true }));
-        target.dispatchEvent(new Event('change', { bubbles: true }));
-    }
+    const el: Element = hit.el;
 
     if(el instanceof HTMLInputElement) {
-        if(el.type === 'checkbox' || el.type === 'radio') {
-            const checked = Boolean(args.value);
-            el.checked = checked;
-            fire(el);
-            return { applied: true, value: checked };
-        }
-        const next = String(args.value);
-        el.value = next;
-        fire(el);
-        return { applied: true, value: next };
+        return setInput(el, args.value, counter);
     }
     if(el instanceof HTMLSelectElement) {
-        const options = [...el.options];
-        if(el.multiple) {
-            // Replace semantics: every option whose value or trimmed text
-            // matches the requested set is selected, every other option is
-            // deselected. Single-string `value` collapses into a one-element
-            // array so the matching loop below is uniform.
-            //
-            // **Two-pass discipline (review pass #14 fix #1).** A single-pass
-            // loop that mutates `opt.selected` while it scans has a
-            // correctness bug on a no-match: by the time we discover no
-            // option matched, every option has already been set to `false`,
-            // clearing any pre-existing selection. The model would then see
-            // `applied: false, reason: 'no-matching-option'` but the DOM
-            // would have been silently mutated. Two-pass fixes this:
-            //   1. Pre-pass: collect the indices of matching options without
-            //      touching `selected`.
-            //   2. If zero matches, return early — DOM is untouched.
-            //   3. Otherwise mutate (select matches, deselect non-matches),
-            //      then dispatch `input` + `change` so React/Vue/etc.
-            //      controlled-input listeners observe the change (parity
-            //      with the single-select branch below).
-            const requested: string[] = Array.isArray(args.value)
-                ? args.value
-                : [String(args.value)];
-            const wantSet = new Set(requested);
-            const matchIndices: number[] = [];
-            for(const [i, opt] of options.entries()) {
-                const matchesByValue = wantSet.has(opt.value);
-                // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: textContent declared non-optional by DOM lib but can be null in page-world contexts
-                const matchesByText = wantSet.has((opt.textContent ?? '').trim());
-                if(matchesByValue || matchesByText) {
-                    matchIndices.push(i);
-                }
-            }
-            if(matchIndices.length === 0) {
-                return { applied: false, value: echoValue(args.value), reason: 'no-matching-option' };
-            }
-            const matchSet = new Set(matchIndices);
-            for(const [i, opt] of options.entries()) {
-                opt.selected = matchSet.has(i);
-            }
-            fire(el);
-            const selectedValues = options.filter(o => o.selected).map(o => o.value);
-            return { applied: true, value: selectedValues.join(',') };
-        }
-        // Single-select fallback: same lookup discipline as before — match by
-        // option.value first, then by trimmed textContent.
-        const target = String(args.value);
-        const byValue = options.find(o => o.value === target);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- defensive guard: textContent declared non-optional by DOM lib but can be null in page-world contexts
-        const match = byValue ?? options.find(o => (o.textContent ?? '').trim() === target);
-        if(match === undefined) {
-            return { applied: false, value: echoValue(args.value), reason: 'no-matching-option' };
-        }
-        el.value = match.value;
-        fire(el);
-        return { applied: true, value: match.value };
+        return el.multiple ? setMultiSelect(el, args.value, counter) : setSingleSelect(el, args.value, counter);
     }
     if(el instanceof HTMLTextAreaElement) {
         const next = String(args.value);
         el.value = next;
-        fire(el);
-        return { applied: true, value: next };
+        fireInputAndChange(el);
+        return { applied: true, value: next, counter };
     }
     // contenteditable fallback
     if(el instanceof HTMLElement && el.isContentEditable) {
         el.textContent = String(args.value);
-        fire(el);
-        return { applied: true, value: String(args.value) };
+        fireInputAndChange(el);
+        return { applied: true, value: String(args.value), counter };
     }
-    return { applied: false, value: echoValue(args.value), reason: 'unsupported-element' };
+    return { applied: false, value: echoValue(args.value), reason: 'unsupported-element', counter };
 }

@@ -25,16 +25,28 @@
  * extension data at uninstall time) and the new key starts fresh.
  */
 
-/** Storage key for the ref-map snapshot. v2: hierarchical (tab → mcp → entries), field allocatedAt. */
-export const STORAGE_KEY_REFMAP = 'csc:refmap:v2';
 /**
- * Legacy ref-map storage key (v1: flat per-tab Map, field `t`).
- * Removed in the v2 schema bump. Cleaned up at hydration time so stale
- * storage quota is reclaimed on the first bg-page load after an upgrade.
+ * Storage key for the global ref high-water mark (`{ mark: number }`; see
+ * `src/extension/background/ref-hwm-storage.ts`, which also reads the two
+ * earlier shapes stored under this key).
  */
-export const STORAGE_KEY_REFMAP_V1 = 'csc:refmap:v1';
+export const STORAGE_KEY_REF_HWM = 'csc:refhwm:v1';
+/**
+ * Keys of the former background ref map (replaced by the page-side registry
+ * plus {@link STORAGE_KEY_REF_HWM}). The ref mark is seeded from them and
+ * then they are removed at hydration time so their quota is reclaimed (or
+ * earlier, by a mark write refused for quota; see `makeRefHwmStorage`).
+ */
+export const RETIRED_REFMAP_STORAGE_KEYS: readonly string[] = ['csc:refmap:v1', 'csc:refmap:v2'];
 /** Storage key for the capture-buffer snapshot. */
 export const STORAGE_KEY_BUFFERS = 'csc:buffers:v1';
+
+/**
+ * Keys a quota rejection must never remove or prune: the value is tiny, and a
+ * stale ref mark is far better than none (no mark would let a background-page
+ * restart number refs from 0 again).
+ */
+const KEEP_ON_QUOTA: ReadonlySet<string> = new Set([STORAGE_KEY_REF_HWM]);
 
 // ─────────────────────────── BackgroundStorage ────────────────────────────────
 
@@ -56,7 +68,7 @@ export interface StorageLocalLike {
  * Safari may reject with a plain object carrying `message` rather than an
  * `Error` instance, so read `name` / `message` structurally.
  */
-function isQuotaExceeded(err: unknown): boolean {
+export function isQuotaExceeded(err: unknown): boolean {
     if(typeof err !== 'object' || err === null) {
         return false;
     }
@@ -88,9 +100,13 @@ export interface BackgroundStorage {
      * once. If the retry also fails the key stays removed: stale oversized
      * data is worse than none. The remove happens only after a quota
      * rejection, never before an ordinary write, so a bg-page unload cannot
-     * lose a snapshot that would have fit. Further errors are swallowed.
+     * lose a snapshot that would have fit. A key in `KEEP_ON_QUOTA` (the ref
+     * mark) is never removed or pruned: its quota rejection is a plain
+     * failure. Further errors are swallowed.
+     *
+     * Resolves `true` when the value (or its pruned form) was written.
      */
-    set(key: string, value: unknown): Promise<void>
+    set(key: string, value: unknown): Promise<boolean>
 
     /** Remove `key`. Errors are swallowed. */
     remove(key: string): Promise<void>
@@ -122,12 +138,13 @@ export function makeBackgroundStorage(local: StorageLocalLike): BackgroundStorag
             }
         },
 
-        async set(key: string, value: unknown): Promise<void> {
+        async set(key: string, value: unknown): Promise<boolean> {
             try {
                 await local.set({ [key]: value });
+                return true;
             } catch (err) {
-                if(!isQuotaExceeded(err)) {
-                    return;
+                if(!isQuotaExceeded(err) || KEEP_ON_QUOTA.has(key)) {
+                    return false;
                 }
                 // Prune, free the old value, and retry once. The retry budget
                 // is half the size of the value that was just rejected (capped
@@ -145,10 +162,12 @@ export function makeBackgroundStorage(local: StorageLocalLike): BackgroundStorag
                 try {
                     await local.remove(key);
                     await local.set({ [key]: pruned });
+                    return true;
                 } catch{
                     // Give up — persistence is best-effort. If the remove
                     // succeeded the key stays absent: stale oversized data
                     // is worse than none.
+                    return false;
                 }
             }
         },
@@ -176,39 +195,23 @@ interface PrunableEntry {
     [k: string]: unknown
 }
 
-/** `tabId → entries (oldest first)`, the per-tab bucket used by every flat shape. */
+/** `tabId → entries (oldest first)`, the per-tab bucket of the buffers shape. */
 type EntriesByTab = Record<string, PrunableEntry[]>;
-
-/**
- * Per-tab bucket shape for the nested (refMap v2) serialization format.
- * `byTab` is an **array of [tabId, scopes] pairs** to preserve insertion order
- * through the JSON round-trip. See `RefMapSnapshot.byTab` in ref-map.ts.
- */
-interface NestedPrunablePayload {
-    byTab:       [string | number, Record<string, { entries: unknown[], nextSeq: number }>][]
-    [k: string]: unknown
-}
 
 /**
  * Prune oldest entries from a payload until its estimated UTF-8 JSON size is
  * within `maxBytes`.
  *
- * Handles three shapes:
- *   - **Flat** (`byTab`): `byTab → string → PrunableEntry[]`. Evicts the
- *     oldest entry globally (oldest `t` / `capturedAt` timestamp).
- *   - **Buffers** (`console` + `network`): `console|network → tabId → PrunableEntry[]`.
- *     Evicts the oldest entry across every tab and both channels.
- *   - **Nested** (refMap v2): `byTab → string → Record<mcpUuid, { entries, nextSeq }>`.
- *     Evicts entire MCP scopes (the smallest granularity available) from the
- *     tab with the most total entries until the payload fits.
+ * Handles the capture-buffers shape (`console` + `network`:
+ * `console|network → tabId → PrunableEntry[]`), evicting the oldest entry
+ * across every tab and both channels. Each entry is serialized a single time
+ * and eviction just subtracts that entry's size (the estimate never
+ * undercounts, so the result is always within budget). A payload already
+ * within budget is returned as-is.
  *
- * The flat and buffers shapes are sized once: each entry is serialized a single
- * time and eviction just subtracts that entry's size (the estimate never
- * undercounts, so the result is always within budget). A payload already within
- * budget is returned as-is.
- *
- * Returns the (potentially modified) payload without mutating the input. If
- * the payload doesn't have a recognizable shape, returns it unchanged.
+ * Returns the (potentially modified) payload without mutating the input. Any
+ * other shape (e.g. the small ref high-water-mark snapshot) is returned
+ * unchanged.
  */
 export function prune(opts: { payload: unknown, maxBytes?: number }): unknown {
     const { payload, maxBytes = DEFAULT_MAX_BYTES } = opts;
@@ -217,16 +220,8 @@ export function prune(opts: { payload: unknown, maxBytes?: number }): unknown {
         return payload;
     }
 
-    if(hasEntryGroups(payload, ['byTab'])) {
-        return pruneEntryGroups(payload, ['byTab'], maxBytes);
-    }
-
     if(hasEntryGroups(payload, ['console', 'network'])) {
         return pruneEntryGroups(payload, ['console', 'network'], maxBytes);
-    }
-
-    if(isNestedPrunablePayload(payload)) {
-        return pruneNestedByTab(payload, maxBytes);
     }
 
     return payload;
@@ -245,26 +240,6 @@ function hasEntryGroups(value: object, groupKeys: readonly string[]): value is R
           && !Array.isArray(group)
           && Object.values(group).every(v => Array.isArray(v));
     });
-}
-
-function isNestedPrunablePayload(value: unknown): value is NestedPrunablePayload {
-    if(typeof value !== 'object' || value === null) {
-        return false;
-    }
-    const obj = value as Record<string, unknown>;
-    // Nested shape: byTab is an array of [tabId, scopes] pairs where each
-    // second element is a non-null, non-array object (the per-MCP scope map).
-    if(!Array.isArray(obj.byTab)) {
-        return false;
-    }
-    return (obj.byTab as unknown[]).every(
-        pair =>
-            Array.isArray(pair)
-            && pair.length >= 2
-            && typeof pair[1] === 'object'
-            && pair[1] !== null
-            && !Array.isArray(pair[1])
-    );
 }
 
 /**
@@ -310,7 +285,7 @@ function findOldestLane(lanes: readonly EvictionLane[]): EvictionLane | undefine
 
 /**
  * Prune a payload made of one or more `group → tabId → entries[]` records
- * (`byTab`, or `console` + `network`), evicting the globally oldest entries
+ * (`console` + `network`), evicting the globally oldest entries
  * until the estimated size is within `maxBytes`.
  *
  * Size estimate = size of the payload with every entry array emptied, plus
@@ -358,45 +333,6 @@ function pruneEntryGroups(payload: Record<string, EntriesByTab>, groupKeys: read
         }
     }
     return result;
-}
-
-function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unknown {
-    // Deep-copy the nested structure so we don't mutate the original.
-    // `byTab` is an array of [tabId, scopes] pairs — array order is the
-    // canonical FIFO insertion order, preserved exactly through JSON
-    // round-trips (unlike plain-object keys with integer-like names, which
-    // JS enumerates in ascending numeric order per spec).
-    const byTab: NestedPrunablePayload['byTab'] = payload.byTab.map(
-        ([tabId, byMcp]) => [tabId, { ...byMcp }]
-    );
-    const copy: NestedPrunablePayload = { ...payload, byTab };
-
-    while(JSON.stringify(copy).length > maxBytes) {
-        // Evict by array iteration order — the first element is the
-        // insertion-order-oldest tab. Within that tab, take the first MCP
-        // scope key (per-MCP inner keys are Crockford base32, not integer-like,
-        // so Object.keys preserves insertion order there).
-        //
-        // Deliberately NOT using allocatedAt timestamps: hydrated entries
-        // can have skewed timestamps (e.g. an old persisted entry reloaded
-        // after a bg-page restart appears old by clock but is the most-recently
-        // inserted). Insertion order is a stable, timestamp-independent FIFO.
-        const firstPair = byTab[0];
-        if(firstPair === undefined) {
-            break;
-        }
-        const evictScopes = firstPair[1];
-        const evictMcpId = Object.keys(evictScopes)[0];
-        if(evictMcpId === undefined) {
-            break;
-        }
-        delete evictScopes[evictMcpId];
-        if(Object.keys(evictScopes).length === 0) {
-            byTab.shift();
-        }
-    }
-
-    return copy;
 }
 
 // ─────────────────────────── DebouncedFlusher ─────────────────────────────────

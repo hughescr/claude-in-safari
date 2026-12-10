@@ -10,16 +10,23 @@ import {
     DebouncedFlusher,
     makeBackgroundStorage,
     prune,
+    RETIRED_REFMAP_STORAGE_KEYS,
     STORAGE_KEY_BUFFERS,
-    STORAGE_KEY_REFMAP,
+    STORAGE_KEY_REF_HWM,
     type StorageLocalLike
 } from '@/extension/background/storage';
 
 // ─────────────────────────── Storage key constants ───────────────────────────
 
 describe('storage key constants', () => {
-    it('STORAGE_KEY_REFMAP is versioned', () => {
-        expect(STORAGE_KEY_REFMAP).toBe('csc:refmap:v2');
+    it('STORAGE_KEY_REF_HWM is versioned', () => {
+        expect(STORAGE_KEY_REF_HWM).toBe('csc:refhwm:v1');
+    });
+
+    it('RETIRED_REFMAP_STORAGE_KEYS lists both former ref-map keys, none of the live ones', () => {
+        expect([...RETIRED_REFMAP_STORAGE_KEYS]).toEqual(['csc:refmap:v1', 'csc:refmap:v2']);
+        expect(RETIRED_REFMAP_STORAGE_KEYS).not.toContain(STORAGE_KEY_REF_HWM);
+        expect(RETIRED_REFMAP_STORAGE_KEYS).not.toContain(STORAGE_KEY_BUFFERS);
     });
 
     it('STORAGE_KEY_BUFFERS is versioned', () => {
@@ -150,9 +157,8 @@ describe('BackgroundStorage.set', () => {
         const local = createMockStorageLocal({ k: 'stale oversized value' });
         const storage = makeBackgroundStorage(local);
         const bigPayload = {
-            byTab: {
-                '1': [{ t: 1, method: 'GET', url: 'a' }],
-            },
+            console: {},
+            network: { '1': [{ t: 1, method: 'GET', url: 'a' }] },
         };
         // Make BOTH set attempts fail with quota errors.
         let callCount = 0;
@@ -344,10 +350,30 @@ describe('BackgroundStorage.set on a wedged key (Safari quota accounting)', () =
         // Another key takes nearly all of the quota, so even the pruned value cannot fit.
         const other = 'y'.repeat(QUOTA - 500);
         const { local, calls, dump } = makeSafariLikeLocal({ key: buffersValue(1, 100), other });
-        await makeBackgroundStorage(local).set('key', buffersValue(9, 1000));
+        expect(await makeBackgroundStorage(local).set('key', buffersValue(9, 1000))).toBe(false);
         expect(calls).toEqual(['set', 'remove', 'set']);
         expect('key' in dump()).toBe(false);
         expect(dump().other).toBe(other);
+    });
+
+    it('reports whether the value was written', async () => {
+        const fits = makeSafariLikeLocal({});
+        expect(await makeBackgroundStorage(fits.local).set('key', buffersValue(2, 100))).toBe(true);
+        const wedged = makeSafariLikeLocal({ key: buffersValue(9, 1000) });
+        // Written in pruned form after the remove-then-retry.
+        expect(await makeBackgroundStorage(wedged.local).set('key', buffersValue(9, 1000))).toBe(true);
+        const refused = makeSafariLikeLocal({});
+        refused.local.set = (): Promise<void> => Promise.reject(new Error('permission denied'));
+        expect(await makeBackgroundStorage(refused.local).set('key', 'v')).toBe(false);
+    });
+
+    it('never removes or prunes the ref high-water mark on a quota rejection: the stale mark stays', async () => {
+        const other = 'y'.repeat(QUOTA - 20);
+        const { local, calls, dump } = makeSafariLikeLocal({ [STORAGE_KEY_REF_HWM]: { mark: 7 }, other });
+        const written = await makeBackgroundStorage(local).set(STORAGE_KEY_REF_HWM, { mark: 123_456_789 });
+        expect(written).toBe(false);
+        expect(calls).toEqual(['set']);
+        expect(dump()[STORAGE_KEY_REF_HWM]).toEqual({ mark: 7 });
     });
 });
 
@@ -376,7 +402,7 @@ describe('BackgroundStorage.remove', () => {
 // ─────────────────────────── prune ───────────────────────────────────────────
 
 describe('prune', () => {
-    it('returns non-byTab payloads unchanged', () => {
+    it('returns payloads of an unrecognised shape unchanged', () => {
         const raw = { some: 'data' };
         expect(prune({ payload: raw })).toBe(raw);
     });
@@ -387,69 +413,6 @@ describe('prune', () => {
 
     it('returns undefined unchanged', () => {
         expect(prune({ payload: undefined })).toBeUndefined();
-    });
-
-    it('returns small payloads unchanged', () => {
-        const payload = {
-            byTab: {
-                '1': [{ t: 1, url: 'a' }],
-            },
-        };
-        const result = prune({ payload, maxBytes: DEFAULT_MAX_BYTES });
-        expect(result).toEqual(payload);
-    });
-
-    it('drops oldest entries to fit within maxBytes', () => {
-        // Build a payload that serializes to > 200 bytes.
-        const payload = {
-            byTab: {
-                '1': [
-                    { t: 1, url: 'https://example.com/aaaa' },
-                    { t: 2, url: 'https://example.com/bbbb' },
-                    { t: 3, url: 'https://example.com/cccc' },
-                    { t: 4, url: 'https://example.com/dddd' },
-                    { t: 5, url: 'https://example.com/eeee' },
-                ],
-            },
-        };
-        const result = prune({ payload, maxBytes: 150 });
-        expect(typeof result).toBe('object');
-        // Should have dropped some entries.
-        const byTab = (result as { byTab: Record<string, unknown[]> }).byTab;
-        const entries = byTab['1'] ?? [];
-        expect(entries.length).toBeLessThan(5);
-        // Remaining entries should be the newest (highest t).
-        const remaining = entries as { t: number }[];
-        if(remaining.length > 0) {
-            expect(remaining[0]!.t).toBeGreaterThan(1); // length > 0 checked above
-        }
-    });
-
-    it('evicts oldest tab first when multiple tabs present', () => {
-        // Tab 1 has an older entry (t=1), tab 2 has newer (t=10).
-        const payload = {
-            byTab: {
-                '1': [{ t: 1, url: 'old-entry-xxxxxxxxxx' }],
-                '2': [{ t: 10, url: 'new-entry-xxxxxxxxxx' }],
-            },
-        };
-        // Set maxBytes just small enough to require one eviction.
-        const fullSize = JSON.stringify(payload).length;
-        const result = prune({ payload, maxBytes: fullSize - 1 });
-        const byTab = (result as { byTab: Record<string, unknown[]> }).byTab;
-        // Tab 1's entry (older) should have been evicted.
-        expect(byTab['1']).toBeUndefined();
-        expect(byTab['2']).toHaveLength(1);
-    });
-
-    it('does not mutate the original payload', () => {
-        const entry = { t: 1, url: 'https://x.com' };
-        const payload = { byTab: { '1': [entry] } };
-        const serialized = JSON.stringify(payload);
-        const fullSize = serialized.length;
-        prune({ payload, maxBytes: fullSize - 1 });
-        // Original should be unchanged.
-        expect(JSON.stringify(payload)).toBe(serialized);
     });
 
     // ─────────────────────────── buffers ({console, network}) path ───────────
@@ -524,138 +487,23 @@ describe('prune', () => {
         }
     });
 
-    it('flat byTab: shares the same one-pass sizing', () => {
-        const entries = Array.from({ length: 100 }, (_, i) => ({ t: i, url: `https://x/${i}` }));
-        const spy = jest.spyOn(JSON, 'stringify');
-        try {
-            prune({ payload: { byTab: { '1': entries } }, maxBytes: 300 });
-            expect(spy.mock.calls.length).toBe(101);
-        } finally {
-            spy.mockRestore();
-        }
+    // ─────────────────────────── other shapes ────────────────────────────────
+
+    it('returns the ref high-water-mark snapshot unchanged, even over budget', () => {
+        const payload = { mark: 9 };
+        expect(prune({ payload, maxBytes: 1 })).toBe(payload);
     });
 
-    // ─────────────────────────── nested (refMap v2) path ─────────────────────
+    it('returns the deleted flat byTab and nested ref-map shapes unchanged, even over budget', () => {
+        const flat = { byTab: { '1': [{ t: 1, url: 'https://example.com/aaaa' }, { t: 2, url: 'https://example.com/bbbb' }] } };
+        expect(prune({ payload: flat, maxBytes: 1 })).toBe(flat);
 
-    it('nested: evicts the insertion-order-oldest MCP scope first', () => {
-        // Two MCP scopes inserted in order: mcpFirst then mcpSecond.
-        // Eviction must respect insertion order, not allocatedAt.
-        // byTab is an array of [tabId, scopes] pairs (not a plain object).
-        const payload = {
+        const nested = {
             byTab: [
-                ['1', {
-                    mcpFirst: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.first', allocatedAt: 100 }]],
-                        nextSeq: 2,
-                    },
-                    mcpSecond: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.second', allocatedAt: 200 }]],
-                        nextSeq: 2,
-                    },
-                }],
+                [1, { mcp: { entries: [['ref_1', { refId: 'ref_1', selector: '.a', allocatedAt: 1 }]], nextSeq: 2 } }],
             ],
         };
-        const fullSize = JSON.stringify(payload).length;
-        const result = prune({ payload, maxBytes: fullSize - 1 }) as {
-            byTab: [string, Record<string, unknown>][]
-        };
-        const tab1Scopes = result.byTab.find(([id]) => id === '1')?.[1];
-        // The insertion-order-first scope (mcpFirst) should be evicted.
-        expect(tab1Scopes?.mcpFirst).toBeUndefined();
-        // The insertion-order-second scope (mcpSecond) should be preserved.
-        expect(tab1Scopes?.mcpSecond).toBeDefined();
-    });
-
-    it('nested: evicts insertion-order-oldest even when it has a NEWER allocatedAt (skewed timestamps)', () => {
-        // mcpHydrated was inserted first (insertion-order-oldest) but carries a
-        // large allocatedAt because it was restored from a persisted snapshot.
-        // mcpFresh was inserted second but has a small allocatedAt (e.g. from a
-        // test fixture). Insertion order must win over allocatedAt.
-        const payload = {
-            byTab: [
-                ['1', {
-                    mcpHydrated: {
-                        // Inserted first; allocatedAt is large (hydrated old entry).
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.hydrated', allocatedAt: 9_999_999 }]],
-                        nextSeq: 2,
-                    },
-                    mcpFresh: {
-                        // Inserted second; allocatedAt is small (fresh allocation in tests).
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.fresh', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-        };
-        const fullSize = JSON.stringify(payload).length;
-        const result = prune({ payload, maxBytes: fullSize - 1 }) as {
-            byTab: [string, Record<string, unknown>][]
-        };
-        const tab1Scopes = result.byTab.find(([id]) => id === '1')?.[1];
-        // mcpHydrated was insertion-order-first → must be evicted, regardless of its large allocatedAt.
-        expect(tab1Scopes?.mcpHydrated).toBeUndefined();
-        // mcpFresh (insertion-order-second, smaller allocatedAt) must be preserved.
-        expect(tab1Scopes?.mcpFresh).toBeDefined();
-    });
-
-    it('nested: evicts tab 5 before tab 1 when 5 was inserted first (non-numeric insertion order)', () => {
-        // Regression test: plain objects with integer-like keys enumerate in
-        // ascending numeric order (spec behaviour), so a Record<string,…> byTab
-        // would evict tab 1 first even though tab 5 was inserted first.
-        // The array-of-pairs format preserves true insertion order.
-        // Insert tab 5 first, then tab 1, then tab 10.
-        const payload = {
-            byTab: [
-                [5, {
-                    mcp1: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.tab5', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-                [1, {
-                    mcp1: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.tab1', allocatedAt: 2 }]],
-                        nextSeq: 2,
-                    },
-                }],
-                [10, {
-                    mcp1: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.tab10', allocatedAt: 3 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-        };
-        // Trim to force exactly one tab eviction.
-        const fullSize = JSON.stringify(payload).length;
-        // Evict just enough to drop one whole tab's scopes.
-        // Each tab-scope entry is about 80 bytes; shrink by one entry's worth.
-        const tab5EntrySize = JSON.stringify(payload.byTab[0]).length;
-        const result = prune({ payload, maxBytes: fullSize - tab5EntrySize }) as {
-            byTab: [number, Record<string, unknown>][]
-        };
-        const tabIds = result.byTab.map(([id]) => id);
-        // Tab 5 was insertion-order-oldest → must be evicted first.
-        expect(tabIds).not.toContain(5);
-        // Tab 1 and tab 10 were inserted after tab 5 → must survive.
-        expect(tabIds).toContain(1);
-        expect(tabIds).toContain(10);
-    });
-
-    it('nested: does not mutate the original payload', () => {
-        const payload = {
-            byTab: [
-                ['1', {
-                    mcp1: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '.a', allocatedAt: 100 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-        };
-        const serialized = JSON.stringify(payload);
-        prune({ payload, maxBytes: serialized.length - 1 });
-        expect(JSON.stringify(payload)).toBe(serialized);
+        expect(prune({ payload: nested, maxBytes: 1 })).toBe(nested);
     });
 });
 
@@ -779,20 +627,21 @@ describe('DebouncedFlusher', () => {
 
     it('burst protection: schedule() while writing queues exactly one trailing write', async () => {
         const local = createMockStorageLocal({});
-        let resolveWrite!: () => void;
+        let resolveWrite!: (written: boolean) => void;
         let callCount = 0;
 
         const controlledStorage: BackgroundStorage = {
             get: () => Promise.resolve(undefined),
-            set: (_key: string, _value: unknown): Promise<void> => {
+            set: async (_key: string, _value: unknown): Promise<boolean> => {
                 callCount += 1;
                 // First write is held; subsequent writes resolve immediately.
                 if(callCount === 1) {
-                    return new Promise<void>((resolve) => {
+                    return new Promise<boolean>((resolve) => {
                         resolveWrite = resolve;
                     });
                 }
-                return local.set({ [_key]: _value });
+                await local.set({ [_key]: _value });
+                return true;
             },
             remove: () => Promise.resolve(),
         };
@@ -814,7 +663,7 @@ describe('DebouncedFlusher', () => {
         expect(callCount).toBe(1); // only first write happened
 
         // Complete the first write.
-        resolveWrite();
+        resolveWrite(true);
         await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();

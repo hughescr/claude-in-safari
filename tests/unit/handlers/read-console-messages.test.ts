@@ -42,7 +42,7 @@ describe('read_console_messages', () => {
             '7': [entry('log', 'a'), entry('warn', 'b')],
         });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 7 }, {});
+        const result = await handler({ tabId: 7 });
         expect(result.messages).toHaveLength(2);
         expect(result.cleared).toBe(false);
     });
@@ -52,7 +52,7 @@ describe('read_console_messages', () => {
             '1': [entry('log', 'l'), entry('error', 'boom'), entry('warn', 'w')],
         });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 1, onlyErrors: true }, {});
+        const result = await handler({ tabId: 1, onlyErrors: true });
         expect(result.messages).toHaveLength(1);
         expect(result.messages[0]?.level).toBe('error');
     });
@@ -69,7 +69,7 @@ describe('read_console_messages', () => {
             return Promise.resolve(candidates.flatMap((c, i) => (re.test(c) ? [i] : [])));
         };
         const handler = buildReadConsoleMessagesHandler(store.source, realMatcher);
-        const result = await handler({ tabId: 2, pattern: '^hello' }, {});
+        const result = await handler({ tabId: 2, pattern: '^hello' });
         expect(result.messages).toHaveLength(1);
     });
 
@@ -77,9 +77,9 @@ describe('read_console_messages', () => {
         const list = Array.from({ length: 150 }, (_, i) => entry('log', `m${i.toString()}`));
         const store = makeFakeStore({ '3': list });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const defaulted = await handler({ tabId: 3 }, {});
+        const defaulted = await handler({ tabId: 3 });
         expect(defaulted.messages).toHaveLength(100);
-        const custom = await handler({ tabId: 3, limit: 5 }, {});
+        const custom = await handler({ tabId: 3, limit: 5 });
         expect(custom.messages).toHaveLength(5);
     });
 
@@ -88,7 +88,7 @@ describe('read_console_messages', () => {
         const list = Array.from({ length: 110 }, (_, i) => entry('log', `msg-${i.toString()}`, i));
         const store = makeFakeStore({ '8': list });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 8, limit: 10 }, {});
+        const result = await handler({ tabId: 8, limit: 10 });
         expect(result.messages).toHaveLength(10);
         // The returned slice must be the last 10 (newest), not the first 10 (oldest).
         const args = result.messages.map(m => m.args[0]);
@@ -100,7 +100,7 @@ describe('read_console_messages', () => {
     it('clears the buffer when clear=true', async () => {
         const store = makeFakeStore({ '4': [entry('log', 'x')] });
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 4, clear: true }, {});
+        const result = await handler({ tabId: 4, clear: true });
         expect(result.cleared).toBe(true);
         expect(store.entries.has(4)).toBe(false);
     });
@@ -108,7 +108,7 @@ describe('read_console_messages', () => {
     it('returns empty array for an unknown tab', async () => {
         const store = makeFakeStore();
         const handler = buildReadConsoleMessagesHandler(store.source);
-        const result = await handler({ tabId: 99 }, {});
+        const result = await handler({ tabId: 99 });
         expect(result.messages).toEqual([]);
         expect(result.cleared).toBe(false);
     });
@@ -116,7 +116,7 @@ describe('read_console_messages', () => {
     it('throws InvalidParamsError for missing tabId', async () => {
         const store = makeFakeStore();
         const handler = buildReadConsoleMessagesHandler(store.source);
-        await expect(handler({}, {})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for an invalid regex pattern (via injected matcher)', async () => {
@@ -138,7 +138,7 @@ describe('read_console_messages', () => {
             return Promise.resolve(candidates.flatMap((c, i) => (re.test(c) ? [i] : [])));
         };
         const handler = buildReadConsoleMessagesHandler(store.source, compileErrorMatcher);
-        await expect(handler({ tabId: 5, pattern: '[' }, {}))
+        await expect(handler({ tabId: 5, pattern: '[' }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -154,7 +154,7 @@ describe('read_console_messages', () => {
             return Promise.resolve(candidates.flatMap((c, i) => (re.test(c) ? [i] : [])));
         };
         const handler = buildReadConsoleMessagesHandler(store.source, realMatcher);
-        const result = await handler({ tabId: 6, pattern: long }, {});
+        const result = await handler({ tabId: 6, pattern: long });
         expect(result.messages).toHaveLength(1);
     });
 });
@@ -176,7 +176,7 @@ describe('read_console_messages — injected matcher', () => {
                 candidates.flatMap((c, i) => (c.includes(pattern) ? [i] : []))
             );
         const handler = buildReadConsoleMessagesHandler(store.source, matcher);
-        const result = await handler({ tabId: 1, pattern: 'beta' }, {});
+        const result = await handler({ tabId: 1, pattern: 'beta' });
         expect(result.messages).toHaveLength(1);
         expect(result.messages[0]?.args[0]).toBe('beta');
     });
@@ -191,9 +191,9 @@ describe('read_console_messages — injected matcher', () => {
                 { pattern, timeoutMs: 250 }
             ));
         const handler = buildReadConsoleMessagesHandler(store.source, matcher);
-        await expect(handler({ tabId: 1, pattern: '(a+)+$' }, {}))
+        await expect(handler({ tabId: 1, pattern: '(a+)+$' }))
             .rejects.toThrow(/timed out/);
-        await expect(handler({ tabId: 1, pattern: '(a+)+$' }, {}))
+        await expect(handler({ tabId: 1, pattern: '(a+)+$' }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -205,7 +205,7 @@ describe('read_console_messages — injected matcher', () => {
                 { pattern }
             ));
         const handler = buildReadConsoleMessagesHandler(store.source, matcher);
-        await expect(handler({ tabId: 1, pattern: '[' }, {}))
+        await expect(handler({ tabId: 1, pattern: '[' }))
             .rejects.toThrow(/not a valid regex/);
     });
 
@@ -217,7 +217,7 @@ describe('read_console_messages — injected matcher', () => {
             return Promise.resolve([]);
         };
         const handler = buildReadConsoleMessagesHandler(store.source, matcher);
-        const result = await handler({ tabId: 1 }, {});
+        const result = await handler({ tabId: 1 });
         expect(called).toBe(false);
         expect(result.messages).toHaveLength(2);
     });
@@ -240,10 +240,10 @@ describe('read_console_messages — injected matcher', () => {
         const handler = buildReadConsoleMessagesHandler(store.source, matcher);
         // 'E2E_ERROR' is a trivially-valid, non-pathological regex: this can only
         // be the worker-runtime-error path, and it must be not_supported.
-        await expect(handler({ tabId: 1, pattern: 'E2E_ERROR' }, {}))
+        await expect(handler({ tabId: 1, pattern: 'E2E_ERROR' }))
             .rejects.toBeInstanceOf(NotSupportedError);
         try {
-            await handler({ tabId: 1, pattern: 'E2E_ERROR' }, {});
+            await handler({ tabId: 1, pattern: 'E2E_ERROR' });
             throw new Error('expected throw');
         } catch (err) {
             expect(err).toBeInstanceOf(NotSupportedError);
@@ -270,10 +270,10 @@ describe('read_console_messages — privileged URL', () => {
         const store = makeFakeStore();
         const lookup = lookupReturning('safari-web-extension://internal');
         const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookup);
-        await expect(handler({ tabId: 7 }, {})).rejects.toBeInstanceOf(PermissionDeniedError);
+        await expect(handler({ tabId: 7 })).rejects.toBeInstanceOf(PermissionDeniedError);
         // Match the fixture's exact message + data payload.
         try {
-            await handler({ tabId: 7 }, {});
+            await handler({ tabId: 7 });
             throw new Error('expected throw');
         } catch (err) {
             expect(err).toBeInstanceOf(PermissionDeniedError);
@@ -294,7 +294,7 @@ describe('read_console_messages — privileged URL', () => {
         });
         const lookup = lookupReturning('safari-web-extension://internal');
         const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookup);
-        const result = await handler({ tabId: 7 }, {});
+        const result = await handler({ tabId: 7 });
         expect(result.messages).toHaveLength(2);
         expect(result.messages[0]?.args[0]).toBe('captured-before-nav');
         expect(result.cleared).toBe(false);
@@ -308,7 +308,7 @@ describe('read_console_messages — privileged URL', () => {
         });
         const lookup = lookupReturning('about:blank');
         const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookup);
-        const result = await handler({ tabId: 7, onlyErrors: true }, {});
+        const result = await handler({ tabId: 7, onlyErrors: true });
         expect(result.messages).toEqual([]);
         expect(result.cleared).toBe(false);
     });
@@ -328,7 +328,7 @@ describe('read_console_messages — privileged URL', () => {
             'view-source:https://example.com',
         ]) {
             const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(url));
-            await expect(handler({ tabId: 3 }, {})).rejects.toBeInstanceOf(PermissionDeniedError);
+            await expect(handler({ tabId: 3 })).rejects.toBeInstanceOf(PermissionDeniedError);
         }
     });
 
@@ -339,7 +339,7 @@ describe('read_console_messages — privileged URL', () => {
         const url = 'data:text/html,<p>hi';
         const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(url));
         try {
-            await handler({ tabId: 11 }, {});
+            await handler({ tabId: 11 });
             throw new Error('expected throw');
         } catch (err) {
             expect(err).toBeInstanceOf(PermissionDeniedError);
@@ -360,7 +360,7 @@ describe('read_console_messages — privileged URL', () => {
         const handler = buildReadConsoleMessagesHandler(
             store.source, undefined, lookupReturning('data:text/html,<p>hi')
         );
-        const result = await handler({ tabId: 12 }, {});
+        const result = await handler({ tabId: 12 });
         expect(result.messages).toHaveLength(2);
         expect(result.messages[0]?.args[0]).toBe('captured-before-nav');
         expect(result.cleared).toBe(false);
@@ -371,14 +371,14 @@ describe('read_console_messages — privileged URL', () => {
         const handler = buildReadConsoleMessagesHandler(
             store.source, undefined, lookupReturning('https://example.com/app')
         );
-        const result = await handler({ tabId: 5 }, {});
+        const result = await handler({ tabId: 5 });
         expect(result.messages).toHaveLength(1);
     });
 
     it('falls through (no throw) when the lookup returns undefined', async () => {
         const store = makeFakeStore({ '6': [entry('log', 'hi')] });
         const handler = buildReadConsoleMessagesHandler(store.source, undefined, lookupReturning(undefined));
-        const result = await handler({ tabId: 6 }, {});
+        const result = await handler({ tabId: 6 });
         expect(result.messages).toHaveLength(1);
     });
 
@@ -386,7 +386,7 @@ describe('read_console_messages — privileged URL', () => {
         const store = makeFakeStore({ '8': [entry('log', 'hi')] });
         const rejecting: TabUrlLookup = () => Promise.reject(new Error('No tab with id: 8'));
         const handler = buildReadConsoleMessagesHandler(store.source, undefined, rejecting);
-        const result = await handler({ tabId: 8 }, {});
+        const result = await handler({ tabId: 8 });
         expect(result.messages).toHaveLength(1);
     });
 });

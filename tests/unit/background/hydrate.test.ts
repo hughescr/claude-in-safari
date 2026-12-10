@@ -1,31 +1,33 @@
 /**
  * Unit tests for the startup hydration function (`hydrateBackgroundState`).
  *
- * These tests verify that stored refMap and buffer snapshots are correctly
- * restored onto the live singletons, that schema validation skips malformed
- * entries without crashing, and that hydration does NOT trigger onMutate on
- * either store.
+ * These tests verify that the stored global ref high-water mark is loaded
+ * (max-wins, every stored shape, seeded from the retired ref maps, which are
+ * removed only once the seeded mark is persisted), that the buffer snapshot is
+ * restored with schema validation that skips malformed entries without
+ * crashing, and that buffer hydration does NOT trigger onMutate.
  *
- * The refMap v2 snapshot format nests entries under (tabId, mcpUuid) via an
- * ordered array of pairs (not a plain object — see ref-map.ts):
- *   byTab: [[1, { 'mcp-a': { entries: [...], nextSeq: N } }]]
- * The ref-entry timestamp field is `allocatedAt` (renamed from `t` in v1).
+ * The mark is stored as `{ mark }` under `csc:refhwm:v1`; the parsing of the
+ * earlier shapes and of the retired ref maps is covered in detail by
+ * `ref-hwm-storage.test.ts`.
  */
 
-import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
-import { createMockStorageLocal } from '../../helpers/mock-browser';
-import { isolateRefMap } from '../../helpers/ref-map';
+import { describe, expect, it } from 'bun:test';
+import { createMockStorageLocal, type MockStorageLocal } from '../../helpers/mock-browser';
+import { isolateRefState } from '../../helpers/ref-hwm';
 import { BufferStore, persistableBuffers } from '@/extension/background/buffers';
 import { hydrateBackgroundState } from '@/extension/background/hydrate';
-import { makeNavTombstone } from '@/extension/background/lifecycle';
-import { makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1 } from '@/extension/background/storage';
-import { refMap } from '@/extension/dom';
+import { makeRefHwmStorage } from '@/extension/background/ref-hwm-storage';
+import {
+    type BackgroundStorage,
+    makeBackgroundStorage,
+    RETIRED_REFMAP_STORAGE_KEYS,
+    STORAGE_KEY_BUFFERS,
+    STORAGE_KEY_REF_HWM
+} from '@/extension/background/storage';
+import { refHwm, resetRefHwmForTesting } from '@/extension/dom';
 
-// Covers buffer-only hydration too: it also receives the live ref-map.
-isolateRefMap();
-
-const MCP_A = 'mcp-a';
-const MCP_B = 'mcp-b';
+isolateRefState();
 
 // ─────────────────────────── helpers ─────────────────────────────────────────
 
@@ -33,299 +35,186 @@ function makeStore(): BufferStore {
     return new BufferStore({ console: 1000, network: 500 });
 }
 
-// ─────────────────────────── refMap hydration ────────────────────────────────
-
-describe('hydrateBackgroundState — refMap', () => {
-    it('restores ref entries from storage and resolves them', async () => {
-        const snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [
-                            ['ref_3', { refId: 'ref_3', selector: '#btn', allocatedAt: 1000 }],
-                        ],
-                        nextSeq: 4,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        const entry = refMap.resolve(1, MCP_A, 'ref_3');
-        expect(entry).toBeDefined();
-        expect(entry?.selector).toBe('#btn');
-        expect(entry?.allocatedAt).toBe(1000);
+/** Attach `local` to the ref store the way the composition root does; returns the warnings. */
+function attach(local: MockStorageLocal): { storage: BackgroundStorage, warnings: string[] } {
+    const storage = makeBackgroundStorage(local);
+    const warnings: string[] = [];
+    refHwm.attachStorage(makeRefHwmStorage(local), {
+        warn:  (m) => { warnings.push(m); },
+        // No real timers: no wait runs out here.
+        timer: () => () => { /* never fires */ },
     });
+    return { storage, warnings };
+}
 
-    it('reseeds nextSeq so allocate() does not collide with restored ids', async () => {
-        const snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [
-                            ['ref_5', { refId: 'ref_5', selector: '#x', allocatedAt: 1 }],
-                        ],
-                        nextSeq: 6,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        // The next allocation should be ref_6 (not ref_1).
-        const next = refMap.allocate(1, MCP_A, '#new');
-        expect(next.refId).toBe('ref_6');
-    });
-
-    it('restores entries for multiple tabs and multiple MCP scopes', async () => {
-        const snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-                [2, {
-                    [MCP_B]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#b', allocatedAt: 2 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#a');
-        expect(refMap.resolve(2, MCP_B, 'ref_1')?.selector).toBe('#b');
-        // Cross-scope isolation: MCP_B cannot see MCP_A's ref on tab 1.
-        expect(refMap.resolve(1, MCP_B, 'ref_1')).toBeUndefined();
-    });
-
-    it('does NOT fire onMutate during hydration', async () => {
-        const snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        let mutateCalls = 0;
-        refMap.wireOnMutate(() => {
-            mutateCalls += 1;
-        });
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        expect(mutateCalls).toBe(0);
-    });
-
-    it('skips malformed ref entries and continues with valid ones', async () => {
-        const snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [
-                            // valid
-                            ['ref_1', { refId: 'ref_1', selector: '#ok', allocatedAt: 1 }],
-                            // missing selector
-                            ['ref_2', { refId: 'ref_2', allocatedAt: 2 }],
-                            // pair too short
-                            ['ref_3'],
-                            // valid
-                            ['ref_4', { refId: 'ref_4', selector: '#also-ok', allocatedAt: 4 }],
-                        ],
-                        nextSeq: 5,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#ok');
-        expect(refMap.resolve(1, MCP_A, 'ref_2')).toBeUndefined();
-        expect(refMap.resolve(1, MCP_A, 'ref_3')).toBeUndefined();
-        expect(refMap.resolve(1, MCP_A, 'ref_4')?.selector).toBe('#also-ok');
-    });
-
-    it('no-ops gracefully when refMap key is missing from storage', async () => {
-        const local = createMockStorageLocal({});
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        // Nothing should be in the refMap.
-        expect(refMap.size(1)).toBe(0);
-    });
-
-    it('no-ops gracefully when refMap snapshot is malformed', async () => {
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: 'not-an-object' });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        expect(refMap.size(1)).toBe(0);
-    });
-
-    it('skips entries with non-numeric tabId and does not throw', async () => {
-        // Use a tabId that parses as NaN when Number() is called on it.
-        const snap = {
-            byTab: [
-                ['invalid', {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        // The invalid tab ID entry should not have been inserted.
-        expect(refMap.size(1)).toBe(0);
-    });
-
-    it('calls sweepClosedTabs when host.tabs is provided', async () => {
-        const snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-                [99, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#y', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        // Only tab 1 is live; tab 99 is closed.
-        const fakeTabsQuery = {
-            async query(_info: Record<string, unknown>) {
-                return [{ id: 1 }];
-            },
-        };
-
-        await hydrateBackgroundState({
-            storage,
-            refMap,
-            buffers: makeStore(),
-            host:    { tabs: fakeTabsQuery },
-            now:     () => 0,
-        });
-
-        expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#x');
-        expect(refMap.size(99)).toBe(0);
-    });
-
-    it('removes the legacy v1 ref-map key and leaves the v2 key untouched', async () => {
-        // Pre-populate both keys in storage. Hydrate should remove v1 and leave v2 intact.
-        const v2Snap = {
-            byTab: [
-                [1, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        // v1 shape is irrelevant for this test — we just need it present so we can assert deletion.
-        const v1Junk = { byTab: { '1': [{ refId: 'ref_1', selector: '#old', t: 1 }] }, savedAt: 1 };
-        const local = createMockStorageLocal({
-            [STORAGE_KEY_REFMAP]:    v2Snap,
-            [STORAGE_KEY_REFMAP_V1]: v1Junk,
-        });
-        const storage = makeBackgroundStorage(local);
-
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
-
-        // v2 data should be restored.
-        expect(refMap.resolve(1, MCP_A, 'ref_1')?.selector).toBe('#a');
-
-        // v1 key must be removed.
-        const storeAfter = await local.get(STORAGE_KEY_REFMAP_V1);
-        expect(storeAfter[STORAGE_KEY_REFMAP_V1]).toBeUndefined();
-
-        // v2 key must still be present (we didn't remove it).
-        const v2After = await local.get(STORAGE_KEY_REFMAP);
-        expect(v2After[STORAGE_KEY_REFMAP]).toBeDefined();
-    });
-
-    it('rejects plain-object byTab (old format) without crashing', async () => {
-        // A snapshot with byTab as a plain Record object (the pre-Phase-3 format)
-        // must be silently rejected — parseRefMapSnapshot expects an array.
-        const oldFormatSnap = {
-            byTab: {
-                '1': {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
+/** A retired v2 ref map holding refs up to `ref_<n>` and a scope counter `nextSeq`. */
+function retiredRefMap(n: number, nextSeq: number): unknown {
+    return {
+        byTab: {
+            '1': {
+                A1B2C3D4E5F6: {
+                    entries:    [[`ref_${n.toString()}`, { refId: `ref_${n.toString()}`, selector: 'div', allocatedAt: 1_733_000_000_000, generation: 1 }]],
+                    nextSeq,
+                    generation: 1,
                 },
             },
-            savedAt: Date.now(),
+        },
+    };
+}
+
+// ─────────────────────────── ref high-water mark ─────────────────────────────
+
+describe('hydrateBackgroundState — the ref high-water mark', () => {
+    it('loads the stored mark and writes nothing when storage already holds it', async () => {
+        const local = createMockStorageLocal({ [STORAGE_KEY_REF_HWM]: { mark: 40 } });
+        const { storage } = attach(local);
+        let writes = 0;
+        const set = local.set.bind(local);
+        local.set = (items) => {
+            writes += 1;
+            return set(items);
         };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: oldFormatSnap });
-        const storage = makeBackgroundStorage(local);
 
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
 
-        // Nothing should be hydrated since the format is invalid.
-        expect(refMap.size(1)).toBe(0);
+        expect(refHwm.get()).toBe(40);
+        expect(writes).toBe(0);
     });
 
-    it('skips tab entry where byMcp is an array instead of an object', async () => {
-        // rawByMcp is an array — typeof [] === 'object' so the Array.isArray guard
-        // is the only thing that prevents it from being passed to parseMcpByTab.
-        const snap = {
-            byTab: [
-                [5, [['array', 'instead', 'of', 'object']]],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
+    it('accepts the per-tab shape with a floor, taking the max of every number in it', async () => {
+        const local = createMockStorageLocal({ [STORAGE_KEY_REF_HWM]: { tabs: [[1, 12], [2, 90]], floor: 40 } });
+        const { storage } = attach(local);
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+        expect(refHwm.get()).toBe(90);
+    });
 
-        await hydrateBackgroundState({ storage, refMap, buffers: makeStore(), now: () => 0 });
+    it('accepts the per-tab shape without a floor', async () => {
+        const local = createMockStorageLocal({ [STORAGE_KEY_REF_HWM]: { tabs: [[1, 12], [2, 4]] } });
+        const { storage } = attach(local);
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+        expect(refHwm.get()).toBe(12);
+    });
 
-        // The array entry must be skipped cleanly; nothing should be hydrated.
-        expect(refMap.size(5)).toBe(0);
+    it('is max-wins: a mark that rose in memory before hydration finished is not lowered, and is then persisted', async () => {
+        const local = createMockStorageLocal({ [STORAGE_KEY_REF_HWM]: { mark: 12 } });
+        const { storage } = attach(local);
+        // A consumer saw counter 30 while the mark was still unloaded: nothing
+        // may be written before the stored mark is known.
+        refHwm.observe(30);
+        await Promise.resolve();
+        expect(local._dump()[STORAGE_KEY_REF_HWM]).toEqual({ mark: 12 });
+
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+
+        expect(refHwm.get()).toBe(30);
+        expect(local._dump()[STORAGE_KEY_REF_HWM]).toEqual({ mark: 30 });
+    });
+
+    it('a missing or malformed value loads as 0', async () => {
+        for(const stored of [{}, { [STORAGE_KEY_REF_HWM]: 'garbage' }, { [STORAGE_KEY_REF_HWM]: { mark: -3 } }]) {
+            resetRefHwmForTesting();
+            const local = createMockStorageLocal(stored);
+            const { storage } = attach(local);
+            await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+            expect(refHwm.get()).toBe(0);
+        }
+    });
+
+    it('seeds the mark from the retired ref maps, persists it, and only then removes them', async () => {
+        const local = createMockStorageLocal({
+            [STORAGE_KEY_REF_HWM]: { mark: 5 },
+            'csc:refmap:v2':       retiredRefMap(88, 90),
+            'csc:refmap:v1':       { '3': [['ref_120', 'div']] },
+            [STORAGE_KEY_BUFFERS]: { console: {}, network: {} },
+        });
+        const { storage } = attach(local);
+
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+
+        expect(refHwm.get()).toBe(120);
+        const dump = local._dump();
+        expect(dump[STORAGE_KEY_REF_HWM]).toEqual({ mark: 120 });
+        for(const key of RETIRED_REFMAP_STORAGE_KEYS) {
+            expect(key in dump).toBe(false);
+        }
+        expect(STORAGE_KEY_BUFFERS in dump).toBe(true);
+    });
+
+    it('keeps the retired ref maps when the seeded mark cannot be written (the next startup seeds again)', async () => {
+        const local = createMockStorageLocal({ 'csc:refmap:v2': retiredRefMap(7, 8) });
+        const { storage, warnings } = attach(local);
+        local._failNextSet(new Error('permission denied'));
+
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+
+        expect(refHwm.get()).toBe(8);
+        expect('csc:refmap:v2' in local._dump()).toBe(true);
+        expect(warnings).toHaveLength(1);
+    });
+
+    it('when the retired ref maps fill the quota, they are removed and the seeded mark is written (no deadlock)', async () => {
+        const local = createMockStorageLocal({ 'csc:refmap:v2': retiredRefMap(7, 8), 'csc:refmap:v1': { pad: 'x'.repeat(4000) } });
+        local._setQuotaBytes(JSON.stringify(local._dump()).length + 5);
+        const { storage, warnings } = attach(local);
+
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+
+        expect(refHwm.get()).toBe(8);
+        const dump = local._dump();
+        expect(dump[STORAGE_KEY_REF_HWM]).toEqual({ mark: 8 });
+        for(const key of RETIRED_REFMAP_STORAGE_KEYS) {
+            expect(key in dump).toBe(false);
+        }
+        expect(warnings).toHaveLength(0);
+        // Allocating calls work: their writes fit now.
+        await expect(refHwm.allocate('find', 20, hwm => Promise.resolve({ counter: hwm + 1 }))).resolves.toEqual({ counter: 9 });
+    });
+
+    it('a failed read leaves the mark unloaded and the retired keys in place, and still restores the buffers', async () => {
+        const local = createMockStorageLocal({
+            [STORAGE_KEY_REF_HWM]: { mark: 50 },
+            'csc:refmap:v1':       { '1': [['ref_3', 'div']] },
+            [STORAGE_KEY_BUFFERS]: { console: { '3': [{ t: 50, level: 'log', args: ['msg'] }] }, network: {} },
+        });
+        const { storage } = attach(local);
+        const get = local.get.bind(local);
+        local.get = keys => (Array.isArray(keys) ? Promise.reject(new Error('storage wedged')) : get(keys));
+        const buffers = makeStore();
+
+        await hydrateBackgroundState({ storage, refHwm, buffers });
+
+        expect(refHwm.get()).toBe(0);
+        // Nothing may be written over the unread mark.
+        refHwm.observe(3);
+        expect(await refHwm.flush()).toBe(false);
+        expect(local._dump()[STORAGE_KEY_REF_HWM]).toEqual({ mark: 50 });
+        expect('csc:refmap:v1' in local._dump()).toBe(true);
+        expect(buffers.sizes(3).console).toBe(1);
+    });
+
+    it('simulated background-page restart: numbering continues above every number issued before', async () => {
+        const local = createMockStorageLocal({});
+        attach(local);
+        // Page one: an allocating call issues up to 15 (in some tab); the mark
+        // is written before its result returns.
+        await refHwm.allocate('find', 20, () => Promise.resolve({ counter: 15 }));
+        expect(local._dump()[STORAGE_KEY_REF_HWM]).toEqual({ mark: 15 });
+
+        // Safari unloads the background page: the in-memory mark is gone.
+        resetRefHwmForTesting();
+        expect(refHwm.get()).toBe(0);
+
+        // The page reloads, attaches storage and hydrates.
+        const { storage } = attach(local);
+        await hydrateBackgroundState({ storage, refHwm, buffers: makeStore() });
+
+        // Every tab, new or old, numbers above 15.
+        let sent = -1;
+        await refHwm.allocate('read_page', 20, (hwm) => {
+            sent = hwm;
+            return Promise.resolve({ counter: hwm + 1 });
+        });
+        expect(sent).toBe(15);
     });
 });
 
@@ -350,7 +239,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(buffers.sizes(1).console).toBe(1);
         expect(buffers.sizes(1).network).toBe(1);
@@ -379,7 +268,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage: makeBackgroundStorage(local), refMap, buffers });
+        await hydrateBackgroundState({ storage: makeBackgroundStorage(local), refHwm, buffers });
 
         const [entry] = buffers.drainNetwork(1);
         expect(entry).toEqual(snap.network['1'][0]);
@@ -402,7 +291,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage: makeBackgroundStorage(local), refMap, buffers });
+        await hydrateBackgroundState({ storage: makeBackgroundStorage(local), refHwm, buffers });
 
         expect(buffers.drainNetwork(1)).toEqual([legacy]);
     });
@@ -424,7 +313,7 @@ describe('hydrateBackgroundState — buffers', () => {
         expect(live.drainNetwork(1)[0]).toMatchObject({ requestBody: 'rq', responseBody: 'rs' });
 
         const restored = makeStore();
-        await hydrateBackgroundState({ storage, refMap, buffers: restored });
+        await hydrateBackgroundState({ storage, refHwm, buffers: restored });
         expect(restored.drainNetwork(1)).toEqual([{ t: 1, type: 'fetch', method: 'POST', url: 'https://x.com' }]);
     });
 
@@ -438,7 +327,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(buffers.drainNetwork(1)[0]?.captureError).toBe('headers: boom');
     });
@@ -461,7 +350,7 @@ describe('hydrateBackgroundState — buffers', () => {
             },
         });
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(mutateCalls).toBe(0);
     });
@@ -483,7 +372,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         // Only the 2 valid entries should be restored.
         expect(buffers.sizes(1).console).toBe(2);
@@ -505,7 +394,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(buffers.sizes(2).network).toBe(1);
     });
@@ -523,7 +412,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(buffers.sizes(1).console).toBe(1);
         expect(buffers.sizes(2).console).toBe(1);
@@ -534,7 +423,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
     });
@@ -544,7 +433,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
     });
@@ -561,7 +450,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         // Entire snapshot is rejected; nothing should be restored.
         expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
@@ -579,7 +468,7 @@ describe('hydrateBackgroundState — buffers', () => {
         const storage = makeBackgroundStorage(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
         // Entire snapshot is rejected; nothing should be restored.
         expect(buffers.sizes(1)).toEqual({ console: 0, network: 0 });
@@ -589,291 +478,22 @@ describe('hydrateBackgroundState — buffers', () => {
 // ─────────────────────────── combined hydration ──────────────────────────────
 
 describe('hydrateBackgroundState — combined', () => {
-    it('hydrates both refMap and buffers in a single call', async () => {
-        const refMapSnap = {
-            byTab: [
-                [3, {
-                    [MCP_A]: {
-                        entries: [['ref_2', { refId: 'ref_2', selector: '#nav', allocatedAt: 50 }]],
-                        nextSeq: 3,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
+    it('loads the mark and restores the buffers in a single call', async () => {
         const bufferSnap = {
             console: { '3': [{ t: 50, level: 'log', args: ['msg'] }] },
             network: {},
             savedAt: Date.now(),
         };
         const local = createMockStorageLocal({
-            [STORAGE_KEY_REFMAP]:  refMapSnap,
+            [STORAGE_KEY_REF_HWM]: { mark: 2 },
             [STORAGE_KEY_BUFFERS]: bufferSnap,
         });
-        const storage = makeBackgroundStorage(local);
+        const { storage } = attach(local);
         const buffers = makeStore();
 
-        await hydrateBackgroundState({ storage, refMap, buffers, now: () => 0 });
+        await hydrateBackgroundState({ storage, refHwm, buffers });
 
-        // refMap: ref_2 on tab 3 for MCP_A should resolve.
-        expect(refMap.resolve(3, MCP_A, 'ref_2')?.selector).toBe('#nav');
-        // buffers: one console entry for tab 3.
+        expect(refHwm.get()).toBe(2);
         expect(buffers.sizes(3).console).toBe(1);
-    });
-});
-
-// ─────────────────────── tabs.query hang timeout guard ───────────────────────
-//
-// Regression guard for the Safari 26 cold-launch bug: if `chrome.tabs.query`
-// never calls its callback (because Safari's MV3 storage is Promise-native and
-// the webextension-polyfill isn't expecting that), `sweepClosedTabsIfPossible`
-// would stall indefinitely, blocking `hydrateBackgroundState` and therefore
-// `hydrateReady`. The 3 s timeout inside `sweepClosedTabsIfPossible` ensures
-// hydration always completes.
-//
-// Uses fake timers so the test doesn't actually wait 3 s.
-
-describe('hydrateBackgroundState — sweepClosedTabs timeout', () => {
-    beforeEach(() => {
-        jest.useFakeTimers();
-    });
-
-    afterEach(() => {
-        jest.useRealTimers();
-    });
-
-    it('resolves even when tabs.query never settles (hung API simulation)', async () => {
-        const local = createMockStorageLocal({});
-        const storage = makeBackgroundStorage(local);
-        const buffers = makeStore();
-
-        // Simulate a `tabs.query` implementation that hangs (returns a promise
-        // that never resolves) — models the Safari 26 polyfill issue where the
-        // native Promise-based API ignores the callback the polyfill passes.
-        const neverResolving = new Promise<{ id?: number }[]>(() => { /* intentionally never resolves */ });
-        const host = {
-            tabs: {
-                query: (_queryInfo: Record<string, unknown>) => neverResolving,
-            },
-        };
-
-        // Start hydration — the tabs.query timeout is 3000 ms.
-        const hydratePromise = hydrateBackgroundState({
-            storage,
-            refMap,
-            buffers,
-            host,
-            now: () => 0,
-        });
-
-        // Track settlement without blocking — the promise is still pending at this
-        // point because the storage.get awaits resolve first, then the hung
-        // tabs.query blocks sweepClosedTabsIfPossible.
-        let settled = false;
-        void hydratePromise.then(() => {
-            settled = true;
-            return undefined;
-        });
-
-        // Flush microtasks so hydrateBackgroundState runs through the storage.get
-        // awaits and reaches the suspended sweepClosedTabsIfPossible await.
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-
-        // Advance fake time past the tabs.query timeout (3000 ms). The setTimeout
-        // callback inside sweepClosedTabsIfPossible fires synchronously, resolving
-        // the race. Then flush microtasks so the continuation runs.
-        jest.advanceTimersByTime(3001);
-        // One more microtask flush so the Promise.race resolution propagates.
-        await Promise.resolve();
-        await Promise.resolve();
-        await hydratePromise;
-
-        expect(settled).toBe(true);
-    });
-
-    it('does NOT wipe refMap entries when tabs.query times out (skip-sweep fix)', async () => {
-        // Bug fix: previously the timeout resolved `[]`, so sweepClosedTabs received
-        // an empty live-id set and deleted every restored tab scope. The correct
-        // behaviour is to skip the sweep entirely when the query did not complete —
-        // a timed-out query gives no information about which tabs are actually closed.
-        const refMapSnap = {
-            byTab: [
-                [7, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const bufferSnap = {
-            console: { '7': [{ t: 50, level: 'log', args: ['restored'] }] },
-            network: {},
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({
-            [STORAGE_KEY_REFMAP]:  refMapSnap,
-            [STORAGE_KEY_BUFFERS]: bufferSnap,
-        });
-        const storage = makeBackgroundStorage(local);
-        const buffers = makeStore();
-
-        const neverResolving = new Promise<{ id?: number }[]>(() => { /* intentionally never resolves */ });
-        const host = {
-            tabs: { query: (_queryInfo: Record<string, unknown>) => neverResolving },
-        };
-
-        const hydratePromise = hydrateBackgroundState({
-            storage,
-            refMap,
-            buffers,
-            host,
-            now: () => 0,
-        });
-
-        // Flush enough microtasks for storage.get to complete and for hydration
-        // to reach the sweepClosedTabsIfPossible await, then advance past the
-        // tabs.query timeout.
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-        jest.advanceTimersByTime(3001);
-        await Promise.resolve();
-        await Promise.resolve();
-        await hydratePromise;
-
-        // The sweep must have been SKIPPED (not applied with an empty set).
-        // Tab 7's ref should still be present.
-        expect(refMap.resolve(7, MCP_A, 'ref_1')?.selector).toBe('#x');
-
-        // Buffer hydration (which runs after sweepClosedTabsIfPossible) must have
-        // completed — console entry for tab 7 is restored.
-        expect(buffers.sizes(7).console).toBe(1);
-        const consoleEntries = buffers.drainConsole(7);
-        expect(consoleEntries[0]?.args).toEqual(['restored']);
-    });
-});
-
-// ─────────────────────────── navTombstone (navigation-before-hydration race) ──
-//
-// When the background page wakes up due to a navigation event, the lifecycle
-// listener (`tabs.onUpdated` with a url change) fires clearTab synchronously —
-// against the still-empty refMap. Then async hydration re-inserts the
-// pre-navigation refs via `allocateAt`, defeating the clear.
-//
-// The navTombstone bridges these two phases: the lifecycle listener marks the
-// tabId, and the hydrator skips any tabId present in the tombstone.
-
-describe('hydrateBackgroundState — navTombstone (navigation-before-hydration race)', () => {
-    it('skips restoring refs for a tab whose id is in the tombstone', async () => {
-        const snap = {
-            byTab: [
-                [10, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#old', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-                [20, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#ok', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        const tombstone = makeNavTombstone();
-        // Simulate: navigation event arrived for tab 10 before hydration ran.
-        tombstone.add(10);
-
-        await hydrateBackgroundState({
-            storage,
-            refMap,
-            buffers:      makeStore(),
-            navTombstone: tombstone,
-            now:          () => 0,
-        });
-
-        // Tab 10 was tombstoned — its stale refs must NOT be restored.
-        expect(refMap.resolve(10, MCP_A, 'ref_1')).toBeUndefined();
-
-        // Tab 20 was not tombstoned — its refs must be restored normally.
-        expect(refMap.resolve(20, MCP_A, 'ref_1')?.selector).toBe('#ok');
-    });
-
-    it('clears the tombstone after hydration completes', async () => {
-        const snap = {
-            byTab: [
-                [5, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#x', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        const tombstone = makeNavTombstone();
-        tombstone.add(5);
-        expect(tombstone.has(5)).toBe(true);
-
-        await hydrateBackgroundState({
-            storage,
-            refMap,
-            buffers:      makeStore(),
-            navTombstone: tombstone,
-            now:          () => 0,
-        });
-
-        // Tombstone must be cleared after hydration so post-hydration lifecycle
-        // events are not mistakenly suppressed.
-        expect(tombstone.has(5)).toBe(false);
-    });
-
-    it('restores all tabs when tombstone is empty', async () => {
-        const snap = {
-            byTab: [
-                [3, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#a', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-                [4, {
-                    [MCP_A]: {
-                        entries: [['ref_1', { refId: 'ref_1', selector: '#b', allocatedAt: 1 }]],
-                        nextSeq: 2,
-                    },
-                }],
-            ],
-            savedAt: Date.now(),
-        };
-        const local = createMockStorageLocal({ [STORAGE_KEY_REFMAP]: snap });
-        const storage = makeBackgroundStorage(local);
-
-        const tombstone = makeNavTombstone(); // no entries added
-
-        await hydrateBackgroundState({
-            storage,
-            refMap,
-            buffers:      makeStore(),
-            navTombstone: tombstone,
-            now:          () => 0,
-        });
-
-        expect(refMap.resolve(3, MCP_A, 'ref_1')?.selector).toBe('#a');
-        expect(refMap.resolve(4, MCP_A, 'ref_1')?.selector).toBe('#b');
     });
 });

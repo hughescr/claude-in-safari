@@ -12,7 +12,7 @@ describe('tabs_context', () => {
             ],
         });
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({}, {});
+        const result = await handler({});
         expect(result.tabs).toHaveLength(2);
         expect(result.tabs[0]).toEqual({
             tabId: 1, windowId: 1, index: 0, url: 'https://a.com', title: 'A', active: true,
@@ -22,14 +22,14 @@ describe('tabs_context', () => {
     it('accepts no params at all', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        const result = await handler(undefined, {});
+        const result = await handler(undefined);
         expect(result.tabs).toHaveLength(0);
     });
 
     it('createIfEmpty=true opens a NEW WINDOW (not a same-window tab) when none exist', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({ createIfEmpty: true }, {});
+        const result = await handler({ createIfEmpty: true });
         expect(result.tabs).toHaveLength(1);
         // The fix: createIfEmpty must spawn a new Window via windows.create,
         // never a same-window tab via tabs.create.
@@ -51,7 +51,7 @@ describe('tabs_context', () => {
         const idLessTab = { windowId: 1, index: 0, url: 'about:blank', title: '', active: true };
         browser.tabs.query = (): Promise<MockTabRecord[]> => Promise.resolve([idLessTab as unknown as MockTabRecord]);
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({ createIfEmpty: true }, {});
+        const result = await handler({ createIfEmpty: true });
         expect(browser.calls.windowsCreate).toHaveLength(1);
         expect(result.tabs).toHaveLength(1);
     });
@@ -61,7 +61,7 @@ describe('tabs_context', () => {
             tabs: [{ id: 1, windowId: 1, index: 0, url: 'https://x.com', title: 'X', active: true }],
         });
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({ createIfEmpty: true }, {});
+        const result = await handler({ createIfEmpty: true });
         expect(result.tabs).toHaveLength(1);
         expect(browser.calls.windowsCreate).toHaveLength(0);
         expect(browser.calls.create).toHaveLength(0);
@@ -70,7 +70,7 @@ describe('tabs_context', () => {
     it('createIfEmpty=false leaves an empty profile empty (no window created)', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        const result = await handler({ createIfEmpty: false }, {});
+        const result = await handler({ createIfEmpty: false });
         expect(result.tabs).toHaveLength(0);
         expect(browser.calls.windowsCreate).toHaveLength(0);
     });
@@ -78,6 +78,6 @@ describe('tabs_context', () => {
     it('throws InvalidParamsError for non-boolean createIfEmpty', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsContextHandler(browser);
-        await expect(handler({ createIfEmpty: 'yes' }, {})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ createIfEmpty: 'yes' })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 });

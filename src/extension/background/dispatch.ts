@@ -34,9 +34,8 @@ import {
     type Hello,
     newId,
     PROTOCOL_VERSION,
-    type RefMap,
+    type RefHwm,
     TOOL_NAMES,
-    type ToolHandlerContext,
     type ToolName,
     type ToolRequest,
     type ToolResponse,
@@ -92,7 +91,7 @@ import {
 } from '../tabs';
 
 /** A tool handler resolves with the `result` field of `ToolResponseOk`. */
-export type ToolHandler = (params: unknown, ctx: ToolHandlerContext) => Promise<unknown>;
+export type ToolHandler = (params: unknown) => Promise<unknown>;
 
 /** Map of tool name → handler. */
 export type ToolRegistry = Readonly<Record<ToolName, ToolHandler>>;
@@ -105,7 +104,7 @@ export type ToolRegistry = Readonly<Record<ToolName, ToolHandler>>;
 export function buildDefaultRegistry(): ToolRegistry {
     const entries = TOOL_NAMES.map((name): readonly [ToolName, ToolHandler] => [
         name,
-        (_params, _ctx) => Promise.reject(
+        _params => Promise.reject(
             new NotSupportedError(
                 `Tool '${name}' is not yet implemented`,
                 { tool: name }
@@ -130,7 +129,8 @@ export type ProductionBrowserApi = NavigateBrowserApi & TabsBrowserApi & ResizeB
 
 interface ProductionRegistryDeps {
     browser:     ProductionBrowserApi
-    refMap:      RefMap
+    /** The global ref high-water mark, shared by every ref-handling tool. */
+    refHwm:      RefHwm
     /**
      * Drain adapter over the per-tab capture buffers. The composition root
      * (`background/index.ts`) constructs a `BufferStore` and passes its bound
@@ -192,11 +192,11 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         tabs_create:           buildTabsCreateHandler(deps.browser),
         tabs_close:            buildTabsCloseHandler(deps.browser),
         tabs_context:          buildTabsContextHandler(deps.browser),
-        read_page:             buildReadPageHandler({ browser: deps.browser, refMap: deps.refMap }),
-        get_page_text:         buildGetPageTextHandler({ browser: deps.browser, refMap: deps.refMap }),
-        find:                  buildFindHandler({ browser: deps.browser, refMap: deps.refMap }),
-        javascript_tool:       buildJavascriptHandler({ browser: deps.browser, refMap: deps.refMap }),
-        form_input:            buildFormInputHandler({ browser: deps.browser, refMap: deps.refMap }),
+        read_page:             buildReadPageHandler({ browser: deps.browser, refHwm: deps.refHwm }),
+        get_page_text:         buildGetPageTextHandler({ browser: deps.browser }),
+        find:                  buildFindHandler({ browser: deps.browser, refHwm: deps.refHwm }),
+        javascript_tool:       buildJavascriptHandler({ browser: deps.browser }),
+        form_input:            buildFormInputHandler({ browser: deps.browser, refHwm: deps.refHwm }),
         resize_window:         buildResizeWindowHandler(deps.browser),
         // Capture / drain-backed handlers. `read_console_messages` gets a live
         // tab-URL lookup so it can report `permission_denied` for tabs parked on
@@ -209,10 +209,10 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
             browser:   deps.browser,
             downloads: makeDownloadsApi(deps.browser),
         }),
-        computer:     buildComputerHandler({ browser: deps.browser, refMap: deps.refMap }),
+        computer:     buildComputerHandler({ browser: deps.browser, refHwm: deps.refHwm }),
         upload_image: buildUploadImageHandler({
             browser: deps.browser,
-            refMap:  deps.refMap,
+            refHwm:  deps.refHwm,
             resolveImageBytes,
         }),
         // Stubs awaiting a native-bridge implementation
@@ -283,9 +283,12 @@ export interface DispatchOptions {
      * root so that:
      *   - A resolved promise (storage unavailable or hydration already done)
      *     makes the await a microtask — essentially free.
-     *   - A pending promise holds dispatch until hydration completes, preventing
-     *     `refMap.allocate` from writing into an empty map that hydration will
-     *     subsequently blit over with stale allocateAt data.
+     *   - A pending promise holds dispatch until hydration completes, so a
+     *     `read_page` / `find` after a background-page restart starts its
+     *     numbering from the restored ref high-water mark (a number handed
+     *     out before the restart is never handed out again). If the gate
+     *     times out or the mark's read failed, `RefHwm.allocate` re-reads
+     *     storage itself and refuses to number refs when it cannot.
      *   - A rejected promise (storage failure) resolves the gate as if hydration
      *     succeeded — in-memory state stays empty, identical to first-run. This
      *     avoids deadlocking the MCP server when storage is broken.
@@ -371,11 +374,9 @@ async function handleToolRequest(
     registry: ToolRegistry,
     hydrateReady?: Promise<void>
 ): Promise<void> {
-    // Gate: wait for hydration to complete before executing any handler.
-    // This prevents refMap.allocate() from writing ref IDs into an empty
-    // in-memory scope that a concurrent hydrateBackgroundState() would then
-    // blit over via allocateAt(), silently replacing the freshly-allocated
-    // ref with stale persisted data.
+    // Gate: wait for hydration to complete before executing any handler, so
+    // ref allocation sees the restored global high-water mark (and the
+    // capture buffers are restored before a drain).
     //
     // Once resolved, awaiting this promise costs one microtask — negligible.
     // Rejection is swallowed by the .catch(() => {}) at the call site, so a
@@ -384,17 +385,14 @@ async function handleToolRequest(
         await hydrateReady;
     }
 
-    // Phase 2: `mcpUuid` is required on the envelope (validated by Zod before
-    // this function is called). Use it directly from the typed request.
-    const ctx: ToolHandlerContext = {
-        mcpUuid: req.mcpUuid,
-    };
+    // Handlers take only the params: no tool's behaviour depends on which MCP
+    // session sent the request (`mcpUuid` only routes the response).
     try {
         const handler = (registry as Record<string, ToolHandler | undefined>)[req.tool];
         if(handler === undefined) {
             throw new UnknownToolError(`Unknown tool: ${req.tool}`, { tool: req.tool });
         }
-        const result = await handler(req.params, ctx);
+        const result = await handler(req.params);
         const ok: ToolResponseOk = {
             v:       PROTOCOL_VERSION,
             id:      req.id,

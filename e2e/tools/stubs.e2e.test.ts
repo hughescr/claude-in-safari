@@ -34,7 +34,7 @@
  * REF DISCIPLINE for `file_upload`: the stub validates `ref` at the boundary
  * BEFORE rejecting `not_supported` (`buildRefAwareNotSupportedHandler` →
  * `validateRefId`). That validation is FORMAT-ONLY (`/^ref_\d+$/`); it does NOT
- * resolve the ref through the per-tab `refMap`. So a well-formed-but-fictional
+ * look the ref up in the page. So a well-formed-but-fictional
  * `ref_1` passes the format gate and falls through to `not_supported`, while a
  * malformed ref (`"nope"`) is rejected earlier with `invalid_ref`. We cover
  * BOTH: a minted REAL ref (via `find` on /refs) for the not_supported path, and

@@ -12,20 +12,35 @@
  *   2. DOM mutation policy: `readPageInjected` must never call `setAttribute`
  *      or write `dataset.*` on any walked element. Element identity is tracked
  *      by the page-world WeakMap registry.
- *   3. `rootRefKey` resolves through the WeakMap registry; detached/GC'd
- *      elements return `error: 'element-not-found'`.
+ *   3. Refs are permanent `ref_<N>` numbers from the registry
+ *      (`__csc_ref_registry__v3`): numbering starts above `max(counter, hwm)`,
+ *      an element keeps its number across reads, and the result reports the
+ *      registry `counter`.
+ *   4. `rootRef` resolves through the registry; an unknown number returns
+ *      `error: 'element-not-found'`, a detached element `'disconnected'`, and
+ *      lookups never delete entries.
+ *   5. Size budget, attribute cut and deadline apply to every walk.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
-import { type InjectedReadPageNode, readPageInjected } from '@/extension/dom/injected-read-page';
-import { probeRefInjected } from '@/extension/dom/ref-resolver';
+import { installedRefRegistry, installingRegistry, isolateRefState, numberElement, REF_REGISTRY_KEY, refRegistry } from '../../helpers/ref-hwm';
+import { RefStaleError, RefUnknownError } from '@/errors';
+import { buildReadPageHandler, refHwm } from '@/extension/dom';
+import {
+    type InjectedReadPageArgs,
+    type InjectedReadPageNode,
+    type InjectedReadPageResult,
+    readPageInjected as rawReadPageInjected
+} from '@/extension/dom/injected-read-page';
+
+isolateRefState();
 
 /**
- * Registry key used by the page-world WeakMap registry.
- * Must match the `REGISTRY_KEY` constant inside `findInjected` / `readPageInjected`.
+ * `readPageInjected` as its handler calls it: a page without a registry gets
+ * one installed and the call is repeated (the bare sentinel path is covered in
+ * `tests/unit/dom/injected-ref-registry.test.ts`).
  */
-const REGISTRY_KEY = '__csc_ref_registry__v1';
+const readPageInjected = installingRegistry(rawReadPageInjected);
 
 /**
  * Minimal text-node fake. `textContentSkippingScripts` walks `Node.childNodes`
@@ -116,7 +131,7 @@ class FakeElement {
         // Critically: this aggregates EVERY descendant's text — including the
         // source of any `<script>` / `<style>` child. The fix under test is
         // that the walker no longer calls this directly; it uses
-        // `textContentSkippingScripts` which respects skipTags.
+        // `collectText`, which skips `isNonContentTag` tags.
         return this.inheritedTextContent + this.children.map(c => c.textContent).join('');
     }
 
@@ -136,6 +151,28 @@ class FakeElement {
         }
         return out;
     }
+}
+
+/**
+ * A form control: `readPageInjected` reads `.value` on anything that is
+ * `instanceof HTMLInputElement` / `HTMLTextAreaElement`, which
+ * `installFormControls` makes this class.
+ */
+class FakeInput extends FakeElement {
+    public value = '';
+}
+
+/** Makes `FakeInput` the page's `HTMLInputElement` and `HTMLTextAreaElement`; returns the undo. */
+function installFormControls(): () => void {
+    const globals = globalThis as Record<string, unknown>;
+    const prevInput = globals.HTMLInputElement;
+    const prevTextarea = globals.HTMLTextAreaElement;
+    globals.HTMLInputElement = FakeInput;
+    globals.HTMLTextAreaElement = FakeInput;
+    return () => {
+        globals.HTMLInputElement = prevInput;
+        globals.HTMLTextAreaElement = prevTextarea;
+    };
 }
 
 interface FakeDocument {
@@ -190,8 +227,6 @@ function installDocument(doc: FakeDocument): () => void {
     const prevSelect = root.HTMLSelectElement;
     const hadCss = Object.hasOwn(root, 'CSS');
     const prevCss = root.CSS;
-    const hadRegistry = Object.hasOwn(root, REGISTRY_KEY);
-    const prevRegistry = root[REGISTRY_KEY];
     root.document = doc;
     root.HTMLElement = FakeElement;
     // Form-element constructors used by `el instanceof HTMLInputElement` etc.
@@ -207,8 +242,6 @@ function installDocument(doc: FakeDocument): () => void {
             return value.replaceAll(/[^\w-]/g, c => `\\${c}`);
         },
     };
-    // Always reset the registry between tests to ensure isolation.
-    delete root[REGISTRY_KEY];
     return () => {
         if(had) {
             root.document = prev;
@@ -240,55 +273,89 @@ function installDocument(doc: FakeDocument): () => void {
         } else {
             delete root.CSS;
         }
-        if(hadRegistry) {
-            root[REGISTRY_KEY] = prevRegistry;
-        } else {
-            delete root[REGISTRY_KEY];
-        }
     };
 }
 
+/** The page-world registry (`globalThis.__csc_ref_registry__v3`), keyed by fake elements. */
+interface TestRegistry {
+    elToId:  WeakMap<object, number>
+    idToRef: Map<number, WeakRef<object>>
+    counter: number
+}
+
+function registryView(): TestRegistry | undefined {
+    return refRegistry();
+}
+
 /**
- * Manually seed an element into the page-world WeakMap registry, simulating
- * what `findInjected` or a prior `readPageInjected` call would do. Returns
- * the allocated `inj_<N>` key.
+ * Number an element in the page-world registry (installing it if needed),
+ * simulating what `findInjected` or a prior `readPageInjected` call would do.
+ * Returns the element's number (its existing one when already numbered).
  *
- * This helper lets tests exercise `rootRefKey` resolution without needing to
- * run a full `find` or `read_page` call first.
+ * This helper lets tests exercise `rootRef` resolution without running a full
+ * `find` or `read_page` call first.
  */
-function seedRegistry(el: FakeElement): string {
-    // Mirrors the post-N-05 registry shape: idToRef maps to
-    // `{weakRef, generation}` entries and the registry carries a `generation`
-    // counter. Seeded entries are stamped at generation 0; the subsequent
-    // `readPageInjected` call bumps the registry generation AFTER resolving
-    // its rootRefKey, so a seeded rootRefKey still re-roots correctly.
-    interface RegistryEntry {
-        weakRef:    WeakRef<object>
-        generation: number
+function seedRegistry(el: FakeElement): number {
+    return numberElement(el);
+}
+
+/** A ref cap no test tree reaches (tests of the cap pass their own). */
+const NO_REF_CAP = 1_000_000;
+
+/**
+ * `readPageInjected` with the args every walk needs defaulted: no re-root,
+ * hwm 0, a generous deadline (the clock is real here, so the deadline never
+ * decides these tests; tests that exercise it install a fake clock), and a
+ * ref cap no test tree reaches.
+ */
+function readPage(args: Partial<InjectedReadPageArgs> = {}): InjectedReadPageResult {
+    return readPageInjected({
+        depth:      5,
+        filter:     'all',
+        maxChars:   10_000,
+        rootRef:    undefined,
+        hwm:        0,
+        deadlineMs: 60_000,
+        maxRefs:    NO_REF_CAP,
+        ...args,
+    });
+}
+
+/** Every refId in the tree, depth-first pre-order. */
+function collectRefs(node: InjectedReadPageNode | null): string[] {
+    if(node === null) {
+        return [];
     }
-    interface Registry {
-        elToId:     WeakMap<object, string>
-        idToRef:    Map<string, RegistryEntry>
-        counter:    number
-        generation: number
+    return [node.refId, ...node.children.flatMap(c => collectRefs(c))];
+}
+
+function countNodes(node: { children: unknown[] } | null): number {
+    if(node === null) {
+        return 0;
     }
-    const gThis = globalThis as Record<string, unknown>;
-    gThis[REGISTRY_KEY] ??= {
-        elToId:     new WeakMap(),
-        idToRef:    new Map(),
-        counter:    0,
-        generation: 0,
+    return 1 + node.children.reduce<number>((n, c) => n + countNodes(c as { children: unknown[] }), 0);
+}
+
+/**
+ * A page-world clock the test controls: `performance.now()` returns the value
+ * `clock.t` and advances by `clock.step` on every read, so a deadline is hit
+ * after a known number of reads with no real waiting.
+ */
+function installFakeClock(step: number): { restore: () => void, clock: { t: number } } {
+    const perf = globalThis.performance as { now: () => number };
+    const original = perf.now;
+    const clock = { t: 1000 };
+    perf.now = () => {
+        const current = clock.t;
+        clock.t += step;
+        return current;
     };
-    const registry = gThis[REGISTRY_KEY] as Registry;
-    const existing = registry.elToId.get(el);
-    if(existing !== undefined) {
-        return existing;
-    }
-    const id = `inj_${registry.counter.toString()}`;
-    registry.counter += 1;
-    registry.elToId.set(el, id);
-    registry.idToRef.set(id, { weakRef: new WeakRef(el), generation: registry.generation });
-    return id;
+    return {
+        clock,
+        restore: () => {
+            perf.now = original;
+        },
+    };
 }
 
 describe('readPageInjected — aria-labelledby IDREFS', () => {
@@ -316,7 +383,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             depth:      2,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const root = result.root;
         // Find the target (the one with aria-labelledby) in the tree.
@@ -341,7 +411,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             depth:      2,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const root = result.root;
         const targetNode = root?.children.find(c => c.tagName === 'DIV');
@@ -364,7 +437,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             depth:      2,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const root = result.root;
         const targetNode = root?.children.find(c2 => c2.tagName === 'DIV');
@@ -386,7 +462,10 @@ describe('readPageInjected — aria-labelledby IDREFS', () => {
             depth:      2,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const root = result.root;
         const targetNode = root?.children.find(c => c.tagName === 'DIV');
@@ -420,13 +499,13 @@ describe('readPageInjected — DOM mutation discipline', () => {
         const doc = makeDoc(body);
         restore = installDocument(doc);
 
-        readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined });
+        readPage();
 
         expect(child1.setAttributeCalls).toHaveLength(0);
         expect(child2.setAttributeCalls).toHaveLength(0);
     });
 
-    it('returns registry keys shaped `inj_<N>` in the node tree', () => {
+    it('returns refs shaped `ref_<N>` in the node tree, with no selector key', () => {
         const child = new FakeElement('button', { textContent: 'click' });
         const body = new FakeElement('body');
         body.children = [child];
@@ -434,21 +513,22 @@ describe('readPageInjected — DOM mutation discipline', () => {
         const doc = makeDoc(body);
         restore = installDocument(doc);
 
-        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined });
+        const result = readPage();
 
+        expect(result.root?.refId).toBe('ref_1');
         const childNode = result.root?.children[0];
-        expect(childNode?.refId).toMatch(/^inj_\d+$/);
-        expect(childNode?.selector).toMatch(/^inj_\d+$/);
-        // Must NOT look like a CSS selector.
-        expect(childNode?.refId?.startsWith('[data-claude-ref=')).toBe(false);
+        expect(childNode?.refId).toBe('ref_2');
+        expect(Object.hasOwn(childNode ?? {}, 'selector')).toBe(false);
+        expect(Object.hasOwn(childNode ?? {}, 'chars')).toBe(false);
+        expect(result.counter).toBe(2);
     });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// rootRefKey resolution via WeakMap registry
+// Permanent refs: numbering, stability, hwm
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('readPageInjected — rootRefKey WeakMap resolution', () => {
+describe('readPageInjected — permanent refs', () => {
     let restore: (() => void) | undefined;
 
     beforeEach(() => {
@@ -460,7 +540,153 @@ describe('readPageInjected — rootRefKey WeakMap resolution', () => {
         restore = undefined;
     });
 
-    it('re-roots the walk at the registered element when rootRefKey is provided', () => {
+    it('creates the registry under `__csc_ref_registry__v3` with numeric elToId / idToRef', () => {
+        const button = new FakeElement('button', { textContent: 'go' });
+        const body = new FakeElement('body');
+        body.children = [button];
+        restore = installDocument(makeDoc(body));
+
+        readPage();
+
+        const registry = registryView();
+        expect(registry?.elToId).toBeInstanceOf(WeakMap);
+        expect(registry?.idToRef).toBeInstanceOf(Map);
+        expect(registry?.elToId.get(body)).toBe(1);
+        expect(registry?.elToId.get(button)).toBe(2);
+        expect(registry?.idToRef.get(2)?.deref()).toBe(button);
+        expect(registry?.counter).toBe(2);
+    });
+
+    it('numbers pre-order from 1 on a fresh registry with hwm 0', () => {
+        const a = new FakeElement('div');
+        const b = new FakeElement('div');
+        a.children = [new FakeElement('span')];
+        const body = new FakeElement('body');
+        body.children = [a, b];
+        restore = installDocument(makeDoc(body));
+
+        const result = readPage();
+
+        expect(collectRefs(result.root)).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4']);
+        expect(result.counter).toBe(4);
+    });
+
+    it('an element keeps its ref across repeated reads, even after it moves', () => {
+        const a = new FakeElement('button', { textContent: 'a' });
+        const b = new FakeElement('button', { textContent: 'b' });
+        const body = new FakeElement('body');
+        body.children = [a, b];
+        restore = installDocument(makeDoc(body));
+
+        const first = readPage();
+        const firstRefs = new Map(first.root?.children.map(c => [c.name, c.refId]));
+
+        // Re-order the siblings: numbers follow the elements, not the positions.
+        body.children = [b, a];
+        const second = readPage();
+        const secondRefs = new Map(second.root?.children.map(c => [c.name, c.refId]));
+
+        expect(secondRefs.get('a')).toBe(firstRefs.get('a'));
+        expect(secondRefs.get('b')).toBe(firstRefs.get('b'));
+        expect(second.root?.refId).toBe(first.root?.refId);
+        // Nothing new was numbered.
+        expect(second.counter).toBe(first.counter);
+    });
+
+    it('a new element appearing later is numbered after the existing ones', () => {
+        const a = new FakeElement('button', { textContent: 'a' });
+        const body = new FakeElement('body');
+        body.children = [a];
+        restore = installDocument(makeDoc(body));
+        readPage();
+
+        const added = new FakeElement('button', { textContent: 'added' });
+        body.children = [added, a];
+        const result = readPage();
+
+        expect(result.root?.children[0]?.refId).toBe('ref_3');
+        expect(result.root?.children[1]?.refId).toBe('ref_2');
+        expect(result.counter).toBe(3);
+    });
+
+    it('a fresh registry with hwm 40 issues 41 next', () => {
+        const button = new FakeElement('button', { textContent: 'go' });
+        const body = new FakeElement('body');
+        body.children = [button];
+        restore = installDocument(makeDoc(body));
+
+        const result = readPage({ hwm: 40 });
+
+        expect(result.root?.refId).toBe('ref_41');
+        expect(result.root?.children[0]?.refId).toBe('ref_42');
+        expect(result.counter).toBe(42);
+    });
+
+    it('ignores an hwm lower than the registry counter (max wins)', () => {
+        const a = new FakeElement('button', { textContent: 'a' });
+        const body = new FakeElement('body');
+        body.children = [a];
+        restore = installDocument(makeDoc(body));
+        readPage();
+
+        const late = new FakeElement('button', { textContent: 'late' });
+        body.children = [a, late];
+        const result = readPage({ hwm: 1 });
+
+        expect(result.root?.children[1]?.refId).toBe('ref_3');
+        expect(result.counter).toBe(3);
+    });
+
+    it('shares numbers with find: an element numbered there keeps that number in read_page', () => {
+        const button = new FakeElement('button', { textContent: 'found' });
+        const body = new FakeElement('body');
+        body.children = [button];
+        restore = installDocument(makeDoc(body));
+        // As `findInjected` would have left it.
+        const found = seedRegistry(button);
+
+        const result = readPage();
+
+        expect(found).toBe(1);
+        expect(result.root?.children[0]?.refId).toBe('ref_1');
+        // The body is new: numbered after the find-issued ref.
+        expect(result.root?.refId).toBe('ref_2');
+        expect(result.counter).toBe(2);
+    });
+
+    it('numbers a non-interactive wrapper after its interactive descendants under filter:"interactive"', () => {
+        // The wrapper is only surfaced once a descendant turned out to be
+        // interactive, so the descendant is numbered first.
+        const button = new FakeElement('button', { textContent: 'go' });
+        const body = new FakeElement('body');
+        body.children = [button];
+        restore = installDocument(makeDoc(body));
+
+        const result = readPage({ filter: 'interactive' });
+
+        expect(result.root?.children[0]?.refId).toBe('ref_1');
+        expect(result.root?.refId).toBe('ref_2');
+        expect(result.counter).toBe(2);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// rootRef resolution via the registry
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — rootRef registry resolution', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = undefined;
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('re-roots the walk at the registered element when rootRef is provided', () => {
         const child = new FakeElement('button', { textContent: 'click' });
         const body = new FakeElement('body');
         body.children = [child];
@@ -470,37 +696,36 @@ describe('readPageInjected — rootRefKey WeakMap resolution', () => {
         const doc = makeDoc(body);
         restore = installDocument(doc);
 
-        // Seed the registry with `child` so we have a rootRefKey to pass.
-        const refKey = seedRegistry(child);
+        // Seed the registry with `child` so we have a rootRef to pass.
+        const ref = seedRegistry(child);
 
-        const result = readPageInjected({
-            depth:      5,
-            filter:     'all',
-            maxChars:   10_000,
-            rootRefKey: refKey,
-        });
-        // Root of the walk is `child` — it's a button with no children.
+        const result = readPage({ rootRef: ref });
+        // Root of the walk is `child` — it's a button with no children — and
+        // it keeps the number it was seeded with.
         expect(result.root?.tagName).toBe('BUTTON');
+        expect(result.root?.refId).toBe(`ref_${ref.toString()}`);
         expect(result.error).toBeUndefined();
+        // The body was never walked, so it was never numbered.
+        expect(result.counter).toBe(ref);
     });
 
-    it('returns element-not-found when rootRefKey maps to an unknown key', () => {
+    it('returns element-not-found for a number the registry never issued, and walks nothing', () => {
         const body = new FakeElement('body');
+        body.children = [new FakeElement('button', { textContent: 'x' })];
         const doc = makeDoc(body);
         restore = installDocument(doc);
 
-        // Don't seed the registry — `inj_999` will not resolve.
-        const result = readPageInjected({
-            depth:      5,
-            filter:     'all',
-            maxChars:   10_000,
-            rootRefKey: 'inj_999',
-        });
+        // Don't seed the registry — ref number 999 will not resolve.
+        const result = readPage({ rootRef: 999 });
         expect(result.error).toBe('element-not-found');
         expect(result.root).toBeNull();
+        expect(result.truncated).toBe(false);
+        // Nothing was walked, so nothing was numbered.
+        expect(result.counter).toBe(0);
+        expect(registryView()?.idToRef.size ?? 0).toBe(0);
     });
 
-    it('returns element-not-found when the registered element is detached (isConnected=false)', () => {
+    it('returns disconnected when the registered element is detached (isConnected=false)', () => {
         const child = new FakeElement('button', { textContent: 'gone' });
         const body = new FakeElement('body');
         body.children = [child];
@@ -508,23 +733,18 @@ describe('readPageInjected — rootRefKey WeakMap resolution', () => {
         const doc = makeDoc(body);
         restore = installDocument(doc);
 
-        const refKey = seedRegistry(child);
+        const ref = seedRegistry(child);
         // Simulate detachment.
         child.isConnected = false;
 
-        const result = readPageInjected({
-            depth:      5,
-            filter:     'all',
-            maxChars:   10_000,
-            rootRefKey: refKey,
-        });
-        expect(result.error).toBe('element-not-found');
+        const result = readPage({ rootRef: ref });
+        expect(result.error).toBe('disconnected');
         expect(result.root).toBeNull();
     });
 
     it('does NOT fall back to document.body when the root ref is not found', () => {
         // This is the critical contract: the handler MUST NOT silently widen
-        // the read scope. If rootRefKey doesn't resolve, surface an explicit
+        // the read scope. If rootRef doesn't resolve, surface an explicit
         // error — never return the whole-page body walk.
         const child = new FakeElement('div', { textContent: 'page content' });
         const body = new FakeElement('body');
@@ -533,15 +753,60 @@ describe('readPageInjected — rootRefKey WeakMap resolution', () => {
         const doc = makeDoc(body);
         restore = installDocument(doc);
 
-        const result = readPageInjected({
-            depth:      5,
-            filter:     'all',
-            maxChars:   10_000,
-            rootRefKey: 'inj_missing',
-        });
+        const result = readPage({ rootRef: 12_345 });
         expect(result.error).toBe('element-not-found');
         // Root MUST be null — not the body.
         expect(result.root).toBeNull();
+    });
+
+    it('reports url and title alongside an error', () => {
+        const body = new FakeElement('body');
+        restore = installDocument(makeDoc(body, 'https://example.com/x', 'Title X'));
+
+        const result = readPage({ rootRef: 5 });
+        expect(result.error).toBe('element-not-found');
+        expect(result.url).toBe('https://example.com/x');
+        expect(result.title).toBe('Title X');
+    });
+
+    it('lookups never delete entries: a re-attached element resolves again with the same number', () => {
+        const child = new FakeElement('button', { textContent: 'back' });
+        const body = new FakeElement('body');
+        body.children = [child];
+        restore = installDocument(makeDoc(body));
+        const ref = seedRegistry(child);
+
+        child.isConnected = false;
+        expect(readPage({ rootRef: ref }).error).toBe('disconnected');
+        // The disconnected miss left the entry in place.
+        expect(registryView()?.idToRef.has(ref)).toBe(true);
+        expect(registryView()?.elToId.get(child)).toBe(ref);
+
+        // An unknown number misses without disturbing anything either.
+        expect(readPage({ rootRef: ref + 100 }).error).toBe('element-not-found');
+        expect(registryView()?.idToRef.size).toBe(1);
+
+        // Re-attach: same element, same number, resolves.
+        child.isConnected = true;
+        const again = readPage({ rootRef: ref });
+        expect(again.error).toBeUndefined();
+        expect(again.root?.refId).toBe(`ref_${ref.toString()}`);
+    });
+
+    it('a root-ref walk numbers new descendants above the counter and the hwm', () => {
+        const inner = new FakeElement('span', { textContent: 'in' });
+        const host = new FakeElement('div');
+        host.children = [inner];
+        const body = new FakeElement('body');
+        body.children = [host];
+        restore = installDocument(makeDoc(body));
+        const ref = seedRegistry(host);
+
+        const result = readPage({ rootRef: ref, hwm: 20 });
+
+        expect(result.root?.refId).toBe(`ref_${ref.toString()}`);
+        expect(result.root?.children[0]?.refId).toBe('ref_21');
+        expect(result.counter).toBe(21);
     });
 });
 
@@ -571,22 +836,6 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
         restore = undefined;
     });
 
-    /**
-     * Helper: collect every refId reachable from the tree (depth-first).
-     * Used to assert that a specific div / span actually got walked under
-     * `filter:'interactive'`.
-     */
-    function collectRefIds(node: InjectedReadPageNode | null): string[] {
-        if(node === null) {
-            return [];
-        }
-        const out = [node.refId ?? ''];
-        for(const c of node.children) {
-            out.push(...collectRefIds(c));
-        }
-        return out;
-    }
-
     it('picks up a div with explicit role="button" under filter:"interactive"', () => {
         // Common pattern in design systems (Material UI, Chakra) — semantic
         // tag is div, accessibility role is button.
@@ -604,7 +853,10 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
             depth:      5,
             filter:     'interactive',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         // The body wrapper has no role, so it's the wrapper; the div-button
         // is its first interactive descendant. With our filter expansion,
@@ -633,9 +885,12 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
                 depth:      5,
                 filter:     'interactive',
                 maxChars:   10_000,
-                rootRefKey: undefined,
+                rootRef:    undefined,
+                hwm:        0,
+                deadlineMs: 60_000,
+                maxRefs:    NO_REF_CAP,
             });
-            const refs = collectRefIds(result.root);
+            const refs = collectRefs(result.root);
             // We expect the body wrapper plus the div (2 refs at minimum).
             // Most importantly: the div role must appear in the tree.
             const found = result.root?.children.find(c => c.role === role);
@@ -668,7 +923,10 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
             depth:      5,
             filter:     'interactive',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const tileNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(tileNode).toBeDefined();
@@ -688,7 +946,10 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
             depth:      5,
             filter:     'interactive',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         // No interactive descendants → the entire branch (including body
         // wrapper) drops out, leaving root null.
@@ -709,7 +970,10 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
             depth:      5,
             filter:     'interactive',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const anchorNode = result.root?.children.find(c => c.tagName === 'A');
         expect(anchorNode).toBeDefined();
@@ -756,7 +1020,10 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         // The host's children should include the shadow-tree button.
         const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
@@ -781,7 +1048,10 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             depth:      5,
             filter:     'interactive',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         // The host wrapper is non-interactive but contains an interactive
         // descendant, so it's surfaced as a wrapper with the shadow button
@@ -795,9 +1065,8 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
     it('allocates a ref for the shadow-tree element so cross-world bridge can resolve it', () => {
         // The ref namespace must be uniform — refs minted for shadow-tree
         // elements must look identical to refs for light-DOM elements
-        // (`inj_<N>`). The Cluster 1 cross-world bridge resolves these via
-        // element identity in the WeakMap, which doesn't care about
-        // light-vs-shadow.
+        // (`ref_<N>`). The registry keys by element identity, which doesn't
+        // care about light-vs-shadow.
         const shadowEl = new FakeElement('button', { textContent: 'x' });
         const host = new FakeElement('my-widget');
         host.shadowRoot = { children: [shadowEl] };
@@ -812,11 +1081,17 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
         const button = hostNode?.children.find(c => c.tagName === 'BUTTON');
-        expect(button?.refId).toMatch(/^inj_\d+$/);
+        expect(button?.refId).toMatch(/^ref_\d+$/);
+        // …and it resolves through the registry like any other element.
+        const num = Number(button?.refId.slice('ref_'.length));
+        expect(registryView()?.idToRef.get(num)?.deref()).toBe(shadowEl);
     });
 
     it('does NOT descend when shadowRoot is null (closed shadow tree)', () => {
@@ -837,7 +1112,10 @@ describe('readPageInjected — shadow DOM descent (M-04)', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const hostNode = result.root?.children.find(c => c.tagName === 'MY-WIDGET');
         expect(hostNode?.children.find(c => c.tagName === 'SPAN')).toBeDefined();
@@ -882,12 +1160,16 @@ describe('readPageInjected — M-03 hard cap', () => {
             depth:      5,
             filter:     'all',
             maxChars:   500,  // small enough to trigger truncation
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         expect(result.truncated).toBe(true);
-        // Even with 200 children the chars estimate must stay close to the budget.
-        // Allow some slop for the per-node overhead but it should not be 10x over.
-        expect(result.chars).toBeLessThan(2000);
+        // Even with 200 children the walk must stop close to the budget: the
+        // returned tree's real JSON size stays within a small multiple of it.
+        expect(JSON.stringify(result.root).length).toBeLessThan(2000);
+        expect(countNodes(result.root)).toBeLessThan(201);
     });
 
     it('does not mark truncated when the tree fits comfortably under maxChars', () => {
@@ -901,7 +1183,10 @@ describe('readPageInjected — M-03 hard cap', () => {
             depth:      5,
             filter:     'all',
             maxChars:   50_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         expect(result.truncated).toBe(false);
     });
@@ -955,7 +1240,10 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const targetNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(targetNode?.name).toBe('Drop images to upload');
@@ -987,7 +1275,10 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const targetNode = result.root?.children.find(c => c.tagName === 'MDN-BUTTON');
         expect(targetNode?.name).toBe('Click me');
@@ -1013,7 +1304,10 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         // Style must not be in the tree.
         expect(result.root?.children.find(c => c.tagName === 'STYLE')).toBeUndefined();
@@ -1036,7 +1330,10 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const tags = (result.root?.children ?? []).map(c => c.tagName);
         // tagName is emitted verbatim from the DOM (UPPER-case), so the
@@ -1066,7 +1363,10 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             depth:      2,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const targetNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(targetNode?.name).toBe('Save changes');
@@ -1091,7 +1391,10 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
         const outerNode = result.root?.children.find(c => c.tagName === 'DIV');
         expect(outerNode?.name).toBe('outer inner');
@@ -1128,7 +1431,10 @@ describe('readPageInjected — tagName casing contract', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
 
         // Root is the <body>: UPPER-case, matched case-sensitively.
@@ -1158,7 +1464,10 @@ describe('readPageInjected — tagName casing contract', () => {
             depth:      5,
             filter:     'all',
             maxChars:   10_000,
-            rootRefKey: undefined,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 60_000,
+            maxRefs:    NO_REF_CAP,
         });
 
         const node = result.root?.children.find(c => c.tagName === 'BUTTON');
@@ -1169,18 +1478,8 @@ describe('readPageInjected — tagName casing contract', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Plain mode (full-output second pass)
+// Size budget, attribute cut, deadline and key order (every walk)
 // ─────────────────────────────────────────────────────────────────────────────
-
-interface RegistryView {
-    idToRef:    Map<string, { generation: number }>
-    counter:    number
-    generation: number
-}
-
-function registryView(): RegistryView {
-    return (globalThis as Record<string, unknown>)[REGISTRY_KEY] as RegistryView;
-}
 
 /** A body with `n` buttons, each with a long label, to overflow small budgets. */
 function bigBody(n: number): FakeElement {
@@ -1189,18 +1488,7 @@ function bigBody(n: number): FakeElement {
     return body;
 }
 
-function hasRefKeys(node: InjectedReadPageNode): boolean {
-    return 'refId' in node || 'selector' in node || node.children.some(c => hasRefKeys(c));
-}
-
-function countNodes(node: { children: unknown[] } | null): number {
-    if(node === null) {
-        return 0;
-    }
-    return 1 + node.children.reduce<number>((n, c) => n + countNodes(c as { children: unknown[] }), 0);
-}
-
-describe('readPageInjected — plain mode', () => {
+describe('readPageInjected — budget, attribute cut and deadline', () => {
     let restore: (() => void) | undefined;
 
     afterEach(() => {
@@ -1208,144 +1496,711 @@ describe('readPageInjected — plain mode', () => {
         restore = undefined;
     });
 
-    it('emits no refId/selector keys and leaves the registry untouched', () => {
-        restore = installDocument(makeDoc(bigBody(5)));
-        readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined });
-        const before = registryView();
-        const snapshot = { counter: before.counter, generation: before.generation, size: before.idToRef.size };
-
-        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined, plain: true });
-
-        expect(result.root).not.toBeNull();
-        expect(hasRefKeys(result.root!)).toBe(false);
-        expect(result.root?.children).toHaveLength(5);
-        const after = registryView();
-        expect({ counter: after.counter, generation: after.generation, size: after.idToRef.size }).toEqual(snapshot);
-    });
-
-    it('does not delete a stale root entry (registry is read-only)', () => {
-        const child = new FakeElement('button', { textContent: 'gone' });
-        const body = new FakeElement('body');
-        body.children = [child];
-        restore = installDocument(makeDoc(body));
-        const key = seedRegistry(child);
-        child.isConnected = false;
-
-        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: key, plain: true });
-
-        expect(result.error).toBe('element-not-found');
-        expect(registryView().idToRef.has(key)).toBe(true);
-    });
-
-    it('walks past the inline budget when given the larger budget', () => {
+    it('walks past a small budget only when given the larger budget', () => {
         restore = installDocument(makeDoc(bigBody(50)));
-        const inline = readPageInjected({ depth: 5, filter: 'all', maxChars: 1000, rootRefKey: undefined });
-        const full = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true });
+        const small = readPage({ maxChars: 1000 });
+        const full = readPage({ maxChars: 5_000_000 });
 
-        expect(inline.truncated).toBe(true);
+        expect(small.truncated).toBe(true);
         expect(full.truncated).toBe(false);
         expect(countNodes(full.root)).toBe(51);
-        expect(countNodes(full.root)).toBeGreaterThan(countNodes(inline.root));
+        expect(countNodes(full.root)).toBeGreaterThan(countNodes(small.root));
     });
-
-    /**
-     * Replace the page-world clock with one that advances 1 ms per read, so
-     * the deadline is hit after a known number of nodes with no real waiting.
-     */
-    function installTickingClock(): () => void {
-        const perf = globalThis.performance as { now: () => number };
-        const original = perf.now;
-        let t = 1000;
-        perf.now = () => {
-            t += 1;
-            return t;
-        };
-        return () => {
-            perf.now = original;
-        };
-    }
 
     it('stops at the deadline and returns what it collected, marked truncated', () => {
         const restoreDoc = installDocument(makeDoc(bigBody(50)));
-        const restoreClock = installTickingClock();
+        const fake = installFakeClock(1);
         restore = () => {
-            restoreClock();
+            fake.restore();
             restoreDoc();
         };
-        // One clock read at the start, then one per node: ~10 nodes fit in 10 ms.
-        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true, plainDeadlineMs: 10 });
+        // One clock read to set the deadline, then one per walked node: with a
+        // 10 ms budget and 1 ms per read the 10th node trips it, so the body
+        // plus 8 buttons were collected.
+        const result = readPage({ maxChars: 5_000_000, deadlineMs: 10 });
 
         expect(result.truncated).toBe(true);
         expect(result.root).not.toBeNull();
-        expect(countNodes(result.root)).toBeGreaterThan(1);
-        expect(countNodes(result.root)).toBeLessThan(51);
+        expect(countNodes(result.root)).toBe(9);
     });
 
     it('returns no tree when the deadline has already passed at the root', () => {
-        restore = installDocument(makeDoc(bigBody(5)));
-        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true, plainDeadlineMs: 0 });
-        expect(result.truncated).toBe(true);
-        expect(result.root).toBeNull();
-    });
-
-    it('never applies the deadline to the normal (pass 1) walk', () => {
-        const restoreDoc = installDocument(makeDoc(bigBody(50)));
-        const restoreClock = installTickingClock();
+        const restoreDoc = installDocument(makeDoc(bigBody(5)));
+        const fake = installFakeClock(1);
         restore = () => {
-            restoreClock();
+            fake.restore();
             restoreDoc();
         };
-        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plainDeadlineMs: 0 });
+        const result = readPage({ maxChars: 5_000_000, deadlineMs: 0 });
+
+        expect(result.truncated).toBe(true);
+        expect(result.root).toBeNull();
+        expect(result.counter).toBe(0);
+    });
+
+    it('a generous deadline never truncates the walk', () => {
+        const restoreDoc = installDocument(makeDoc(bigBody(50)));
+        const fake = installFakeClock(1);
+        restore = () => {
+            fake.restore();
+            restoreDoc();
+        };
+        const result = readPage({ maxChars: 5_000_000, deadlineMs: 1_000_000 });
+
         expect(result.truncated).toBe(false);
         expect(countNodes(result.root)).toBe(51);
     });
 
-    it('cuts long attribute values (data: URIs) to 2,000 chars with a visible marker', () => {
+    it('numbers only the nodes it collected when the deadline cuts the walk', () => {
+        const restoreDoc = installDocument(makeDoc(bigBody(50)));
+        const fake = installFakeClock(1);
+        restore = () => {
+            fake.restore();
+            restoreDoc();
+        };
+        const result = readPage({ maxChars: 5_000_000, deadlineMs: 10 });
+
+        expect(result.counter).toBe(9);
+        expect(registryView()?.idToRef.size).toBe(9);
+    });
+
+    it('cuts long attribute values (data: URIs) to 2,000 chars with a visible marker, in every walk', () => {
         const dataUri = `data:image/png;base64,${'A'.repeat(10_000)}`;
         const body = new FakeElement('body');
         body.children = [new FakeElement('img', { attrs: { src: dataUri, alt: 'pic' } })];
         restore = installDocument(makeDoc(body));
 
-        const plain = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true });
-        const src = plain.root?.children[0]?.attributes.src ?? '';
-        expect(src).toBe(`${dataUri.slice(0, 2000)}…[cut: ${(dataUri.length - 2000).toString()} more chars]`);
-        expect(plain.root?.children[0]?.attributes.alt).toBe('pic');
-
-        // Pass 1 is unchanged: attributes come through whole.
-        const normal = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined });
-        expect(normal.root?.children[0]?.attributes.src).toBe(dataUri);
+        // A small budget and a huge one both cut: there is no uncut mode.
+        for(const maxChars of [10_000, 5_000_000]) {
+            const result = readPage({ maxChars });
+            const src = result.root?.children[0]?.attributes.src ?? '';
+            expect(src).toBe(`${dataUri.slice(0, 2000)}…[cut: ${(dataUri.length - 2000).toString()} more chars]`);
+            expect(result.root?.children[0]?.attributes.alt).toBe('pic');
+        }
     });
 
-    it('counts attributes in its size estimate (pass 1 does not)', () => {
+    it('leaves an attribute value of exactly 2,000 chars whole', () => {
+        const exact = 'h'.repeat(2000);
+        const body = new FakeElement('body');
+        body.children = [new FakeElement('a', { attrs: { href: exact } })];
+        restore = installDocument(makeDoc(body));
+
+        const result = readPage();
+
+        expect(result.root?.children[0]?.attributes.href).toBe(exact);
+    });
+
+    it('counts attributes in its size estimate', () => {
         const body = new FakeElement('body');
         body.children = Array.from({ length: 50 }, () => new FakeElement('a', { attrs: { href: `https://x.test/${'p'.repeat(1500)}` } }));
         restore = installDocument(makeDoc(body));
 
-        const plain = readPageInjected({ depth: 5, filter: 'all', maxChars: 20_000, rootRefKey: undefined, plain: true });
-        const normal = readPageInjected({ depth: 5, filter: 'all', maxChars: 20_000, rootRefKey: undefined });
+        const result = readPage({ maxChars: 20_000 });
 
-        // 50 × ~1.5 KB of href is far past 20,000 chars; only the plain walk sees it.
-        expect(plain.truncated).toBe(true);
-        expect(plain.chars).toBeGreaterThan(normal.chars);
-        expect(countNodes(plain.root)).toBeLessThan(51);
-        expect(normal.truncated).toBe(false);
-        expect(countNodes(normal.root)).toBe(51);
+        // 50 × ~1.5 KB of href is far past 20,000 chars.
+        expect(result.truncated).toBe(true);
+        expect(countNodes(result.root)).toBeLessThan(51);
+    });
+
+    it('counts a form control value in its size estimate', () => {
+        const body = new FakeElement('body');
+        body.children = Array.from({ length: 50 }, () => {
+            const input = new FakeInput('input');
+            input.value = 'v'.repeat(1500);
+            return input;
+        });
+        const restoreDoc = installDocument(makeDoc(body));
+        const restoreControls = installFormControls();
+        restore = () => {
+            restoreControls();
+            restoreDoc();
+        };
+
+        const result = readPage({ maxChars: 20_000 });
+
+        expect(result.truncated).toBe(true);
+        expect(countNodes(result.root)).toBeLessThan(51);
+    });
+
+    it('counts the refId in its size estimate', () => {
+        // Two otherwise identical trees: a high hwm makes every refId longer
+        // ("ref_1000000001" vs "ref_1"), so the smallest budget the whole tree
+        // fits in must be larger.
+        const body = new FakeElement('body');
+        body.children = Array.from({ length: 12 }, () => new FakeElement('i'));
+        restore = installDocument(makeDoc(body));
+
+        /** Smallest `maxChars` for which the whole tree is walked (binary search). */
+        function smallestFullBudget(hwm: number): number {
+            let lo = 0;
+            let hi = 100_000;
+            while(lo < hi) {
+                const mid = Math.floor((lo + hi) / 2);
+                Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+                if(readPage({ maxChars: mid, hwm }).truncated) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+
+        expect(smallestFullBudget(1_000_000_000)).toBeGreaterThan(smallestFullBudget(0));
+    });
+
+    it('puts value before attributes in every node that has a value', () => {
+        const input = new FakeInput('input', { attrs: { type: 'text', name: 'q' } });
+        input.value = 'typed';
+        const body = new FakeElement('body');
+        body.children = [input];
+        const restoreDoc = installDocument(makeDoc(body));
+        const restoreControls = installFormControls();
+        restore = () => {
+            restoreControls();
+            restoreDoc();
+        };
+
+        const result = readPage();
+
+        const node = result.root?.children[0];
+        expect(node?.value).toBe('typed');
+        expect(Object.keys(node ?? {})).toEqual(['refId', 'tagName', 'role', 'name', 'value', 'attributes', 'children']);
+        // A node without a value has no `value` key at all.
+        expect(Object.keys(result.root ?? {})).toEqual(['refId', 'tagName', 'role', 'name', 'attributes', 'children']);
     });
 });
 
-describe('read_page handler — inline refs survive the full-output pass (end to end)', () => {
+// ─────────────────────────────────────────────────────────────────────────────
+// value and name caps, bounded name collection
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** The marker `capText` appends: the exact number of chars cut. */
+const cutMarker = (n: number): string => `…[cut: ${n.toString()} more chars]`;
+/** The marker for a name built from several subtrees: no count. */
+const NO_COUNT_MARKER = '…[cut: more chars]';
+
+/** Runs `fn` with `body` installed as the document (and form controls, when asked), then undoes it. */
+function withDoc<T>(body: FakeElement, fn: () => T, opts: { controls?: boolean, doc?: FakeDocument } = {}): T {
+    const undoDoc = installDocument(opts.doc ?? makeDoc(body));
+    const undoControls = opts.controls === true ? installFormControls() : (): void => { /* no form controls */ };
+    try {
+        return fn();
+    } finally {
+        undoControls();
+        undoDoc();
+    }
+}
+
+/** The name `readPageInjected` gives `body` itself (a depth-0 read). */
+function nameOfRoot(body: FakeElement): string {
+    return withDoc(body, () => readPage({ depth: 0 }).root?.name ?? '<no root>');
+}
+
+/** The previous implementation: all descendant text, trimmed, first 80 chars + `…` when longer. */
+function referenceName(el: FakeElement): string {
+    const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+    const collect = (node: FakeElement | FakeTextNode): string => {
+        if(node instanceof FakeTextNode) {
+            return node.nodeValue;
+        }
+        return skip.has(node.tagName) ? '' : node.childNodes.map(c => collect(c)).join('');
+    };
+    const text = collect(el).trim();
+    return text.length > 80 ? `${text.slice(0, 80)}…` : text;
+}
+
+/** A text node that counts how often its value is read. */
+class CountingText {
+    public readonly nodeType = 3;
+
+    public constructor(private readonly text: string, private readonly stats: { reads: number }) {}
+
+    public get nodeValue(): string {
+        this.stats.reads += 1;
+        return this.text;
+    }
+}
+
+/** Replaces `el.childNodes` by an iterable that counts every node handed out. */
+function countChildNodes(el: FakeElement, nodes: readonly unknown[], stats: { yielded: number }): void {
+    Object.defineProperty(el, 'childNodes', {
+        get: () => ({
+            * [Symbol.iterator](): Generator<unknown> {
+                for(const n of nodes) {
+                    stats.yielded += 1;
+                    yield n;
+                }
+            },
+        }),
+    });
+}
+
+describe('readPageInjected — ref cap (maxRefs)', () => {
     let restore: (() => void) | undefined;
 
     afterEach(() => {
         restore?.();
         restore = undefined;
-        resetRefMapForTesting();
     });
 
-    it('acts on an inline ref after a truncated read', async () => {
-        resetRefMapForTesting();
-        // body > 60 × (div > button): nested so the inline hard-trim keeps
-        // the divs (and their refs) while chopping the deeper buttons.
+    it('issues at most maxRefs new numbers, then stops marked truncated', () => {
+        restore = installDocument(makeDoc(bigBody(50)));
+        const result = readPage({ maxChars: 5_000_000, maxRefs: 10 });
+
+        expect(result.truncated).toBe(true);
+        expect(result.counter).toBeLessThanOrEqual(10);
+        // The body, then buttons while room is left for the body's frame.
+        expect(countNodes(result.root)).toBe(9);
+    });
+
+    it('counts from max(counter, hwm)', () => {
+        restore = installDocument(makeDoc(bigBody(50)));
+        const result = readPage({ maxChars: 5_000_000, hwm: 100, maxRefs: 3 });
+
+        expect(result.truncated).toBe(true);
+        expect(result.counter).toBeGreaterThan(100);
+        expect(result.counter).toBeLessThanOrEqual(103);
+    });
+
+    it('leaves room for interactive wrappers numbered after their children', () => {
+        // body > div > div > div > 20 buttons: under `interactive` each div
+        // (and the body) is a wrapper numbered only after its children.
+        const buttons = Array.from({ length: 20 }, (_, i) => new FakeElement('button', { textContent: `b${i.toString()}` }));
+        const inner = new FakeElement('div');
+        inner.children = buttons;
+        const middle = new FakeElement('div');
+        middle.children = [inner];
+        const outer = new FakeElement('div');
+        outer.children = [middle];
+        const body = new FakeElement('body');
+        body.children = [outer];
+        restore = installDocument(makeDoc(body));
+
+        const result = readPage({ filter: 'interactive', maxChars: 5_000_000, maxRefs: 5 });
+
+        expect(result.truncated).toBe(true);
+        // One button plus the four wrappers above it: exactly the cap.
+        expect(result.counter).toBe(5);
+        expect(countNodes(result.root)).toBe(5);
+    });
+
+    it('numbers an element already has do not count against the cap', () => {
+        restore = installDocument(makeDoc(bigBody(50)));
+        const first = readPage({ maxChars: 5_000_000 });
+        expect(first.counter).toBe(51);
+        // The next call is given the mark, 51, which the first one raised.
+        // Each button needs room for itself and the body's frame: 2.
+        const again = readPage({ maxChars: 5_000_000, hwm: 51, maxRefs: 2 });
+
+        expect(again.truncated).toBe(false);
+        expect(countNodes(again.root)).toBe(51);
+        expect(again.counter).toBe(51);
+    });
+
+    describe('the cap is absolute (hwm + maxRefs) when the page\'s counter is already above hwm', () => {
+        it('numbers only up to hwm + maxRefs, counting from the counter', () => {
+            restore = installDocument(makeDoc(bigBody(50)));
+            // Newer turns numbered this tab up to 25; a late call given
+            // hwm 20 with a reserve of 10 may still number 26..30.
+            installedRefRegistry().counter = 25;
+            const result = readPage({ maxChars: 5_000_000, hwm: 20, maxRefs: 10 });
+
+            expect(result.truncated).toBe(true);
+            // The body (26), then buttons while room is left for the body's
+            // frame: 27..29. Never above 30.
+            expect(result.counter).toBe(29);
+            const numbers = collectRefs(result.root).map(r => Number(r.slice('ref_'.length)));
+            expect(numbers).toEqual([26, 27, 28, 29]);
+        });
+
+        it('numbers nothing when the counter is already at or above hwm + maxRefs', () => {
+            restore = installDocument(makeDoc(bigBody(50)));
+            installedRefRegistry().counter = 40;
+            const result = readPage({ maxChars: 5_000_000, hwm: 20, maxRefs: 10 });
+
+            expect(result.truncated).toBe(true);
+            expect(result.root).toBeNull();
+            expect(result.counter).toBe(40);
+            expect(refRegistry()?.idToRef.size).toBe(0);
+        });
+
+        it('under filter:"interactive", keeps room for the wrappers within the absolute cap', () => {
+            const buttons = Array.from({ length: 20 }, (_, i) => new FakeElement('button', { textContent: `b${i.toString()}` }));
+            const inner = new FakeElement('div');
+            inner.children = buttons;
+            const body = new FakeElement('body');
+            body.children = [inner];
+            restore = installDocument(makeDoc(body));
+            installedRefRegistry().counter = 105;
+
+            const result = readPage({ filter: 'interactive', maxChars: 5_000_000, hwm: 100, maxRefs: 10 });
+
+            expect(result.truncated).toBe(true);
+            // Three buttons, then the two wrappers above them: 106..110.
+            expect(result.counter).toBe(110);
+            expect(countNodes(result.root)).toBe(5);
+            expect(collectRefs(result.root).every(r => Number(r.slice('ref_'.length)) <= 110)).toBe(true);
+        });
+
+        it('a node the registry refuses to number is left out (never emitted without a ref), marked truncated', () => {
+            restore = installDocument(makeDoc(bigBody(3)));
+            const registry = installedRefRegistry();
+            const real = registry.refNumberFor;
+            let calls = 0;
+            // The second number is refused, as if the counter had moved
+            // under the walk: that button and everything after it are dropped.
+            // boundary cast: the method is readonly on the type; this test swaps it in place
+            (registry as { refNumberFor: typeof real }).refNumberFor = (el, hwm, ceiling) => {
+                calls += 1;
+                return calls === 2 ? undefined : real(el, hwm, ceiling);
+            };
+            const result = readPage({ maxChars: 5_000_000 });
+
+            expect(result.truncated).toBe(true);
+            expect(collectRefs(result.root)).toEqual(['ref_1']);
+        });
+
+        it('an interactive wrapper the registry refuses to number is dropped with its subtree', () => {
+            const div = new FakeElement('div');
+            div.children = [new FakeElement('button', { textContent: 'go' })];
+            const body = new FakeElement('body');
+            body.children = [div];
+            restore = installDocument(makeDoc(body));
+            const registry = installedRefRegistry();
+            const real = registry.refNumberFor;
+            // The button is numbered; its wrapper is refused.
+            // boundary cast: the method is readonly on the type; this test swaps it in place
+            (registry as { refNumberFor: typeof real }).refNumberFor = (el, hwm, ceiling) => (el === (div as unknown as Element) ? undefined : real(el, hwm, ceiling));
+            const result = readPage({ filter: 'interactive', maxChars: 5_000_000 });
+
+            expect(result.truncated).toBe(true);
+            expect(result.root).toBeNull();
+        });
+    });
+});
+
+describe('readPageInjected — value and name caps', () => {
+    function inputWith(value: string, attrs: Record<string, string> = {}): FakeInput {
+        const input = new FakeInput('input', { attrs });
+        input.value = value;
+        return input;
+    }
+
+    function bodyOf(...children: FakeElement[]): FakeElement {
+        const body = new FakeElement('body');
+        body.children = children;
+        return body;
+    }
+
+    it('cuts a value at 2,000 chars with the exact count of the chars cut', () => {
+        const body = bodyOf(inputWith('v'.repeat(7345)));
+
+        const node = withDoc(body, () => readPage().root?.children[0], { controls: true });
+
+        expect(node?.value).toBe(`${'v'.repeat(2000)}${cutMarker(5345)}`);
+    });
+
+    it('leaves a value of exactly 2,000 chars whole, and one of 2,001 cut by one', () => {
+        const body = bodyOf(inputWith('v'.repeat(2000)), inputWith('w'.repeat(2001)));
+
+        const nodes = withDoc(body, () => readPage().root?.children, { controls: true });
+
+        expect(nodes?.[0]?.value).toBe('v'.repeat(2000));
+        expect(nodes?.[1]?.value).toBe(`${'w'.repeat(2000)}${cutMarker(1)}`);
+    });
+
+    it('keeps the empty value an empty string, and gives non-controls no value at all', () => {
+        const body = bodyOf(inputWith(''));
+
+        const root = withDoc(body, () => readPage().root, { controls: true });
+
+        expect(root?.children[0]?.value).toBe('');
+        expect('value' in (root ?? {})).toBe(false);
+    });
+
+    for(const source of ['aria-label', 'placeholder', 'alt', 'title']) {
+        it(`cuts a ${source} name at 2,000 chars with the exact count`, () => {
+            const body = bodyOf(inputWith('', { [source]: 'n'.repeat(2500) }));
+
+            const node = withDoc(body, () => readPage().root?.children[0], { controls: true });
+
+            expect(node?.name).toBe(`${'n'.repeat(2000)}${cutMarker(500)}`);
+        });
+
+        it(`leaves a ${source} name of exactly 2,000 chars whole`, () => {
+            const body = bodyOf(inputWith('', { [source]: 'n'.repeat(2000) }));
+
+            const node = withDoc(body, () => readPage().root?.children[0], { controls: true });
+
+            expect(node?.name).toBe('n'.repeat(2000));
+        });
+    }
+
+    function labelledTree(labels: Record<string, string>, ids: string): { body: FakeElement, target: FakeElement } {
+        const target = new FakeElement('div', { attrs: { 'aria-labelledby': ids }, textContent: 'own text' });
+        const body = bodyOf(...Object.entries(labels).map(([id, text]) => new FakeElement('span', { id, textContent: text })), target);
+        return { body, target };
+    }
+
+    const nameOfTarget = (body: FakeElement, doc?: FakeDocument): string | undefined =>
+        withDoc(body, () => readPage({ maxChars: 5_000_000 }).root?.children.at(-1)?.name, { doc });
+
+    it('cuts an aria-labelledby name at 2,000 chars, with a marker that carries no count', () => {
+        const { body } = labelledTree({ a: 'a'.repeat(1500), b: 'b'.repeat(1500) }, 'a b');
+
+        // 1,500 + the separating space + 499 = 2,000.
+        expect(nameOfTarget(body)).toBe(`${'a'.repeat(1500)} ${'b'.repeat(499)}${NO_COUNT_MARKER}`);
+    });
+
+    it('cuts a single huge aria-labelledby label at 2,000 chars', () => {
+        const { body } = labelledTree({ a: 'a'.repeat(1_000_000) }, 'a');
+
+        expect(nameOfTarget(body)).toBe(`${'a'.repeat(2000)}${NO_COUNT_MARKER}`);
+    });
+
+    it('leaves an aria-labelledby name of exactly 2,000 chars whole', () => {
+        const { body } = labelledTree({ a: 'a'.repeat(1000), b: 'b'.repeat(999) }, 'a b');
+
+        expect(nameOfTarget(body)).toBe(`${'a'.repeat(1000)} ${'b'.repeat(999)}`);
+    });
+
+    it('reads at most 32 ids of an aria-labelledby list, and marks the name as cut', () => {
+        const labels = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`l${i.toString()}`, 'x']));
+        const { body } = labelledTree(labels, Object.keys(labels).join(' '));
+        const doc = makeDoc(body);
+        const lookups: string[] = [];
+        const lookUp = doc.querySelector;
+        doc.querySelector = (selector: string) => {
+            lookups.push(selector);
+            return lookUp(selector);
+        };
+
+        expect(nameOfTarget(body, doc)).toBe(`${Array.from({ length: 32 }, () => 'x').join(' ')}${NO_COUNT_MARKER}`);
+        expect(lookups).toHaveLength(32);
+    });
+
+    it('skips an id token longer than 2,000 chars without looking it up', () => {
+        const { body } = labelledTree({}, 'z'.repeat(2001));
+        const doc = makeDoc(body);
+        const lookups: string[] = [];
+        const lookUp = doc.querySelector;
+        doc.querySelector = (selector: string) => {
+            lookups.push(selector);
+            return lookUp(selector);
+        };
+
+        // Falls through to the target's own text, as when no id resolves.
+        expect(nameOfTarget(body, doc)).toBe('own text');
+        expect(lookups).toHaveLength(0);
+    });
+
+    it('a 5,000,000-char value costs only its capped length in the size estimate', () => {
+        const body = bodyOf(inputWith('v'.repeat(5_000_000)));
+
+        // Uncapped, that one value alone would pass a 10,000-char budget.
+        const result = withDoc(body, () => readPage({ maxChars: 10_000 }), { controls: true });
+
+        expect(result.truncated).toBe(false);
+        expect(result.root?.children[0]?.value).toBe(`${'v'.repeat(2000)}${cutMarker(4_998_000)}`);
+    });
+
+    it('re-rooted by ref at a textarea whose value is over 5,000,000 chars, returns that node with the capped value', () => {
+        const ta = new FakeInput('textarea');
+        ta.value = 'v'.repeat(5_000_001);
+        const body = bodyOf(ta);
+
+        const result = withDoc(body, () => {
+            const whole = readPage({ maxChars: 5_000_000 });
+            const ref = Number((whole.root?.children[0]?.refId ?? '').slice('ref_'.length));
+            return readPage({ maxChars: 5_000_000, rootRef: ref });
+        }, { controls: true });
+
+        expect(result.truncated).toBe(false);
+        expect(result.root?.tagName).toBe('TEXTAREA');
+        expect(result.root?.value).toBe(`${'v'.repeat(2000)}${cutMarker(4_998_001)}`);
+    });
+});
+
+describe('readPageInjected — bounded name collection', () => {
+    it('keeps the name the unbounded collection gave, for text of every length and shape', () => {
+        const nested = new FakeElement('div', { textContent: '  ab ' });
+        nested.children = [
+            new FakeElement('span', { textContent: 'cd ' }),
+            new FakeElement('script', { textContent: 'var secret = 1;' }),
+            new FakeElement('span', { textContent: ' ef' }),
+        ];
+        const cases = [
+            new FakeElement('div', { textContent: 'x'.repeat(80) }),
+            new FakeElement('div', { textContent: 'x'.repeat(81) }),
+            new FakeElement('div', { textContent: '   \n  hello world  ' }),
+            new FakeElement('div', { textContent: `${'x'.repeat(80)}${' '.repeat(50)}` }),
+            new FakeElement('div', { textContent: `${'x'.repeat(80)} y` }),
+            new FakeElement('div', { textContent: '' }),
+            new FakeElement('div', { textContent: ' \n\t ' }),
+            new FakeElement('div', { textContent: 'ab '.repeat(100_000) }),
+            nested,
+        ];
+
+        for(const el of cases) {
+            expect(nameOfRoot(el)).toBe(referenceName(el));
+        }
+        expect(nameOfRoot(nested)).toBe('ab cd  ef');
+    });
+
+    it('reads about as many text nodes as the 80 chars need, out of thousands', () => {
+        const stats = { reads: 0, yielded: 0 };
+        const root = new FakeElement('div');
+        const nodes = Array.from({ length: 5000 }, () => new CountingText('word ', stats));
+        countChildNodes(root, nodes, stats);
+
+        const name = nameOfRoot(root);
+
+        expect(name).toBe(`${'word '.repeat(5000).trim().slice(0, 80)}…`);
+        // 17 five-char nodes pass 80 trimmed chars.
+        expect(stats.yielded).toBeLessThanOrEqual(20);
+        expect(stats.reads).toBeLessThanOrEqual(20);
+    });
+
+    it('reads a huge text node once, and slices it', () => {
+        const stats = { reads: 0, yielded: 0 };
+        const root = new FakeElement('div');
+        countChildNodes(root, [new CountingText('y'.repeat(5_000_000), stats)], stats);
+
+        expect(nameOfRoot(root)).toBe(`${'y'.repeat(80)}…`);
+        expect(stats.reads).toBe(1);
+    });
+
+    it('stops after 1,000 nodes in a subtree of 100,000 whitespace-only text nodes', () => {
+        const stats = { reads: 0, yielded: 0 };
+        const root = new FakeElement('div');
+        countChildNodes(root, Array.from({ length: 100_000 }, () => new CountingText(' ', stats)), stats);
+
+        expect(nameOfRoot(root)).toBe('');
+        expect(stats.yielded).toBeLessThanOrEqual(1000);
+        expect(stats.reads).toBeLessThanOrEqual(1000);
+    });
+
+    it('stops after 1,000 nodes in a subtree of 100,000 textless elements', () => {
+        const stats = { reads: 0, yielded: 0 };
+        const root = new FakeElement('div');
+        countChildNodes(root, Array.from({ length: 100_000 }, () => new FakeElement('i')), stats);
+
+        expect(nameOfRoot(root)).toBe('');
+        expect(stats.yielded).toBeLessThanOrEqual(1000);
+    });
+
+    it('finds text that comes within the node bound, among empty elements', () => {
+        const stats = { reads: 0, yielded: 0 };
+        const root = new FakeElement('div');
+        const kids = [...Array.from({ length: 900 }, () => new FakeElement('i')), new CountingText('found it', stats)];
+        countChildNodes(root, kids, stats);
+
+        expect(nameOfRoot(root)).toBe('found it');
+    });
+
+    it('does not overflow the stack on a 20,000-deep chain of elements', () => {
+        const root = new FakeElement('div');
+        let tip = root;
+        for(let i = 0; i < 20_000; i++) {
+            const next = new FakeElement('div');
+            tip.children = [next];
+            tip = next;
+        }
+
+        expect(nameOfRoot(root)).toBe('');
+    });
+
+    it('reads no more than 10,000 chars of text-node values per name', () => {
+        // 50,000 spaces then text: the text is past the scan budget.
+        const root = new FakeElement('div', { textContent: `${' '.repeat(50_000)}tail` });
+
+        expect(nameOfRoot(root)).toBe('');
+    });
+});
+
+describe('readPageInjected — depth', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('stops descending at the requested depth and numbers only what it walked', () => {
+        const leaf = new FakeElement('span');
+        const mid = new FakeElement('div');
+        mid.children = [leaf];
+        const body = new FakeElement('body');
+        body.children = [mid];
+        restore = installDocument(makeDoc(body));
+
+        const result = readPage({ depth: 1 });
+
+        expect(countNodes(result.root)).toBe(2);
+        expect(result.counter).toBe(2);
+        expect(registryView()?.elToId.get(leaf)).toBeUndefined();
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Page-world self-containment
+//
+// `executeScript` serializes the function with `.toString()` and evaluates the
+// source in the page's ISOLATED world, which has no access to this module's
+// scope. `new Function` reproduces that isolation.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('readPageInjected — page-world self-containment', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('runs from its serialized source: numbers from 1 with the installed registry, and honours rootRef', () => {
+        const src = rawReadPageInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; function source is from our own module
+        const detached = installingRegistry(new Function(`return (${src})`)() as typeof rawReadPageInjected);
+
+        const button = new FakeElement('button', { textContent: 'go' });
+        const body = new FakeElement('body');
+        body.children = [button];
+        restore = installDocument(makeDoc(body));
+
+        const result = detached({ depth: 5, filter: 'all', maxChars: 10_000, rootRef: undefined, hwm: 0, deadlineMs: 60_000, maxRefs: NO_REF_CAP });
+        expect(result.root?.refId).toBe('ref_1');
+        expect(result.root?.children[0]?.refId).toBe('ref_2');
+        expect(result.counter).toBe(2);
+        expect(registryView()?.elToId.get(button)).toBe(2);
+
+        const rerooted = detached({ depth: 5, filter: 'all', maxChars: 10_000, rootRef: 2, hwm: 0, deadlineMs: 60_000, maxRefs: NO_REF_CAP });
+        expect(rerooted.root?.tagName).toBe('BUTTON');
+        expect(rerooted.error).toBeUndefined();
+
+        const missing = detached({ depth: 5, filter: 'all', maxChars: 10_000, rootRef: 77, hwm: 0, deadlineMs: 60_000, maxRefs: NO_REF_CAP });
+        expect(missing.error).toBe('element-not-found');
+    });
+});
+
+describe('read_page handler — refs end to end against the real injected walk', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    /** A mock browser that runs the injected functions for real against the fake DOM. */
+    function realBrowser(): ReturnType<typeof createMockBrowserApi> {
+        return createMockBrowserApi({
+            executeScriptStub: details => [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }],
+        });
+    }
+
+    it('returns the whole tree with refs in the full output of a large page, and the refs re-root a later read', async () => {
+        // body > 60 × (div > button)
         const body = new FakeElement('body');
         body.children = Array.from({ length: 60 }, (_, i) => {
             const div = new FakeElement('div');
@@ -1353,40 +2208,50 @@ describe('read_page handler — inline refs survive the full-output pass (end to
             return div;
         });
         restore = installDocument(makeDoc(body));
-        // Run the injected functions for real against the fake DOM.
-        const browser = createMockBrowserApi({
-            executeScriptStub: details => [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }],
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
+        const handler = buildReadPageHandler({ browser: realBrowser(), refHwm });
 
-        // Big enough for <body> plus some of the divs, far too small for all 60.
-        const result = await handler({ tabId: 7, max_chars: 4000 }, { mcpUuid: 'MCP' });
+        // Far too small for all 121 nodes: the tree goes to the full output.
+        const result = await handler({ tabId: 7, max_chars: 4000 });
 
         expect(result.truncated).toBe(true);
-        expect(browser.calls.executeScript).toHaveLength(2);
+        expect(result.root).toBeUndefined();
         expect(result._fullOutput?.ext).toBe('json');
-        const fullTree = JSON.parse(result._fullOutput?.content ?? 'null') as { children: unknown[] };
+        const fullTree = JSON.parse(result._fullOutput?.content ?? 'null') as InjectedReadPageNode;
         expect(countNodes(fullTree)).toBe(121);
-        expect(result._fullOutput?.content).not.toContain('refId');
-        expect(result._fullOutput?.content).not.toContain('inj_');
+        expect(fullTree.refId).toBe('ref_1');
+        expect(refHwm.get()).toBe(121);
 
-        // Every inline ref still resolves in the background ref-map AND its
-        // registry key still probes as current in the page world.
-        const inlineRefs: string[] = [];
-        const collect = (n: { refId: string, children: unknown[] } | null): void => {
-            if(n !== null) {
-                inlineRefs.push(n.refId);
-                for(const c of n.children) {
-                    collect(c as { refId: string, children: unknown[] });
-                }
-            }
-        };
-        collect(result.root);
-        expect(inlineRefs.length).toBeGreaterThan(1);
-        for(const ref of inlineRefs) {
-            const entry = refMap.resolve(7, 'MCP', ref);
-            expect(entry).toBeDefined();
-            expect(probeRefInjected({ refKey: entry!.selector }).found).toBe(true);
-        }
+        // A ref from that tree re-roots a later read at that element.
+        const second = fullTree.children[1]?.refId;
+        expect(second).toBeDefined();
+        const sub = await handler({ tabId: 7, ref_id: second });
+        expect(sub.root?.refId).toBe(second);
+        expect(sub.root?.children).toHaveLength(1);
+    });
+
+    it('a ref number is never reused after the page registry is lost: the global hwm keeps numbering above it', async () => {
+        const first = new FakeElement('body');
+        first.children = [new FakeElement('button', { textContent: 'one' })];
+        const restoreFirst = installDocument(makeDoc(first));
+        const handler = buildReadPageHandler({ browser: realBrowser(), refHwm });
+        const before = await handler({ tabId: 3 });
+        expect(before.root?.refId).toBe('ref_1');
+        expect(refHwm.get()).toBe(2);
+        restoreFirst();
+
+        // A new document: the ISOLATED-world registry is gone, the hwm is not.
+        Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+        const second = new FakeElement('body');
+        second.children = [new FakeElement('button', { textContent: 'two' })];
+        restore = installDocument(makeDoc(second));
+        const after = await handler({ tabId: 3 });
+
+        expect(after.root?.refId).toBe('ref_3');
+        expect(after.root?.children[0]?.refId).toBe('ref_4');
+        // The old number is stale (issued, element gone), a never-issued one is unknown.
+        const stale: unknown = await handler({ tabId: 3, ref_id: 'ref_1' }).catch((error: unknown) => error);
+        expect(stale).toBeInstanceOf(RefStaleError);
+        const unknown: unknown = await handler({ tabId: 3, ref_id: 'ref_99' }).catch((error: unknown) => error);
+        expect(unknown).toBeInstanceOf(RefUnknownError);
     });
 });

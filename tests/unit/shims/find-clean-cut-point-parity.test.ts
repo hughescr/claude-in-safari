@@ -1,33 +1,18 @@
 /**
- * Parity test for the two algorithmically-identical copies of
- * `findCleanCutPoint`.
+ * Fixture table for `findCleanCutPoint` (`src/utils/utf8.ts`), the UTF-8 cut
+ * used by both the network capture path (`src/extension/shims/network.ts`,
+ * an ordinary import) and `get_page_text` (`getPageTextInjected`, which
+ * carries its own copy, pasted in by the inline-injected-helpers transform).
  *
- * Background: review pass #14 (architectural improvement). Cycle #13 fixed
- * the UTF-8 trim correctness bug in two places:
- *
- *   1. `src/extension/shims/network.ts` — exported, used by the service
- *      worker's network capture path (fetch/XHR body truncation).
- *   2. `src/extension/dom/injected-get-page-text.ts` — was previously
- *      private, now exported for this test only. The page-world injected
- *      function must be self-contained because Safari MAIN-world content
- *      scripts can't `import` (the function is bundled into a single page
- *      script that re-evaluates the body in the page context). That
- *      constraint means we can't deduplicate the helper at module level;
- *      the algorithm has to be byte-for-byte identical in both files.
- *
- * Without this test, the two copies could drift silently — only one path
- * would get a corrected UTF-8 trim, and the other would keep dropping a
- * complete trailing character on every exact-boundary cut. This test runs
- * the same fixture table against both implementations and asserts the cut
- * value AND the decoded string are identical for every input.
- *
- * If a future change updates one copy and forgets the other, a failure
- * here is a clear "X has cut=Y, Z has cut=W" diff naming the offending
- * fixture.
+ * Every fixture runs against the shared function. Every fixture that is
+ * valid UTF-8 text also runs through `getPageTextInjected` evaluated from its
+ * serialized source in a scope without its module (as `executeScript` does),
+ * and the text it returns must be exactly the shared function's cut — so the
+ * copy that ships in the page agrees with the one the capture path uses.
  */
-import { describe, expect, it } from 'bun:test';
-import { findCleanCutPoint as findCleanCutPointDom } from '@/extension/dom/injected-get-page-text';
-import { findCleanCutPoint as findCleanCutPointNet } from '@/extension/shims/network';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { getPageTextInjected } from '@/extension/dom/injected-get-page-text';
+import { findCleanCutPoint } from '@/utils';
 
 interface ParityFixture {
     name: string
@@ -217,29 +202,54 @@ const FIXTURES: readonly ParityFixture[] = [
     },
 ];
 
-describe('findCleanCutPoint parity (network.ts vs injected-get-page-text.ts)', () => {
-    for(const fixture of FIXTURES) {
-        it(`agrees on: ${fixture.name}`, () => {
-            const cutNet = findCleanCutPointNet(fixture.buf, fixture.cut);
-            const cutDom = findCleanCutPointDom(fixture.buf, fixture.cut);
-            expect(cutDom).toBe(cutNet);
+/** `text`, if `buf` is valid UTF-8 (so a page's `innerText` could carry it). */
+function validText(buf: Uint8Array): string | undefined {
+    try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch{
+        return undefined;
+    }
+}
 
-            // Decoded strings after slicing must match too — the cut value
-            // is necessary but not sufficient. If the algorithms ever
-            // disagree on byte semantics in a way that yields the same
-            // cut but different decode results (impossible today, but a
-            // useful belt-and-braces check), this catches it.
-            const decoder = new TextDecoder('utf-8', { fatal: false });
-            const decodedNet = decoder.decode(fixture.buf.subarray(0, cutNet));
-            const decodedDom = decoder.decode(fixture.buf.subarray(0, cutDom));
-            expect(decodedDom).toBe(decodedNet);
+/** `getPageTextInjected` evaluated from its serialized source, without its module. */
+function detachedGetPageText(): typeof getPageTextInjected {
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates executeScript's page-world evaluation of the serialized function; the source is our own module's
+    return new Function(`return (${getPageTextInjected.toString()})`)() as typeof getPageTextInjected;
+}
+
+describe('findCleanCutPoint fixtures (shared helper and get_page_text\'s inlined copy)', () => {
+    const root = globalThis as Record<string, unknown>;
+    const hadDoc = Object.hasOwn(root, 'document');
+    const prevDoc = root.document;
+    afterEach(() => {
+        if(hadDoc) {
+            root.document = prevDoc;
+        } else {
+            delete root.document;
+        }
+    });
+
+    for(const fixture of FIXTURES) {
+        it(`cuts cleanly: ${fixture.name}`, () => {
+            const cut = findCleanCutPoint(fixture.buf, fixture.cut);
+            expect(cut).toBeGreaterThanOrEqual(0);
+            expect(cut).toBeLessThanOrEqual(Math.max(0, Math.min(fixture.cut, fixture.buf.length)));
 
             // No U+FFFD replacement char should appear in the decoded
             // output — that would indicate a half-decoded codepoint
-            // survived the trim. Both implementations promise to never
-            // produce that.
-            expect(decodedNet.includes('\u{FFFD}')).toBe(false);
-            expect(decodedDom.includes('\u{FFFD}')).toBe(false);
+            // survived the trim.
+            const decoded = new TextDecoder('utf-8', { fatal: false }).decode(fixture.buf.subarray(0, cut));
+            expect(decoded.includes('\u{FFFD}')).toBe(false);
+
+            const text = validText(fixture.buf);
+            if(text === undefined) {
+                return;
+            }
+            root.document = { body: { innerText: text }, URL: 'https://example.test/', title: 'T' };
+            const result = detachedGetPageText()({ maxChars: fixture.cut });
+            const fits = fixture.buf.length <= Math.max(0, fixture.cut);
+            expect(result.text).toBe(fits ? text : decoded);
+            expect(result.truncated).toBe(!fits);
         });
     }
 

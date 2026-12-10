@@ -4,7 +4,7 @@
  * For every tool registered in `dispatch.ts`, exercise:
  *   1. A valid `ToolRequest` envelope (parsed via `parseEnvelope`)
  *   2. dispatched via `dispatch(env, send)` against a real production-shaped
- *      registry (using the mock browser/refMap/drainSource).
+ *      registry (using the mock browser/refHwm/drainSource).
  *   3. The captured response envelope is then re-validated via `parseEnvelope`.
  *   4. We assert `kind`, `id`, and `ok` match the expected outcome and that
  *      the result/error shape is JSON-serializable.
@@ -19,7 +19,7 @@
  */
 
 import { beforeEach, describe, expect, it } from 'bun:test';
-import { isolateRefMap } from '../helpers/ref-map';
+import { isolateRefState } from '../helpers/ref-hwm';
 import { ErrorCode, InvalidStateError } from '@/errors';
 import {
     dispatch,
@@ -40,8 +40,8 @@ import {
     buildFindHandler,
     buildGetPageTextHandler,
     buildReadPageHandler,
-    refMap,
-    resetRefMapForTesting
+    refHwm,
+    resetRefHwmForTesting
 } from '@/extension/dom';
 import {
     buildReadConsoleMessagesHandler,
@@ -241,7 +241,9 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
                     return Promise.reject(new Error(`No tab with id: ${details.target.tabId.toString()}`));
                 }
                 const fnName = details.func.name;
-                const stubResult = opts.executeScriptByFnName?.[fnName];
+                const stub = opts.executeScriptByFnName?.[fnName];
+                // A function stub computes the page result from the injected args.
+                const stubResult: unknown = typeof stub === 'function' ? (stub as (...args: unknown[]) => unknown)(...details.args) : stub;
                 // boundary cast: stubbed result is shaped to match the per-injected-function output type by the test author
                 return Promise.resolve([{ result: stubResult as T }]);
             },
@@ -286,13 +288,36 @@ const SEED_TIMESTAMP = 1_700_000_000_000;
 /** MCP UUID used for all contract test requests. */
 const CONTRACT_MCP_UUID = 'A1B2C3D4E5F6';
 
-function buildContractRegistry(): { registry: ToolRegistry } {
-    resetRefMapForTesting();
+/** Highest ref number the stubbed page registry of tab 1 has issued. */
+const PAGE_COUNTER = 5;
 
-    // Seed the ref-map for handlers that use it (form_input, computer.scroll_to).
-    // Contract tests always send CONTRACT_MCP_UUID in the request, so the
-    // ref-map bucket must match.
-    refMap.allocate(1, CONTRACT_MCP_UUID, 'inj_0');
+/** The stubbed page holds only element number 1. */
+function refMiss(args: { ref: number }): { reason: 'element-not-found', counter: number } | undefined {
+    return args.ref === 1 ? undefined : { reason: 'element-not-found', counter: PAGE_COUNTER };
+}
+
+function formInputStub(args: { ref: number }): Record<string, unknown> {
+    const miss = refMiss(args);
+    return miss === undefined ? { value: 'hello', applied: true, counter: PAGE_COUNTER } : { value: 'x', applied: false, ...miss };
+}
+
+function scrollToStub(args: { ref: number }): Record<string, unknown> {
+    const miss = refMiss(args);
+    return miss === undefined ? { scrolled: true, counter: PAGE_COUNTER } : { scrolled: false, ...miss };
+}
+
+function clickStub(args: { ref: number }): Record<string, unknown> {
+    const miss = refMiss(args);
+    return miss === undefined ? { clicked: true, coordinate: [100, 200], counter: PAGE_COUNTER } : { clicked: false, ...miss };
+}
+
+function buildContractRegistry(): { registry: ToolRegistry } {
+    resetRefHwmForTesting();
+
+    // Ref numbers up to 5 have been issued (the stubbed page registry below
+    // reports counter 5). Only `ref_1` is still on the page: `ref_2`..`ref_5`
+    // are stale, anything above 5 was never issued.
+    refHwm.observe(PAGE_COUNTER);
 
     const consoleByTab = new Map<number, DrainConsoleEntry[]>([
         [1, [
@@ -311,18 +336,17 @@ function buildContractRegistry(): { registry: ToolRegistry } {
     const executeScriptByFnName: Record<string, unknown> = {
         readPageInjected: {
             root: {
-                refId:      'inj_0',
+                refId:      'ref_1',
                 tagName:    'BODY',
                 role:       '',
                 name:       '',
-                selector:   'inj_0',
                 attributes: {},
                 children:   [],
             },
             truncated: false,
-            chars:     100,
             url:       'https://example.com',
             title:     'Example',
+            counter:   PAGE_COUNTER,
         },
         getPageTextInjected: {
             text:      'Example body text',
@@ -333,8 +357,7 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         findInjected: {
             matches: [
                 {
-                    refId:      'inj_0',
-                    selector:   'inj_0',
+                    refId:      'ref_1',
                     tagName:    'BUTTON',
                     text:       'Sign in',
                     role:       'button',
@@ -342,15 +365,16 @@ function buildContractRegistry(): { registry: ToolRegistry } {
                     score:      100,
                 },
             ],
-            total: 1,
+            total:   1,
+            counter: PAGE_COUNTER,
         },
         javascriptInjected: { ok: true, result: 2 },
-        formInputInjected:  { value: 'hello', applied: true },
+        formInputInjected:  formInputStub,
         scrollInjected:     { scrolledX: 0, scrolledY: 300 },
-        scrollToInjected:   { scrolled: true },
+        scrollToInjected:   scrollToStub,
         hoverInjected:      { hovered: true },
         typeInjected:       { typed: true, method: 'execCommand' },
-        clickInjected:      { clicked: true, coordinate: [100, 200] },
+        clickInjected:      clickStub,
     };
 
     const browser = makeContractBrowser({ executeScriptByFnName });
@@ -379,11 +403,11 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         tabs_create:           buildTabsCreateHandler(browser),
         tabs_close:            buildTabsCloseHandler(browser),
         tabs_context:          buildTabsContextHandler(browser),
-        read_page:             buildReadPageHandler({ browser, refMap }),
-        get_page_text:         buildGetPageTextHandler({ browser, refMap }),
-        find:                  buildFindHandler({ browser, refMap }),
-        javascript_tool:       buildJavascriptHandler({ browser, refMap }),
-        form_input:            buildFormInputHandler({ browser, refMap }),
+        read_page:             buildReadPageHandler({ browser, refHwm }),
+        get_page_text:         buildGetPageTextHandler({ browser }),
+        find:                  buildFindHandler({ browser, refHwm }),
+        javascript_tool:       buildJavascriptHandler({ browser }),
+        form_input:            buildFormInputHandler({ browser, refHwm }),
         resize_window:         buildResizeWindowHandler(browser),
         read_console_messages: buildReadConsoleMessagesHandler(drainSource),
         read_network_requests: buildReadNetworkRequestsHandler(drainSource),
@@ -391,12 +415,12 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         // cropImage seam stubbed for the contract path — OffscreenCanvas isn't
         // available in the test runtime; the wire contract only checks the
         // envelope shape, not pixels.
-        computer:              buildComputerHandler({ browser, refMap, setTimeout: syncSetTimeout, cropImage: dataUrl => Promise.resolve({ dataUrl }) }),
+        computer:              buildComputerHandler({ browser, refHwm, setTimeout: syncSetTimeout, cropImage: dataUrl => Promise.resolve({ dataUrl }) }),
         file_upload:           buildFileUploadHandler(),
         // upload_image is now a real ref-only handler. The contract case below
         // exercises the coordinate arm (still not_supported), so resolveImageBytes
         // is never consulted — stub it to undefined.
-        upload_image:          buildUploadImageHandler({ browser, refMap, resolveImageBytes: () => undefined }),
+        upload_image:          buildUploadImageHandler({ browser, refHwm, resolveImageBytes: () => undefined }),
         switch_browser:        buildSwitchBrowserHandler(),
         shortcuts_execute:     buildShortcutsExecuteHandler(),
         shortcuts_list:        buildShortcutsListHandler(),
@@ -522,6 +546,18 @@ const CONTRACTS: ToolContract[] = [
                 expect:  { ok: false, errorCode: ErrorCode.InvalidRef },
             },
             {
+                // Issued (3 <= the global high-water mark 5) but not on this tab's page.
+                name:    'stale-ref',
+                request: { tool: 'form_input', params: { ref: 'ref_3', value: 'x', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.RefStale },
+            },
+            {
+                // Above the global high-water mark: never issued.
+                name:    'unknown-ref',
+                request: { tool: 'form_input', params: { ref: 'ref_999', value: 'x', tabId: 1 } },
+                expect:  { ok: false, errorCode: ErrorCode.RefUnknown },
+            },
+            {
                 // Safari-specific schema overlay (review pass #14 fix #3):
                 // the `string[]` form is required for `<select multiple>`
                 // REPLACE semantics with multiple selected options. The
@@ -621,12 +657,22 @@ const CONTRACTS: ToolContract[] = [
             {
                 // Most-common pattern: model called read_page, got ref_1
                 // back, now clicks it. The Swift dispatcher routes
-                // ref-only clicks to this JS handler, which resolves the
-                // ref via the per-tab ref-map and dispatches a synthetic
+                // ref-only clicks to this JS handler, which looks the ref
+                // up in the page's ref registry and dispatches a synthetic
                 // click in the page world.
                 name:    'left-click-by-ref',
                 request: { tool: 'computer', params: { action: 'left_click', tabId: 1, ref: 'ref_1' } },
                 expect:  { ok: true },
+            },
+            {
+                name:    'left-click-stale-ref',
+                request: { tool: 'computer', params: { action: 'left_click', tabId: 1, ref: 'ref_2' } },
+                expect:  { ok: false, errorCode: ErrorCode.RefStale },
+            },
+            {
+                name:    'scroll-to-unknown-ref',
+                request: { tool: 'computer', params: { action: 'scroll_to', tabId: 1, ref: 'ref_6' } },
+                expect:  { ok: false, errorCode: ErrorCode.RefUnknown },
             },
             {
                 // Click without ref or coordinate is rejected by the JS
@@ -652,9 +698,8 @@ const CONTRACTS: ToolContract[] = [
                 // level (`tests/unit/handlers/computer.test.ts:128-159`);
                 // this case proves the wire envelope carries the unified
                 // code through `dispatch()` and `parseEnvelope()` without
-                // drift. The seeded ref-map only contains `ref_1`, so
-                // `ref_missing` resolves to undefined and the handler
-                // rejects before any injection.
+                // drift. `ref_missing` is not `ref_<digits>`, so the handler
+                // rejects it before any injection.
                 name:    'scroll-to-with-missing-ref',
                 request: { tool: 'computer', params: { action: 'scroll_to', tabId: 1, ref: 'ref_missing' } },
                 expect:  { ok: false, errorCode: ErrorCode.InvalidRef },
@@ -721,7 +766,7 @@ const CONTRACTS: ToolContract[] = [
             // The coordinate (drag-and-drop) arm stays not_supported on Safari;
             // the ref arm is the real path (covered by the upload-image unit
             // suite and e2e). Using the coordinate arm here keeps the contract
-            // case dependency-free (no imageId byte store / ref-map setup).
+            // case dependency-free (no imageId byte store / ref setup).
             name:    'coordinate-not-supported',
             request: { tool: 'upload_image', params: { imageId: 'img_x', coordinate: [10, 20], tabId: 1 } },
             expect:  { ok: false, errorCode: ErrorCode.NotSupported },
@@ -740,7 +785,7 @@ const CONTRACTS: ToolContract[] = [
 // Sanity: every TOOL_NAME has at least one contract case.
 const COVERED_TOOLS = new Set(CONTRACTS.map(c => c.tool));
 
-isolateRefMap();
+isolateRefState();
 
 describe('wire-protocol contract', () => {
     beforeEach(() => {
@@ -1040,7 +1085,7 @@ describe('wire-protocol contract', () => {
         const { registry: baseRegistry } = buildContractRegistry();
         const registry: ToolRegistry = {
             ...baseRegistry,
-            javascript_tool: buildJavascriptHandler({ browser: overCapBrowser, refMap }),
+            javascript_tool: buildJavascriptHandler({ browser: overCapBrowser }),
         };
         const id = 'req-javascript_tool-over-cap';
         const rawRequest: ToolRequest = {
@@ -1084,7 +1129,7 @@ describe('wire-protocol contract', () => {
         const { registry: baseRegistry } = buildContractRegistry();
         const registry: ToolRegistry = {
             ...baseRegistry,
-            get_page_text: buildGetPageTextHandler({ browser: pageBrowser, refMap }),
+            get_page_text: buildGetPageTextHandler({ browser: pageBrowser }),
         };
         const rawRequest: ToolRequest = {
             v:       PROTOCOL_VERSION,

@@ -31,9 +31,71 @@
             "children": []
           },
           "truncated": false,
-          "chars": 100,
+          "chars": 84,
           "url": "https://example.com",
           "title": "Example"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "over-max-chars-goes-to-full-output",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000043",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 1,
+          "max_chars": 50
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000043",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "truncated": true,
+          "chars": 84,
+          "url": "https://example.com",
+          "title": "Example",
+          "_fullOutput": {
+            "content": "{\"refId\":\"ref_1\",\"tagName\":\"BODY\",\"role\":\"\",\"name\":\"\",\"attributes\":{},\"children\":[]}",
+            "ext": "json",
+            "truncated": false
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "stale-ref-id",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000044",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 1,
+          "ref_id": "ref_3"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000044",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "ref_stale",
+          "message": "read_page: ref \"ref_3\" is stale — it does not name an element on this tab's current page (removed, navigated away, or issued in another tab); use read_page or find to get a current ref",
+          "data": {
+            "ref": "ref_3",
+            "tabId": 1,
+            "reason": "disconnected"
+          }
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }

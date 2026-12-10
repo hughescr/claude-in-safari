@@ -1,22 +1,14 @@
 /**
- * `read_page`'s part of the full-output side channel: the plain (ref-less)
- * tree and its size-bounded JSON serialisation. The side channel itself
- * (`FULL_OUTPUT_MAX`, `FullOutput`) lives in `src/shared/full-output.ts`.
+ * Size-bounded JSON serialisation of a `read_page` tree. The full-output side
+ * channel itself (`FULL_OUTPUT_MAX`, `FullOutput`) lives in
+ * `src/shared/full-output.ts`.
  */
 
-/** Node shape of the plain (ref-less) `read_page` full-output tree. */
-export interface PlainReadPageNode {
-    tagName:    string
-    role:       string
-    name:       string
-    value?:     string
-    attributes: Record<string, string>
-    children:   PlainReadPageNode[]
-}
+import type { InjectedReadPageNode } from './injected-read-page';
 
-/** `{"tagName":…,"children":[` — the node's JSON up to its first child. */
-function nodeHead(node: PlainReadPageNode): string {
-    const own: Record<string, unknown> = { tagName: node.tagName, role: node.role, name: node.name };
+/** `{"refId":…,"children":[` — the node's JSON up to its first child. */
+function nodeHead(node: InjectedReadPageNode): string {
+    const own: Record<string, unknown> = { refId: node.refId, tagName: node.tagName, role: node.role, name: node.name };
     if(node.value !== undefined) {
         own.value = node.value;
     }
@@ -27,15 +19,17 @@ function nodeHead(node: PlainReadPageNode): string {
 }
 
 /**
- * Serialise a plain tree as JSON of at most `budget` characters (JS string
- * length).
+ * Serialise a `read_page` tree as JSON of at most `budget` characters (JS
+ * string length).
  *
  * Emits nodes in document (pre-)order and stops at the first node that does
  * not fit, keeping every node emitted so far and closing all open brackets,
  * so the output is always valid JSON. Linear in the tree size: each node is
- * stringified once (without its children).
+ * stringified once (without its children). `truncated` is true when a node was
+ * left out; `json` is `'null'` for no tree, or when not even the root fits
+ * (then `truncated` is true).
  */
-export function serializeTreeWithinBudget(root: PlainReadPageNode | null, budget: number): { json: string, truncated: boolean } {
+export function serializeTreeWithinBudget(root: InjectedReadPageNode | null, budget: number): { json: string, truncated: boolean } {
     if(root === null) {
         return { json: 'null', truncated: false };
     }
@@ -43,7 +37,7 @@ export function serializeTreeWithinBudget(root: PlainReadPageNode | null, budget
     let used = 0;
     let truncated = false;
     // `reserve` is the length of the closing `]}` of every open ancestor.
-    function emit(node: PlainReadPageNode, separator: string, reserve: number): boolean {
+    function emit(node: InjectedReadPageNode, separator: string, reserve: number): boolean {
         const head = separator + nodeHead(node);
         if(used + head.length + 2 + reserve > budget) {
             truncated = true;

@@ -1,5 +1,5 @@
 {
-  "threshold": 5,
+  "threshold": 0,
   "reporters": ["console", "json"],
   "ignore": ["**/*.test.ts","node_modules/**", ".stryker-tmp/**", "dist/**"],
   "format": ["typescript"],

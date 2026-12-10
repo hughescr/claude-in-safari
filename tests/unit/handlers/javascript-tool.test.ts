@@ -1,23 +1,27 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
-import { refMap } from '@/extension/dom';
 import { buildJavascriptHandler } from '@/extension/input';
 import type { InjectedJavascriptArgs, javascriptInjected } from '@/extension/input/injected-javascript';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
-isolateRefMap();
-
-const TEST_CTX = { mcpUuid: 'A1B2C3D4E5F6' };
-
 describe('javascript_tool', () => {
+    it('takes only the params (no ctx, no ref state) and injects into the MAIN world', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { ok: true, result: 1, via: 'eval' } }],
+        });
+        const handler = buildJavascriptHandler({ browser });
+        expect(handler.length).toBe(1);
+        await handler({ action: 'javascript_exec', text: '1', tabId: 1 });
+        expect(browser.calls.executeScript[0]?.world).toBe('MAIN');
+    });
+
     it('returns the result on success', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: 42, via: 'eval' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '1 + 41', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: '1 + 41', tabId: 1 });
         // The Safari overlay description promises a `method` discriminator
         // ("eval" / "csp_fallback"); the handler MUST forward the injected
         // function's `via` mapped onto that wire value. The primary eval path
@@ -29,8 +33,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: 'ok', via: 'eval' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '"ok"', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: '"ok"', tabId: 1 });
         // The Safari-effective description (safariSchemaOverlays in
         // ToolRegistry.swift) advertises `method: "eval"` for the default
         // `(0, eval)(text)` path. Assert the exact wire value, not just shape.
@@ -42,8 +46,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: false, error: { name: 'ReferenceError', message: 'x is not defined' }, via: 'eval' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 });
         // Page-threw errors are still `isError: false` wire successes, so the
         // published `method` discriminator rides along on the error branch too.
         expect(result).toEqual({ error: { name: 'ReferenceError', message: 'x is not defined' }, method: 'eval' });
@@ -53,35 +57,35 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: undefined } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        await handler({ action: 'javascript_exec', text: 'true', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        await handler({ action: 'javascript_exec', text: 'true', tabId: 1 });
         expect(browser.calls.executeScript[0]?.world).toBe('MAIN');
     });
 
     it('throws InvalidParamsError for unsupported action', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'eval', text: '1', tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        const handler = buildJavascriptHandler({ browser });
+        await expect(handler({ action: 'eval', text: '1', tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for missing text', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'javascript_exec', tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        const handler = buildJavascriptHandler({ browser });
+        await expect(handler({ action: 'javascript_exec', tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'javascript_exec', text: '1' }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        const handler = buildJavascriptHandler({ browser });
+        await expect(handler({ action: 'javascript_exec', text: '1' })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        await expect(handler({ action: 'javascript_exec', text: '1', tabId: 99 }, TEST_CTX))
+        const handler = buildJavascriptHandler({ browser });
+        await expect(handler({ action: 'javascript_exec', text: '1', tabId: 99 }))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
@@ -94,9 +98,9 @@ describe('javascript_tool', () => {
 
     it('rejects text exceeding 1 MB with InvalidParamsError (fix #4)', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildJavascriptHandler({ browser, refMap });
+        const handler = buildJavascriptHandler({ browser });
         const huge = 'x'.repeat(1_000_001); // one byte over the cap
-        await expect(handler({ action: 'javascript_exec', text: huge, tabId: 1 }, TEST_CTX))
+        await expect(handler({ action: 'javascript_exec', text: huge, tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -104,9 +108,9 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: 1 } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
+        const handler = buildJavascriptHandler({ browser });
         const exact = 'x'.repeat(1_000_000); // exactly the cap
-        const result = await handler({ action: 'javascript_exec', text: exact, tabId: 1 }, TEST_CTX);
+        const result = await handler({ action: 'javascript_exec', text: exact, tabId: 1 });
         expect(result).toEqual({ result: 1, method: 'eval' });
     });
 
@@ -123,8 +127,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: 'csp-bypassed', via: 'script-tag' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '"csp-bypassed"', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: '"csp-bypassed"', tabId: 1 });
         // `via: 'script-tag'` → wire `method: 'csp_fallback'`, exactly as the
         // Safari-effective `javascript_tool` description promises.
         expect(result).toEqual({ result: 'csp-bypassed', method: 'csp_fallback' });
@@ -134,8 +138,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: false, error: { name: 'EvalError', message: 'script-tag fallback: CSP blocked the inline script' }, via: 'script-tag' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '1', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: '1', tabId: 1 });
         expect(result.error?.name).toBe('EvalError');
         expect(result.error?.message).toContain('CSP');
         expect(result.method).toBe('csp_fallback');
@@ -145,8 +149,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: 7 } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '7', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: '7', tabId: 1 });
         // A frame result with no `via` could only have come from the primary
         // eval path (the script-tag fallback always stamps `via`), so the
         // wire value defaults to "eval" rather than dropping the field.
@@ -159,8 +163,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: 1, via: 'eval' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        await handler({ action: 'javascript_exec', text: '1', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        await handler({ action: 'javascript_exec', text: '1', tabId: 1 });
         expect(INLINE_RESULT_MAX_BYTES).toBe(50_000);
         expect(browser.calls.executeScript[0]?.args).toEqual([
             { text: '1', maxInlineBytes: INLINE_RESULT_MAX_BYTES, fullMaxBytes: FULL_OUTPUT_MAX }
@@ -173,8 +177,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: sentinel, full, via: 'script-tag' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 });
         expect(result).toEqual({ result: sentinel, method: 'csp_fallback', _fullOutput: full });
     });
 
@@ -185,8 +189,8 @@ describe('javascript_tool', () => {
             executeScriptStub: details => [{ result: (details.func as typeof javascriptInjected)(details.args[0] as InjectedJavascriptArgs) }],
         });
         try {
-            const handler = buildJavascriptHandler({ browser, refMap });
-            const result = await handler({ action: 'javascript_exec', text: 'globalThis.__test_jt_big', tabId: 1 }, TEST_CTX);
+            const handler = buildJavascriptHandler({ browser });
+            const result = await handler({ action: 'javascript_exec', text: 'globalThis.__test_jt_big', tabId: 1 });
             expect(result.method).toBe('eval');
             expect(result.result).toEqual({ _truncated: true, originalSize: 400_002 });
             expect(result._fullOutput).toEqual({ content: 'y'.repeat(400_000), ext: 'txt', truncated: false });
@@ -200,8 +204,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { ok: true, result: { a: 1 }, full: forged, via: 'eval' } }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 });
         expect(result).toEqual({ result: { a: 1 }, method: 'eval' });
         expect('_fullOutput' in result).toBe(false);
     });
@@ -215,7 +219,7 @@ describe('javascript_tool', () => {
             const browser = createMockBrowserApi({
                 executeScriptStub: details => [{ result: (details.func as typeof javascriptInjected)(details.args[0] as InjectedJavascriptArgs) }],
             });
-            return buildJavascriptHandler({ browser, refMap })({ action: 'javascript_exec', text, tabId: 1 }, TEST_CTX);
+            return buildJavascriptHandler({ browser })({ action: 'javascript_exec', text, tabId: 1 });
         }
         const wrapper = JSON.stringify({ result: '', method: 'eval' }).length;  // 29: 27 + the string's quotes
 
@@ -260,8 +264,8 @@ describe('javascript_tool', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: details => [{ result: (details.func as typeof javascriptInjected)(details.args[0] as InjectedJavascriptArgs) }],
         });
-        const handler = buildJavascriptHandler({ browser, refMap });
-        const result = await handler({ action: 'javascript_exec', text: '({ a: 1 })', tabId: 1 }, TEST_CTX);
+        const handler = buildJavascriptHandler({ browser });
+        const result = await handler({ action: 'javascript_exec', text: '({ a: 1 })', tabId: 1 });
         expect(result).toEqual({ result: { a: 1 }, method: 'eval' });
         expect('_fullOutput' in result).toBe(false);
     });

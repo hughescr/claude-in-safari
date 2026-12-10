@@ -120,9 +120,8 @@ async function waitForTitle(tabId: number, expected: string): Promise<void> {
  * Resolve a fresh `ref_<N>` for the element with the given DOM `id` by walking
  * a fresh `read_page` tree (filter `'all'` so non-interactive nodes like the
  * scroll markers are included). Re-run this immediately before consuming a ref
- * and NEVER cache the result across a navigation — the per-tab ref counter
- * resets after navigation and an old `ref_N` can silently match a different
- * element (fact 8).
+ * and NEVER cache the result across a navigation: the old element's ref is
+ * `ref_stale` once the page has changed, and the new page is numbered afresh.
  */
 async function refByElementId(tabId: number, id: string): Promise<string> {
     const data = expectOk(
@@ -137,6 +136,36 @@ async function refByElementId(tabId: number, id: string): Promise<string> {
         throw new Error(`no read_page node with id="${id}" in tab ${tabId}`);
     }
     return found.refId;
+}
+
+/** The numeric part of a `ref_<N>` wire ref. */
+function refNumber(refId: string): number {
+    return Number(refId.slice('ref_'.length));
+}
+
+/**
+ * A well-formed `ref_<N>` that was never issued in ANY tab, so it is
+ * `ref_unknown` rather than `ref_stale`. Refs use one global high-water mark
+ * (the highest number ever issued across all tabs), so a fixed literal can fall
+ * at or below it as the session grows. Instead, take the
+ * highest number in a fresh `read_page` of this tab: that walk has just issued
+ * the newest numbers, so the mark is at that value, and scaling it well past
+ * the mark is above anything issued.
+ */
+async function neverIssuedRef(tabId: number): Promise<string> {
+    const data = expectOk(
+        await getClient().callTool('read_page', { tabId, filter: 'all' })
+    ) as { root: PageNode | null };
+    if(data.root === null) {
+        throw new Error(`read_page returned a null root for tab ${tabId}`);
+    }
+    const highest = Math.max(...flattenRefs(data.root).map(refId => refNumber(refId)));
+    return `ref_${(highest * 1000).toString()}`;
+}
+
+/** Depth-first list of every `refId` in a `read_page` tree. */
+function flattenRefs(node: PageNode): string[] {
+    return [node.refId, ...node.children.flatMap(child => flattenRefs(child))];
 }
 
 /** Depth-first search for the node whose `attributes.id` matches `id`. */
@@ -291,20 +320,18 @@ function formInputSelectMultipleTest(): void {
 }
 
 /**
- * A well-formed but unknown ref. `validateRefId` passes (`ref_<digits>`), then
- * the background `RefMap` has no entry → `RefUnknownError` (`ref_unknown`). The
- * contract fixture predates the L-02 ref-unknown/ref-stale split and still
- * labels it `invalid_ref`, so we accept EITHER code (per the brief).
+ * A well-formed ref that was never issued in any tab. `validateRefId` passes
+ * (`ref_<digits>`); the number is above the global high-water mark →
+ * `ref_unknown`.
  */
 function formInputInvalidRefTest(): void {
-    gatedIt('rejects an unknown ref (ref_unknown or invalid_ref)', async () => {
+    gatedIt('rejects a never-issued ref with ref_unknown', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Form');
             const res = await getClient().callTool('form_input', {
-                ref: 'ref_999999', value: 'x', tabId,
+                ref: await neverIssuedRef(tabId), value: 'x', tabId,
             });
-            expect(res.isError).toBe(true);
-            expect(['ref_unknown', 'invalid_ref']).toContain(String(res.errorCode));
+            expectToolError(res, 'ref_unknown');
         }, `${getBaseUrl()}/form`);
     });
 }
@@ -798,19 +825,16 @@ function computerMissingPositionalTest(): void {
 }
 
 /**
- * scroll_to with a well-formed but unknown ref → `ref_unknown` (the L-02 code;
- * the legacy umbrella `invalid_ref` is accepted too, mirroring the form_input
- * case above).
+ * scroll_to with a well-formed ref never issued in any tab → `ref_unknown`.
  */
 function computerBadRefTest(): void {
-    gatedIt('scroll_to with an unknown ref is ref_unknown/invalid_ref', async () => {
+    gatedIt('scroll_to with a never-issued ref is ref_unknown', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Scroll');
             const res = await getClient().callTool('computer', {
-                action: 'scroll_to', ref: 'ref_999999', tabId,
+                action: 'scroll_to', ref: await neverIssuedRef(tabId), tabId,
             });
-            expect(res.isError).toBe(true);
-            expect(['ref_unknown', 'invalid_ref']).toContain(String(res.errorCode));
+            expectToolError(res, 'ref_unknown');
         }, `${getBaseUrl()}/scroll`);
     });
 }

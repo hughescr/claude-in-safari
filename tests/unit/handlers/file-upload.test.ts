@@ -5,10 +5,10 @@ import { buildFileUploadHandler } from '@/extension/stubs';
 describe('file_upload', () => {
     it('rejects with NotSupportedError citing the native bridge requirement', async () => {
         const handler = buildFileUploadHandler();
-        const promise = handler({ paths: ['/tmp/x'], ref: 'ref_1', tabId: 1 }, {});
+        const promise = handler({ paths: ['/tmp/x'], ref: 'ref_1', tabId: 1 });
         await expect(promise).rejects.toBeInstanceOf(NotSupportedError);
         try {
-            await handler({ paths: ['/tmp/x'], ref: 'ref_1', tabId: 1 }, {});
+            await handler({ paths: ['/tmp/x'], ref: 'ref_1', tabId: 1 });
         } catch (err) {
             expect(err).toBeInstanceOf(NotSupportedError);
             const e = err as NotSupportedError;
@@ -25,14 +25,14 @@ describe('file_upload', () => {
         // CSS-selector-injection payload below would close out
         // `[data-claude-ref="..."]` and re-root the lookup at any element.
         const handler = buildFileUploadHandler();
-        await expect(handler({ paths: ['/tmp/x'], ref: 'x"],*[id="', tabId: 1 }, {}))
+        await expect(handler({ paths: ['/tmp/x'], ref: 'x"],*[id="', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ paths: ['/tmp/x'], ref: 'ref_abc', tabId: 1 }, {}))
+        await expect(handler({ paths: ['/tmp/x'], ref: 'ref_abc', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ paths: ['/tmp/x'], ref: '', tabId: 1 }, {}))
+        await expect(handler({ paths: ['/tmp/x'], ref: '', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidRefError);
         // Schema marks ref as required; absent ref is also rejected.
-        await expect(handler({ paths: ['/tmp/x'], tabId: 1 }, {}))
+        await expect(handler({ paths: ['/tmp/x'], tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidRefError);
     });
 });

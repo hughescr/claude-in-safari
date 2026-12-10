@@ -1,25 +1,19 @@
 import { describe, expect, it } from 'bun:test';
-import { isolateRefMap } from '../../helpers/ref-map';
-import { InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { isolateRefState } from '../../helpers/ref-hwm';
+import { ErrorCode, InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from '@/extension/capture';
-import { refMap, resetRefMapForTesting } from '@/extension/dom';
+import { refHwm } from '@/extension/dom';
 
-isolateRefMap();
-
-// MCP UUID used by the test handler context — must match the scope used when
-// pre-allocating refs in the ref-map so that resolve() finds them.
-const MCP_A   = 'test-mcp-a';
-const TEST_CTX = { mcpUuid: MCP_A };
+isolateRefState();
 
 interface ExecuteScriptCall {
     tabId:  number
     args:   unknown[]
     fnName: string
     /**
-     * Cluster-1: ref-bearing handlers must request the ISOLATED world so
-     * the page-world helper can look up `inj_<N>` keys in
-     * `__csc_ref_registry__v1`. Captured here so tests can assert the
-     * routing decision.
+     * Ref-bearing handlers must request the ISOLATED world so the page-world
+     * helper can look the ref number up in `__csc_ref_registry__v3`.
+     * Captured here so tests can assert the routing decision.
      */
     world?: 'MAIN' | 'ISOLATED'
 }
@@ -90,8 +84,8 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
 describe('computer', () => {
     it('screenshot returns an imageId + dataUrl', async () => {
         const browser = makeBrowser({ capturedDataUrl: 'data:image/png;base64,AAA' });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'screenshot', tabId: 1 }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'screenshot', tabId: 1 });
         expect(result.action).toBe('screenshot');
         expect(result.format).toBe('png');
         expect(result.dataUrl).toBe('data:image/png;base64,AAA');
@@ -106,11 +100,11 @@ describe('computer', () => {
             cb();
             return 0;
         };
-        const handler = buildComputerHandler({ browser, refMap, setTimeout: setTimeoutStub });
-        const result = await handler({ action: 'wait', tabId: 1, duration: 0.5 }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm, setTimeout: setTimeoutStub });
+        const result = await handler({ action: 'wait', tabId: 1, duration: 0.5 });
         expect(scheduledMs).toBe(500);
         expect(result.waitedMs).toBe(500);
-        const capped = await handler({ action: 'wait', tabId: 1, duration: 30 }, TEST_CTX);
+        const capped = await handler({ action: 'wait', tabId: 1, duration: 30 });
         expect(scheduledMs).toBe(10_000);
         expect(capped.waitedMs).toBe(10_000);
     });
@@ -119,122 +113,57 @@ describe('computer', () => {
         const browser = makeBrowser({
             executeScriptStub: () => ({ scrolledX: 0, scrolledY: 300 }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
+        const handler = buildComputerHandler({ browser, refHwm });
         const result = await handler({
             action:           'scroll',
             tabId:            1,
             scroll_direction: 'down',
             scroll_amount:    3,
-        }, TEST_CTX);
+        });
         expect(result.scrolledY).toBe(300);
         expect(browser.executeCalls).toHaveLength(1);
     });
 
-    it('scroll_to resolves the ref via the ref-map and runs in ISOLATED (cluster 1)', async () => {
-        resetRefMapForTesting();
-        // RefMap.selector stores the ISOLATED registry key (`inj_<N>`) —
-        // field name predates the b1929ec move into ISOLATED.
-        const entry = refMap.allocate(1, MCP_A, 'inj_0');
+    it('scroll_to sends the ref number to the page, in ISOLATED, and nothing else', async () => {
         const browser = makeBrowser({
-            executeScriptStub: () => ({ scrolled: true }),
+            executeScriptStub: () => ({ scrolled: true, counter: 12 }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'scroll_to', tabId: 1, ref: entry.refId }, TEST_CTX);
-        expect(result.scrolled).toBe(true);
-        // Cluster-1: ref-bearing path runs in ISOLATED so the registry
-        // lookup hits `__csc_ref_registry__v1`.
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'scroll_to', tabId: 1, ref: 'ref_12' });
+        expect(result).toEqual({ action: 'scroll_to', tabId: 1, scrolled: true });
+        expect(browser.executeCalls).toHaveLength(1);
+        expect(browser.executeCalls[0]?.fnName).toBe('scrollToInjected');
+        // ISOLATED: the registry lives on the extension world's globalThis.
         expect(browser.executeCalls[0]?.world).toBe('ISOLATED');
-        // Args[0] is the InjectedScrollToArgs payload; the registry
-        // key is forwarded as `refKey`, not the legacy `selector`.
-        const [injectedArgs] = browser.executeCalls[0]?.args as [{ refKey: string }];
-        expect(injectedArgs.refKey).toBe('inj_0');
+        expect(browser.executeCalls[0]?.args).toEqual([{ ref: 12 }]);
     });
 
-    it('scroll_to throws RefUnknownError when the ref is not in the ref-map (L-02)', async () => {
-        // L-02: split the old single `InvalidRefError` umbrella into
-        // `RefUnknownError` (well-formed id not in the RefMap) and
-        // `RefStaleError` (entry existed but DOM moved). This case is the
-        // former — well-formed (`ref_<digits>`), survives `validateRefId`,
-        // but the per-(tab, mcp) scope has no record of it.
-        resetRefMapForTesting();
-        const browser = makeBrowser();
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'scroll_to', tabId: 1, ref: 'ref_999' }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefUnknownError);
-        // Injection must NOT have fired when the ref didn't resolve.
-        expect(browser.executeCalls).toHaveLength(0);
-    });
-
-    it('scroll_to throws RefStaleError when the page reports the ref no longer resolves (L-02)', async () => {
-        // L-02: the RefMap had the entry but the ISOLATED registry
-        // lookup returned nothing — the page rerendered between
-        // `read_page`/`find` and this call.
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_5');
-        const browser = makeBrowser({
-            executeScriptStub: () => ({ scrolled: false, reason: 'ref-stale' }),
-        });
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'scroll_to', tabId: 1, ref: entry.refId }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefStaleError);
-    });
-
-    it('hover with coordinate dispatches synthetic events (MAIN world — no registry needed)', async () => {
-        // Coordinate-only path uses `elementFromPoint` in the page world;
-        // there's no `inj_<N>` to resolve, so the call stays in MAIN
-        // where pre-cluster-1 it always ran. The ISOLATED routing is
-        // reserved for the ref-bearing path.
+    it('hover with coordinate dispatches synthetic events (MAIN world, no registry, no counter)', async () => {
+        // Coordinate-only path uses `elementFromPoint` in the page world and
+        // never creates the registry. The ISOLATED routing is reserved for
+        // the ref-bearing path.
+        refHwm.observe(5);
         const browser = makeBrowser({
             executeScriptStub: () => ({ hovered: true }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'hover', tabId: 1, coordinate: [10, 20] }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'hover', tabId: 1, coordinate: [10, 20] });
         expect(result.hovered).toBe(true);
         expect(browser.executeCalls[0]?.world).toBe('MAIN');
+        expect(browser.executeCalls[0]?.args).toEqual([{ x: 10, y: 20 }]);
+        // No counter came back, so the mark is untouched.
+        expect(refHwm.get()).toBe(5);
     });
 
-    it('hover with ref runs in ISOLATED and forwards refKey (cluster 1)', async () => {
-        // Counterpart of the coordinate-path test above: ref-based hover
-        // MUST run in ISOLATED so `__csc_ref_registry__v1` is reachable.
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_hov');
+    it('hover with ref runs in ISOLATED and sends the ref number', async () => {
         const browser = makeBrowser({
-            executeScriptStub: () => ({ hovered: true }),
+            executeScriptStub: () => ({ hovered: true, counter: 3 }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'hover', tabId: 1, ref: entry.refId }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'hover', tabId: 1, ref: 'ref_3' });
         expect(result.hovered).toBe(true);
         expect(browser.executeCalls[0]?.world).toBe('ISOLATED');
-        const [injectedArgs] = browser.executeCalls[0]?.args as [{ refKey?: string }];
-        expect(injectedArgs.refKey).toBe('inj_hov');
-    });
-
-    it('hover throws RefUnknownError when the ref is not in the ref-map (L-02)', async () => {
-        // L-02: well-formed but no RefMap entry → `RefUnknownError`. `ref_999`
-        // matches the `/^ref_\d+$/` allowlist so validateRefId lets it
-        // through; the per-tab map then has no record of it.
-        resetRefMapForTesting();
-        const browser = makeBrowser();
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'hover', tabId: 1, ref: 'ref_999' }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefUnknownError);
-        expect(browser.executeCalls).toHaveLength(0);
-    });
-
-    it('hover throws RefStaleError when ref is in the map but the registry no longer has it (L-02)', async () => {
-        // L-02: RefMap entry existed but ISOLATED registry came back
-        // empty (page rerendered) → `RefStaleError`. Note the asymmetry
-        // — coordinate-based hover keeps the soft {hovered:false} path
-        // because hovering on whitespace is a legitimate query, but a
-        // ref earned via read_page should never silently no-op.
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_8');
-        const browser = makeBrowser({
-            executeScriptStub: () => ({ hovered: false, reason: 'ref-stale' }),
-        });
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'hover', tabId: 1, ref: entry.refId }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefStaleError);
+        expect(browser.executeCalls[0]?.args).toEqual([{ ref: 3 }]);
     });
 
     it('hover with coordinate keeps the soft {hovered:false} path on element-not-found', async () => {
@@ -244,18 +173,147 @@ describe('computer', () => {
         const browser = makeBrowser({
             executeScriptStub: () => ({ hovered: false, reason: 'element-not-found' }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'hover', tabId: 1, coordinate: [9999, 9999] }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'hover', tabId: 1, coordinate: [9999, 9999] });
         expect(result.hovered).toBe(false);
         expect(result.reason).toBe('element-not-found');
+    });
+
+    // ─── every ref consumer obeys the same contract ──────────────────────
+    //
+    // scroll_to, hover(ref), the four ref clicks and `_resolveOnly` with a
+    // ref each: send `ref: <number>` to the page in ISOLATED, fold the
+    // returned counter into the tab's high-water mark (max wins), and turn a
+    // miss into ref_stale (N <= max(mark, counter)) or ref_unknown.
+    describe('ref consumers: shared ref contract', () => {
+        type Reason = 'element-not-found' | 'disconnected';
+
+        interface Consumer {
+            label:    string
+            params:   (ref: string, tabId: number) => Record<string, unknown>
+            fnName:   string
+            location: string
+            hit:      (counter: number) => unknown
+            miss:     (reason: Reason, counter: number) => unknown
+        }
+
+        const clickConsumers: Consumer[] = (['left_click', 'right_click', 'double_click', 'triple_click'] as const).map(action => ({
+            label:    action,
+            params:   (ref, tabId) => ({ action, tabId, ref }),
+            fnName:   'clickInjected',
+            location: `computer.${action}`,
+            hit:      counter => ({ clicked: true, coordinate: [1, 2], counter }),
+            miss:     (reason, counter) => ({ clicked: false, reason, counter }),
+        }));
+
+        const consumers: Consumer[] = [
+            {
+                label:    'scroll_to',
+                params:   (ref, tabId) => ({ action: 'scroll_to', tabId, ref }),
+                fnName:   'scrollToInjected',
+                location: 'computer.scroll_to',
+                hit:      counter => ({ scrolled: true, counter }),
+                miss:     (reason, counter) => ({ scrolled: false, reason, counter }),
+            },
+            {
+                label:    'hover(ref)',
+                params:   (ref, tabId) => ({ action: 'hover', tabId, ref }),
+                fnName:   'hoverInjected',
+                location: 'computer.hover',
+                hit:      counter => ({ hovered: true, counter }),
+                miss:     (reason, counter) => ({ hovered: false, reason, counter }),
+            },
+            ...clickConsumers,
+            {
+                label:    '_resolveOnly(left_click, ref)',
+                params:   (ref, tabId) => ({ action: 'left_click', tabId, ref, _resolveOnly: true }),
+                fnName:   'refCoordinateInjected',
+                location: 'computer.left_click',
+                hit:      counter => ({ found: true, x: 1, y: 2, visible: true, counter }),
+                miss:     (reason, counter) => ({ found: false, reason, counter }),
+            },
+        ];
+
+        /** A browser whose tab 7 exists (`_resolveOnly` looks the tab up) and whose injection returns `stub()`. */
+        function consumerBrowser(stub: () => unknown): FakeBrowser {
+            return makeBrowser({
+                tabs:              [{ id: 1, windowId: 100 }, { id: 7, windowId: 100 }],
+                executeScriptStub: stub,
+            });
+        }
+
+        for(const c of consumers) {
+            describe(c.label, () => {
+                it('passes ref as a number in ISOLATED', async () => {
+                    const browser = consumerBrowser(() => c.hit(40));
+                    await buildComputerHandler({ browser, refHwm })(c.params('ref_40', 7));
+                    const [call] = browser.executeCalls;
+                    expect(call?.fnName).toBe(c.fnName);
+                    expect(call?.world).toBe('ISOLATED');
+                    expect(call?.tabId).toBe(7);
+                    expect((call?.args[0] as { ref: unknown }).ref).toBe(40);
+                });
+
+                it('observes the returned counter into the global mark, max-wins', async () => {
+                    const hits = [c.hit(25), c.hit(9)];
+                    const browser = consumerBrowser(() => hits.shift());
+                    const handler = buildComputerHandler({ browser, refHwm });
+                    await handler(c.params('ref_3', 7));
+                    expect(refHwm.get()).toBe(25);
+                    // A lower counter later never lowers the mark.
+                    await handler(c.params('ref_3', 1));
+                    expect(refHwm.get()).toBe(25);
+                });
+
+                it('a miss at or below the mark is ref_stale and carries the reason', async () => {
+                    refHwm.observe(30);
+                    for(const reason of ['element-not-found', 'disconnected'] as const) {
+                        const browser = consumerBrowser(() => c.miss(reason, 30));
+                        const err = await buildComputerHandler({ browser, refHwm })(c.params('ref_30', 7)).catch((e: unknown) => e);
+                        expect(err).toBeInstanceOf(RefStaleError);
+                        expect((err as RefStaleError).code).toBe(ErrorCode.RefStale);
+                        expect((err as RefStaleError).data).toEqual({ ref: 'ref_30', tabId: 7, reason });
+                        expect((err as RefStaleError).message).toContain(c.location);
+                    }
+                });
+
+                it('a miss above both the mark and the counter is ref_unknown', async () => {
+                    refHwm.observe(30);
+                    const browser = consumerBrowser(() => c.miss('element-not-found', 12));
+                    const err = await buildComputerHandler({ browser, refHwm })(c.params('ref_31', 7)).catch((e: unknown) => e);
+                    expect(err).toBeInstanceOf(RefUnknownError);
+                    expect((err as RefUnknownError).code).toBe(ErrorCode.RefUnknown);
+                    expect((err as RefUnknownError).data).toEqual({ ref: 'ref_31', tabId: 7 });
+                    expect((err as RefUnknownError).message).toContain(c.location);
+                });
+
+                it('classifies against the returned counter when it is above the mark', async () => {
+                    // Fresh background (mark 0), page already issued up to 20.
+                    const browser = consumerBrowser(() => c.miss('element-not-found', 20));
+                    const handler = buildComputerHandler({ browser, refHwm });
+                    await expect(handler(c.params('ref_20', 7))).rejects.toBeInstanceOf(RefStaleError);
+                    await expect(handler(c.params('ref_21', 7))).rejects.toBeInstanceOf(RefUnknownError);
+                    expect(refHwm.get()).toBe(20);
+                });
+
+                it('rejects a malformed ref with invalid_ref before any executeScript', async () => {
+                    const browser = consumerBrowser(() => c.hit(1));
+                    const handler = buildComputerHandler({ browser, refHwm });
+                    for(const ref of ['x"],*[id="', 'ref_abc', '', 'ref_', 'inj_3', 'ref_1 ']) {
+                        await expect(handler(c.params(ref, 7))).rejects.toBeInstanceOf(InvalidRefError);
+                    }
+                    expect(browser.executeCalls).toHaveLength(0);
+                });
+            });
+        }
     });
 
     it('type returns the method on success', async () => {
         const browser = makeBrowser({
             executeScriptStub: () => ({ typed: true, method: 'execCommand' }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'type', tabId: 1, text: 'hello' }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'type', tabId: 1, text: 'hello' });
         expect(result.typed).toBe(true);
         expect(result.method).toBe('execCommand');
     });
@@ -264,15 +322,15 @@ describe('computer', () => {
         const browser = makeBrowser({
             executeScriptStub: () => ({ typed: false, reason: 'unsupported-active-element' }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'type', tabId: 1, text: 'x' }, TEST_CTX))
+        const handler = buildComputerHandler({ browser, refHwm });
+        await expect(handler({ action: 'type', tabId: 1, text: 'x' }))
             .rejects.toBeInstanceOf(NotSupportedError);
     });
 
     it('key throws NotSupportedError citing P11', async () => {
         const browser = makeBrowser();
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'key', tabId: 1, text: 'a' }, TEST_CTX))
+        const handler = buildComputerHandler({ browser, refHwm });
+        await expect(handler({ action: 'key', tabId: 1, text: 'a' }))
             .rejects.toBeInstanceOf(NotSupportedError);
     });
 
@@ -283,8 +341,8 @@ describe('computer', () => {
         const browser = makeBrowser({
             executeScriptStub: () => ({ clicked: true, visible: true }),
         });
-        const handler = buildComputerHandler({ browser, refMap });
-        const result = await handler({ action: 'left_click', tabId: 1, coordinate: [10, 20] }, TEST_CTX);
+        const handler = buildComputerHandler({ browser, refHwm });
+        const result = await handler({ action: 'left_click', tabId: 1, coordinate: [10, 20] });
         expect(result.clicked).toBe(true);
         expect(browser.executeCalls).toHaveLength(1);
         const [call] = browser.executeCalls as [ExecuteScriptCall];
@@ -298,15 +356,15 @@ describe('computer', () => {
     it('left_click without ref or coordinate throws InvalidParamsError', async () => {
         // Neither ref nor coordinate: no way to resolve a target.
         const browser = makeBrowser();
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'left_click', tabId: 1 }, TEST_CTX))
+        const handler = buildComputerHandler({ browser, refHwm });
+        await expect(handler({ action: 'left_click', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     describe('ref-based clicks', () => {
-        // Each click variant resolves a ref via the ref-map, injects
-        // clickInjected into the page world, and echoes the resolved
-        // viewport-center coordinate back to the caller.
+        // Each click variant passes the ref's number to clickInjected in the
+        // ISOLATED world and echoes the resolved viewport-center coordinate
+        // back to the caller.
         const variants: {
             action: 'left_click' | 'right_click' | 'double_click' | 'triple_click'
             kind:   'left' | 'right' | 'double' | 'triple'
@@ -318,33 +376,26 @@ describe('computer', () => {
         ];
         for(const { action, kind } of variants) {
             it(`${action} resolves the ref and echoes the bounding-rect center`, async () => {
-                resetRefMapForTesting();
-                // RefMap.selector stores the ISOLATED registry key (`inj_<N>`)
-                // — the cross-world bridge looks the element up via
-                // `__csc_ref_registry__v1.idToRef`, not via querySelector.
-                const entry = refMap.allocate(1, MCP_A, 'inj_4');
                 const browser = makeBrowser({
-                    executeScriptStub: () => ({ clicked: true, coordinate: [42, 99] }),
+                    executeScriptStub: () => ({ clicked: true, coordinate: [42, 99], counter: 4 }),
                 });
-                const handler = buildComputerHandler({ browser, refMap });
-                const result = await handler({ action, tabId: 1, ref: entry.refId }, TEST_CTX);
+                const handler = buildComputerHandler({ browser, refHwm });
+                const result = await handler({ action, tabId: 1, ref: 'ref_4' });
                 expect(result.action).toBe(action);
                 expect(result.clicked).toBe(true);
-                expect(result.ref).toBe(entry.refId);
+                expect(result.ref).toBe('ref_4');
                 expect(result.coordinate).toEqual([42, 99]);
                 expect(browser.executeCalls).toHaveLength(1);
                 const [call] = browser.executeCalls as [ExecuteScriptCall];
                 expect(call.fnName).toBe('clickInjected');
-                // Args[0] is the InjectedClickArgs payload; verify the
-                // registry key was resolved via the per-tab RefMap and
-                // the kind discriminator matches the action.
-                const [injectedArgs] = call.args as [{ kind: string, refKey: string }];
-                expect(injectedArgs.refKey).toBe('inj_4');
+                // Args[0] is the InjectedClickArgs payload: the ref's number
+                // and the kind discriminator matching the action.
+                const [injectedArgs] = call.args as [{ kind: string, ref: number }];
+                expect(injectedArgs.ref).toBe(4);
                 expect(injectedArgs.kind).toBe(kind);
-                // Cluster-1 cross-world bridge: ref-bearing click MUST
-                // run in ISOLATED so the registry lookup hits the
-                // extension's content-script `__csc_ref_registry__v1`,
-                // not the page's main world (which has no visibility).
+                // ISOLATED: the registry lookup must hit the extension's
+                // content-script `__csc_ref_registry__v3`, not the page's
+                // main world (which has no visibility).
                 expect(call.world).toBe('ISOLATED');
             });
         }
@@ -357,8 +408,6 @@ describe('computer', () => {
             // protection, drag-start prevention, etc. The fake injected
             // result simulates a page that calls preventDefault on
             // pointerdown only; the handler must echo every flag verbatim.
-            resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, 'inj_btn2');
             const fakeDefaults = {
                 pointerdown: true,
                 mousedown:   false,
@@ -372,10 +421,11 @@ describe('computer', () => {
                     coordinate: [12, 24],
                     visible:    true,
                     defaults:   fakeDefaults,
+                    counter:    2,
                 }),
             });
-            const handler = buildComputerHandler({ browser, refMap });
-            const result = await handler({ action: 'left_click', tabId: 1, ref: entry.refId }, TEST_CTX);
+            const handler = buildComputerHandler({ browser, refHwm });
+            const result = await handler({ action: 'left_click', tabId: 1, ref: 'ref_2' });
             // The handler must propagate the entire defaults object — not
             // selectively pick keys, not stringify, not drop anything.
             expect(result.defaults).toEqual(fakeDefaults);
@@ -389,27 +439,20 @@ describe('computer', () => {
             // the handler must not synthesize an empty `defaults` field when
             // the injected return doesn't include one (older injected code
             // path or a non-click variant added later).
-            resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, 'inj_btn3');
             const browser = makeBrowser({
-                executeScriptStub: () => ({ clicked: true, coordinate: [1, 2] }),
+                executeScriptStub: () => ({ clicked: true, coordinate: [1, 2], counter: 3 }),
             });
-            const handler = buildComputerHandler({ browser, refMap });
-            const result = await handler({ action: 'left_click', tabId: 1, ref: entry.refId }, TEST_CTX);
+            const handler = buildComputerHandler({ browser, refHwm });
+            const result = await handler({ action: 'left_click', tabId: 1, ref: 'ref_3' });
             expect(result.defaults).toBeUndefined();
         });
 
-        it('throws RefUnknownError when the ref is not in the ref-map (L-02)', async () => {
-            resetRefMapForTesting();
-            const browser = makeBrowser();
-            const handler = buildComputerHandler({ browser, refMap });
-            // `ref_999` is well-formed (passes validateRefId) but absent
-            // from the empty RefMap → RefUnknownError.
-            await expect(handler({ action: 'left_click', tabId: 1, ref: 'ref_999' }, TEST_CTX))
-                .rejects.toBeInstanceOf(RefUnknownError);
-            // The injected script must NOT have been called when the ref
-            // resolution failed up front.
-            expect(browser.executeCalls).toHaveLength(0);
+        it('does not leak the page counter into the result', async () => {
+            const browser = makeBrowser({
+                executeScriptStub: () => ({ clicked: true, coordinate: [1, 2], counter: 3 }),
+            });
+            const result = await buildComputerHandler({ browser, refHwm })({ action: 'left_click', tabId: 1, ref: 'ref_3' });
+            expect(result).toEqual({ action: 'left_click', tabId: 1, clicked: true, ref: 'ref_3', coordinate: [1, 2] });
         });
 
         describe('_resolveOnly (dispatcher-internal ref resolution)', () => {
@@ -421,8 +464,6 @@ describe('computer', () => {
             // CGEvent click via `CGEvent.postToPid` — no double-fire.
 
             it('returns rect-center coordinate without dispatching synthetic events', async () => {
-                resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, 'inj_resolve');
                 let injectedName = '';
                 const browser = makeBrowser({
                     executeScriptStub: (call) => {
@@ -430,19 +471,22 @@ describe('computer', () => {
                         // Resolve-only injection returns the geometry, not
                         // a synthetic-click outcome. Mirror what
                         // `refCoordinateInjected` produces in production.
-                        return { found: true, x: 42, y: 99, visible: true };
+                        return { found: true, x: 42, y: 99, visible: true, counter: 6 };
                     },
                 });
-                const handler = buildComputerHandler({ browser, refMap });
+                const handler = buildComputerHandler({ browser, refHwm });
                 const result = await handler({
                     action:       'left_click',
                     tabId:        1,
-                    ref:          entry.refId,
+                    ref:          'ref_6',
                     _resolveOnly: true,
-                }, TEST_CTX);
+                });
                 expect(result.clicked).toBe(true);
                 expect(result.coordinate).toEqual([42, 99]);
-                expect(result.ref).toBe(entry.refId);
+                expect(result.ref).toBe('ref_6');
+                expect(browser.executeCalls[0]?.args).toEqual([{ ref: 6 }]);
+                expect(browser.executeCalls[0]?.world).toBe('ISOLATED');
+                expect(refHwm.get()).toBe(6);
                 // Critical: the resolve-only path must call
                 // refCoordinateInjected, NOT clickInjected — clickInjected
                 // would dispatch synthetic events that we don't want to
@@ -468,8 +512,6 @@ describe('computer', () => {
                 // Prior to the fix, the stub would have returned raw
                 // screenX=0, screenY=39 (outer window origin), which would
                 // give screenCoordinate (42, 138) — off by 52 px (=outerHeight−innerHeight).
-                resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, 'inj_screen');
                 const browser = makeBrowser({
                     executeScriptStub: () => ({
                         // Mimic what refCoordinateInjected returns AFTER the fix:
@@ -480,15 +522,16 @@ describe('computer', () => {
                         visible: true,
                         screenX: 0,   // window.screenX + (outerWidth - innerWidth) = 0 + 0 = 0
                         screenY: 91,  // window.screenY + (outerHeight - innerHeight) = 39 + 52 = 91
+                        counter: 1,
                     }),
                 });
-                const handler = buildComputerHandler({ browser, refMap });
+                const handler = buildComputerHandler({ browser, refHwm });
                 const result = await handler({
                     action:       'left_click',
                     tabId:        1,
-                    ref:          entry.refId,
+                    ref:          'ref_1',
                     _resolveOnly: true,
-                }, TEST_CTX);
+                });
                 // screenCoordinate = viewportOrigin + refCenter
                 // = (0, 91) + (42, 99) = (42, 190)
                 expect(result.screenCoordinate).toEqual([42, 190]);
@@ -506,7 +549,6 @@ describe('computer', () => {
                 // viewportOrigin (0, 91) → screenCoordinate (996, 704).
                 // That is exactly event.screenY=704 that a real human click
                 // at clientY=613 recorded in the test harness.
-                resetRefMapForTesting();
                 const browser = makeBrowser({
                     executeScriptStub: () => ({
                         // windowScreenOriginInjected returns viewport origin
@@ -516,13 +558,13 @@ describe('computer', () => {
                         screenY: 91,  // viewport top  = 39 + (1290 - 1238) = 91
                     }),
                 });
-                const handler = buildComputerHandler({ browser, refMap });
+                const handler = buildComputerHandler({ browser, refHwm });
                 const result = await handler({
                     action:       'left_click',
                     tabId:        1,
                     coordinate:   [996, 613],
                     _resolveOnly: true,
-                }, TEST_CTX);
+                });
                 // screenCoordinate = (0 + 996, 91 + 613) = (996, 704)
                 expect(result.screenCoordinate).toEqual([996, 704]);
             });
@@ -531,7 +573,6 @@ describe('computer', () => {
                 // Variant: window with no browser chrome inset (e.g. a test
                 // browser or a future chromeless window mode). outerHeight ==
                 // innerHeight, so the viewport Y-origin equals screenY exactly.
-                resetRefMapForTesting();
                 const browser = makeBrowser({
                     executeScriptStub: () => ({
                         found:   true,
@@ -539,13 +580,13 @@ describe('computer', () => {
                         screenY: 50,  // no chrome: outerHeight == innerHeight
                     }),
                 });
-                const handler = buildComputerHandler({ browser, refMap });
+                const handler = buildComputerHandler({ browser, refHwm });
                 const result = await handler({
                     action:       'left_click',
                     tabId:        1,
                     coordinate:   [200, 300],
                     _resolveOnly: true,
-                }, TEST_CTX);
+                });
                 expect(result.screenCoordinate).toEqual([300, 350]);
             });
 
@@ -554,7 +595,6 @@ describe('computer', () => {
                 // origin (same window). `coordinate` is passed as the
                 // start point in the resolveOnly call; `start_coordinate`
                 // is the end point. Both must have the chrome offset applied.
-                resetRefMapForTesting();
                 const browser = makeBrowser({
                     executeScriptStub: () => ({
                         found:   true,
@@ -562,91 +602,52 @@ describe('computer', () => {
                         screenY: 91,
                     }),
                 });
-                const handler = buildComputerHandler({ browser, refMap });
+                const handler = buildComputerHandler({ browser, refHwm });
                 const result = await handler({
                     action:           'left_click_drag',
                     tabId:            1,
                     coordinate:       [100, 200],
                     start_coordinate: [50, 100],
                     _resolveOnly:     true,
-                }, TEST_CTX);
+                });
                 expect(result.screenCoordinate).toEqual([100, 291]);    // 0+100, 91+200
                 expect(result.screenEndCoordinate).toEqual([50, 191]); // 0+50,  91+100
             });
 
-            it('throws RefStaleError when resolve-only returns found:false (L-02)', async () => {
-                // L-02: RefMap had the entry but the ISOLATED registry
-                // lookup came back empty → `ref_stale`.
-                resetRefMapForTesting();
-                const entry = refMap.allocate(1, MCP_A, 'inj_gone');
+            it('a resolve-only coordinate call (no ref) never touches the ref mark', async () => {
+                refHwm.observe(5);
                 const browser = makeBrowser({
-                    executeScriptStub: () => ({ found: false, reason: 'ref-stale' }),
+                    executeScriptStub: () => ({ found: true, screenX: 0, screenY: 0 }),
                 });
-                const handler = buildComputerHandler({ browser, refMap });
-                await expect(handler({
+                await buildComputerHandler({ browser, refHwm })({
                     action:       'left_click',
                     tabId:        1,
-                    ref:          entry.refId,
+                    coordinate:   [1, 2],
                     _resolveOnly: true,
-                }, TEST_CTX)).rejects.toBeInstanceOf(RefStaleError);
+                });
+                expect(refHwm.get()).toBe(5);
             });
-
-            it('throws RefUnknownError when resolve-only ref is missing from the map (L-02)', async () => {
-                // L-02: no RefMap entry → `ref_unknown`.
-                resetRefMapForTesting();
-                const browser = makeBrowser();
-                const handler = buildComputerHandler({ browser, refMap });
-                await expect(handler({
-                    action:       'left_click',
-                    tabId:        1,
-                    ref:          'ref_404',
-                    _resolveOnly: true,
-                }, TEST_CTX)).rejects.toBeInstanceOf(RefUnknownError);
-                // No script call should have happened — we fail at
-                // ref-map resolution before injection.
-                expect(browser.executeCalls).toHaveLength(0);
-            });
-        });
-
-        it('throws RefStaleError when the page reports the ref no longer resolves (L-02)', async () => {
-            // L-02: ref was in the RefMap but the ISOLATED registry lookup
-            // came back empty — the page rerendered between read_page and
-            // this call. The injected click returns clicked:false with
-            // `reason:'ref-stale'`, and the handler escalates to
-            // `RefStaleError` so the model can re-read.
-            resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, 'inj_gone2');
-            const browser = makeBrowser({
-                executeScriptStub: () => ({ clicked: false, reason: 'ref-stale' }),
-            });
-            const handler = buildComputerHandler({ browser, refMap });
-            await expect(handler({ action: 'left_click', tabId: 1, ref: entry.refId }, TEST_CTX))
-                .rejects.toBeInstanceOf(RefStaleError);
         });
 
         it('left_click_drag with a ref endpoint is rejected as InvalidParamsError (v1 narrowing)', async () => {
-            resetRefMapForTesting();
             const browser = makeBrowser();
-            const handler = buildComputerHandler({ browser, refMap });
-            await expect(handler({ action: 'left_click_drag', tabId: 1, ref: 'ref_1' }, TEST_CTX))
+            const handler = buildComputerHandler({ browser, refHwm });
+            await expect(handler({ action: 'left_click_drag', tabId: 1, ref: 'ref_1' }))
                 .rejects.toBeInstanceOf(InvalidParamsError);
         });
 
         it('rejects ref that does not match the allowlist (selector-injection guard)', async () => {
-            // CSS-selector-injection payload: would close the
-            // `[data-claude-ref="..."]` attribute selector in clickInjected
-            // / scrollToInjected / hoverInjected. validateRefId must reject
-            // at parseParams before the ref ever reaches refMap.resolve or
-            // executeScript.
-            resetRefMapForTesting();
+            // The ref's number goes to the page as a registry key, so only
+            // `ref_<digits>` may pass: validateRefId must reject at
+            // parseParams before anything reaches executeScript.
             const browser = makeBrowser();
-            const handler = buildComputerHandler({ browser, refMap });
+            const handler = buildComputerHandler({ browser, refHwm });
             for(const action of ['left_click', 'right_click', 'double_click', 'triple_click', 'scroll_to', 'hover'] as const) {
-                await expect(handler({ action, tabId: 1, ref: 'x"],*[id="' }, TEST_CTX))
+                await expect(handler({ action, tabId: 1, ref: 'x"],*[id="' }))
                     .rejects.toBeInstanceOf(InvalidRefError);
-                await expect(handler({ action, tabId: 1, ref: 'ref_abc' }, TEST_CTX))
+                await expect(handler({ action, tabId: 1, ref: 'ref_abc' }))
                     .rejects.toBeInstanceOf(InvalidRefError);
-                await expect(handler({ action, tabId: 1, ref: '' }, TEST_CTX))
+                await expect(handler({ action, tabId: 1, ref: '' }))
                     .rejects.toBeInstanceOf(InvalidRefError);
             }
             // Injection MUST NOT have happened on any of the rejected paths.
@@ -662,8 +663,8 @@ describe('computer', () => {
                 cropCalledWith = { dataUrl, region };
                 return { dataUrl: `cropped(${dataUrl}|${region.join(',')})` };
             };
-            const handler = buildComputerHandler({ browser, refMap, cropImage });
-            const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] }, TEST_CTX);
+            const handler = buildComputerHandler({ browser, refHwm, cropImage });
+            const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] });
             expect(result.action).toBe('zoom');
             expect(result.format).toBe('png');
             expect(result.imageId).toMatch(/^img_/);
@@ -682,8 +683,8 @@ describe('computer', () => {
             const browser = makeBrowser({ capturedDataUrl: 'data:image/png;base64,AAA' });
             const cropImage = async (_dataUrl: string, _region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> =>
                 ({ dataUrl: 'cropped' });
-            const handler = buildComputerHandler({ browser, refMap, cropImage });
-            const result = await handler({ action: 'zoom', tabId: 1, region: [0, 0, 10, 10], save_to_disk: true }, TEST_CTX);
+            const handler = buildComputerHandler({ browser, refHwm, cropImage });
+            const result = await handler({ action: 'zoom', tabId: 1, region: [0, 0, 10, 10], save_to_disk: true });
             expect(result.saveToDiskRequested).toBe(true);
         });
 
@@ -705,8 +706,8 @@ describe('computer', () => {
                 cropRegion = region;
                 return { dataUrl: 'cropped' };
             };
-            const handler = buildComputerHandler({ browser, refMap, cropImage });
-            const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] }, TEST_CTX);
+            const handler = buildComputerHandler({ browser, refHwm, cropImage });
+            const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] });
             // Crop seam receives the DEVICE-pixel region (each coord ×2).
             expect(cropRegion).toEqual([20, 40, 220, 440]);
             // …but the wire response echoes the ORIGINAL CSS region so callers
@@ -728,16 +729,16 @@ describe('computer', () => {
                 cropRegion = region;
                 return { dataUrl: 'cropped' };
             };
-            const handler = buildComputerHandler({ browser, refMap, cropImage });
-            await handler({ action: 'zoom', tabId: 1, region: [5, 6, 105, 206] }, TEST_CTX);
+            const handler = buildComputerHandler({ browser, refHwm, cropImage });
+            await handler({ action: 'zoom', tabId: 1, region: [5, 6, 105, 206] });
             // dpr=1 fallback → region unchanged.
             expect(cropRegion).toEqual([5, 6, 105, 206]);
         });
 
         it('requires region', async () => {
             const browser = makeBrowser();
-            const handler = buildComputerHandler({ browser, refMap });
-            await expect(handler({ action: 'zoom', tabId: 1 }, TEST_CTX))
+            const handler = buildComputerHandler({ browser, refHwm });
+            await expect(handler({ action: 'zoom', tabId: 1 }))
                 .rejects.toBeInstanceOf(InvalidParamsError);
         });
 
@@ -745,8 +746,8 @@ describe('computer', () => {
             const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
             const cropImage = async (_dataUrl: string, _region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> =>
                 ({ dataUrl: 'cropped' });
-            const handler = buildComputerHandler({ browser, refMap, cropImage });
-            await expect(handler({ action: 'zoom', tabId: 99, region: [0, 0, 10, 10] }, TEST_CTX))
+            const handler = buildComputerHandler({ browser, refHwm, cropImage });
+            await expect(handler({ action: 'zoom', tabId: 99, region: [0, 0, 10, 10] }))
                 .rejects.toBeInstanceOf(TabNotFoundError);
         });
     });
@@ -860,15 +861,15 @@ describe('computer', () => {
 
     it('throws InvalidParamsError for unknown action', async () => {
         const browser = makeBrowser();
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'bogus', tabId: 1 }, TEST_CTX))
+        const handler = buildComputerHandler({ browser, refHwm });
+        await expect(handler({ action: 'bogus', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws TabNotFoundError when the screenshot target is missing', async () => {
         const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
-        const handler = buildComputerHandler({ browser, refMap });
-        await expect(handler({ action: 'screenshot', tabId: 99 }, TEST_CTX))
+        const handler = buildComputerHandler({ browser, refHwm });
+        await expect(handler({ action: 'screenshot', tabId: 99 }))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
@@ -892,14 +893,14 @@ describe('computer', () => {
             (browser.tabs as Record<string, unknown>).get = (_tabId: number) =>
                 Promise.reject(safariStyleError);
 
-            const handler = buildComputerHandler({ browser, refMap });
+            const handler = buildComputerHandler({ browser, refHwm });
             await expect(handler({
                 action:        'hover',
                 tabId:         999_999,
                 coordinate:    [0, 0],
                 _resolveOnly:  true,
                 _skipActivate: true,
-            }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
+            })).rejects.toBeInstanceOf(TabNotFoundError);
         });
 
         it('rejects with TabNotFoundError when tabs.get resolves to undefined (polyfill absent-tab form)', async () => {
@@ -909,14 +910,14 @@ describe('computer', () => {
             (browser.tabs as Record<string, unknown>).get = (_tabId: number) =>
                 Promise.resolve(undefined);
 
-            const handler = buildComputerHandler({ browser, refMap });
+            const handler = buildComputerHandler({ browser, refHwm });
             await expect(handler({
                 action:        'hover',
                 tabId:         999_999,
                 coordinate:    [0, 0],
                 _resolveOnly:  true,
                 _skipActivate: true,
-            }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
+            })).rejects.toBeInstanceOf(TabNotFoundError);
         });
 
         it('resolves successfully when the tab exists but has no URL (about:blank best-effort path preserved)', async () => {
@@ -927,14 +928,14 @@ describe('computer', () => {
                 tabs: [{ id: 42, windowId: 200 }],  // url intentionally absent
             });
 
-            const handler = buildComputerHandler({ browser, refMap });
+            const handler = buildComputerHandler({ browser, refHwm });
             const result = await handler({
                 action:        'hover',
                 tabId:         42,
                 coordinate:    [0, 0],
                 _resolveOnly:  true,
                 _skipActivate: true,
-            }, TEST_CTX);
+            });
             expect(result.action).toBe('hover');
             expect(result.clicked).toBe(true);
             // windowMatchURL must be absent — best-effort about:blank branch.
@@ -950,16 +951,13 @@ describe('computer', () => {
         // called with a detached `this` (not the original `tabs` object).
 
         it('calls tabs.update with correct this binding via _resolveOnly path', async () => {
-            resetRefMapForTesting();
-            const entry = refMap.allocate(1, MCP_A, 'inj_bind_test');
-
             // Track calls and validate `this`
             const tabsUpdateCalls: { tabId: number, thisIsCorrect: boolean }[] = [];
 
             // Build a browser that adds a `tabs.update` method which records
             // whether `this` is the `tabs` object (i.e., binding was preserved).
             const base = makeBrowser({
-                executeScriptStub: () => ({ found: true, x: 5, y: 10, visible: true }),
+                executeScriptStub: () => ({ found: true, x: 5, y: 10, visible: true, counter: 1 }),
             });
 
             // Augment the base browser with a this-sensitive tabs.update.
@@ -976,13 +974,13 @@ describe('computer', () => {
                 return Promise.resolve({});
             };
 
-            const handler = buildComputerHandler({ browser: augmented, refMap });
+            const handler = buildComputerHandler({ browser: augmented, refHwm });
             await handler({
                 action:       'left_click',
                 tabId:        1,
-                ref:          entry.refId,
+                ref:          'ref_1',
                 _resolveOnly: true,
-            }, TEST_CTX);
+            });
 
             expect(tabsUpdateCalls).toHaveLength(1);
             expect(tabsUpdateCalls[0]?.tabId).toBe(1);

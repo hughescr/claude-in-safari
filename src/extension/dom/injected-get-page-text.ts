@@ -34,9 +34,10 @@
  * (`FULL_OUTPUT_MAX` = 5 000 000 bytes) further bounds what we ship back.
  * Net peak memory is comparable; the privacy / correctness win is decisive.
  *
- * **UTF-8 truncation.** Re-uses the page-world copy of `findCleanCutPoint`
- * (`utf8CleanCut` below) so the cut never lands mid-codepoint. Output is
- * guaranteed to never contain U+FFFD from a half-decoded codepoint.
+ * **UTF-8 truncation.** Uses `findCleanCutPoint` (`src/utils/utf8.ts`, the
+ * same helper as the network capture path) so the cut never lands
+ * mid-codepoint. Output is guaranteed to never contain U+FFFD from a
+ * half-decoded codepoint.
  *
  * **Non-HTML documents.** XML, plain SVG, and similar non-HTML documents
  * may have a `null` body; guard up front and return an empty result.
@@ -50,6 +51,8 @@
  * document's visible body keeps its semantics tight and predictable.
  */
 
+import { findCleanCutPoint } from '../../utils';
+
 export interface InjectedGetPageTextArgs {
     /** UTF-8 byte budget for `text` (the legacy name says chars). */
     maxChars: number
@@ -62,117 +65,7 @@ export interface InjectedGetPageTextResult {
     truncated: boolean
 }
 
-/**
- * Find the largest valid UTF-8 prefix `<= cut` bytes of `buf` that ends on a
- * complete codepoint boundary. Mirrors `findCleanCutPoint` in
- * `src/extension/shims/network.ts`; duplicated here because the page-world
- * injected function must be self-contained (no imports). Walks back across
- * continuation bytes (`10xxxxxx`) only as needed to expose the preceding
- * lead byte; if the lead byte's full multi-byte sequence is intact, all of
- * it is kept. The naive "walk continuations then drop the lead byte"
- * pattern dropped a full character whenever the cut landed exactly on a
- * codepoint boundary.
- *
- * Exported solely so the parity test in
- * `tests/unit/shims/find-clean-cut-point-parity.test.ts` can run the same
- * fixture table against both this copy and the `network.ts` copy. The
- * `export` keyword has no runtime effect on the page-world injection path:
- * Bun.build inlines/strips module-level exports during bundling (see the
- * compiled `app/Extension/Resources/{content,page-world,background}.js`
- * outputs — `findCleanCutPoint` appears as a sibling top-level function
- * with no `export` decoration). The function is reachable inside
- * `getPageTextInjected` via lexical scope in the bundled output, which is
- * the only path that matters at runtime.
- */
-// jscpd:ignore-start
-export function findCleanCutPoint(buf: Uint8Array, cut: number): number {
-    if(cut <= 0) {
-        return 0;
-    }
-    const upperBound = Math.min(cut, buf.length);
-    let i = upperBound;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 continuation-byte test
-    while(i > 0 && (buf[i - 1]! & 0xC0) === 0x80) {
-        i -= 1;
-    }
-    if(i === 0) {
-        return 0;
-    }
-    const lead = buf[i - 1]!;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 ASCII test
-    if((lead & 0x80) === 0) {
-        return i;
-    }
-    let needed: number;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-    if((lead & 0xE0) === 0xC0) {
-        needed = 1;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-    } else if((lead & 0xF0) === 0xE0) {
-        needed = 2;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-    } else if((lead & 0xF8) === 0xF0) {
-        needed = 3;
-    } else {
-        return i - 1;
-    }
-    const haveContinuations = upperBound - i;
-    if(haveContinuations === needed) {
-        return upperBound;
-    }
-    return i - 1;
-}
-// jscpd:ignore-end
-
 export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetPageTextResult {
-    // Page-world self-contained copy of `findCleanCutPoint`. Named
-    // `utf8CleanCut` (not `findCleanCutPoint`) to avoid the `no-shadow` rule;
-    // the body is intentionally identical to the module-level export so the
-    // parity test in `tests/unit/shims/find-clean-cut-point-parity.test.ts`
-    // enforces algorithmic parity between the two copies.
-    // The function MUST live inside the function body so `.toString()` captures
-    // it when `executeScript` serializes the function for page-world evaluation.
-    // jscpd:ignore-start
-    // eslint-disable-next-line sonarjs/no-identical-functions -- intentional duplicate: page-world serialization requires the helper to be inside the function body; the module-level copy exists only for the parity test
-    function utf8CleanCut(buf: Uint8Array, cut: number): number {
-        if(cut <= 0) {
-            return 0;
-        }
-        const upperBound = Math.min(cut, buf.length);
-        let i = upperBound;
-        // eslint-disable-next-line no-bitwise -- standard UTF-8 continuation-byte test
-        while(i > 0 && (buf[i - 1]! & 0xC0) === 0x80) {
-            i -= 1;
-        }
-        if(i === 0) {
-            return 0;
-        }
-        const lead = buf[i - 1]!;
-        // eslint-disable-next-line no-bitwise -- standard UTF-8 ASCII test
-        if((lead & 0x80) === 0) {
-            return i;
-        }
-        let needed: number;
-        // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-        if((lead & 0xE0) === 0xC0) {
-            needed = 1;
-        // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-        } else if((lead & 0xF0) === 0xE0) {
-            needed = 2;
-        // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-        } else if((lead & 0xF8) === 0xF0) {
-            needed = 3;
-        } else {
-            return i - 1;
-        }
-        const haveContinuations = upperBound - i;
-        if(haveContinuations === needed) {
-            return upperBound;
-        }
-        return i - 1;
-    }
-    // jscpd:ignore-end
-
     const doc = globalThis.document;
     const encoder = new TextEncoder();
     const decoder = new TextDecoder('utf-8', { fatal: false });
@@ -228,7 +121,7 @@ export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetP
         };
     }
     // Over budget — clean-cut at the maxBytes boundary.
-    const cut = utf8CleanCut(encoded, maxBytes);
+    const cut = findCleanCutPoint(encoded, maxBytes);
     const truncated = encoded.subarray(0, cut);
     const text = decoder.decode(truncated);
     return {

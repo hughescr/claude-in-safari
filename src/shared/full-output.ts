@@ -17,9 +17,10 @@
  *
  * ## Side channel
  *
- * When a tool's inline result is over the limit (`read_page` whenever its
- * inline tree is cut, by `max_chars` or to fit the limit), its handler attaches the complete output (up to
- * {@link FULL_OUTPUT_MAX}) in the reserved `_fullOutput` result field. The
+ * When a tool's inline result would be over the limit (`read_page` also when
+ * its tree is over `max_chars`), its handler leaves the bulky field out and
+ * attaches the complete output (up to {@link FULL_OUTPUT_MAX}) in the reserved
+ * `_fullOutput` result field — for `read_page`, the tree with its refs. The
  * Swift dispatcher always strips that field before the result reaches the MCP
  * client, writes the content to a file in the app's sandbox Caches directory,
  * and adds `fullOutputPath` / `fullOutputBytes` / `fullOutputTruncated` /
@@ -37,9 +38,9 @@
  * - `javascript_tool`: likewise at most that many UTF-8 bytes, cut at a
  *   code-point boundary in the page world (`fullMaxBytes` in
  *   `src/extension/input/injected-javascript.ts`).
- * - `read_page`: the saved JSON is at most that many characters (JS string
- *   length) and is still valid JSON (`serializeTreeWithinBudget` in
- *   `src/extension/dom/full-output.ts`).
+ * - `read_page`: the tree JSON is at most that many characters (JS string
+ *   length), cut at node boundaries so it is still valid JSON
+ *   (`serializeTreeWithinBudget` in `src/extension/dom/full-output.ts`).
  *
  * Content longer than the cap is cut and flagged `truncated`. The app
  * re-applies the cap, in the same units, to every side channel it saves
@@ -54,9 +55,9 @@
 export const INLINE_RESULT_MAX_BYTES = 50_000;
 
 /**
- * Hard cap shared by `read_page.max_chars` (upper bound) and the full-output
- * side channel (UTF-8 bytes of `get_page_text` text and `javascript_tool`
- * values; characters of `read_page` JSON).
+ * Hard cap shared by `read_page.max_chars` (upper bound), the `read_page`
+ * walk, and the full-output side channel (UTF-8 bytes of `get_page_text` text
+ * and `javascript_tool` values; characters of `read_page` JSON).
  */
 export const FULL_OUTPUT_MAX = 5_000_000;
 

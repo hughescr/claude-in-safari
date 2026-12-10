@@ -22,7 +22,7 @@ import { NotSupportedError } from '../../errors';
 import { validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 
-type StubHandler = (params: unknown, ctx: unknown) => Promise<never>;
+type StubHandler = (params: unknown) => Promise<never>;
 
 /**
  * Build a handler that rejects with `NotSupportedError(message, data)`. Hoisted
@@ -31,16 +31,16 @@ type StubHandler = (params: unknown, ctx: unknown) => Promise<never>;
  * rule forbids that pattern when the inner arrow has no per-builder captures).
  */
 function buildNotSupportedHandler(message: string, data: Record<string, unknown>): StubHandler {
-    return (_params, _ctx) => Promise.reject(new NotSupportedError(message, data));
+    return _params => Promise.reject(new NotSupportedError(message, data));
 }
 
 /**
  * Defense-in-depth ref validation for stub handlers.
  *
  * The stubs throw `NotSupportedError` immediately, so today there is no path
- * by which an attacker-controlled `ref` reaches a CSS selector via these
- * tools. We still validate at the boundary so a future implementation that
- * resolves the ref through `refMap` can never accidentally bypass the
+ * by which an attacker-controlled `ref` reaches the page via these tools. We
+ * still validate at the boundary so a future implementation that looks the
+ * ref up in the page registry can never accidentally bypass the
  * allowlist — the rejection happens before {@link buildNotSupportedHandler}
  * runs.
  *
@@ -60,7 +60,7 @@ function buildRefAwareNotSupportedHandler(
     data: Record<string, unknown>
 ): StubHandler {
     const inner = buildNotSupportedHandler(message, data);
-    return (params, ctx) => {
+    return (params) => {
         // Run the validator inside the returned Promise so a thrown
         // InvalidRefError surfaces as a rejected Promise (matching the
         // async contract every handler honors); otherwise tests asserting
@@ -81,7 +81,7 @@ function buildRefAwareNotSupportedHandler(
         } catch (err) {
             return Promise.reject(err instanceof Error ? err : new Error(String(err)));
         }
-        return inner(params, ctx);
+        return inner(params);
     };
 }
 

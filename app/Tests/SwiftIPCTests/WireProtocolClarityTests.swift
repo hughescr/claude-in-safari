@@ -125,7 +125,27 @@ final class WireProtocolClarityTests: XCTestCase {
             XCTAssertFalse(resolved.contains("preview"), "\(tool.name): no tool returns a preview any more")
             XCTAssertFalse(resolved.contains("262,144"), tool.name)
             XCTAssertFalse(resolved.contains("100,000 bytes"), tool.name)
+            XCTAssertFalse(resolved.contains("valid only until"), "\(tool.name): refs are permanent")
+            XCTAssertFalse(resolved.contains("no element refs"), "\(tool.name): saved trees keep their refs")
         }
+    }
+
+    /// `find` and `read_page` state the permanent-ref contract; `read_page`
+    /// says an over-limit tree is saved with valid refs.
+    func testFindAndReadPageStateThePermanentRefContract() throws {
+        let registry = try ToolRegistry(bundle: .main)
+        for name in ["find", "read_page"] {
+            let resolved = try XCTUnwrap(registry.displayDescription(for: name))
+            XCTAssertTrue(resolved.contains(ToolRegistry.refLifetimeNote), name)
+        }
+        XCTAssertTrue(ToolRegistry.refLifetimeNote.contains("[ref_stale]"))
+        XCTAssertTrue(ToolRegistry.refLifetimeNote.contains("[ref_unknown]"))
+        // Back/forward restores the old document with its registry.
+        XCTAssertTrue(ToolRegistry.refLifetimeNote.contains("unless back/forward restores that page"))
+        let uploadImage = try XCTUnwrap(registry.displayDescription(for: "upload_image"))
+        XCTAssertTrue(uploadImage.contains("unless back/forward restores that page"))
+        let readPage = try XCTUnwrap(registry.displayDescription(for: "read_page"))
+        XCTAssertTrue(readPage.contains("The saved `refId`s are valid"))
     }
 
     /// `displayDescription(for:)` returns nil for unknown tools so the

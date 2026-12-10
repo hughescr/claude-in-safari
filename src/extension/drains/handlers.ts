@@ -28,6 +28,7 @@
  */
 
 import { InvalidParamsError, NotSupportedError, PermissionDeniedError } from '../../errors';
+import type { NetworkEntry } from '../../shared';
 import { isObject } from '../../utils';
 
 /**
@@ -45,35 +46,10 @@ export interface DrainConsoleEntry {
 }
 
 /**
- * Captured network entry — same compact mirror of `CapturedNetworkRequest`.
- *
- * `requestTruncated` mirrors `responseTruncated` (review pass #13 fix #3).
- * Both flag whether the corresponding body string was cut to fit
- * MAX_BODY_BYTES; readers can distinguish a body that legitimately ends at
- * the cap from one that overflowed.
- *
- * `captureError` (`<stage>: <reason>` from a fixed vocabulary that never
- * carries page text, `; `-joined, at most 256 characters) is set when the
- * shim skipped or failed an observation of the request; it is distinct
- * from `error` (the request's own failure). It is request-side/diagnostic and
- * is therefore kept by every `details` projection.
+ * Captured network entry — the shared {@link NetworkEntry} (the same shape
+ * `ext-shims` records as `CapturedNetworkRequest`), with any request `type`.
  */
-export interface DrainNetworkEntry {
-    t:                  number
-    durationMs?:        number
-    type:               string
-    method:             string
-    url:                string
-    requestHeaders?:    Record<string, string>
-    requestBody?:       string | null
-    requestTruncated?:  boolean
-    status?:            number
-    responseHeaders?:   Record<string, string>
-    responseBody?:      string
-    responseTruncated?: boolean
-    error?:             string
-    captureError?:      string
-}
+export type DrainNetworkEntry = NetworkEntry;
 
 /**
  * Adapter the composition root supplies. Each method drains the underlying
@@ -654,8 +630,8 @@ export function buildReadConsoleMessagesHandler(
     source: DrainSource,
     matcher: ConsoleMatcher = makeWorkerConsoleMatcher(),
     tabUrlLookup: TabUrlLookup = noTabUrlLookup
-): (params: unknown, ctx: unknown) => Promise<ReadConsoleResult> {
-    return async (rawParams: unknown, _ctx: unknown): Promise<ReadConsoleResult> => {
+): (params: unknown) => Promise<ReadConsoleResult> {
+    return async (rawParams: unknown): Promise<ReadConsoleResult> => {
         const parsed = parseReadConsoleParams(rawParams);
         // Always drain a non-clearing snapshot first so we can apply filters in
         // memory; only mutate the underlying buffer if `clear=true` AND the
@@ -966,8 +942,8 @@ function projectByDetails(entry: DrainNetworkEntry, details: ReadNetworkDetails)
 
 export function buildReadNetworkRequestsHandler(
     source: DrainSource
-): (params: unknown, ctx: unknown) => Promise<ReadNetworkResult> {
-    return async (rawParams: unknown, _ctx: unknown): Promise<ReadNetworkResult> => {
+): (params: unknown) => Promise<ReadNetworkResult> {
+    return async (rawParams: unknown): Promise<ReadNetworkResult> => {
         const parsed = parseReadNetworkParams(rawParams);
         const all = source.drainNetwork(parsed.tabId, {});
         let filtered = all;

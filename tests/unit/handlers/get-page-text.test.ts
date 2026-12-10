@@ -1,24 +1,24 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
-import { buildGetPageTextHandler, refMap } from '@/extension/dom';
+import { buildGetPageTextHandler } from '@/extension/dom';
 import { getPageTextInjected } from '@/extension/dom/injected-get-page-text';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
-isolateRefMap();
-
-const TEST_CTX = { mcpUuid: 'A1B2C3D4E5F6' };
-
 describe('get_page_text', () => {
+    it('takes only the params and needs no ref state: the deps are just the browser', () => {
+        const browser = createMockBrowserApi();
+        expect(buildGetPageTextHandler({ browser }).length).toBe(1);
+    });
+
     it('returns text/url/title and a truncated flag', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{
                 result: { text: 'hello', url: 'https://x.com', title: 'X', truncated: false },
             }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
+        const handler = buildGetPageTextHandler({ browser });
+        const result = await handler({ tabId: 1 });
         expect(result).toEqual({ text: 'hello', url: 'https://x.com', title: 'X', truncated: false });
     });
 
@@ -28,8 +28,8 @@ describe('get_page_text', () => {
                 result: { text: '', url: '', title: '', truncated: false },
             }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        await handler({ tabId: 1 }, TEST_CTX);
+        const handler = buildGetPageTextHandler({ browser });
+        await handler({ tabId: 1 });
         expect(browser.calls.executeScript[0]?.args).toEqual([{ maxChars: FULL_OUTPUT_MAX }]);
     });
 
@@ -37,14 +37,14 @@ describe('get_page_text', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        await expect(handler({ tabId: 99 }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
+        const handler = buildGetPageTextHandler({ browser });
+        await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        await expect(handler({}, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        const handler = buildGetPageTextHandler({ browser });
+        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('flags truncation when the page exceeds the cap', async () => {
@@ -53,8 +53,8 @@ describe('get_page_text', () => {
                 result: { text: 'big', url: 'https://x.com', title: '', truncated: true },
             }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
+        const handler = buildGetPageTextHandler({ browser });
+        const result = await handler({ tabId: 1 });
         expect(result.truncated).toBe(true);
     });
 
@@ -69,7 +69,7 @@ describe('get_page_text', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { text, url: 'https://x.com', title: 'X', truncated: false } }],
         });
-        const result = await buildGetPageTextHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        const result = await buildGetPageTextHandler({ browser })({ tabId: 1 });
         expect(result).toEqual({ text, url: 'https://x.com', title: 'X', truncated: false });
     });
 
@@ -78,7 +78,7 @@ describe('get_page_text', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { text, url: 'https://x.com', title: 'X', truncated: false } }],
         });
-        const result = await buildGetPageTextHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        const result = await buildGetPageTextHandler({ browser })({ tabId: 1 });
         expect(result).toEqual({
             url:         'https://x.com',
             title:       'X',
@@ -93,8 +93,8 @@ describe('get_page_text', () => {
                 result: { text: 'a'.repeat(INLINE_RESULT_MAX_BYTES), url: '', title: '', truncated: true },
             }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
+        const handler = buildGetPageTextHandler({ browser });
+        const result = await handler({ tabId: 1 });
         expect(result._fullOutput?.truncated).toBe(true);
         expect(result.text).toBeUndefined();
     });
@@ -103,8 +103,8 @@ describe('get_page_text', () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ result: { text: 'hi', url: '', title: '', truncated: false } }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
+        const handler = buildGetPageTextHandler({ browser });
+        const result = await handler({ tabId: 1 });
         expect(new Set(Object.keys(result))).toEqual(new Set(['text', 'title', 'truncated', 'url']));
     });
 
@@ -136,7 +136,7 @@ describe('get_page_text', () => {
                     return [{ result: getPageTextInjected(args) }];
                 },
             });
-            return buildGetPageTextHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+            return buildGetPageTextHandler({ browser })({ tabId: 1 });
         }
 
         const utf8Length = (s: string): number => new TextEncoder().encode(s).length;

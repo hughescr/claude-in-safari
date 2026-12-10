@@ -13,7 +13,10 @@
  * avoid pulling jsdom for a single function under test.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { installedRefRegistry, isolateRefState, numberElement, refRegistry } from '../../helpers/ref-hwm';
 import { formInputInjected } from '@/extension/input/injected-form-input';
+
+isolateRefState();
 
 // ──────────────────────────────────────────────────────────────────────────
 // Fake DOM scaffolding
@@ -49,7 +52,7 @@ class FakeSelect {
      * Mirrors `Node.isConnected`. The ISOLATED-world registry lookup in
      * `formInputInjected` rejects elements where `!candidate.isConnected`
      * (the WeakRef survived but the element is detached). Tests can
-     * toggle this to `false` to drive the `ref-stale` branch.
+     * toggle this to `false` to drive the `disconnected` branch.
      */
     public isConnected = true;
 
@@ -79,49 +82,39 @@ class FakeSelect {
     }
 }
 
+/**
+ * The function never reads the document (elements are resolved through the
+ * registry, not `querySelector`), so a `querySelector` that throws proves it.
+ */
 interface FakeDocument {
-    querySelector: (selector: string) => FakeSelect | null
+    querySelector: (selector: string) => never
 }
 
-function makeDoc(target: FakeSelect | null): FakeDocument {
+function makeDoc(): FakeDocument {
     return {
-        querySelector: () => target,
+        querySelector: (selector: string): never => {
+            throw new Error(`formInputInjected must not call document.querySelector (${selector})`);
+        },
     };
+}
+
+/** The page-world registry (`globalThis.__csc_ref_registry__v3`), keyed by fake elements. */
+interface TestRegistry {
+    elToId:  WeakMap<object, number>
+    idToRef: Map<number, WeakRef<object>>
+}
+
+function registryView(): TestRegistry | undefined {
+    return refRegistry();
 }
 
 /**
- * Install the ISOLATED-world `__csc_ref_registry__v1` shape that
- * `formInputInjected` looks up `refKey` against. Mirrors the registry init
- * in `findInjected` / `readPageInjected` (the three sites are documented
- * as twins).
- *
- * Tests pass an `element` (the fake input/select) keyed under `inj_0` so
- * the injected helper resolves to it via `idToRef.get('inj_0').deref()`.
- * Pass `null` to simulate a stale entry (lookup returns no element).
+ * Number `el` in the ISOLATED-world registry exactly as an allocating tool
+ * (`find` / `read_page`) would, installing the registry on first use, and
+ * return its ref number.
  */
-function installRegistry(elements: Record<string, unknown>): void {
-    const root = globalThis as Record<string, unknown>;
-    // Post-N-05 registry shape: idToRef maps to `{weakRef, generation}`
-    // entries and the registry carries a `generation` counter. Seeded
-    // entries are stamped at generation 0 (== the registry's generation),
-    // so the generation staleness check is a pass-through here.
-    const idToRef = new Map<string, { weakRef: { deref: () => unknown }, generation: number }>();
-    for(const [refKey, el] of Object.entries(elements)) {
-        // Inline a fake WeakRef — bun's WeakRef requires an object, and we
-        // want the test to support `null` (stale GC'd element).
-        idToRef.set(refKey, { weakRef: { deref: () => el ?? null }, generation: 0 });
-    }
-    root.__csc_ref_registry__v1 = {
-        elToId:     new WeakMap(),
-        idToRef,
-        counter:    idToRef.size,
-        generation: 0,
-    };
-}
-
-function clearRegistry(): void {
-    const root = globalThis as Record<string, unknown>;
-    delete root.__csc_ref_registry__v1;
+function seedRef(el: object): number {
+    return numberElement(el);
 }
 
 function installDoc(doc: FakeDocument, selectCtor: typeof FakeSelect): () => void {
@@ -208,7 +201,6 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
     afterEach(() => {
         restore?.();
         restore = undefined;
-        clearRegistry();
     });
 
     it('single-string value on <select multiple>: selects matching option, deselects all others', () => {
@@ -222,16 +214,17 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             new FakeOption('c', 'Cherry'),
         ];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: 'b' });
+        const result = formInputInjected({ ref, value: 'b' });
 
         expect(result.applied).toBe(true);
         expect(opts[0]?.selected).toBe(false); // pre-selected option got cleared
         expect(opts[1]?.selected).toBe(true);  // requested value selected
         expect(opts[2]?.selected).toBe(false);
         expect(result.value).toBe('b'); // selectedValues.join(',')
+        expect(result.counter).toBe(1); // the registry counter rides on every result
         // input + change events fired in that order
         expect(sel.events.map(e => e.type)).toEqual(['input', 'change']);
     });
@@ -242,10 +235,10 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             new FakeOption('b', 'Banana'),
         ];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: 'Banana' });
+        const result = formInputInjected({ ref, value: 'Banana' });
 
         expect(result.applied).toBe(true);
         expect(opts[0]?.selected).toBe(false);
@@ -264,10 +257,10 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             preSelected,
         ];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: ['a', 'c'] });
+        const result = formInputInjected({ ref, value: ['a', 'c'] });
 
         expect(result.applied).toBe(true);
         expect(opts[0]?.selected).toBe(true);
@@ -285,14 +278,11 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             new FakeOption('c', 'Cherry'),
         ];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({
-            refKey: 'inj_0',
-            // 'a' matches by value, 'Cherry' matches by text.
-            value:  ['a', 'Cherry'],
-        });
+        // 'a' matches by value, 'Cherry' matches by text.
+        const result = formInputInjected({ ref, value: ['a', 'Cherry'] });
 
         expect(result.applied).toBe(true);
         expect(opts[0]?.selected).toBe(true);
@@ -319,10 +309,10 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             new FakeOption('b', 'Banana'),
         ];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: ['nope', 'still-no'] });
+        const result = formInputInjected({ ref, value: ['nope', 'still-no'] });
 
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('no-matching-option');
@@ -351,10 +341,10 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             new FakeOption('c', 'Cherry'),
         ];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: ['a', 'c'] });
+        const result = formInputInjected({ ref, value: ['a', 'c'] });
 
         expect(result.applied).toBe(true);
         // Both events fired in the canonical order (input before change).
@@ -372,10 +362,10 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
             new FakeOption('c', 'Cherry'),
         ];
         const sel = new FakeSelect({ multiple: false, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: 'Banana' });
+        const result = formInputInjected({ ref, value: 'Banana' });
 
         expect(result.applied).toBe(true);
         expect(sel.value).toBe('b');
@@ -388,10 +378,10 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
     it('single-select no-match: applied=false, value echoes the request', () => {
         const opts = [new FakeOption('a', 'Apple')];
         const sel = new FakeSelect({ multiple: false, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
-        const result = formInputInjected({ refKey: 'inj_0', value: 'zzz' });
+        const result = formInputInjected({ ref, value: 'zzz' });
 
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('no-matching-option');
@@ -401,12 +391,12 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
 
     it('value-array length > 64 entries: returns early with value-array-too-long, no DOM mutation (review pass #15 fix #2)', () => {
         // Defense-in-depth twin of the wire-boundary cap
-        // (`MAX_FORM_INPUT_ARRAY_LENGTH = 64` in `handlers.ts`). The
+        // (`MAX_FORM_INPUT_ARRAY_LENGTH = 64`, shared with the handler). The
         // handler validates and rejects oversized arrays at the wire
         // boundary, but a caller that goes around the handler (direct
         // executeScript invocation from a future test/registry) needs the
-        // page-world function itself to refuse the call. Mirrors the
-        // `PAGE_WORLD_QUERY_CAP` pattern in `injected-find.ts`.
+        // page-world function itself to refuse the call. Same pattern as
+        // `MAX_FIND_QUERY_LENGTH` in `injected-find.ts`.
         const opts = [
             new FakeOption('a', 'Apple'),
             new FakeOption('b', 'Banana'),
@@ -415,12 +405,12 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
         // return leaves the DOM untouched.
         opts[0]!.selected = true; // opts is freshly built with 2 elements above
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
         // 65-entry array — one past the page-world cap of 64.
         const value: string[] = Array.from({ length: 65 }, (_, i) => `v${i.toString()}`);
-        const result = formInputInjected({ refKey: 'inj_0', value });
+        const result = formInputInjected({ ref, value });
 
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('value-array-too-long');
@@ -438,16 +428,125 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
         // gate without depending on a 64-option select.
         const opts = [new FakeOption('match', 'Match'), new FakeOption('other', 'Other')];
         const sel = new FakeSelect({ multiple: true, options: opts });
-        restore = installDoc(makeDoc(sel), FakeSelect);
-        installRegistry({ inj_0: sel });
+        restore = installDoc(makeDoc(), FakeSelect);
+        const ref = seedRef(sel);
 
         // 64-entry array — exactly at the cap.
         const value: string[] = Array.from({ length: 64 }, (_, i) => (i === 0 ? 'match' : `v${i.toString()}`));
-        const result = formInputInjected({ refKey: 'inj_0', value });
+        const result = formInputInjected({ ref, value });
 
         expect(result.applied).toBe(true);
         expect(result.reason).toBeUndefined();
         expect(opts[0]?.selected).toBe(true);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ref lookup: numbers resolve through the registry; misses report why
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('formInputInjected — ref lookup', () => {
+    let restore: (() => void) | undefined;
+
+    beforeEach(() => {
+        restore = installDoc(makeDoc(), FakeSelect);
+    });
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    function selectOf(...values: string[]): FakeSelect {
+        return new FakeSelect({ multiple: false, options: values.map(v => new FakeOption(v)) });
+    }
+
+    it('resolves the element numbered `ref`, not another, and returns the registry counter', () => {
+        const first = selectOf('a', 'b');
+        const second = selectOf('a', 'b');
+        seedRef(first);
+        const ref = seedRef(second);
+
+        const result = formInputInjected({ ref, value: 'b' });
+
+        expect(result).toEqual({ applied: true, value: 'b', counter: 2 });
+        expect(second.value).toBe('b');
+        expect(first.value).toBe('');
+    });
+
+    it('element-not-found for a number the registry never issued: nothing applied, counter returned', () => {
+        const sel = selectOf('a');
+        seedRef(sel);
+
+        const result = formInputInjected({ ref: 40, value: 'a' });
+
+        expect(result).toEqual({ applied: false, value: 'a', reason: 'element-not-found', counter: 1 });
+        expect(sel.events).toEqual([]);
+    });
+
+    it('element-not-found, counter 0, on a page with no registry, and does not create one', () => {
+        expect(registryView()).toBeUndefined();
+
+        const result = formInputInjected({ ref: 1, value: 'a' });
+
+        expect(result).toEqual({ applied: false, value: 'a', reason: 'element-not-found', counter: 0 });
+        expect(registryView()).toBeUndefined();
+    });
+
+    it('element-not-found on an installed, empty registry', () => {
+        installedRefRegistry();
+
+        const result = formInputInjected({ ref: 1, value: 'a' });
+
+        expect(result).toEqual({ applied: false, value: 'a', reason: 'element-not-found', counter: 0 });
+        expect(registryView()?.idToRef.size).toBe(0);
+    });
+
+    it('element-not-found when the element was garbage-collected (WeakRef dead)', () => {
+        const sel = selectOf('a');
+        const ref = seedRef(sel);
+        registryView()?.idToRef.set(ref, { deref: () => undefined } as WeakRef<object>);
+
+        const result = formInputInjected({ ref, value: 'a' });
+
+        expect(result.applied).toBe(false);
+        expect(result.reason).toBe('element-not-found');
+    });
+
+    it('disconnected for a detached element: nothing applied, entry kept, re-attach resolves again', () => {
+        const sel = selectOf('a', 'b');
+        const ref = seedRef(sel);
+        sel.isConnected = false;
+
+        const miss = formInputInjected({ ref, value: 'b' });
+
+        expect(miss).toEqual({ applied: false, value: 'b', reason: 'disconnected', counter: 1 });
+        expect(sel.events).toEqual([]);
+        expect(sel.value).toBe('');
+        // The miss deleted nothing.
+        expect(registryView()?.idToRef.has(ref)).toBe(true);
+        expect(registryView()?.elToId.get(sel)).toBe(ref);
+
+        sel.isConnected = true;
+        expect(formInputInjected({ ref, value: 'b' })).toEqual({ applied: true, value: 'b', counter: 1 });
+    });
+
+    it('never reports stale_generation', () => {
+        const sel = selectOf('a');
+        const ref = seedRef(sel);
+        sel.isConnected = false;
+        expect(JSON.stringify(formInputInjected({ ref, value: 'a' }))).not.toContain('stale_generation');
+        expect(JSON.stringify(formInputInjected({ ref: 9, value: 'a' }))).not.toContain('stale_generation');
+    });
+
+    it('the value-array cap is checked before the lookup, and still carries the counter', () => {
+        const sel = selectOf('a');
+        seedRef(sel);
+
+        const result = formInputInjected({ ref: 1, value: Array.from({ length: 65 }, (_, i) => `v${i.toString()}`) });
+
+        expect(result.reason).toBe('value-array-too-long');
+        expect(result.counter).toBe(1);
     });
 });
 
@@ -457,27 +556,22 @@ describe('formInputInjected — <select multiple> REPLACE semantics', () => {
 // `executeScript({ world: 'MAIN' })` serializes the function via `.toString()`
 // and evaluates the source text in the page's main world, which has NO access
 // to the extension's module scope. Any identifier that lives outside the
-// function body — such as a module-scope `const PAGE_WORLD_VALUE_ARRAY_CAP`
-// — becomes a `ReferenceError` at runtime in the page world.
+// function body — such as the module-scope `MAX_FORM_INPUT_ARRAY_LENGTH` and
+// the `set*` helpers — would be a `ReferenceError` at runtime in the page
+// world; the inline-injected-helpers transform pastes them into the body.
 //
 // These tests faithfully reproduce that isolation via `new Function(src)()`:
 // the function is evaluated in a fresh top-level scope where module-private
 // identifiers are genuinely unreachable — exactly as Safari's page-world
 // sandbox behaves.
-//
-// Same fix class as `javascriptInjected` (commit b1e44e0). Prior to the fix,
-// `PAGE_WORLD_VALUE_ARRAY_CAP` was at module scope and would have caused a
-// `ReferenceError` when the function ran in the page world with a >64-entry
-// array — even though the wire handler normally prevented that path.
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('formInputInjected page-world self-containment', () => {
     it('returns value-array-too-long (not ReferenceError) for a 65-entry array in isolated scope', () => {
         // Reproduce executeScript({ world: 'ISOLATED' }) serialization
         // semantics: stringify the function and evaluate in a context with
-        // no access to the module's private identifiers. Pre-fix,
-        // `PAGE_WORLD_VALUE_ARRAY_CAP` at module scope was unreachable in
-        // the page-world and caused a ReferenceError.
+        // no access to the module's private identifiers: the array cap
+        // `MAX_FORM_INPUT_ARRAY_LENGTH` must be in the serialized body.
         //
         // Post-cluster-1: the function runs in the ISOLATED extension world
         // (not MAIN) but the serialization discipline is identical — the
@@ -487,34 +581,47 @@ describe('formInputInjected page-world self-containment', () => {
         const detached = new Function(`return (${src})`)() as typeof formInputInjected;
 
         const value: string[] = Array.from({ length: 65 }, (_, i) => `v${i.toString()}`);
-        const result = detached({ refKey: 'inj_0', value });
+        const result = detached({ ref: 1, value });
 
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('value-array-too-long');
+        expect(result.counter).toBe(0);
     });
 
-    it('returns ref-stale (not ReferenceError) when the registry is missing in isolated scope', () => {
+    it('returns element-not-found (not ReferenceError) when the registry is missing in isolated scope', () => {
         // Positive case: the detached function must get past the cap guard
-        // without ReferenceError, see no `__csc_ref_registry__v1` on the
-        // global, and return `ref-stale` rather than throwing. Proves the
-        // registry-init block compiles and runs cleanly under page-world
-        // serialization (same fix class as the value-cap test above).
+        // without ReferenceError, see no `__csc_ref_registry__v3` on the
+        // global, and return `element-not-found` rather than throwing,
+        // without creating the registry. Proves the registry guard compiles
+        // and runs cleanly under page-world serialization (same fix class as
+        // the value-cap test above).
         const src = formInputInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
         const detached = new Function(`return (${src})`)() as typeof formInputInjected;
 
-        const root = globalThis as Record<string, unknown>;
-        const had = Object.hasOwn(root, '__csc_ref_registry__v1');
-        const prev = root.__csc_ref_registry__v1;
-        delete root.__csc_ref_registry__v1;
+        expect(registryView()).toBeUndefined();
+        const result = detached({ ref: 1, value: ['a', 'b'] });
+
+        expect(result.applied).toBe(false);
+        expect(result.reason).toBe('element-not-found');
+        expect(result.counter).toBe(0);
+        expect(registryView()).toBeUndefined();
+    });
+
+    it('applies a value to a registry-numbered element from its serialized source', () => {
+        const src = formInputInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
+        const detached = new Function(`return (${src})`)() as typeof formInputInjected;
+
+        const sel = new FakeSelect({ multiple: false, options: [new FakeOption('a'), new FakeOption('b')] });
+        const restoreDoc = installDoc(makeDoc(), FakeSelect);
         try {
-            const result = detached({ refKey: 'inj_0', value: ['a', 'b'] });
-            expect(result.applied).toBe(false);
-            expect(result.reason).toBe('ref-stale');
+            const ref = seedRef(sel);
+            expect(detached({ ref, value: 'b' })).toEqual({ applied: true, value: 'b', counter: 1 });
+            sel.isConnected = false;
+            expect(detached({ ref, value: 'a' })).toEqual({ applied: false, value: 'a', reason: 'disconnected', counter: 1 });
         } finally {
-            if(had) {
-                root.__csc_ref_registry__v1 = prev;
-            }
+            restoreDoc();
         }
     });
 });

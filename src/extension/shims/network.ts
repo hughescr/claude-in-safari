@@ -56,6 +56,8 @@
  * safely); the body cap is the only mitigation for those.
  */
 
+import type { NetworkEntry } from '../../shared';
+import { findCleanCutPoint, truncateToUtf8Bytes, utf8ByteLength } from '../../utils';
 import { dispatchCaptured } from './dispatch';
 
 /** Cap on captured request/response bodies, in bytes (UTF-8). */
@@ -172,14 +174,12 @@ const SENSITIVE_QUERY_PARAMS: ReadonlySet<string> = new Set([
 export const REDACTED_PLACEHOLDER = '<redacted>';
 
 /**
- * Shared encoder/decoder used to measure UTF-8 byte length and truncate
- * strings on a character boundary. Both are stateless so module-level
- * instances are fine. Mirrors the philosophy from `console.ts` — we
- * deliberately measure *bytes* (not JS string `.length`, which counts
- * UTF-16 code units) so a body of mostly multi-byte characters can't
- * smuggle 2× to 4× the apparent size through the cap.
+ * Decoder for captured body bytes (stateless, so one module-level instance
+ * is fine). Like `console.ts`, the caps measure *bytes* (`utf8ByteLength`,
+ * not JS string `.length`, which counts UTF-16 code units) so a body of
+ * mostly multi-byte characters can't smuggle 2× to 4× the apparent size
+ * through the cap.
  */
-const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8');
 
 /**
@@ -202,7 +202,6 @@ const utf8Decoder = new TextDecoder('utf-8');
  * fragments (e.g. `#section-name`) and fragments that don't tokenize as
  * `k=v&k2=v2` are left untouched.
  */
-// eslint-disable-next-line sonarjs/cognitive-complexity -- URL redaction has inherently branchy structure (try-parse, userinfo, query-params, fragment, base-stripping); each branch is a distinct privacy concern and extracting them would obscure the flow
 export function redactUrl(url: string): string {
     if(url === '') {
         return url;
@@ -229,17 +228,8 @@ export function redactUrl(url: string): string {
         }
         mutated = true;
     }
-    const params = parsed.searchParams;
-    // Collect first to avoid mutating during iteration.
-    const keys: string[] = [];
-    for(const key of params.keys()) {
-        keys.push(key);
-    }
-    for(const key of keys) {
-        if(SENSITIVE_QUERY_PARAMS.has(key.toLowerCase())) {
-            params.set(key, REDACTED_PLACEHOLDER);
-            mutated = true;
-        }
+    if(redactSensitiveParams(parsed.searchParams)) {
+        mutated = true;
     }
     // Fragment-side redaction (OAuth implicit/hybrid flow). The hash on
     // a parsed URL includes the leading `#`. We only re-emit if at least
@@ -290,7 +280,20 @@ function redactUrlFragment(hashWithLeadingHash: string): string {
     if(!inner.includes('=')) {
         return hashWithLeadingHash;
     }
+    if(!redactSensitiveParams(params)) {
+        return hashWithLeadingHash;
+    }
+    return `#${params.toString()}`;
+}
+
+/**
+ * Replace the value of every {@link SENSITIVE_QUERY_PARAMS} key in `params`
+ * (case-insensitive) with {@link REDACTED_PLACEHOLDER}, in place. Returns
+ * whether anything was replaced.
+ */
+function redactSensitiveParams(params: URLSearchParams): boolean {
     let mutated = false;
+    // Collect first to avoid mutating during iteration.
     const keys: string[] = [];
     for(const key of params.keys()) {
         keys.push(key);
@@ -301,10 +304,7 @@ function redactUrlFragment(hashWithLeadingHash: string): string {
             mutated = true;
         }
     }
-    if(!mutated) {
-        return hashWithLeadingHash;
-    }
-    return `#${params.toString()}`;
+    return mutated;
 }
 
 /**
@@ -364,18 +364,7 @@ export function redactFormEncodedBody(body: string): string {
     } catch{
         return body;
     }
-    let mutated = false;
-    const keys: string[] = [];
-    for(const key of params.keys()) {
-        keys.push(key);
-    }
-    for(const key of keys) {
-        if(SENSITIVE_QUERY_PARAMS.has(key.toLowerCase())) {
-            params.set(key, REDACTED_PLACEHOLDER);
-            mutated = true;
-        }
-    }
-    return mutated ? params.toString() : body;
+    return redactSensitiveParams(params) ? params.toString() : body;
 }
 
 /**
@@ -416,42 +405,7 @@ function maybeRedactBody(body: string | null | undefined, headers: Record<string
  * `read_network_requests` tool fairly closely so the P6 handler can pass-
  * through after light filtering.
  */
-export interface CapturedNetworkRequest {
-    /** `Date.now()` at request start. */
-    t:                  number
-    /** Populated on completion (success or error). */
-    durationMs?:        number
-    type:               'fetch' | 'xhr'
-    method:             string
-    url:                string
-    requestHeaders?:    Record<string, string>
-    requestBody?:       string | null
-    /**
-     * `true` when the captured `requestBody` was truncated to fit within the
-     * MAX_BODY_BYTES cap. Mirrors {@link responseTruncated} so callers can
-     * distinguish a body that legitimately ends at the cap from one that
-     * was cut. Only applies to readable string bodies — `[unread body: …]`
-     * placeholders are never truncated and do not set this flag.
-     */
-    requestTruncated?:  boolean
-    status?:            number
-    responseHeaders?:   Record<string, string>
-    responseBody?:      string
-    responseTruncated?: boolean
-    /** Network error / aborted, if the request never produced a response. */
-    error?:             string
-    /**
-     * Set when OUR capture machinery skipped or failed an observation of this
-     * request (as opposed to {@link error}, which is the request's own
-     * failure). Format: `<stage>: <reason>`, multiple failures joined with
-     * `; `, capped at 256 characters (whole items only). Both parts come from
-     * the fixed vocabulary in {@link CaptureStage} / {@link CaptureReason};
-     * it never carries page-supplied text. The page's request/response were
-     * NOT affected; fields the failing stage would have populated may be
-     * missing or partial.
-     */
-    captureError?:      string
-}
+export type CapturedNetworkRequest = NetworkEntry<'fetch' | 'xhr'>;
 
 const INSTALL_MARKER_FETCH = Symbol.for('csc.shims.network.fetch.installed');
 const INSTALL_MARKER_XHR = Symbol.for('csc.shims.network.xhr.installed');
@@ -2813,96 +2767,6 @@ function parseRawHeaders(raw: string): Record<string, string> {
 
 // ─────────────────────────── helpers ─────────────────────────────────────
 
-/** UTF-8 byte length of a string. */
-function byteLength(str: string): number {
-    return utf8Encoder.encode(str).length;
-}
-
-/**
- * Find the largest valid UTF-8 prefix `<= cut` bytes of `buf` that ends on a
- * complete codepoint boundary. Walks back across continuation bytes
- * (`10xxxxxx`) only as needed to expose the preceding lead byte; if the lead
- * byte's full multi-byte sequence is intact, all of it is kept. Used to
- * trim a truncated buffer without dropping a complete trailing character —
- * the naive "walk continuations then drop the lead byte" pattern dropped a
- * full character whenever the cut landed exactly on a codepoint boundary.
- *
- * Algorithm:
- *   1. Walk back from `cut` while `buf[i-1]` is a continuation byte
- *      (0x80-0xBF). After the walk, `buf[i-1]` is either ASCII (`0xxxxxxx`)
- *      or a UTF-8 lead byte (`11xxxxxx`).
- *   2. If `buf[i-1]` is ASCII, keep through `buf[i-1]` (return `i`).
- *   3. If `buf[i-1]` is a multi-byte lead, decode the expected continuation
- *      count from the high bits:
- *      - `110xxxxx` → 1 continuation byte
- *      - `1110xxxx` → 2 continuation bytes
- *      - `11110xxx` → 3 continuation bytes
- *   4. If the number of continuation bytes we walked over equals the
- *      expected count, the sequence is complete — keep through `cut`.
- *      Otherwise (truncated mid-character), drop the lead byte and return
- *      `i - 1`.
- */
-export function findCleanCutPoint(buf: Uint8Array, cut: number): number {
-    if(cut <= 0) {
-        return 0;
-    }
-    const upperBound = Math.min(cut, buf.length);
-    // Walk back over continuation bytes.
-    let i = upperBound;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 continuation-byte test
-    while(i > 0 && (buf[i - 1]! & 0xC0) === 0x80) {
-        i -= 1;
-    }
-    if(i === 0) {
-        return 0;
-    }
-    // `buf[i-1]` is either ASCII (high bit clear) or a UTF-8 lead byte.
-    const lead = buf[i - 1]!;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 ASCII test
-    if((lead & 0x80) === 0) {
-        // ASCII byte — keep everything through `buf[i-1]`.
-        return i;
-    }
-    // Multi-byte lead — determine the expected continuation count.
-    let needed: number;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-    if((lead & 0xE0) === 0xC0) {
-        needed = 1;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-    } else if((lead & 0xF0) === 0xE0) {
-        needed = 2;
-    // eslint-disable-next-line no-bitwise -- standard UTF-8 lead-byte test
-    } else if((lead & 0xF8) === 0xF0) {
-        needed = 3;
-    } else {
-        // Invalid lead byte — drop it.
-        return i - 1;
-    }
-    const haveContinuations = upperBound - i;
-    if(haveContinuations === needed) {
-        // Full sequence is intact — keep everything through `upperBound`.
-        return upperBound;
-    }
-    // Truncated mid-character — drop the lead byte (and any partial
-    // continuations already walked past).
-    return i - 1;
-}
-
-/**
- * Truncate `str` so its UTF-8 encoding fits within `maxBytes`, never
- * breaking mid-character. Encodes once and uses {@link findCleanCutPoint} to
- * land on a complete-codepoint boundary. Returns a string whose
- * {@link byteLength} is guaranteed `<= maxBytes`.
- */
-function truncateToBytes(str: string, maxBytes: number): string {
-    const encoded = utf8Encoder.encode(str);
-    if(encoded.length <= maxBytes) {
-        return str;
-    }
-    const cut = findCleanCutPoint(encoded, maxBytes);
-    return utf8Decoder.decode(encoded.slice(0, cut));
-}
-
 /**
  * Cap a JS string at MAX_BODY_BYTES UTF-8 bytes, never breaking
  * mid-character. Optimized for the case where `text` is many MB: we avoid
@@ -2910,11 +2774,11 @@ function truncateToBytes(str: string, maxBytes: number): string {
  * Uint8Array of the byte size, so encoding 1 GB doubles the memory cost).
  *
  * Invariant: every UTF-16 code unit encodes to at least 1 UTF-8 byte. So
- * if `text.length > MAX_BODY_BYTES`, we know `byteLength(text) >
+ * if `text.length > MAX_BODY_BYTES`, we know `utf8ByteLength(text) >
  * MAX_BODY_BYTES` and can skip the full measurement. We slice to
  * `MAX_BODY_BYTES` UTF-16 code units (each of which takes 1-3 bytes; surrogate
  * pairs are 2 code units encoding to 4 bytes = 2 bytes/code unit) before
- * calling `truncateToBytes`, which bounds the encode buffer at
+ * calling `truncateToUtf8Bytes`, which bounds the encode buffer at
  * `~3 × MAX_BODY_BYTES` regardless of the caller's input size.
  *
  * For shorter strings (`text.length <= MAX_BODY_BYTES`) we fall through to
@@ -2926,17 +2790,17 @@ function capBodyString(text: string): { value: string, truncated: boolean } {
         // Definitely over (every code unit takes ≥ 1 UTF-8 byte). Slice
         // first to bound the buffer cost, then truncate on a UTF-8
         // character boundary. The slice may end mid-surrogate; the
-        // following truncateToBytes call is preceded by a re-encode that
+        // following truncateToUtf8Bytes call is preceded by a re-encode that
         // walks the cut point back past any UTF-8 continuation bytes, so
         // a half-surrogate encoded as a 3-byte replacement still gets
         // trimmed cleanly.
         const sliced = text.slice(0, MAX_BODY_BYTES);
-        return { value: truncateToBytes(sliced, MAX_BODY_BYTES), truncated: true };
+        return { value: truncateToUtf8Bytes(sliced, MAX_BODY_BYTES), truncated: true };
     }
-    if(byteLength(text) <= MAX_BODY_BYTES) {
+    if(utf8ByteLength(text) <= MAX_BODY_BYTES) {
         return { value: text, truncated: false };
     }
-    return { value: truncateToBytes(text, MAX_BODY_BYTES), truncated: true };
+    return { value: truncateToUtf8Bytes(text, MAX_BODY_BYTES), truncated: true };
 }
 
 function noop(): void {

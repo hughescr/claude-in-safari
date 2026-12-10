@@ -611,9 +611,9 @@ async function decodeFrameViaImage(dataUrl: string): Promise<{ frame: CanvasImag
     return { frame: canvas, width, height };
 }
 
-export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown, ctx: unknown) => Promise<GifCreatorResult> {
+export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) => Promise<GifCreatorResult> {
     const timerApi = deps.timerApi ?? defaultGifTimerApi;
-    return async (rawParams: unknown, _ctx: unknown): Promise<GifCreatorResult> => {
+    return async (rawParams: unknown): Promise<GifCreatorResult> => {
         const parsed = parseParams(rawParams);
         switch(parsed.action) {
             case 'start_recording': {

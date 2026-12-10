@@ -1,120 +1,176 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { isolateRefMap } from '../../helpers/ref-map';
-import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
-import { refMap, resetRefMapForTesting } from '@/extension/dom';
+import { isolateRefState } from '../../helpers/ref-hwm';
+import { ErrorCode, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { refHwm } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
 
-isolateRefMap();
-
-const MCP_A   = 'test-mcp-a';
-const TEST_CTX = { mcpUuid: MCP_A };
+isolateRefState();
 
 describe('form_input', () => {
-    it('resolves the ref via the ref-map and applies the value', async () => {
-        resetRefMapForTesting();
-        // RefMap.selector stores the ISOLATED-world registry key (`inj_<N>`)
-        // produced by `findInjected` / `readPageInjected` — NOT a CSS
-        // selector. The field name is legacy from before commit b1929ec
-        // moved the registry into ISOLATED.
-        const entry = refMap.allocate(1, MCP_A, 'inj_0');
+    it('passes the ref number to the page (ISOLATED world) and applies the value', async () => {
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: true, value: 'hello' } }],
+            executeScriptStub: () => [{ result: { applied: true, value: 'hello', counter: 4 } }],
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: 'hello', tabId: 1 }, TEST_CTX);
-        expect(result.applied).toBe(true);
-        expect(result.ref).toBe(entry.refId);
-        expect(result.value).toBe('hello');
-        // The handler forwards the registry key verbatim as `refKey` to the
-        // ISOLATED-world injected helper. (Pre-cluster-1 the field was
-        // `selector` and the helper ran in MAIN — both have changed.)
-        const args = browser.calls.executeScript[0]?.args[0] as { refKey: string, value: unknown } | undefined;
-        expect(args?.refKey).toBe('inj_0');
+        const handler = buildFormInputHandler({ browser, refHwm });
+        const result = await handler({ ref: 'ref_4', value: 'hello', tabId: 1 });
+        expect(result).toEqual({ ref: 'ref_4', value: 'hello', applied: true });
+        const call = browser.calls.executeScript[0];
+        expect(call?.args).toEqual([{ ref: 4, value: 'hello' }]);
         // ISOLATED is mandatory: MAIN world has no visibility into the
-        // `__csc_ref_registry__v1` WeakMap that resolves `inj_<N>` keys.
-        expect(browser.calls.executeScript[0]?.world).toBe('ISOLATED');
+        // `__csc_ref_registry__v3` registry the number resolves in.
+        expect(call?.world).toBe('ISOLATED');
+        expect(call?.target).toEqual({ tabId: 1 });
     });
 
     it('handles boolean values for checkboxes', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_3');
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: true, value: true } }],
+            executeScriptStub: () => [{ result: { applied: true, value: true, counter: 3 } }],
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: true, tabId: 1 }, TEST_CTX);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        const result = await handler({ ref: 'ref_3', value: true, tabId: 1 });
         expect(result.value).toBe(true);
     });
 
-    it('throws RefUnknownError when the ref is not in the map (L-02)', async () => {
-        // L-02: `RefMap.resolve` returned undefined — the model either
-        // invented the id, copied it across tab/MCP scopes, or the scope
-        // was evicted. Distinct from `RefStaleError` (the entry was
-        // present but the live DOM element is gone).
-        resetRefMapForTesting();
+    it('does not send an hwm: form_input only looks refs up', async () => {
+        refHwm.observe(10);
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: true, value: 'x', counter: 10 } }],
+        });
+        await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_2', value: 'x', tabId: 1 });
+        expect(Object.keys(browser.calls.executeScript[0]?.args[0] as object)).toEqual(['ref', 'value']);
+    });
+
+    it('has no per-session scope: the handler takes only the params', () => {
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_999', value: 'x', tabId: 1 }, TEST_CTX))
+        expect(buildFormInputHandler({ browser, refHwm }).length).toBe(1);
+    });
+
+    // ─── high-water mark ─────────────────────────────────────────────────
+
+    it('observes the returned counter on success', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: true, value: 'x', counter: 17 } }],
+        });
+        await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_3', value: 'x', tabId: 8 });
+        expect(refHwm.get()).toBe(17);
+    });
+
+    it('is max-wins: a lower returned counter never lowers the mark', async () => {
+        refHwm.observe(40);
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: true, value: 'x', counter: 5 } }],
+        });
+        await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_3', value: 'x', tabId: 8 });
+        expect(refHwm.get()).toBe(40);
+    });
+
+    it('observes the counter on a miss too, before classifying it', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 6 } }],
+        });
+        await expect(buildFormInputHandler({ browser, refHwm })({ ref: 'ref_5', value: 'x', tabId: 2 }))
+            .rejects.toBeInstanceOf(RefStaleError);
+        expect(refHwm.get()).toBe(6);
+    });
+
+    // ─── ref_stale vs ref_unknown ────────────────────────────────────────
+
+    it('a miss with N below the mark is ref_stale, with the reason element-not-found', async () => {
+        refHwm.observe(10);
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 10 } }],
+        });
+        const err = await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_3', value: 'x', tabId: 1 })
+            .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).code).toBe(ErrorCode.RefStale);
+        expect((err as RefStaleError).data).toEqual({ ref: 'ref_3', tabId: 1, reason: 'element-not-found' });
+        expect((err as RefStaleError).message).toContain('form_input');
+    });
+
+    it('a miss with a disconnected element is ref_stale with the reason disconnected', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'disconnected', counter: 5 } }],
+        });
+        const err = await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_5', value: 'x', tabId: 1 })
+            .catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).data).toEqual({ ref: 'ref_5', tabId: 1, reason: 'disconnected' });
+    });
+
+    it('N equal to the mark is stale; N one above both the mark and the counter is unknown', async () => {
+        refHwm.observe(10);
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 4 } }],
+        });
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_10', value: 'x', tabId: 1 })).rejects.toBeInstanceOf(RefStaleError);
+        const err = await handler({ ref: 'ref_11', value: 'x', tabId: 1 }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefUnknownError);
+        expect((err as RefUnknownError).code).toBe(ErrorCode.RefUnknown);
+        expect((err as RefUnknownError).data).toEqual({ ref: 'ref_11', tabId: 1 });
+    });
+
+    it('classifies against max(mark, returned counter): a counter above the mark makes N <= counter stale', async () => {
+        // A fresh background page (mark 0) talking to a page that already
+        // issued up to 20: ref_15 was issued, so it is stale, not unknown.
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 20 } }],
+        });
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_15', value: 'x', tabId: 1 })).rejects.toBeInstanceOf(RefStaleError);
+        await expect(handler({ ref: 'ref_21', value: 'x', tabId: 1 })).rejects.toBeInstanceOf(RefUnknownError);
+    });
+
+    it('a ref above both the mark and the counter is ref_unknown', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 0 } }],
+        });
+        await expect(buildFormInputHandler({ browser, refHwm })({ ref: 'ref_999', value: 'x', tabId: 1 }))
             .rejects.toBeInstanceOf(RefUnknownError);
     });
 
-    it('throws RefStaleError when the page-world registry no longer has the element (L-02)', async () => {
-        // L-02: the RefMap entry exists (background-side) but the
-        // ISOLATED-world `__csc_ref_registry__v1` lookup returns no
-        // connected element. The injected helper signals this via
-        // `reason: 'ref-stale'`, and the handler escalates to a wire-level
-        // `RefStaleError` (`code: ref_stale`).
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_42');
+    it('the mark is global: a ref issued in another tab (or a closed tab) is stale here, never unknown', async () => {
+        refHwm.observe(50);
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'ref-stale' } }],
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 0 } }],
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefStaleError);
+        const err = await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_7', value: 'x', tabId: 2 }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).message).toContain('issued in another tab');
     });
 
-    it('rejects ref that does not match the allowlist (selector-injection guard)', async () => {
-        // Allowlist enforcement at the parse boundary: even though the
-        // page-world helper never uses `args.refKey` as a CSS selector
-        // any more (it's a registry key, not a selector), the allowlist
-        // still rejects non-`ref_<digits>` values so a future regression
-        // that re-introduced a selector path can't sneak through. The
-        // boundary throws the legacy `InvalidRefError` (parse-time
-        // rejection — the value never reached the RefMap or registry).
-        resetRefMapForTesting();
+    // ─── format validation ───────────────────────────────────────────────
+
+    it('rejects ref that does not match the allowlist before any executeScript', async () => {
+        // Allowlist enforcement at the parse boundary: the ref's number is
+        // sent to the page as a registry key, so only `ref_<digits>` passes.
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'x"],*[id="', value: 'x', tabId: 1 }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ ref: 'ref_abc', value: 'x', tabId: 1 }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
-        await expect(handler({ ref: '', value: 'x', tabId: 1 }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidRefError);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        for(const ref of ['x"],*[id="', 'ref_abc', '', 'ref_', 'ref_-1', 'ref_1.5', 'inj_3', ' ref_1', 'ref_1 ']) {
+            await expect(handler({ ref, value: 'x', tabId: 1 })).rejects.toBeInstanceOf(InvalidRefError);
+        }
+        expect(browser.calls.executeScript).toHaveLength(0);
     });
 
     it('throws InvalidRefError for missing ref', async () => {
-        // Post-validateRefId rollout: an absent or non-string ref is
-        // rejected by the allowlist (parse-time, before RefMap lookup).
-        resetRefMapForTesting();
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ value: 'x', tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ value: 'x', tabId: 1 })).rejects.toBeInstanceOf(InvalidRefError);
+        expect(browser.calls.executeScript).toHaveLength(0);
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {
-        resetRefMapForTesting();
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: 'x' }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_1', value: 'x' })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for invalid value type (object)', async () => {
-        resetRefMapForTesting();
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: {}, tabId: 1 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_1', value: {}, tabId: 1 })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     // ─── string[] value (review pass #14 fix #2) ─────────────────────────
@@ -123,111 +179,79 @@ describe('form_input', () => {
     // accepts `string|number|boolean` only, but the Safari connector lifts
     // `value` to `oneOf: [string, boolean, number, string[]]` so the
     // multi-select REPLACE-semantics path in `injected-form-input` is
-    // reachable from the wire. Without the lift the array branch would be
-    // unreachable dead code. See `docs/PROTOCOL.md` "Safari-specific
+    // reachable from the wire. See `docs/PROTOCOL.md` "Safari-specific
     // schema differences".
 
     it('accepts string[] for <select multiple> REPLACE semantics (fix-up #14 fix #2)', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_1');
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: true, value: 'a,c' } }],
+            executeScriptStub: () => [{ result: { applied: true, value: 'a,c', counter: 1 } }],
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: ['a', 'c'], tabId: 1 }, TEST_CTX);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        const result = await handler({ ref: 'ref_1', value: ['a', 'c'], tabId: 1 });
         expect(result.applied).toBe(true);
         // Round-trip: page returns comma-joined selectedValues; handler
         // forwards verbatim.
         expect(result.value).toBe('a,c');
-        // The handler MUST forward the array shape verbatim to the page-
-        // world helper. Pre-fix the validation rejected the array before
-        // it could reach executeScript.
-        const args = browser.calls.executeScript[0]?.args[0] as { refKey: string, value: unknown };
-        expect(args.value).toEqual(['a', 'c']);
+        // The array shape reaches the page verbatim.
+        expect(browser.calls.executeScript[0]?.args[0]).toEqual({ ref: 1, value: ['a', 'c'] });
     });
 
     it('rejects mixed-type arrays (e.g. [string, number]) with InvalidParamsError (fix-up #14 fix #2)', async () => {
-        // The schema allows `string[]` only; a mixed array would create
-        // ambiguity (does `1` mean the string `"1"` for option matching?).
-        // The strict shape avoids that ambiguity.
-        resetRefMapForTesting();
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: ['a', 1], tabId: 1 }, TEST_CTX))
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_1', value: ['a', 1], tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('rejects array of non-strings (e.g. [number, number]) with InvalidParamsError (fix-up #14 fix #2)', async () => {
-        resetRefMapForTesting();
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: 'ref_1', value: [1, 2], tabId: 1 }, TEST_CTX))
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_1', value: [1, 2], tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
-    it('accepts an empty string[] (no-op REPLACE that deselects everything will surface as no-matching-option)', async () => {
-        // An empty array is a valid `string[]` per the schema; the page-
-        // world helper sees `requested = []`, the match-set is empty, and
-        // the no-match path returns `applied: false, reason:
-        // 'no-matching-option'`. This pins that the boundary doesn't
-        // reject empty arrays — the page-world helper handles them.
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_1');
+    it('accepts an empty string[] and surfaces the page no-matching-option reason', async () => {
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option' } }],
+            executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option', counter: 1 } }],
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: [], tabId: 1 }, TEST_CTX);
+        const handler = buildFormInputHandler({ browser, refHwm });
+        const result = await handler({ ref: 'ref_1', value: [], tabId: 1 });
         expect(result.applied).toBe(false);
         expect(result.reason).toBe('no-matching-option');
     });
 
     it('rejects string[] longer than MAX_FORM_INPUT_ARRAY_LENGTH (review pass #14 OOM cap)', async () => {
-        // Hostile or buggy producer hands us a 10k-element array; without
-        // the cap, the page-world helper would build a Set of every entry
-        // and burn memory before realizing nothing matches. The boundary
-        // cap rejects anything above 64 with a clear InvalidParamsError so
-        // the caller can fall back to per-option calls.
-        resetRefMapForTesting();
-        refMap.allocate(1, MCP_A, 'inj_1');
         const browser = createMockBrowserApi();
-        const handler = buildFormInputHandler({ browser, refMap });
+        const handler = buildFormInputHandler({ browser, refHwm });
         const oversized = Array.from({ length: 65 }, (_, i) => `opt-${i.toString()}`);
-        await expect(handler({ ref: 'ref_1', value: oversized, tabId: 1 }, TEST_CTX))
+        await expect(handler({ ref: 'ref_1', value: oversized, tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
-        // Cap boundary: exactly 64 must pass through (we'd accept it
-        // even if no options match — the page-world helper handles the
-        // no-match path; for this test the executeScript stub satisfies
-        // the round-trip so we just need the boundary not to reject).
+        expect(browser.calls.executeScript).toHaveLength(0);
+        // Exactly 64 passes the boundary.
         const browserAtLimit = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option' } }],
+            executeScriptStub: () => [{ result: { applied: false, value: '', reason: 'no-matching-option', counter: 1 } }],
         });
-        const handlerAtLimit = buildFormInputHandler({ browser: browserAtLimit, refMap });
         const atLimit = Array.from({ length: 64 }, (_, i) => `opt-${i.toString()}`);
-        const result = await handlerAtLimit({ ref: 'ref_1', value: atLimit, tabId: 1 }, TEST_CTX);
+        const result = await buildFormInputHandler({ browser: browserAtLimit, refHwm })({ ref: 'ref_1', value: atLimit, tabId: 1 });
         expect(result.applied).toBe(false);
     });
 
-    it('reports applied=false when the page reports no-matching-option', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_7');
+    it('reports applied=false when the page reports no-matching-option (not a ref miss)', async () => {
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'no-matching-option' } }],
+            executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'no-matching-option', counter: 7 } }],
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        const result = await handler({ ref: entry.refId, value: 'x', tabId: 1 }, TEST_CTX);
-        expect(result.applied).toBe(false);
-        expect(result.reason).toBe('no-matching-option');
+        const handler = buildFormInputHandler({ browser, refHwm });
+        const result = await handler({ ref: 'ref_7', value: 'x', tabId: 1 });
+        expect(result).toEqual({ ref: 'ref_7', value: 'x', applied: false, reason: 'no-matching-option' });
+        expect(refHwm.get()).toBe(7);
     });
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(99, MCP_A, 'inj_99');
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
-        const handler = buildFormInputHandler({ browser, refMap });
-        await expect(handler({ ref: entry.refId, value: 'x', tabId: 99 }, TEST_CTX))
+        const handler = buildFormInputHandler({ browser, refHwm });
+        await expect(handler({ ref: 'ref_1', value: 'x', tabId: 99 }))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 });

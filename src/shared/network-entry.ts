@@ -1,0 +1,48 @@
+/**
+ * The captured network entry: the one definition shared by the shim that
+ * records it (`ext-shims`, `CapturedNetworkRequest`) and the drain handler that
+ * serves it (`ext-drains`, `DrainNetworkEntry`). Both consumers may import
+ * only `shared`, so the shape lives here rather than being declared twice.
+ *
+ * The shape matches the upstream `read_network_requests` tool fairly closely
+ * so the drain handler can pass it through after light filtering.
+ *
+ * `TType` is the request kind: the shim records only `'fetch' | 'xhr'`; the
+ * drain handler accepts any string.
+ */
+export interface NetworkEntry<TType extends string = string> {
+    /** `Date.now()` at request start. */
+    t:                  number
+    /** Populated on completion (success or error). */
+    durationMs?:        number
+    type:               TType
+    method:             string
+    url:                string
+    requestHeaders?:    Record<string, string>
+    requestBody?:       string | null
+    /**
+     * `true` when the captured `requestBody` was truncated to fit within the
+     * MAX_BODY_BYTES cap. Mirrors {@link responseTruncated} so callers can
+     * distinguish a body that legitimately ends at the cap from one that
+     * was cut. Only applies to readable string bodies — `[unread body: …]`
+     * placeholders are never truncated and do not set this flag.
+     */
+    requestTruncated?:  boolean
+    status?:            number
+    responseHeaders?:   Record<string, string>
+    responseBody?:      string
+    responseTruncated?: boolean
+    /** Network error / aborted, if the request never produced a response. */
+    error?:             string
+    /**
+     * Set when OUR capture machinery skipped or failed an observation of this
+     * request (as opposed to {@link error}, which is the request's own
+     * failure). Format: `<stage>: <reason>`, multiple failures joined with
+     * `; `, capped at 256 characters (whole items only). Both parts come from
+     * a fixed vocabulary that never carries page-supplied text. The page's
+     * request/response were NOT affected; fields the failing stage would have
+     * populated may be missing or partial. Request-side/diagnostic, so every
+     * `details` projection keeps it.
+     */
+    captureError?:      string
+}

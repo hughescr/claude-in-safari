@@ -12,10 +12,9 @@ import {
     redactUrl,
     REDACTED_PLACEHOLDER
 } from '@/extension/shims';
-// Deep import: `findCleanCutPoint` is an internal helper; we test it directly
-// rather than re-exporting via the barrel because callers should use
-// `truncateToBytes` / `streamCapBody` and not depend on the exact algorithm.
-import { findCleanCutPoint } from '@/extension/shims/network';
+// `findCleanCutPoint` (the network shim's and `get_page_text`'s UTF-8 cut)
+// lives in `src/utils`; tested directly here for the capture-path cases.
+import { findCleanCutPoint } from '@/utils';
 
 interface ReceivedNet {
     entry: CapturedNetworkRequest

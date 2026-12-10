@@ -35,6 +35,7 @@
  * network-shim body cap.
  */
 
+import { truncateToUtf8Bytes, utf8ByteLength } from '../../utils';
 import { dispatchCaptured } from './dispatch';
 import { safeSerialize } from './safe-serialize';
 
@@ -62,50 +63,6 @@ export const MAX_ENTRY_BYTES = 16 * 1024;
 
 const TRUNCATED_SUFFIX = '…[truncated]';
 const ENTRY_TRUNCATED_MARKER = `[entry truncated: total exceeded ${MAX_ENTRY_BYTES / 1024}KB]`;
-
-/**
- * Shared encoder/decoder used to measure UTF-8 byte length and to truncate
- * strings on a character boundary. Both are stateless, so a single module-level
- * instance is fine.
- */
-const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder('utf-8');
-
-/** UTF-8 byte length of a string. */
-function byteLength(str: string): number {
-    return utf8Encoder.encode(str).length;
-}
-
-/**
- * Truncate `str` so its UTF-8 encoding fits within `maxBytes`, never breaking
- * mid-character. The returned string's {@link byteLength} is guaranteed
- * `<= maxBytes`.
- *
- * Strategy: encode once, then walk the byte buffer back from `maxBytes` past
- * any trailing UTF-8 continuation bytes (`10xxxxxx`, range 0x80-0xBF). The
- * resulting prefix ends on a complete character boundary. We deliberately do
- * NOT use the `TextDecoder` "drop invalid sequence" trick: a non-fatal decoder
- * substitutes U+FFFD (3 bytes) for the partial sequence, which can push the
- * decoded byte count *back over* `maxBytes`.
- */
-function truncateToBytes(str: string, maxBytes: number): string {
-    const encoded = utf8Encoder.encode(str);
-    if(encoded.length <= maxBytes) {
-        return str;
-    }
-    let cut = maxBytes;
-    // Continuation bytes: 0b10xxxxxx (0x80-0xBF). Step back so long as the
-    // byte at `cut` is a continuation byte — that means the cut is mid-
-    // character, so we'd be excluding the trailing partial codepoint.
-    // Stops when `cut` hits zero (degenerate empty-prefix case for a too-
-    // tight cap) or when `cut` lands on a leading byte (range 0x00-0x7F or
-    // 0xC0-0xFF, equivalently `byte & 0xC0 !== 0x80`).
-    // eslint-disable-next-line no-bitwise -- bitwise is the natural way to test UTF-8 byte category; this is the precise standard formulation.
-    while(cut > 0 && encoded[cut] !== undefined && (encoded[cut]! & 0xC0) === 0x80) {
-        cut -= 1;
-    }
-    return utf8Decoder.decode(encoded.slice(0, cut));
-}
 
 /** Levels we hook. Matches the upstream `read_console_messages` schema. */
 export const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
@@ -391,11 +348,11 @@ function capEntryTotal(args: unknown[]): unknown[] {
 
 function approximateByteLength(value: unknown): number {
     if(typeof value === 'string') {
-        return byteLength(value);
+        return utf8ByteLength(value);
     }
     try {
         const json = JSON.stringify(value);
-        return typeof json === 'string' ? byteLength(json) : 0;
+        return typeof json === 'string' ? utf8ByteLength(json) : 0;
     } catch{
         return 0;
     }
@@ -418,9 +375,9 @@ function approximateByteLength(value: unknown): number {
  */
 function capArgSize(value: unknown): unknown {
     if(typeof value === 'string') {
-        return byteLength(value) <= MAX_ARG_BYTES
+        return utf8ByteLength(value) <= MAX_ARG_BYTES
             ? value
-            : truncateToBytes(value, MAX_ARG_BYTES) + TRUNCATED_SUFFIX;
+            : truncateToUtf8Bytes(value, MAX_ARG_BYTES) + TRUNCATED_SUFFIX;
     }
     let serialized: string | undefined;
     try {
@@ -431,10 +388,10 @@ function capArgSize(value: unknown): unknown {
     } catch{
         return value;
     }
-    if(typeof serialized !== 'string' || byteLength(serialized) <= MAX_ARG_BYTES) {
+    if(typeof serialized !== 'string' || utf8ByteLength(serialized) <= MAX_ARG_BYTES) {
         return value;
     }
-    return truncateToBytes(serialized, MAX_ARG_BYTES) + TRUNCATED_SUFFIX;
+    return truncateToUtf8Bytes(serialized, MAX_ARG_BYTES) + TRUNCATED_SUFFIX;
 }
 
 function readLocationHref(): string | undefined {

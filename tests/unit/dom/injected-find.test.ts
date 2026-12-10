@@ -7,12 +7,23 @@
  * Pin points:
  *   1. No DOM mutation — no `setAttribute`, no `dataset` writes.
  *      The WeakMap registry stores element identity without touching the DOM.
- *   2. Element identity preserved — re-registering the same Element returns
- *      the same `inj_<N>` key (idempotent).
- *   3. Registry key format is `inj_<N>` (not a CSS selector).
+ *   2. Permanent refs — an element keeps its `ref_<N>` across repeated calls,
+ *      and a second find never resets the numbering.
+ *   3. Numbering — starts at 1 on a fresh registry with hwm 0, continues
+ *      above the tab's `hwm`, and the result reports the registry `counter`.
+ *
+ * `findInjected` is called the way its handler calls it
+ * (`installingRegistry`): a page without a registry gets one installed and
+ * the call is repeated. The bare sentinel path is covered in
+ * `tests/unit/dom/injected-ref-registry.test.ts`.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { findInjected } from '@/extension/dom/injected-find';
+import { installedRefRegistry, installingRegistry, isolateRefState, numberElement, refRegistry } from '../../helpers/ref-hwm';
+import { findInjected as rawFindInjected } from '@/extension/dom/injected-find';
+
+isolateRefState();
+
+const findInjected = installingRegistry(rawFindInjected);
 
 /**
  * Minimal text-node fake. `textContentSkippingScripts` walks `Node.childNodes`
@@ -78,7 +89,7 @@ class FakeElement {
         // Mirror the DOM: textContent concatenates *all* descendant text, even
         // the source of `<script>` / `<style>` children. The fix under test
         // is that the walker no longer calls this getter directly; it uses
-        // `textContentSkippingScripts` which respects skipTags. We keep this
+        // `textContentSkippingScripts`, which skips `isNonContentTag` tags. We keep this
         // getter polluting to make the regression observable.
         const childText = this.children.map(c => c.textContent).join('');
         return this.inheritedTextContent + childText;
@@ -109,11 +120,16 @@ function makeDoc(elements: FakeElement[]): FakeDocument {
     return { body };
 }
 
-/**
- * Registry key used by the page-world WeakMap registry.
- * Must match the `REGISTRY_KEY` constant inside `findInjected` / `readPageInjected`.
- */
-const REGISTRY_KEY = '__csc_ref_registry__v1';
+/** The page-world registry (`globalThis.__csc_ref_registry__v3`), keyed by fake elements. */
+interface TestRegistry {
+    elToId:  WeakMap<object, number>
+    idToRef: Map<number, WeakRef<object>>
+    counter: number
+}
+
+function readRegistry(): TestRegistry | undefined {
+    return refRegistry();
+}
 
 function installDocument(doc: FakeDocument): () => void {
     const root = globalThis as Record<string, unknown>;
@@ -123,8 +139,6 @@ function installDocument(doc: FakeDocument): () => void {
     const prevHtmlEl = root.HTMLElement;
     const hadCss = Object.hasOwn(root, 'CSS');
     const prevCss = root.CSS;
-    const hadRegistry = Object.hasOwn(root, REGISTRY_KEY);
-    const prevRegistry = root[REGISTRY_KEY];
     root.document = doc;
     // HTMLElement is NOT set to FakeElement here — the new implementation
     // does not use `el instanceof HTMLElement` at all. We keep a no-op
@@ -136,8 +150,6 @@ function installDocument(doc: FakeDocument): () => void {
             return value.replaceAll(/[^\w-]/g, (c: string) => `\\${c}`);
         },
     };
-    // Always reset the registry between tests to ensure isolation.
-    delete root[REGISTRY_KEY];
     return () => {
         if(had) {
             root.document = prev;
@@ -153,11 +165,6 @@ function installDocument(doc: FakeDocument): () => void {
             root.CSS = prevCss;
         } else {
             delete root.CSS;
-        }
-        if(hadRegistry) {
-            root[REGISTRY_KEY] = prevRegistry;
-        } else {
-            delete root[REGISTRY_KEY];
         }
     };
 }
@@ -190,7 +197,7 @@ describe('findInjected — WeakMap registry discipline', () => {
         const doc = makeDoc(elements);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'click me', limit: 20 });
+        const result = findInjected({ query: 'click me', limit: 20, hwm: 0 });
 
         expect(result.matches).toHaveLength(20);
         expect(result.total).toBe(100);
@@ -207,7 +214,7 @@ describe('findInjected — WeakMap registry discipline', () => {
         const doc = makeDoc(elements);
         restore = installDocument(doc);
 
-        findInjected({ query: 'go', limit: 5 });
+        findInjected({ query: 'go', limit: 5, hwm: 0 });
 
         for(const el of elements) {
             // eslint-disable-next-line unicorn/prefer-dom-node-dataset -- FakeElement has no .dataset; testing that no attribute was stamped
@@ -216,38 +223,52 @@ describe('findInjected — WeakMap registry discipline', () => {
         }
     });
 
-    it('returns registry keys shaped `inj_<N>` (not CSS attribute selectors)', () => {
+    it('returns refs shaped `ref_<N>`, numbered from 1 on a fresh registry with hwm 0, with no selector field', () => {
         const elements: FakeElement[] = Array.from({ length: 3 }, () =>
             new FakeElement('button', { textContent: 'go' })
         );
         const doc = makeDoc(elements);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'go', limit: 5 });
+        const result = findInjected({ query: 'go', limit: 5, hwm: 0 });
         expect(result.matches).toHaveLength(3);
+        expect(result.matches.map(m => m.refId).toSorted((a, b) => a.localeCompare(b))).toEqual(['ref_1', 'ref_2', 'ref_3']);
+        expect(result.counter).toBe(3);
         for(const m of result.matches) {
-            expect(m.refId).toMatch(/^inj_\d+$/);
-            expect(m.selector).toMatch(/^inj_\d+$/);
-            // Must NOT look like a CSS selector.
-            expect(m.refId.startsWith('[data-claude-ref=')).toBe(false);
-            expect(m.refId.startsWith('#')).toBe(false);
+            expect(m.refId).toMatch(/^ref_\d+$/);
+            expect(Object.hasOwn(m, 'selector')).toBe(false);
         }
     });
 
-    it('zero matches: registers nothing', () => {
+    it('creates the registry with the numeric elToId / idToRef shape under `__csc_ref_registry__v3`', () => {
+        const el = new FakeElement('button', { textContent: 'hello' });
+        const doc = makeDoc([el]);
+        restore = installDocument(doc);
+
+        findInjected({ query: 'hello', limit: 20, hwm: 0 });
+
+        const registry = readRegistry();
+        expect(registry).toBeDefined();
+        expect(registry?.elToId).toBeInstanceOf(WeakMap);
+        expect(registry?.idToRef).toBeInstanceOf(Map);
+        expect(registry?.elToId.get(el)).toBe(1);
+        expect(registry?.idToRef.get(1)?.deref()).toBe(el);
+        expect(registry?.counter).toBe(1);
+    });
+
+    it('zero matches: registers nothing and reports counter 0', () => {
         const elements: FakeElement[] = Array.from({ length: 10 }, () =>
             new FakeElement('div', { textContent: 'unrelated content' })
         );
         const doc = makeDoc(elements);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'nomatch', limit: 20 });
+        const result = findInjected({ query: 'nomatch', limit: 20, hwm: 0 });
         expect(result.matches).toHaveLength(0);
         expect(result.total).toBe(0);
+        expect(result.counter).toBe(0);
         // Registry must be empty (or not created at all).
-        const registry = (globalThis as Record<string, unknown>)[REGISTRY_KEY] as
-            { idToRef?: Map<string, unknown> } | undefined;
-        expect(registry?.idToRef?.size ?? 0).toBe(0);
+        expect(readRegistry()?.idToRef.size ?? 0).toBe(0);
     });
 
     it('registers only survivors, not pre-slice candidates', () => {
@@ -258,31 +279,52 @@ describe('findInjected — WeakMap registry discipline', () => {
         const doc = makeDoc(elements);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'click me', limit: 3 });
+        const result = findInjected({ query: 'click me', limit: 3, hwm: 0 });
         expect(result.matches).toHaveLength(3);
+        expect(result.total).toBe(10);
 
-        const registry = (globalThis as Record<string, unknown>)[REGISTRY_KEY] as
-            { idToRef?: Map<string, unknown> } | undefined;
         // Exactly 3 entries in the registry (only survivors were registered).
-        expect(registry?.idToRef?.size ?? 0).toBe(3);
+        expect(readRegistry()?.idToRef.size ?? 0).toBe(3);
+        expect(result.counter).toBe(3);
     });
 
-    it('re-registering the same element returns the same refId (idempotent)', () => {
+    it('an element keeps its ref across repeated finds (idempotent)', () => {
         const el = new FakeElement('button', { textContent: 'hello' });
         const doc = makeDoc([el]);
         restore = installDocument(doc);
 
         // Two separate find calls on the same page with the same element.
-        const result1 = findInjected({ query: 'hello', limit: 20 });
-        const result2 = findInjected({ query: 'hello', limit: 20 });
+        const result1 = findInjected({ query: 'hello', limit: 20, hwm: 0 });
+        const result2 = findInjected({ query: 'hello', limit: 20, hwm: 0 });
 
         expect(result1.matches).toHaveLength(1);
         expect(result2.matches).toHaveLength(1);
         // Same element must get the same refId both times.
-        expect(result1.matches[0]?.refId).toBe(result2.matches[0]?.refId);
+        expect(result1.matches[0]?.refId).toBe('ref_1');
+        expect(result2.matches[0]?.refId).toBe('ref_1');
+        expect(result2.counter).toBe(1);
     });
 
-    it('different elements get different refIds', () => {
+    it('keeps the ref when the element moves in document order between finds', () => {
+        const el = new FakeElement('button', { textContent: 'hello world' });
+        const other = new FakeElement('a', { textContent: 'hello there' });
+        const doc = makeDoc([el, other]);
+        restore = installDocument(doc);
+
+        const first = findInjected({ query: 'hello world', limit: 20, hwm: 0 });
+        const firstRef = first.matches[0]?.refId;
+        expect(firstRef).toBe('ref_1');
+
+        // Move the element to the end of the document order.
+        doc.body.querySelectorAll = (): Iterable<FakeElement> => [other, el];
+        const second = findInjected({ query: 'hello world', limit: 20, hwm: 0 });
+        expect(second.matches.find(m => m.tagName === 'BUTTON')?.refId).toBe(firstRef);
+        // The other element is numbered after, never renumbering `el`.
+        const third = findInjected({ query: 'hello there', limit: 20, hwm: 0 });
+        expect(third.matches.find(m => m.tagName === 'A')?.refId).toBe('ref_2');
+    });
+
+    it('different elements get different refs', () => {
         const elements: FakeElement[] = [
             new FakeElement('button', { textContent: 'click' }),
             new FakeElement('a', { textContent: 'click' }),
@@ -290,10 +332,126 @@ describe('findInjected — WeakMap registry discipline', () => {
         const doc = makeDoc(elements);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'click', limit: 20 });
+        const result = findInjected({ query: 'click', limit: 20, hwm: 0 });
         expect(result.matches).toHaveLength(2);
         const ids = result.matches.map(m => m.refId);
         expect(new Set(ids).size).toBe(2);
+    });
+
+    it('a second find does NOT reset the numbering: new elements continue after the earlier ones', () => {
+        const first = new FakeElement('button', { textContent: 'alpha' });
+        const second = new FakeElement('button', { textContent: 'beta' });
+        const doc = makeDoc([first, second]);
+        restore = installDocument(doc);
+
+        const r1 = findInjected({ query: 'alpha', limit: 20, hwm: 0 });
+        const r2 = findInjected({ query: 'beta', limit: 20, hwm: 0 });
+        const r3 = findInjected({ query: 'alpha', limit: 20, hwm: 0 });
+
+        expect(r1.matches[0]?.refId).toBe('ref_1');
+        expect(r2.matches[0]?.refId).toBe('ref_2');
+        expect(r3.matches[0]?.refId).toBe('ref_1');
+        expect(r3.counter).toBe(2);
+    });
+
+    it('a fresh registry with hwm 40 issues 41 next, and reports counter 41', () => {
+        const el = new FakeElement('button', { textContent: 'go' });
+        const doc = makeDoc([el]);
+        restore = installDocument(doc);
+
+        const result = findInjected({ query: 'go', limit: 20, hwm: 40 });
+
+        expect(result.matches[0]?.refId).toBe('ref_41');
+        expect(result.counter).toBe(41);
+        expect(readRegistry()?.idToRef.has(41)).toBe(true);
+    });
+
+    it('ignores an hwm lower than the registry counter (max wins)', () => {
+        const a = new FakeElement('button', { textContent: 'alpha' });
+        const b = new FakeElement('button', { textContent: 'beta' });
+        const c = new FakeElement('button', { textContent: 'gamma' });
+        const doc = makeDoc([a, b, c]);
+        restore = installDocument(doc);
+
+        findInjected({ query: 'alpha', limit: 20, hwm: 0 });
+        findInjected({ query: 'beta', limit: 20, hwm: 0 });
+        // Counter is 2; a stale hwm of 1 must not pull the next number back.
+        const result = findInjected({ query: 'gamma', limit: 20, hwm: 1 });
+
+        expect(result.matches[0]?.refId).toBe('ref_3');
+        expect(result.counter).toBe(3);
+    });
+
+    it('an hwm above the counter wins for new elements but does not renumber known ones', () => {
+        const a = new FakeElement('button', { textContent: 'alpha' });
+        const b = new FakeElement('button', { textContent: 'beta' });
+        const doc = makeDoc([a, b]);
+        restore = installDocument(doc);
+
+        findInjected({ query: 'alpha', limit: 20, hwm: 0 });
+        const known = findInjected({ query: 'alpha', limit: 20, hwm: 100 });
+        expect(known.matches[0]?.refId).toBe('ref_1');
+        // A known element does not allocate, so the counter is unchanged.
+        expect(known.counter).toBe(1);
+        const fresh = findInjected({ query: 'beta', limit: 20, hwm: 100 });
+        expect(fresh.matches[0]?.refId).toBe('ref_101');
+    });
+
+    it('shares numbers with read_page: an element numbered there keeps that number in find', () => {
+        const el = new FakeElement('button', { textContent: 'shared' });
+        const doc = makeDoc([el]);
+        restore = installDocument(doc);
+
+        // Pre-number the element exactly as readPageInjected would have.
+        expect(numberElement(el, 6)).toBe(7);
+
+        const result = findInjected({ query: 'shared', limit: 20, hwm: 0 });
+
+        expect(result.matches[0]?.refId).toBe('ref_7');
+        expect(result.counter).toBe(7);
+    });
+
+    describe('the reserve is absolute (hwm + limit) when the page\'s counter is already above hwm', () => {
+        function fiveMatches(): FakeElement[] {
+            const els = Array.from({ length: 5 }, (_, i) => new FakeElement('button', { textContent: `pick ${i.toString()}` }));
+            restore = installDocument(makeDoc(els));
+            return els;
+        }
+
+        it('numbers new matches only up to hwm + limit and leaves the rest out, counted in unnumbered', () => {
+            fiveMatches();
+            // Newer turns numbered this tab up to 12; a late call given hwm 10
+            // with limit 5 may still number 13..15.
+            installedRefRegistry().counter = 12;
+            const result = findInjected({ query: 'pick', limit: 5, hwm: 10 });
+
+            expect(result.matches.map(m => m.refId)).toEqual(['ref_13', 'ref_14', 'ref_15']);
+            expect(result.unnumbered).toBe(2);
+            expect(result.total).toBe(5);
+            expect(result.counter).toBe(15);
+        });
+
+        it('numbers nothing new once the counter is at or above hwm + limit, but still returns matches that have a number', () => {
+            const els = fiveMatches();
+            const known = numberElement(els[1] ?? {}, 0);
+            installedRefRegistry().counter = 30;
+            const result = findInjected({ query: 'pick', limit: 5, hwm: 10 });
+
+            expect(result.matches.map(m => m.refId)).toEqual([`ref_${known.toString()}`]);
+            expect(result.matches[0]?.text).toBe('pick 1');
+            expect(result.unnumbered).toBe(4);
+            expect(result.counter).toBe(30);
+            expect(refRegistry()?.idToRef.size).toBe(1);
+        });
+
+        it('with room below the ceiling every survivor is numbered and unnumbered is 0', () => {
+            fiveMatches();
+            installedRefRegistry().counter = 3;
+            const result = findInjected({ query: 'pick', limit: 10, hwm: 0 });
+
+            expect(result.matches.map(m => m.refId)).toEqual(['ref_4', 'ref_5', 'ref_6', 'ref_7', 'ref_8']);
+            expect(result.unnumbered).toBe(0);
+        });
     });
 
     // ─── defense-in-depth query length cap (review pass #14 fix #3) ──────
@@ -314,14 +472,13 @@ describe('findInjected — WeakMap registry discipline', () => {
         restore = installDocument(doc);
 
         const huge = 'a'.repeat(1025);
-        const result = findInjected({ query: huge, limit: 20 });
+        const result = findInjected({ query: huge, limit: 20, hwm: 0 });
 
         expect(result.matches).toHaveLength(0);
         expect(result.total).toBe(0);
+        expect(result.counter).toBe(0);
         // Registry must be untouched — the cap bails before the DOM walk.
-        const registry = (globalThis as Record<string, unknown>)[REGISTRY_KEY] as
-            { idToRef?: Map<string, unknown> } | undefined;
-        expect(registry?.idToRef?.size ?? 0).toBe(0);
+        expect(readRegistry()?.idToRef.size ?? 0).toBe(0);
         // Also: no setAttribute called on any element.
         for(const el of elements) {
             expect(el.setAttributeCalls).toHaveLength(0);
@@ -336,7 +493,7 @@ describe('findInjected — WeakMap registry discipline', () => {
         restore = installDocument(doc);
 
         const exact = 'z'.repeat(1024);
-        const result = findInjected({ query: exact, limit: 20 });
+        const result = findInjected({ query: exact, limit: 20, hwm: 0 });
 
         expect(result.matches).toHaveLength(0);
         expect(result.total).toBe(0);
@@ -376,7 +533,7 @@ describe('findInjected — text cap and tag filtering', () => {
         const doc = makeDoc([el]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
 
         expect(result.matches.length).toBeGreaterThan(0);
         for(const m of result.matches) {
@@ -403,7 +560,7 @@ describe('findInjected — text cap and tag filtering', () => {
         const doc = makeDoc([form]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
 
         expect(result.matches.length).toBeGreaterThan(0);
         for(const m of result.matches) {
@@ -421,7 +578,7 @@ describe('findInjected — text cap and tag filtering', () => {
         const doc = makeDoc([script, button]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
 
         // The button must appear; the script must not.
         expect(result.matches.some(m => m.tagName === 'BUTTON')).toBe(true);
@@ -435,7 +592,7 @@ describe('findInjected — text cap and tag filtering', () => {
         const doc = makeDoc([style, input]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
 
         expect(result.matches.some(m => m.tagName === 'INPUT')).toBe(true);
         expect(result.matches.some(m => m.tagName === 'STYLE')).toBe(false);
@@ -448,7 +605,7 @@ describe('findInjected — text cap and tag filtering', () => {
         const doc = makeDoc([noscript, template]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
 
         expect(result.matches).toHaveLength(0);
     });
@@ -460,8 +617,9 @@ describe('findInjected — text cap and tag filtering', () => {
 // `executeScript({ world: 'MAIN' })` serializes the function via `.toString()`
 // and evaluates the source text in the page's main world, which has NO access
 // to the extension's module scope. Any identifier that lives outside the
-// function body — such as a module-scope `const PAGE_WORLD_QUERY_CAP` — becomes
-// a `ReferenceError` at runtime in the page world.
+// function body — such as the module-scope `MAX_FIND_QUERY_LENGTH` and
+// `isNonContentTag` — would be a `ReferenceError` at runtime in the page
+// world; the inline-injected-helpers transform pastes them into the body.
 //
 // These tests faithfully reproduce that isolation via `new Function(src)()`:
 // the function is evaluated in a fresh top-level scope where module-private
@@ -474,23 +632,24 @@ describe('findInjected page-world self-containment', () => {
         // Reproduce executeScript({ world: 'MAIN' }) semantics: serialize to
         // string, evaluate in a context that has no access to the module's
         // private identifiers.
-        const src = findInjected.toString();
+        const src = rawFindInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; function source is from our own module
-        const detached = new Function(`return (${src})`)() as typeof findInjected;
+        const detached = installingRegistry(new Function(`return (${src})`)() as typeof rawFindInjected);
 
         const huge = 'a'.repeat(1025);
-        const result = detached({ query: huge, limit: 20 });
+        const result = detached({ query: huge, limit: 20, hwm: 0 });
 
         expect(result.matches).toHaveLength(0);
         expect(result.total).toBe(0);
+        expect(result.counter).toBe(0);
     });
 
     it('runs a happy-path query without ReferenceError in isolated scope', () => {
         // Stand up a minimal fake document with one matching element so the
         // full function body executes (DOM walk, scoring, registry write).
-        const src = findInjected.toString();
+        const src = rawFindInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
-        const detached = new Function(`return (${src})`)() as typeof findInjected;
+        const detached = installingRegistry(new Function(`return (${src})`)() as typeof rawFindInjected);
 
         // Minimal fake document: a single <button> whose textContent matches.
         // `textContentSkippingScripts` walks `childNodes` rather than reading
@@ -513,8 +672,6 @@ describe('findInjected page-world self-containment', () => {
         const prevDoc = root.document;
         const hadHtmlEl = Object.hasOwn(root, 'HTMLElement');
         const prevHtmlEl = root.HTMLElement;
-        const hadRegistry = Object.hasOwn(root, REGISTRY_KEY);
-        const prevRegistry = root[REGISTRY_KEY];
         class BaseEl {}
         root.HTMLElement = BaseEl;
         root.document = {
@@ -524,13 +681,14 @@ describe('findInjected page-world self-containment', () => {
                 },
             },
         };
-        delete root[REGISTRY_KEY];
         try {
-            const result = detached({ query: 'submit', limit: 20 });
+            const result = detached({ query: 'submit', limit: 20, hwm: 0 });
             expect(result.matches.length).toBeGreaterThan(0);
             expect(result.matches[0]?.tagName).toBe('BUTTON');
-            // Registry key should be `inj_<N>` format.
-            expect(result.matches[0]?.refId).toMatch(/^inj_\d+$/);
+            // The detached copy numbers from 1 with the installed registry.
+            expect(result.matches[0]?.refId).toBe('ref_1');
+            expect(result.counter).toBe(1);
+            expect(readRegistry()?.elToId.get(fakeEl)).toBe(1);
         } finally {
             if(hadDoc) {
                 root.document = prevDoc;
@@ -541,11 +699,6 @@ describe('findInjected page-world self-containment', () => {
                 root.HTMLElement = prevHtmlEl;
             } else {
                 delete root.HTMLElement;
-            }
-            if(hadRegistry) {
-                root[REGISTRY_KEY] = prevRegistry;
-            } else {
-                delete root[REGISTRY_KEY];
             }
         }
     });
@@ -610,7 +763,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         const doc = makeNestedDoc([target, script]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
         const match = result.matches.find(m => m.tagName === 'DIV');
         expect(match).toBeDefined();
         expect(match?.text).toBe('Drop images to upload');
@@ -631,7 +784,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         const doc = makeNestedDoc([target, style]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
         const match = result.matches.find(m => m.tagName === 'DIV');
         expect(match).toBeDefined();
         expect(match?.text).toBe('masthead is hidden');
@@ -652,7 +805,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         const doc = makeNestedDoc([target, style]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
         const match = result.matches.find(m => m.tagName === 'MDN-BUTTON');
         expect(match).toBeDefined();
         expect(match?.text).toBe('Click me');
@@ -674,7 +827,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         const doc = makeNestedDoc([target, script]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
         // No match — the needle only appears inside the <script> child.
         expect(result.matches).toHaveLength(0);
         expect(result.total).toBe(0);
@@ -697,7 +850,7 @@ describe('findInjected — descendant script/style text discipline (L-FA / M-BB)
         const doc = makeNestedDoc([target, inner, outerSuffix]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: needle, limit: 20 });
+        const result = findInjected({ query: needle, limit: 20, hwm: 0 });
         const match = result.matches.find(m => m.tagName === 'DIV');
         expect(match).toBeDefined();
         // Visible aggregated text contains both descendant text nodes.
@@ -727,7 +880,7 @@ describe('findInjected — tagName casing contract', () => {
         const doc = makeDoc([button, anchor]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'Sign in', limit: 20 });
+        const result = findInjected({ query: 'Sign in', limit: 20, hwm: 0 });
 
         expect(result.matches.length).toBeGreaterThan(0);
         // Every emitted tagName is UPPER-case; none are the lower-case spelling.
@@ -746,7 +899,7 @@ describe('findInjected — tagName casing contract', () => {
         const doc = makeDoc([button]);
         restore = installDocument(doc);
 
-        const result = findInjected({ query: 'Sign in', limit: 20 });
+        const result = findInjected({ query: 'Sign in', limit: 20, hwm: 0 });
         const match = result.matches.find(m => m.tagName === 'BUTTON');
         expect(match).toBeDefined();
         expect(match?.tagName).toBe('BUTTON');

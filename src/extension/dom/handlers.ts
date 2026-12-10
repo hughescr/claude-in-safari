@@ -6,37 +6,45 @@
  *   1. Validates the inbound params shape.
  *   2. Calls `browser.scripting.executeScript({ target: { tabId }, func, args, world: 'ISOLATED' })`
  *      with the corresponding injected function from `./injected-*.ts`.
- *   3. Maps the ISOLATED-world WeakMap registry keys (`inj_<N>`) into stable
- *      `ref_id`s via the per-tab ref-map.
+ *   3. For `read_page` / `find`: runs the injected call as a
+ *      `RefHwm.allocate` turn — one at a time, the global ref high-water mark
+ *      passed in, the page registry's returned counter folded back (max
+ *      wins) and persisted before the result goes back. A page without a
+ *      ref registry gets one installed first (`runAllocating`).
+ *      The `ref_<N>` strings come straight from the page registry.
  *   4. Returns the typed result envelope.
  *
  * The ISOLATED world is the extension content-script world: it shares the DOM
  * with the page but has a completely separate `globalThis`. Page-world JS cannot
- * read or write to ISOLATED-world globals, which means the WeakMap registry at
- * `globalThis.__csc_ref_registry__v1` is invisible to hostile pages. This
- * eliminates both the pre-plant attack (page writing `globalThis.__csc_ref_registry__v1`
- * before our `??=` runs) and post-tamper attacks (page writing to `idToRef`).
+ * read or write to ISOLATED-world globals, which means the ref registry at
+ * `globalThis.__csc_ref_registry__v3` is invisible to hostile pages.
  */
 
-import { InvalidParamsError, InvariantViolationError, RefStaleError, RefUnknownError, TabNotFoundError } from '../../errors';
+import { InternalError, InvalidParamsError, TabNotFoundError } from '../../errors';
 import {
+    type ExecuteScriptBrowserApi,
+    type ExecuteScriptFrameResult,
     FULL_OUTPUT_MAX,
     type FullOutput,
+    callExecuteScript,
     exceedsInlineLimit,
-    type RefMap,
-    type ToolHandlerContext,
+    nothingNumbered,
+    type RefHwm,
+    type RefRegistryMissing,
+    refMissError,
+    refNumber,
+    unwrapFrame,
     validateRefId
 } from '../../shared';
 import { isObject } from '../../utils';
 import { serializeTreeWithinBudget } from './full-output';
 import {
     type InjectedFindArgs,
-    type InjectedFindResult,
+    MAX_FIND_QUERY_LENGTH,
     findInjected
 } from './injected-find';
 import {
     type InjectedGetPageTextArgs,
-    type InjectedGetPageTextResult,
     getPageTextInjected
 } from './injected-get-page-text';
 import {
@@ -45,63 +53,23 @@ import {
     type InjectedReadPageResult,
     readPageInjected
 } from './injected-read-page';
-import { type InlineReadPage, type ReadPageNode, fitInlineReadPage } from './inline-fit';
+import { installRefRegistry } from './injected-ref-registry';
 
-/** Single-frame `executeScript` result entry. */
-interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
-
-/**
- * Slice of `browser.scripting` we depend on. Generic over the result type so
- * callers don't have to widen.
- */
-export interface DomBrowserApi {
-    scripting: {
-        executeScript: <T, A extends unknown[]>(
-            details: {
-                target: { tabId: number, allFrames?: boolean }
-                func:   (...args: A) => T
-                args:   A
-                world?: 'MAIN' | 'ISOLATED'
-            }
-        ) => Promise<ExecuteScriptFrameResult<T>[]>
-    }
-}
+/** Slice of `browser.scripting` we depend on. */
+export type DomBrowserApi = ExecuteScriptBrowserApi;
 
 /**
- * Limits on `read_page`'s full-output second pass (the plain walk). The
- * handler fills in production defaults; tests inject their own.
+ * Page-world time budget for the `read_page` walk, in ms. When it passes, the
+ * walk stops and returns what it has, marked truncated.
  */
-export interface FullOutputPassLimits {
-    /**
-     * Page-world time budget for the plain walk, in ms. When it passes, the
-     * walk stops and returns what it has, marked truncated.
-     */
-    walkDeadlineMs: number
-    /**
-     * Handler-side backstop, in ms: if pass 2 has not settled by then, the
-     * handler returns pass 1's result with no full output.
-     */
-    backstopMs:     number
-    /** Run `cb` after `ms`; returns a cancel function. */
-    schedule:       (cb: () => void, ms: number) => () => void
-}
-
-const DEFAULT_FULL_OUTPUT_PASS_LIMITS: FullOutputPassLimits = {
-    walkDeadlineMs: 3000,
-    backstopMs:     5000,
-    schedule:       (cb, ms) => {
-        const handle = setTimeout(cb, ms);
-        return () => {
-            clearTimeout(handle);
-        };
-    },
-};
+const DEFAULT_WALK_DEADLINE_MS = 3000;
 
 interface DomHandlerDeps {
-    browser:           DomBrowserApi
-    refMap:            RefMap
-    /** Test seam; production leaves this unset. */
-    fullOutputLimits?: FullOutputPassLimits
+    browser:         DomBrowserApi
+    /** The global ref high-water mark (`refHwm` singleton in production). */
+    refHwm:          RefHwm
+    /** Test seam for {@link DEFAULT_WALK_DEADLINE_MS}; production leaves it unset. */
+    walkDeadlineMs?: number
 }
 
 // ─────────────────── read_page ───────────────────
@@ -114,11 +82,22 @@ interface ReadPageParams {
     refId?:    string
 }
 
-interface ReadPageResult extends InlineReadPage {
-    /**
-     * Reserved side channel; see `src/shared/full-output.ts`. Only when the
-     * result is truncated.
-     */
+/**
+ * A `read_page` result. Inline (the tree fits `max_chars` and the result fits
+ * the inline result limit): `root` is the tree, `truncated` is false. Over
+ * either limit: no `root`, `truncated` is true, and the tree travels only in
+ * `_fullOutput` (the app saves it to a file; its refs are valid). No tree:
+ * `root` is `null`, inline, and `truncated` says whether the walk stopped
+ * (time or size limit) before its first node.
+ */
+interface ReadPageResult {
+    root?:        InjectedReadPageNode | null
+    truncated:    boolean
+    /** JS string length of the tree's JSON (`root` inline, the file otherwise). */
+    chars:        number
+    url:          string
+    title:        string
+    /** Reserved side channel; see `src/shared/full-output.ts`. Only over a limit. */
     _fullOutput?: FullOutput
 }
 
@@ -146,14 +125,33 @@ const FIND_LIMIT = 20;
 const MAX_DEPTH = 100;
 
 /**
+ * Fewest characters the walk's size estimate (`approxSize` in
+ * `injected-read-page.ts`) adds for a numbered node: 40 for the keys and
+ * brackets, plus `refId` (at least `ref_1`, 5), `tagName` (at least 1) and
+ * `role` (at least 1).
+ */
+const MIN_NODE_CHARS = 47;
+
+/**
+ * Most new ref numbers one `read_page` walk can issue, and its reserve in the
+ * allocation chain (see `RefHwm.allocate`). The walk numbers a node only
+ * while its running estimate is within `FULL_OUTPUT_MAX` and each numbered
+ * node adds at least `MIN_NODE_CHARS` to it, so at most
+ * `FULL_OUTPUT_MAX / MIN_NODE_CHARS + 1` nodes are numbered before it stops;
+ * after it stops, each of the at most `MAX_DEPTH + 1` frames on its stack can
+ * still number one `interactive` wrapper. The injected walk also enforces
+ * this number as a hard, absolute cap (`maxRefs`: no new number above
+ * `hwm + maxRefs`, whatever the page's counter), so the reserve holds even
+ * if that estimate changes.
+ */
+const READ_PAGE_REF_RESERVE = Math.floor(FULL_OUTPUT_MAX / MIN_NODE_CHARS) + 1 + (MAX_DEPTH + 1);
+
+/**
  * Validate the max_chars field and throw on malformed or out-of-range values.
  *
  * The upper bound (review pass #14 fix #4) is `FULL_OUTPUT_MAX`
- * (5_000_000), shared with the full-output side channel. The injected walker
- * accumulates serialized JSON of every visited node up to `max_chars`, then
- * bails; without an upper bound, a buggy call with `max_chars: 100_000_000`
- * would let the page-world helper walk far past any reasonable budget — peak
- * memory in the background page scales with the result tree size.
+ * (5_000_000), the size of the saved tree: `max_chars` only decides whether
+ * the tree is returned inline, so a larger value could never take effect.
  *
  * Unlike `MAX_DEPTH` (silent clamp), this bound rejects with
  * `InvalidParamsError`. The cap exists primarily to catch *programmatic* bugs
@@ -231,296 +229,155 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
     return out;
 }
 
-function rewriteTree(
-    node: InjectedReadPageNode | null,
-    tabId: number,
-    mcpUuid: string,
-    refs: RefMap
-): ReadPageNode | null {
-    if(node === null) {
-        return null;
-    }
-    if(node.selector === undefined) {
-        // Only plain-mode walks omit selectors, and their trees never come here.
-        throw new InvariantViolationError('read_page', 'walker node has no registry key', { tabId });
-    }
-    const entry = refs.allocate(tabId, mcpUuid, node.selector);
-    const out: ReadPageNode = {
-        refId:      entry.refId,
-        tagName:    node.tagName,
-        role:       node.role,
-        name:       node.name,
-        attributes: node.attributes,
-        children:   node.children.map(c => rewriteTree(c, tabId, mcpUuid, refs)).filter((c): c is ReadPageNode => c !== null),
-    };
-    if(node.value !== undefined) {
-        out.value = node.value;
-    }
-    return out;
-}
-
 /**
- * Attempt to rehydrate a plain-object or primitive error value into a real
- * `Error` instance so that the existing `instanceof Error` branch checks in
- * `unwrapFrame` can catch it.
+ * {@link callExecuteScript} in ISOLATED, mapping "no tab with id" to `TabNotFoundError`.
  *
- * When an injected page-world function throws, the error crosses the
- * extension/page structured-clone boundary. The structured-clone algorithm
- * preserves `Error` objects on Chrome, but Safari (and some Chrome edge
- * cases) may strip the prototype, delivering the value as a plain object
- * `{ message, name, stack }`. That object fails `instanceof Error`, falls
- * through all typed checks, and surfaces to the caller as the meaningless
- * "executeScript reported a non-Error error" invariant-violation — hiding
- * the actual error message.
- *
- * Rehydration rules:
- *   - Already an Error → return as-is.
- *   - String → `new Error(str)`.
- *   - Plain object with a `message: string` field → `new Error(message)`,
- *     with `name` copied when present and a string.
- *   - Anything else → `undefined` (fall through to invariant-violation with
- *     the raw value included so it's debuggable).
+ * DOM walking (`find`, `read_page`, `get_page_text`) runs in ISOLATED (the
+ * extension content-script world) because it has full access to the shared DOM
+ * but is invisible to page-world JS — a hostile page cannot read or tamper with
+ * the ISOLATED world's `globalThis`, eliminating the pre-plant attack (`??=`
+ * override) and post-tamper attacks on the registry that would be possible if
+ * it lived in MAIN.
  */
-function rehydrateError(raw: unknown): Error | undefined {
-    if(raw instanceof Error) {
-        return raw;
-    }
-    if(typeof raw === 'string') {
-        return new Error(raw);
-    }
-    if(typeof raw === 'object' && raw !== null) {
-        const obj = raw as { message?: unknown, name?: unknown };
-        if(typeof obj.message === 'string') {
-            const e = new Error(obj.message);
-            if(typeof obj.name === 'string') {
-                e.name = obj.name;
-            }
-            return e;
-        }
-    }
-    return undefined;
-}
-
-function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tabId: number): T {
-    if(frames.length === 0) {
-        throw new InvariantViolationError(tool, 'executeScript returned no frame results', { tabId });
-    }
-    const first = frames[0];
-    // boundary cast: first guaranteed non-null when frames.length > 0; TS doesn't know via length check
-    if(first === undefined) {
-        throw new InvariantViolationError(tool, 'first frame result undefined', { tabId });
-    }
-    if(first.error !== undefined) {
-        const err = rehydrateError(first.error);
-        if(err !== undefined) {
-            if(/no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
-        throw new InvariantViolationError(tool, 'executeScript reported a non-Error error', { error: first.error });
-    }
-    if(first.result === undefined) {
-        throw new InvariantViolationError(tool, 'executeScript returned no result', { tabId });
-    }
-    return first.result;
-}
-
-/**
- * Thin wrapper around `browser.scripting.executeScript`.
- *
- * Default world is `'ISOLATED'` (the extension content-script world). DOM
- * walking (`find`, `read_page`, `get_page_text`) runs there because the ISOLATED
- * world has full access to the shared DOM but is invisible to page-world JS —
- * a hostile page cannot read or tamper with the ISOLATED world's `globalThis`,
- * eliminating the pre-plant attack (`??=` override) and post-tamper attacks on
- * the WeakMap registry that would be possible if the registry lived in MAIN.
- *
- * Callers that genuinely need page globals (e.g. `javascript_tool`'s `eval`)
- * are in `src/extension/input/handlers.ts` and use their own `callExecuteScript`
- * with an explicit `world: 'MAIN'` — they do not go through this helper.
- */
-function callExecuteScript<T, A extends unknown[]>(
-    deps: DomHandlerDeps,
+async function executeOrTabNotFound<T, A extends unknown[]>(
+    deps: Pick<DomHandlerDeps, 'browser'>,
+    tool: string,
     tabId: number,
     func: (...args: A) => T,
-    args: A,
-    world: 'MAIN' | 'ISOLATED' = 'ISOLATED'
+    args: A
 ): Promise<ExecuteScriptFrameResult<T>[]> {
-    return deps.browser.scripting.executeScript<T, A>({
-        target: { tabId },
-        func,
-        args,
-        world,
-    });
-}
-
-export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ctx: ToolHandlerContext) => Promise<ReadPageResult> {
-    return async (rawParams: unknown, ctx: ToolHandlerContext): Promise<ReadPageResult> => {
-        const parsed = parseReadPageParams(rawParams);
-        // The wire-level `ref_<digits>` namespace and the page-world WeakMap
-        // registry key namespace (`inj_<N>`) are intentionally disjoint — a
-        // wire id is allocated by `RefMapImpl.allocate` while the registry key
-        // is minted by `registerElement` inside the page world. Resolving the
-        // wire id through the ref-map yields the stored registry key, which is
-        // what the injected helper uses to re-root the walk via
-        // `registry.idToRef.get(rootRefKey)`. Without this lookup the page-side
-        // registry lookup would always miss.
-        let rootRefKey: string | undefined;
-        if(parsed.refId !== undefined) {
-            const entry = deps.refMap.resolve(parsed.tabId, ctx.mcpUuid, parsed.refId);
-            if(entry === undefined) {
-                // L-02: well-formed ref but no RefMap entry → ref_unknown.
-                // The model invented the id, sent a cross-scope id, or
-                // the scope was evicted. Distinct from ref_stale (entry
-                // existed but DOM moved).
-                throw new RefUnknownError(
-                    `read_page: ref_id "${parsed.refId}" not found for tab ${parsed.tabId.toString()}`,
-                    { ref: parsed.refId, tabId: parsed.tabId }
-                );
-            }
-            rootRefKey = entry.selector;
-        }
-        const args: InjectedReadPageArgs = {
-            depth:    parsed.depth ?? DEFAULT_DEPTH,
-            filter:   parsed.filter ?? 'all',
-            maxChars: parsed.maxChars ?? DEFAULT_MAX_CHARS,
-            rootRefKey,
-        };
-        // N-05 / H-BC: bump the background-side generation counter for this
-        // (tab, mcp) scope so every ref allocated by this `read_page` pass
-        // (via `rewriteTree` → `refMap.allocate`) captures a generation
-        // strictly greater than the prior pass's. This mirrors the
-        // ISOLATED-world registry's own generation bump inside
-        // `readPageInjected`; option (b) from the plan — the background
-        // maintains its own per-scope counter rather than round-tripping
-        // the ISOLATED generation back, because one walker pass deterministically
-        // equals one generation on both sides.
-        deps.refMap.bumpGeneration(parsed.tabId, ctx.mcpUuid);
-        let frames: ExecuteScriptFrameResult<InjectedReadPageResult>[];
-        try {
-            frames = await callExecuteScript(deps, parsed.tabId, readPageInjected, [args]);
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`read_page: tab ${parsed.tabId.toString()} not found`, { tabId: parsed.tabId });
-            }
-            throw err;
-        }
-        const result = unwrapFrame(frames, 'read_page', parsed.tabId);
-        if(result.error === 'element-not-found') {
-            // L-02: the wire-level `ref_<N>` resolved through the ref-map
-            // but the referenced element is no longer attached to the live
-            // DOM (the page rerendered between the originating
-            // `read_page`/`find` and this call). The injected function
-            // deliberately refused to fall back to `document.body` — that
-            // would silently widen the read scope. Surface the failure as
-            // `RefStaleError` so callers get a clear signal to re-issue
-            // `read_page`/`find`.
-            throw new RefStaleError(
-                `read_page: ref_id "${parsed.refId ?? '<unknown>'}" is stale — the DOM element is no longer attached`,
-                { ref: parsed.refId, tabId: parsed.tabId, reason: 'element-not-found' }
-            );
-        }
-        const rewritten = rewriteTree(result.root, parsed.tabId, ctx.mcpUuid, deps.refMap);
-        // Handler-side fit (M-03): the page-world walker's size estimate is
-        // coarse, and the app sends no tree at all for a result over the
-        // inline limit. Cut the tree to `max_chars` characters and to what
-        // keeps the whole result within the inline limit, by measured JSON.
-        // The common case (it fits) is returned unchanged.
-        const out: ReadPageResult = fitInlineReadPage({
-            root:      rewritten,
-            truncated: result.truncated,
-            url:       result.url,
-            title:     result.title,
-        }, parsed.maxChars ?? DEFAULT_MAX_CHARS);
-        if(!out.truncated) {
-            return out;
-        }
-        const full = await fullTreeWithinLimits(deps, parsed.tabId, args);
-        return full === undefined ? out : { ...out, _fullOutput: full };
-    };
-}
-
-/**
- * Pass 2 for a truncated `read_page`, bounded in size (`FULL_OUTPUT_MAX`
- * characters of JSON) and time (the page-world deadline plus the handler
- * backstop). `undefined` = attach nothing.
- */
-function fullTreeWithinLimits(
-    deps: DomHandlerDeps,
-    tabId: number,
-    firstPassArgs: InjectedReadPageArgs
-): Promise<FullOutput | undefined> {
-    const limits = deps.fullOutputLimits ?? DEFAULT_FULL_OUTPUT_PASS_LIMITS;
-    return withBackstop(readFullTree(deps, tabId, firstPassArgs, limits), limits);
-}
-
-/**
- * Settle with `work`'s value, or with `undefined` if it has not settled after
- * `limits.backstopMs` (or rejects). The abandoned `work` is left to finish on
- * its own; its result is ignored.
- */
-function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLimits): Promise<T | undefined> {
-    return new Promise((resolve) => {
-        const cancel = limits.schedule(() => {
-            resolve(undefined);
-        }, limits.backstopMs);
-        work
-            .then((value) => {
-                cancel();
-                resolve(value);
-                return undefined;
-            })
-            .catch(() => {
-                cancel();
-                resolve(undefined);
-            });
-    });
-}
-
-/**
- * Full-output second pass for a truncated `read_page`.
- *
- * Walks the same scope (same root, depth, filter) again in plain mode within
- * `FULL_OUTPUT_MAX` characters and the page-world time limit. Plain mode
- * registers no elements and bumps no generation, and this pass never touches
- * the background ref-map, so the first pass's inline refs stay valid. The tree
- * is serialised without refs and never goes through `rewriteTree`.
- *
- * Best-effort: any failure returns `undefined` and the caller returns the
- * first pass's result unchanged. So does an empty plain tree. The page may
- * change between the passes. (A result the app files without this tree, e.g.
- * in a `browser_batch` whose reply budget is used up, is saved from the
- * inline tree with every `refId` removed.)
- */
-async function readFullTree(
-    deps: DomHandlerDeps,
-    tabId: number,
-    firstPassArgs: InjectedReadPageArgs,
-    limits: FullOutputPassLimits
-): Promise<FullOutput | undefined> {
-    const args: InjectedReadPageArgs = {
-        ...firstPassArgs,
-        maxChars:        FULL_OUTPUT_MAX,
-        plain:           true,
-        plainDeadlineMs: limits.walkDeadlineMs,
-    };
     try {
-        const frames = await callExecuteScript(deps, tabId, readPageInjected, [args]);
-        const full = unwrapFrame(frames, 'read_page', tabId);
-        if(full.error !== undefined) {
-            return undefined;
+        return await callExecuteScript(deps, tabId, func, args, 'ISOLATED');
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
         }
-        const serialised = serializeTreeWithinBudget(full.root, FULL_OUTPUT_MAX);
-        if(serialised.json === 'null') {
-            // No tree (the time limit hit before the root) or not even the
-            // root node fits the cap: nothing worth a file.
-            return undefined;
-        }
-        return { content: serialised.json, ext: 'json', truncated: full.truncated || serialised.truncated };
-    } catch{
-        return undefined;
+        throw err;
     }
+}
+
+/** `func` in the tab's ISOLATED world: its single frame's result. */
+async function runInjected<T, A extends unknown[]>(
+    deps: Pick<DomHandlerDeps, 'browser'>,
+    tool: string,
+    tabId: number,
+    func: (...args: A) => T,
+    args: A
+): Promise<T> {
+    return unwrapFrame(await executeOrTabNotFound(deps, tool, tabId, func, args), tool, tabId);
+}
+
+function isRegistryMissing(result: object): result is RefRegistryMissing {
+    return 'registryMissing' in result;
+}
+
+/**
+ * Run an allocating injected function (`find`, `read_page`) in the tab's
+ * ISOLATED world; the caller runs this inside its `RefHwm.allocate` turn, so
+ * everything here is one allocation and shares its time limit.
+ *
+ * When the page has no ref registry yet, `func` did nothing and returned
+ * {@link RefRegistryMissing}: the registry is installed
+ * ({@link installRefRegistry}, the one copy of its code) in the same tab and
+ * world, and `func` runs once more with the same `args`. A second miss (the
+ * tab navigated in between, say) is an `InternalError`. Up to the second run
+ * the page has provably numbered nothing, so a failure there is marked
+ * {@link nothingNumbered} and does not raise the mark by the call's reserve.
+ */
+async function runAllocating<T extends object, A>(
+    deps: Pick<DomHandlerDeps, 'browser'>,
+    tool: string,
+    tabId: number,
+    func: (args: A) => T | RefRegistryMissing,
+    args: A
+): Promise<T> {
+    const first = await runInjected(deps, tool, tabId, func, [args]);
+    if(!isRegistryMissing(first)) {
+        return first;
+    }
+    try {
+        await runInjected(deps, tool, tabId, installRefRegistry, []);
+    } catch (err) {
+        throw nothingNumbered(err);
+    }
+    const second = await runInjected(deps, tool, tabId, func, [args]);
+    if(isRegistryMissing(second)) {
+        throw nothingNumbered(new InternalError(
+            `${tool}: the page's ref registry could not be installed; try again`,
+            { reason: 'ref-registry-missing', tabId }
+        ));
+    }
+    return second;
+}
+
+export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown) => Promise<ReadPageResult> {
+    return async (rawParams: unknown): Promise<ReadPageResult> => {
+        const parsed = parseReadPageParams(rawParams);
+        const { tabId, refId } = parsed;
+        // One walk, with refs, up to the full-output size; whether the tree
+        // goes inline is decided afterwards from its measured JSON. The walk
+        // can number elements, so it runs as an allocation: one at a time,
+        // and the new mark is persisted before the result goes back.
+        const result = await deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
+            const args: InjectedReadPageArgs = {
+                depth:      parsed.depth ?? DEFAULT_DEPTH,
+                filter:     parsed.filter ?? 'all',
+                maxChars:   FULL_OUTPUT_MAX,
+                rootRef:    refId === undefined ? undefined : refNumber(refId),
+                hwm,
+                deadlineMs: deps.walkDeadlineMs ?? DEFAULT_WALK_DEADLINE_MS,
+                maxRefs:    READ_PAGE_REF_RESERVE,
+            };
+            return runAllocating(deps, 'read_page', tabId, readPageInjected, args);
+        });
+        if(result.error !== undefined && refId !== undefined) {
+            // The root ref did not resolve; the walk did not fall back to
+            // `document.body` (that would silently widen the read).
+            throw refMissError('read_page', refId, tabId, deps.refHwm.get(), result.error);
+        }
+        return shapeReadPageResult(result, parsed.maxChars ?? DEFAULT_MAX_CHARS);
+    };
+}
+
+/**
+ * Shape a walked `read_page` tree into its result.
+ *
+ * The tree is serialised once, cut at node boundaries to `FULL_OUTPUT_MAX`
+ * characters. If nothing was cut, its JSON is at most `maxChars` characters
+ * and the whole result is within the inline result limit, the tree is
+ * returned inline. Otherwise the result has no `root`: the complete tree (with
+ * its refs) goes in `_fullOutput` for the app to save, flagged `truncated`
+ * when the walk or the serialisation had to stop early.
+ *
+ * A walk with no tree (`root: null`: nothing to report, or a walk stopped
+ * before its first node) is always inline, with the walk's `truncated`; there
+ * is no file to save.
+ */
+function shapeReadPageResult(walked: InjectedReadPageResult, maxChars: number): ReadPageResult {
+    const tree = serializeTreeWithinBudget(walked.root, FULL_OUTPUT_MAX);
+    if(walked.root === null) {
+        return { root: null, truncated: walked.truncated, chars: tree.json.length, url: walked.url, title: walked.title };
+    }
+    const cut = walked.truncated || tree.truncated;
+    if(!cut && tree.json.length <= maxChars) {
+        const inline: ReadPageResult = {
+            root:      walked.root,
+            truncated: false,
+            chars:     tree.json.length,
+            url:       walked.url,
+            title:     walked.title,
+        };
+        if(!exceedsInlineLimit(inline)) {
+            return inline;
+        }
+    }
+    return {
+        truncated:   true,
+        chars:       tree.json.length,
+        url:         walked.url,
+        title:       walked.title,
+        _fullOutput: { content: tree.json, ext: 'json', truncated: cut },
+    };
 }
 
 // ─────────────────── get_page_text ───────────────────
@@ -552,20 +409,11 @@ function parseGetPageTextParams(raw: unknown): GetPageTextParams {
     return { tabId };
 }
 
-export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: unknown) => Promise<GetPageTextResult> {
-    return async (rawParams: unknown, _ctx: unknown): Promise<GetPageTextResult> => {
+export function buildGetPageTextHandler(deps: Pick<DomHandlerDeps, 'browser'>): (params: unknown) => Promise<GetPageTextResult> {
+    return async (rawParams: unknown): Promise<GetPageTextResult> => {
         const { tabId } = parseGetPageTextParams(rawParams);
         const args: InjectedGetPageTextArgs = { maxChars: FULL_OUTPUT_MAX };
-        let frames: ExecuteScriptFrameResult<InjectedGetPageTextResult>[];
-        try {
-            frames = await callExecuteScript(deps, tabId, getPageTextInjected, [args]);
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`get_page_text: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
-        const result = unwrapFrame(frames, 'get_page_text', tabId);
+        const result = await runInjected(deps, 'get_page_text', tabId, getPageTextInjected, [args]);
         if(!exceedsInlineLimit(result)) {
             return result;
         }
@@ -596,23 +444,20 @@ interface FindMatch {
     attributes: Record<string, string>
 }
 
-interface FindResult {
-    matches:  FindMatch[]
-    total:    number
-    returned: number
-}
-
 /**
- * Maximum query string length in UTF-16 code units (review pass #12 fix #5).
- *
- * `find.query` is a natural-language description; the upstream connector
- * descriptions are typically a few words. 1024 chars is comfortably above
- * any realistic phrase ("organic mango product container with arrows")
- * yet small enough to bound the per-element string-comparison work the
- * page-world walker does (it scores every visible element against the
- * needle).
+ * A `find` result. `truncated` and `note` appear only when some of the best
+ * matches were left out because this call could not give them a ref (the
+ * page's counter was above the ref mark, which happens only after the mark
+ * was lost; see `InjectedFindResult.unnumbered`). The next `find` can number
+ * them.
  */
-const MAX_FIND_QUERY_LENGTH = 1024;
+interface FindResult {
+    matches:    FindMatch[]
+    total:      number
+    returned:   number
+    truncated?: true
+    note?:      string
+}
 
 function parseFindParams(raw: unknown): FindParams {
     if(!isObject(raw)) {
@@ -634,52 +479,25 @@ function parseFindParams(raw: unknown): FindParams {
     return { query, tabId };
 }
 
-export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<FindResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<FindResult> => {
+export function buildFindHandler(deps: DomHandlerDeps): (params: unknown) => Promise<FindResult> {
+    return async (rawParams: unknown): Promise<FindResult> => {
         const { query, tabId } = parseFindParams(rawParams);
-        const args: InjectedFindArgs = {
-            query,
-            limit: FIND_LIMIT,
-        };
-        let frames: ExecuteScriptFrameResult<InjectedFindResult>[];
-        try {
-            frames = await callExecuteScript(deps, tabId, findInjected, [args]);
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`find: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
-        const result = unwrapFrame(frames, 'find', tabId);
-        // Clear the previous scope for this (tab, mcp) pair before allocating
-        // new refs, so the counter resets to 1 and stale refs are purged.
-        deps.refMap.clearScope(tabId, ctx.mcpUuid);
-        // N-05 / H-BC: bump the generation for this scope before allocating.
-        // `clearScope` above dropped the scope entirely, so the background
-        // counter starts fresh at generation 1. The ISOLATED-world registry
-        // is NOT wiped by `clearScope` (it survives until navigation), so its
-        // generation keeps climbing independently — that asymmetry is fine,
-        // each side compares only against its own generation. The bump on the
-        // background side keeps `RefEntry.generation` populated for any
-        // future server-side staleness logic.
-        deps.refMap.bumpGeneration(tabId, ctx.mcpUuid);
-        // Allocate all refs in a single batch call so onMutate fires exactly
-        // once for the entire find result, rather than once per match.
-        const selectors = result.matches.map(m => m.selector);
-        const entries = deps.refMap.allocateBatch(tabId, ctx.mcpUuid, selectors);
-        const rewritten: FindMatch[] = result.matches.map((m, i) => {
-            const entry = entries[i];
-            if(entry === undefined) {
-                throw new InvariantViolationError('find', 'allocateBatch returned fewer entries than matches', { index: i });
-            }
-            return {
-                refId:      entry.refId,
-                tagName:    m.tagName,
-                text:       m.text,
-                role:       m.role,
-                attributes: m.attributes,
-            };
+        // An allocation: one at a time, the new mark persisted before the
+        // result goes back. The page issues no new number above
+        // `hwm + FIND_LIMIT`, its reserve.
+        const result = await deps.refHwm.allocate('find', FIND_LIMIT, async (hwm) => {
+            const args: InjectedFindArgs = { query, limit: FIND_LIMIT, hwm };
+            return runAllocating(deps, 'find', tabId, findInjected, args);
         });
+        // The refs are the page registry's permanent numbers; `find` resets
+        // and invalidates nothing. The page-internal `score` is dropped.
+        const rewritten: FindMatch[] = result.matches.map(m => ({
+            refId:      m.refId,
+            tagName:    m.tagName,
+            text:       m.text,
+            role:       m.role,
+            attributes: m.attributes,
+        }));
         // Cap `total` at `FIND_LIMIT + 1` (review pass #12 fix #7).
         //
         // The page-world walker counts every element that scored > 0 against
@@ -692,10 +510,16 @@ export function buildFindHandler(deps: DomHandlerDeps): (params: unknown, ctx: {
         // that contract by exposing the exact count when it's <= limit and
         // `limit + 1` otherwise (boolean-ish "more than 20").
         const cappedTotal = result.total > FIND_LIMIT ? FIND_LIMIT + 1 : result.total;
-        return {
+        const found: FindResult = {
             matches:  rewritten,
             total:    cappedTotal,
             returned: rewritten.length,
         };
+        const unnumbered = result.unnumbered ?? 0;
+        if(unnumbered > 0) {
+            found.truncated = true;
+            found.note = `find: ${unnumbered.toString()} of the best matches could not be given a ref in this call and were left out; call find again`;
+        }
+        return found;
     };
 }

@@ -49,10 +49,9 @@
         "ok": false,
         "error": {
           "code": "invalid_ref",
-          "message": "form_input: ref \"ref_missing\" not found for tab 1",
+          "message": "form_input: ref must match ^ref_\\d+$",
           "data": {
-            "ref": "ref_missing",
-            "tabId": 1
+            "received": "ref_missing"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"
@@ -84,6 +83,67 @@
           "ref": "ref_2",
           "value": "a,c",
           "applied": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "stale-ref",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000083",
+        "kind": "tool_request",
+        "tool": "form_input",
+        "params": {
+          "ref": "ref_3",
+          "value": "x",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000083",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "ref_stale",
+          "message": "form_input: ref \"ref_3\" is stale — it does not name an element on this tab's current page (removed, navigated away, or issued in another tab); use read_page or find to get a current ref",
+          "data": {
+            "ref": "ref_3",
+            "tabId": 1,
+            "reason": "element-not-found"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "unknown-ref",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000084",
+        "kind": "tool_request",
+        "tool": "form_input",
+        "params": {
+          "ref": "ref_999",
+          "value": "x",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000084",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "ref_unknown",
+          "message": "form_input: ref \"ref_999\" was never issued",
+          "data": {
+            "ref": "ref_999",
+            "tabId": 1
+          }
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }

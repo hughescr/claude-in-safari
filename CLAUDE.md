@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 663 tests across 34 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 664 tests across 34 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -166,17 +166,53 @@ are hang guards only, not the event that makes a test pass.
   Array/object indexed access yields `T | undefined`; guard before use.
 - **Complexity threshold is 15** (`complexity` and
   `sonarjs/cognitive-complexity` are `warn` at 15 — "low = readable").
-  Prefer extracting small helpers. Functions that genuinely cannot be split
-  (e.g. serialized via `toString` into the page world) carry justified
-  `eslint-disable` comments instead.
+  Prefer extracting small helpers (in injected functions too: see "Injected
+  functions" below). Functions that genuinely cannot be split carry
+  justified `eslint-disable` comments instead.
+- **Clones** (`bun run clones`, jscpd over `src/`): the `.jscpd.json`
+  `threshold` is 0, so any clone fails the gate. Share the code instead:
+  types and `executeScript` plumbing live in `src/shared/`
+  (`execute-script.ts`, `network-entry.ts`), which every extension module may
+  import. The one shared `executeScript` wrapper, `callExecuteScript`, is
+  exempt from "unexported" in `tools/injected-call-sites.ts` by module and
+  name; the `func` argument of each of its callers is checked instead.
 
-## Page-world duplication convention
+## Injected functions: helpers written once, inlined by the build
 
-Functions serialized into the page world via `Function.prototype.toString`
-(the `*Injected*` / shim functions) cannot share helpers across the
-`executeScript` boundary — there is no shared scope. Duplication between
-them is **intentional**. It is fenced with `// jscpd:ignore-start` /
-`// jscpd:ignore-end` markers. Do not DRY these out.
+Functions passed to `executeScript({ func })` are serialized with
+`Function.prototype.toString`, so each must be self-contained at runtime.
+That is met by a build step, never by copies: **duplicating source is
+forbidden** (no `jscpd:ignore` fences, no `sonarjs/no-identical-functions`
+disables). Injected functions are the exported top-level `function`
+declarations (`export function` or a local `export { f }`) of every
+`src/extension/**/injected-*.ts`; `export default`, aliased or
+function-valued-`const` exports and value re-exports are errors there, and
+their parameters must be plain identifiers. Write each helper once,
+as an ordinary top-level `function` or single-binding `const`, in the same
+file or a normal module imported by a relative, un-aliased named import
+(e.g. `capture/synthetic-events.ts`, `dom/non-content-tags.ts`,
+`utils/utf8.ts`); call it like any function. A `const` helper is
+re-evaluated on every call, so its initializer may only be literals,
+template literals, arrays / plain objects of those, `new Set`/`new Map` of
+an array of those, regex literals without `g`/`y`, arithmetic, bitwise and
+logical operators, and other such `const`s (no calls, functions, spreads,
+property reads). The inline-injected-helpers
+transform, [`tools/inline-injected-helpers.ts`](tools/inline-injected-helpers.ts),
+pastes every helper an injected function uses (transitively) into its body,
+and its closed-function check fails on any free reference to module scope
+that is left (or on an alias, a name clash, a `let`/class/enum), and on any
+global outside `ALLOWED_INJECTED_GLOBALS` (never `chrome`/`browser`/`process`
+— extend the list only for a Web global a function genuinely needs). It is ONE
+implementation, run as a Bun plugin by `tools/build-extension.ts` (which
+also opens each injected function in the bundles with `"use strict";` — Bun
+drops it from source — and re-checks them there, the page-world bootstrap
+included) and by the test preload `tests/setup.ts`, so tests run the code
+that ships. Every `func` handed to `executeScript` (directly, through a
+file-local wrapper, or through the shared `callExecuteScript`) must be an injected function imported from an injected
+file: `tools/injected-call-sites.ts`, run by
+`tests/tools/injected-call-sites.test.ts`. The element-ref
+registry is not a helper: it is installed once per document and shared as
+an object with methods (see "Element refs" below).
 
 ## Reproducible builds (no tracked build output)
 
@@ -186,7 +222,8 @@ page-world bootstrap (`installPageWorldShim`) is a fixed stub in
 `src/extension/background/page-world-fn.ts`; `tools/build-extension.ts`
 generates the real module under `node_modules/.cache/csc-build/` and swaps it
 in only while bundling `background.js` (Bun plugin), failing the build if the
-stub survives. Never write generated text into `src/`.
+stub survives. The inline-injected-helpers transform rewrites injected
+modules in memory only. Never write generated text into `src/`.
 `CFBundleShortVersionString` comes from `git describe --tags --dirty`; a
 dirty tree must stay visibly `-dirty`. `CFBundleVersion` is intentionally a
 build-time stamp (monotonic for App Store uploads) and differs per build.
@@ -326,6 +363,12 @@ sandboxed-TCC permission model are documented in
 
 ## Where to look first
 
+- **Injected function needs a helper** — write it once in a normal module
+  and call it; `tools/inline-injected-helpers.ts` (rules in its header)
+  pastes it in at build and test time. A build or test failure naming an
+  injected function and a module-scope name or a global comes from its
+  closed-function check. Tests: `tests/tools/inline-injected-helpers.test.ts`
+  and `tests/tools/injected-call-sites.test.ts`.
 - **Add a tool** — start at `src/shared/protocol.ts` (`TOOL_NAMES`),
   the snapshot, and `src/extension/background/dispatch.ts`. Then a
   fixture under `tests/contract/fixtures/<tool>.json` and a case in
@@ -341,9 +384,55 @@ sandboxed-TCC permission model are documented in
 - **Storage persistence** — `src/extension/background/storage.ts`
   (`BackgroundStorage`, `DebouncedFlusher`, key constants) and
   `src/extension/background/hydrate.ts` (`hydrateBackgroundState`).
-  The flusher uses a 1.5 s debounce window plus immediate-commit triggers
-  on disconnect, tab-close, and `runtime.onSuspend`. See
+  Two things are persisted: the capture buffers (`csc:buffers:v1`), through
+  the debounced flusher, and the ref mark (`csc:refhwm:v1`, `{ mark }`, the
+  highest ref number issued in any tab), written through by
+  `makeRefHwmStorage` (`src/extension/background/ref-hwm-storage.ts`) before
+  `find` / `read_page` reply, never debounced (`hydrateBackgroundState`
+  also accepts the two earlier shapes, taking the max number in them).
+  The buffer flusher uses a 1.5 s debounce window plus immediate-commit
+  triggers on disconnect, tab-close, and `runtime.onSuspend`. See
   `docs/PROTOCOL.md` Limitations for the known unload-loss surface.
+- **Element refs** — an element's `ref_N` is its permanent number in the
+  page's ISOLATED-world registry (`globalThis.__csc_ref_registry__v3`),
+  shared by every tool and MCP session; numbers are unique across all tabs
+  and never reused anywhere, because the background keeps ONE ref mark, the
+  highest number ever issued in any tab (`refHwm` in
+  `src/extension/dom/ref-hwm.ts`; no per-tab state), passed as `hwm` to every
+  allocating injected function (`find`, `read_page`) and folded back (max
+  wins) from the counter every registry-touching injected function returns.
+  A ref resolves only in the tab (document) that issued it (back/forward can
+  restore an old document, and its refs, intact). Allocating calls
+  run one at a time through `RefHwm.allocate` and the new mark is stored
+  before the reply leaves; if the write fails the call fails
+  (`internal_error`) rather than return refs. A call given `hwm` and its
+  `reserve` R (`find` 20, `read_page` its walk's `maxRefs` cap) never issues
+  a new number above `hwm + R`, whatever the page's counter: the ceiling is
+  enforced in ONE place, `refNumberFor(el, hwm, ceiling)`, which returns
+  `undefined` above it (`read_page` then stops truncated, `find` leaves the
+  match out and reports `truncated` + `note`). Every turn is bounded (injected
+  call 10 s, each mark write 4 s), so a hung tab or storage call never blocks
+  the chain; when the injected call times out or rejects, the mark is raised
+  to `hwm + R` in memory at once (the next call numbers above it) and its
+  write is attempted with a bounded wait (refs are returned only once a
+  covering mark is stored), unless the rejection is marked `nothingNumbered`
+  (`src/shared/refs.ts`: the page provably numbered nothing). A call that
+  waited so long for its turn that it could not finish within its 24 s
+  budget (`REF_HWM_CALL_BUDGET_MS`) fails at once, `nothingNumbered`.
+  `refMissError` in `src/shared/refs.ts` is the ONE
+  `ref_stale` / `ref_unknown` rule (at or below the mark but not resolving
+  in this tab: stale; above it: never issued). The registry's code exists
+  ONCE: `installRefRegistry` (`src/extension/dom/injected-ref-registry.ts`;
+  its counter starts at an older build's `__csc_ref_registry__v2` counter)
+  puts an object with methods (`refNumberFor`, `elementForRef`, `counter`;
+  type `RefRegistry` in `src/shared/refs.ts`) on the ISOLATED global, and
+  every other injected function only reads the global and calls them. With
+  no registry, `find` / `read_page` return `{ registryMissing: true }`
+  having done nothing, and `runAllocating` (`src/extension/dom/handlers.ts`)
+  installs it and retries once inside the same allocation turn (a second
+  miss is `internal_error`; neither burns the reserve); a consumer treats a
+  missing registry as a miss. Never inline registry code in another
+  injected function. See `docs/PROTOCOL.md` "`ref_id` namespace".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an
   injected seam: `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`).
@@ -364,16 +453,17 @@ sandboxed-TCC permission model are documented in
   (`retainedFields`) plus `fullOutputPath` / `fullOutputBytes` /
   `fullOutputTruncated` / `fullOutputNote`, never a preview. The file is the
   reserved `_fullOutput` result field when the extension attached one
-  (`FullOutput` / `FULL_OUTPUT_MAX`; `read_page`'s ref-free tree,
+  (`FullOutput` / `FULL_OUTPUT_MAX`; `read_page`'s tree with its refs,
   `get_page_text`'s text, `javascript_tool`'s value; `ToolDispatcher`
   always strips it, re-caps it at `fullOutputMax`, and a tool may carry one
   only if it is in `ToolDispatcher.fullOutputTools`), else the result's own
-  JSON (`read_page` with every `refId` removed: a saved `read_page` file
-  never has refs). `read_page` cuts its own inline tree to fit the limit
-  (`fitInlineReadPage` in `src/extension/dom/inline-fit.ts`, refs kept), so
-  only a `browser_batch` step of it is ever filed by the app; the inline fit
-  reserves room for `ToolDispatcher.readPageCutNote` (≤ 231 bytes, checked
-  by `tests/contract/inline-limits-parity.test.ts`). A result no larger than its stand-in is sent as it is;
+  JSON. `read_page` walks once, with refs, up to `FULL_OUTPUT_MAX`
+  (`shapeReadPageResult` in `src/extension/dom/handlers.ts`): a tree within
+  `max_chars` and a result within the inline limit go inline; otherwise the
+  result has no `root` and the whole tree goes in `_fullOutput`, so a
+  standalone `read_page` is never filed by the app, only a `browser_batch`
+  step of it. Saved `read_page` files keep their refs, and the refs are
+  valid. A result no larger than its stand-in is sent as it is;
   each tool's advice note goes on its first over-limit result of a reply
   only (`OverLimitNotes`); a batch whose reply text would still exceed
   `maxBatchReplyTextBytes` (58,000) is saved whole (`fileWholeBatch`).

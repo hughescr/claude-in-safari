@@ -47,8 +47,8 @@ struct SavedOutputPolicy: Equatable {
     )
 
     /// Any tool result over the reply's inline text limit
-    /// (`ToolDispatcher.maxInlineTextBytes`), the full tree of a cut
-    /// `read_page`, and a `browser_batch` reply saved whole. 50 files per
+    /// (`ToolDispatcher.maxInlineTextBytes`), the full tree of a `read_page`
+    /// over `max_chars`, and a `browser_batch` reply saved whole. 50 files per
     /// session, 100 MB across all sessions, 1 hour. The name (and the
     /// `page-reads` directory) date from when it held page reads only; they
     /// are kept so installed copies and their docs stay valid.

@@ -1,0 +1,175 @@
+/**
+ * Injected functions for the `computer` tool's coordinate-space reads, which
+ * `computer.ts` passes to `executeScript({ func })`:
+ *   - {@link refCoordinateInjected} (ISOLATED): a ref's center plus the
+ *     viewport's screen origin;
+ *   - {@link windowScreenOriginInjected} (MAIN): the viewport's screen origin;
+ *   - {@link devicePixelRatioInjected} (MAIN): the device-pixel ratio.
+ *
+ * The helpers they call are pasted into each function's body by the
+ * inline-injected-helpers transform (`tools/inline-injected-helpers.ts`).
+ *
+ * ### Viewport origin
+ *
+ * `window.screenX/Y` is the screen-space position of the **outer
+ * window's** top-left corner (the title bar / native chrome). Adding
+ * a viewport `clientY` to `window.screenY` therefore falls short by
+ * exactly `outerHeight − innerHeight` (the browser chrome height —
+ * tab bar, address bar, bookmarks bar, etc.).
+ *
+ * The correct viewport Y origin is:
+ *   `window.screenY + (window.outerHeight − window.innerHeight)`
+ *
+ * Empirical (maximised Safari 26):
+ *   screenY=39, outerHeight=1290, innerHeight=1238 → viewportOriginY=91
+ *   real event.screenY for clientY=613: 704 = 91 + 613 ✓
+ *
+ * X is analogous (`screenX + outerWidth − innerWidth`); on macOS
+ * Safari there is no left/right browser chrome so the X inset is 0,
+ * but we compute it correctly for completeness.
+ *
+ * No dpr scaling: `screenX/Y`, `outerWidth/Height`, and
+ * `innerWidth/Height` are all in CSS px / logical points. `CGEvent`
+ * consumes logical points. Do NOT multiply by `devicePixelRatio`.
+ */
+
+import type { RefLookup, RefRegistryHost } from '../../shared';
+import { viewportOrigin } from './synthetic-events';
+
+/** Page-world result from {@link refCoordinateInjected} / {@link windowScreenOriginInjected}. */
+export interface RefCoordinateResult {
+    found:    boolean
+    x?:       number
+    y?:       number
+    visible?: boolean
+    /** Why a ref did not resolve (`refCoordinateInjected` only). */
+    reason?:  'element-not-found' | 'disconnected'
+    /** The ref registry's counter (`refCoordinateInjected` only). */
+    counter?: number
+    /**
+     * The screen-space X origin of the viewport's **top-left corner**
+     * (not the outer window's top-left corner). Computed in the page
+     * world as `window.screenX + (window.outerWidth - window.innerWidth)`.
+     * On Safari with no left/right chrome (which is always the case on
+     * macOS Safari — all chrome is at the top), this equals
+     * `window.screenX` exactly. Kept general so right-sidebar or detached
+     * toolbar layouts continue to work without code changes.
+     *
+     * Omitted only when the page is cross-origin-locked-down enough to
+     * hide the window geometry properties — the resolve hop treats that
+     * as a fatal failure since there's no sandbox-compatible fallback.
+     */
+    screenX?: number
+    /**
+     * The screen-space Y origin of the viewport's **top-left corner**
+     * (not the outer window's top-left corner). Computed in the page
+     * world as `window.screenY + (window.outerHeight - window.innerHeight)`.
+     * This accounts for all browser chrome at the top of the window
+     * (tab bar, address bar, bookmarks bar, etc.) so that adding
+     * `clientY` to this value yields the true screen Y of the pointer.
+     *
+     * Empirical verification (single maximised Safari 26 window):
+     *   window.screenY=39, outerHeight=1290, innerHeight=1238 → screenY=91
+     *   A real human click at clientY=613 recorded event.screenY=704
+     *   704 = 91 + 613 ✓
+     */
+    screenY?: number
+}
+
+/** Page-world result from {@link devicePixelRatioInjected}. */
+export interface DevicePixelRatioResult {
+    /**
+     * `window.devicePixelRatio` of the target tab. Omitted when the page
+     * world doesn't expose a usable numeric value — the caller then falls
+     * back to `dpr = 1` (no scaling, pre-fix behaviour).
+     */
+    dpr?: number
+}
+
+/**
+ * The viewport's screen-space top-left origin (see the file header), or
+ * `undefined` when the page world is cross-origin-locked down enough to hide
+ * the window geometry properties.
+ */
+function windowViewportOrigin(): { screenX: number, screenY: number } | undefined {
+    const w = globalThis.window;
+    if(
+        typeof w.screenX !== 'number'
+        || typeof w.screenY !== 'number'
+        || typeof w.outerWidth !== 'number'
+        || typeof w.outerHeight !== 'number'
+        || typeof w.innerWidth !== 'number'
+        || typeof w.innerHeight !== 'number'
+    ) {
+        return undefined;
+    }
+    const origin = viewportOrigin();
+    return { screenX: origin.x, screenY: origin.y };
+}
+
+/**
+ * Inject-into-page-world: report the **viewport's** screen-space
+ * top-left origin for the target tab's window. No element resolution.
+ * The shared {@link RefCoordinateResult} shape carries `found: true`
+ * as a no-op sentinel (the type wasn't worth splitting for one field).
+ *
+ * If the page-world is cross-origin-locked down enough to hide the
+ * window geometry properties, we omit them; Swift propagates a
+ * `permission_denied`-style failure rather than guessing.
+ */
+export function windowScreenOriginInjected(): RefCoordinateResult {
+    const origin = windowViewportOrigin();
+    if(origin === undefined) {
+        return { found: true };
+    }
+    return { found: true, screenX: origin.screenX, screenY: origin.screenY };
+}
+
+/**
+ * Inject-into-page-world: read the target tab's `window.devicePixelRatio`.
+ *
+ * `captureVisibleTab` produces a DEVICE-pixel PNG, but `computer.zoom`'s
+ * `region` is in CSS/viewport pixels. We read the page's DPR so the zoom
+ * crop can be scaled into device-pixel space (see `scaleRegionByDpr` in
+ * `computer.ts`).
+ *
+ * Returns `{ dpr }` only when the value is a finite positive number; a
+ * missing / zero / NaN reading is reported as `{}` so the caller can fall
+ * back to `dpr = 1`. No registry access, so this runs in MAIN like the
+ * other coordinate-space reads.
+ */
+export function devicePixelRatioInjected(): DevicePixelRatioResult {
+    const dpr = globalThis.window.devicePixelRatio;
+    if(typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0) {
+        return {};
+    }
+    return { dpr };
+}
+
+/**
+ * Inject-into-ISOLATED-world: look the ref up in the registry, scroll
+ * it into view, return its bounding-rect center in viewport CSS pixels
+ * PLUS the **viewport's** screen-space top-left origin (omitted when the
+ * page hides the window geometry) so the dispatcher can translate to
+ * screen coordinates in a single hop.
+ */
+export function refCoordinateInjected(args: { ref: number }): RefCoordinateResult {
+    const origin = windowViewportOrigin();
+    const screenX = origin?.screenX;
+    const screenY = origin?.screenY;
+    // The page's ref registry (`installRefRegistry`). With none, no ref was
+    // ever issued in this document, so the ref is not found.
+    const registry = (globalThis as RefRegistryHost).__csc_ref_registry__v3;
+    const counter = registry?.counter ?? 0;
+    const hit: RefLookup = registry?.elementForRef(args.ref) ?? { reason: 'element-not-found' };
+    if('reason' in hit) {
+        return { found: false, reason: hit.reason, screenX, screenY, counter };
+    }
+    const el = hit.el;
+    el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
+    const rect = el.getBoundingClientRect();
+    const visible = rect.width > 0 && rect.height > 0;
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    return { found: true, x, y, visible, screenX, screenY, counter };
+}

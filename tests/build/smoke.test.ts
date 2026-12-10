@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it } from 'bun:test';
 import path from 'node:path';
 import vm from 'node:vm';
 import { PAGE_WORLD_FN_STUB_SENTINEL } from '../../src/extension/background/page-world-fn';
+import { assertBundleClosed } from '../../tools/inline-injected-helpers';
 
 /**
  * End-to-end smoke test for the P7 build pipeline.
@@ -269,6 +270,28 @@ describe('build pipeline smoke', () => {
         // transpiler drops comments inside the wrapper, so match code).
         const body = source.slice(fnStart, fnStart + 2048);
         expect(body).toContain('__claude-safari-connector-port__');
+        // Self-contained, and every global it uses is in the allowlist.
+        const expected = new Map([['installPageWorldShim', { globals: undefined, strict: false }]]);
+        expect(assertBundleClosed(source, 'background.js', expected)).toEqual(new Set(['installPageWorldShim']));
+    });
+
+    /**
+     * The injected functions ship self-contained: the helpers they use are
+     * pasted into their bodies (the inline-injected-helpers transform), and
+     * nothing in them refers to the bundle's module scope or to a global
+     * outside the allowlist, and each opens with "use strict". (The build
+     * itself fails on a violation; this pins that the shipped bundle was
+     * checked.)
+     */
+    it('ships the injected functions in background.js with their helpers inlined, strict', async () => {
+        const source = await Bun.file(path.resolve(RESOURCES_DIR, 'background.js')).text();
+        const names = ['clickInjected', 'getPageTextInjected', 'findInjected', 'readPageInjected', 'refCoordinateInjected', 'javascriptInjected'];
+        const found = assertBundleClosed(source, 'background.js', new Map(names.map(name => [name, { globals: undefined, strict: true }])));
+        expect(found).toEqual(new Set(names));
+        const click = source.slice(source.indexOf('function clickInjected('));
+        const clickEnd = click.indexOf('\n  }\n');
+        expect(click.slice(0, clickEnd)).toContain('function parseModifiers(');
+        expect(click.slice(0, clickEnd)).toContain('function dispatchClickSequence(');
     });
 
     it('produces all required artefacts under app/Extension/Resources', async () => {

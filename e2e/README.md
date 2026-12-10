@@ -121,8 +121,12 @@ hermetic:
   the tool return value.
 - A transient `tab_activation_lost` (multi-window contention) is **retried**,
   not failed, by wrapping side-effect reads in `pollUntil`.
-- Per-tab console/network/ref buffers **bleed** across navigations and cases;
-  each test opens its own tab via `withTab` and uses unique per-case tokens.
+- Per-tab console/network buffers **bleed** across navigations and cases; each
+  test opens its own tab via `withTab` and uses unique per-case tokens. Refs do
+  not bleed: a ref resolves only in the tab that issued it, numbers are never
+  reused (one high-water mark across all tabs), and a ref from before a
+  navigation (unless back/forward restores that page) or from another tab is
+  `ref_stale`, never a silent match.
 - `tabs_context` returns **all** of your real Safari tabs; tests filter to their
   own tabId and never assert a total tab count.
 - One test navigates to `https://example.com`; it is resilient to transient

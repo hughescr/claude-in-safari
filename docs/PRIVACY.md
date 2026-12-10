@@ -30,8 +30,9 @@ actor, not a threat. It can:
 
 1. **Malicious web pages** — pages the user navigates to that try to
    confuse, exploit, or extract data from the connector itself. The
-   connector defends against these via input validation, ref-map
-   randomization, throwing-getter guards in serializers, redaction in
+   connector defends against these via input validation, an element-ref
+   registry kept in the extension's isolated content-script world (out of
+   the page's reach), throwing-getter guards in serializers, redaction in
    capture buffers, and origin checks on `postMessage`.
 2. **Malicious local processes** — apps on the user's machine that try
    to impersonate the IPC mailbox or read App Group state. The connector
@@ -62,7 +63,7 @@ Reviewers (model-based or human) auditing this codebase should treat
 "the model can do X via the connector" as by-design rather than a
 finding. Concrete vulnerabilities arise only when one of the three
 threat surfaces above can subvert connector internals (e.g. a malicious
-page that escapes the ref-map sandbox, or a local process that bypasses
+page that reads or rewrites the isolated-world ref registry, or a local process that bypasses
 App Group isolation).
 
 ## Data the connector accesses
@@ -144,8 +145,8 @@ below.
   value, network requests with their headers and bodies, console output,
   or anything else a tool returned — is saved there instead of being
   sent, so the client can read it from the file. So is the complete page
-  tree of a `read_page` the client asked to cut short with `max_chars`,
-  and the whole reply of a batch of tool calls whose text would be over
+  tree of a `read_page` longer than the client's `max_chars`, and the
+  whole reply of a batch of tool calls whose text would be over
   58,000 bytes.
 - **No transmission to any server other than via Claude.** The connector
   is a local IPC bridge — Safari ↔ macOS app ↔ Claude (over stdio). The
@@ -198,9 +199,9 @@ The user retains direct, immediate control at every level:
 | Bookmark to user's Claude config | Persisted in `UserDefaults` for the .app bundle. Cleared by the Settings "Reset" button. |
 | MCP server registration | Persisted in the user's `~/.claude.json` or `claude_desktop_config.json`. The user controls this file. |
 | Screenshot files (`save_to_disk: true`, or too large to send back) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`) when the client explicitly requests it, and also, without a request, when a screenshot or zoom does not fit in the reply: one reply carries at most 5,000,000 bytes of images, and an image over that is saved and its file path returned instead. Readable only by your user account. Excluded from Time Machine / iCloud backups. Auto-pruned: files older than 24 hours are removed after each write, and the directory is capped at 100 files (oldest deleted first; a single request, such as one batch, can go over the cap). A save cut off by a crash or forced quit can leave a hidden partial file; it is removed when the app's background helper next starts, or by any later save once it is more than 24 hours old. No manual purge UI is provided; the OS may also evict this directory at any time as it is standard Caches storage. |
-| Results too large to send back (any tool), and full page trees of a `read_page` cut short by `max_chars` | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`) whenever a tool's result is over 50,000 bytes of text in one reply, instead of being sent: the complete tree or text of a page (up to 5,000,000 bytes of text, or 5,000,000 characters of tree data, per file), the value a `javascript_tool` script returned, as the connector serialises it (up to 5,000,000 bytes), and for every other tool the whole result as it would have been sent — including network requests with their headers and bodies (`read_network_requests`), console output (`read_console_messages`), and tab titles and addresses (`tabs_context`). The complete tree of a `read_page` cut short by `max_chars` is saved there too, and so is the whole reply of a batch of tool calls (`browser_batch`) whose text would be over 58,000 bytes, without its images. File names contain only a random session id, the tool name and a timestamp, never the page's address or title. Readable only by your user account, and excluded from Time Machine / iCloud backups. Deleted when the Claude session that made the call ends; a call still finishing when its session ends saves nothing. Files older than 1 hour are also removed whenever another result is saved, and when the app's background helper starts it removes every file saved before it started, except files of sessions it is serving (which clears files left behind by a crash, including the hidden partial file of a save that a crash or forced quit cut off). Each Claude session keeps at most 50 files there and the directory at most 100 MB (oldest deleted first), so a later saved result can remove an older file before its session ends: by the same session once it has more than 50, or by any session when the total passes 100 MB. A single request (such as one batch) can go over the cap; its files are kept until it returns. The OS may also evict this directory at any time. |
+| Results too large to send back (any tool), and full page trees of a `read_page` longer than its `max_chars` | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`) whenever a tool's result is over 50,000 bytes of text in one reply, instead of being sent: the complete tree or text of a page (up to 5,000,000 bytes of text, or 5,000,000 characters of tree data, per file), the value a `javascript_tool` script returned, as the connector serialises it (up to 5,000,000 bytes), and for every other tool the whole result as it would have been sent — including network requests with their headers and bodies (`read_network_requests`), console output (`read_console_messages`), and tab titles and addresses (`tabs_context`). The complete tree of a `read_page` longer than its `max_chars` is saved there too, and so is the whole reply of a batch of tool calls (`browser_batch`) whose text would be over 58,000 bytes, without its images. File names contain only a random session id, the tool name and a timestamp, never the page's address or title. Readable only by your user account, and excluded from Time Machine / iCloud backups. Deleted when the Claude session that made the call ends; a call still finishing when its session ends saves nothing. Files older than 1 hour are also removed whenever another result is saved, and when the app's background helper starts it removes every file saved before it started, except files of sessions it is serving (which clears files left behind by a crash, including the hidden partial file of a save that a crash or forced quit cut off). Each Claude session keeps at most 50 files there and the directory at most 100 MB (oldest deleted first), so a later saved result can remove an older file before its session ends: by the same session once it has more than 50, or by any session when the total passes 100 MB. A single request (such as one batch) can go over the cap; its files are kept until it returns. The OS may also evict this directory at any time. |
 
-Nothing else lands on disk.
+No other page or user data lands on disk.
 
 ## Third-party services
 

@@ -1,30 +1,26 @@
 /**
  * ISOLATED-world injected function for `upload_image` (ref arm).
  *
- * Resolves an ISOLATED-world registry key (`inj_<N>`, allocated by
- * `find` / `read_page` and recorded in the per-tab `RefMap`) to a live
- * `<input type="file">`, decodes the supplied PNG data URL into file bytes,
- * synthesizes a `DataTransfer` carrying that file, assigns it to
- * `input.files`, and dispatches `input` + `change` so page listeners observe
- * the populated file input.
+ * Looks a ref number up in the ISOLATED-world registry
+ * `globalThis.__csc_ref_registry__v3` (numbered by `find` / `read_page`; see
+ * `src/shared/refs.ts`; with no registry on the page no ref was ever issued
+ * there, so the ref is not found) to find a live `<input type="file">`, decodes the
+ * supplied PNG data URL into file bytes, synthesizes a `DataTransfer`
+ * carrying that file, assigns it to `input.files`, and dispatches `input` +
+ * `change` so page listeners observe the populated file input.
  *
- * Why ISOLATED (not MAIN): the `__csc_ref_registry__v1` registry that resolves
- * `inj_<N>` keys lives on the extension content-script world's `globalThis`,
- * exactly like `form_input` (see `src/extension/input/injected-form-input.ts`).
- * `executeScript({func})` serializes this function via `.toString()` and
- * re-evaluates it in the target tab's ISOLATED world, so it cannot import
- * shared helpers — the registry-lookup block and the base64 decoder are
- * inlined here by necessity.
+ * Why ISOLATED (not MAIN): the registry lives on the extension content-script
+ * world's `globalThis`, exactly like `form_input` (see
+ * `src/extension/input/injected-form-input.ts`). `executeScript({func})`
+ * serializes this function via `.toString()` and re-evaluates it in the target
+ * tab's ISOLATED world; the registry brings its own methods.
  */
 
+import type { RefLookup, RefRegistryHost } from '../../shared';
+
 export interface InjectedUploadImageArgs {
-    /**
-     * Registry key (`inj_<N>`) for the target `<input type="file">`. NOT a CSS
-     * selector — an opaque ISOLATED-world WeakMap key allocated by
-     * `find` / `read_page` and stored in the background `RefMap`'s `selector`
-     * field (legacy field name; see `injected-form-input.ts`).
-     */
-    refKey:   string
+    /** Ref number (`N` of `ref_N`) of the target `<input type="file">`. */
+    ref:      number
     /** PNG data URL (`data:image/png;base64,...`) of the captured screenshot. */
     dataUrl:  string
     /** Filename to stamp on the synthesized `File`. */
@@ -33,71 +29,41 @@ export interface InjectedUploadImageArgs {
 
 export interface InjectedUploadImageResult {
     applied: boolean
+    /**
+     * Why nothing was applied. `'element-not-found'` / `'disconnected'` mean
+     * the ref did not resolve (the handler turns those into `ref_stale` or
+     * `ref_unknown`).
+     */
     reason?: string
+    /** The registry's counter (highest number it has issued). */
+    counter: number
 }
 
-// eslint-disable-next-line complexity -- serialized via toString into the ISOLATED world; cannot extract helpers across the executeScript boundary
 export function uploadImageInjected(args: InjectedUploadImageArgs): InjectedUploadImageResult {
-    /**
-     * Inline ISOLATED-world registry lookup.
-     *
-     * This block intentionally duplicates the shape used in `findInjected`,
-     * `readPageInjected`, and `formInputInjected`. It MUST stay in lockstep
-     * with them — if the registry shape changes, update all sites together.
-     * Duplicated by necessity: `executeScript({func})` serializes the function
-     * body and re-evaluates it in the page's ISOLATED world, where module-scope
-     * helpers do not survive.
-     */
-    // jscpd:ignore-start
-    interface RegistryEntry {
-        weakRef:    WeakRef<Element>
-        generation: number
+    // This function only looks refs up, so the counter cannot change below.
+    const registry = (globalThis as RefRegistryHost).__csc_ref_registry__v3;
+    const counter = registry?.counter ?? 0;
+    const hit: RefLookup = registry?.elementForRef(args.ref) ?? { reason: 'element-not-found' };
+    if('reason' in hit) {
+        return { applied: false, reason: hit.reason, counter };
     }
-    interface Registry {
-        elToId:     WeakMap<Element, string>
-        idToRef:    Map<string, RegistryEntry>
-        counter:    number
-        generation: number
-    }
-    const REGISTRY_KEY = '__csc_ref_registry__v1';
-    const gThis = globalThis as Record<string, unknown>;
-    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
-    if(registry === undefined) {
-        return { applied: false, reason: 'ref-stale' };
-    }
-    const entry = registry.idToRef.get(args.refKey);
-    const candidate = entry?.weakRef.deref() ?? null;
-    if(entry === undefined || candidate?.isConnected !== true) {
-        if(entry !== undefined) {
-            registry.idToRef.delete(args.refKey);
-        }
-        return { applied: false, reason: 'ref-stale' };
-    }
-    if(entry.generation < registry.generation) {
-        return { applied: false, reason: 'stale_generation' };
-    }
-    // jscpd:ignore-end
-    const el: Element = candidate;
+    const el = hit.el;
 
     if(!(el instanceof HTMLInputElement) || el.type !== 'file') {
-        return { applied: false, reason: 'not-a-file-input' };
+        return { applied: false, reason: 'not-a-file-input', counter };
     }
 
-    // Decode the data URL's base64 payload into raw bytes. Inlined (no shared
-    // helper) because of the serialization boundary; the same atob → Uint8Array
-    // idiom appears in other injected functions and is fenced from the jscpd
-    // clone gate.
-    // jscpd:ignore-start
+    // Decode the data URL's base64 payload into raw bytes.
     const comma = args.dataUrl.indexOf(',');
     if(comma === -1) {
-        return { applied: false, reason: 'malformed-data-url' };
+        return { applied: false, reason: 'malformed-data-url', counter };
     }
     const b64 = args.dataUrl.slice(comma + 1);
     let binary: string;
     try {
         binary = atob(b64);
     } catch{
-        return { applied: false, reason: 'malformed-data-url' };
+        return { applied: false, reason: 'malformed-data-url', counter };
     }
     const bytes = new Uint8Array(binary.length);
     for(let i = 0; i < binary.length; i += 1) {
@@ -105,7 +71,6 @@ export function uploadImageInjected(args: InjectedUploadImageArgs): InjectedUplo
         // byte value charCodeAt would; atob never yields surrogate pairs.
         bytes[i] = binary.codePointAt(i) ?? 0;
     }
-    // jscpd:ignore-end
 
     let file: File;
     try {
@@ -114,7 +79,7 @@ export function uploadImageInjected(args: InjectedUploadImageArgs): InjectedUplo
         // captured screenshot encoding.
         file = new File([bytes], args.filename, { type: 'image/png' });
     } catch{
-        return { applied: false, reason: 'file-construct-failed' };
+        return { applied: false, reason: 'file-construct-failed', counter };
     }
 
     let dt: DataTransfer;
@@ -124,11 +89,11 @@ export function uploadImageInjected(args: InjectedUploadImageArgs): InjectedUplo
         // Some engines disallow constructing a bare DataTransfer outside a
         // drag/clipboard event. Surface a typed reason so the handler can
         // report it rather than masking it as a generic failure.
-        return { applied: false, reason: 'datatransfer-unsupported' };
+        return { applied: false, reason: 'datatransfer-unsupported', counter };
     }
     dt.items.add(file);
     el.files = dt.files;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
-    return { applied: true };
+    return { applied: true, counter };
 }

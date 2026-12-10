@@ -318,14 +318,11 @@ describe('getPageTextInjected — chrome/script/SSR bleed-through (L-03/L-04)', 
 //
 // `executeScript({ world: 'MAIN' })` serializes `getPageTextInjected` via
 // `.toString()` for evaluation in the page's main world, which has NO access
-// to the extension's module scope. `findCleanCutPoint` is a module-scope
-// function called from inside `getPageTextInjected`; prior to the fix it was
-// unreachable in the page world, causing a `ReferenceError` whenever the code
-// hit the UTF-8 truncation path.
-//
-// The fix inlines a copy of `findCleanCutPoint` inside the function body so the
-// serialized source is fully self-contained. The module-level export is kept
-// solely for the parity test in `tests/unit/shims/find-clean-cut-point-parity.test.ts`.
+// to the extension's module scope. `getPageTextInjected` calls
+// `findCleanCutPoint` (`src/utils/utf8.ts`) on the UTF-8 truncation path; once
+// that reference was to module scope, unreachable in the page world, and threw
+// a `ReferenceError`. The inline-injected-helpers transform now pastes the
+// helper into the function body; these tests run the serialized source.
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('getPageTextInjected page-world self-containment', () => {
@@ -360,8 +357,8 @@ describe('getPageTextInjected page-world self-containment', () => {
         }
     });
 
-    it('truncation path (utf8CleanCut) works in isolated scope without ReferenceError', () => {
-        // This exercises the path that calls utf8CleanCut — the code hits
+    it('truncation path (findCleanCutPoint) works in isolated scope without ReferenceError', () => {
+        // This exercises the path that calls findCleanCutPoint — the code hits
         // it when the encoded bytes exceed the budget. Pre-fix this was the
         // crashing code path.
         const src = getPageTextInjected.toString();

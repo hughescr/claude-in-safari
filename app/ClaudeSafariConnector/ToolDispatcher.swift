@@ -425,19 +425,40 @@ final class ToolDispatcher: @unchecked Sendable {
     static let overLimitUnsaved = "The result exceeded the inline size limit and could not be saved (see saveError), "
         + "so it is not in this reply."
 
-    /// Tool-specific guidance after `overLimitSaved`.
+    /// `read_page`'s `overLimitSaved`. Worded to hold for every reason a tree
+    /// is filed: over `max_chars`, over the inline limit, over what is left
+    /// of a batch reply's budget, or a walk stopped by its time limit.
+    static let readPageSaved = "The accessibility tree is not in this reply; it was saved to fullOutputPath."
+
+    /// `read_page`'s `overLimitUnsaved`.
+    static let readPageUnsaved = "The accessibility tree could not be saved (see saveError), so it is not in "
+        + "this reply."
+
+    /// The short saved note of `toolName` (without guidance).
+    static func overLimitSavedBase(for toolName: String) -> String {
+        toolName == "read_page" ? readPageSaved : overLimitSaved
+    }
+
+    /// The short could-not-be-saved note of `toolName` (without advice).
+    static func overLimitUnsavedBase(for toolName: String) -> String {
+        toolName == "read_page" ? readPageUnsaved : overLimitUnsaved
+    }
+
+    /// Advice for reading less of a page with `read_page`.
+    static let readPageSmallerTreeAdvice = "For a smaller tree, call `find`, or `read_page` with `ref_id`, "
+        + "a smaller `depth`, or `filter: \"interactive\"`."
+
+    /// Tool-specific guidance after `overLimitSavedBase(for:)`.
     static let overLimitSavedGuidance: [String: String] = [
-        "read_page": "The saved tree has no element refs: to get refs, call `find`, or `read_page` with "
-            + "`filter: \"interactive\"` or a `ref_id`, for a smaller part of the page.",
+        "read_page": "Its refIds are valid: pass one as `ref` or `ref_id`. " + readPageSmallerTreeAdvice,
         "get_page_text": "To act on something you find there, call `find` with its text, or `read_page` to get element refs.",
         "javascript_tool": "Read that file for the value, or re-run with an expression that returns only the part you need."
     ]
 
-    /// Tool-specific advice after `overLimitUnsaved`; other tools get
-    /// `overLimitUnsavedDefault`.
+    /// Tool-specific advice after `overLimitUnsavedBase(for:)`; other tools
+    /// get `overLimitUnsavedDefault`.
     static let overLimitUnsavedGuidance: [String: String] = [
-        "read_page": "To read a smaller part of the page, call `find`, or `read_page` with "
-            + "`filter: \"interactive\"` or a `ref_id`.",
+        "read_page": readPageSmallerTreeAdvice,
         "get_page_text": "To read part of the page, call `find` with its text, or `read_page` with a `ref_id`.",
         "javascript_tool": "Re-run with an expression that returns only the part you need."
     ]
@@ -445,31 +466,34 @@ final class ToolDispatcher: @unchecked Sendable {
     static let overLimitUnsavedDefault = "Request less at once."
 
     static func overLimitSavedNote(for toolName: String) -> String {
-        guard let guidance = overLimitSavedGuidance[toolName] else { return overLimitSaved }
-        return overLimitSaved + " " + guidance
+        let base = overLimitSavedBase(for: toolName)
+        guard let guidance = overLimitSavedGuidance[toolName] else { return base }
+        return base + " " + guidance
     }
 
     static func overLimitUnsavedNote(for toolName: String) -> String {
-        overLimitUnsaved + " " + (overLimitUnsavedGuidance[toolName] ?? overLimitUnsavedDefault)
+        overLimitUnsavedBase(for: toolName) + " " + (overLimitUnsavedGuidance[toolName] ?? overLimitUnsavedDefault)
     }
 
     /// The `fullOutputNote`s of one reply's over-limit results. Each tool's
     /// guidance (`overLimitSavedNote(for:)` / `overLimitUnsavedNote(for:)`)
     /// goes on its FIRST over-limit result in the reply only; later ones of
-    /// the same tool (in a `browser_batch`) get the short generic note
-    /// (`overLimitSaved` / `overLimitUnsaved`). A top-level call has one
-    /// result, so it always gets the guidance.
+    /// the same tool (in a `browser_batch`) get the tool's short note
+    /// (`overLimitSavedBase(for:)` / `overLimitUnsavedBase(for:)`). A
+    /// top-level call has one result, so it always gets the guidance.
     struct OverLimitNotes {
         private var guided = Set<String>()
 
         mutating func saved(for toolName: String) -> String {
             defer { guided.insert(toolName) }
-            return guided.contains(toolName) ? ToolDispatcher.overLimitSaved : ToolDispatcher.overLimitSavedNote(for: toolName)
+            return guided.contains(toolName) ? ToolDispatcher.overLimitSavedBase(for: toolName)
+                : ToolDispatcher.overLimitSavedNote(for: toolName)
         }
 
         mutating func unsaved(for toolName: String) -> String {
             defer { guided.insert(toolName) }
-            return guided.contains(toolName) ? ToolDispatcher.overLimitUnsaved : ToolDispatcher.overLimitUnsavedNote(for: toolName)
+            return guided.contains(toolName) ? ToolDispatcher.overLimitUnsavedBase(for: toolName)
+                : ToolDispatcher.overLimitUnsavedNote(for: toolName)
         }
     }
 
@@ -477,7 +501,7 @@ final class ToolDispatcher: @unchecked Sendable {
     /// file vanished: the short one for the short one, the batch one for the
     /// batch one, else the tool's guided one.
     static func unsavedNote(replacing savedNote: JSONValue?, toolName: String) -> String {
-        if savedNote == .string(overLimitSaved) { return overLimitUnsaved }
+        if savedNote == .string(overLimitSavedBase(for: toolName)) { return overLimitUnsavedBase(for: toolName) }
         if savedNote == .string(batchSavedNote) { return batchUnsavedNote }
         return overLimitUnsavedNote(for: toolName)
     }
@@ -525,25 +549,18 @@ final class ToolDispatcher: @unchecked Sendable {
     /// cheap identifying scalars (`retainedFields`), the file fields and a
     /// note. The file is the result's `_fullOutput` when it had one (already
     /// saved by `persistFullOutput`; never a second file), otherwise the
-    /// result's own JSON (without its inline image, and for `read_page`
-    /// without element refs), saved as `.json` through `pageReadStore`. A
-    /// failed save gives `saveError` and the could-not-be-saved note: the
-    /// content is never sent inline instead. A `get_page_text` /
-    /// `javascript_tool` result whose content came in `_fullOutput` already
-    /// carries its file fields (or `saveError`) and note from
-    /// `persistFullOutput`.
+    /// result's own JSON (without its inline image; a `read_page` tree keeps
+    /// its `refId`s), saved as `.json` through `pageReadStore`. A failed
+    /// save gives `saveError` and the could-not-be-saved note: the content
+    /// is never sent inline instead. A result whose content came in
+    /// `_fullOutput` already carries its file fields (or `saveError`) and
+    /// note from `persistFullOutput`, which `retainedFields` keeps.
     private func fileOversizedResult(toolName: String, step: StepOutcome, filing: Filing,
                                      notes: inout OverLimitNotes) -> JSONValue {
         var filed = Self.retainedFields(of: step.result)
-        let notedAlready = Self.sideChannelOnlyTools.contains(toolName)
         switch step.fullOutput {
-        case .saved:
-            if !notedAlready { filed["fullOutputNote"] = .string(notes.saved(for: toolName)) }
-        case .failed(let message):
-            if !notedAlready {
-                filed["saveError"] = .string(message)
-                filed["fullOutputNote"] = .string(notes.unsaved(for: toolName))
-            }
+        case .saved, .failed:
+            break
         case .none:
             let label = toolName.isEmpty ? "result" : toolName
             switch filing {
@@ -564,9 +581,7 @@ final class ToolDispatcher: @unchecked Sendable {
     /// note, or `saveError` and the could-not-be-saved note.
     private func saveOwnJSON(toolName: String, label: String, result: JSONValue, scope: SavedOutputStore.CallScope,
                              notes: inout OverLimitNotes) -> [String: JSONValue] {
-        var content = Self.textPart(of: result)
-        if toolName == "read_page" { content = Self.withoutElementRefs(content) }
-        let data = MCPServer.jsonData(content)
+        let data = MCPServer.jsonData(Self.textPart(of: result))
         do {
             let url = try pageReadStore.save(data, stem: "\(label)-\(pageReadStore.nowMilliseconds)", ext: "json",
                                              session: mcpUuid, scope: scope)
@@ -619,24 +634,6 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
-    /// A `read_page` result with `refId` removed from every node of its
-    /// `root` tree (each node and, recursively, its `children`), so a saved
-    /// tree never carries element refs.
-    static func withoutElementRefs(_ result: JSONValue) -> JSONValue {
-        guard case var .object(fields) = result, let root = fields["root"] else { return result }
-        fields["root"] = withoutNodeRefs(root)
-        return .object(fields)
-    }
-
-    private static func withoutNodeRefs(_ node: JSONValue) -> JSONValue {
-        guard case var .object(fields) = node else { return node }
-        fields.removeValue(forKey: "refId")
-        if case let .array(children)? = fields["children"] {
-            fields["children"] = .array(children.map(withoutNodeRefs))
-        }
-        return .object(fields)
-    }
-
     /// A full-output save failure as the `saveError` text.
     private static func fullOutputSaveError(toolName: String, _ error: Error) -> String {
         let reason = (error as? SavedOutputStore.SaveError)?.message ?? String(describing: error)
@@ -666,7 +663,7 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// `fullOutputNote` of a batch saved whole.
     static let batchSavedNote = "The batch reply exceeded the inline size limit and was saved to fullOutputPath as JSON: "
-        + "every step's entry as it would have been sent, without image data or element refs. Files saved for "
+        + "every step's entry as it would have been sent, without image data. Files saved for "
         + "single steps remain valid; their paths are in that file. The `inlineImages` images after this text are "
         + "those of the entries marked `inlineImage: true` there, in step order."
 
@@ -680,10 +677,9 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// A post-processed batch whose reply text would exceed
     /// `batchReplyCeiling`, saved whole: the batch JSON (every entry as it
-    /// would have been sent, step results without image data, `read_page`
-    /// results without element refs, entries whose image is still sent
-    /// marked `inlineImage: true`) saved as `.json` through `pageReadStore`
-    /// in this call's scope. Returns the stand-in: the batch's own fields
+    /// would have been sent, step results without image data, entries whose
+    /// image is still sent marked `inlineImage: true`) saved as `.json`
+    /// through `pageReadStore` in this call's scope. Returns the stand-in: the batch's own fields
     /// (`stoppedAt`), `steps`, `inlineImages`, the file fields and
     /// `batchSavedNote`, or `saveError` and `batchUnsavedNote`. Images the
     /// image budget admitted are still sent, in step order, after the
@@ -699,9 +695,7 @@ final class ToolDispatcher: @unchecked Sendable {
                 images.append(.object(["dataUrl": dataUrl]))
                 entry[Self.inlineImageEntryField] = .bool(true)
             }
-            var content = Self.textPart(of: stepResult)
-            if entry["name"] == .string("read_page") { content = Self.withoutElementRefs(content) }
-            entry["result"] = content
+            entry["result"] = Self.textPart(of: stepResult)
             return .object(entry)
         })
         var standIn = batch
@@ -862,12 +856,10 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Check, after all of a call's saves, that the files named by one
     /// result's `fullOutputPath` / `path` (only ones `scope` wrote) still
-    /// exist. A vanished full-output file of a `read_page` whose cut tree is
-    /// still inline (`readPageCutNote`) loses all `fullOutput*` fields, as if
-    /// it had never been written; any other vanished full-output file (its
-    /// content is not in the reply) gets `saveError` and the
-    /// could-not-be-saved note instead of its file fields. A vanished
-    /// screenshot loses `path` and is reported as a failed save: the
+    /// exist. A vanished full-output file (its content is not in the reply)
+    /// gets `saveError` and the could-not-be-saved note instead of its file
+    /// fields. A vanished screenshot loses `path` and is reported as a
+    /// failed save: the
     /// returned error, or, for an image moved to disk for being over the
     /// inline budget (it has `imageNote` and no inline copy), `saveError`
     /// and the unsaved `imageNote` on the result.
@@ -883,10 +875,8 @@ final class ToolDispatcher: @unchecked Sendable {
             logger.warning("saved full output vanished before the call returned: \(path, privacy: .public)")
             let note = obj["fullOutputNote"]
             for field in Self.fullOutputFileFields { obj.removeValue(forKey: field) }
-            if note != .string(Self.readPageCutNote) {
-                obj["saveError"] = .string("\(toolName): the saved file was removed before the call returned: \(path)")
-                obj["fullOutputNote"] = .string(Self.unsavedNote(replacing: note, toolName: toolName))
-            }
+            obj["saveError"] = .string("\(toolName): the saved file was removed before the call returned: \(path)")
+            obj["fullOutputNote"] = .string(Self.unsavedNote(replacing: note, toolName: toolName))
         }
         var error: DispatchError?
         if let path = isGone(obj["path"]) {
@@ -951,12 +941,14 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// What `persistFullOutput` did with a result's `_fullOutput`.
     private enum FullOutputSave {
-        /// The result had no usable `_fullOutput`.
+        /// The result had no `_fullOutput`, or one on a tool not in
+        /// `fullOutputTools` (dropped).
         case none
         /// Saved: the result has the `fullOutput*` fields.
         case saved
-        /// Not saved; the `saveError` text.
-        case failed(String)
+        /// Malformed or not saved: the result has `saveError` and the
+        /// could-not-be-saved note.
+        case failed
     }
 
     /// One `browser_batch` entry after its saves: the entry (its `result`
@@ -1082,37 +1074,28 @@ final class ToolDispatcher: @unchecked Sendable {
     // MARK: - Full output side channel (`_fullOutput`)
 
     /// Reserved result field the extension uses to carry the complete output
-    /// of a `read_page` whose inline tree is cut, or of a
+    /// of a `read_page` whose tree is over `max_chars` or the inline limit,
+    /// or whose walk was stopped by its time limit (the tree JSON, every node
+    /// with its `refId`), or of a
     /// `get_page_text` / `javascript_tool` result over the inline limit (see
     /// `src/shared/full-output.ts`). Never forwarded to the MCP client.
     static let fullOutputField = "_fullOutput"
 
-    /// `fullOutputNote` of a `read_page` whose cut tree is still inline
-    /// beside the saved complete tree (its result fits the inline limit).
-    /// The extension's inline fit reserves room for at most 231 UTF-8 bytes
-    /// of this note (`FILE_FIELDS_RESERVE_BYTES` in
-    /// `src/extension/dom/inline-fit.ts`; guarded by
-    /// `tests/contract/inline-limits-parity.test.ts`).
-    static let readPageCutNote = "The complete accessibility tree was saved to fullOutputPath; "
-        + "the saved tree has no element refs. To act on an element, use its ref from this result, "
-        + "call `find`, or call `read_page` with `ref_id` or `filter: \"interactive\"`."
-
-    /// The tools whose results may carry `_fullOutput`. `read_page` attaches
-    /// it whenever its inline tree is cut, by `max_chars` or to fit the
-    /// inline limit (keeping the cut tree inline); the others (`sideChannelOnlyTools`) only
-    /// when over the limit, in place of their content.
+    /// The tools whose results may carry `_fullOutput`, always in place of
+    /// their content (a `read_page` result carrying one has no `root`): when
+    /// it cannot be saved (or is malformed) the result reports it with
+    /// `saveError` and the could-not-be-saved note, since the content is
+    /// nowhere else.
     static let fullOutputTools: Set<String> = ["read_page", "get_page_text", "javascript_tool"]
-
-    /// The tools whose `_fullOutput` replaces their content: when it cannot
-    /// be saved (or is malformed) their result reports it with `saveError`
-    /// and the could-not-be-saved note, since the content is nowhere else.
-    static let sideChannelOnlyTools: Set<String> = ["get_page_text", "javascript_tool"]
 
     /// The most a `_fullOutput`'s content may hold: `read_page` JSON in
     /// UTF-16 code units (JS string length), other content in UTF-8 bytes.
     /// Mirrors `FULL_OUTPUT_MAX` in `src/shared/full-output.ts`, which the
-    /// extension already applies; the app re-applies it so a forged side
-    /// channel cannot make it write more.
+    /// extension already applies in the same units (it cuts `read_page` at
+    /// node boundaries, so its file is always valid JSON within the cap).
+    /// The app re-applies it only as a defensive bound, so a forged side
+    /// channel cannot make it write more: for content from the extension
+    /// it never cuts.
     static let fullOutputMax = 5_000_000
 
     /// The full-output cap this dispatcher applies. Test seam.
@@ -1126,14 +1109,13 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Remove `_fullOutput` from one tool result. When it is well-formed and
     /// the tool is in `fullOutputTools`, cut its content to `fullOutputLimit`
-    /// (`prefix`; a cut JSON content is saved as `.txt`, being no longer
-    /// JSON, and flagged `fullOutputTruncated`), write it via
+    /// (`prefix`, a defensive bound the extension's own cap never reaches; a
+    /// cut JSON content is saved as `.txt`, being no longer JSON, and flagged
+    /// `fullOutputTruncated`), write it via
     /// `pageReadStore` and add `fullOutputPath`, `fullOutputBytes`,
-    /// `fullOutputTruncated` and `fullOutputNote` (`readPageCutNote` for
-    /// `read_page`, the over-limit note otherwise). A failed write (including
-    /// a refusal because this session has already ended) is logged without
-    /// the content. A `read_page` result then keeps its inline tree and gets
-    /// no file fields; a `get_page_text` / `javascript_tool` result, whose
+    /// `fullOutputTruncated` and `fullOutputNote` (the tool's over-limit
+    /// note). A failed write (including a refusal because this session has
+    /// already ended) is logged without the content, and the result, whose
     /// content is only in the side channel, gets `saveError` and the
     /// could-not-be-saved note, as it does when its `_fullOutput` is
     /// malformed. A `_fullOutput` on any other tool is dropped.
@@ -1143,18 +1125,18 @@ final class ToolDispatcher: @unchecked Sendable {
               let side = obj.removeValue(forKey: Self.fullOutputField) else {
             return (result, .none)
         }
-        let sideChannelOnly = Self.sideChannelOnlyTools.contains(toolName)
-        guard Self.fullOutputTools.contains(toolName),
+        let isFullOutputTool = Self.fullOutputTools.contains(toolName)
+        guard isFullOutputTool,
               case let .object(fields) = side,
               case let .string(rawContent)? = fields["content"],
               case let .string(rawExt)? = fields["ext"],
               rawExt == "json" || rawExt == "txt" else {
             logger.warning("\(toolName, privacy: .public): dropped a malformed or unexpected \(Self.fullOutputField, privacy: .public) field")
-            guard sideChannelOnly else { return (.object(obj), .none) }
+            guard isFullOutputTool else { return (.object(obj), .none) }
             let message = "\(toolName): could not save the result: the extension sent a malformed \(Self.fullOutputField) field"
             obj["saveError"] = .string(message)
             obj["fullOutputNote"] = .string(notes.unsaved(for: toolName))
-            return (.object(obj), .failed(message))
+            return (.object(obj), .failed)
         }
         let (content, cut) = Self.prefix(rawContent, maxUnits: fullOutputLimit, utf16: toolName == "read_page")
         let ext = cut ? "txt" : rawExt
@@ -1165,16 +1147,14 @@ final class ToolDispatcher: @unchecked Sendable {
             obj["fullOutputPath"] = .string(url.path)
             obj["fullOutputBytes"] = .int(Int64(data.count))
             obj["fullOutputTruncated"] = .bool(cut || fields["truncated"] == .bool(true))
-            obj["fullOutputNote"] = .string(sideChannelOnly ? notes.saved(for: toolName) : Self.readPageCutNote)
+            obj["fullOutputNote"] = .string(notes.saved(for: toolName))
             return (.object(obj), .saved)
         } catch {
             let message = Self.fullOutputSaveError(toolName: toolName, error)
             logger.error("\(message, privacy: .public)")
-            if sideChannelOnly {
-                obj["saveError"] = .string(message)
-                obj["fullOutputNote"] = .string(notes.unsaved(for: toolName))
-            }
-            return (.object(obj), .failed(message))
+            obj["saveError"] = .string(message)
+            obj["fullOutputNote"] = .string(notes.unsaved(for: toolName))
+            return (.object(obj), .failed)
         }
     }
 

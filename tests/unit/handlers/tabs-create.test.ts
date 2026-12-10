@@ -6,7 +6,7 @@ describe('tabs_create', () => {
     it('creates a new tab and returns its identifying fields', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsCreateHandler(browser);
-        const result = await handler({}, {});
+        const result = await handler({});
         expect(result.tabId).toBeGreaterThan(0);
         expect(result.windowId).toBe(1);
         expect(result.index).toBeGreaterThanOrEqual(0);
@@ -17,7 +17,7 @@ describe('tabs_create', () => {
     it('passes empty props to browser.tabs.create (no MCP tab group concept on Safari)', async () => {
         const browser = createMockBrowserApi();
         const handler = buildTabsCreateHandler(browser);
-        await handler({}, {});
+        await handler({});
         expect(browser.calls.create[0]).toEqual({});
     });
 
@@ -28,7 +28,7 @@ describe('tabs_create', () => {
             ],
         });
         const handler = buildTabsCreateHandler(browser);
-        const result = await handler({}, {});
+        const result = await handler({});
         expect(result.tabId).toBe(6);
     });
 });

@@ -36,9 +36,11 @@ export {
     loadSnapshotAtRuntime
 } from './protocol';
 export type { JSONSchema, ToolName } from './protocol';
-export type { RefEntry, RefMap } from './ref-map';
-export { REF_ID_PATTERN, validateRefId } from './ref-map';
-export type { ToolHandlerContext } from './handler-context';
+export type { RefHwm, RefLookup, RefRegistry, RefRegistryHost, RefRegistryMissing } from './refs';
+export { REF_ID_PATTERN, isNothingNumbered, nothingNumbered, refMissError, refNumber, validateRefId } from './refs';
+export { callExecuteScript, unwrapFrame } from './execute-script';
+export type { ExecuteScriptBrowserApi, ExecuteScriptFrameResult } from './execute-script';
+export type { NetworkEntry } from './network-entry';
 export { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES, exceedsInlineLimit } from './full-output';
 export type { FullOutput } from './full-output';
 export {

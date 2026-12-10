@@ -159,12 +159,10 @@ can be exclusively locked (indicating the previous owner is gone), the reaper
 unlinks both `.sock` and `.sock.lock`. This is the authoritative cleanup path
 for processes killed with `SIGKILL`.
 
-**Ref-map isolation:** the background ref-map is keyed by `(tabId, mcpUuid)`.
-Two MCP servers operating on the same tab get independent ref namespaces; a
-`find` call from MCP A does not invalidate or collide with refs held by MCP B.
-The ref-map storage key is `csc:refmap:v2` (bumped from v1 on the v=2 protocol
-migration; old v1 data is silently dropped on first hydrate since refs are
-ephemeral).
+**Shared refs:** element refs belong to the tab, not to an MCP session. Two
+MCP servers operating on the same tab see the same `ref_N` for the same
+element, and nothing either does (`find`, `read_page`) invalidates the
+other's refs. See [`ref_id` namespace](#ref_id-namespace).
 
 `tool_response` has an inner discriminator on `ok`:
 
@@ -523,7 +521,7 @@ its own would need hundreds of short top-level fields).
 | `fullOutputPath`      | string  | Absolute path of the file. |
 | `fullOutputBytes`     | number  | Size of the file in bytes. |
 | `fullOutputTruncated` | boolean | `true` when the saved content itself was cut at 5,000,000 (see [Size cap](#result-data-inline-result-limit) below). |
-| `fullOutputNote`      | string  | `The result exceeded the inline size limit and was saved to fullOutputPath.`, followed for `read_page`, `get_page_text` and `javascript_tool` by advice on acting on the file (see the per-tool notes below). In a `browser_batch` only the first over-limit result of each tool carries that advice; later ones of the same tool get the short sentence alone (`ToolDispatcher.OverLimitNotes`). |
+| `fullOutputNote`      | string  | `The result exceeded the inline size limit and was saved to fullOutputPath.`, followed for `get_page_text` and `javascript_tool` by advice on acting on the file (see the per-tool notes below). `read_page` has its own wording for the first sentence (`ToolDispatcher.readPageSaved` / `readPageUnsaved`, which hold for every reason a tree is filed) followed by its own advice. In a `browser_batch` only the first over-limit result of each tool carries that advice; later ones of the same tool get the short sentence alone (`ToolDispatcher.OverLimitNotes`). |
 
 The retained fields are every top-level field of the result whose value is
 `null`, a boolean, a number, or a string of at most 256 UTF-8 bytes
@@ -535,18 +533,19 @@ admitted. Arrays, objects and longer strings are dropped: `url`, `title`,
 `requests` or `messages` do not. A result that is not an object keeps nothing.
 
 **What is saved.** If the result carried the `_fullOutput` side channel
-(below) — `read_page`'s ref-free tree, `get_page_text`'s text,
-`javascript_tool`'s value — that is the file, saved once; nothing else of the
-result is saved. Otherwise the result's own JSON (as it would have been sent,
-without its inline image) is saved as `.json`, and for `read_page` with
-`refId` removed from every tree node first (`ToolDispatcher.withoutElementRefs`),
-so a saved `read_page` file never carries element refs.
+(below) — `read_page`'s tree, `get_page_text`'s text, `javascript_tool`'s
+value — that is the file, saved once; nothing else of the result is saved.
+Otherwise the result's own JSON (as it would have been sent, without its
+inline image) is saved as `.json`. A saved `read_page` tree keeps its
+`refId`s, and they are valid refs (see [`ref_id` namespace](#ref_id-namespace)).
 
 **Save failure.** If the file cannot be written, the result gets its retained
 fields, `saveError` (`<tool>: could not save the result: <reason>`) and a
 `fullOutputNote` saying the result exceeded the inline size limit and could
 not be saved, so it is not in this reply, with advice on requesting less
-(only on the first such result of each tool in a batch). The content is never
+(only on the first such result of each tool in a batch; later ones get the
+note's first sentence alone). `read_page` has its own wording for both notes
+(`ToolDispatcher.readPageSaved` / `readPageUnsaved`, below). The content is never
 sent inline as a fallback, and the call does not fail. A file removed before
 the call returns (its session ended, or something outside the connector
 removed it) is reported the same way, with `saveError` `<tool>: the saved
@@ -562,61 +561,66 @@ a top-level error (`[code] message` text and `_meta.data`, built by
 too) and to a `browser_batch` error or stop entry's `error.message` and
 `error.data`.
 
-**`read_page`.** The extension fits its own inline result to the limit, so a
-`read_page` reply always carries a tree with element refs
-(`fitInlineReadPage` in `src/extension/dom/inline-fit.ts`). The inline tree is
-cut to whichever is smaller: `max_chars` characters of tree JSON (default
-50,000, at most 5,000,000; the upstream parameter is unchanged), or what keeps
-the whole result JSON within `READ_PAGE_INLINE_MAX_BYTES` = 50,000 − 1,000
-bytes. The 1,000-byte reserve (`FILE_FIELDS_RESERVE_BYTES`) covers the four
-file fields the app adds beside a cut tree: their keys and punctuation, an
-8-digit `fullOutputBytes`, `fullOutputTruncated`, a `fullOutputNote` of at
-most 231 bytes (`tests/contract/inline-limits-parity.test.ts` checks
-`ToolDispatcher.readPageCutNote` against it) and a `fullOutputPath` under any
-home directory whose account name fits one path component; the `,"step":N` a
-`browser_batch` adds is charged by the app. Nodes are kept breadth-first
-(every level before the next, each level in document order), stopping at the
-first node that does not fit, so every kept node has its `refId` and its
-ancestors. If even the root does not fit, the root is returned as a
-placeholder with no `name`, attributes, `value` or children, keeping its
-`refId` (its `tagName` and `role` cut to 256 bytes). `chars` is the length
-(JavaScript string length) of the returned tree's JSON. A result that fits
-both limits is returned unchanged; a cut result has `truncated: true`, and
-its `url` and `title` are each cut to 4,000 bytes of JSON string content,
-ending in `…`.
+**`read_page`.** The page is walked once (same `ref_id` root, `depth` and
+`filter`), with refs, up to 5,000,000 characters of tree JSON. Each node is
+`{ refId, tagName, role, name, value?, attributes, children }`; every
+attribute value, every source of `name` (`aria-label`, `placeholder`, `alt`,
+`title`) and the `value` is cut to 2,000 characters with a visible
+`…[cut: N more chars]` marker (a `data:` URI in `src` or a huge `<textarea>`
+can otherwise run to megabytes), so one oversized field never forces a file
+by itself. A `name` from `aria-labelledby` is collected boundedly (at most 32
+ids) and ends `…[cut: more chars]`, with no count, when it was cut or ids
+were left unread; the text fallback for a `name` stays 80 characters plus
+`…` and is collected boundedly (at most 1,000 nodes and 10,000 scanned
+characters per name). The walk stops after 3 seconds on the page's clock and
+keeps what it collected. The extension serialises the tree, cutting at node
+boundaries to 5,000,000 characters so it stays valid JSON
+(`serializeTreeWithinBudget` in `src/extension/dom/full-output.ts`), and
+then:
 
-Whenever the inline tree is cut (by `max_chars` or to fit the limit), the
-extension attaches `_fullOutput` with the complete, ref-free tree, and the
-cut result arrives with the four file fields. Its `fullOutputNote`
-(`ToolDispatcher.readPageCutNote`) says the complete tree was saved to
-`fullOutputPath`, that the saved tree has no element refs, and to act on an
-element by using its ref from this result, calling `find`, or calling
-`read_page` with `ref_id` or `filter: "interactive"`. A standalone
-`read_page` result is therefore never over the limit. In a `browser_batch`, a
-`read_page` step that fits the limit but not what is left of the batch budget
-can still be filed by the app like any other step: the complete tree when one
-was read, otherwise its own JSON with every `refId` removed. Its note is then
-the over-limit note, which says the saved tree has no element refs and to get
-refs by calling `find`, or `read_page` with `filter: "interactive"` or a
-`ref_id`, for a smaller part of the page.
+- **Inline**, when the walk was not stopped early and nothing was cut, the tree's JSON is at most `max_chars`
+  characters (default 50,000, at most 5,000,000; the upstream parameter is
+  unchanged) and the whole result's JSON is at most 50,000 UTF-8 bytes: the
+  result is `{ root, truncated: false, chars, url, title }`, `chars` being
+  the JavaScript string length of the tree's JSON.
+- **File**, otherwise: the result has **no `root`**; it is
+  `{ truncated: true, chars, url, title }` with the whole tree (refs
+  included) in `_fullOutput` (`ext: "json"`, `truncated: true` when the walk
+  or the serialisation stopped early), and `chars` is the length of that
+  JSON. This is also the form of a walk stopped by the 3-second limit: no
+  `root`, `truncated: true`, the collected tree in the file, and
+  `fullOutputTruncated: true`. The file is always valid JSON of at most
+  5,000,000 characters (cut at node boundaries, never as plain text); the
+  app's own re-cap of the same size is a defensive bound that extension
+  output never reaches. The app saves it and adds the four file fields;
+  `fullOutputNote` is `ToolDispatcher.readPageSaved` (*The accessibility tree
+  is not in this reply; it was saved to fullOutputPath.*, true whatever made
+  the tree go to a file, including a `browser_batch` step that fits the
+  limit but not what is left of the reply budget) followed, on the first over-limit `read_page` result of a
+  reply, by the advice (`ToolDispatcher.overLimitSavedGuidance`): *Its refIds
+  are valid: pass one as `ref` or `ref_id`. For a smaller tree, call `find`,
+  or `read_page` with `ref_id`, a smaller `depth`, or `filter:
+  "interactive"`.* Later `read_page` steps of the same `browser_batch` get
+  `readPageSaved` alone. The refs in the file are ordinary refs: use them
+  with any ref-taking tool, or call `read_page` with `ref_id` or
+  `filter: "interactive"` for a smaller part of the page inline. If the file
+  cannot be written, or `_fullOutput` is malformed, the result has `saveError`
+  and `fullOutputNote` is `ToolDispatcher.readPageUnsaved` (*The accessibility
+  tree could not be saved (see saveError), so it is not in this reply.*) followed, on the first such
+  result of a reply, by the smaller-tree advice alone.
+- **No tree**: a walk with nothing to report, or one stopped before its first
+  node, is inline as `{ root: null, truncated, chars: 4, url, title }`, with
+  `truncated: true` when it was stopped; no file is saved.
 
-The saved tree is the same scope (same `ref_id` root, `depth` and `filter`)
-walked a second time without allocating refs: its nodes have `tagName`,
-`role`, `name`, `value?`, `attributes` and `children`, but no `refId`. The
-second walk allocates no refs and leaves both the background ref-map and the
-page-world registry untouched, so the inline result's refs stay valid.
-Because it is a second read, the file can differ slightly from the inline
-tree if the page changed in between. The second walk bounds itself: its size
-estimate counts attributes and `value`, each attribute value is cut to 2,000
-characters with a visible `…[cut: N more chars]` marker (a `data:` URI in
-`src` can otherwise run to megabytes), and it stops after 3 seconds on the
-page's clock, returning what it collected with `fullOutputTruncated: true`. If
-the second walk fails, has not finished after 5 seconds, or returns no tree,
-or its file cannot be written, the cut result is returned with no file fields
-(and no `saveError`: its tree is inline). In a `browser_batch`, a step filed
-for lack of budget without a complete tree is saved as its own JSON with its
-refs removed, or, if that file cannot be written either, gets `saveError` and
-no tree.
+The walk also stops (marked truncated) before it would issue more than
+106,484 new ref numbers in one call (see "Allocation is serialised" under
+[`ref_id` namespace](#ref_id-namespace)); the 5,000,000-character budget
+stops it first.
+
+A standalone `read_page` result is therefore never over the limit. In a
+`browser_batch`, a `read_page` step that fits the limit but not what is left
+of the batch budget can still be filed by the app like any other step: the
+tree from `_fullOutput` when it had one, otherwise its own JSON, refs kept.
 
 **`get_page_text`.** The page-world function returns the visible text cut at
 5,000,000 UTF-8 bytes on a code-point boundary. When the result's JSON would
@@ -708,7 +712,7 @@ saved to one file (`ToolDispatcher.fileWholeBatch`): the batch JSON
 (`{"results":[…],"stoppedAt":…}`) with every entry as it would have been
 sent — filed steps as their stand-ins, so the paths of the files already
 saved for single steps are in it and those files stay valid — step results
-without image data, `read_page` step results without element refs, and
+without image data (`read_page` trees keep their refs), and
 `"inlineImage": true` on each entry whose image is still sent. It is saved as
 `<mcpUuid>-browser_batch-<unix-ms>.json` through the same store and call scope.
 The reply's text is then one block holding only the batch's own fields
@@ -785,17 +789,16 @@ page), written `0600` in a `0700` directory and excluded from backups
 **The side channel.** The extension carries the content to save to the app
 in one reserved result field, `_fullOutput: { content: string, ext: "json" | "txt",
 truncated: boolean }` (`FullOutput` in `src/shared/full-output.ts`):
-`read_page` attaches it whenever its inline tree is cut, by `max_chars` or to
-fit the limit; `get_page_text` and `javascript_tool` only when over the limit, in
-place of their content. The Swift `ToolDispatcher` always removes
+`read_page` attaches it, in place of `root`, whenever its tree does not go
+inline (over `max_chars` or the limit); `get_page_text` and `javascript_tool`
+only when over the limit, in place of their content. The Swift `ToolDispatcher` always removes
 `_fullOutput` before a result goes to the MCP client — at the top level of
 every tool result and inside every `browser_batch` step result — writes
 `content` through `SavedOutputStore`, and adds the four fields above. A
 `_fullOutput` on a tool other than those three is removed and nothing is
 written. A malformed one (not an object, `content` not a string, `ext` not
-`json` / `txt`) is removed and nothing is written; on `read_page` (whose tree
-is inline) silently, but on `get_page_text` and `javascript_tool`, whose
-content is only in the side channel, the result gets `saveError`
+`json` / `txt`) is removed and nothing is written, and since the content is
+only in the side channel, the result gets `saveError`
 (`<tool>: could not save the result: the extension sent a malformed
 _fullOutput field`) and the could-not-be-saved note, never an
 empty-looking success. The wire envelope is unchanged; results are opaque
@@ -807,8 +810,9 @@ however many results a `browser_batch` holds — every filed result gets its
 own file. The extension applies it, and the app re-applies it to every
 `_fullOutput` it saves (`ToolDispatcher.fullOutputMax`, in the same units:
 UTF-16 code units for `read_page`, UTF-8 bytes otherwise; cut at a code-point
-boundary, a cut JSON content saved as `.txt`, `fullOutputTruncated: true`), so
-a forged side channel cannot make the app write more:
+boundary, a cut JSON content saved as `.txt`, `fullOutputTruncated: true`) as
+a defensive bound, so a forged side channel cannot make the app write more;
+content from the extension is already within it and is never cut by the app:
 
 - `get_page_text` and `javascript_tool`: the file holds at most 5,000,000
   bytes of UTF-8, cut at a code-point boundary (never inside a multi-byte
@@ -834,8 +838,8 @@ so they are not mistaken for accidental:
 | `computer.*click*.result.defaults`   | Whether page handlers called `preventDefault()` on each step of a synthetic click sequence.                                            | Low      | Functionally equivalent to the model running `el.addEventListener('click', e => console.log(e.defaultPrevented))` itself via `javascript_tool`; the field just surfaces it without an explicit eval. |
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
-| `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `RefStaleError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts` and `src/extension/dom/ref-resolver.ts`. |
-| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists. The complete tree of a `read_page` whose inline tree is cut (by `max_chars` or to fit the limit) is written there too. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
+| `read_page` / `find` ref registry | The connector keeps its element refs in `__csc_ref_registry__v3` (a `WeakMap` element → number plus a `Map` number → `WeakRef`, with the methods that number and look up elements) on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; pre-plant attacks (page writing the global, or replacing its methods, before `installRefRegistry` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. The DOM is never modified (no attributes stamped). **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `upload_image`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. The background stores only ONE number for all tabs (the ref mark, the highest number ever issued), `csc:refhwm:v1` in `storage.local`, never element data. | None | A new document (top-frame navigation) has a fresh ISOLATED `globalThis` and so a fresh registry, which continues numbering above the ref mark: an old ref is `ref_stale`, never another element. Back/forward is the exception: when Safari restores a page from its back/forward cache, the old document returns with its registry, and its refs resolve again, to the same elements. An SPA route change (`history.pushState`) keeps the document, so refs to elements still in it keep working. See [`ref_id` namespace](#ref_id-namespace), `src/shared/refs.ts` and `src/extension/dom/ref-hwm.ts`. |
+| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists. The tree of a `read_page` that does not go inline (over `max_chars` or the limit) is written there too, with its element refs. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
 | `computer` screenshot files over the inline image limit | A `screenshot` / `zoom` image that does not fit the reply's 5,000,000-byte inline image budget is written to `Caches/screenshots/` in the app's sandbox container even though the client did not pass `save_to_disk`, so pixels of the tab sit on disk outside the conversation. | Low | The image is what the tool already captured; it is saved instead of being sent, and the client gets the path. Same handling as `save_to_disk` files: `0600`, excluded from backups, named from the `imageId`, pruned at 24 h / 100 files (never while the call that wrote it is in flight). See [Result data: inline image limit](#result-data-inline-image-limit). |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
@@ -857,7 +861,7 @@ graceful failures or partial results rather than wire-level errors.
 | Limitation                                          | Affected tools                                          | Behavior |
 |-----------------------------------------------------|---------------------------------------------------------|----------|
 | **Very large responses cost one native round-trip per 512 KiB** | Any tool with a multi-MB result (`browser_batch` with screenshots or page reads, big `read_page` / `get_page_text` / `javascript_tool`, `computer` screenshots) | No message size limit applies (see [Fragment layer](#fragment-layer)), but the extension sends a response's fragments one at a time, each acked by the appex before the next, so a 20 MiB response is ~40 sequential `port.postMessage` → appex → mailbox round-trips. If one fragment cannot be delivered the call fails at once with an `internal_error` naming the cause, rather than at the 30 s request timeout; if the native port dropped, that error response goes out right after the extension reconnects. Responses over the 256 MiB safety ceiling are refused the same way, and an MCP result over it (worker → shim) fails only that request with a JSON-RPC error. The MCP reply to the client carries at most 5,000,000 decoded bytes of images and 50,000 bytes of result text inline; larger images and results are saved to disk and returned as a path and a note (see [Result data: inline image limit](#result-data-inline-image-limit) and [Result data: inline result limit](#result-data-inline-result-limit)), so transport of a multi-MB result from the extension still costs these round-trips even when it does not go into the reply. A large *request* (a long `javascript_tool` text, `upload_image`) sent while Safari is cold-launching has not been verified on device; see [Sending](#sending). |
-| **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `code: "ref_stale"` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors) for the full taxonomy. |
+| **SPA route changes keep refs** | `read_page`, `find`, `computer` (any `ref`-based action), `form_input`, `upload_image` | A ref names an element, not a page view. Single-page applications that route via `history.pushState` / `replaceState` keep the document, so a ref to an element that survived the route change still works, and a ref to an element the app removed is `ref_stale` (with `data.reason`). Nothing needs to detect the route change. Call `read_page` / `find` to see what the new view contains. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors). |
 | **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
 | **`read_network_requests` buffer persists across navigation; `limit` returns newest** | `read_network_requests` | **Safari divergence from Chrome connector.** The per-tab network capture buffer is **not** cleared on navigation, including cross-domain navigation. Entries from before a navigate remain readable until the caller passes `clear: true` or the tab closes. The Chrome connector auto-clears on cross-domain navigation; this connector intentionally does not, since agents typically benefit from seeing pre-navigation requests alongside post-navigation ones. `limit: N` returns the **N most recent** requests (the tail of the FIFO buffer — equivalent to `slice(-N)`), not the N oldest. To get the oldest N entries, drain without a limit and slice client-side. |
 | **`read_network_requests` saturation on ad-heavy sites** | `read_network_requests` | **L-06 (2026-05-20 E2E pass).** Pages that issue dozens of tracker/analytics requests per page-load can saturate both the per-tab buffer (`maxNetworkBufferPerTab`, default 2000) and the per-call `limit` (default 250). Mitigations baked in: (1) the FIFO buffer cap was raised from 500→2000 to extend the visible window; (2) the default per-call `limit` was raised from 100→250; (3) `read_network_requests` accepts an `excludeHosts: string[]` param to drop noisy hosts at filter time (BEFORE the limit slice) so the visible budget is spent on requests the caller actually wants. Entries are case-insensitive literal hostnames (`"foo.com"`) or left-anchored wildcards (`"*.foo.com"`). Match cost is bounded by `MAX_EXCLUDE_HOSTS = 64` entries of ≤253 chars each. Composes with `urlPattern` (intersection — both must allow the entry through). |
@@ -869,7 +873,8 @@ graceful failures or partial results rather than wire-level errors.
 | **Stub tools require native bridge**                | `file_upload`, `upload_image`, `shortcuts_*`            | Documented via the `requires` field on the error response. |
 | **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | **Anomaly (2026-05-21 pass-2).** Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** `javascript_tool` returns a structured `TypeError` envelope on these pages. **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the H-04 strict-CSP eval limit. |
 | **`navigate` to a bare-host URL may land on an unbindable frame** | `navigate` (and the next `read_page` / `find` on that tab) | **L-AA (2026-05-21 pass-2).** Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the navigation was queued and the top-level frame loaded — but the *next* content-script-backed tool call (`read_page`, `find`, `computer` with a `ref`) on that tab fails with `[internal_error] Extension does not have access to this frame`. The connector does NOT auto-detect-and-retry this: the failure mode is a brittle WebKit-error-string match and surfaces only on the follow-up call, not at `navigate` time, and `navigate` is deliberately fire-and-forget (it does not block on load completion — only `browser_batch` waits for `complete`). **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host. If a bare-host `navigate` is followed by a frame-access `internal_error`, re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry the read. |
-| **Bg-page unload — brief ref-ID staleness window**  | All `ref`-based tools (`computer`, `form_input`, `find`) | Safari may unload the nonpersistent background page during idle periods. The bg page persists refMap and buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`). A narrow window exists where mutations written after the last flush but before unload are lost — this is a best-effort persistence model. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
+| **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
+| **Element adopted into a same-origin iframe keeps its ref** | All `ref`-based tools | The registry is per document and walks only the top frame, but a ref names the element object. An element moved into a same-origin iframe with `adoptNode` still resolves by its ref (it is connected, in another document); its coordinates are then relative to the iframe, not the top-frame viewport. |
 | **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
 | **Viewport coordinates assume page zoom = 100%**    | `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | The viewport pixel coordinates the model supplies (and the ones it reads back from `read_page` / `find` element rects) are CSS pixels at the page's native zoom level. Mouse actions use `document.elementFromPoint(x, y)` and dispatch at the client coordinate, so the coordinate space is always the viewport (CSS pixels). Zoom level affects element positions but `elementFromPoint` operates in CSS pixels, so the coordinate supplied must match what `getBoundingClientRect()` returns (i.e. coordinates at the page's current zoom level). |
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
@@ -905,70 +910,195 @@ and `heartbeat` it is informational.
 
 ### `ref_id` namespace
 
-`read_page` and `find` allocate stable wire-level identifiers shaped
-`ref_<digits>` (e.g. `ref_1`, `ref_2`, …) that ref-consuming tools
-(`form_input`, `computer.left_click(ref:)`, `computer.scroll_to`,
-`computer.hover(ref:)`, etc.) use to point back at a DOM element. The
-counter has two non-obvious properties worth pinning down (L-07):
+`read_page` and `find` report elements as `ref_<digits>` (e.g. `ref_1`,
+`ref_2`, …), which ref-consuming tools (`form_input`, `upload_image`,
+`computer.left_click(ref:)`, `computer.scroll_to`, `computer.hover(ref:)`,
+`read_page(ref_id)`, …) use to point back at the element. The rules:
 
-- **Per-tab, per-MCP-scope.** The same `ref_1` minted in tab A is
-  unrelated to the `ref_1` minted in tab B, and the same `ref_1` minted
-  by MCP session X is unrelated to MCP session Y's `ref_1` on the same
-  tab. The background `RefMap` is keyed by `(tabId, mcpUuid)`; cross-tab
-  / cross-MCP id reuse silently routes to a different scope and almost
-  always produces a `ref_unknown` error at use-time. See
-  `src/extension/dom/ref-map.ts`.
-- **Monotonic within a scope; reset by `find`, not by `read_page`.**
-  Inside a single `(tabId, mcpUuid)` scope, the counter is monotonically
-  increasing across `read_page` calls — successive `read_page` calls
-  on the same tab observe the next id (`ref_5`, `ref_6`, …), they do
-  NOT reset to `ref_1`. `find`, by contrast, clears the scope (and
-  therefore resets the counter to `1`) before allocating a fresh batch
-  — that's why `find` results always start at `ref_1` and the previous
-  call's refs become `ref_unknown`. Eviction (FIFO past 4096 refs per
-  scope, TTL sweep at 1 hour, tab-close, scope-cap eviction past 16 MCP
-  scopes per tab) also clears refs out of band — the counter does NOT
-  rewind on eviction (it would risk re-issuing an id the model has
-  already cached against a different element).
+- **Permanent per element.** An element gets its number the first time any
+  tool reports it and keeps it for as long as it exists: moving it,
+  changing its text or attributes, and reading the page again (any number of
+  `read_page` / `find` calls, in any order) do not change it. `find` and
+  `read_page` share the numbers; neither resets or invalidates anything.
+- **Never reused, unique across tabs.** Numbers count up across all tabs
+  together: a number is issued once, in one tab, and never again anywhere,
+  not after a navigation (the new document continues numbering above the
+  highest number ever handed out), not after the tab closes (Safari may
+  reuse its id for a new tab), and not after a background-page restart or
+  in another MCP session. The background keeps ONE number for all tabs, the
+  ref mark (`refHwm`, `RefHwm` in `src/extension/dom/ref-hwm.ts`): the
+  highest number ever issued in any tab. It lives in memory and in
+  `storage.local` (`csc:refhwm:v1`, `{ mark }`) and never falls. Every
+  allocating injected call (`find`, `read_page`) is given it and numbers
+  above it; every result of a registry-touching call carries the page's
+  counter, which raises it (max wins). A stored value of either earlier
+  shape (`{ tabs: [[tabId, n], …] }` with an optional `floor`) restores as
+  the largest number in it, and the retired `csc:refmap:v2` / `v1` values
+  raise the mark to the highest ref number or counter they hold (unparseable
+  counts as 0) before they are removed, which happens only once that mark
+  is stored, except when writing the mark is refused for quota: the retired
+  keys (which may be what fills it) are then removed first and the write
+  retried once. There is no per-tab ref state, so nothing is
+  done when a tab closes. The mark is written through, not debounced: see
+  "Allocation is serialised" below.
+- **A ref resolves only in the tab that issued it.** The registry is per
+  document, so the same number sent with another tab's `tabId` finds no
+  element there (`ref_stale`, see below). A ref from before a navigation is
+  stale too, unless Safari restores that page from its back/forward cache:
+  the old document comes back with its registry, and its refs resolve again,
+  to the same elements. Two MCP sessions working on the same tab see the
+  same ref for the same element.
+- **Top frame only.** Elements inside iframes are not walked or numbered.
 
-The page-world half of the namespace lives in
-`globalThis.__csc_ref_registry__v1` on the **ISOLATED** content-script
-world (see the "Known information leaks" table above for the security
-rationale). The keys there are shaped `inj_<N>` — a separate counter
-allocated by `findInjected` / `readPageInjected`. The background
-`RefMap` stores the `inj_<N>` key as the `selector` field of each
-`ref_<N>` entry (legacy field name predates the move into ISOLATED).
+The numbers live in the page, in `globalThis.__csc_ref_registry__v3` on the
+**ISOLATED** content-script world (see the "Known information leaks" table
+for the security rationale): an object holding
+`elToId: WeakMap<Element, number>`, `idToRef: Map<number, WeakRef<Element>>`,
+`counter` and sweep bookkeeping, plus its own methods, `refNumberFor` (number
+an element, never above the ceiling the caller passes) and `elementForRef`
+(look one up). One injected function,
+`installRefRegistry` (`src/extension/dom/injected-ref-registry.ts`), creates
+it, once per document; it is the only copy of that code. Every other
+injected function only reads the global and calls the methods (injected
+functions are serialised with `Function.prototype.toString` and cannot
+import, but they can share an object in the ISOLATED world).
+A ref-consuming tool passes the number to its injected function, which looks
+the element up directly; there is no translation table in the background.
+Every injected function that can hand out numbers is given the ref mark
+(`hwm`) and starts above it; every one that touches the registry returns its
+counter, which the background folds back into the mark (max wins).
 
-**Wire-surface invariant (I-AA): only `ref_<N>` crosses the wire — never
-`inj_<N>`.** The `inj_<N>` key is purely an internal cross-world bridge
-artifact. Every wire envelope (`read_page` / `find` results, ref-consuming
-tool params, error `data` payloads) refers to elements exclusively by
-`ref_<N>`. If an `inj_<N>` value is ever observed in a `tool_response`,
-fixture, or error payload, that is a bug in the ref-resolver translation
-layer (`src/extension/dom/ref-resolver.ts`), not an intentional shape —
-the model should never be asked to read or echo an `inj_<N>` token. End
-consumers see `ref_<N>` only.
+When `find` or `read_page` finds no registry in the document, its injected
+function does nothing and returns `{ registryMissing: true }`; the handler
+then runs `installRefRegistry` in the same tab and ISOLATED world and calls
+the function once more, inside the same allocation turn (below) and its time
+limit. A page that already has a registry costs one call. If the second
+call also finds no registry (the tab navigated in between, say), the tool
+fails with `internal_error` (`<tool>: the page's ref registry could not be
+installed; try again`). A consumer tool's function that finds no registry
+reports the ref as not found, since no ref was ever issued in that document,
+and gets the usual `ref_stale` / `ref_unknown` error; it never installs one.
+
+The `v3` name is new with the registry methods. A page that was open before
+an extension update to this version may still hold an older build's
+data-only `__csc_ref_registry__v2`; its elements and numbers are not used.
+The next `find` / `read_page` there installs a `v3` registry whose counter
+starts at the old registry's `counter` (when that is a positive finite
+number), so the page never issues a number the old registry issued, and
+that counter is folded into the ref mark like any other; refs issued before
+the update are `ref_stale` in that page.
+
+**Allocation is serialised and committed before the reply.** The section
+"read the mark, run the injected call, observe the counter, persist the
+mark" of `find` and `read_page` (including `read_page` with `ref_id`, and
+each `browser_batch` step, which takes its own turn) runs one at a time
+through a single promise chain in the background (`RefHwm.allocate`), so two
+concurrent calls are never handed the same `hwm`, even across a navigation;
+a failed call releases the chain. When the mark rose, the background awaits
+the `storage.local` write of the new mark (`makeRefHwmStorage` in
+`src/extension/background/ref-hwm-storage.ts`) before it returns the tool
+result; it does not write when the mark did not rise. If that write fails,
+or does not finish within 4 s, the tool fails with `internal_error`
+(`<tool>: refs cannot be issued because extension storage did not save the
+ref counter; try again`) instead of returning refs, and a warning is logged
+to the background-page console. The mark in memory stays raised and the page
+keeps its numbers, so the next call that stores the mark returns them. A
+timed-out write does not hold up later writes.
+
+Every allocating call is given, with the mark (`hwm`), its tool's reserve
+`R`: 20 for `find` (its match cap) and 106,484 for `read_page` (a hard cap
+above what its 5,000,000-character size budget allows). The reserve is
+absolute: the call never issues a new number above `hwm + R`, even when the
+page's counter is already above `hwm`. The registry's `refNumberFor` takes
+that ceiling and numbers nothing above it. `read_page` stops, marked
+truncated, before it would need a number above the ceiling. `find` leaves
+out a match that has no number yet and would need one above it (a match is
+never returned without a valid ref); its result then carries
+`truncated: true` and a `note` (`find: N of the best matches could not be
+given a ref in this call and were left out; call find again`). A page's
+counter is above the `hwm` a call is given only when the page holds
+numbers the stored mark lost (see the windows under "Bg-page unload" in the
+limitations table), or for a late call (below); the page's counter is
+folded into the mark, so the next call can number those matches.
+
+No turn can hold the chain for long: the injected call gets 10 s. If it does
+not answer in time (an `alert()` open in the tab, a wedged web process), the
+tool fails with `internal_error` (`<tool>: the page did not respond in time;
+try again`) and the next call runs. The abandoned call may still number
+elements (a late call still runs), but never above `hwm + R`, even if newer
+turns have numbered in its tab meanwhile, so the mark is first raised to
+`hwm + R` in memory, and the next call numbers above anything the abandoned
+one could issue. A write of the raised mark is attempted with a bounded
+wait (4 s); if it fails, no ref is returned until a later write stores a
+mark covering it (each call's own commit, above). A late result is still
+folded in. The same happens when the injected call fails, since the
+page may have numbered elements before the error; a tab-not-found or
+no-access rejection is not told apart, because Safari's `executeScript`
+rejection messages are no reliable sign that the function never ran. The
+mark is not raised when the failure came while installing the registry, or
+was a second `registryMissing`: up to the second call the page has provably
+numbered nothing. A consumer
+tool (`computer` ref actions, `form_input`, `upload_image`) that sees a
+higher counter writes it without waiting. Nothing is written before the
+stored mark has been loaded (a lower mark must never overwrite it). The
+mark key is never removed or pruned; when its write is refused for quota,
+the retired ref-map keys are removed and the write is retried once
+(their numbers are already in the mark being written). Allocating tools never number
+from a mark that has not been loaded: they wait for hydration
+(`hydrateBackgroundState`), and if the mark could not be loaded they re-read
+the key directly, with a bounded wait; if that also fails they return
+`internal_error` (`<tool>: refs cannot be issued because extension storage
+is unreadable; try again`). Consumers do not wait; they use the mark only to
+tell `ref_stale` from `ref_unknown`.
+
+Each allocating call has a 24 s budget, counted from when it was queued.
+Once its turn has come and the mark is loaded, a turn can still take 18 s:
+the injected call (10 s), then one write of the mark, which may first wait
+for a write already in flight (4 s each). So if the call has by then waited
+more than 6 s (calls ahead of it ran long, or the load was slow), it fails
+at once with `internal_error` (`<tool>: earlier find / read_page calls kept
+this call waiting too long for it to finish in time, so it did not run; try
+again`; `data.reason` `"queue-timeout"`), without running its injected call
+and without raising the mark. No `find` / `read_page` reply therefore comes
+more than 24 s after the background queued the call; with the background's
+wait for hydration before it dispatches a request (at most 5 s), that is
+inside the app's 30 s request timeout.
+
+The table has no cap. Before a new number is handed out, once the table has
+reached `max(1024, 2 × its size after the previous sweep)` entries, entries
+whose element has been garbage-collected are deleted (entries for elements
+that are merely detached stay, since the element may be re-attached), which
+costs O(1) amortised per number.
 
 ### Ref-resolution errors
 
 Tools that consume `ref_id`s emit two narrowly-scoped error codes
 (plus the parse-time `invalid_ref` for malformed inputs):
 
-- **`ref_unknown`**: the supplied `ref_id` is well-formed
-  (`/^ref_\d+$/`) but the background `RefMap` has no entry for it in
-  the current `(tabId, mcpUuid)` scope. Causes: the model invented the
-  id, copied it across tab/MCP scopes, or the scope was evicted
-  (FIFO / TTL / `find`-reset / tab-close).
-- **`ref_stale`**: the `RefMap` had the entry but the ISOLATED-world
-  registry no longer has a live `Element` for the corresponding
-  `inj_<N>` key. Causes: the page rerendered between the originating
-  `read_page` / `find` and this call; the element was removed from the
-  DOM and garbage-collected; top-frame navigation cleared the ISOLATED
-  `globalThis` (taking the registry with it).
-- **`invalid_ref`** (legacy umbrella): parse-time rejection by
-  `validateRefId` — the value didn't match `/^ref_\d+$/`. Retained for
-  back-compat with wire consumers that switch on `invalid_ref`; new
-  code should prefer the narrower codes above.
+A ref resolves when the page's registry has a live element with that number
+and the element is connected to the document. When it does not:
+
+- **`ref_stale`**: the number is at or below the ref mark (or the page
+  registry's own counter), so it was issued, but it does not name an element
+  in this tab's current document: the element was removed, the page
+  navigated, its tab closed, or the ref was sent with another tab's `tabId`.
+  The message is `<tool>: ref "ref_N" is stale — it does not name an element
+  on this tab's current page (removed, navigated away, or issued in another
+  tab); use read_page or find to get a current ref` (`refMissError` in
+  `src/shared/refs.ts`). `data` is `{ ref, tabId, reason }`, `reason` being
+  `"disconnected"` (the element still exists but is not in the document; it
+  works again if re-attached) or `"element-not-found"` (this document has no
+  element with that number).
+- **`ref_unknown`**: the number is above the ref mark: it was never issued
+  (invented). The message is `<tool>: ref "ref_N" was never issued`. `data`
+  is `{ ref, tabId }`. Consumers do not wait for the stored mark to load, so
+  right after a background-page restart, until it has loaded, a number issued
+  in another tab can be reported `ref_unknown` instead of `ref_stale`.
+- **`invalid_ref`**: parse-time rejection by `validateRefId` — the value
+  didn't match `/^ref_\d+$/`; it never reaches the page.
+
+A `read_page` with a `ref_id` that does not resolve fails with one of these
+codes; it never falls back to reading the whole page.
 
 The recovery in all three cases is the same — re-issue `read_page` /
 `find` on the target tab — but the narrower codes let the model
@@ -1438,8 +1568,7 @@ The whole batch is one call for saved files: every step is saved first, and no
 prune removes any of the batch's files until it returns, even past the caps
 of the `page-reads/` folder (50 files per session, 100 MB in all) or the
 100-file cap of the `screenshots/` folder. Then every saved file is checked: a step whose file no
-longer exists loses its file fields — a `read_page` whose cut tree is still
-inline simply has none, any other filed result gets `saveError` (`<tool>: the
+longer exists loses its file fields and gets `saveError` (`<tool>: the
 saved file was removed before the call returned: <path>`) and the
 could-not-be-saved `fullOutputNote` — or for a screenshot its `path`, which
 becomes `saveError` (`computer.screenshot: the saved file was removed before

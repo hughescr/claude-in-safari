@@ -66,7 +66,15 @@ function walk(
     }
 }
 
-// eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
+/** What `walkInner`'s per-kind serializers return for a value they do not handle. */
+const NOT_SERIALIZED: unique symbol = Symbol('not-serialized');
+
+/** Shared walk state: the cycle-detection set and the node budget. */
+interface WalkState {
+    seen:    WeakMap<object, true>
+    counter: { n: number }
+}
+
 function walkInner(
     value: unknown,
     depth: number,
@@ -81,59 +89,98 @@ function walkInner(
         return '[Truncated: depth budget exceeded]';
     }
 
-    if(value === null || value === undefined) {
-        return value;
-    }
-
-    const t = typeof value;
-    if(t === 'string' || t === 'number' || t === 'boolean') {
-        return value;
-    }
-    if(t === 'bigint') {
-        return `${(value as bigint).toString()}n`;
-    }
-    if(t === 'symbol') {
-        return (value as symbol).toString();
-    }
-    if(t === 'function') {
-        const name = readSafe(value as Record<string, unknown>, 'name');
-        return `[Function: ${typeof name === 'string' && name !== '' ? name : 'anonymous'}]`;
+    const primitive = serializePrimitive(value);
+    if(primitive !== NOT_SERIALIZED) {
+        return primitive;
     }
 
     // From here, value is an object.
-    //
-    // Each `instanceof` check below performs a `Symbol.hasInstance` lookup
-    // that, for a Proxy, can invoke the `getPrototypeOf` trap. A hostile
-    // page can install a throwing trap; rather than relying on the outer
-    // try/catch (which would replace the whole entry with the
-    // `[Serialization failed]` placeholder), we wrap the suite in a single
-    // try/catch and fall back to "treat as plain object". `readPrototypeSafe`
-    // is *also* used down below for the custom-prototype branch — we have
-    // belt and suspenders so the page can't escape via either path.
-    let isDate = false;
-    let isRegExp = false;
-    let isError = false;
-    let isMap = false;
-    let isSet = false;
-    let isArray = false;
+    const obj = value as object;
+    const kind = classifyObject(obj);
+    const leaf = serializeLeafObject(obj, kind);
+    if(leaf !== NOT_SERIALIZED) {
+        return leaf;
+    }
+
+    // Cycle detection for plain objects / arrays.
+    if(seen.has(obj)) {
+        return '[Circular]';
+    }
+    seen.set(obj, true);
+    return serializeContainer(obj, kind, depth, { seen, counter });
+}
+
+/** `null`, `undefined`, primitives and functions; {@link NOT_SERIALIZED} for an object. */
+function serializePrimitive(value: unknown): unknown {
+    switch(typeof value) {
+        // `document.all` is the one object whose `typeof` is 'undefined'.
+        case 'undefined':
+        case 'object': {
+            return value === null || value === undefined ? value : NOT_SERIALIZED;
+        }
+        case 'string':
+        case 'number':
+        case 'boolean': {
+            return value;
+        }
+        case 'bigint': {
+            return `${value.toString()}n`;
+        }
+        case 'symbol': {
+            return value.toString();
+        }
+        case 'function': {
+            const name = readSafe(value, 'name');
+            return `[Function: ${typeof name === 'string' && name !== '' ? name : 'anonymous'}]`;
+        }
+    }
+}
+
+/** Which built-in an object is (checks after a throwing Proxy trap stay `false`). */
+interface ObjectKind {
+    isDate:   boolean
+    isRegExp: boolean
+    isError:  boolean
+    isMap:    boolean
+    isSet:    boolean
+    isArray:  boolean
+}
+
+/**
+ * Each `instanceof` check below performs a `Symbol.hasInstance` lookup
+ * that, for a Proxy, can invoke the `getPrototypeOf` trap. A hostile
+ * page can install a throwing trap; rather than relying on the outer
+ * try/catch (which would replace the whole entry with the
+ * `[Serialization failed]` placeholder), we wrap the suite in a single
+ * try/catch and fall back to "treat as plain object". `readPrototypeSafe`
+ * is *also* used down below for the custom-prototype branch — we have
+ * belt and suspenders so the page can't escape via either path.
+ */
+function classifyObject(value: object): ObjectKind {
+    const kind: ObjectKind = { isDate: false, isRegExp: false, isError: false, isMap: false, isSet: false, isArray: false };
     try {
-        isDate = value instanceof Date;
-        isRegExp = value instanceof RegExp;
-        isError = value instanceof Error;
-        isMap = value instanceof Map;
-        isSet = value instanceof Set;
-        isArray = Array.isArray(value);
+        kind.isDate = value instanceof Date;
+        kind.isRegExp = value instanceof RegExp;
+        kind.isError = value instanceof Error;
+        kind.isMap = value instanceof Map;
+        kind.isSet = value instanceof Set;
+        kind.isArray = Array.isArray(value);
     } catch{
         // Proxy with throwing trap. Fall through; the plain-object branch
         // below uses safe accessors only.
     }
-    if(isDate) {
+    return kind;
+}
+
+/** `Date`, `RegExp`, `Error` and DOM nodes; {@link NOT_SERIALIZED} for anything else. */
+function serializeLeafObject(value: object, kind: ObjectKind): unknown {
+    if(kind.isDate) {
         return { __type: 'Date', value: (value as Date).toISOString() };
     }
-    if(isRegExp) {
+    if(kind.isRegExp) {
         return { __type: 'RegExp', value: (value as RegExp).toString() };
     }
-    if(isError) {
+    if(kind.isError) {
         const e = value as Error;
         return {
             __type:  'Error',
@@ -145,76 +192,77 @@ function walkInner(
     if(isElementLike(value)) {
         // `tagName` could be a throwing getter installed by the page; fall back
         // to `unknown` so the captured entry isn't lost.
-        const tag = readSafe(value as Record<string, unknown>, 'tagName');
+        const tag = readSafe(value, 'tagName');
         const tagStr = typeof tag === 'string' ? tag.toLowerCase() : 'unknown';
         return `[object Element <${tagStr}>]`;
     }
     if(isNodeLike(value)) {
         return '[object Node]';
     }
+    return NOT_SERIALIZED;
+}
 
-    // Cycle detection for plain objects / arrays.
-    const obj = value;
-    if(seen.has(obj)) {
-        return '[Circular]';
-    }
-    seen.set(obj, true);
-
-    if(isArray) {
+/** Arrays, `Map`s, `Set`s and other objects, their contents walked (already marked seen). */
+function serializeContainer(value: object, kind: ObjectKind, depth: number, state: WalkState): unknown {
+    const { seen, counter } = state;
+    if(kind.isArray) {
         const out: unknown[] = [];
         for(const item of value as unknown[]) {
             out.push(walk(item, depth + 1, seen, counter));
         }
         return out;
     }
-
     // Map / Set get a tagged shape; their entries get walked. The
-    // `instanceof` was hoisted into the prototype-safe block above.
-    if(isMap) {
-        const out: { __type: 'Map', entries: [unknown, unknown][] } = { __type: 'Map', entries: [] };
-        // Iteration may throw if `@@iterator` is patched to throw (or if the
-        // value is a `Map`-shaped Proxy with a hostile trap). Fall back to a
-        // placeholder rather than dropping the entire capture.
-        try {
-            for(const [k, v] of value as Map<unknown, unknown>) {
-                out.entries.push([
-                    walk(k, depth + 1, seen, counter),
-                    walk(v, depth + 1, seen, counter),
-                ]);
-            }
-        } catch{
-            return { __type: 'Map', entries: '[Throwing iterator]' };
-        }
-        return out;
+    // `instanceof` was hoisted into the prototype-safe `classifyObject`.
+    if(kind.isMap) {
+        return serializeMap(value as Map<unknown, unknown>, depth, state);
     }
-    if(isSet) {
-        const out: { __type: 'Set', values: unknown[] } = { __type: 'Set', values: [] };
-        try {
-            for(const v of value as Set<unknown>) {
-                out.values.push(walk(v, depth + 1, seen, counter));
-            }
-        } catch{
-            return { __type: 'Set', values: '[Throwing iterator]' };
-        }
-        return out;
+    if(kind.isSet) {
+        return serializeSet(value as Set<unknown>, depth, state);
     }
+    return serializeObject(value, depth, state);
+}
 
-    // Plain object — walk own enumerable properties.
+function serializeMap(value: Map<unknown, unknown>, depth: number, { seen, counter }: WalkState): unknown {
+    const out: { __type: 'Map', entries: [unknown, unknown][] } = { __type: 'Map', entries: [] };
+    // Iteration may throw if `@@iterator` is patched to throw (or if the
+    // value is a `Map`-shaped Proxy with a hostile trap). Fall back to a
+    // placeholder rather than dropping the entire capture.
+    try {
+        for(const [k, v] of value) {
+            out.entries.push([
+                walk(k, depth + 1, seen, counter),
+                walk(v, depth + 1, seen, counter),
+            ]);
+        }
+    } catch{
+        return { __type: 'Map', entries: '[Throwing iterator]' };
+    }
+    return out;
+}
+
+function serializeSet(value: Set<unknown>, depth: number, { seen, counter }: WalkState): unknown {
+    const out: { __type: 'Set', values: unknown[] } = { __type: 'Set', values: [] };
+    try {
+        for(const v of value) {
+            out.values.push(walk(v, depth + 1, seen, counter));
+        }
+    } catch{
+        return { __type: 'Set', values: '[Throwing iterator]' };
+    }
+    return out;
+}
+
+/** Any other object — walk its own enumerable properties. */
+function serializeObject(value: object, depth: number, { seen, counter }: WalkState): Record<string, unknown> {
     const proto = readPrototypeSafe(value);
-    if(proto !== null && proto !== Object.prototype) {
-        // Class instance with custom prototype. Best-effort: keep the
-        // constructor name as a hint and walk its enumerable props.
-        // `constructor` and `constructor.name` can both throw on hostile
-        // Proxies; default to 'Object' if so.
-        const ctorName = readConstructorNameSafe(value);
-        const out: Record<string, unknown> = { __type: ctorName };
-        for(const key of ownKeysSafe(value)) {
-            out[key] = walkProperty(value as Record<string, unknown>, key, depth, seen, counter);
-        }
-        return out;
-    }
-
-    const out: Record<string, unknown> = {};
+    // Class instance with custom prototype. Best-effort: keep the
+    // constructor name as a hint and walk its enumerable props.
+    // `constructor` and `constructor.name` can both throw on hostile
+    // Proxies; default to 'Object' if so.
+    const out: Record<string, unknown> = proto !== null && proto !== Object.prototype
+        ? { __type: readConstructorNameSafe(value) }
+        : {};
     for(const key of ownKeysSafe(value)) {
         out[key] = walkProperty(value as Record<string, unknown>, key, depth, seen, counter);
     }
@@ -226,9 +274,9 @@ function walkInner(
  * `undefined` (not the placeholder string) on throw — the caller decides what
  * the missing-value sentinel should be.
  */
-function readSafe(obj: Record<string, unknown>, key: string): unknown {
+function readSafe(obj: object, key: string): unknown {
     try {
-        return obj[key];
+        return (obj as Record<string, unknown>)[key];
     } catch{
         return undefined;
     }
@@ -337,6 +385,6 @@ function isNodeLike(value: unknown): boolean {
     if(typeof value !== 'object' || value === null) {
         return false;
     }
-    const nodeType = readSafe(value as Record<string, unknown>, 'nodeType');
+    const nodeType = readSafe(value, 'nodeType');
     return typeof nodeType === 'number';
 }

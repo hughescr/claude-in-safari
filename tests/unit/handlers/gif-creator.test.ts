@@ -181,7 +181,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        const result = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const result = await handler({ action: 'start_recording', tabId: 1 });
         expect(result.action).toBe('start_recording');
         expect(timer.callbacks).toHaveLength(1);
     });
@@ -190,10 +190,10 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Advance the clock so durationMs is non-zero.
         timer.nowValue = 1500;
-        const stopped = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         expect(stopped.action).toBe('stop_recording');
         expect(stopped.durationMs).toBeGreaterThanOrEqual(500);
         expect(timer.cleared.size).toBe(1);
@@ -211,9 +211,9 @@ describe('gif_creator', () => {
             downloads: downloads.api,
             platform:  makePlatformStub(),
         });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
-        await handler({ action: 'stop_recording', tabId: 1 }, {});
-        const result = await handler({ action: 'export', tabId: 1, download: true, filename: 'demo.gif' }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
+        await handler({ action: 'stop_recording', tabId: 1 });
+        const result = await handler({ action: 'export', tabId: 1, download: true, filename: 'demo.gif' });
         expect(result.action).toBe('export');
         expect(result.gifSize).toBeGreaterThan(0);
         expect(result.downloadId).toBe(42);
@@ -238,7 +238,7 @@ describe('gif_creator', () => {
             platform:  makePlatformStub(),
         });
         // No start_recording → no frames retained.
-        await expect(handler({ action: 'export', tabId: 1, download: true }, {}))
+        await expect(handler({ action: 'export', tabId: 1, download: true }))
             .rejects.toBeInstanceOf(InvalidStateError);
     });
 
@@ -253,9 +253,9 @@ describe('gif_creator', () => {
             downloads: downloads.api,
             platform:  makePlatformStub(),
         });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
-        await handler({ action: 'stop_recording', tabId: 1 }, {});
-        const result = await handler({ action: 'export', tabId: 1, download: false }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
+        await handler({ action: 'stop_recording', tabId: 1 });
+        const result = await handler({ action: 'export', tabId: 1, download: false });
         expect(result.gifSize).toBeGreaterThan(0);
         expect(result.downloadId).toBeUndefined();
         expect(downloads.calls).toHaveLength(0);
@@ -271,9 +271,9 @@ describe('gif_creator', () => {
             // No downloads dep — simulates Safari without the permission.
             platform: makePlatformStub(),
         });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
-        await handler({ action: 'stop_recording', tabId: 1 }, {});
-        await expect(handler({ action: 'export', tabId: 1, download: true }, {}))
+        await handler({ action: 'start_recording', tabId: 1 });
+        await handler({ action: 'stop_recording', tabId: 1 });
+        await expect(handler({ action: 'export', tabId: 1, download: true }))
             .rejects.toBeInstanceOf(NotSupportedError);
     });
 
@@ -281,8 +281,8 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
-        const cleared = await handler({ action: 'clear', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
+        const cleared = await handler({ action: 'clear', tabId: 1 });
         expect(cleared.action).toBe('clear');
         expect(cleared.frameCount).toBe(0);
     });
@@ -295,13 +295,13 @@ describe('gif_creator', () => {
         // `nowValue = …` look like a clock rewind unless we anchor it.
         timer.nowValue = 0;
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        const first = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const first = await handler({ action: 'start_recording', tabId: 1 });
         // First call kicks off the recording; alreadyRecording is absent.
         expect(first.alreadyRecording).toBeUndefined();
         // Advance the clock so the second call's durationMs reflects the
         // pre-existing session's wall-clock progress, not a fresh 0.
         timer.nowValue = 750;
-        const second = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const second = await handler({ action: 'start_recording', tabId: 1 });
         expect(second.alreadyRecording).toBe(true);
         expect(second.action).toBe('start_recording');
         // Counts mirror the in-flight recording, not a fresh start.
@@ -317,7 +317,7 @@ describe('gif_creator', () => {
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
         // No start_recording yet — straight to stop.
-        const stopped = await handler({ action: 'stop_recording', tabId: 999 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 999 });
         expect(stopped.notStarted).toBe(true);
         expect(stopped.frameCount).toBe(0);
         expect(stopped.durationMs).toBe(0);
@@ -339,14 +339,14 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Fire one tick so the first stop reports a non-zero, non-cacheable
         // frameCount/durationMs.
         timer.fireOnce();
         await Promise.resolve();
         await Promise.resolve();
         timer.nowValue = 1500;
-        const first = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const first = await handler({ action: 'stop_recording', tabId: 1 });
         // Sanity: first stop is a real stop, not a no-op.
         expect(first.notStarted).toBeUndefined();
         expect(first.frameCount).toBeGreaterThan(0);
@@ -354,7 +354,7 @@ describe('gif_creator', () => {
         // Second stop: state slot still exists in the map (frames retained for
         // a potential export), but `recording === false`. Must NOT return the
         // first stop's frame/duration counts.
-        const second = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const second = await handler({ action: 'stop_recording', tabId: 1 });
         expect(second.notStarted).toBe(true);
         expect(second.frameCount).toBe(0);
         expect(second.durationMs).toBe(0);
@@ -370,7 +370,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await expect(handler({ action: 'start_recording', tabId: 99 }, {}))
+        await expect(handler({ action: 'start_recording', tabId: 99 }))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
@@ -378,7 +378,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await expect(handler({ action: 'bogus', tabId: 1 }, {}))
+        await expect(handler({ action: 'bogus', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
@@ -386,7 +386,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        const result = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const result = await handler({ action: 'start_recording', tabId: 1 });
         expect(result.action).toBe('start_recording');
         // The initial capture fires synchronously between tabs.get and
         // setInterval, so both side-effects are observable after the await.
@@ -403,11 +403,11 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Capture count after start: 1 (initial frame).
         expect(browser.captureCalls).toHaveLength(1);
         timer.nowValue = 1500;
-        const stopped = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         // Final frame capture brings it to 2 (no interval fired in this
         // test, only the explicit start/stop frames).
         expect(browser.captureCalls).toHaveLength(2);
@@ -422,7 +422,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser({ captureFailsFirstOnly: true });
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        const result = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const result = await handler({ action: 'start_recording', tabId: 1 });
         expect(result.action).toBe('start_recording');
         // The capture was attempted but failed; the loop is still scheduled
         // and the frames array is empty until a periodic capture lands.
@@ -436,10 +436,10 @@ describe('gif_creator', () => {
         const browser = makeBrowser({ captureFailsOnNthCall: 2 });
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Initial capture succeeded (call 1).
         expect(browser.captureCalls).toHaveLength(1);
-        const stopped = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         // Final capture was attempted (call 2) but failed — frames stays at 1.
         expect(browser.captureCalls).toHaveLength(2);
         expect(stopped.frameCount).toBe(1);
@@ -479,11 +479,11 @@ describe('gif_creator', () => {
         // catch handler immediately so an unhandled-rejection isn't flagged
         // before our assertions resolve.
         type Settlement = { ok: true, value: unknown } | { ok: false, err: unknown };
-        const startSettled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 }, {})
+        const startSettled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 })
             .then((value): Settlement => ({ ok: true, value }))
             .catch((err: unknown): Settlement => ({ ok: false, err }));
         // While start is awaiting, fire `clear` synchronously.
-        const cleared = await handler({ action: 'clear', tabId: 1 }, {});
+        const cleared = await handler({ action: 'clear', tabId: 1 });
         expect(cleared.action).toBe('clear');
         // Now resolve the tabs.get promise; the start path resumes and
         // must detect that its slot was cleared and THROW.
@@ -528,7 +528,7 @@ describe('gif_creator', () => {
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
         type Settlement = { ok: true, value: unknown } | { ok: false, err: unknown };
-        const startSettled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 }, {})
+        const startSettled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 })
             .then((value): Settlement => ({ ok: true, value }))
             .catch((err: unknown): Settlement => ({ ok: false, err }));
         // Microtask drain: the captureVisibleTab call needs to be in flight
@@ -536,7 +536,7 @@ describe('gif_creator', () => {
         await Promise.resolve();
         await Promise.resolve();
         await Promise.resolve();
-        await handler({ action: 'clear', tabId: 1 }, {});
+        await handler({ action: 'clear', tabId: 1 });
         if(resolveCapture === undefined) {
             throw new Error('precondition: captureVisibleTab resolver not captured');
         }
@@ -589,7 +589,7 @@ describe('gif_creator', () => {
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
         type Settlement = { ok: true, value: unknown } | { ok: false, err: unknown };
-        const start1Settled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 }, {})
+        const start1Settled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 })
             .then((value): Settlement => ({ ok: true, value }))
             .catch((err: unknown): Settlement => ({ ok: false, err }));
         // Drain microtasks until captureVisibleTab is in flight.
@@ -600,8 +600,8 @@ describe('gif_creator', () => {
         // fresh start gets a new state object and Call 1's captured state
         // is now neither the live map entry nor matching the live entry's
         // session.
-        await handler({ action: 'clear', tabId: 1 }, {});
-        const start2 = handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'clear', tabId: 1 });
+        const start2 = handler({ action: 'start_recording', tabId: 1 });
         // Resolve Call 1's pending capture; its post-capture ownership
         // check should detect that it's superseded and throw.
         if(resolveCapture === undefined) {
@@ -656,13 +656,13 @@ describe('gif_creator', () => {
             .then((value): Settlement => ({ ok: true, value }))
             .catch((err: unknown): Settlement => ({ ok: false, err }));
         // Call 1 — will block on the deferred tabs.get.
-        const call1 = settle(handler({ action: 'start_recording', tabId: 1 }, {}));
+        const call1 = settle(handler({ action: 'start_recording', tabId: 1 }));
         // Microtask drain: ensure Call 1 has progressed into the await
         // window and set `state.recording = true` before Call 2 fires.
         await Promise.resolve();
         // Call 2 — concurrent. MUST attach to Call 1's promise rather
         // than returning success based on the transient `recording` flag.
-        const call2 = settle(handler({ action: 'start_recording', tabId: 1 }, {}));
+        const call2 = settle(handler({ action: 'start_recording', tabId: 1 }));
         // Now reject Call 1's tabs.get. Both calls must observe the
         // rejection — neither should claim the recording started.
         if(rejectTabsGet === undefined) {
@@ -702,9 +702,9 @@ describe('gif_creator', () => {
         };
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        const call1 = handler({ action: 'start_recording', tabId: 1 }, {});
+        const call1 = handler({ action: 'start_recording', tabId: 1 });
         await Promise.resolve();
-        const call2 = handler({ action: 'start_recording', tabId: 1 }, {});
+        const call2 = handler({ action: 'start_recording', tabId: 1 });
         if(resolveTabsGet === undefined) {
             throw new Error('precondition: tabs.get resolver not captured');
         }
@@ -730,7 +730,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Drain the post-start microtasks so the initial frame push lands.
         await Promise.resolve();
         await Promise.resolve();
@@ -752,7 +752,7 @@ describe('gif_creator', () => {
         expect(timer.cleared.size).toBe(1);
         // Saturated to the cap (initial frame + (MAX_FRAMES - 1) interval
         // pushes; the auto-stop tick bailed before its own capture).
-        const stopped = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         expect(stopped.frameCount).toBe(MAX_FRAMES);
         // No EXTRA timer.clearInterval call from stop_recording — the
         // auto-stop already cleared the timer and stop_recording observes
@@ -763,7 +763,7 @@ describe('gif_creator', () => {
         // but `recording` is false, so a fresh start works without manual
         // cleanup. Per the Pass #10 fresh-slate contract the new session
         // resets frames; see the dedicated restart-after-auto-stop test.
-        const restarted = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const restarted = await handler({ action: 'start_recording', tabId: 1 });
         expect(restarted.action).toBe('start_recording');
     });
 
@@ -777,7 +777,7 @@ describe('gif_creator', () => {
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
         // start_recording sets `state.startTime = timer.now()` to 1000.
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Drain microtasks to let the initial-frame push land.
         await Promise.resolve();
         await Promise.resolve();
@@ -788,7 +788,7 @@ describe('gif_creator', () => {
         timer.fireOnce();
         expect(timer.cleared.size).toBe(1);
         // stop_recording short-circuits — no extra capture.
-        const stopped = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         // Initial frame captured immediately at start; the auto-stop tick
         // bailed before its capture, so we keep just the initial frame.
         expect(stopped.frameCount).toBe(1);
@@ -813,7 +813,7 @@ describe('gif_creator', () => {
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
         // Drive the recording to its frame cap so the auto-stop fires.
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         await Promise.resolve();
         await Promise.resolve();
         let ticks = 0;
@@ -830,7 +830,7 @@ describe('gif_creator', () => {
         // if we leaked it into the next session.
         timer.nowValue += 5000;
         // Fresh start_recording — must reset frames + pausedMs.
-        const restarted = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const restarted = await handler({ action: 'start_recording', tabId: 1 });
         expect(restarted.action).toBe('start_recording');
         // After the reset, only the *new* session's initial-frame capture
         // landed (frameCount === 1). NOT MAX_FRAMES + 1.
@@ -850,20 +850,20 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Fire one interval tick to add a second frame on top of the
         // initial-frame capture.
         timer.fireOnce();
         await Promise.resolve();
         await Promise.resolve();
         timer.nowValue = 1500;
-        const stopped = await handler({ action: 'stop_recording', tabId: 1 }, {});
+        const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         // Initial + interval-tick + final-frame = 3 frames.
         expect(stopped.frameCount).toBe(3);
         expect(stopped.durationMs).toBeGreaterThanOrEqual(500);
         // Now restart — frames must reset.
         timer.nowValue = 2000;
-        const restarted = await handler({ action: 'start_recording', tabId: 1 }, {});
+        const restarted = await handler({ action: 'start_recording', tabId: 1 });
         expect(restarted.frameCount).toBe(1);
         expect(restarted.durationMs).toBe(0);
     });
@@ -876,7 +876,7 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Sanity: state exists, timer registered.
         expect(timer.callbacks).toHaveLength(1);
         expect(timer.cleared.size).toBe(0);
@@ -888,7 +888,7 @@ describe('gif_creator', () => {
         // The entry must be gone — a follow-up `clear` against the same tab
         // sees no state and returns the empty-shape envelope without
         // touching anything.
-        const result = await handler({ action: 'clear', tabId: 1 }, {});
+        const result = await handler({ action: 'clear', tabId: 1 });
         expect(result.frameCount).toBe(0);
     });
 
@@ -909,14 +909,14 @@ describe('gif_creator', () => {
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
         for(const tab of tabs) {
-            await handler({ action: 'start_recording', tabId: tab.id }, {});
+            await handler({ action: 'start_recording', tabId: tab.id });
         }
         expect(timer.callbacks).toHaveLength(MAX_GIF_TABS);
         // The (MAX_GIF_TABS + 1)th start has nowhere to go — every slot is
         // actively recording, so eviction can't help.
         const overflowBrowser = makeBrowser({ tabs: [{ id: MAX_GIF_TABS + 1, windowId: 999 }] });
         const overflowHandler = buildGifCreatorHandler({ browser: overflowBrowser, timerApi: timer });
-        await expect(overflowHandler({ action: 'start_recording', tabId: MAX_GIF_TABS + 1 }, {}))
+        await expect(overflowHandler({ action: 'start_recording', tabId: MAX_GIF_TABS + 1 }))
             .rejects.toBeInstanceOf(InvalidStateError);
     });
 
@@ -931,12 +931,12 @@ describe('gif_creator', () => {
         // Fill MAX_GIF_TABS slots, then stop the first one so it becomes
         // an evictable non-recording entry.
         for(let i = 1; i <= MAX_GIF_TABS; i++) {
-            await handler({ action: 'start_recording', tabId: i }, {});
+            await handler({ action: 'start_recording', tabId: i });
         }
-        await handler({ action: 'stop_recording', tabId: 1 }, {});
+        await handler({ action: 'stop_recording', tabId: 1 });
         // Now starting a (MAX_GIF_TABS+1)th recording must succeed — the
         // eviction recycles tab 1's slot.
-        const result = await handler({ action: 'start_recording', tabId: MAX_GIF_TABS + 1 }, {});
+        const result = await handler({ action: 'start_recording', tabId: MAX_GIF_TABS + 1 });
         expect(result.action).toBe('start_recording');
     });
 
@@ -961,7 +961,7 @@ describe('gif_creator', () => {
         };
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({ browser, timerApi: timer });
-        await handler({ action: 'start_recording', tabId: 1 }, {});
+        await handler({ action: 'start_recording', tabId: 1 });
         // Initial frame went to window 100 (the windowId at start time).
         expect(captureCalls[0]?.windowId).toBe(100);
         // User moves the tab to a different window between start and stop.
@@ -975,7 +975,7 @@ describe('gif_creator', () => {
         await Promise.resolve();
         // Interval-tick capture (call 2) must also target window 100.
         expect(captureCalls[1]?.windowId).toBe(100);
-        await handler({ action: 'stop_recording', tabId: 1 }, {});
+        await handler({ action: 'stop_recording', tabId: 1 });
         // Final capture (call 3) must ALSO target window 100, not 200.
         expect(captureCalls.at(-1)?.windowId).toBe(100);
         // Sanity: every capture in the recording targeted the original

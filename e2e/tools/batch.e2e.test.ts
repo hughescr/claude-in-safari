@@ -389,8 +389,9 @@ gatedDescribe('browser_batch + real-network', () => {
                 expect(bytes).toBeLessThanOrEqual(5_000_000);
                 expect(result.fullOutputTruncated).toBe(true);
                 const saved = readFileSync(path, 'utf8');
+                // The saved tree carries the page's refs.
+                expect((JSON.parse(saved) as { tagName: string, refId: string }).refId).toMatch(/^ref_\d+$/);
                 expect((JSON.parse(saved) as { tagName: string }).tagName).toBe('BODY');
-                expect(saved).not.toContain('"refId"');
             }
 
             const images = blocks.filter(b => b.type === 'image');

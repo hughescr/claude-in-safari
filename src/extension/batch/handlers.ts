@@ -24,7 +24,6 @@
  */
 
 import { ErrorCode, InvalidParamsError, SafariConnectorError, UnknownToolError } from '../../errors';
-import type { ToolHandlerContext } from '../../shared';
 import { isObject } from '../../utils';
 
 /**
@@ -51,11 +50,8 @@ export type NavWaitFn = (tabId: number, options?: { timeoutMs?: number }) => Pro
  * Adapter the composition root passes in. Returns the handler for a tool name
  * (or `undefined` if unknown). Decoupled from `ext-bg`'s `ToolRegistry` shape
  * so this module stays at a low level in the dependency graph.
- *
- * The handler signature carries the per-request context so that nested calls
- * inside a batch propagate `mcpUuid` correctly.
  */
-export type BatchHandlerLookup = (toolName: string) => ((params: unknown, ctx: ToolHandlerContext) => Promise<unknown>) | undefined;
+export type BatchHandlerLookup = (toolName: string) => ((params: unknown) => Promise<unknown>) | undefined;
 
 interface BatchAction {
     name:  string
@@ -235,8 +231,8 @@ function shapeError(name: string, err: unknown): BatchErr {
     };
 }
 
-export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: NavWaitFn): (params: unknown, ctx: ToolHandlerContext) => Promise<BatchResult> {
-    return async (rawParams: unknown, ctx: ToolHandlerContext): Promise<BatchResult> => {
+export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: NavWaitFn): (params: unknown) => Promise<BatchResult> {
+    return async (rawParams: unknown): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
         // M-02: track the 0-indexed position where execution halted (set when
@@ -261,7 +257,7 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
             }
             try {
                 // eslint-disable-next-line no-await-in-loop -- intentional: actions execute sequentially per the schema description; parallelizing would violate the documented contract.
-                const result = await handler(action.input, ctx);
+                const result = await handler(action.input);
                 const entry: BatchOk = { ok: true, name: action.name, result };
 
                 // After a navigate step, wait for the tab to finish loading so

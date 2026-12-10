@@ -6,30 +6,34 @@
  * `./injected-javascript.ts`) catches both sync and async-rejection errors
  * and returns a structured payload.
  *
- * `form_input` resolves the user-supplied `ref_id` through the per-tab
- * ref-map, then injects `formInputInjected` to set the value and dispatch
- * `input`/`change` events.
+ * `form_input` passes the ref's number to `formInputInjected`, which looks the
+ * element up in the page's ISOLATED-world ref registry, sets the value and
+ * dispatches `input`/`change` events.
  */
 
 import {
     InvalidParamsError,
-    InvariantViolationError,
-    RefStaleError,
-    RefUnknownError,
     TabNotFoundError
 } from '../../errors';
 import {
+    type ExecuteScriptBrowserApi,
+    type ExecuteScriptFrameResult,
     FULL_OUTPUT_MAX,
     type FullOutput,
     INLINE_RESULT_MAX_BYTES,
-    type RefMap,
+    type RefHwm,
+    callExecuteScript,
     exceedsInlineLimit,
+    refMissError,
+    refNumber,
+    unwrapFrame,
     validateRefId
 } from '../../shared';
 import { isObject } from '../../utils';
 import {
     type InjectedFormInputArgs,
     type InjectedFormInputResult,
+    MAX_FORM_INPUT_ARRAY_LENGTH,
     formInputInjected
 } from './injected-form-input';
 import {
@@ -38,114 +42,19 @@ import {
     javascriptInjected
 } from './injected-javascript';
 
-interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
-
-export interface InputBrowserApi {
-    scripting: {
-        executeScript: <T, A extends unknown[]>(
-            details: {
-                target: { tabId: number, allFrames?: boolean }
-                func:   (...args: A) => T
-                args:   A
-                world?: 'MAIN' | 'ISOLATED'
-            }
-        ) => Promise<ExecuteScriptFrameResult<T>[]>
-    }
-}
+export type InputBrowserApi = ExecuteScriptBrowserApi;
 
 interface InputHandlerDeps {
     browser: InputBrowserApi
-    refMap:  RefMap
+    /** The global ref high-water mark (`refHwm` singleton in production). */
+    refHwm:  RefHwm
 }
 
-/**
- * Attempt to rehydrate a plain-object or primitive error value into a real
- * `Error` instance so that the existing `instanceof Error` branch checks in
- * `unwrapFrame` can catch it.
- *
- * When an injected page-world function throws, the error crosses the
- * extension/page structured-clone boundary. The structured-clone algorithm
- * preserves `Error` objects on Chrome, but Safari (and some Chrome edge
- * cases) may strip the prototype, delivering the value as a plain object
- * `{ message, name, stack }`. That object fails `instanceof Error`, falls
- * through all typed checks, and surfaces to the caller as the meaningless
- * "executeScript reported a non-Error error" invariant-violation — hiding
- * the actual error message.
- *
- * Rehydration rules:
- *   - Already an Error → return as-is.
- *   - String → `new Error(str)`.
- *   - Plain object with a `message: string` field → `new Error(message)`,
- *     with `name` copied when present and a string.
- *   - Anything else → `undefined` (fall through to invariant-violation with
- *     the raw value included so it's debuggable).
- */
-function rehydrateError(raw: unknown): Error | undefined {
-    if(raw instanceof Error) {
-        return raw;
-    }
-    if(typeof raw === 'string') {
-        return new Error(raw);
-    }
-    if(typeof raw === 'object' && raw !== null) {
-        const obj = raw as { message?: unknown, name?: unknown };
-        if(typeof obj.message === 'string') {
-            const e = new Error(obj.message);
-            if(typeof obj.name === 'string') {
-                e.name = obj.name;
-            }
-            return e;
-        }
-    }
-    return undefined;
-}
-
-function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tabId: number): T {
-    if(frames.length === 0) {
-        throw new InvariantViolationError(tool, 'executeScript returned no frame results', { tabId });
-    }
-    const first = frames[0];
-    if(first === undefined) {
-        throw new InvariantViolationError(tool, 'first frame result undefined', { tabId });
-    }
-    if(first.error !== undefined) {
-        const err = rehydrateError(first.error);
-        if(err !== undefined) {
-            if(/no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
-        throw new InvariantViolationError(tool, 'executeScript reported a non-Error error', { error: first.error });
-    }
-    if(first.result === undefined) {
-        throw new InvariantViolationError(tool, 'executeScript returned no result', { tabId });
-    }
-    return first.result;
-}
-
-/**
- * `world` is selectable: `javascript_tool` runs user-supplied code in MAIN
- * (the page's globals are the whole point), while `form_input` runs in
- * ISOLATED (it looks up `inj_<N>` registry keys allocated by
- * `find`/`read_page`, which live in the extension's content-script
- * `globalThis` — not the page's `window`). See commits a9a3cf4 + b1929ec
- * for the security rationale behind the ISOLATED registry placement.
- */
-function callExecuteScript<T, A extends unknown[]>(
-    deps: InputHandlerDeps,
-    tabId: number,
-    func: (...args: A) => T,
-    args: A,
-    world: 'MAIN' | 'ISOLATED' = 'MAIN'
-): Promise<ExecuteScriptFrameResult<T>[]> {
-    return deps.browser.scripting.executeScript<T, A>({
-        target: { tabId },
-        func,
-        args,
-        world,
-    });
-}
+// `javascript_tool` runs user-supplied code in MAIN (the page's globals are the
+// whole point), while `form_input` runs in ISOLATED (it looks refs up in the
+// registry `find`/`read_page` number elements in, which lives in the
+// extension's content-script `globalThis` — not the page's `window`, so the
+// page cannot read or tamper with it).
 
 // ─────────────────── javascript_tool ───────────────────
 
@@ -235,8 +144,8 @@ function parseJavascriptParams(raw: unknown): JavascriptToolParams {
     return { action, text, tabId };
 }
 
-export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<JavascriptToolResult> {
-    return async (rawParams: unknown, _ctx: { mcpUuid: string }): Promise<JavascriptToolResult> => {
+export function buildJavascriptHandler(deps: Pick<InputHandlerDeps, 'browser'>): (params: unknown) => Promise<JavascriptToolResult> {
+    return async (rawParams: unknown): Promise<JavascriptToolResult> => {
         const { text, tabId } = parseJavascriptParams(rawParams);
         const args: InjectedJavascriptArgs = { text, maxInlineBytes: INLINE_RESULT_MAX_BYTES, fullMaxBytes: FULL_OUTPUT_MAX };
         // H-04: `javascriptInjected` returns `InjectedJavascriptResult` synchronously
@@ -248,7 +157,7 @@ export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown
         let frames: ExecuteScriptFrameResult<InjectedJavascriptResult>[];
         try {
             // boundary cast: javascriptInjected returns InjectedJavascriptResult | Promise<…>; executeScript awaits the Promise variant before returning, so the awaited frame result is always InjectedJavascriptResult. The TS-inferred Awaited<…> of the union widens to the union itself, losing the narrowing — re-narrow at the boundary.
-            const inferred = await callExecuteScript(deps, tabId, javascriptInjected, [args]);
+            const inferred = await callExecuteScript(deps, tabId, javascriptInjected, [args], 'MAIN');
             frames = inferred as ExecuteScriptFrameResult<InjectedJavascriptResult>[];
         } catch (err) {
             if(err instanceof Error && /no tab with id/i.test(err.message)) {
@@ -355,32 +264,14 @@ function isStringArray(v: unknown): v is string[] {
     return Array.isArray(v) && v.every(item => typeof item === 'string');
 }
 
-/**
- * Hard ceiling on `form_input.value: string[]` length (review pass #14
- * Security review). The page-world helper builds `new Set(requested)`
- * and walks every `<option>` against it; without a cap, a hostile or
- * buggy producer that hands us `value: [...10_000_000 strings]` would
- * blow service-worker memory before the request ever reached the page.
- *
- * 64 is comfortably above any realistic `<select multiple>` (the
- * largest real-world cases — country / time-zone pickers — top out at
- * ~250 options, and selecting more than a few of them at once is rare).
- * Pinning the cap below the realistic upper bound on legitimate use is
- * deliberate: above this size the array form is almost certainly a
- * mistake or an attack, and the InvalidParamsError lets the caller
- * notice and fall back to per-option calls.
- */
-const MAX_FORM_INPUT_ARRAY_LENGTH = 64;
-
 function parseFormInputParams(raw: unknown): FormInputParams {
     if(!isObject(raw)) {
         throw new InvalidParamsError('form_input: params must be an object');
     }
     const { ref, value, tabId } = raw;
     // Allowlist enforcement at the boundary: every ref-accepting tool must
-    // reject anything outside `ref_<digits>` before the value is forwarded
-    // to the per-tab ref-map (and from there into a CSS attribute selector
-    // the page-world injected helpers build). See `validateRefId` docstring.
+    // reject anything outside `ref_<digits>` before its number is parsed out
+    // and sent to the page as a registry key. See `validateRefId` docstring.
     validateRefId(ref, 'form_input');
     if(
         typeof value !== 'string'
@@ -405,32 +296,14 @@ function parseFormInputParams(raw: unknown): FormInputParams {
     return { ref, value, tabId };
 }
 
-export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<FormInputResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<FormInputResult> => {
+export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown) => Promise<FormInputResult> {
+    return async (rawParams: unknown): Promise<FormInputResult> => {
         const { ref, value, tabId } = parseFormInputParams(rawParams);
-        const entry = deps.refMap.resolve(tabId, ctx.mcpUuid, ref);
-        if(entry === undefined) {
-            // The background `RefMap` has no record of this ref. The model
-            // either invented the id, copied it from a different tab/MCP
-            // scope, or the scope was evicted (FIFO / TTL / `find`-reset /
-            // tab-close). Surface as `ref_unknown` so the caller can
-            // distinguish "I made this id up" from "I had it but the DOM
-            // moved" (which is `ref_stale`, raised by the injected helper).
-            throw new RefUnknownError(`form_input: ref "${ref}" not found for tab ${tabId.toString()}`, { ref, tabId });
-        }
-        // `entry.selector` here is the ISOLATED-world registry key
-        // (`inj_<N>`) recorded at allocation time by `findInjected` /
-        // `readPageInjected`. The field name is legacy from before the
-        // registry moved into ISOLATED (commits a9a3cf4 / b1929ec) — we
-        // keep it for snapshot/storage backwards-compatibility but the
-        // injected function strictly treats it as a registry key, never
-        // a CSS selector.
-        const args: InjectedFormInputArgs = { refKey: entry.selector, value };
+        const args: InjectedFormInputArgs = { ref: refNumber(ref), value };
         let frames: ExecuteScriptFrameResult<InjectedFormInputResult>[];
         try {
-            // ISOLATED world: the `__csc_ref_registry__v1` WeakMap that
-            // resolves `inj_<N>` keys lives on the extension content-script
-            // world's `globalThis`. MAIN world has no visibility into it.
+            // ISOLATED world: the ref registry lives on the extension
+            // content-script world's `globalThis`; MAIN cannot see it.
             frames = await callExecuteScript(deps, tabId, formInputInjected, [args], 'ISOLATED');
         } catch (err) {
             if(err instanceof Error && /no tab with id/i.test(err.message)) {
@@ -439,22 +312,9 @@ export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown,
             throw err;
         }
         const result = unwrapFrame(frames, 'form_input', tabId);
-        // Two staleness signals from the page world, both mapped to the wire
-        // `ref_stale` code (N-05 / H-BC):
-        //   - `'ref-stale'`        — ref was in the RefMap but the ISOLATED
-        //     registry no longer has a live element for it (the page
-        //     rerendered, the element was GC'd, or top-frame navigation
-        //     cleared the ISOLATED-world `globalThis`).
-        //   - `'stale_generation'` — the element is still attached but a
-        //     newer `read_page` / `find` walker pass superseded the ref (the
-        //     page survived a pushState transition without a nav event).
-        // The `data.reason` field carries the discriminator through to the
-        // caller; the top-level `code` stays `ref_stale` for compatibility.
-        if(!result.applied && (result.reason === 'ref-stale' || result.reason === 'stale_generation')) {
-            throw new RefStaleError(
-                `form_input: ref "${ref}" is stale — re-issue read_page/find to get a fresh ref`,
-                { ref, tabId, reason: result.reason }
-            );
+        deps.refHwm.observe(result.counter);
+        if(!result.applied && (result.reason === 'element-not-found' || result.reason === 'disconnected')) {
+            throw refMissError('form_input', ref, tabId, deps.refHwm.get(), result.reason);
         }
         const out: FormInputResult = {
             ref,

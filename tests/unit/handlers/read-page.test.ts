@@ -1,1095 +1,761 @@
-import { describe, expect, it } from 'bun:test';
-import { createMockBrowserApi } from '../../helpers/mock-browser';
-import { isolateRefMap } from '../../helpers/ref-map';
-import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
-import { type FullOutputPassLimits, buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
-import { INLINE_RESULT_MAX_BYTES } from '@/shared';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { createMockBrowserApi, type ExecuteScriptDetailsLike } from '../../helpers/mock-browser';
+import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
+import { ErrorCode, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
+import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
-isolateRefMap();
+isolateRefState();
 
-const MCP_A   = 'test-mcp-a';
-const TEST_CTX = { mcpUuid: MCP_A };
+// ─────────────────────────────── fixtures ───────────────────────────────────
 
-describe('read_page', () => {
-    function makeFakeInjectedResult(): unknown {
-        return [{
-            result: {
-                root: {
-                    refId:      'inj_0',
-                    tagName:    'body',
-                    role:       'body',
-                    name:       'body-name',
-                    selector:   'inj_0',
-                    attributes: { id: 'main' },
-                    children:   [
-                        {
-                            refId:      'inj_1',
-                            tagName:    'button',
-                            role:       'button',
-                            name:       'Click me',
-                            selector:   'inj_1',
-                            attributes: { type: 'submit' },
-                            children:   [],
-                        },
-                    ],
-                },
-                truncated: false,
-                chars:     128,
-                url:       'https://example.com/',
-                title:     'Example',
-            },
-        }];
-    }
+interface TreeNode {
+    refId:      string
+    tagName:    string
+    role:       string
+    name:       string
+    value?:     string
+    attributes: Record<string, string>
+    children:   TreeNode[]
+}
 
-    it('returns a tree with stable global ref_ids', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
+const URL_OF_PAGE = 'https://example.com/';
+const encoder = new TextEncoder();
+
+/** A wire node. Key order (refId, tagName, role, name, [value], attributes, children) is the serialiser's. */
+function node(n: number, name = '', children: TreeNode[] = [], attributes: Record<string, string> = {}): TreeNode {
+    return { refId: `ref_${n.toString()}`, tagName: 'DIV', role: 'div', name, attributes, children };
+}
+
+interface WalkExtras {
+    truncated?: boolean
+    url?:       string
+    title?:     string
+    counter?:   number
+    error?:     'element-not-found' | 'disconnected'
+}
+
+/** What `readPageInjected` returns, as `executeScript` frames. */
+function walked(root: TreeNode | null, extras: WalkExtras = {}): unknown {
+    return [{
+        result: {
+            root,
+            truncated: false,
+            url:       URL_OF_PAGE,
+            title:     'Example',
+            counter:   1,
+            ...extras,
+        },
+    }];
+}
+
+function utf8Bytes(value: unknown): number {
+    return encoder.encode(JSON.stringify(value)).length;
+}
+
+function sortedKeys(value: object): string[] {
+    return Object.keys(value).toSorted((a, b) => a.localeCompare(b));
+}
+
+function readerFor(root: TreeNode | null, extras: WalkExtras = {}): { handler: ReturnType<typeof buildReadPageHandler>, calls: ExecuteScriptDetailsLike[] } {
+    const browser = createMockBrowserApi({ executeScriptStub: () => walked(root, extras) });
+    return { handler: buildReadPageHandler({ browser, refHwm }), calls: browser.calls.executeScript };
+}
+
+// ────────────────────────────── params & args ───────────────────────────────
+
+describe('read_page: params and what is sent to the page', () => {
+    it('sends exactly depth, filter, maxChars, rootRef, hwm, deadlineMs and maxRefs, in ISOLATED', async () => {
+        const { handler, calls } = readerFor(node(1));
+        await handler({ tabId: 1 });
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.world).toBe('ISOLATED');
+        expect(calls[0]?.target).toEqual({ tabId: 1 });
+        expect(calls[0]?.args).toHaveLength(1);
+        const args = calls[0]?.args[0] as Record<string, unknown>;
+        expect(sortedKeys(args)).toEqual(['deadlineMs', 'depth', 'filter', 'hwm', 'maxChars', 'maxRefs', 'rootRef']);
+        expect(args).toEqual({
+            depth:      15,
+            filter:     'all',
+            maxChars:   FULL_OUTPUT_MAX,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 3000,
+            // floor(5,000,000 / 47) numbered nodes + 1, plus one wrapper per
+            // stack frame (MAX_DEPTH + 1 = 101).
+            maxRefs:    106_484,
         });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
-        expect(result.root).not.toBeNull();
-        expect(result.root?.refId).toMatch(/^ref_\d+$/);
-        expect(result.root?.children[0]?.refId).toMatch(/^ref_\d+$/);
-        expect(result.root?.tagName).toBe('body');
-        expect(result.url).toBe('https://example.com/');
-        expect(result.title).toBe('Example');
     });
 
-    it('pins the inline node key set: refId is the only ref-bearing field', async () => {
-        // The app saves a ref-free copy of an over-limit inline tree by
-        // removing `refId` from every node (`ToolDispatcher.withoutElementRefs`
-        // in app/ClaudeSafariConnector/ToolDispatcher.swift). A new node field
-        // that carries a ref would leak it into that file: this test fails
-        // first, so update withoutElementRefs (and this list) together.
-        resetRefMapForTesting();
-        const injected = makeFakeInjectedResult() as [{ result: { root: Record<string, unknown> } }];
-        const injectedRoot = injected[0].result.root;
-        injectedRoot.value = 'v';
-        injectedRoot.labelledBy = 'inj_1';
-        const browser = createMockBrowserApi({ executeScriptStub: () => injected });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        const keySets = new Set<string>();
-        function collect(node: unknown): void {
-            const fields = node as Record<string, unknown> & { children: unknown[] };
-            keySets.add(Object.keys(fields).toSorted((a, b) => a.localeCompare(b)).join(','));
-            for(const child of fields.children) {
-                collect(child);
-            }
+    it('passes depth and filter through, and always asks the page for the full 5,000,000 characters', async () => {
+        // `max_chars` only decides inline-vs-file afterwards; the walk always
+        // runs to the full-output size.
+        const { handler, calls } = readerFor(node(1));
+        await handler({ tabId: 1, depth: 5, filter: 'interactive', max_chars: 1000 });
+        expect(calls[0]?.args[0]).toMatchObject({ depth: 5, filter: 'interactive', maxChars: 5_000_000 });
+    });
+
+    it('passes the walkDeadlineMs seam through as deadlineMs (default 3000)', async () => {
+        const browser = createMockBrowserApi({ executeScriptStub: () => walked(node(1)) });
+        await buildReadPageHandler({ browser, refHwm, walkDeadlineMs: 1234 })({ tabId: 1 });
+        await buildReadPageHandler({ browser, refHwm })({ tabId: 1 });
+        expect((browser.calls.executeScript[0]?.args[0] as { deadlineMs: number }).deadlineMs).toBe(1234);
+        expect((browser.calls.executeScript[1]?.args[0] as { deadlineMs: number }).deadlineMs).toBe(3000);
+    });
+
+    it('sends no idPrefix, selector or plain-mode fields', async () => {
+        const { handler, calls } = readerFor(node(1));
+        await handler({ tabId: 1 });
+        const args = calls[0]?.args[0] as Record<string, unknown>;
+        for(const gone of ['idPrefix', 'rootRefKey', 'rootSelector', 'plain', 'plainDeadlineMs']) {
+            expect(gone in args).toBe(false);
         }
-        collect(result.root);
-        expect([...keySets].toSorted((a, b) => a.localeCompare(b))).toEqual([
-            'attributes,children,name,refId,role,tagName',
-            'attributes,children,name,refId,role,tagName,value',
-        ]);
     });
 
-    it('records refs in the per-tab ref-map under the caller MCP scope', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 42 }, TEST_CTX);
-        // Two nodes → two refs in the map for tab 42 / MCP_A.
-        expect(refMap.size(42, MCP_A)).toBe(2);
-        const buttonRef = result.root?.children[0]?.refId ?? '';
-        const resolved = refMap.resolve(42, MCP_A, buttonRef);
-        expect(resolved?.selector).toBe('inj_1');
-    });
-
-    it('passes depth, filter, max_chars args through to the injected fn', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 5, filter: 'interactive', max_chars: 1000 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        expect(call?.args[0]).toMatchObject({
-            depth:      5,
-            filter:     'interactive',
-            maxChars:   1000,
-            rootRefKey: undefined,
-        });
-    });
-
-    it('resolves ref_id through the ref-map and forwards the stored registry key', async () => {
-        // The wire `ref_<N>` and page-world registry key (`inj_<N>`) namespaces
-        // are disjoint. The handler must consult the ref-map and forward the
-        // *stored* registry key to the injected function as `rootRefKey` —
-        // never the raw ref string.
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_42');
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        expect(call?.args[0]).toMatchObject({
-            rootRefKey: 'inj_42',
-        });
-    });
-
-    it('throws RefUnknownError when ref_id is well-formed but not in the map (L-02)', async () => {
-        // L-02: split the legacy `InvalidRefError` umbrella. Well-formed
-        // ref (passes `validateRefId`) but absent from the RefMap →
-        // `RefUnknownError` so the model can distinguish "id never
-        // existed in my scope" from "id existed but DOM moved".
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, ref_id: 'ref_999' }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefUnknownError);
-        // Injection MUST NOT happen when the ref doesn't resolve.
-        expect(browser.calls.executeScript).toHaveLength(0);
-    });
-
-    it('uses ISOLATED world for the injection (security: registry invisible to page)', async () => {
-        // fix(dom): move ref registry to ISOLATED world (security)
-        //
-        // The registry at `globalThis.__csc_ref_registry__v1` must live in the
-        // extension content-script world (ISOLATED), NOT the page's main world.
-        // Running in ISOLATED means:
-        //   - Pre-plant attack eliminated: page cannot write `globalThis.__csc_ref_registry__v1`
-        //     before our `??=` runs (different `globalThis` object).
-        //   - Post-tamper attack eliminated: page cannot write to `idToRef` or
-        //     observe `counter` to predict future `inj_<N>` keys.
-        //   - DOM walking is unaffected: both worlds share the live DOM tree.
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1 }, TEST_CTX);
-        expect(browser.calls.executeScript[0]?.world).toBe('ISOLATED');
+    it('takes only the params: there is no per-session context', () => {
+        const browser = createMockBrowserApi();
+        expect(buildReadPageHandler({ browser, refHwm }).length).toBe(1);
     });
 
     it('propagates TabNotFoundError when injection rejects with no-tab error', async () => {
-        resetRefMapForTesting();
         const browser = createMockBrowserApi({
             executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
         });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 99 }, TEST_CTX)).rejects.toBeInstanceOf(TabNotFoundError);
+        const handler = buildReadPageHandler({ browser, refHwm });
+        await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    it('throws InvalidParamsError for missing tabId', async () => {
-        resetRefMapForTesting();
+    it('throws InvalidParamsError for missing or non-integer tabId', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({}, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
-    });
-
-    it('throws InvalidRefError for non-string ref_id', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, ref_id: 7 }, TEST_CTX)).rejects.toBeInstanceOf(InvalidRefError);
-    });
-
-    it('rejects ref_id that does not match the allowlist (selector-injection guard)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        // Classic CSS-selector-injection payload: would close the attribute
-        // selector and re-root the walk at any element on the page.
-        await expect(
-            handler({ tabId: 1, ref_id: 'x"],*[id="' }, TEST_CTX)
-        ).rejects.toBeInstanceOf(InvalidRefError);
-        // Also rejects merely lookalike formats — anything that isn't
-        // `ref_<digits>`.
-        await expect(
-            handler({ tabId: 1, ref_id: 'ref_abc' }, TEST_CTX)
-        ).rejects.toBeInstanceOf(InvalidRefError);
-        await expect(
-            handler({ tabId: 1, ref_id: '' }, TEST_CTX)
-        ).rejects.toBeInstanceOf(InvalidRefError);
-    });
-
-    it('validateRefId boundary: parseReadPageParams rejects malformed ref_id before refMap.resolve', async () => {
-        // R7 fix: explicit boundary coverage for `validateRefId` inside
-        // `parseReadPageParams`. Mirrors the analogous guard tests on
-        // `computer` (`tests/unit/handlers/computer.test.ts:295-314`) and
-        // `form_input`. The point of testing here — even though the case
-        // above already exercises injection-shaped input — is to pin every
-        // family of malformed ref to the `validateRefId` lane explicitly,
-        // so a future regression that loosens the validator is caught at
-        // the boundary rather than only on the injection-shaped payload.
-        //
-        // Pass #9 strengthening: the older form of this test only asserted
-        // `executeScript` was never called — but that's also true if
-        // `refMap.resolve` ran first and returned undefined. To pin the
-        // lane unambiguously we wrap the singleton ref-map in a counting
-        // facade and assert `resolve` was never invoked: the validator
-        // must reject FIRST, before the handler reaches the resolution
-        // step.
-        resetRefMapForTesting();
-        let resolveCalls = 0;
-        const countingRefMap = {
-            allocate:       refMap.allocate.bind(refMap),
-            allocateBatch:  refMap.allocateBatch.bind(refMap),
-            bumpGeneration: refMap.bumpGeneration.bind(refMap),
-            resolve(tabId: number, mcpUuid: string, refId: string) {
-                resolveCalls++;
-                return refMap.resolve(tabId, mcpUuid, refId);
-            },
-            clearTab:   refMap.clearTab.bind(refMap),
-            clearScope: refMap.clearScope.bind(refMap),
-            size:       refMap.size.bind(refMap),
-        };
-        const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap: countingRefMap });
-        // (a) Selector-injection shape — would close the attribute selector
-        //     and re-root the walk at any element on the page.
-        await expect(
-            handler({ tabId: 1, ref_id: 'x"],*[id="' }, TEST_CTX)
-        ).rejects.toBeInstanceOf(InvalidRefError);
-        expect(resolveCalls).toBe(0);
-        // (b) Alphabetic suffix — `ref_<non-digits>`.
-        await expect(
-            handler({ tabId: 1, ref_id: 'ref_abc' }, TEST_CTX)
-        ).rejects.toBeInstanceOf(InvalidRefError);
-        expect(resolveCalls).toBe(0);
-        // (c) Trailing-underscore-only — `ref_` with no number at all. This
-        //     is the missing variant the older test didn't cover.
-        await expect(
-            handler({ tabId: 1, ref_id: 'ref_' }, TEST_CTX)
-        ).rejects.toBeInstanceOf(InvalidRefError);
-        expect(resolveCalls).toBe(0);
-        // Injection MUST NOT have happened on any of the rejected paths —
-        // validateRefId fires before executeScript is ever called.
-        expect(browser.calls.executeScript).toHaveLength(0);
-        // Final pin: across every malformed-ref attempt above, the handler
-        // must NEVER have reached `refMap.resolve`. This is the actual
-        // contract — validator is the first lane.
-        expect(resolveCalls).toBe(0);
-    });
-
-    it('validateRefId boundary: well-formed `ref_<digits>` passes the validator', async () => {
-        // Positive control for the boundary test above. A `ref_42` that
-        // isn't in the map now throws `RefUnknownError` (L-02 split),
-        // but at the refMap.resolve lane — not at validateRefId. That's
-        // the contract we're pinning: format-passing refs reach
-        // refMap.resolve where the not-in-map condition is detected and
-        // narrowed.
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        // ref_42 is well-formed by validateRefId but not in the (just-reset)
-        // map. The handler must fail at refMap.resolve, not earlier. Note
-        // `RefUnknownError extends SafariConnectorError` (not
-        // `InvalidRefError`) — the codes are siblings post-L-02.
-        await expect(handler({ tabId: 1, ref_id: 'ref_42' }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefUnknownError);
-        // Same proof point: executeScript still doesn't run when the ref
-        // doesn't resolve — but the failure path is refMap.resolve, not
-        // validateRefId. The test above already pins the validator lane.
+        const handler = buildReadPageHandler({ browser, refHwm });
+        await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ tabId: 1.5 })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler('nope')).rejects.toBeInstanceOf(InvalidParamsError);
         expect(browser.calls.executeScript).toHaveLength(0);
     });
 
-    it('accepts well-formed ref_id (positive control)', async () => {
-        resetRefMapForTesting();
-        // Pre-allocate so the wire id resolves to a stored selector. A
-        // well-formed ref that isn't in the map is now an InvalidRefError
-        // (see the ref-not-in-map case above) — the format check alone is
-        // not sufficient post-Option-B.
-        const entry = refMap.allocate(1, MCP_A, 'inj_0');
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        // No throw expected; assertion doubles as the jest/expect-expect anchor.
-        const result = await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
-        expect(result.root).not.toBeNull();
-    });
-
-    it('still throws InvalidParamsError for invalid tabId', async () => {
-        // Sanity check that the broader InvalidParamsError lane still fires
-        // for non-ref problems even after the validator change.
-        resetRefMapForTesting();
+    it('rejects a bad depth or filter before injecting', async () => {
         const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({}, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
-    });
-
-    it('flags truncation in the result envelope', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => [{
-                result: {
-                    root:      null,
-                    truncated: true,
-                    chars:     999_999,
-                    url:       'https://x.com',
-                    title:     '',
-                },
-            }],
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
-        expect(result.truncated).toBe(true);
-        expect(result.root).toBeNull();
-    });
-
-    // ─── rootRefKey: WeakMap registry key (replaces idPrefix + rootSelector) ──
-    //
-    // The old approach used a crypto-random `idPrefix` (stamped as
-    // `data-claude-ref` attributes) and `rootSelector` (a CSS attribute
-    // selector string). The new approach uses the page-world WeakMap registry:
-    // element identity is stored in `globalThis.__csc_ref_registry__v1`;
-    // `rootRefKey` is the `inj_<N>` key that the injected function looks up
-    // directly in the registry. No DOM mutation, no selector string injection.
-
-    it('sends rootRefKey: undefined when no ref_id is provided', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { rootRefKey: unknown, idPrefix?: unknown };
-        expect(args.rootRefKey).toBeUndefined();
-        // idPrefix must NOT be present in the args (the old attribute approach is gone).
-        expect(args.idPrefix).toBeUndefined();
-    });
-
-    it('sends rootRefKey equal to the stored selector when ref_id resolves', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_77');
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { rootRefKey: unknown };
-        expect(args.rootRefKey).toBe('inj_77');
-    });
-
-    // ─── explicit fail on stale ref (R6 fix) ────────────────────────────
-    //
-    // Before the fix, when a `read_page(ref_id)` resolved through the
-    // ref-map but the underlying element was no longer attached (page
-    // rerendered), the injected function silently fell back to
-    // `document.body` and returned the entire page. The model thought it
-    // was reading the subtree of the resolved ref; in reality it got the
-    // whole document. The fix surfaces an explicit `error: 'element-not-found'`
-    // from the page world, which the handler maps to InvalidRefError.
-
-    it('throws RefStaleError when ref_id resolves but element is gone (R6 fix + L-02)', async () => {
-        // L-02 cluster-1: the legacy code was `InvalidRefError`. After
-        // splitting the umbrella, this case maps to `RefStaleError`
-        // (RefMap had the entry, but the live DOM no longer has it).
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_3');
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => [{
-                result: {
-                    root:      null,
-                    truncated: false,
-                    chars:     0,
-                    url:       'https://example.com/',
-                    title:     'Example',
-                    error:     'element-not-found',
-                },
-            }],
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX))
-            .rejects.toBeInstanceOf(RefStaleError);
-    });
-
-    it('still walks subtree when ref_id resolves and element is present', async () => {
-        // Positive control for the fix: when the page-world doesn't surface
-        // `error`, the handler returns the walked tree as before.
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_3');
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1, ref_id: entry.refId }, TEST_CTX);
-        expect(result.root).not.toBeNull();
-        expect(result.root?.children).toHaveLength(1);
+        const handler = buildReadPageHandler({ browser, refHwm });
+        for(const params of [{ depth: -1 }, { depth: Number.NaN }, { depth: '3' }, { filter: 'some' }]) {
+            await expect(handler({ tabId: 1, ...params })).rejects.toBeInstanceOf(InvalidParamsError);
+        }
+        expect(browser.calls.executeScript).toHaveLength(0);
     });
 
     // ─── depth clamp (review pass #11) ────────────────────────────────
     //
     // The injected walker is recursive without a try/catch around the
-    // recursion frames. A model that passes `depth: 1_000_000` (typo,
-    // buggy script) would otherwise blow the stack with `RangeError:
-    // Maximum call stack size exceeded` somewhere around 10-30K frames.
-    // Legit use is well under 50; the cap is set to 100 to give headroom
-    // for unusual but legitimate cases. Clamp is silent (not rejection)
-    // so the model recovers from its own bug.
-    //
-    // This is NOT a model-restriction (the model is trusted) — it's
-    // protection against the model's *own* bugs.
+    // recursion frames; `depth: 1_000_000` would blow the stack. The clamp is
+    // silent (not a rejection) so the model recovers from its own bug.
 
-    it('silently clamps unbounded depth to a safe upper bound', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 99_999 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { depth: number };
-        // Accept the value the boundary actually clamps to (100). Pinned
-        // in source as MAX_DEPTH; if that value changes, this test must
-        // update with it.
-        expect(args.depth).toBe(100);
+    it('silently clamps unbounded depth to 100, and leaves depths at or below the cap alone', async () => {
+        const { handler, calls } = readerFor(node(1));
+        for(const depth of [99_999, 50, 100]) {
+            await handler({ tabId: 1, depth });
+        }
+        expect(calls.map(c => (c.args[0] as { depth: number }).depth)).toEqual([100, 50, 100]);
     });
-
-    it('does not clamp depths at or below the cap', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 50 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { depth: number };
-        expect(args.depth).toBe(50);
-    });
-
-    it('clamp uses Math.min so depth: 100 passes through verbatim', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 100 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { depth: number };
-        expect(args.depth).toBe(100);
-    });
-
-    // ─── fractional depth → Math.floor (review pass #12 fix #6) ──────────
-    //
-    // A fractional depth like 0.5 would otherwise descend exactly once
-    // (since the injected walker tests `depth > 0` before recursing), which
-    // is non-deterministic from the model's perspective. Floor at the
-    // boundary so `depth: N.fractional` always behaves like `depth: floor(N)`.
 
     it('floors fractional depth at the boundary (fix #6)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 5.7 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { depth: number };
-        expect(args.depth).toBe(5);
+        const { handler, calls } = readerFor(node(1));
+        await handler({ tabId: 1, depth: 5.7 });
+        await handler({ tabId: 1, depth: 0.99 });
+        expect(calls.map(c => (c.args[0] as { depth: number }).depth)).toEqual([5, 0]);
     });
 
-    it('floors fractional depth in [0, 1) to 0 (fix #6)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        await handler({ tabId: 1, depth: 0.99 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { depth: number };
-        expect(args.depth).toBe(0);
-    });
+    // ─── max_chars bounds (review pass #14 fix #4) ────────────────────
 
-    // ─── max_chars upper-bound cap (review pass #14 fix #4) ──────────────
-    //
-    // Without the cap a buggy or hostile call with `max_chars: 100_000_000`
-    // would walk longer than necessary, accumulating a multi-MB result
-    // tree in the service worker before flushing it across the wire.
-    // 5_000_000 chars is generous (typical page-text fits in 50 KB; a
-    // heavily-instrumented SPA's full ARIA tree fits in 1 MB).
-    //
-    // Rejection (not silent clamp) because the cap exists to catch
-    // programmatic bugs — a 100M typo should surface as an obvious error
-    // rather than silently producing a confusing partial tree at 5 MB.
-
-    it('rejects max_chars exceeding 5_000_000 with InvalidParamsError (fix-up #14 fix #4)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, max_chars: 5_000_001 }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidParamsError);
-        // Critical: the rejection must happen at the boundary, BEFORE any
-        // executeScript invocation. Pre-cap the walk would have started.
-        expect(browser.calls.executeScript).toHaveLength(0);
-    });
-
-    it('accepts max_chars exactly at the 5_000_000 cap (boundary, fix-up #14 fix #4)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeFakeInjectedResult(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        // Right at the cap — passes through verbatim. The comparison is
-        // `> FULL_OUTPUT_MAX`, so 5_000_000 is allowed.
-        await handler({ tabId: 1, max_chars: 5_000_000 }, TEST_CTX);
-        const call = browser.calls.executeScript[0];
-        const args = call?.args[0] as { maxChars: number };
-        expect(args.maxChars).toBe(5_000_000);
-    });
-
-    it('rejects egregiously large max_chars (programmatic-bug case, fix-up #14 fix #4)', async () => {
-        // The spec example: `max_chars: 100_000_000` is the "obvious typo"
-        // that motivates the cap. Pin that this case rejects unambiguously.
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi();
-        const handler = buildReadPageHandler({ browser, refMap });
-        await expect(handler({ tabId: 1, max_chars: 100_000_000 }, TEST_CTX))
-            .rejects.toBeInstanceOf(InvalidParamsError);
-    });
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// M-03: handler-side hard-trim backstop
-//
-// The 2026-05-20 E2E test pass found `read_page max_chars:30000` returning 70k
-// chars envelope-wide. The page-world walker's pre-serialization estimate is
-// coarse — collected attributes, long names, and per-child overhead can push
-// the final serialized envelope past the budget even when the walker reported
-// no truncation. The handler-side hard-trim re-measures the actual
-// `JSON.stringify` size and chops trailing-deep sub-trees until it fits.
-// ─────────────────────────────────────────────────────────────────────────────
-
-describe('read_page — M-03 handler-side hard-trim', () => {
-    function makeOversizedTree(): unknown {
-        // Build a tree whose serialized form is well over 30 000 chars even
-        // though the walker would have reported `chars: 200`. Simulates the
-        // E2E regression: the walker's coarse pre-estimate massively
-        // undercounted real-world envelopes.
-        const children: unknown[] = [];
-        // Fat children: long names, many attributes.
-        const fatAttrs: Record<string, string> = {
-            id:           'a-very-very-very-long-id-that-takes-up-many-bytes',
-            'aria-label': 'a verbose accessibility label '.repeat(20),
-            href:         'https://example.com/some/very/long/url/path?with=many&query=params',
-            title:        'tooltip text that is also quite long indeed',
-        };
-        for(let i = 0; i < 200; i += 1) {
-            children.push({
-                refId:      `inj_${(i + 1).toString()}`,
-                tagName:    'button',
-                role:       'button',
-                name:       `Click me number ${i.toString()} with a verbose description`,
-                selector:   `inj_${(i + 1).toString()}`,
-                attributes: fatAttrs,
-                children:   [],
-            });
+    it('rejects max_chars above 5,000,000 before any injection, and accepts exactly 5,000,000', async () => {
+        const { handler, calls } = readerFor(node(1));
+        for(const max_chars of [5_000_001, 100_000_000]) {
+            await expect(handler({ tabId: 1, max_chars })).rejects.toBeInstanceOf(InvalidParamsError);
         }
-        return [{
-            result: {
-                root: {
-                    refId:      'inj_0',
-                    tagName:    'body',
-                    role:       'body',
-                    name:       'body-name',
-                    selector:   'inj_0',
-                    attributes: {},
-                    children,
-                },
-                // The walker UNDER-reported chars — that's the regression
-                // surface this backstop guards against.
-                truncated: false,
-                chars:     200,
-                url:       'https://example.com/',
-                title:     'Example',
-            },
-        }];
-    }
-
-    it('hard-trims the envelope when serialized size exceeds max_chars', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeOversizedTree(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1, max_chars: 5000 }, TEST_CTX);
-        // The serialized envelope (specifically: the root subtree) must be
-        // ≤ max_chars after trimming.
-        const serialized = JSON.stringify(result.root);
-        expect(serialized.length).toBeLessThanOrEqual(5000);
-        // And we must report the truncation.
-        expect(result.truncated).toBe(true);
+        expect(calls).toHaveLength(0);
+        await handler({ tabId: 1, max_chars: 5_000_000 });
+        expect(calls).toHaveLength(1);
     });
 
-    it('hard-trims when caller asked for 30 000 chars (the E2E regression case)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => makeOversizedTree(),
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1, max_chars: 30_000 }, TEST_CTX);
-        const serialized = JSON.stringify(result.root);
-        // 30 000-char budget MUST be honored envelope-wide. The pre-fix bug
-        // surfaced ~70 000 chars here.
-        expect(serialized.length).toBeLessThanOrEqual(30_000);
-        expect(result.truncated).toBe(true);
-    });
-
-    it('passes through when the tree comfortably fits under max_chars', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => [{
-                result: {
-                    root: {
-                        refId:      'inj_0',
-                        tagName:    'body',
-                        role:       'body',
-                        name:       'small',
-                        selector:   'inj_0',
-                        attributes: {},
-                        children:   [],
-                    },
-                    truncated: false,
-                    chars:     50,
-                    url:       'https://x.com',
-                    title:     'X',
-                },
-            }],
-        });
-        const handler = buildReadPageHandler({ browser, refMap });
-        const result = await handler({ tabId: 1, max_chars: 10_000 }, TEST_CTX);
-        // Small tree → no trim, no truncation flag.
-        expect(result.truncated).toBe(false);
-        expect(result.root).not.toBeNull();
+    it('rejects a non-positive or non-numeric max_chars', async () => {
+        const { handler, calls } = readerFor(node(1));
+        for(const max_chars of [0, -5, '100']) {
+            await expect(handler({ tabId: 1, max_chars })).rejects.toBeInstanceOf(InvalidParamsError);
+        }
+        expect(calls).toHaveLength(0);
     });
 });
 
-describe('read_page — full-output second pass', () => {
-    interface Node { refId?: string, selector?: string, tagName: string, role: string, name: string, attributes: Record<string, string>, children: Node[] }
+// ───────────────────────────── ref_id (re-rooting) ──────────────────────────
 
-    function leaf(i: number, withIds: boolean): Node {
-        return {
-            ...(withIds ? { refId: `inj_${i.toString()}`, selector: `inj_${i.toString()}` } : {}),
-            tagName:    'BUTTON',
-            role:       'button',
-            name:       `b${i.toString()}`,
-            attributes: {},
-            children:   [],
-        };
-    }
-
-    function tree(n: number, withIds: boolean): Node {
-        return {
-            ...(withIds ? { refId: 'inj_root', selector: 'inj_root' } : {}),
-            tagName:    'BODY',
-            role:       'body',
-            name:       '',
-            attributes: {},
-            children:   Array.from({ length: n }, (_, i) => leaf(i, withIds)),
-        };
-    }
-
-    function frame(root: Node | null, truncated: boolean, extra: Record<string, unknown> = {}): unknown {
-        return [{ result: { root, truncated, chars: 0, url: 'https://x.com/', title: 'X', ...extra } }];
-    }
-
-    /** Stub: first call = pass 1 (walker-truncated), second = pass 2 (plain). */
-    function twoPassStub(second: () => unknown): (details: { args: unknown[] }) => unknown {
-        let calls = 0;
-        return () => {
-            calls += 1;
-            return calls === 1 ? frame(tree(3, true), true) : second();
-        };
-    }
-
-    it('does not run a second pass or attach _fullOutput when nothing was truncated', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: () => frame(tree(3, true), false) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(browser.calls.executeScript).toHaveLength(1);
-        expect(Object.keys(result)).not.toContain('_fullOutput');
+describe('read_page: ref_id', () => {
+    it('passes the ref number as rootRef, in ISOLATED, and returns the subtree', async () => {
+        const subtree = node(42, 'sub', [node(43)]);
+        const { handler, calls } = readerFor(subtree, { counter: 43 });
+        const result = await handler({ tabId: 1, ref_id: 'ref_42' });
+        expect(calls[0]?.world).toBe('ISOLATED');
+        expect((calls[0]?.args[0] as { rootRef: unknown }).rootRef).toBe(42);
+        expect(result.root).toEqual(subtree);
     });
 
-    it('fits a walk over the inline limit by bytes and runs pass 2, so the complete file is ref-free', async () => {
-        resetRefMapForTesting();
-        // A tree under max_chars whose result JSON is over the inline limit:
-        // the inline tree is cut to fit, and the complete tree is saved.
-        let calls = 0;
+    it('rejects a ref_id that does not match ref_<digits> with invalid_ref before any injection', async () => {
+        const { handler, calls } = readerFor(node(1));
+        // The classic CSS-selector-injection payload, lookalikes, and non-strings.
+        for(const ref_id of ['x"],*[id="', 'ref_abc', '', 'ref_', 'ref_-1', 'ref_1.5', 'inj_3', ' ref_1', 7, null]) {
+            await expect(handler({ tabId: 1, ref_id })).rejects.toBeInstanceOf(InvalidRefError);
+        }
+        expect(calls).toHaveLength(0);
+    });
+
+    it('a miss at or below the global mark is ref_stale with the reason element-not-found', async () => {
+        refHwm.observe(50);
+        const { handler } = readerFor(null, { counter: 50, error: 'element-not-found' });
+        const err = await handler({ tabId: 1, ref_id: 'ref_42' }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).code).toBe(ErrorCode.RefStale);
+        expect((err as RefStaleError).data).toEqual({ ref: 'ref_42', tabId: 1, reason: 'element-not-found' });
+        expect((err as RefStaleError).message).toContain('read_page');
+    });
+
+    it('a detached root is ref_stale with the reason disconnected', async () => {
+        const { handler } = readerFor(null, { counter: 50, error: 'disconnected' });
+        const err = await handler({ tabId: 1, ref_id: 'ref_7' }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).data).toEqual({ ref: 'ref_7', tabId: 1, reason: 'disconnected' });
+    });
+
+    it('a miss above both the mark and the counter is ref_unknown', async () => {
+        refHwm.observe(20);
+        const { handler } = readerFor(null, { counter: 10, error: 'element-not-found' });
+        const err = await handler({ tabId: 1, ref_id: 'ref_21' }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefUnknownError);
+        expect((err as RefUnknownError).code).toBe(ErrorCode.RefUnknown);
+        expect((err as RefUnknownError).data).toEqual({ ref: 'ref_21', tabId: 1 });
+        // The boundary: the mark itself is still stale.
+        await expect(handler({ tabId: 1, ref_id: 'ref_20' })).rejects.toBeInstanceOf(RefStaleError);
+    });
+
+    it('classifies against max(mark, returned counter) and observes the counter before throwing', async () => {
+        // Fresh background page (mark 0) over a page that already issued up to 12.
+        const { handler } = readerFor(null, { counter: 12, error: 'element-not-found' });
+        await expect(handler({ tabId: 3, ref_id: 'ref_12' })).rejects.toBeInstanceOf(RefStaleError);
+        expect(refHwm.get()).toBe(12);
+        await expect(handler({ tabId: 3, ref_id: 'ref_13' })).rejects.toBeInstanceOf(RefUnknownError);
+    });
+
+    it('does not fall back to a whole-page read when the root is gone', async () => {
+        // The page returns root: null and an error; the handler must throw
+        // rather than hand back an (empty) successful result.
+        const { handler } = readerFor(null, { counter: 5, error: 'element-not-found' });
+        await expect(handler({ tabId: 1, ref_id: 'ref_5' })).rejects.toBeInstanceOf(RefStaleError);
+    });
+});
+
+// ─────────────────────────── high-water mark ────────────────────────────────
+
+describe('read_page: ref high-water mark', () => {
+    it('sends the one global mark as hwm, whatever the tab', async () => {
+        refHwm.observe(17);
+        const { handler, calls } = readerFor(node(1), { counter: 17 });
+        await handler({ tabId: 3 });
+        await handler({ tabId: 4 });
+        expect((calls[0]?.args[0] as { hwm: number }).hwm).toBe(17);
+        expect((calls[1]?.args[0] as { hwm: number }).hwm).toBe(17);
+    });
+
+    it('observes the returned counter into the global mark', async () => {
+        const { handler } = readerFor(node(1), { counter: 9 });
+        await handler({ tabId: 3 });
+        expect(refHwm.get()).toBe(9);
+    });
+
+    it('is max-wins: a lower returned counter never lowers the mark', async () => {
+        refHwm.observe(40);
+        const { handler } = readerFor(node(1), { counter: 6 });
+        await handler({ tabId: 3 });
+        expect(refHwm.get()).toBe(40);
+    });
+
+    it('a second read continues above the first: each call sends the mark the previous one left', async () => {
+        // Emulates the page registry: new numbers start above max(counter, hwm).
+        let counter = 0;
         const browser = createMockBrowserApi({
-            executeScriptStub: () => {
-                calls += 1;
-                return calls === 1 ? frame(tree(1500, true), false) : frame(tree(1500, false), false);
+            executeScriptStub: (details) => {
+                const { hwm } = details.args[0] as { hwm: number };
+                counter = Math.max(counter, hwm) + 2;
+                return walked(node(counter - 1, '', [node(counter)]), { counter });
             },
         });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 1_000_000 }, TEST_CTX);
-        const { _fullOutput: full, ...inline } = result;
-        expect(inline.truncated).toBe(true);
-        expect(new TextEncoder().encode(JSON.stringify(inline)).length).toBeLessThanOrEqual(INLINE_RESULT_MAX_BYTES - 1000);
-        expect(inline.root?.children.length).toBeGreaterThan(0);
-        expect(inline.root?.children.length).toBeLessThan(1500);
-        expect(browser.calls.executeScript).toHaveLength(2);
-        expect(full?.ext).toBe('json');
-        expect(full?.content).not.toContain('refId');
-        expect((JSON.parse(full?.content ?? 'null') as Node).children).toHaveLength(1500);
+        const handler = buildReadPageHandler({ browser, refHwm });
+        const first = await handler({ tabId: 1 });
+        const second = await handler({ tabId: 1 });
+        expect((browser.calls.executeScript[0]?.args[0] as { hwm: number }).hwm).toBe(0);
+        expect((browser.calls.executeScript[1]?.args[0] as { hwm: number }).hwm).toBe(2);
+        expect(first.root?.refId).toBe('ref_1');
+        expect(second.root?.refId).toBe('ref_3');
+        expect(refHwm.get()).toBe(4);
+    });
+});
+
+// ───────────────────── inline vs file: exact boundaries ─────────────────────
+
+describe('read_page: inline vs file', () => {
+    const BASE_LENGTH = JSON.stringify(node(1)).length;
+
+    /** A single-node tree whose JSON is exactly `length` characters. */
+    function treeOfJsonLength(length: number): TreeNode {
+        const tree = node(1, 'x'.repeat(length - BASE_LENGTH));
+        expect(JSON.stringify(tree).length).toBe(length);
+        return tree;
+    }
+
+    it('an inline result has exactly root, truncated (false), chars, url, title', async () => {
+        const tree = node(1, 'body', [node(2, 'a'), node(3, 'b')]);
+        const { handler } = readerFor(tree);
+        const result = await handler({ tabId: 1 });
+        expect(sortedKeys(result)).toEqual(['chars', 'root', 'title', 'truncated', 'url']);
+        expect(result).toEqual({
+            root:      tree,
+            truncated: false,
+            chars:     JSON.stringify(tree).length,
+            url:       URL_OF_PAGE,
+            title:     'Example',
+        });
+        expect('_fullOutput' in result).toBe(false);
     });
 
-    it('does not run pass 2 for an untruncated result at or under the inline limit', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: () => frame(tree(10, true), false) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 1_000_000 }, TEST_CTX);
-        expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(INLINE_RESULT_MAX_BYTES);
-        expect(browser.calls.executeScript).toHaveLength(1);
-        expect(Object.keys(result)).not.toContain('_fullOutput');
+    it('the inline root is the walked tree, refs included', async () => {
+        const tree = node(1, 'body', [node(2, 'a'), node(3, 'b')]);
+        const { handler } = readerFor(tree);
+        const result = await handler({ tabId: 1 });
+        expect(result.root?.refId).toBe('ref_1');
+        expect(result.root?.children.map(c => c.refId)).toEqual(['ref_2', 'ref_3']);
     });
 
-    it('runs pass 2 over the same scope in plain mode with the full budget', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_42');
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), false)) });
-        const result = await buildReadPageHandler({ browser, refMap })(
-            { tabId: 1, depth: 7, filter: 'interactive', max_chars: 900, ref_id: entry.refId },
-            TEST_CTX
+    it('a node with a value keeps value between name and attributes', async () => {
+        const valued: TreeNode = {
+            refId: 'ref_1', tagName: 'INPUT', role: 'textbox', name: 'q', value: 'hello', attributes: { id: 'q' }, children: [],
+        };
+        const { handler } = readerFor(valued);
+        const result = await handler({ tabId: 1, max_chars: 1 });
+        // Over max_chars → file; the file has the same key order as the walk.
+        expect(result._fullOutput?.content).toBe(JSON.stringify(valued));
+        expect(Object.keys(JSON.parse(result._fullOutput?.content ?? '{}') as object)).toEqual(
+            ['refId', 'tagName', 'role', 'name', 'value', 'attributes', 'children']
         );
-        expect(browser.calls.executeScript).toHaveLength(2);
-        expect(browser.calls.executeScript[1]?.args[0]).toEqual({
-            depth:           7,
-            filter:          'interactive',
-            maxChars:        5_000_000,
-            rootRefKey:      'inj_42',
-            plain:           true,
-            plainDeadlineMs: 3000,
+    });
+
+    it('a null tree is inline: root null, chars 4', async () => {
+        const { handler } = readerFor(null);
+        const result = await handler({ tabId: 1 });
+        expect(result).toEqual({ root: null, truncated: false, chars: 4, url: URL_OF_PAGE, title: 'Example' });
+    });
+
+    it('a walk stopped before its first node is inline too: root null, truncated true, no file', async () => {
+        const { handler } = readerFor(null, { truncated: true });
+        const result = await handler({ tabId: 1 });
+        expect(result).toEqual({ root: null, truncated: true, chars: 4, url: URL_OF_PAGE, title: 'Example' });
+    });
+
+    it('a null tree stays inline even under a tiny max_chars', async () => {
+        const { handler } = readerFor(null);
+        const result = await handler({ tabId: 1, max_chars: 1 });
+        expect(result).toEqual({ root: null, truncated: false, chars: 4, url: URL_OF_PAGE, title: 'Example' });
+    });
+
+    describe('tree JSON length against max_chars', () => {
+        it('tree JSON length == max_chars: inline', async () => {
+            const tree = treeOfJsonLength(1000);
+            const { handler } = readerFor(tree);
+            const result = await handler({ tabId: 1, max_chars: 1000 });
+            expect(result.truncated).toBe(false);
+            expect(result.root).toEqual(tree);
+            expect(result.chars).toBe(1000);
+            expect('_fullOutput' in result).toBe(false);
         });
-        expect(result._fullOutput?.ext).toBe('json');
-        expect(result._fullOutput?.truncated).toBe(false);
-        const parsed = JSON.parse(result._fullOutput?.content ?? 'null') as Node;
-        expect(parsed.children).toHaveLength(50);
-        expect(parsed.children[49]?.name).toBe('b49');
-    });
 
-    it('keeps the inline result identical to a read with no second pass', async () => {
-        resetRefMapForTesting();
-        const withPass2 = await buildReadPageHandler({
-            browser: createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), false)) }),
-            refMap,
-        })({ tabId: 1 }, TEST_CTX);
-        resetRefMapForTesting();
-        const pass2Fails = await buildReadPageHandler({
-            browser: createMockBrowserApi({ executeScriptStub: twoPassStub(() => Promise.reject(new Error('boom'))) }),
-            refMap,
-        })({ tabId: 1 }, TEST_CTX);
-        const { _fullOutput: _ignored, ...inline } = withPass2;
-        expect(inline).toEqual(pass2Fails);
-    });
-
-    it('never bumps the ref-map generation or allocates refs in pass 2', async () => {
-        resetRefMapForTesting();
-        let bumps = 0;
-        const counting = {
-            ...refMap,
-            allocate:       refMap.allocate.bind(refMap),
-            allocateBatch:  refMap.allocateBatch.bind(refMap),
-            resolve:        refMap.resolve.bind(refMap),
-            clearTab:       refMap.clearTab.bind(refMap),
-            clearScope:     refMap.clearScope.bind(refMap),
-            size:           refMap.size.bind(refMap),
-            bumpGeneration: (tabId: number, mcp: string): number => {
-                bumps += 1;
-                return refMap.bumpGeneration(tabId, mcp);
-            },
-        };
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), false)) });
-        const result = await buildReadPageHandler({ browser, refMap: counting })({ tabId: 1 }, TEST_CTX);
-        expect(result._fullOutput).toBeDefined();
-        expect(bumps).toBe(1);
-        // Only pass 1's four nodes hold refs; all still resolve.
-        expect(refMap.size(1, MCP_A)).toBe(4);
-        expect(refMap.resolve(1, MCP_A, result.root?.refId ?? '')).toBeDefined();
-    });
-
-    it('returns pass 1 unchanged when pass 2 throws', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => Promise.reject(new Error('No tab with id: 1'))) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(result.truncated).toBe(true);
-        expect(result.root?.children).toHaveLength(3);
-        expect(result._fullOutput).toBeUndefined();
-    });
-
-    it('returns pass 1 unchanged when pass 2 reports the root element gone', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({
-            executeScriptStub: twoPassStub(() => frame(null, false, { error: 'element-not-found' })),
+        it('tree JSON length == max_chars + 1: file', async () => {
+            const tree = treeOfJsonLength(1000);
+            const { handler } = readerFor(tree);
+            const result = await handler({ tabId: 1, max_chars: 999 });
+            expect(result.truncated).toBe(true);
+            expect('root' in result).toBe(false);
+            expect(result.chars).toBe(1000);
+            expect(result._fullOutput?.content).toBe(JSON.stringify(tree));
+            expect(result._fullOutput?.ext).toBe('json');
+            // Nothing was cut: the walk was whole and the serialiser kept it all.
+            expect(result._fullOutput?.truncated).toBe(false);
         });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(result.truncated).toBe(true);
-        expect(result._fullOutput).toBeUndefined();
-    });
 
-    it('marks the full output truncated when pass 2 also hit its cap', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), true)) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(result._fullOutput?.truncated).toBe(true);
-    });
-
-    it('runs pass 2 when only the handler-side hard trim truncated the tree', async () => {
-        resetRefMapForTesting();
-        let calls = 0;
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => {
-                calls += 1;
-                // Walker says "fits", but the tree is far over max_chars.
-                return calls === 1 ? frame(tree(50, true), false) : frame(tree(50, false), false);
-            },
+        it('defaults max_chars to 50,000: a 49,000-char tree is inline, a 50,001-char tree is a file', async () => {
+            // (The whole result must also fit 50,000 bytes, so the largest
+            // inline tree is a little under the default max_chars.)
+            const inline = await readerFor(treeOfJsonLength(49_000)).handler({ tabId: 1 });
+            expect(inline.truncated).toBe(false);
+            expect(inline.chars).toBe(49_000);
+            const file = await readerFor(treeOfJsonLength(50_001)).handler({ tabId: 1 });
+            expect(file.truncated).toBe(true);
+            expect(file.chars).toBe(50_001);
+            expect('root' in file).toBe(false);
         });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 300 }, TEST_CTX);
-        expect(result.truncated).toBe(true);
-        expect(browser.calls.executeScript).toHaveLength(2);
-        expect(result._fullOutput).toBeDefined();
-    });
 
-    /** Manual backstop scheduler: resolves `scheduled` with the timer's callback. */
-    function manualLimits(): { limits: FullOutputPassLimits, scheduled: Promise<{ fire: () => void, ms: number }>, cancelled: () => boolean } {
-        let cancelled = false;
-        const { promise: scheduled, resolve: onScheduled } = Promise.withResolvers<{ fire: () => void, ms: number }>();
-        const limits: FullOutputPassLimits = {
-            walkDeadlineMs: 1234,
-            backstopMs:     5000,
-            schedule:       (cb, ms) => {
-                onScheduled({ fire: cb, ms });
-                return () => {
-                    cancelled = true;
-                };
-            },
-        };
-        return { limits, scheduled, cancelled: () => cancelled };
-    }
-
-    it('passes the injected page-world deadline to pass 2', async () => {
-        resetRefMapForTesting();
-        const { limits } = manualLimits();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(5, false), false)) });
-        await buildReadPageHandler({ browser, refMap, fullOutputLimits: limits })({ tabId: 1 }, TEST_CTX);
-        expect((browser.calls.executeScript[1]?.args[0] as { plainDeadlineMs?: number }).plainDeadlineMs).toBe(1234);
-    });
-
-    it('returns pass 1 with no full output when pass 2 outlives the backstop', async () => {
-        resetRefMapForTesting();
-        const { limits, scheduled } = manualLimits();
-        const browser = createMockBrowserApi({
-            executeScriptStub: twoPassStub(() => new Promise(() => { /* pass 2 never settles */ })),
+        it('a max_chars above 50,000 does not lift the 50,000-byte result limit', async () => {
+            const tree = treeOfJsonLength(60_000);
+            // The tree is within max_chars but the whole result is over the
+            // inline limit, so it goes to a file.
+            const result = await readerFor(tree).handler({ tabId: 1, max_chars: 100_000 });
+            expect(result.truncated).toBe(true);
+            expect('root' in result).toBe(false);
         });
-        const pending = buildReadPageHandler({ browser, refMap, fullOutputLimits: limits })({ tabId: 1 }, TEST_CTX);
-        const timer = await scheduled;
-        expect(timer.ms).toBe(5000);
-        timer.fire();
-        const result = await pending;
-        expect(result.truncated).toBe(true);
-        expect(result.root?.children).toHaveLength(3);
-        expect(result._fullOutput).toBeUndefined();
     });
 
-    it('cancels the backstop when pass 2 finishes first', async () => {
-        resetRefMapForTesting();
-        const { limits, cancelled } = manualLimits();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(5, false), false)) });
-        const result = await buildReadPageHandler({ browser, refMap, fullOutputLimits: limits })({ tabId: 1 }, TEST_CTX);
-        expect(result._fullOutput).toBeDefined();
-        expect(cancelled()).toBe(true);
+    describe('whole-result UTF-8 bytes against the 50,000-byte limit', () => {
+        const tree = node(1, 'x'.repeat(38_000));
+
+        function resultFor(title: string): object {
+            return { root: tree, truncated: false, chars: JSON.stringify(tree).length, url: URL_OF_PAGE, title };
+        }
+
+        /** A title (multi-byte `€` plus up to two `a`s) that makes the inline result exactly `totalBytes` UTF-8 bytes. */
+        function titleForResultBytes(totalBytes: number): string {
+            const need = totalBytes - utf8Bytes(resultFor(''));
+            const euros = Math.floor(need / 3);
+            return '€'.repeat(euros) + 'a'.repeat(need - (3 * euros));
+        }
+
+        it('50,000 bytes is inline, even though it is fewer than 50,000 characters', async () => {
+            const title = titleForResultBytes(INLINE_RESULT_MAX_BYTES);
+            expect(utf8Bytes(resultFor(title))).toBe(50_000);
+            // Multi-byte characters: the character count is below the byte count.
+            expect(JSON.stringify(resultFor(title)).length).toBeLessThan(50_000);
+            const { handler } = readerFor(tree, { title });
+            const inline = await handler({ tabId: 1 });
+            expect(inline.truncated).toBe(false);
+            expect(inline.root).toEqual(tree);
+            expect(utf8Bytes(inline)).toBe(50_000);
+        });
+
+        it('50,001 bytes is a file, though the result is under 50,000 characters', async () => {
+            const title = titleForResultBytes(INLINE_RESULT_MAX_BYTES + 1);
+            expect(utf8Bytes(resultFor(title))).toBe(50_001);
+            expect(JSON.stringify(resultFor(title)).length).toBeLessThan(50_000);
+            const { handler } = readerFor(tree, { title });
+            const file = await handler({ tabId: 1 });
+            expect(file.truncated).toBe(true);
+            expect('root' in file).toBe(false);
+            expect(file.title).toBe(title);
+            expect(file._fullOutput?.content).toBe(JSON.stringify(tree));
+        });
+
+        it('a multi-byte url counts bytes too: 50,000 inline, 50,001 file', async () => {
+            const urlWithBytes = (totalBytes: number): string => {
+                const need = totalBytes - utf8Bytes(resultFor(''));
+                const euros = Math.floor(need / 3);
+                return URL_OF_PAGE + '€'.repeat(euros) + 'a'.repeat(need - (3 * euros));
+            };
+            const atLimit = urlWithBytes(INLINE_RESULT_MAX_BYTES);
+            const overLimit = urlWithBytes(INLINE_RESULT_MAX_BYTES + 1);
+            const bytesWith = (url: string): number => utf8Bytes({ ...resultFor(''), url });
+            expect(bytesWith(atLimit)).toBe(50_000);
+            expect(bytesWith(overLimit)).toBe(50_001);
+            const inline = await readerFor(tree, { url: atLimit, title: '' }).handler({ tabId: 1 });
+            expect(inline.truncated).toBe(false);
+            expect(inline.root).toEqual(tree);
+            const file = await readerFor(tree, { url: overLimit, title: '' }).handler({ tabId: 1 });
+            expect(file.truncated).toBe(true);
+            expect('root' in file).toBe(false);
+        });
     });
 
-    it('attaches nothing when the plain walk returns no tree (deadline before the root)', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(null, true)) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(result.truncated).toBe(true);
-        expect(result._fullOutput).toBeUndefined();
-    });
+    describe('the file shape', () => {
+        it('has no root key, truncated true, chars = content length, ext json, content with the refs', async () => {
+            const tree = node(1, 'page', Array.from({ length: 3000 }, (_, i) => node(i + 2, `Product listing number ${i.toString()} with a description`)));
+            const { handler } = readerFor(tree, { counter: 3001 });
+            const result = await handler({ tabId: 1 });
+            expect(sortedKeys(result)).toEqual(['_fullOutput', 'chars', 'title', 'truncated', 'url']);
+            expect(result.truncated).toBe(true);
+            expect('root' in result).toBe(false);
+            expect(result.url).toBe(URL_OF_PAGE);
+            expect(result.title).toBe('Example');
+            const full = result._fullOutput;
+            expect(full?.ext).toBe('json');
+            expect(full?.truncated).toBe(false);
+            expect(result.chars).toBe(full?.content.length ?? -1);
+            const parsed = JSON.parse(full?.content ?? 'null') as TreeNode;
+            expect(parsed).toEqual(tree);
+            expect(parsed.children).toHaveLength(3000);
+            expect(parsed.children.at(-1)?.refId).toBe('ref_3001');
+            // The walker's counter still reached the mark.
+            expect(refHwm.get()).toBe(3001);
+        });
 
-    /** A tree whose JSON is ~`n` million characters: `n` children with 1,000,000-char names. */
-    function hugeTree(n: number): Node {
-        const root = tree(0, false);
-        root.children = Array.from({ length: n }, (_, i) => ({ ...leaf(i, false), name: 'x'.repeat(1_000_000) }));
-        return root;
-    }
+        it('the result sent to the app is small: only the file carries the tree', async () => {
+            const tree = node(1, 'page', Array.from({ length: 3000 }, (_, i) => node(i + 2, `Product ${i.toString()}`)));
+            const { handler } = readerFor(tree);
+            const { _fullOutput: _file, ...inlinePart } = await handler({ tabId: 1 });
+            expect(utf8Bytes(inlinePart)).toBeLessThan(1000);
+        });
 
-    it('cuts the file at 5,000,000 characters, keeps it valid JSON, and flags it truncated', async () => {
-        resetRefMapForTesting();
-        // Seven ~1 MB children: five would already pass 5,000,000 characters.
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(hugeTree(7), false)) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        const full = result._fullOutput;
-        expect(full?.ext).toBe('json');
-        expect(full?.truncated).toBe(true);
-        expect(full?.content.length).toBeLessThanOrEqual(5_000_000);
-        // Nearly full: only the one child that did not fit is missing.
-        expect(full?.content.length).toBeGreaterThan(4_000_000);
-        const parsed = JSON.parse(full?.content ?? 'null') as Node;
-        expect(parsed.children).toHaveLength(4);
-        expect(full?.content).not.toContain('refId');
-    });
+        it('a walk that stopped early (truncated) goes to a file even when the tree is tiny', async () => {
+            const tree = node(1, 'tiny');
+            const { handler } = readerFor(tree, { truncated: true });
+            const result = await handler({ tabId: 1 });
+            expect(result.truncated).toBe(true);
+            expect('root' in result).toBe(false);
+            expect(result.chars).toBe(JSON.stringify(tree).length);
+            expect(result._fullOutput).toEqual({ content: JSON.stringify(tree), ext: 'json', truncated: true });
+        });
 
-    it('does not flag a file under the cap truncated', async () => {
-        resetRefMapForTesting();
-        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(hugeTree(4), false)) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(result._fullOutput?.truncated).toBe(false);
-        expect(result._fullOutput?.content.length).toBeLessThanOrEqual(5_000_000);
-        expect((JSON.parse(result._fullOutput?.content ?? 'null') as Node).children).toHaveLength(4);
+        it('a walk that stopped early with no tree saves no file (see "a walk stopped before its first node")', async () => {
+            const { handler } = readerFor(null, { truncated: true });
+            const result = await handler({ tabId: 1 });
+            expect(result.truncated).toBe(true);
+            expect(result.root).toBeNull();
+            expect('_fullOutput' in result).toBe(false);
+        });
+
+        it('the serialiser cut at 5,000,000 characters keeps valid JSON and flags the file truncated', async () => {
+            // Six ~1 MB children: five would already pass 5,000,000 characters.
+            const big = node(1, '', Array.from({ length: 6 }, (_, i) => node(i + 2, 'x'.repeat(1_000_000))));
+            const { handler } = readerFor(big);
+            const result = await handler({ tabId: 1 });
+            const full = result._fullOutput;
+            expect(result.truncated).toBe(true);
+            expect('root' in result).toBe(false);
+            expect(full?.ext).toBe('json');
+            expect(full?.truncated).toBe(true);
+            expect(full?.content.length).toBeLessThanOrEqual(FULL_OUTPUT_MAX);
+            expect(full?.content.length).toBeGreaterThan(4_000_000);
+            expect(result.chars).toBe(full?.content.length ?? -1);
+            const parsed = JSON.parse(full?.content ?? 'null') as TreeNode;
+            expect(parsed.children).toHaveLength(4);
+            expect(parsed.children[3]?.refId).toBe('ref_5');
+        });
+
+        it('a file under the 5,000,000-character cap is not flagged truncated', async () => {
+            const big = node(1, '', Array.from({ length: 4 }, (_, i) => node(i + 2, 'x'.repeat(1_000_000))));
+            const result = await readerFor(big).handler({ tabId: 1 });
+            expect(result._fullOutput?.truncated).toBe(false);
+            expect((JSON.parse(result._fullOutput?.content ?? 'null') as TreeNode).children).toHaveLength(4);
+        });
     });
 });
 
-describe('read_page — inline tree fitted to the inline result limit', () => {
-    interface Node { refId?: string, selector?: string, tagName: string, role: string, name: string, attributes: Record<string, string>, children: Node[] }
+// ─────────────── the real page function over a fake DOM ─────────────────────
 
-    const BUDGET = INLINE_RESULT_MAX_BYTES - 1000;
-    const encoder = new TextEncoder();
+interface FakeText { nodeType: 3, nodeValue: string }
 
-    /** UTF-8 bytes of the result as the app measures it (without `_fullOutput`). */
-    function inlineBytes(result: { _fullOutput?: unknown }): number {
-        const { _fullOutput: _ignored, ...inline } = result;
-        return encoder.encode(JSON.stringify(inline)).length;
+class FakeEl {
+    public readonly nodeType = 1;
+
+    public readonly tagName: string;
+
+    public children: FakeEl[];
+
+    public isConnected = true;
+
+    public shadowRoot = null;
+
+    public onclick = null;
+
+    private readonly attrs: Map<string, string>;
+
+    private readonly text: string;
+
+    public constructor(tag: string, init: { attrs?: Record<string, string>, text?: string, kids?: FakeEl[] } = {}) {
+        this.tagName = tag.toUpperCase();
+        this.attrs = new Map(Object.entries(init.attrs ?? {}));
+        this.text = init.text ?? '';
+        this.children = init.kids ?? [];
     }
 
-    function bigTree(n: number, withIds: boolean, name: (i: number) => string): Node {
-        const ids = (key: string): Partial<Node> => (withIds ? { refId: key, selector: key } : {});
-        return {
-            ...ids('inj_root'),
-            tagName:    'BODY',
-            role:       'body',
-            name:       '',
-            attributes: {},
-            children:   Array.from({ length: n }, (_, i) => ({
-                ...ids(`inj_${i.toString()}`),
-                tagName:    'A',
-                role:       'link',
-                name:       name(i),
-                attributes: { href: `/item/${i.toString()}` },
-                children:   [],
-            })),
+    public getAttribute(name: string): string | null {
+        return this.attrs.get(name) ?? null;
+    }
+
+    public hasAttribute(name: string): boolean {
+        return this.attrs.has(name);
+    }
+
+    public get childNodes(): (FakeEl | FakeText)[] {
+        const own: FakeText[] = this.text === '' ? [] : [{ nodeType: 3, nodeValue: this.text }];
+        return [...own, ...this.children];
+    }
+
+    /** Every descendant in document order (what `body.querySelectorAll('*')` returns). */
+    public querySelectorAll(_selector: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const visit = (el: FakeEl): void => {
+            for(const child of el.children) {
+                out.push(child);
+                visit(child);
+            }
         };
-    }
-
-    function frame(root: Node | null, extra: Record<string, unknown> = {}): unknown {
-        return [{ result: { root, truncated: false, chars: 0, url: 'https://x.com/', title: 'X', ...extra } }];
-    }
-
-    /** Pass 1 returns `first`; pass 2 returns the same tree without ids. */
-    function stub(first: Node, extra: Record<string, unknown> = {}): () => unknown {
-        let calls = 0;
-        return () => {
-            calls += 1;
-            return calls === 1 ? frame(first, extra) : frame(stripIds(first));
-        };
-    }
-
-    function stripIds(node: Node): Node {
-        return { tagName: node.tagName, role: node.role, name: node.name, attributes: node.attributes, children: node.children.map(c => stripIds(c)) };
-    }
-
-    function allNodes(root: Node | null): Node[] {
-        const out: Node[] = root === null ? [] : [root];
-        // The iterator sees nodes appended while it runs.
-        for(const n of out) {
-            out.push(...n.children);
-        }
+        visit(this);
         return out;
     }
+}
 
-    it('fits a default read of a large page with refs and saves the complete ref-free tree', async () => {
-        resetRefMapForTesting();
-        const page = bigTree(3000, true, i => `Product listing number ${i.toString()} with a description`);
-        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
-        expect(result.truncated).toBe(true);
-        expect(result.chars).toBe(JSON.stringify(result.root).length);
-        expect(result.chars).toBeLessThanOrEqual(50_000);
-        const nodes = allNodes(result.root);
-        expect(nodes.length).toBeGreaterThan(100);
-        for(const n of nodes) {
-            expect(refMap.resolve(1, MCP_A, n.refId ?? '')).toBeDefined();
+describe('read_page with the real page function and find (shared registry, no sessions)', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    const HOST = globalThis as Record<string, unknown>;
+    const FAKE_GLOBALS = ['document', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'CSS'] as const;
+
+    function installDom(body: FakeEl): void {
+        const saved = FAKE_GLOBALS.map(key => [key, Object.hasOwn(HOST, key), HOST[key]] as const);
+        class NeverMatch {}
+        HOST.document = { body, URL: URL_OF_PAGE, title: 'Fake page' };
+        HOST.HTMLInputElement = NeverMatch;
+        HOST.HTMLTextAreaElement = NeverMatch;
+        HOST.HTMLSelectElement = NeverMatch;
+        HOST.CSS = { escape: (v: string): string => v };
+        restore = () => {
+            for(const [key, had, prev] of saved) {
+                if(had) {
+                    HOST[key] = prev;
+                } else {
+                    Reflect.deleteProperty(HOST, key);
+                }
+            }
+        };
+    }
+
+    /** body > [nav > [a "Home"], button "Buy now"] */
+    function buildPage(): { body: FakeEl, nav: FakeEl, home: FakeEl, buy: FakeEl } {
+        const home = new FakeEl('a', { text: 'Home', attrs: { href: '/' } });
+        const nav = new FakeEl('nav', { kids: [home] });
+        const buy = new FakeEl('button', { text: 'Buy now' });
+        const body = new FakeEl('body', { kids: [nav, buy] });
+        installDom(body);
+        return { body, nav, home, buy };
+    }
+
+    /** Runs the injected function the handler names, against the fake DOM. */
+    function runInPage(details: ExecuteScriptDetailsLike): unknown {
+        return [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }];
+    }
+
+    function handlers(): { read: ReturnType<typeof buildReadPageHandler>, find: ReturnType<typeof buildFindHandler>, calls: ExecuteScriptDetailsLike[] } {
+        const browser = createMockBrowserApi({ executeScriptStub: runInPage });
+        return {
+            read:  buildReadPageHandler({ browser, refHwm }),
+            find:  buildFindHandler({ browser, refHwm }),
+            calls: browser.calls.executeScript,
+        };
+    }
+
+    const refsOf = (root: TreeNode | null | undefined): string[] => (root === null || root === undefined ? [] : [root.refId, ...root.children.flatMap(c => refsOf(c))]);
+
+    it('numbers elements in document order from 1 and keeps their numbers across reads', async () => {
+        buildPage();
+        const { read } = handlers();
+        const first = await read({ tabId: 1 });
+        const second = await read({ tabId: 1 });
+        expect(refsOf(first.root)).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4']);
+        // What used to be a second MCP session sees exactly the same refs.
+        expect(refsOf(second.root)).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4']);
+        expect(refHwm.get()).toBe(4);
+        expect(Object.keys(first.root ?? {})).toEqual(['refId', 'tagName', 'role', 'name', 'attributes', 'children']);
+    });
+
+    it('find and read_page agree on an element\'s ref, and find resets nothing', async () => {
+        buildPage();
+        const { read, find } = handlers();
+        const tree = await read({ tabId: 1 });
+        const found = await find({ query: 'Buy now', tabId: 1 });
+        expect(found.matches.map(m => m.refId)).toContain('ref_4');
+        expect(tree.root?.children[1]?.refId).toBe('ref_4');
+        // Reading again after find: same numbers.
+        const again = await read({ tabId: 1 });
+        expect(refsOf(again.root)).toEqual(refsOf(tree.root));
+    });
+
+    it('a new element gets the next number above the mark; old numbers stay put', async () => {
+        const { body } = buildPage();
+        const { read } = handlers();
+        await read({ tabId: 1 });
+        body.children.push(new FakeEl('button', { text: 'Extra' }));
+        const grown = await read({ tabId: 1 });
+        expect(refsOf(grown.root)).toEqual(['ref_1', 'ref_2', 'ref_3', 'ref_4', 'ref_5']);
+        expect(refHwm.get()).toBe(5);
+    });
+
+    it('re-roots at ref_id: the page gets the number and returns that subtree with the same refs', async () => {
+        buildPage();
+        const { read, calls } = handlers();
+        await read({ tabId: 1 });
+        const sub = await read({ tabId: 1, ref_id: 'ref_2' });
+        // The first read installed the registry (sentinel, install, retry); the re-rooted read is the last call.
+        expect(calls).toHaveLength(4);
+        expect((calls.at(-1)?.args[0] as { rootRef: number }).rootRef).toBe(2);
+        expect(refsOf(sub.root)).toEqual(['ref_2', 'ref_3']);
+        expect(sub.root?.tagName).toBe('NAV');
+    });
+
+    it('a detached element is ref_stale with reason disconnected, and the walk is not widened', async () => {
+        const { nav } = buildPage();
+        const { read } = handlers();
+        await read({ tabId: 1 });
+        nav.isConnected = false;
+        const err = await read({ tabId: 1, ref_id: 'ref_2' }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).data).toEqual({ ref: 'ref_2', tabId: 1, reason: 'disconnected' });
+    });
+
+    it('a number the page never issued is ref_unknown', async () => {
+        buildPage();
+        const { read } = handlers();
+        await read({ tabId: 1 });
+        await expect(read({ tabId: 1, ref_id: 'ref_99' })).rejects.toBeInstanceOf(RefUnknownError);
+    });
+
+    it('a ref_id root with a value over 5,000,000 chars returns that node with the capped value, inline', async () => {
+        const home = new FakeEl('a', { text: 'Home' });
+        const body = new FakeEl('body', { kids: [home] });
+        installDom(body);
+        // The page function reads `.value` on anything `instanceof HTMLTextAreaElement`.
+        class FakeTextarea extends FakeEl {
+            public value = 'v'.repeat(FULL_OUTPUT_MAX + 1);
         }
-        const full = result._fullOutput;
-        expect(full?.content).not.toContain('refId');
-        expect((JSON.parse(full?.content ?? 'null') as Node).children).toHaveLength(3000);
+        const ta = new FakeTextarea('textarea');
+        body.children.push(ta);
+        HOST.HTMLTextAreaElement = FakeTextarea;
+        const { read } = handlers();
+
+        // The whole page: the value is capped, so the tree is small and inline.
+        const whole = await read({ tabId: 1 });
+        expect(whole.truncated).toBe(false);
+        expect(whole._fullOutput).toBeUndefined();
+        const taRef = whole.root?.children[1]?.refId ?? '';
+        expect(taRef).toBe('ref_3');
+
+        // Re-rooted at the textarea: that node comes back, not "null".
+        const sub = await read({ tabId: 1, ref_id: taRef });
+        const cut = FULL_OUTPUT_MAX + 1 - 2000;
+        expect(sub.truncated).toBe(false);
+        expect(sub._fullOutput).toBeUndefined();
+        expect(sub.root?.refId).toBe(taRef);
+        expect(sub.root?.tagName).toBe('TEXTAREA');
+        expect(sub.root?.value).toBe(`${'v'.repeat(2000)}…[cut: ${cut.toString()} more chars]`);
     });
 
-    it('fits a multi-byte tree that is under max_chars but over the byte budget', async () => {
-        resetRefMapForTesting();
-        const page = bigTree(250, true, () => '漢字😀'.repeat(15));
-        expect(JSON.stringify(stripIds(page)).length).toBeLessThan(50_000);
-        expect(encoder.encode(JSON.stringify(stripIds(page))).length).toBeGreaterThan(BUDGET);
-        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
-        expect(result.truncated).toBe(true);
-        expect(result.root?.children.length).toBeGreaterThan(0);
-        expect(result.root?.children.length).toBeLessThan(250);
-        expect(result._fullOutput).toBeDefined();
-    });
-
-    it('returns a small page unchanged with no _fullOutput', async () => {
-        resetRefMapForTesting();
-        const page = bigTree(5, true, i => `b${i.toString()}`);
-        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(browser.calls.executeScript).toHaveLength(1);
-        expect(Object.keys(result)).toEqual(['root', 'truncated', 'chars', 'url', 'title']);
-        expect(result.truncated).toBe(false);
-        expect(result.chars).toBe(JSON.stringify(result.root).length);
-        expect(result.root?.children.map(c => c.name)).toEqual(['b0', 'b1', 'b2', 'b3', 'b4']);
-    });
-
-    it('lets a max_chars smaller than the byte budget govern', async () => {
-        resetRefMapForTesting();
-        const page = bigTree(3000, true, i => `item ${i.toString()}`);
-        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 2000 }, TEST_CTX);
-        expect(result.truncated).toBe(true);
-        expect(result.chars).toBe(JSON.stringify(result.root).length);
-        expect(result.chars).toBeLessThanOrEqual(2000);
-        expect(result.chars).toBeGreaterThan(1800);
-        expect(result._fullOutput).toBeDefined();
-    });
-
-    it('fits filter: "interactive" and ref_id reads the same way', async () => {
-        resetRefMapForTesting();
-        const entry = refMap.allocate(1, MCP_A, 'inj_42');
-        const page = bigTree(3000, true, i => `Product listing number ${i.toString()} with a description`);
-        for(const params of [{ tabId: 1, filter: 'interactive' }, { tabId: 1, ref_id: entry.refId }]) {
-            const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
-            const result = await buildReadPageHandler({ browser, refMap })(params, TEST_CTX);
-            expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
-            expect(result.truncated).toBe(true);
-            expect(result.root?.refId).toMatch(/^ref_\d+$/);
-            expect(result._fullOutput).toBeDefined();
-        }
-    });
-
-    it('cuts a huge url and title and still returns a tree', async () => {
-        resetRefMapForTesting();
-        const page = bigTree(5, true, i => `b${i.toString()}`);
-        const url = `https://x.com/?q=${'q'.repeat(200_000)}`;
-        const browser = createMockBrowserApi({ executeScriptStub: stub(page, { url, title: '😀'.repeat(100_000) }) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
-        expect(result.truncated).toBe(true);
-        expect(result.url.endsWith('…')).toBe(true);
-        expect(result.title.endsWith('…')).toBe(true);
-        expect(result.root?.children).toHaveLength(5);
-    });
-
-    it('returns a placeholder root when the root node alone is over the budget', async () => {
-        resetRefMapForTesting();
-        const page = bigTree(5, true, i => `b${i.toString()}`);
-        page.name = 'x'.repeat(100_000);
-        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
-        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
-        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
-        expect(result.truncated).toBe(true);
-        expect(result.root?.name).toBe('');
-        expect(result.root?.children).toEqual([]);
-        expect(refMap.resolve(1, MCP_A, result.root?.refId ?? '')?.selector).toBe('inj_root');
+    it('after a navigation (fresh page registry) old refs are stale, never unknown, and new numbers continue above the mark', async () => {
+        buildPage();
+        const { read } = handlers();
+        await read({ tabId: 1 });
+        expect(refHwm.get()).toBe(4);
+        // The new document: its ISOLATED world, and so its registry, is new.
+        Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+        const err = await read({ tabId: 1, ref_id: 'ref_3' }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(RefStaleError);
+        expect((err as RefStaleError).data).toEqual({ ref: 'ref_3', tabId: 1, reason: 'element-not-found' });
+        const fresh = await read({ tabId: 1 });
+        expect(refsOf(fresh.root)).toEqual(['ref_5', 'ref_6', 'ref_7', 'ref_8']);
+        expect(refHwm.get()).toBe(8);
     });
 });

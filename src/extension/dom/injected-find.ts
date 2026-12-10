@@ -6,44 +6,56 @@
  *   - prefix match                                                → 50
  *   - substring match                                             → 25
  *
- * Returns up to 20 best-scoring matches. Each match carries a registry key
- * (`inj_<N>`) allocated by the ISOLATED-world WeakMap registry, which the caller
- * maps into a stable global `ref_id` via the background ref-map. The registry
- * never mutates the DOM — no attributes are stamped on walked elements.
- *
- * Registry: `globalThis.__csc_ref_registry__v1` is a lazily-initialised object
- * shared between all `executeScript({ world: 'ISOLATED' })` invocations on the same
- * page. It holds:
- *   - `elToId: WeakMap<Element, string>` — Element → `inj_<N>` (avoids re-minting)
- *   - `idToRef: Map<string, WeakRef<Element>>` — `inj_<N>` → element (resolution)
- *   - `counter: number` — monotone counter for minting new IDs
+ * Returns up to 20 best-scoring matches. Each match carries its element's
+ * permanent ref (`ref_<N>`) from the ISOLATED-world registry
+ * `globalThis.__csc_ref_registry__v3` (`installRefRegistry`; see
+ * `src/shared/refs.ts`): an element already numbered by an earlier `find` /
+ * `read_page` keeps its number, a new one gets the next number above both the
+ * registry counter and the global high-water mark `args.hwm`, never above
+ * `args.hwm + args.limit` (a match that would need one is left out and
+ * counted in `unnumbered`). The registry
+ * never mutates the DOM — no attributes are stamped on walked elements. With
+ * no registry on the page the function returns `{ registryMissing: true }`
+ * and does nothing else.
  *
  * Security note: `executeScript` is invoked with `world: 'ISOLATED'`, so the
  * registry lives in the extension content-script world's `globalThis` — NOT the
- * page's `window`. Page-world JS has zero visibility into the ISOLATED world's
- * globals. This eliminates:
- *   - Pre-plant attacks: the page cannot write `globalThis.__csc_ref_registry__v1`
- *     before our `??=` runs (different `globalThis` object).
- *   - Post-tamper attacks: the page cannot write to `idToRef` or increment
- *     `counter` to make registry keys predictable.
- *   - Read-back leaks: the page cannot enumerate registered `inj_<N>` keys.
+ * page's `window`. Page-world JS cannot pre-plant, tamper with, or enumerate it.
  * DOM walking works identically in ISOLATED world because both worlds share
  * the same live DOM tree — only the JS global scope is separate.
  */
 
+import type { RefRegistryHost, RefRegistryMissing } from '../../shared';
+import { isNonContentTag } from './non-content-tags';
+
+/**
+ * Maximum `find` query length in UTF-16 code units (review pass #12 fix #5).
+ *
+ * `find.query` is a natural-language description; the upstream connector
+ * descriptions are typically a few words. 1024 chars is comfortably above
+ * any realistic phrase ("organic mango product container with arrows")
+ * yet small enough to bound the per-element string-comparison work
+ * {@link findInjected} does (it scores every visible element against the
+ * needle).
+ *
+ * One value for both checks: the handler rejects a longer query at the wire
+ * boundary (`parseFindParams`), and {@link findInjected} re-checks it in the
+ * page as defense in depth (review pass #14 fix #3) for callers that bypass
+ * the handler.
+ */
+export const MAX_FIND_QUERY_LENGTH = 1024;
+
 export interface InjectedFindArgs {
     query: string
+    /** Most matches returned, and the call's reserve: no new number above `hwm + limit`. */
     limit: number
+    /** The global ref high-water mark; new numbers start above it. */
+    hwm:   number
 }
 
 interface InjectedFindMatch {
-    /**
-     * Registry key produced by the page-world WeakMap registry (`inj_<N>`).
-     * Used by the handler to store in the background ref-map; never a
-     * `data-claude-ref` attribute selector — the DOM is never mutated.
-     */
+    /** The element's permanent ref, `ref_<N>`. */
     refId:      string
-    selector:   string
     tagName:    string
     text:       string
     role:       string
@@ -52,136 +64,41 @@ interface InjectedFindMatch {
 }
 
 export interface InjectedFindResult {
-    matches: InjectedFindMatch[]
-    total:   number
+    matches:     InjectedFindMatch[]
+    total:       number
+    /**
+     * Matches among the best `limit` left out of `matches` because they had
+     * no number yet and a new one would have been above `hwm + limit`.
+     * Absent on the early returns, which number nothing.
+     */
+    unnumbered?: number
+    /** The registry's counter after this call (highest number it has issued). */
+    counter:     number
 }
 
-export function findInjected(args: InjectedFindArgs): InjectedFindResult {
-    /**
-     * Defense-in-depth query length cap (review pass #14 fix #3).
-     *
-     * The handler at `src/extension/dom/handlers.ts` already caps `find.query`
-     * at 1024 chars at the wire boundary (`MAX_FIND_QUERY_LENGTH`). This
-     * page-world cap is a redundant safety net for callers that bypass the
-     * handler — direct `executeScript({ func: findInjected })` invocations
-     * from a future test, the dispatch layer, or any code path that wires up
-     * a custom registry without going through `parseFindParams`. Without it
-     * an unbounded `args.query` would flow into `scoreString` which runs
-     * once per visible element and computes `.toLowerCase().trim()` (linear
-     * in the query length) plus `.startsWith` / `.includes` checks (also
-     * linear). On a 10K-element page a 100 MB query is multi-second wall
-     * time; the cap bounds peak per-element work to a few microseconds.
-     *
-     * Mirrors the wire-boundary value (1024 chars) so the two limits stay in
-     * lockstep — if a future change loosens the wire cap, we want the
-     * page-world to follow, and vice versa. They're documented as twins so
-     * a mismatch is an obvious bug.
-     *
-     * Kept inside the function body (not module scope) so the entire function
-     * is self-contained under `.toString()` page-world serialization — same
-     * fix class as `PAGE_WORLD_VALUE_ARRAY_CAP` in `injected-form-input.ts`
-     * (commit 9fb8951) and `javascriptInjected` helpers (commit b1e44e0).
-     */
-    // jscpd:ignore-start
-    const PAGE_WORLD_QUERY_CAP = 1024;
-    if(args.query.length > PAGE_WORLD_QUERY_CAP) {
-        return { matches: [], total: 0 };
+export function findInjected(args: InjectedFindArgs): InjectedFindResult | RefRegistryMissing {
+    // The page's ref registry (`installRefRegistry`). Without one, do
+    // nothing: the handler installs it and calls again.
+    const registry = (globalThis as RefRegistryHost).__csc_ref_registry__v3;
+    if(registry === undefined) {
+        return { registryMissing: true };
+    }
+    // Defense-in-depth query length cap: without it an unbounded `args.query`
+    // would flow into `scoreString`, which runs once per visible element and
+    // is linear in the query length. On a 10K-element page a 100 MB query is
+    // multi-second wall time; the cap bounds peak per-element work to a few
+    // microseconds.
+    if(args.query.length > MAX_FIND_QUERY_LENGTH) {
+        return { matches: [], total: 0, counter: registry.counter };
     }
     const interactiveTags = new Set([
         'A', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION',
         'LABEL', 'SUMMARY',
     ]);
-    const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
     const doc = globalThis.document;
     const needle = args.query.toLowerCase().trim();
     if(needle === '') {
-        return { matches: [], total: 0 };
-    }
-
-    /**
-     * Get or lazily initialise the ISOLATED-world WeakMap registry.
-     *
-     * The registry key `__csc_ref_registry__v1` is stored on `globalThis`
-     * (the extension content-script world's global — NOT the page's `window`).
-     * Since all `executeScript({ world: 'ISOLATED' })` invocations run in the
-     * same extension JS context, the registry persists between separate `find` /
-     * `read_page` calls and survives until the page navigates or the extension
-     * is reloaded.
-     *
-     * Page-world JS cannot see or write to this `globalThis` — the ISOLATED
-     * world has a completely separate global scope from the page. The `??=`
-     * pre-plant attack (page writing `__csc_ref_registry__v1` before this runs)
-     * is impossible because the page's `window` and this `globalThis` are
-     * different objects.
-     *
-     * Kept inside the function body so the entire payload is self-contained
-     * under `.toString()` serialization (same discipline as PAGE_WORLD_QUERY_CAP
-     * above).
-     */
-    interface RegistryEntry {
-        weakRef:    WeakRef<Element>
-        generation: number
-    }
-    interface Registry {
-        elToId:     WeakMap<Element, string>
-        idToRef:    Map<string, RegistryEntry>
-        counter:    number
-        /**
-         * Per-page generation counter (N-05 / H-BC). Bumped at the start of
-         * every fresh `find` / `read_page` invocation; resolvers reject refs
-         * whose captured generation is less than the current value, even if
-         * the underlying DOM element survived a pushState transition. See
-         * the `injected-read-page.ts` registry comment for the full rationale.
-         */
-        generation: number
-    }
-    const REGISTRY_KEY = '__csc_ref_registry__v1';
-    const gThis = globalThis as Record<string, unknown>;
-    gThis[REGISTRY_KEY] ??= {
-        elToId:     new WeakMap<Element, string>(),
-        idToRef:    new Map<string, RegistryEntry>(),
-        counter:    0,
-        generation: 0,
-    };
-    const registry = gThis[REGISTRY_KEY] as Registry;
-    // Bump the generation BEFORE allocating any refs in this pass. `find` has
-    // no rootRefKey indirection (unlike `read_page`), so there's no
-    // legitimate consumer of pre-bump refs in this function — we can bump
-    // unconditionally at the start of the pass.
-    registry.generation += 1;
-
-    /**
-     * Register `el` in the page-world WeakMap registry and return its `inj_<N>`
-     * key. If the element has already been registered (from a previous `find` or
-     * `read_page` call on this page), refresh its generation to the current
-     * page generation and return the existing key — element identity is
-     * preserved, but the entry now belongs to THIS walker pass.
-     *
-     * No DOM mutation — no `setAttribute`, no `dataset` writes, no
-     * `data-claude-ref` attributes. Page-side `MutationObserver`s watching
-     * attribute changes (Heap, Mixpanel auto-track, analytics that
-     * auto-instrument) are never triggered.
-     */
-    function registerElement(el: Element): string {
-        const existing = registry.elToId.get(el);
-        if(existing !== undefined) {
-            // Refresh the generation: the element is part of THIS pass's
-            // discovered DOM, so it's valid for the current generation.
-            const prior = registry.idToRef.get(existing);
-            if(prior === undefined) {
-                // elToId still had the mapping but idToRef's entry was
-                // pruned (a prior staleness check dropped it). Re-create it.
-                registry.idToRef.set(existing, { weakRef: new WeakRef(el), generation: registry.generation });
-            } else {
-                prior.generation = registry.generation;
-            }
-            return existing;
-        }
-        const id = `inj_${registry.counter.toString()}`;
-        registry.counter += 1;
-        registry.elToId.set(el, id);
-        registry.idToRef.set(id, { weakRef: new WeakRef(el), generation: registry.generation });
-        return id;
+        return { matches: [], total: 0, counter: registry.counter };
     }
 
     /**
@@ -196,15 +113,12 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
      * whose tagName is in the skip-set, so only visible text-node values reach
      * the scoring function.
      *
-     * The candidate filter at the call site (`if(skipTags.has(el.tagName))
+     * The candidate filter at the call site (`if(isNonContentTag(el.tagName))
      * continue;`) already prevents `<script>` / `<style>` elements from being
      * scored as candidates themselves; this helper closes the second leak —
      * an ancestor's text aggregation pulling in descendant script/style
-     * source.
-     *
-     * Duplicated verbatim in `injected-read-page.ts` because both functions are
-     * stringified via `func.toString()` and re-evaluated in the page world —
-     * cross-function imports do not survive that round-trip.
+     * source. (`read_page` applies the same skip set, with a bounded walk, in
+     * `injected-read-page.ts`'s `collectText`.)
      */
     function textContentSkippingScripts(el: Element): string {
         const parts: string[] = [];
@@ -216,7 +130,7 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
             if(node.nodeType !== 1 /* Node.ELEMENT_NODE */) {
                 return;
             }
-            if(skipTags.has((node as Element).tagName)) {
+            if(isNonContentTag((node as Element).tagName)) {
                 return;
             }
             for(const child of (node as Element).childNodes) {
@@ -226,7 +140,6 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
         walkText(el);
         return parts.join('');
     }
-    // jscpd:ignore-end
 
     function scoreString(haystack: string): number {
         const h = haystack.toLowerCase().trim();
@@ -321,7 +234,7 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     const candidates: ScoredCandidate[] = [];
 
     for(const el of all) {
-        if(skipTags.has(el.tagName)) {
+        if(isNonContentTag(el.tagName)) {
             continue;
         }
         const result = scoreElement(el);
@@ -348,19 +261,28 @@ export function findInjected(args: InjectedFindArgs): InjectedFindResult {
     candidates.sort((a, b) => b.score - a.score);
     const total = candidates.length;
     const survivors = candidates.slice(0, args.limit);
-    // Register survivors in the page-world WeakMap registry. Pre-slice
-    // candidates are read-only — the DOM is never mutated at any point.
-    const matches: InjectedFindMatch[] = survivors.map((c) => {
-        const refId = registerElement(c.el);
-        return {
-            refId,
-            selector:   refId,
+    // Number the survivors only. Pre-slice candidates are read-only — the DOM
+    // is never mutated at any point. The reserve is absolute: no new number
+    // above `hwm + limit`, even when the page's counter is already above
+    // `hwm`. A survivor that would need one is left out (never returned
+    // without a valid ref) and counted in `unnumbered`.
+    const ceiling = args.hwm + args.limit;
+    const matches: InjectedFindMatch[] = [];
+    let unnumbered = 0;
+    for(const c of survivors) {
+        const n = registry.refNumberFor(c.el, args.hwm, ceiling);
+        if(n === undefined) {
+            unnumbered += 1;
+            continue;
+        }
+        matches.push({
+            refId:      `ref_${n.toString()}`,
             tagName:    c.tagName,
             text:       c.text,
             role:       c.role,
             attributes: c.attributes,
             score:      c.score,
-        };
-    });
-    return { matches, total };
+        });
+    }
+    return { matches, total, unnumbered, counter: registry.counter };
 }

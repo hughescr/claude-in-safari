@@ -11,12 +11,12 @@
  * Field-shape facts confirmed against `src/extension/dom/handlers.ts` +
  * `injected-read-page.ts` + `injected-find.ts` and the tool-schema snapshot
  * before asserting:
- *   - read_page result: { root, truncated, chars, url, title }, plus
+ *   - read_page result: { root, truncated: false, chars, url, title } when the
+ *       tree fits max_chars and the 50,000-byte inline result limit;
+ *       otherwise { truncated: true, chars, url, title } (no root) plus
  *       fullOutputPath / fullOutputBytes / fullOutputTruncated / fullOutputNote
- *       when truncated and the full tree was saved. The inline tree is cut so
- *       the result, file fields included, fits the 50,000-byte inline result
- *       limit.
- *       root node: { refId, tagName, role, name, attributes, children, value? }.
+ *       for the whole tree, refs included, saved to a file.
+ *       node: { refId, tagName, role, name, value?, attributes, children }.
  *   - get_page_text result: { text, url, title, truncated }; over the inline
  *       result limit { url, title, truncated: true } plus the file fields.
  *   - find result: { matches, total, returned }.
@@ -29,11 +29,14 @@
  * casing SENSITIVELY (no `.toUpperCase()` softening). `role` stays lower-case
  * by design and is asserted separately where relevant.
  *
- * REF discipline: `find` resets the per-tab ref scope and `read_page` is
- * monotonic; an old `ref_N` may silently match a different element after a
- * navigation. This file never caches a ref across a navigation — each case
- * re-runs its read in the same freshly-navigated tab and consumes nothing
- * downstream.
+ * REF contract: an element keeps its `ref_N` for as long as it exists, shared
+ * by `find` and `read_page`. Numbers come from one high-water mark shared by
+ * ALL tabs and are never reused, and a ref resolves only in the tab that issued
+ * it. A number at or below the mark that does not resolve in the given tab
+ * (from before a navigation that back/forward did not restore, from another
+ * tab, or from a closed tab) is
+ * `ref_stale`; a number above the mark is `ref_unknown`. The ref tests below
+ * assert exactly that.
  *
  * Imports are restricted to the two frozen harness modules (`context`,
  * `assertions`) per the suite contract, plus `node:fs` to check saved
@@ -339,34 +342,84 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
-    gatedIt('read_page over max_chars returns truncated inline + a saved full tree, inline refs stay live', async () => {
-        // The Safari addendum: output over the limit is NOT an error — a
-        // trimmed tree with `truncated: true`, plus fullOutputPath /
+    gatedIt('read_page over max_chars sends no tree and saves the whole tree, with usable refs, to a file', async () => {
+        // The Safari addendum: output over the limit is NOT an error — the
+        // result has no `root`, `truncated: true`, and fullOutputPath /
         // fullOutputBytes / fullOutputTruncated / fullOutputNote for the
         // complete tree saved to a file. The reserved `_fullOutput` side
-        // channel must never reach the client. The second (file) walk must
-        // not invalidate the inline refs, so an inline ref is used afterwards.
-        // /manyrefs (25 buttons) is far over 1500 chars; <body>'s projected
-        // size (~1340) still fits, so the inline root is present.
+        // channel must never reach the client. The saved tree carries refs,
+        // and they work. /manyrefs (25 buttons) is far over 1500 chars.
         const url = `${getBaseUrl()}/manyrefs`;
         await withTab(async (tabId) => {
             await navigateAndAwait(tabId, url, 'MANYREFS_MARKER');
 
             const res = await getClient().callTool('read_page', { tabId, max_chars: 1500 });
-            const data = expectOk(res) as ReadPageData & Record<string, unknown>;
+            const data = expectOk(res) as Partial<ReadPageData> & Record<string, unknown>;
 
             expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('root');
             expect(data).not.toHaveProperty('_fullOutput');
-            expect(typeof data.fullOutputPath).toBe('string');
-            expect(String(data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
+            const path = String(data.fullOutputPath);
+            expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
             expect(typeof data.fullOutputBytes).toBe('number');
             expect(data.fullOutputTruncated).toBe(false);
-            expect(String(data.fullOutputNote)).toContain('no element refs');
+            expect(typeof data.fullOutputNote).toBe('string');
+            const saved = readFileSync(path, 'utf8');
+            expect(data.chars).toBe(saved.length);
+            const tree = JSON.parse(saved) as ReadPageNode;
+            const button = flattenTree(tree).find(n => n.tagName === 'BUTTON');
+            expect(button?.refId).toMatch(/^ref_\d+$/);
 
-            const rootRef = data.root?.refId;
-            expect(rootRef).toMatch(/^ref_\d+$/);
-            const scroll = await getClient().callTool('computer', { action: 'scroll_to', ref: rootRef, tabId });
+            const scroll = await getClient().callTool('computer', { action: 'scroll_to', ref: button?.refId, tabId });
             expectOk(scroll);
+        }, url);
+    });
+
+    gatedIt('an element keeps its ref across read_page and find calls; find resets nothing', async () => {
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Hello E2E');
+
+            const first = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as ReadPageData;
+            const anchor = flattenTree(first.root).find(n => n.tagName === 'A' && n.name === 'Next');
+            expect(anchor?.refId).toMatch(/^ref_\d+$/);
+
+            const found = expectOk(await getClient().callTool('find', { query: 'Next', tabId })) as FindData;
+            expect(found.matches.map(m => m.refId)).toContain(String(anchor?.refId));
+
+            const second = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as ReadPageData;
+            expect(flattenTree(second.root).map(n => n.refId)).toEqual(flattenTree(first.root).map(n => n.refId));
+        }, url);
+    });
+
+    gatedIt('after a navigation an old ref is ref_stale, its number is not reused, and an unissued one is ref_unknown', async () => {
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Hello E2E');
+            const before = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as ReadPageData;
+            const oldRefs = flattenTree(before.root).map(n => n.refId);
+            const highest = Math.max(...oldRefs.map(ref => Number(ref.slice('ref_'.length))));
+
+            // Same URL again: a new document with the same elements.
+            await navigateAndAwait(tabId, `${url}?again=1`, 'Hello E2E');
+            const stale = await getClient().callTool('computer', { action: 'scroll_to', ref: oldRefs[0], tabId });
+            expectToolError(stale, 'ref_stale');
+
+            const after = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as ReadPageData;
+            const afterNumbers = flattenTree(after.root).map(n => Number(n.refId.slice('ref_'.length)));
+            expect(afterNumbers.length).toBeGreaterThan(0);
+            for(const refNum of afterNumbers) {
+                expect(refNum).toBeGreaterThan(highest);
+            }
+
+            // Above the global high-water mark. The fresh read above has just
+            // issued the newest numbers, so its highest is the mark; scaling it
+            // well past the mark gives a number that was never issued. Derived
+            // from the current read rather than a fixed literal, because the mark
+            // only grows over the session and a fixed number can fall below it.
+            const unknownRef = `ref_${(Math.max(...afterNumbers) * 1000).toString()}`;
+            const unknown = await getClient().callTool('computer', { action: 'scroll_to', ref: unknownRef, tabId });
+            expectToolError(unknown, 'ref_unknown');
         }, url);
     });
 
@@ -398,7 +451,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
-    gatedIt('read_page on a ~5 MB page sends a fitted tree with refs and saves a multi-MB ref-free tree file', async () => {
+    gatedIt('read_page on a ~5 MB page sends no tree and saves a multi-MB tree file whose refs work', async () => {
         const url = `${getBaseUrl()}/bigpage`;
         await withTab(async (tabId) => {
             await navigateAndAwait(tabId, url, 'BIGPAGE_MARKER');
@@ -406,14 +459,11 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             const res = await getClient().callTool('read_page', { tabId });
             const data = expectOk(res) as Partial<ReadPageData> & Record<string, unknown>;
 
-            // The inline tree is cut so the whole result, file fields
-            // included, fits the 50,000-byte inline result limit.
             expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('root');
             expect(new TextEncoder().encode(JSON.stringify(data)).length).toBeLessThanOrEqual(50_000);
-            expect(data.root?.refId).toMatch(/^ref_\d+$/);
-            expect(data.chars).toBe(JSON.stringify(data.root).length);
             expect(data).not.toHaveProperty('_fullOutput');
-            expect(String(data.fullOutputNote)).toContain('no element refs');
+            expect(typeof data.fullOutputNote).toBe('string');
             const path = String(data.fullOutputPath);
             expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
             const bytes = Number(data.fullOutputBytes);
@@ -421,10 +471,12 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             expect(bytes).toBeLessThanOrEqual(5_000_000);
             expect(statSync(path).size).toBe(bytes);
             const saved = readFileSync(path, 'utf8');
-            const tree = JSON.parse(saved) as { tagName: string, children: unknown[] };
+            const tree = JSON.parse(saved) as ReadPageNode;
             expect(tree.tagName).toBe('BODY');
             expect(tree.children.length).toBeGreaterThan(1000);
-            expect(saved).not.toContain('"refId"');
+            const last = tree.children.at(-1);
+            expect(last?.refId).toMatch(/^ref_\d+$/);
+            expectOk(await getClient().callTool('computer', { action: 'scroll_to', ref: last?.refId, tabId }));
         }, url);
     });
 

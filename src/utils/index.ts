@@ -8,6 +8,7 @@
  */
 
 export { assertNever } from './assert-never';
+export { findCleanCutPoint, truncateToUtf8Bytes, utf8ByteLength } from './utf8';
 
 /**
  * Sleep for `ms` milliseconds. Resolves no earlier than `ms` from now.

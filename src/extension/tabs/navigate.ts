@@ -321,8 +321,8 @@ async function assertTabExists(browser: NavigateBrowserApi, tabId: number): Prom
     }
 }
 
-export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unknown, ctx: unknown) => Promise<NavigateResult> {
-    return async (rawParams: unknown, _ctx: unknown): Promise<NavigateResult> => {
+export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unknown) => Promise<NavigateResult> {
+    return async (rawParams: unknown): Promise<NavigateResult> => {
         const { url, tabId } = parseParams(rawParams);
         if(url === 'forward') {
             await assertTabExists(browser, tabId);

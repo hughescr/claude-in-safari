@@ -20,35 +20,26 @@ export const ErrorCode = {
     PermissionDenied:   'permission_denied',
     TabNotFound:        'tab_not_found',
     /**
-     * Legacy ref-resolution umbrella. New code should prefer `RefUnknown`
-     * (ref id not in the background `RefMap`) or `RefStale` (entry in
-     * the map but the live DOM element is gone) — L-02 in the cluster-1
-     * fixes split the umbrella into those two codes. `InvalidRef` is
-     * retained for:
-     *   - `validateRefId` (allowlist rejections — the value was never
-     *     well-formed and never reached the RefMap)
-     *   - back-compat for any wire consumers still switching on
-     *     `invalid_ref`
+     * Ref-format rejection: `validateRefId` raises it when the value is not
+     * `ref_<digits>` (it never reached the page). Well-formed refs that do
+     * not resolve are `RefUnknown` or `RefStale`.
      */
     InvalidRef:         'invalid_ref',
     /**
-     * The supplied `ref_id` is not present in the background `RefMap` for
-     * the requested `(tabId, mcpUuid)` scope. The model never observed this
-     * id from a `read_page` / `find` response (or the scope was cleared by
-     * a subsequent `find` / tab close / TTL sweep / FIFO eviction).
+     * The supplied `ref_id` was never issued in any tab (its number is above
+     * the global ref high-water mark).
      *
-     * Recovery: re-issue `read_page` / `find` on the target tab; the
-     * response delivers a fresh batch of ref ids the model can use.
+     * Recovery: re-issue `read_page` / `find` on the target tab.
      */
     RefUnknown:         'ref_unknown',
     /**
-     * The supplied `ref_id` IS present in the background `RefMap` but the
-     * element it points at is no longer reachable in the page-world
-     * ISOLATED registry — either the page rerendered, the element was
-     * removed from the DOM and garbage-collected, or the registry was
-     * cleared by navigation. Distinguishing this from `ref_unknown` lets
-     * the model decide between "I had stale data, re-read the page" and
-     * "I sent garbage, double-check the ref".
+     * The supplied `ref_id` was issued, but it names no element on the given
+     * tab's current page (removed, the tab navigated or closed since, or the
+     * ref came from another tab). Numbers are never reused in any tab, so a
+     * stale ref never points at another element.
+     * Distinguishing this from `ref_unknown` lets the model decide between
+     * "I had stale data, re-read the page" and "I sent garbage, double-check
+     * the ref".
      */
     RefStale:           'ref_stale',
     InvalidState:       'invalid_state',

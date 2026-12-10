@@ -53,9 +53,9 @@
  *
  * CRITICAL: Page-world execution has NO access to the extension's module
  * scope — only what is literally in the function body at `.toString()` time.
- * Therefore ALL helpers and constants used by `javascriptInjected` must be
- * defined INSIDE the function body. Module-level helpers are unreachable from
- * the page world and would produce `ReferenceError` at runtime.
+ * The module-level helpers below are pasted into `javascriptInjected`'s body
+ * by the inline-injected-helpers transform (`tools/inline-injected-helpers.ts`),
+ * which fails the build if any other module-scope reference is left.
  *
  * IMPORTANT: This runs in the page's main world (`world: "MAIN"` is passed at
  * `executeScript` time). The user's code therefore has access to page globals
@@ -101,11 +101,203 @@ export interface InjectedJavascriptResult {
     via?:    'eval' | 'script-tag'
 }
 
+/**
+ * Convert a function value to a `[Function: name]` placeholder. `.name`
+ * is itself read through a try/catch because a hostile function can
+ * install a throwing `name` getter via `Object.defineProperty`.
+ */
+function convertFunction(v: unknown): string {
+    let name: string | undefined;
+    try {
+        const raw = (v as { name?: unknown }).name;
+        name = typeof raw === 'string' ? raw : undefined;
+    } catch{
+        name = undefined;
+    }
+    return `[Function: ${name !== undefined && name !== '' ? name : 'anonymous'}]`;
+}
+
+/**
+ * The longest leading part of `s` whose UTF-8 encoding fits `maxBytes`.
+ * `TextEncoder.encodeInto` writes whole code points only (never half a
+ * surrogate pair or a partial multi-byte sequence) and reports how many
+ * UTF-16 code units it consumed, so `s.slice(0, read)` is a clean cut.
+ */
+function utf8Prefix(s: string, maxBytes: number): { text: string, cut: boolean } {
+    const limit = Math.max(0, Math.floor(maxBytes));
+    // A UTF-16 code unit never takes more than 3 UTF-8 bytes, so the
+    // buffer never needs to be larger than `3 * s.length`.
+    const buffer = new Uint8Array(Math.min(limit, s.length * 3));
+    const { read } = new TextEncoder().encodeInto(s, buffer);
+    return read >= s.length ? { text: s, cut: false } : { text: s.slice(0, read), cut: true };
+}
+
+// ─── H-04: CSP detection ────────────────────────────────────────────────────
+
+/**
+ * Detect whether `err` looks like the page's CSP blocking our `(0, eval)(…)`
+ * call. The canonical signal is `EvalError` with a message containing
+ * "Content Security Policy" or "unsafe-eval", but browsers vary in the
+ * exact phrasing. We accept any of:
+ *
+ *   - `err.name === 'EvalError'` (every browser uses this name for the
+ *     CSP-eval-block path)
+ *   - message-substring match on "Content Security Policy", "unsafe-eval",
+ *     "Refused to evaluate" (Safari's wording is "Refused to evaluate a
+ *     string as JavaScript"); case-insensitive.
+ *
+ * False positives are cheap: the fallback path will run, the page's CSP
+ * will block it too (or not), and the worst case is one extra DOM operation
+ * before we report `ok: false`. False negatives are the real risk — a CSP
+ * block we don't detect would bubble up as the original `EvalError`. To
+ * mitigate, we treat *any* `EvalError` as a candidate for the fallback,
+ * even without the message-substring hint.
+ */
+function looksLikeCspBlock(err: unknown): boolean {
+    if(!(err instanceof Error)) {
+        return false;
+    }
+    if(err.name === 'EvalError') {
+        return true;
+    }
+    const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
+    return msg.includes('content security policy')
+      || msg.includes('unsafe-eval')
+      || msg.includes('refused to evaluate');
+}
+
+// ─── H-04: script-tag fallback helpers ──────────────────────────────────────
+
+/**
+ * Find a usable nonce from the page so the injected `<script>` element
+ * passes the page's CSP. Strategy (in priority order):
+ *
+ *   1. Look at the first existing `<script nonce="…">` element. The nonce
+ *      is per-document so any one of them works.
+ *   2. Fall back to parsing the `<meta http-equiv="Content-Security-Policy"
+ *      content="…">` element. (Most strict-CSP sites ship their CSP via
+ *      HTTP headers, not meta tags, but a few do — and meta is the only
+ *      programmatically-accessible source. Headers are not readable from
+ *      page JS.)
+ *
+ * Returns `undefined` if no nonce is found. Callers should still try the
+ * injection — many sites have permissive CSPs where the eval failure was
+ * a one-off oddity rather than a true block.
+ */
+function findNonce(): string | undefined {
+    try {
+        const scripts = document.querySelectorAll('script[nonce]');
+        for(const el of scripts) {
+            // `el.nonce` is the IDL attribute — modern browsers hide the
+            // attribute value behind it as a defense against nonce
+            // exfiltration via DOM inspection. Use it directly; fall back
+            // to `getAttribute('nonce')` for older browsers / test stubs.
+            const nonceIdl = (el as { nonce?: unknown }).nonce;
+            if(typeof nonceIdl === 'string' && nonceIdl !== '') {
+                return nonceIdl;
+            }
+            const attr = el.getAttribute('nonce');
+            if(typeof attr === 'string' && attr !== '') {
+                return attr;
+            }
+        }
+    } catch{
+        // querySelectorAll can throw on detached documents; bail.
+    }
+    return undefined;
+}
+
+/**
+ * Generate a cryptographically random event id. Uses `crypto.randomUUID`
+ * when available (every browser that supports MV3 has it); falls back to
+ * `crypto.getRandomValues` and finally to a low-entropy `Math.random` mix
+ * for stub environments. The id only needs to be unguessable on the
+ * timescale of the script-tag round-trip (~1500 ms), so this is
+ * conservative enough.
+ */
+function randomEventId(): string {
+    try {
+        const c = (globalThis as { crypto?: { randomUUID?: () => string, getRandomValues?: (buf: Uint8Array) => Uint8Array } }).crypto;
+        if(c?.randomUUID !== undefined) {
+            return `csc_js_${c.randomUUID()}`;
+        }
+        if(c?.getRandomValues !== undefined) {
+            const buf = new Uint8Array(16);
+            c.getRandomValues(buf);
+            let hex = '';
+            for(const b of buf) {
+                hex += b.toString(16).padStart(2, '0');
+            }
+            return `csc_js_${hex}`;
+        }
+    } catch{
+        // Fall through to the Math.random path.
+    }
+    // eslint-disable-next-line sonarjs/pseudo-random -- last-resort id when crypto.* is unavailable (some test stubs and very old browsers); see docstring — the id only needs to be unguessable on a ~1.5s timescale, and we're already through the crypto.* fast paths
+    return `csc_js_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Build the source body the `<script>` element will execute. The user's
+ * `text` is inlined DIRECTLY into the script body as an expression — we
+ * cannot route through `new Function(…)` or `eval(…)` inside the script
+ * because the same CSP `unsafe-eval` directive that blocked the primary
+ * path also blocks those. The whole point of the script-tag fallback is
+ * that nonce'd `<script>` elements bypass the inline-script restriction;
+ * eval/Function calls from within those scripts are still subject to
+ * `unsafe-eval`.
+ *
+ * Inlining the user text directly imposes one constraint: `text` MUST be
+ * a JS *expression*, not a sequence of statements. The upstream connector
+ * documents this requirement ("Do NOT use 'return' statements - just
+ * write the expression you want to evaluate"), so models trained on it
+ * already produce expression-only payloads. Statements like `throw new
+ * Error('…')` work on the primary `eval` path (eval accepts both) but
+ * surface as `SyntaxError` on the CSP fallback — that's an acceptable
+ * regression for the 5% of inputs that aren't pure expressions, given
+ * the primary path covers most of them.
+ *
+ * The body wraps the expression in `(<text>)` so object-literal returns
+ * (`{a: 1}` parsed as a block) are unambiguous. A try/catch around the
+ * assignment captures user-thrown errors and routes them through the same
+ * CustomEvent channel as success cases.
+ */
+function buildScriptTagBody(eventId: string, text: string): string {
+    // CRITICAL: `text` is inlined verbatim. We rely on the outer
+    // `MAX_JS_TEXT_LENGTH` cap in handlers.ts to bound the payload size
+    // (1 MB) and on `JSON.stringify(eventId)` to safely embed the id.
+    // The user text itself cannot be JSON.stringified because the
+    // script body needs to execute it as JS, not consume it as a string.
+    // Escaping the closing-script-tag sequence is a defense in depth
+    // even though we set textContent (not innerHTML): some browsers
+    // parse `</script>` even inside a property assignment as a close
+    // tag when the script element is later cloned to the DOM via
+    // outerHTML. Replace any `</script>` substring with a JS-level
+    // equivalent that can't terminate the surrounding script.
+    // eslint-disable-next-line unicorn/prefer-string-replace-all, unicorn/prefer-string-raw -- String#replaceAll has equivalent semantics here but the regex form predates it and is universally available; String.raw is just stylistic and we keep the explicit escape for clarity inside the inline string
+    const safe = text.replace(/<\/script>/gi, '<\\/script>');
+    return `
+(function(){
+  try {
+    var __csc_result = (${safe});
+    document.dispatchEvent(new CustomEvent(${JSON.stringify(eventId)}, {
+      detail: { ok: true, result: __csc_result }
+    }));
+  } catch (e) {
+    var __csc_name = "Error";
+    var __csc_msg = "";
+    try { __csc_name = (e && e.name) ? String(e.name) : "Error"; } catch (_) {}
+    try { __csc_msg = (e && e.message) ? String(e.message) : String(e); } catch (_) {}
+    document.dispatchEvent(new CustomEvent(${JSON.stringify(eventId)}, {
+      detail: { ok: false, error: { name: __csc_name, message: __csc_msg } }
+    }));
+  }
+})();
+`;
+}
+
 export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavascriptResult | Promise<InjectedJavascriptResult> {
     // ─── Constants ──────────────────────────────────────────────────────────
-    // All helpers and constants must live inside this function body so they
-    // are included verbatim when `executeScript` serializes the function via
-    // `.toString()` for evaluation in the page's main world.
 
     const SERIALIZE_MAX_DEPTH = 6;
     const SERIALIZE_MAX_KEYS = 50;
@@ -196,27 +388,6 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
             message = '[Throwing getter]';
         }
         return { name, message };
-    }
-
-    /**
-     * Convert a function value to a `[Function: name]` placeholder. `.name`
-     * is itself read through a try/catch because a hostile function can
-     * install a throwing `name` getter via `Object.defineProperty`.
-     *
-     * Kept inside `javascriptInjected` (not at module scope) so the helper
-     * is included verbatim when `executeScript` serializes the function for
-     * page-world evaluation — module-scope helpers are unreachable there.
-     */
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
-    function convertFunction(v: unknown): string {
-        let name: string | undefined;
-        try {
-            const raw = (v as { name?: unknown }).name;
-            name = typeof raw === 'string' ? raw : undefined;
-        } catch{
-            name = undefined;
-        }
-        return `[Function: ${name !== undefined && name !== '' ? name : 'anonymous'}]`;
     }
 
     /**
@@ -341,22 +512,6 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
     }
 
     /**
-     * The longest leading part of `s` whose UTF-8 encoding fits `maxBytes`.
-     * `TextEncoder.encodeInto` writes whole code points only (never half a
-     * surrogate pair or a partial multi-byte sequence) and reports how many
-     * UTF-16 code units it consumed, so `s.slice(0, read)` is a clean cut.
-     */
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
-    function utf8Prefix(s: string, maxBytes: number): { text: string, cut: boolean } {
-        const limit = Math.max(0, Math.floor(maxBytes));
-        // A UTF-16 code unit never takes more than 3 UTF-8 bytes, so the
-        // buffer never needs to be larger than `3 * s.length`.
-        const buffer = new Uint8Array(Math.min(limit, s.length * 3));
-        const { read } = new TextEncoder().encodeInto(s, buffer);
-        return read >= s.length ? { text: s, cut: false } : { text: s.slice(0, read), cut: true };
-    }
-
-    /**
      * `full` is ALWAYS an own property (`undefined` when there is none), so
      * reading it never consults the prototype chain: a hostile page can set
      * `Object.prototype.full`, and an inherited `full` must never be taken
@@ -446,173 +601,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
         return out;
     }
 
-    // ─── H-04: CSP detection ────────────────────────────────────────────────
-
-    /**
-     * Detect whether `err` looks like the page's CSP blocking our `(0, eval)(…)`
-     * call. The canonical signal is `EvalError` with a message containing
-     * "Content Security Policy" or "unsafe-eval", but browsers vary in the
-     * exact phrasing. We accept any of:
-     *
-     *   - `err.name === 'EvalError'` (every browser uses this name for the
-     *     CSP-eval-block path)
-     *   - message-substring match on "Content Security Policy", "unsafe-eval",
-     *     "Refused to evaluate" (Safari's wording is "Refused to evaluate a
-     *     string as JavaScript"); case-insensitive.
-     *
-     * False positives are cheap: the fallback path will run, the page's CSP
-     * will block it too (or not), and the worst case is one extra DOM operation
-     * before we report `ok: false`. False negatives are the real risk — a CSP
-     * block we don't detect would bubble up as the original `EvalError`. To
-     * mitigate, we treat *any* `EvalError` as a candidate for the fallback,
-     * even without the message-substring hint.
-     */
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
-    function looksLikeCspBlock(err: unknown): boolean {
-        if(!(err instanceof Error)) {
-            return false;
-        }
-        if(err.name === 'EvalError') {
-            return true;
-        }
-        const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
-        return msg.includes('content security policy')
-          || msg.includes('unsafe-eval')
-          || msg.includes('refused to evaluate');
-    }
-
     // ─── H-04: script-tag fallback ──────────────────────────────────────────
-
-    /**
-     * Find a usable nonce from the page so the injected `<script>` element
-     * passes the page's CSP. Strategy (in priority order):
-     *
-     *   1. Look at the first existing `<script nonce="…">` element. The nonce
-     *      is per-document so any one of them works.
-     *   2. Fall back to parsing the `<meta http-equiv="Content-Security-Policy"
-     *      content="…">` element. (Most strict-CSP sites ship their CSP via
-     *      HTTP headers, not meta tags, but a few do — and meta is the only
-     *      programmatically-accessible source. Headers are not readable from
-     *      page JS.)
-     *
-     * Returns `undefined` if no nonce is found. Callers should still try the
-     * injection — many sites have permissive CSPs where the eval failure was
-     * a one-off oddity rather than a true block.
-     */
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
-    function findNonce(): string | undefined {
-        try {
-            const scripts = document.querySelectorAll('script[nonce]');
-            for(const el of scripts) {
-                // `el.nonce` is the IDL attribute — modern browsers hide the
-                // attribute value behind it as a defense against nonce
-                // exfiltration via DOM inspection. Use it directly; fall back
-                // to `getAttribute('nonce')` for older browsers / test stubs.
-                const nonceIdl = (el as { nonce?: unknown }).nonce;
-                if(typeof nonceIdl === 'string' && nonceIdl !== '') {
-                    return nonceIdl;
-                }
-                const attr = el.getAttribute('nonce');
-                if(typeof attr === 'string' && attr !== '') {
-                    return attr;
-                }
-            }
-        } catch{
-            // querySelectorAll can throw on detached documents; bail.
-        }
-        return undefined;
-    }
-
-    /**
-     * Generate a cryptographically random event id. Uses `crypto.randomUUID`
-     * when available (every browser that supports MV3 has it); falls back to
-     * `crypto.getRandomValues` and finally to a low-entropy `Math.random` mix
-     * for stub environments. The id only needs to be unguessable on the
-     * timescale of the script-tag round-trip (~1500 ms), so this is
-     * conservative enough.
-     */
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
-    function randomEventId(): string {
-        try {
-            const c = (globalThis as { crypto?: { randomUUID?: () => string, getRandomValues?: (buf: Uint8Array) => Uint8Array } }).crypto;
-            if(c?.randomUUID !== undefined) {
-                return `csc_js_${c.randomUUID()}`;
-            }
-            if(c?.getRandomValues !== undefined) {
-                const buf = new Uint8Array(16);
-                c.getRandomValues(buf);
-                let hex = '';
-                for(const b of buf) {
-                    hex += b.toString(16).padStart(2, '0');
-                }
-                return `csc_js_${hex}`;
-            }
-        } catch{
-            // Fall through to the Math.random path.
-        }
-        // eslint-disable-next-line sonarjs/pseudo-random -- last-resort id when crypto.* is unavailable (some test stubs and very old browsers); see docstring — the id only needs to be unguessable on a ~1.5s timescale, and we're already through the crypto.* fast paths
-        return `csc_js_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
-    }
-
-    /**
-     * Build the source body the `<script>` element will execute. The user's
-     * `text` is inlined DIRECTLY into the script body as an expression — we
-     * cannot route through `new Function(…)` or `eval(…)` inside the script
-     * because the same CSP `unsafe-eval` directive that blocked the primary
-     * path also blocks those. The whole point of the script-tag fallback is
-     * that nonce'd `<script>` elements bypass the inline-script restriction;
-     * eval/Function calls from within those scripts are still subject to
-     * `unsafe-eval`.
-     *
-     * Inlining the user text directly imposes one constraint: `text` MUST be
-     * a JS *expression*, not a sequence of statements. The upstream connector
-     * documents this requirement ("Do NOT use 'return' statements - just
-     * write the expression you want to evaluate"), so models trained on it
-     * already produce expression-only payloads. Statements like `throw new
-     * Error('…')` work on the primary `eval` path (eval accepts both) but
-     * surface as `SyntaxError` on the CSP fallback — that's an acceptable
-     * regression for the 5% of inputs that aren't pure expressions, given
-     * the primary path covers most of them.
-     *
-     * The body wraps the expression in `(<text>)` so object-literal returns
-     * (`{a: 1}` parsed as a block) are unambiguous. A try/catch around the
-     * assignment captures user-thrown errors and routes them through the same
-     * CustomEvent channel as success cases.
-     */
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
-    function buildScriptTagBody(eventId: string, text: string): string {
-        // CRITICAL: `text` is inlined verbatim. We rely on the outer
-        // `MAX_JS_TEXT_LENGTH` cap in handlers.ts to bound the payload size
-        // (1 MB) and on `JSON.stringify(eventId)` to safely embed the id.
-        // The user text itself cannot be JSON.stringified because the
-        // script body needs to execute it as JS, not consume it as a string.
-        // Escaping the closing-script-tag sequence is a defense in depth
-        // even though we set textContent (not innerHTML): some browsers
-        // parse `</script>` even inside a property assignment as a close
-        // tag when the script element is later cloned to the DOM via
-        // outerHTML. Replace any `</script>` substring with a JS-level
-        // equivalent that can't terminate the surrounding script.
-        // eslint-disable-next-line unicorn/prefer-string-replace-all, unicorn/prefer-string-raw -- inlined into a page-world `.toString()`-serialized function; String#replaceAll has equivalent semantics here but the regex form predates it and is universally available; String.raw is just stylistic and we keep the explicit escape for clarity inside the inline string
-        const safe = text.replace(/<\/script>/gi, '<\\/script>');
-        return `
-(function(){
-  try {
-    var __csc_result = (${safe});
-    document.dispatchEvent(new CustomEvent(${JSON.stringify(eventId)}, {
-      detail: { ok: true, result: __csc_result }
-    }));
-  } catch (e) {
-    var __csc_name = "Error";
-    var __csc_msg = "";
-    try { __csc_name = (e && e.name) ? String(e.name) : "Error"; } catch (_) {}
-    try { __csc_msg = (e && e.message) ? String(e.message) : String(e); } catch (_) {}
-    document.dispatchEvent(new CustomEvent(${JSON.stringify(eventId)}, {
-      detail: { ok: false, error: { name: __csc_name, message: __csc_msg } }
-    }));
-  }
-})();
-`;
-    }
 
     /**
      * Run the script-tag fallback. Returns a Promise that resolves with the

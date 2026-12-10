@@ -1,21 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { isolateRefState } from '../../helpers/ref-hwm';
 import { InvalidParamsError, NotSupportedError, UnknownToolError } from '@/errors';
 import { type BatchHandlerLookup, buildBrowserBatchHandler, type NavWaitFn } from '@/extension/batch';
-import { buildGetPageTextHandler, refMap } from '@/extension/dom';
-import type { ToolHandlerContext } from '@/shared';
+import { buildFindHandler, buildGetPageTextHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
+import { buildFormInputHandler } from '@/extension/input';
 
-const TEST_CTX = { mcpUuid: 'test-mcp' };
+isolateRefState();
 
-function makeLookup(handlers: Record<string, (params: unknown, ctx: { mcpUuid: string }) => Promise<unknown>>): BatchHandlerLookup {
+function makeLookup(handlers: Record<string, (params: unknown) => Promise<unknown>>): BatchHandlerLookup {
     return name => handlers[name];
 }
 
 describe('browser_batch', () => {
     it('runs each action sequentially and collects ok results', async () => {
         const lookup = makeLookup({
-            navigate: (input, _ctx) => Promise.resolve({ kind: 'navigate', input }),
-            find:     (input, _ctx) => Promise.resolve({ kind: 'find', input }),
+            navigate: input => Promise.resolve({ kind: 'navigate', input }),
+            find:     input => Promise.resolve({ kind: 'find', input }),
         });
         const handler = buildBrowserBatchHandler(lookup);
         const result = await handler({
@@ -23,7 +24,7 @@ describe('browser_batch', () => {
                 { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
                 { name: 'find', input: { query: 'q', tabId: 1 } },
             ],
-        }, TEST_CTX);
+        });
         expect(result.results).toHaveLength(2);
         expect(result.results[0]?.ok).toBe(true);
         expect(result.results[1]?.ok).toBe(true);
@@ -31,9 +32,9 @@ describe('browser_batch', () => {
 
     it('stops at the first error and surfaces the typed payload', async () => {
         const lookup = makeLookup({
-            navigate: (_p, _ctx) => Promise.resolve({ ok: true }),
-            broken:   (_p, _ctx) => Promise.reject(new NotSupportedError('nope', { tool: 'broken' })),
-            after:    (_p, _ctx) => Promise.resolve({ ok: 'never-runs' }),
+            navigate: _p => Promise.resolve({ ok: true }),
+            broken:   _p => Promise.reject(new NotSupportedError('nope', { tool: 'broken' })),
+            after:    _p => Promise.resolve({ ok: 'never-runs' }),
         });
         const handler = buildBrowserBatchHandler(lookup);
         const result = await handler({
@@ -42,7 +43,7 @@ describe('browser_batch', () => {
                 { name: 'broken', input: {} },
                 { name: 'after', input: {} },
             ],
-        }, TEST_CTX);
+        });
         expect(result.results).toHaveLength(2);
         expect(result.results[0]?.ok).toBe(true);
         expect(result.results[1]?.ok).toBe(false);
@@ -55,8 +56,8 @@ describe('browser_batch', () => {
 
     it('M-02: omits stoppedAt when every action runs to completion', async () => {
         const lookup = makeLookup({
-            a: (_p, _ctx) => Promise.resolve({ ok: 'a' }),
-            b: (_p, _ctx) => Promise.resolve({ ok: 'b' }),
+            a: _p => Promise.resolve({ ok: 'a' }),
+            b: _p => Promise.resolve({ ok: 'b' }),
         });
         const handler = buildBrowserBatchHandler(lookup);
         const result = await handler({
@@ -64,7 +65,7 @@ describe('browser_batch', () => {
                 { name: 'a', input: {} },
                 { name: 'b', input: {} },
             ],
-        }, TEST_CTX);
+        });
         expect(result.results).toHaveLength(2);
         expect(result.results.every(r => r.ok)).toBe(true);
         expect(result.stoppedAt).toBeUndefined();
@@ -79,7 +80,7 @@ describe('browser_batch', () => {
         const handler = buildBrowserBatchHandler(makeLookup({}));
         let err!: UnknownToolError;
         await expect(
-            handler({ actions: [{ name: 'definitely_not_a_tool', input: {} }] }, TEST_CTX)
+            handler({ actions: [{ name: 'definitely_not_a_tool', input: {} }] })
                 .catch((e: unknown) => {
                     if(!(e instanceof UnknownToolError)) {
                         throw e;
@@ -103,7 +104,7 @@ describe('browser_batch', () => {
         // The unknown tool is the SECOND action; actionIndex must be 1, proving
         // the index tracks the offending sub-action's position, not always 0.
         const handler = buildBrowserBatchHandler(makeLookup({
-            tabs_context: (_p, _ctx) => Promise.resolve({ tabs: [] }),
+            tabs_context: _p => Promise.resolve({ tabs: [] }),
         }));
         let err!: UnknownToolError;
         await expect(
@@ -112,7 +113,7 @@ describe('browser_batch', () => {
                     { name: 'tabs_context', input: {} },
                     { name: 'definitely_not_a_tool', input: {} },
                 ],
-            }, TEST_CTX)
+            })
                 .catch((e: unknown) => {
                     if(!(e instanceof UnknownToolError)) {
                         throw e;
@@ -128,45 +129,32 @@ describe('browser_batch', () => {
         const handler = buildBrowserBatchHandler(makeLookup({}));
         await expect(handler({
             actions: [{ name: 'browser_batch', input: { actions: [] } }],
-        }, TEST_CTX)).rejects.toBeInstanceOf(InvalidParamsError);
+        })).rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for empty actions array', async () => {
         const handler = buildBrowserBatchHandler(makeLookup({}));
-        await expect(handler({ actions: [] }, TEST_CTX))
+        await expect(handler({ actions: [] }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('throws InvalidParamsError for non-string action name', async () => {
         const handler = buildBrowserBatchHandler(makeLookup({}));
-        await expect(handler({ actions: [{ name: 1, input: {} }] }, TEST_CTX))
+        await expect(handler({ actions: [{ name: 1, input: {} }] }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
 
     it('coerces missing input to an empty object', async () => {
         let captured: unknown;
         const lookup = makeLookup({
-            ping: (input, _ctx) => {
+            ping: (input) => {
                 captured = input;
                 return Promise.resolve({ ok: true });
             },
         });
         const handler = buildBrowserBatchHandler(lookup);
-        await handler({ actions: [{ name: 'ping', input: {} }] }, TEST_CTX);
+        await handler({ actions: [{ name: 'ping', input: {} }] });
         expect(captured).toEqual({});
-    });
-
-    it('forwards mcpUuid context to nested handlers', async () => {
-        let capturedCtx: { mcpUuid: string } | undefined;
-        const lookup = makeLookup({
-            ping: (_input, ctx) => {
-                capturedCtx = ctx;
-                return Promise.resolve({ ok: true });
-            },
-        });
-        const handler = buildBrowserBatchHandler(lookup);
-        await handler({ actions: [{ name: 'ping', input: {} }] }, { mcpUuid: 'mcp-abc' });
-        expect(capturedCtx?.mcpUuid).toBe('mcp-abc');
     });
 });
 
@@ -188,12 +176,12 @@ describe('browser_batch — navigate wait', () => {
             return { ok: true };
         };
         const lookup = makeLookup({
-            navigate: (_p, _ctx) => Promise.resolve({ tabId: 7, url: 'https://x.com' }),
+            navigate: _p => Promise.resolve({ tabId: 7, url: 'https://x.com' }),
         });
         const handler = buildBrowserBatchHandler(lookup, navWait);
         const result = await handler({
             actions: [{ name: 'navigate', input: { url: 'https://x.com', tabId: 7 } }],
-        }, TEST_CTX);
+        });
 
         expect(waitedFor).toEqual([7]);
         expect(result.results[0]?.ok).toBe(true);
@@ -208,11 +196,11 @@ describe('browser_batch — navigate wait', () => {
             resolveWait = () => resolve({ ok: true });
         });
         const lookup = makeLookup({
-            navigate: (_p, _ctx) => {
+            navigate: (_p) => {
                 order.push('navigate');
                 return Promise.resolve({ tabId: 1, url: 'https://x.com' });
             },
-            javascript_tool: (_p, _ctx) => {
+            javascript_tool: (_p) => {
                 order.push('js');
                 return Promise.resolve({ result: 'x.com' });
             },
@@ -223,7 +211,7 @@ describe('browser_batch — navigate wait', () => {
                 { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
                 { name: 'javascript_tool', input: { script: 'location.host', tabId: 1 } },
             ],
-        }, TEST_CTX);
+        });
 
         // Let navigate run.
         await Promise.resolve();
@@ -243,8 +231,8 @@ describe('browser_batch — navigate wait', () => {
         const navWait: NavWaitFn = async _tabId => ({ ok: false, reason: 'timeout' });
         let secondRan = false;
         const lookup = makeLookup({
-            navigate: (_p, _ctx) => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
-            find:     (_p, _ctx) => {
+            navigate: _p => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
+            find:     (_p) => {
                 secondRan = true;
                 return Promise.resolve({ elements: [] });
             },
@@ -255,7 +243,7 @@ describe('browser_batch — navigate wait', () => {
                 { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
                 { name: 'find', input: { query: 'q', tabId: 1 } },
             ],
-        }, TEST_CTX);
+        });
 
         // Both steps should have run.
         expect(result.results).toHaveLength(2);
@@ -270,8 +258,8 @@ describe('browser_batch — navigate wait', () => {
     it('annotates navigate step with waitedForLoad: false on tab_gone and continues', async () => {
         const navWait: NavWaitFn = async _tabId => ({ ok: false, reason: 'tab_gone' });
         const lookup = makeLookup({
-            navigate: (_p, _ctx) => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
-            find:     (_p, _ctx) => Promise.resolve({ elements: [] }),
+            navigate: _p => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
+            find:     _p => Promise.resolve({ elements: [] }),
         });
         const handler = buildBrowserBatchHandler(lookup, navWait);
         const result = await handler({
@@ -279,7 +267,7 @@ describe('browser_batch — navigate wait', () => {
                 { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
                 { name: 'find', input: { query: 'q', tabId: 1 } },
             ],
-        }, TEST_CTX);
+        });
 
         expect((result.results[0] as { waitedForLoad?: unknown }).waitedForLoad).toBe(false);
         expect(result.results[1]?.ok).toBe(true);
@@ -292,10 +280,10 @@ describe('browser_batch — navigate wait', () => {
             return { ok: true };
         };
         const lookup = makeLookup({
-            find: (_p, _ctx) => Promise.resolve({ elements: [] }),
+            find: _p => Promise.resolve({ elements: [] }),
         });
         const handler = buildBrowserBatchHandler(lookup, navWait);
-        await handler({ actions: [{ name: 'find', input: { query: 'q', tabId: 1 } }] }, TEST_CTX);
+        await handler({ actions: [{ name: 'find', input: { query: 'q', tabId: 1 } }] });
         expect(waitCalled).toBe(false);
     });
 
@@ -307,13 +295,13 @@ describe('browser_batch — navigate wait', () => {
         };
         const lookup = makeLookup({
             // Simulates a navigate call whose input has no tabId (malformed batch).
-            navigate: (_p, _ctx) => Promise.resolve({ tabId: 0, url: 'back' }),
+            navigate: _p => Promise.resolve({ tabId: 0, url: 'back' }),
         });
         const handler = buildBrowserBatchHandler(lookup, navWait);
         // Pass input without tabId to trigger the defensive branch.
         const result = await handler({
             actions: [{ name: 'navigate', input: { url: 'back' } }],
-        }, TEST_CTX);
+        });
         expect(waitCalled).toBe(false);
         expect(result.results[0]?.ok).toBe(true);
         expect((result.results[0] as { waitedForLoad?: unknown }).waitedForLoad).toBeUndefined();
@@ -321,8 +309,8 @@ describe('browser_batch — navigate wait', () => {
 
     it('works correctly without navWait (backwards-compatible)', async () => {
         const lookup = makeLookup({
-            navigate: (_p, _ctx) => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
-            find:     (_p, _ctx) => Promise.resolve({ elements: [] }),
+            navigate: _p => Promise.resolve({ tabId: 1, url: 'https://x.com' }),
+            find:     _p => Promise.resolve({ elements: [] }),
         });
         // No navWait passed — old behaviour.
         const handler = buildBrowserBatchHandler(lookup);
@@ -331,7 +319,7 @@ describe('browser_batch — navigate wait', () => {
                 { name: 'navigate', input: { url: 'https://x.com', tabId: 1 } },
                 { name: 'find', input: { query: 'q', tabId: 1 } },
             ],
-        }, TEST_CTX);
+        });
         expect(result.results).toHaveLength(2);
         expect(result.results[0]?.ok).toBe(true);
         expect(result.results[1]?.ok).toBe(true);
@@ -340,7 +328,7 @@ describe('browser_batch — navigate wait', () => {
 
 describe('browser_batch — full outputs of several over-limit reads', () => {
     /** A real `get_page_text` handler over a page of `chars` ASCII characters per tab. */
-    function pageTextHandler(charsByTab: Record<string, number>): (params: unknown, ctx: ToolHandlerContext) => Promise<unknown> {
+    function pageTextHandler(charsByTab: Record<string, number>): (params: unknown) => Promise<unknown> {
         const browser = createMockBrowserApi({
             executeScriptStub: (details: { target: { tabId: number } }) => {
                 const full = 'x'.repeat(charsByTab[details.target.tabId.toString()] ?? 0);
@@ -350,7 +338,7 @@ describe('browser_batch — full outputs of several over-limit reads', () => {
                 }];
             },
         });
-        return buildGetPageTextHandler({ browser, refMap });
+        return buildGetPageTextHandler({ browser });
     }
 
     interface Side { content: string, truncated: boolean }
@@ -362,7 +350,7 @@ describe('browser_batch — full outputs of several over-limit reads', () => {
         const lookup = makeLookup({ get_page_text: pageTextHandler({ '1': 6_000_000, '2': 6_000_000, '3': 6_000_000, '4': 6_000_000 }) });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [1, 2, 3, 4].map(tabId => ({ name: 'get_page_text', input: { tabId } })),
-        }, TEST_CTX);
+        });
 
         expect(result.results).toHaveLength(4);
         for(const entry of result.results) {
@@ -378,31 +366,16 @@ describe('browser_batch — full outputs of several over-limit reads', () => {
         const lookup = makeLookup({ get_page_text: pageTextHandler({ '1': 10, '2': 6_000_000 }) });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [{ name: 'get_page_text', input: { tabId: 1 } }, { name: 'get_page_text', input: { tabId: 2 } }],
-        }, TEST_CTX);
+        });
         expect(sideOf(result.results[0])).toBeUndefined();
         expect(sideOf(result.results[1])?.content.length).toBe(5_000_000);
-    });
-
-    it('hands every step the batch context unchanged', async () => {
-        const seen: Record<string, ToolHandlerContext> = {};
-        const record = (name: string) => (_p: unknown, ctx: ToolHandlerContext): Promise<unknown> => {
-            seen[name] = ctx;
-            return Promise.resolve({ ok: name });
-        };
-        const lookup = makeLookup({ navigate: record('navigate'), read_page: record('read_page'), get_page_text: record('get_page_text') });
-        await buildBrowserBatchHandler(lookup)({
-            actions: [{ name: 'navigate', input: {} }, { name: 'read_page', input: {} }, { name: 'get_page_text', input: {} }],
-        }, TEST_CTX);
-        expect(seen.navigate).toBe(TEST_CTX);
-        expect(seen.read_page).toBe(TEST_CTX);
-        expect(seen.get_page_text).toBe(TEST_CTX);
     });
 
     it('keeps every read\'s file when screenshots make the response larger than 16 MiB', async () => {
         const bigImage = `data:image/png;base64,${'A'.repeat(10_000_000)}`;
         const lookup = makeLookup({
             get_page_text: pageTextHandler({ '1': 6_000_000, '2': 6_000_000 }),
-            computer:      (_p, _ctx) => Promise.resolve({ action: 'screenshot', imageId: 'img_1', format: 'png', dataUrl: bigImage }),
+            computer:      _p => Promise.resolve({ action: 'screenshot', imageId: 'img_1', format: 'png', dataUrl: bigImage }),
         });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [
@@ -410,11 +383,93 @@ describe('browser_batch — full outputs of several over-limit reads', () => {
                 { name: 'get_page_text', input: { tabId: 2 } },
                 { name: 'computer', input: { action: 'screenshot', tabId: 1 } },
             ],
-        }, TEST_CTX);
+        });
 
         expect(result.results.map(r => r.ok)).toEqual([true, true, true]);
         expect(sideOf(result.results[0])?.content.length).toBe(5_000_000);
         expect(sideOf(result.results[1])?.content.length).toBe(5_000_000);
         expect((result.results[2] as { result: { dataUrl: string } }).result.dataUrl).toBe(bigImage);
+    });
+});
+
+describe('browser_batch — ref steps share the global high-water mark', () => {
+    /**
+     * A stub page: one ISOLATED-world registry whose numbering follows the
+     * contract (new number = max(counter, hwm) + 1), answering the three
+     * injected shapes the ref handlers send.
+     */
+    function fakePage(): { stub: (details: { args: unknown[] }) => unknown, state: { counter: number } } {
+        const state = { counter: 0 };
+        const allocate = (hwm: number): number => {
+            state.counter = Math.max(state.counter, hwm) + 1;
+            return state.counter;
+        };
+        const stub = (details: { args: unknown[] }): unknown => {
+            const args = details.args[0] as Record<string, unknown>;
+            if('depth' in args) {
+                const root = allocate(args.hwm as number);
+                const child = allocate(args.hwm as number);
+                const node = (n: number): object => ({ refId: `ref_${n.toString()}`, tagName: 'DIV', role: 'div', name: '', attributes: {}, children: [] });
+                return [{ result: { root: { ...node(root), children: [node(child)] }, truncated: false, url: 'https://x.com/', title: 'X', counter: state.counter } }];
+            }
+            if('query' in args) {
+                const n = allocate(args.hwm as number);
+                return [{ result: { matches: [{ refId: `ref_${n.toString()}`, tagName: 'A', text: '', role: 'link', attributes: {} }], total: 1, counter: state.counter } }];
+            }
+            // form_input: nothing numbered above the registry counter resolves.
+            return [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: state.counter } }];
+        };
+        return { stub, state };
+    }
+
+    function realLookup(browser: ReturnType<typeof createMockBrowserApi>): BatchHandlerLookup {
+        return makeLookup({
+            read_page:  buildReadPageHandler({ browser, refHwm }),
+            find:       buildFindHandler({ browser, refHwm }),
+            form_input: buildFormInputHandler({ browser, refHwm }),
+        });
+    }
+
+    it('numbers refs across steps and across batches without collisions, and classifies misses by the shared mark', async () => {
+        const page = fakePage();
+        const browser = createMockBrowserApi({ executeScriptStub: page.stub });
+        const batch = buildBrowserBatchHandler(realLookup(browser));
+        const first = await batch({
+            actions: [
+                { name: 'read_page', input: { tabId: 1 } },
+                { name: 'find', input: { query: 'link', tabId: 1 } },
+            ],
+        });
+        // A second batch (any MCP session): numbering continues above what the
+        // first was given.
+        const second = await batch({
+            actions: [
+                { name: 'find', input: { query: 'link', tabId: 1 } },
+                { name: 'form_input', input: { ref: 'ref_3', value: 'x', tabId: 1 } },
+                { name: 'form_input', input: { ref: 'ref_4', value: 'x', tabId: 1 } },
+            ],
+        });
+
+        const read = (first.results[0] as { result: { root: { refId: string, children: { refId: string }[] } } }).result.root;
+        const found = (first.results[1] as { result: { matches: { refId: string }[] } }).result.matches;
+        expect([read.refId, read.children[0]?.refId, found[0]?.refId]).toEqual(['ref_1', 'ref_2', 'ref_3']);
+        const foundB = (second.results[0] as { result: { matches: { refId: string }[] } }).result.matches;
+        expect(foundB[0]?.refId).toBe('ref_4');
+        expect(refHwm.get()).toBe(4);
+        // ref_3 <= mark: stale.
+        expect((second.results[1] as { ok: boolean, error: { code: string } }).error.code).toBe('ref_stale');
+        expect(second.stoppedAt).toBe(1);
+        // The mark is the page's counter; nothing above it exists yet.
+        const [findSecondCall] = browser.calls.executeScript.slice(2, 3);
+        expect((findSecondCall?.args[0] as { hwm: number }).hwm).toBe(3);
+    });
+
+    it('a ref above the mark is ref_unknown', async () => {
+        const page = fakePage();
+        const browser = createMockBrowserApi({ executeScriptStub: page.stub });
+        const result = await buildBrowserBatchHandler(realLookup(browser))({
+            actions: [{ name: 'form_input', input: { ref: 'ref_1', value: 'x', tabId: 1 } }],
+        });
+        expect((result.results[0] as { error: { code: string } }).error.code).toBe('ref_unknown');
     });
 });

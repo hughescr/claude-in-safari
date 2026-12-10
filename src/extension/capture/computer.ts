@@ -9,7 +9,7 @@
  * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab` |
  * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s — **not alarm-safe, see note below** |
  * | `scroll`          | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic WheelEvent + `scrollBy` fallback |
- * | `scroll_to`       | implemented (JS, primary) | ref-map → `scrollIntoView` (JS-only, no fast-path) |
+ * | `scroll_to`       | implemented (JS, primary) | ref registry lookup → `scrollIntoView` (JS-only, no fast-path) |
  * | `hover`           | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic pointer/mouse enter+move fallback |
  * | `type`            | implemented (Swift `InputEventBridge`, primary) — JS `execCommand` impl below is a fallback |
  * | `key`             | implemented (Swift `InputEventBridge`, primary) — JS throws `NotSupportedError` if reached |
@@ -79,28 +79,31 @@ import {
     InvalidParamsError,
     InvariantViolationError,
     NotSupportedError,
-    RefStaleError,
-    RefUnknownError,
     TabNotFoundError
 } from '../../errors';
-import { type RefMap, validateRefId } from '../../shared';
+import {
+    type ExecuteScriptBrowserApi,
+    type ExecuteScriptFrameResult,
+    type RefHwm,
+    refMissError,
+    refNumber,
+    validateRefId
+} from '../../shared';
 import { isObject } from '../../utils';
+import {
+    devicePixelRatioInjected,
+    refCoordinateInjected,
+    windowScreenOriginInjected
+} from './injected-coordinates';
 import {
     type InjectedClickArgs,
     type InjectedClickDefaults,
-    type InjectedClickResult,
     type InjectedCoordinateClickArgs,
-    type InjectedCoordinateClickResult,
     type InjectedDragArgs,
-    type InjectedDragResult,
     type InjectedHoverArgs,
-    type InjectedHoverResult,
     type InjectedScrollArgs,
-    type InjectedScrollResult,
     type InjectedScrollToArgs,
-    type InjectedScrollToResult,
     type InjectedTypeArgs,
-    type InjectedTypeResult,
     clickInjected,
     coordinateClickInjected,
     dragInjected,
@@ -111,21 +114,8 @@ import {
 } from './injected-scroll';
 import { type CaptureBrowserApi, captureTabScreenshot } from './screenshot';
 
-interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
-
 /** Aggregate browser API surface used by computer. */
-export interface ComputerBrowserApi extends CaptureBrowserApi {
-    scripting: {
-        executeScript: <T, A extends unknown[]>(
-            details: {
-                target: { tabId: number, allFrames?: boolean }
-                func:   (...args: A) => T
-                args:   A
-                world?: 'MAIN' | 'ISOLATED'
-            }
-        ) => Promise<ExecuteScriptFrameResult<T>[]>
-    }
-}
+export type ComputerBrowserApi = CaptureBrowserApi & ExecuteScriptBrowserApi;
 
 /**
  * Optional `tabs.update` shape used by the `_resolveOnly` path to
@@ -346,8 +336,8 @@ function parseParams(raw: unknown): ComputerParams {
         // Allowlist enforcement at the boundary: every ref-accepting computer
         // action (left_click, right_click, double_click, triple_click,
         // left_click_drag, scroll_to, hover) must reject anything outside
-        // `ref_<digits>` before the value is forwarded to the per-tab
-        // ref-map. See `validateRefId` docstring for the threat model.
+        // `ref_<digits>` before its number is sent to the page as a
+        // registry key. See `validateRefId` docstring for the threat model.
         validateRefId(ref, 'computer');
         out.ref = ref;
     }
@@ -371,7 +361,8 @@ function parseTuple(value: unknown, length: 2 | 4, field: string): readonly numb
 
 interface ComputerHandlerDeps {
     browser:     ComputerBrowserApi
-    refMap:      RefMap
+    /** The global ref high-water mark (`refHwm` singleton in production). */
+    refHwm:      RefHwm
     /** Override `setTimeout` for `wait` action. Tests pass a deterministic stub. */
     setTimeout?: (cb: () => void, ms: number) => unknown
     /**
@@ -411,24 +402,34 @@ function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], action: string, t
  * in MAIN since they hit-test via `elementFromPoint` and don't need the
  * ISOLATED-world registry. Ref-bearing actions (left_click(ref:),
  * hover(ref:), scroll_to, _resolveOnly with ref) run in ISOLATED because
- * the `__csc_ref_registry__v1` WeakMap that resolves `inj_<N>` keys lives
- * on the extension content-script global — MAIN has no visibility into
- * it. See commits a9a3cf4 + b1929ec for the security rationale behind
- * placing the registry in ISOLATED.
+ * the ref registry (`__csc_ref_registry__v3`) lives on the extension
+ * content-script global — MAIN has no visibility into it, and the page
+ * cannot read or tamper with it.
+ *
+ * A "no tab with id" rejection becomes a `TabNotFoundError` for
+ * `computer.<action>`; any other rejection is rethrown as it is.
  */
-function callExecuteScript<T, A extends unknown[]>(
+async function callExecuteScript<T, A extends unknown[]>(
     deps: ComputerHandlerDeps,
+    action: string,
     tabId: number,
     func: (...args: A) => T,
     args: A,
     world: 'MAIN' | 'ISOLATED' = 'MAIN'
 ): Promise<ExecuteScriptFrameResult<T>[]> {
-    return deps.browser.scripting.executeScript<T, A>({
-        target: { tabId },
-        func,
-        args,
-        world,
-    });
+    try {
+        return await deps.browser.scripting.executeScript<T, A>({
+            target: { tabId },
+            func,
+            args,
+            world,
+        });
+    } catch (err) {
+        if(err instanceof Error && /no tab with id/i.test(err.message)) {
+            throw new TabNotFoundError(`computer.${action}: tab ${tabId.toString()} not found`, { tabId });
+        }
+        throw err;
+    }
 }
 
 interface ComputerResult {
@@ -455,7 +456,7 @@ interface ComputerResult {
     saveToDiskRequested?: boolean
     /** Present for click actions: synthetic-event success + resolved center. */
     clicked?:             boolean
-    /** Echo of the resolved ref (click via ref-map). */
+    /** Echo of the resolved ref (ref-based click). */
     ref?:                 string
     /** Resolved viewport-center coordinate after a ref-based click. */
     coordinate?:          readonly [number, number]
@@ -546,12 +547,11 @@ interface ComputerResult {
     region?:              readonly [number, number, number, number]
 }
 
-export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ComputerResult> {
+export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown) => Promise<ComputerResult> {
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     const cropImageFn = deps.cropImage ?? defaultCropImage;
-    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<ComputerResult> => {
+    return async (rawParams: unknown): Promise<ComputerResult> => {
         const parsed = parseParams(rawParams);
-        const mcpUuid = ctx.mcpUuid;
         // Dispatcher-internal "resolve only" short-circuit. The Swift
         // dispatcher invokes this to (a) resolve a `ref` to its rect
         // center, AND/OR (b) fetch the target tab's viewport screen
@@ -562,7 +562,7 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
         // with no coordinate, where Swift only needs the rect to
         // identify the AX window).
         if(parsed.resolveOnly === true) {
-            return doResolveOnly(parsed, deps, mcpUuid);
+            return doResolveOnly(parsed, deps);
         }
         switch(parsed.action) {
             case 'screenshot': {
@@ -575,10 +575,10 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
                 return doScroll(parsed, deps);
             }
             case 'scroll_to': {
-                return doScrollTo(parsed, deps, mcpUuid);
+                return doScrollTo(parsed, deps);
             }
             case 'hover': {
-                return doHover(parsed, deps, mcpUuid);
+                return doHover(parsed, deps);
             }
             case 'type': {
                 return doType(parsed, deps);
@@ -594,7 +594,7 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
             case 'right_click':
             case 'double_click':
             case 'triple_click': {
-                return doClick(parsed.action, parsed, deps, mcpUuid);
+                return doClick(parsed.action, parsed, deps);
             }
             case 'left_click_drag': {
                 return doDrag(parsed, deps);
@@ -666,15 +666,7 @@ async function doScroll(
     if(params.modifiers !== undefined) {
         args.modifiers = params.modifiers;
     }
-    let frames: ExecuteScriptFrameResult<InjectedScrollResult>[];
-    try {
-        frames = await callExecuteScript(deps, params.tabId, scrollInjected, [args]);
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`computer.scroll: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
-        }
-        throw err;
-    }
+    const frames = await callExecuteScript(deps, 'scroll', params.tabId, scrollInjected, [args]);
     const result = unwrapFrame(frames, 'scroll', params.tabId);
     return {
         action:    'scroll',
@@ -686,84 +678,41 @@ async function doScroll(
 
 async function doScrollTo(
     params: ComputerParams,
-    deps: ComputerHandlerDeps,
-    mcpUuid: string
+    deps: ComputerHandlerDeps
 ): Promise<ComputerResult> {
     if(params.ref === undefined) {
         throw new InvalidParamsError('computer.scroll_to: ref is required');
     }
-    const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
-    if(entry === undefined) {
-        // L-02: the ref passed `validateRefId` (well-formed `ref_<digits>`)
-        // but the background `RefMap` has no record of it for this
-        // (tab, mcp) scope — the model invented it, copied across scopes,
-        // or the scope was evicted. Distinct from `RefStaleError` which
-        // means the entry existed but the live DOM is gone. The model
-        // recovers in both cases by re-issuing `read_page` / `find`, but
-        // the precise code lets it surface a better diagnostic.
-        throw new RefUnknownError(
-            `computer.scroll_to: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
-            { ref: params.ref, tabId: params.tabId }
-        );
-    }
-    // `entry.selector` is the ISOLATED-world registry key (`inj_<N>`),
-    // not a CSS selector (field name is legacy from before b1929ec moved
-    // the registry into ISOLATED).
-    const args: InjectedScrollToArgs = { refKey: entry.selector };
-    let frames: ExecuteScriptFrameResult<InjectedScrollToResult>[];
-    try {
-        // ISOLATED world: `__csc_ref_registry__v1` resolution lives there.
-        frames = await callExecuteScript(deps, params.tabId, scrollToInjected, [args], 'ISOLATED');
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`computer.scroll_to: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
-        }
-        throw err;
-    }
+    const args: InjectedScrollToArgs = { ref: refNumber(params.ref) };
+    // ISOLATED world: the ref registry lives there.
+    const frames = await callExecuteScript(deps, 'scroll_to', params.tabId, scrollToInjected, [args], 'ISOLATED');
     const result = unwrapFrame(frames, 'scroll_to', params.tabId);
+    deps.refHwm.observe(result.counter);
     if(!result.scrolled) {
-        // L-02: the RefMap entry existed but the ISOLATED registry lookup
-        // came back empty — the page rerendered between `read_page` /
-        // `find` and now. Distinct from `ref_unknown` (no map entry); the
-        // model can use the difference to decide whether to re-read the
-        // page or double-check the id it sent.
-        throw new RefStaleError(
-            `computer.scroll_to: ref "${params.ref}" is stale — the DOM element is no longer attached`,
-            { ref: params.ref, tabId: params.tabId, reason: result.reason }
+        throw refMissError(
+            'computer.scroll_to',
+            params.ref,
+            params.tabId,
+            deps.refHwm.get(),
+            result.reason ?? 'element-not-found'
         );
     }
-    const out: ComputerResult = {
+    return {
         action:   'scroll_to',
         tabId:    params.tabId,
         scrolled: result.scrolled,
     };
-    if(result.reason !== undefined) {
-        out.reason = result.reason;
-    }
-    return out;
 }
 
 async function doHover(
     params: ComputerParams,
-    deps: ComputerHandlerDeps,
-    mcpUuid: string
+    deps: ComputerHandlerDeps
 ): Promise<ComputerResult> {
     const args: InjectedHoverArgs = {};
     const ref = params.ref;
     const usingRef = typeof ref === 'string';
     if(usingRef) {
-        const entry = deps.refMap.resolve(params.tabId, mcpUuid, ref);
-        if(entry === undefined) {
-            // L-02: well-formed but no RefMap entry — emit `ref_unknown`
-            // so the model can distinguish "id never existed" from
-            // "id existed but DOM moved" (`ref_stale`, below).
-            throw new RefUnknownError(
-                `computer.hover: ref "${ref}" not found for tab ${params.tabId.toString()}`,
-                { ref, tabId: params.tabId }
-            );
-        }
-        // Registry key (`inj_<N>`), not CSS — field name is legacy.
-        args.refKey = entry.selector;
+        args.ref = refNumber(ref);
     } else if(params.coordinate === undefined) {
         throw new InvalidParamsError('computer.hover: either ref or coordinate is required');
     } else {
@@ -773,29 +722,25 @@ async function doHover(
     if(params.modifiers !== undefined) {
         args.modifiers = params.modifiers;
     }
-    let frames: ExecuteScriptFrameResult<InjectedHoverResult>[];
-    try {
-        // Ref path runs in ISOLATED (registry lookup); coordinate path
-        // runs in MAIN (uses `elementFromPoint`, doesn't touch registry).
-        const world: 'MAIN' | 'ISOLATED' = usingRef ? 'ISOLATED' : 'MAIN';
-        frames = await callExecuteScript(deps, params.tabId, hoverInjected, [args], world);
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`computer.hover: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
-        }
-        throw err;
-    }
+    // Ref path runs in ISOLATED (registry lookup); coordinate path
+    // runs in MAIN (uses `elementFromPoint`, doesn't touch registry).
+    const world: 'MAIN' | 'ISOLATED' = usingRef ? 'ISOLATED' : 'MAIN';
+    const frames = await callExecuteScript(deps, 'hover', params.tabId, hoverInjected, [args], world);
     const result = unwrapFrame(frames, 'hover', params.tabId);
+    if(result.counter !== undefined) {
+        deps.refHwm.observe(result.counter);
+    }
     if(!result.hovered && usingRef) {
-        // Ref-based hover where the live DOM no longer holds the element.
+        // Ref-based hover where the page no longer holds the element.
         // Coordinate-based hover staying with the soft `{hovered:false}`
         // path is intentional: a coordinate that lands on whitespace is a
-        // legitimate user query, not a stale ref. Refs, by contrast, were
-        // earned via `read_page` and silent failure would leave the model
-        // with no recovery path other than refetching anyway.
-        throw new RefStaleError(
-            `computer.hover: ref "${ref}" is stale — the DOM element is no longer attached`,
-            { ref, tabId: params.tabId, reason: result.reason }
+        // legitimate user query, not a stale ref.
+        throw refMissError(
+            'computer.hover',
+            ref,
+            params.tabId,
+            deps.refHwm.get(),
+            result.reason === 'disconnected' ? 'disconnected' : 'element-not-found'
         );
     }
     const out: ComputerResult = {
@@ -817,15 +762,7 @@ async function doType(
         throw new InvalidParamsError('computer.type: text is required');
     }
     const args: InjectedTypeArgs = { text: params.text };
-    let frames: ExecuteScriptFrameResult<InjectedTypeResult>[];
-    try {
-        frames = await callExecuteScript(deps, params.tabId, typeInjected, [args]);
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`computer.type: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
-        }
-        throw err;
-    }
+    const frames = await callExecuteScript(deps, 'type', params.tabId, typeInjected, [args]);
     const result = unwrapFrame(frames, 'type', params.tabId);
     if(!result.typed) {
         throw new NotSupportedError(
@@ -880,8 +817,8 @@ const CLICK_KIND_BY_ACTION: Readonly<Record<ClickAction, InjectedClickArgs['kind
  *
  * Coordinate path: injects {@link coordinateClickInjected} which does
  * hit-testing via `elementFromPoint` and dispatches on the resolved element.
- * Ref path: resolves selector via the per-tab ref-map, then injects
- * {@link clickInjected} which scrolls the element into view and dispatches
+ * Ref path: passes the ref's number to {@link clickInjected}, which looks it
+ * up in the page's ref registry, scrolls the element into view and dispatches
  * on it.
  */
 /** Coordinate-based click path for doClick. */
@@ -897,18 +834,7 @@ async function doCoordinateClick(
         y:         params.coordinate[1],
         modifiers: params.modifiers,
     };
-    let frames: ExecuteScriptFrameResult<InjectedCoordinateClickResult>[];
-    try {
-        frames = await callExecuteScript(deps, params.tabId, coordinateClickInjected, [args]);
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer.${action}: tab ${params.tabId.toString()} not found`,
-                { tabId: params.tabId }
-            );
-        }
-        throw err;
-    }
+    const frames = await callExecuteScript(deps, action, params.tabId, coordinateClickInjected, [args]);
     const result = unwrapFrame(frames, action, params.tabId);
     const out: ComputerResult = {
         action,
@@ -930,47 +856,26 @@ async function doRefClick(
     action: ClickAction,
     params: ComputerParams & { ref: string },
     deps: ComputerHandlerDeps,
-    mcpUuid: string,
     kind: InjectedClickArgs['kind']
 ): Promise<ComputerResult> {
-    const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
-    if(entry === undefined) {
-        // L-02: no RefMap entry → `ref_unknown`. See doScrollTo / doHover.
-        throw new RefUnknownError(
-            `computer.${action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
-            { ref: params.ref, tabId: params.tabId }
-        );
-    }
-    // entry.selector is an ISOLATED registry key (`inj_<N>`); the legacy
-    // field name predates the registry's move into ISOLATED.
     const args: InjectedClickArgs = {
         kind,
-        refKey:    entry.selector,
+        ref:       refNumber(params.ref),
         modifiers: params.modifiers,
     };
-    let frames: ExecuteScriptFrameResult<InjectedClickResult>[];
-    try {
-        // ISOLATED: clickInjected resolves the ref via the registry; the
-        // synthetic event dispatch reaches all listeners regardless of
-        // world because both worlds share the same live DOM.
-        frames = await callExecuteScript(deps, params.tabId, clickInjected, [args], 'ISOLATED');
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer.${action}: tab ${params.tabId.toString()} not found`,
-                { tabId: params.tabId }
-            );
-        }
-        throw err;
-    }
+    // ISOLATED: clickInjected resolves the ref via the registry; the
+    // synthetic event dispatch reaches all listeners regardless of
+    // world because both worlds share the same live DOM.
+    const frames = await callExecuteScript(deps, action, params.tabId, clickInjected, [args], 'ISOLATED');
     const result = unwrapFrame(frames, action, params.tabId);
+    deps.refHwm.observe(result.counter);
     if(!result.clicked) {
-        // L-02: RefMap had the entry but the ISOLATED registry no longer
-        // has a live element for that key — page rerendered / element
-        // GC'd. `ref_stale` so the model knows to re-read.
-        throw new RefStaleError(
-            `computer.${action}: ref "${params.ref}" is stale — the DOM element is no longer attached`,
-            { ref: params.ref, tabId: params.tabId, reason: result.reason }
+        throw refMissError(
+            `computer.${action}`,
+            params.ref,
+            params.tabId,
+            deps.refHwm.get(),
+            result.reason === 'disconnected' ? 'disconnected' : 'element-not-found'
         );
     }
     const out: ComputerResult = {
@@ -994,8 +899,7 @@ async function doRefClick(
 async function doClick(
     action: ClickAction,
     params: ComputerParams,
-    deps: ComputerHandlerDeps,
-    mcpUuid: string
+    deps: ComputerHandlerDeps
 ): Promise<ComputerResult> {
     const kind = CLICK_KIND_BY_ACTION[action];
 
@@ -1008,7 +912,7 @@ async function doClick(
             { tool: 'computer', action }
         );
     }
-    return doRefClick(action, params as ComputerParams & { ref: string }, deps, mcpUuid, kind);
+    return doRefClick(action, params as ComputerParams & { ref: string }, deps, kind);
 }
 
 /**
@@ -1028,8 +932,8 @@ async function doClick(
  *      so `window.screenX/Y` reflects the right tab. `active` does NOT
  *      bring Safari to the foreground (`focused: true` would — we
  *      never set it).
- *   2. If a `ref` was supplied: resolves the selector in the page
- *      world, takes the element's bounding-rect center as the viewport
+ *   2. If a `ref` was supplied: looks it up in the page's ref registry
+ *      (ISOLATED world), takes the element's bounding-rect center as the viewport
  *      coordinate.
  *   3. If a `coordinate` was supplied by Swift: uses it verbatim as
  *      the viewport coordinate.
@@ -1057,8 +961,7 @@ async function doClick(
 // eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- mouse fast-path predicate; CLAUDE.md forbids restructuring control flow on this path (no foreground-raising/activation may be added); extracting helpers would require passing sensitive params through additional call sites
 async function doResolveOnly(
     params: ComputerParams,
-    deps: ComputerHandlerDeps,
-    mcpUuid: string
+    deps: ComputerHandlerDeps
 ): Promise<ComputerResult> {
     // Activate the requested tab in its window so `window.screenX/Y`
     // computation later runs in the (now-active) target tab's world.
@@ -1128,22 +1031,12 @@ async function doResolveOnly(
     }
 
     // Decide the viewport coordinate Swift wants translated:
-    //   - ref-based:    look up the selector, take rect-center.
+    //   - ref-based:    look the ref up in the registry, take rect-center.
     //   - coord-based:  Swift's supplied `params.coordinate`.
     //   - type/key:     no viewport coord; we still return windowMatchURL.
     const viewportCoord: readonly [number, number] | undefined = params.coordinate;
     if(typeof params.ref === 'string') {
-        const entry = deps.refMap.resolve(params.tabId, mcpUuid, params.ref);
-        if(entry === undefined) {
-            // L-02: well-formed ref but no RefMap entry → `ref_unknown`.
-            throw new RefUnknownError(
-                `computer.${params.action}: ref "${params.ref}" not found for tab ${params.tabId.toString()}`,
-                { ref: params.ref, tabId: params.tabId }
-            );
-        }
-        // entry.selector is the ISOLATED registry key (`inj_<N>`); the
-        // injectRefCoordinate hop runs in ISOLATED to resolve it.
-        const refResult = await injectRefCoordinate(entry.selector, params, deps);
+        const refResult = await injectRefCoordinate(params.ref, params, deps);
         const out: ComputerResult = {
             action:     params.action,
             tabId:      params.tabId,
@@ -1215,6 +1108,28 @@ async function doResolveOnly(
  * the full rationale (the short version: Web Extension window ids
  * and Safari AppleScript window ids are different numbers).
  */
+/**
+ * `get(tabId)` (a bound `tabs.get`), as a positive existence probe: any
+ * rejection (Chrome "no tab with id", Safari "Extension does not have access
+ * to this frame", etc.) or an absent tab (some polyfills resolve to
+ * `undefined` / `null`) means the tab is gone, a `TabNotFoundError`.
+ */
+async function getExistingTab<T extends object>(
+    get: (tabId: number) => Promise<T | null | undefined>,
+    tabId: number
+): Promise<T> {
+    let tab: T | null | undefined;
+    try {
+        tab = await get(tabId);
+    } catch{
+        tab = undefined;
+    }
+    if(tab === undefined || tab === null) {
+        throw new TabNotFoundError(`computer: tab ${tabId.toString()} not found`, { tabId });
+    }
+    return tab;
+}
+
 async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promise<string | undefined> {
     interface TabsGetLike {
         get?: (tabId: number) => Promise<{ url?: string } | null | undefined>
@@ -1224,24 +1139,7 @@ async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promis
     if(tabs === undefined || typeof tabs.get !== 'function') {
         return undefined;
     }
-    let tab: { url?: string } | null | undefined;
-    try {
-        tab = await tabs.get(tabId);
-    } catch{
-        // Any rejection (Chrome "no tab with id", Safari "Extension does not
-        // have access to this frame", etc.) means the tab is gone.
-        throw new TabNotFoundError(
-            `computer: tab ${tabId.toString()} not found`,
-            { tabId }
-        );
-    }
-    if(tab === undefined || tab === null) {
-        // Some polyfills resolve to undefined/null for an absent tab.
-        throw new TabNotFoundError(
-            `computer: tab ${tabId.toString()} not found`,
-            { tabId }
-        );
-    }
+    const tab = await getExistingTab(tabs.get.bind(tabs), tabId);
     // Tab exists — best-effort URL lookup; about:blank / mid-load tabs
     // have no readable URL yet, return undefined rather than throwing.
     if(typeof tab.url === 'string' && tab.url.length > 0) {
@@ -1320,24 +1218,7 @@ async function lookupActiveTabInRequestedWindow(
         return {};
     }
     let windowId: number | undefined;
-    let tab: TabRecord | null | undefined;
-    try {
-        tab = await tabs.get(tabId);
-    } catch{
-        // Any rejection (Chrome "no tab with id", Safari "Extension does not
-        // have access to this frame", etc.) means the tab is gone.
-        throw new TabNotFoundError(
-            `computer: tab ${tabId.toString()} not found`,
-            { tabId }
-        );
-    }
-    if(tab === undefined || tab === null) {
-        // Some polyfills resolve to undefined/null for an absent tab.
-        throw new TabNotFoundError(
-            `computer: tab ${tabId.toString()} not found`,
-            { tabId }
-        );
-    }
+    const tab = await getExistingTab(tabs.get.bind(tabs), tabId);
     if(typeof tab.windowId === 'number') {
         windowId = tab.windowId;
     }
@@ -1347,76 +1228,31 @@ async function lookupActiveTabInRequestedWindow(
     return queryActiveInWindow(tabs as LookupTabsAPI & { query: NonNullable<LookupTabsAPI['query']> }, windowId);
 }
 
-/** Page-world result from {@link refCoordinateInjected}. */
-interface RefCoordinateResult {
-    found:    boolean
-    x?:       number
-    y?:       number
-    visible?: boolean
-    reason?:  string
-    /**
-     * The screen-space X origin of the viewport's **top-left corner**
-     * (not the outer window's top-left corner). Computed in the page
-     * world as `window.screenX + (window.outerWidth - window.innerWidth)`.
-     * On Safari with no left/right chrome (which is always the case on
-     * macOS Safari — all chrome is at the top), this equals
-     * `window.screenX` exactly. Kept general so right-sidebar or detached
-     * toolbar layouts continue to work without code changes.
-     *
-     * Omitted only when the page is cross-origin-locked-down enough to
-     * hide the window geometry properties — the resolve hop treats that
-     * as a fatal failure since there's no sandbox-compatible fallback.
-     */
-    screenX?: number
-    /**
-     * The screen-space Y origin of the viewport's **top-left corner**
-     * (not the outer window's top-left corner). Computed in the page
-     * world as `window.screenY + (window.outerHeight - window.innerHeight)`.
-     * This accounts for all browser chrome at the top of the window
-     * (tab bar, address bar, bookmarks bar, etc.) so that adding
-     * `clientY` to this value yields the true screen Y of the pointer.
-     *
-     * Empirical verification (single maximised Safari 26 window):
-     *   window.screenY=39, outerHeight=1290, innerHeight=1238 → screenY=91
-     *   A real human click at clientY=613 recorded event.screenY=704
-     *   704 = 91 + 613 ✓
-     */
-    screenY?: number
-}
-
 /**
  * Inject {@link refCoordinateInjected} for a ref-bearing resolve.
- * Maps "element gone" to `InvalidRefError` so the model knows to
+ * Maps an unresolved ref to `ref_stale` / `ref_unknown` so the model knows to
  * re-issue `read_page`; maps "no tab" to `TabNotFoundError`.
  */
 async function injectRefCoordinate(
-    refKey: string,
+    ref: string,
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<{ x: number, y: number, visible: boolean, screenX?: number, screenY?: number }> {
-    let frames: ExecuteScriptFrameResult<RefCoordinateResult>[];
-    try {
-        // ISOLATED: refCoordinateInjected resolves `inj_<N>` via the
-        // `__csc_ref_registry__v1` WeakMap, which only exists in the
-        // extension's ISOLATED world. window.screenX/Y are equally
-        // readable from ISOLATED.
-        frames = await callExecuteScript(deps, params.tabId, refCoordinateInjected, [{ refKey }], 'ISOLATED');
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer.${params.action}: tab ${params.tabId.toString()} not found`,
-                { tabId: params.tabId }
-            );
-        }
-        throw err;
-    }
+    // ISOLATED: refCoordinateInjected looks the ref up in the registry,
+    // which only exists in the extension's ISOLATED world.
+    // window.screenX/Y are equally readable from ISOLATED.
+    const frames = await callExecuteScript(deps, params.action, params.tabId, refCoordinateInjected, [{ ref: refNumber(ref) }], 'ISOLATED');
     const result = unwrapFrame(frames, params.action, params.tabId);
+    if(result.counter !== undefined) {
+        deps.refHwm.observe(result.counter);
+    }
     if(!result.found || result.x === undefined || result.y === undefined) {
-        // L-02: RefMap had the entry but the registry lookup came back
-        // empty → page rerendered / element GC'd. `ref_stale`.
-        throw new RefStaleError(
-            `computer.${params.action}: ref "${params.ref ?? ''}" is stale — the DOM element is no longer attached`,
-            { ref: params.ref, tabId: params.tabId, reason: result.reason }
+        throw refMissError(
+            `computer.${params.action}`,
+            ref,
+            params.tabId,
+            deps.refHwm.get(),
+            result.reason ?? 'element-not-found'
         );
     }
     return {
@@ -1437,105 +1273,9 @@ async function injectWindowScreenOrigin(
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<{ screenX?: number, screenY?: number }> {
-    let frames: ExecuteScriptFrameResult<RefCoordinateResult>[];
-    try {
-        frames = await callExecuteScript(deps, params.tabId, windowScreenOriginInjected, []);
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer.${params.action}: tab ${params.tabId.toString()} not found`,
-                { tabId: params.tabId }
-            );
-        }
-        throw err;
-    }
+    const frames = await callExecuteScript(deps, params.action, params.tabId, windowScreenOriginInjected, []);
     const result = unwrapFrame(frames, params.action, params.tabId);
     return { screenX: result.screenX, screenY: result.screenY };
-}
-
-/**
- * Inject-into-page-world: report the **viewport's** screen-space
- * top-left origin for the target tab's window. No element resolution.
- * The shared {@link RefCoordinateResult} shape carries `found: true`
- * as a no-op sentinel (the type wasn't worth splitting for one field).
- *
- * ### Why not just `window.screenX/Y`?
- *
- * `window.screenX/Y` is the screen-space position of the **outer
- * window's** top-left corner (the title bar / native chrome). Adding
- * a viewport `clientY` to `window.screenY` therefore falls short by
- * exactly `outerHeight − innerHeight` (the browser chrome height —
- * tab bar, address bar, bookmarks bar, etc.).
- *
- * The correct viewport Y origin is:
- *   `window.screenY + (window.outerHeight − window.innerHeight)`
- *
- * Empirical (maximised Safari 26):
- *   screenY=39, outerHeight=1290, innerHeight=1238 → viewportOriginY=91
- *   real event.screenY for clientY=613: 704 = 91 + 613 ✓
- *
- * X is analogous (`screenX + outerWidth − innerWidth`); on macOS
- * Safari there is no left/right browser chrome so the X inset is 0,
- * but we compute it correctly for completeness.
- *
- * No dpr scaling: `screenX/Y`, `outerWidth/Height`, and
- * `innerWidth/Height` are all in CSS px / logical points. `CGEvent`
- * consumes logical points. Do NOT multiply by `devicePixelRatio`.
- *
- * If the page-world is cross-origin-locked down enough to hide the
- * window geometry properties, we omit them; Swift propagates a
- * `permission_denied`-style failure rather than guessing.
- */
-function windowScreenOriginInjected(): RefCoordinateResult {
-    const w = globalThis.window;
-    if(
-        typeof w.screenX !== 'number'
-        || typeof w.screenY !== 'number'
-        || typeof w.outerWidth !== 'number'
-        || typeof w.outerHeight !== 'number'
-        || typeof w.innerWidth !== 'number'
-        || typeof w.innerHeight !== 'number'
-    ) {
-        return { found: true };
-    }
-    // Viewport origin in screen space = outer-window origin + chrome insets.
-    // All Safari chrome sits at the top, so the X inset is 0 in practice,
-    // but we compute both correctly for generality.
-    return {
-        found:   true,
-        screenX: w.screenX + (w.outerWidth - w.innerWidth),
-        screenY: w.screenY + (w.outerHeight - w.innerHeight),
-    };
-}
-
-/** Page-world result from {@link devicePixelRatioInjected}. */
-interface DevicePixelRatioResult {
-    /**
-     * `window.devicePixelRatio` of the target tab. Omitted when the page
-     * world doesn't expose a usable numeric value — the caller then falls
-     * back to `dpr = 1` (no scaling, pre-fix behaviour).
-     */
-    dpr?: number
-}
-
-/**
- * Inject-into-page-world: read the target tab's `window.devicePixelRatio`.
- *
- * `captureVisibleTab` produces a DEVICE-pixel PNG, but `computer.zoom`'s
- * `region` is in CSS/viewport pixels. We read the page's DPR so the zoom
- * crop can be scaled into device-pixel space (see {@link scaleRegionByDpr}).
- *
- * Returns `{ dpr }` only when the value is a finite positive number; a
- * missing / zero / NaN reading is reported as `{}` so the caller can fall
- * back to `dpr = 1`. No registry access, so this runs in MAIN like the
- * other coordinate-space reads.
- */
-function devicePixelRatioInjected(): DevicePixelRatioResult {
-    const dpr = globalThis.window.devicePixelRatio;
-    if(typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0) {
-        return {};
-    }
-    return { dpr };
 }
 
 /**
@@ -1553,7 +1293,7 @@ async function readDevicePixelRatio(
     deps: ComputerHandlerDeps
 ): Promise<number> {
     try {
-        const frames = await callExecuteScript(deps, params.tabId, devicePixelRatioInjected, []);
+        const frames = await callExecuteScript(deps, params.action, params.tabId, devicePixelRatioInjected, []);
         const first = frames[0];
         const dpr = first?.result?.dpr;
         if(typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0) {
@@ -1563,92 +1303,6 @@ async function readDevicePixelRatio(
         // Best-effort — fall through to the dpr=1 default below.
     }
     return 1;
-}
-
-/**
- * Inject-into-page-world: resolve `selector` to its first match, scroll
- * it into view, return its bounding-rect center in viewport CSS pixels
- * PLUS the **viewport's** screen-space top-left origin so the dispatcher
- * can translate to screen coordinates in a single hop.
- *
- * ### Viewport origin computation
- *
- * `window.screenX/Y` is the outer-window (title bar) origin, not the
- * viewport origin. Browser chrome (tab bar, address bar, etc.) sits
- * between the outer-window top and the viewport top. The correct
- * viewport screen origin is:
- *   screenX = window.screenX + (window.outerWidth  − window.innerWidth)
- *   screenY = window.screenY + (window.outerHeight − window.innerHeight)
- *
- * Adding viewport `clientX/Y` to these values yields the true screen
- * coordinate. No `devicePixelRatio` scaling: all these properties and
- * `CGEvent` operate in logical CSS px / points.
- */
-// eslint-disable-next-line complexity -- serialized via toString into the page world; cannot extract helpers across executeScript boundary
-function refCoordinateInjected(args: { refKey: string }): RefCoordinateResult {
-    // Geometry computation is inlined because `executeScript` serializes
-    // this function and runs it in the ISOLATED world; captured closures
-    // would NOT be available across that boundary.
-    const w = globalThis.window;
-    let screenX: number | undefined;
-    let screenY: number | undefined;
-    if(
-        typeof w.screenX === 'number'
-        && typeof w.screenY === 'number'
-        && typeof w.outerWidth === 'number'
-        && typeof w.outerHeight === 'number'
-        && typeof w.innerWidth === 'number'
-        && typeof w.innerHeight === 'number'
-    ) {
-        // Viewport origin in screen space = outer-window origin + chrome insets.
-        // All Safari chrome sits at the top (no left/right chrome on macOS
-        // Safari), so the X inset is typically 0 — but computed correctly
-        // for generality.
-        screenX = w.screenX + (w.outerWidth - w.innerWidth);
-        screenY = w.screenY + (w.outerHeight - w.innerHeight);
-    }
-    // ISOLATED-world registry lookup. The block intentionally duplicates
-    // the shape in `findInjected` / `readPageInjected` / `formInputInjected`;
-    // all four sites must stay in lockstep on the registry shape. See
-    // `dom/ref-resolver.ts` for the canonical doc-comment on this pattern.
-    // jscpd:ignore-start
-    interface RegistryEntry {
-        weakRef:    WeakRef<Element>
-        generation: number
-    }
-    interface Registry {
-        elToId:     WeakMap<Element, string>
-        idToRef:    Map<string, RegistryEntry>
-        counter:    number
-        generation: number
-    }
-    const REGISTRY_KEY = '__csc_ref_registry__v1';
-    const gThis = globalThis as Record<string, unknown>;
-    const registry = gThis[REGISTRY_KEY] as Registry | undefined;
-    if(registry === undefined) {
-        return { found: false, reason: 'ref-stale', screenX, screenY };
-    }
-    const entry = registry.idToRef.get(args.refKey);
-    const el = entry?.weakRef.deref() ?? null;
-    if(entry === undefined || el?.isConnected !== true) {
-        if(entry !== undefined) {
-            registry.idToRef.delete(args.refKey);
-        }
-        return { found: false, reason: 'ref-stale', screenX, screenY };
-    }
-    // Generation check (N-05 / H-BC): element still attached but superseded
-    // by a newer `read_page` / `find` walker pass (pushState survival case).
-    // `'stale_generation'` distinguishes from physically-detached `'ref-stale'`.
-    if(entry.generation < registry.generation) {
-        return { found: false, reason: 'stale_generation', screenX, screenY };
-    }
-    // jscpd:ignore-end
-    el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
-    const rect = el.getBoundingClientRect();
-    const visible = rect.width > 0 && rect.height > 0;
-    const x = Math.round(rect.left + rect.width / 2);
-    const y = Math.round(rect.top + rect.height / 2);
-    return { found: true, x, y, visible, screenX, screenY };
 }
 
 /**
@@ -1864,18 +1518,7 @@ async function doDrag(
         endY:      params.coordinate[1],
         modifiers: params.modifiers,
     };
-    let frames: ExecuteScriptFrameResult<InjectedDragResult>[];
-    try {
-        frames = await callExecuteScript(deps, params.tabId, dragInjected, [args]);
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(
-                `computer.left_click_drag: tab ${params.tabId.toString()} not found`,
-                { tabId: params.tabId }
-            );
-        }
-        throw err;
-    }
+    const frames = await callExecuteScript(deps, 'left_click_drag', params.tabId, dragInjected, [args]);
     const result = unwrapFrame(frames, 'left_click_drag', params.tabId);
     return {
         action:     'left_click_drag',

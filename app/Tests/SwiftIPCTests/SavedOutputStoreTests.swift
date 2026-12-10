@@ -230,27 +230,22 @@ final class SavedOutputStoreTests: XCTestCase {
     func testDispatcherCallAfterSessionEnded_writesNothing() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
         let session = freshSession()
-        // A cut read_page keeps its inline tree and simply gets no file.
-        let d = try dispatcher(returning: .object([
-            "root": .null, "truncated": .bool(true),
-            "_fullOutput": fullOutput("{}", ext: "json")
-        ]), readsDir: readsDir, mcpUuid: session)
         SavedOutputStore(policy: .pageReads, directoryOverride: readsDir).deleteFiles(forSession: session)
 
-        let result = try awaitCall(d, name: "read_page", params: ["tabId": .int(1)])
-        XCTAssertEqual(result, .object(["root": .null, "truncated": .bool(true)]))
-
-        // An over-limit get_page_text has no inline text: it reports the failure.
-        let text = try dispatcher(returning: .object([
-            "url": .string("https://x/"), "truncated": .bool(true),
-            "_fullOutput": fullOutput("everything", ext: "txt")
-        ]), readsDir: readsDir, mcpUuid: session)
-        guard case let .object(obj) = try awaitCall(text, name: "get_page_text", params: ["tabId": .int(1)]) else {
-            return XCTFail("expected an object")
+        // An over-limit read_page or get_page_text has no inline content: it
+        // reports the failure.
+        for (tool, ext) in [("read_page", "json"), ("get_page_text", "txt")] {
+            let d = try dispatcher(returning: .object([
+                "url": .string("https://x/"), "truncated": .bool(true),
+                "_fullOutput": fullOutput("everything", ext: ext)
+            ]), readsDir: readsDir, mcpUuid: session)
+            guard case let .object(obj) = try awaitCall(d, name: tool, params: ["tabId": .int(1)]) else {
+                return XCTFail("\(tool): expected an object")
+            }
+            XCTAssertEqual(obj["saveError"], .string("\(tool): could not save the result: session \(session) has ended; not saving"))
+            XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: tool)))
+            XCTAssertNil(obj["fullOutputPath"])
         }
-        XCTAssertEqual(obj["saveError"], .string("get_page_text: could not save the result: session \(session) has ended; not saving"))
-        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: "get_page_text")))
-        XCTAssertNil(obj["fullOutputPath"])
         XCTAssertFalse(fm.fileExists(atPath: readsDir.path))
     }
 
@@ -556,10 +551,13 @@ final class SavedOutputStoreTests: XCTestCase {
         .object(["content": .string(content), "ext": .string(ext), "truncated": .bool(truncated)])
     }
 
-    func testReadPage_fullOutputIsStrippedSavedAndDescribed() throws {
-        let tree = #"{"tagName":"BODY","role":"body","name":"","attributes":{},"children":[]}"#
+    func testReadPage_fullOutputIsStrippedSavedWithItsRefsAndDescribed() throws {
+        // The extension's over-limit shape: no `root`, the complete tree
+        // (with every refId) in `_fullOutput`.
+        let tree = #"{"refId":"ref_1","tagName":"BODY","role":"body","name":"","attributes":{},"#
+            + #""children":[{"refId":"ref_7","tagName":"BUTTON","role":"button","name":"Go","attributes":{},"children":[]}]}"#
         let d = try dispatcher(returning: .object([
-            "root": .null, "truncated": .bool(true), "chars": .int(10),
+            "truncated": .bool(true), "chars": .int(Int64(tree.utf16.count)),
             "url": .string("https://x/"), "title": .string("X"),
             "_fullOutput": fullOutput(tree, ext: "json", truncated: true)
         ]))
@@ -568,12 +566,17 @@ final class SavedOutputStoreTests: XCTestCase {
         guard case let .object(obj) = result, case let .string(path)? = obj["fullOutputPath"] else {
             return XCTFail("expected fullOutputPath, got \(result)")
         }
-        XCTAssertNil(obj["_fullOutput"])
+        XCTAssertEqual(Set(obj.keys), ["truncated", "chars", "url", "title", "fullOutputPath", "fullOutputBytes",
+                                       "fullOutputTruncated", "fullOutputNote"])
         XCTAssertEqual(URL(fileURLWithPath: path).lastPathComponent, "MCPUUID00001-read_page-1700000000000.json")
-        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), tree)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), tree, "saved as sent, refIds included")
         XCTAssertEqual(obj["fullOutputBytes"], .int(Int64(tree.utf8.count)))
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(true))
-        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.readPageCutNote))
+        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "read_page")))
+        XCTAssertEqual(obj["fullOutputNote"], .string(
+            "The accessibility tree is not in this reply; it was saved to fullOutputPath. Its refIds are valid: "
+                + "pass one as `ref` or `ref_id`. For a smaller tree, call `find`, or `read_page` with `ref_id`, "
+                + "a smaller `depth`, or `filter: \"interactive\"`."))
         XCTAssertEqual(obj["truncated"], .bool(true))
         XCTAssertEqual(obj["title"], .string("X"))
     }
@@ -638,17 +641,10 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
     }
 
-    func testFullOutputWriteFailure_cutReadPageKeepsItsTreeAndOthersReportSaveError() throws {
+    func testFullOutputWriteFailure_reportsSaveError() throws {
         let blocker = tmpDir.appendingPathComponent("blocked")
         try Data().write(to: blocker)
-        let tree: JSONValue = .object(["refId": .string("ref_1"), "tagName": .string("BODY"), "children": .array([])])
-        let read = try dispatcher(returning: .object([
-            "root": tree, "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
-        ]), readsDir: blocker)
-        XCTAssertEqual(try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]),
-                       .object(["root": tree, "truncated": .bool(true)]))
-
-        for tool in ["get_page_text", "javascript_tool"] {
+        for tool in ["read_page", "get_page_text", "javascript_tool"] {
             let d = try dispatcher(returning: .object([
                 "truncated": .bool(true), "_fullOutput": fullOutput("everything", ext: "txt")
             ]), readsDir: blocker)
@@ -665,20 +661,16 @@ final class SavedOutputStoreTests: XCTestCase {
 
     func testMalformedOrUnexpectedFullOutputIsAlwaysStripped() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
-        // On a tool that never carries one, or on read_page (whose content is
-        // inline anyway): dropped silently.
-        for (tool, side) in [
-            ("find", fullOutput("x", ext: "txt")),
-            ("read_page", JSONValue.string("not an object")),
-            ("read_page", fullOutput("x", ext: "sh"))
-        ] {
-            let d = try dispatcher(returning: .object(["ok": .bool(true), "_fullOutput": side]), readsDir: readsDir)
-            let result = try awaitCall(d, name: tool, params: ["tabId": .int(1), "query": .string("q")])
-            XCTAssertEqual(result, .object(["ok": .bool(true)]), "\(tool): \(side)")
-        }
+        // On a tool that never carries one: dropped silently.
+        let unexpected = try dispatcher(returning: .object(["ok": .bool(true), "_fullOutput": fullOutput("x", ext: "txt")]),
+                                        readsDir: readsDir)
+        XCTAssertEqual(try awaitCall(unexpected, name: "find", params: ["tabId": .int(1), "query": .string("q")]),
+                       .object(["ok": .bool(true)]))
         // On a tool whose content is only in the side channel: the loss is
         // reported, never an empty-looking success.
         for (tool, side) in [
+            ("read_page", JSONValue.string("not an object")),
+            ("read_page", fullOutput("x", ext: "sh")),
             ("get_page_text", JSONValue.string("not an object")),
             ("get_page_text", fullOutput("x", ext: "sh")),
             ("javascript_tool", .object(["content": .int(1), "ext": .string("txt")])),
@@ -720,6 +712,7 @@ final class SavedOutputStoreTests: XCTestCase {
         guard case let .object(robj) = try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]),
               case let .string(rpath)? = robj["fullOutputPath"] else { return XCTFail("expected a file") }
         XCTAssertEqual(try String(contentsOfFile: rpath, encoding: .utf8), "a😀")
+        XCTAssertTrue(rpath.hasSuffix(".txt"), "a cut tree is no longer JSON: \(rpath)")
         XCTAssertEqual(robj["fullOutputTruncated"], .bool(true))
 
         // Content within the cap is saved whole, its ext kept.
@@ -1293,53 +1286,70 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertLessThan(textBytes(blocks), size)
     }
 
-    func testReadPageOverTheLimit_sendsNoTreeAndItsFileHasNoRefs() throws {
-        let plain = #"{"tagName":"BODY","role":"body","name":"","attributes":{},"children":[]}"#
-        var fields: [String: JSONValue] = [
-            "root": refTree(40), "truncated": .bool(false), "chars": .int(4000),
-            "url": .string("https://x/"), "title": .string("X")
-        ]
+    func testReadPageOverTheLimit_sendsNoTreeAndItsFileKeepsEveryRef() throws {
+        // The extension's over-limit shape: no `root`, the complete tree in
+        // `_fullOutput`. The file is that tree, every refId kept.
+        let treeJSON = String(decoding: MCPServer.jsonData(refTree(40)), as: UTF8.self)
         let readsDir = tmpDir.appendingPathComponent("page-reads")
-        let d = try dispatcher(returning: .object(fields.merging(["_fullOutput": fullOutput(plain, ext: "json")]) { $1 }),
-                               readsDir: readsDir)
-        d.inlineTextLimit = 1000
+        let d = try dispatcher(returning: .object([
+            "truncated": .bool(true), "chars": .int(Int64(treeJSON.utf16.count)),
+            "url": .string("https://x/"), "title": .string("X"),
+            "_fullOutput": fullOutput(treeJSON, ext: "json")
+        ]), readsDir: readsDir)
         let result = try awaitCall(d, name: "read_page", params: ["tabId": .int(1)])
         guard case let .object(obj) = result, case let .string(path)? = obj["fullOutputPath"] else {
             return XCTFail("expected fullOutputPath, got \(result)")
         }
-        XCTAssertNil(obj["root"], "no tree inline")
-        XCTAssertEqual(obj["url"], .string("https://x/"))
-        XCTAssertEqual(obj["title"], .string("X"))
-        XCTAssertEqual(obj["chars"], .int(4000))
-        XCTAssertEqual(obj["truncated"], .bool(false))
+        XCTAssertEqual(Set(obj.keys), ["truncated", "chars", "url", "title", "fullOutputPath", "fullOutputBytes",
+                                       "fullOutputTruncated", "fullOutputNote"])
+        XCTAssertEqual(obj["truncated"], .bool(true))
+        XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
         XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "read_page")))
-        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), plain, "the ref-free tree from the extension")
+        XCTAssertTrue(path.hasSuffix(".json"), path)
+        let savedTree = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+        XCTAssertEqual(savedTree, refTree(40))
+        XCTAssertEqual(refIds(in: savedTree), refTreeIds(40), "every refId in the saved tree")
         XCTAssertEqual(try names(in: readsDir).count, 1, "no second file")
         let blocks = MCPServer.buildContentBlocks(toolName: "read_page", result: result, jsonString: replyText)
-        let reply = replyText(.array(blocks))
-        XCTAssertNil(reply.range(of: #"ref_[0-9]"#, options: .regularExpression), "no element ref in the reply")
-        XCTAssertFalse(reply.contains("BUTTON"), "no tree in the reply")
+        XCTAssertFalse(replyText(.array(blocks)).contains("BUTTON"), "no tree in the reply")
 
-        // Without the extension's complete tree (its second read failed, or a
-        // batch's leftover share was too small): the result's own JSON is
-        // saved, with every refId removed.
-        fields["truncated"] = .bool(true)
-        let fallbackDir = tmpDir.appendingPathComponent("fallback")
-        let fallback = try dispatcher(returning: .object(fields), readsDir: fallbackDir)
-        fallback.inlineTextLimit = 1000
-        guard case let .object(fobj) = try awaitCall(fallback, name: "read_page", params: ["tabId": .int(1)]),
-              case let .string(fpath)? = fobj["fullOutputPath"] else { return XCTFail("fallback: no file") }
-        XCTAssertNil(fobj["root"])
-        XCTAssertEqual(fobj["truncated"], .bool(true))
-        let savedText = try String(contentsOfFile: fpath, encoding: .utf8)
-        XCTAssertFalse(savedText.contains("refId"), savedText)
-        XCTAssertNil(savedText.range(of: #"ref_[0-9]"#, options: .regularExpression), savedText)
-        guard case let .object(saved) = try JSONDecoder().decode(JSONValue.self, from: Data(savedText.utf8)),
-              case let .object(root)? = saved["root"], case let .array(children)? = root["children"] else {
-            return XCTFail("saved fallback is not the result's JSON")
+        // An inline result (within `max_chars` and the limit alone) filed by
+        // a smaller budget: the result's own JSON is saved, every refId kept.
+        let inlineDir = tmpDir.appendingPathComponent("inline")
+        let inlineRead = try dispatcher(returning: .object([
+            "root": refTree(40), "truncated": .bool(false), "chars": .int(4000),
+            "url": .string("https://x/"), "title": .string("X")
+        ]), readsDir: inlineDir)
+        inlineRead.inlineTextLimit = 1000
+        guard case let .object(iobj) = try awaitCall(inlineRead, name: "read_page", params: ["tabId": .int(1)]),
+              case let .string(ipath)? = iobj["fullOutputPath"] else { return XCTFail("inline: no file") }
+        XCTAssertNil(iobj["root"], "no tree inline")
+        XCTAssertEqual(iobj["chars"], .int(4000))
+        XCTAssertEqual(iobj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "read_page")))
+        guard case let .object(saved) = try JSONDecoder().decode(JSONValue.self,
+                                                                 from: Data(contentsOf: URL(fileURLWithPath: ipath))),
+              let root = saved["root"] else {
+            return XCTFail("saved result is not the result's JSON")
         }
-        XCTAssertEqual(children.count, 40, "the whole inline tree is kept, only its refs removed")
+        XCTAssertEqual(root, refTree(40), "the whole tree is kept, refs and all")
+        XCTAssertEqual(refIds(in: root), refTreeIds(40))
         XCTAssertEqual(saved["url"], .string("https://x/"))
+    }
+
+    /// Every `refId` in a `read_page` tree, in document order.
+    private func refIds(in node: JSONValue) -> [String] {
+        guard case let .object(fields) = node else { return [] }
+        var ids: [String] = []
+        if case let .string(id)? = fields["refId"] { ids.append(id) }
+        if case let .array(children)? = fields["children"] {
+            for child in children { ids += refIds(in: child) }
+        }
+        return ids
+    }
+
+    /// The refIds of `refTree(buttons)`, in document order.
+    private func refTreeIds(_ buttons: Int) -> [String] {
+        ["ref_1"] + (0 ..< buttons).map { "ref_\($0 + 2)" }
     }
 
     func testGetPageTextAndJavascriptToolOverTheLimitWithoutSideChannel_areSavedAsJson() throws {
@@ -1388,16 +1398,18 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertFalse(replyText(.array(blocks)).contains("BODY"))
 
         // A read_page over the limit whose complete tree could not be saved:
-        // no tree inline, and no second (ref-bearing) file is tried.
+        // no tree anywhere, and the loss is reported.
         let read = try dispatcher(returning: .object([
-            "root": refTree(40), "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
+            "truncated": .bool(true), "chars": .int(60_000), "_fullOutput": fullOutput("{}", ext: "json")
         ]), readsDir: blocker)
-        read.inlineTextLimit = 500
         guard case let .object(robj) = try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]) else {
             return XCTFail("read_page: expected an object")
         }
-        XCTAssertEqual(Set(robj.keys), ["truncated", "saveError", "fullOutputNote"])
+        XCTAssertEqual(Set(robj.keys), ["truncated", "chars", "saveError", "fullOutputNote"])
         XCTAssertEqual(robj["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: "read_page")))
+        XCTAssertEqual(robj["fullOutputNote"], .string(
+            "The accessibility tree could not be saved (see saveError), so it is not in this reply. For a smaller "
+                + "tree, call `find`, or `read_page` with `ref_id`, a smaller `depth`, or `filter: \"interactive\"`."))
     }
 
     func testFiledResultKeepsOnlyShortTopLevelScalarsAndTheDispatchersFields() throws {
@@ -1569,8 +1581,16 @@ final class SavedOutputStoreTests: XCTestCase {
             .string(ToolDispatcher.overLimitSavedNote(for: "javascript_tool")),
             .string(ToolDispatcher.overLimitSavedNote(for: "read_page")),
             .string(ToolDispatcher.overLimitSaved),
-            .string(ToolDispatcher.overLimitSaved)
+            .string(ToolDispatcher.readPageSaved)
         ])
+        // A filed read_page step's file is its result's JSON, every refId kept.
+        for index in [1, 3] {
+            guard case let .string(path)? = try XCTUnwrap(stepResult(result, index))["fullOutputPath"],
+                  case let .object(saved) = try JSONDecoder().decode(JSONValue.self,
+                                                                     from: Data(contentsOf: URL(fileURLWithPath: path))),
+                  let root = saved["root"] else { return XCTFail("step \(index): no saved tree") }
+            XCTAssertEqual(refIds(in: root), refTreeIds(30), "step \(index)")
+        }
 
         // A top-level call always gets its tool's advice.
         let single = try dispatcher(returning: .object(["root": refTree(30), "truncated": .bool(false)]))
@@ -1609,16 +1629,19 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(standIn["fullOutputNote"], .string(ToolDispatcher.batchSavedNote))
         XCTAssertTrue(URL(fileURLWithPath: path).lastPathComponent.hasPrefix("MCPUUID00001-browser_batch-"))
 
-        // The file: every entry as it would have been sent, no image data, no refs.
+        // The file: every entry as it would have been sent, no image data.
         let savedText = try String(contentsOfFile: path, encoding: .utf8)
         XCTAssertEqual(standIn["fullOutputBytes"], .int(Int64(savedText.utf8.count)))
         XCTAssertFalse(savedText.contains("data:image"))
-        XCTAssertNil(savedText.range(of: #"ref_[0-9]"#, options: .regularExpression), "no element refs")
         guard case let .object(saved) = try JSONDecoder().decode(JSONValue.self, from: Data(savedText.utf8)),
               case let .array(entries)? = saved["results"], entries.count == 9 else {
             return XCTFail("saved batch has the wrong shape: \(savedText)")
         }
         XCTAssertEqual(saved["stoppedAt"], .int(8))
+        // The read_page step (smaller than its stand-in, so sent as it is) keeps its refs.
+        guard case let .object(readEntry) = entries[0], case let .object(readResult)? = readEntry["result"],
+              let readRoot = readResult["root"] else { return XCTFail("no read_page entry") }
+        XCTAssertEqual(refIds(in: readRoot), refTreeIds(1))
         guard case let .object(shotEntry) = entries[1], case let .object(shotResult)? = shotEntry["result"] else {
             return XCTFail("no screenshot entry")
         }
@@ -1952,13 +1975,23 @@ final class SavedOutputStoreTests: XCTestCase {
             XCTAssertTrue(message.hasPrefix("computer.screenshot: the saved file was removed before the call returned: "), message)
         }
 
-        // A cut read_page whose file vanished keeps its inline tree, as if no file had been written.
+        // A read_page whose tree file vanished: its tree is nowhere else, so
+        // the loss is reported.
         let read = try dispatcher(returning: .object([
-            "root": .null, "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
+            "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
         ]))
-        read.pageReadStore.pruneOverrideForTest = { _, written in try? FileManager.default.removeItem(at: written) }
-        XCTAssertEqual(try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]),
-                       .object(["root": .null, "truncated": .bool(true)]))
+        var removed: [URL] = []
+        read.pageReadStore.pruneOverrideForTest = { _, written in
+            removed.append(written)
+            try? FileManager.default.removeItem(at: written)
+        }
+        let result = try awaitCall(read, name: "read_page", params: ["tabId": .int(1)])
+        let gone = try XCTUnwrap(removed.first, "the tree file was written, then removed")
+        XCTAssertEqual(result, .object([
+            "truncated": .bool(true),
+            "saveError": .string("read_page: the saved file was removed before the call returned: \(gone.path)"),
+            "fullOutputNote": .string(ToolDispatcher.overLimitUnsavedNote(for: "read_page"))
+        ]))
     }
 
     // MARK: - browser_batch shapes (S7)

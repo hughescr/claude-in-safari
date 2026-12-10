@@ -77,11 +77,29 @@
  *         permits it). It must be a real addressable file, not bundled.
  *    If `gif.js` ever fails to install the global, the encoder factory in
  *    `gif-creator.ts` degrades to a typed `not_supported` rather than crashing.
+ *
+ * 5. **Injected functions get their helpers pasted in.** Every bundle loads
+ *    `src/extension/**\/injected-*.ts` through the inline-injected-helpers
+ *    plugin (`tools/inline-injected-helpers.ts`, the same transform the test
+ *    preload runs). {@link markInjectedFunctionsStrict} opens each injected
+ *    function in the emitted bundles with `"use strict";` (Bun drops the
+ *    directive from module code; the page would otherwise run it sloppy),
+ *    and {@link assertInjectedFunctionsClosed} then checks each one: the
+ *    build fails if one refers to the bundle's module scope, uses a global
+ *    outside the allowlist, or is not strict.
  */
 
 import { mkdir, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { PAGE_WORLD_FN_STUB_SENTINEL } from '../src/extension/background/page-world-fn';
+import {
+    type InjectedExpectation,
+    type InjectedFunctionInfo,
+    InjectedHelperError,
+    assertBundleClosed,
+    injectedHelpersPlugin,
+    markInjectedStrict
+} from './inline-injected-helpers';
 
 interface BuiltArtifact {
     /** Absolute path written. */
@@ -424,6 +442,57 @@ async function assertStubReplaced(backgroundPath: string): Promise<void> {
     }
 }
 
+/**
+ * Fail the build unless every injected function (`src/extension/**\/injected-*.ts`,
+ * recorded in `registry` by the inline-injected-helpers plugin) and the
+ * page-world bootstrap `installPageWorldShim` is self-contained in the bundles
+ * that ship it: no reference to a binding of the bundle's module scope (the
+ * bundler may have renamed one), and no global the transformed source did
+ * not use. See `tools/inline-injected-helpers.ts`.
+ */
+async function assertInjectedFunctionsClosed(
+    bundles: readonly BuiltArtifact[],
+    registry: ReadonlyMap<string, InjectedFunctionInfo>
+): Promise<void> {
+    // The page-world bootstrap is generated, not transformed: it is checked
+    // against the global allowlist only, and is not made strict.
+    const expected = new Map<string, InjectedExpectation>([['installPageWorldShim', { globals: undefined, strict: false }]]);
+    for(const [name, info] of registry) {
+        expected.set(name, { globals: info.globals, strict: true });
+    }
+    const found = new Set<string>();
+    for(const bundle of bundles) {
+        // eslint-disable-next-line no-await-in-loop -- build-time check over three bundles; order is irrelevant
+        const source = await Bun.file(bundle.path).text();
+        for(const name of assertBundleClosed(source, path.basename(bundle.path), expected)) {
+            found.add(name);
+        }
+    }
+    const missing = [...expected.keys()].filter(name => !found.has(name));
+    if(missing.length > 0) {
+        throw new InjectedHelperError(`injected functions not found in any bundle: ${missing.join(', ')}`);
+    }
+}
+
+/**
+ * Open the body of every injected function (recorded in `registry` so far)
+ * in `artifact` with `"use strict";` ({@link markInjectedStrict}), so it runs
+ * strict in the page as it does in the tests. Deterministic; a bundle with no
+ * injected function is left as it is.
+ */
+async function markInjectedFunctionsStrict(
+    artifact: BuiltArtifact,
+    registry: ReadonlyMap<string, InjectedFunctionInfo>
+): Promise<BuiltArtifact> {
+    const source = await Bun.file(artifact.path).text();
+    const marked = markInjectedStrict(source, path.basename(artifact.path), new Set(registry.keys()));
+    if(marked === source) {
+        return artifact;
+    }
+    await Bun.write(artifact.path, marked);
+    return { path: artifact.path, bytes: await statBytes(artifact.path) };
+}
+
 async function bundleOne({ entrypoint, outFile, format, define, plugins }: BundleOneArgs): Promise<BuiltArtifact> {
     const result = await Bun.build({
         entrypoints: [entrypoint],
@@ -456,14 +525,22 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     process.chdir(REPO_ROOT);
     await ensureOutDir();
 
+    // Every bundle loads `src/extension/**/injected-*.ts` through the
+    // inline-injected-helpers transform, which pastes the helpers each
+    // injected function uses into its body and records the function here for
+    // the bundle check below.
+    const injected = new Map<string, InjectedFunctionInfo>();
+    const inlineHelpers = injectedHelpersPlugin(injected);
+
     // ── 1. page-world.js ────────────────────────────────────────────────────
     // IIFE format: this bundle is injected via `<script textContent="…">` into
     // the page's main world. ESM would be illegal in that context.
-    const pageWorld = await bundleOne({
+    const pageWorld = await markInjectedFunctionsStrict(await bundleOne({
         entrypoint: PAGE_WORLD_ENTRY,
         outFile:    'page-world.js',
         format:     'iife',
-    });
+        plugins:    [inlineHelpers],
+    }), injected);
 
     // Read the page-world bundle so we can inline it into the content bundle
     // via the __PAGE_WORLD_BUNDLE__ define. The shims module checks
@@ -511,12 +588,12 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // available in the background page — see judgment call #4 and
     // `writeBackgroundWrapper`.
     await writeBackgroundWrapper(BACKGROUND_ENTRY_REAL, bgWrapper);
-    const background = await bundleOne({
+    const background = await markInjectedFunctionsStrict(await bundleOne({
         entrypoint: bgWrapper,
         outFile:    'background.js',
         format:     'iife',
-        plugins:    [pageWorldFnPlugin()],
-    });
+        plugins:    [pageWorldFnPlugin(), inlineHelpers],
+    }), injected);
     await assertStubReplaced(background.path);
 
     // ── 3. content.js ───────────────────────────────────────────────────────
@@ -526,14 +603,18 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // shims layer can inject it inline with no extra fetch.
     const contentWrapper = path.resolve(wrapperDir, 'content.bundle-entry.ts');
     await writePolyfillWrapper(CONTENT_ENTRY_REAL, contentWrapper);
-    const content = await bundleOne({
+    const content = await markInjectedFunctionsStrict(await bundleOne({
         entrypoint: contentWrapper,
         outFile:    'content.js',
         format:     'esm',
         define:     {
             __PAGE_WORLD_BUNDLE__: JSON.stringify(pageWorldSource),
         },
-    });
+        plugins: [inlineHelpers],
+    }), injected);
+
+    // ── 3a. injected functions self-contained in what ships ─────────────────
+    await assertInjectedFunctionsClosed([pageWorld, background, content], injected);
 
     // ── 4. static assets ────────────────────────────────────────────────────
     // Mirror the `src/extension/assets/` tree into `Resources/`. The manifest

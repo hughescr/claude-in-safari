@@ -38,17 +38,17 @@
 import { loadConfig } from '../../config';
 import { type AlarmsLike, type BridgeStatus, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
 import { dropTabFromGifState } from '../capture';
-import { refMap } from '../dom';
+import { refHwm } from '../dom';
 import type { DrainSource } from '../drains';
 import { attachShimListener, BufferStore, persistableBuffers, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type GreetedSet, type ProductionBrowserApi } from './dispatch';
 import { hydrateBackgroundState } from './hydrate';
 import { type InjectBrowserApi, wirePageWorldInjection } from './inject-page-world';
-import { type LifecycleHost, makeNavTombstone, wireTabLifecycleListeners } from './lifecycle';
+import { type LifecycleHost, wireTabLifecycleListeners } from './lifecycle';
 import { installPageWorldShim } from './page-world-fn';
-import { installRefMapAlarms, type RefMapAlarmsLike } from './refmap-alarms';
-import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, type StorageLocalLike } from './storage';
+import { makeRefHwmStorage } from './ref-hwm-storage';
+import { DebouncedFlusher, makeBackgroundStorage, STORAGE_KEY_BUFFERS, type StorageLocalLike } from './storage';
 import { type ToolbarActionBrowserApi, wireToolbarAction } from './toolbar-action';
 
 // ─────────────────────────── storage.session type ────────────────────────────
@@ -137,60 +137,38 @@ if(bufferFlusher !== undefined) {
 }
 
 /**
- * Debounced flusher that writes the refMap snapshot to storage when the
- * refMap is mutated (allocation, clearTab). Only created when storage is
- * available. `allocateAt` (used only by the hydrator) does NOT trigger
- * onMutate, so hydration doesn't re-flush data just read from storage.
+ * The global ref high-water mark is written through to storage (no debounce):
+ * an allocating tool waits for the write before its result goes back, and
+ * fails instead when the write fails, so a ref the caller has seen is never
+ * above the persisted mark. A failed write is also reported on the background
+ * page console (Develop → Web Extension Background Pages); there is no other
+ * log sink in the extension.
  */
-const refMapFlusher = backgroundStorage === undefined
-    ? undefined
-    : new DebouncedFlusher(
-        STORAGE_KEY_REFMAP,
-        () => refMap.snapshot(),
-        { storage: backgroundStorage }
-    );
-
-if(refMapFlusher !== undefined) {
-    refMap.wireOnMutate(() => {
-        refMapFlusher.schedule();
+if(storageCandidate !== undefined && backgroundStorage !== undefined) {
+    refHwm.attachStorage(makeRefHwmStorage(storageCandidate), {
+        warn: (message) => {
+            // ast-grep-ignore: no-raw-console
+            console.warn(`[claude-in-safari] ${message}`); // eslint-disable-line no-console -- the background page inspector is the only log sink in the extension
+        },
     });
 }
 
 // ─────────────────────────── startup hydration ───────────────────────────────
-// Restore refMap and buffers from the previous session's persisted snapshots.
+// Load the ref high-water mark and restore the buffers from the previous
+// session's persisted snapshots.
 // Kicked off as a fire-and-forget promise — bridge.connect() must register its
 // listeners synchronously (Safari's nonpersistent page wakeup requirement), so
 // we do not await hydration before connecting. Listener *registration* is
 // synchronous; handler *execution* is gated on hydrateReady (see below).
 
-// Tombstone shared between `wireTabLifecycleListeners` and `hydrateBackgroundState`
-// to handle the navigation-before-hydration race. Any tabId cleared by a lifecycle
-// event between bg-page startup and the end of `hydrateBackgroundState` is recorded
-// here so the hydrator can skip re-inserting stale refs for that tab.
-const navTombstone = makeNavTombstone();
-
-// Resolve the tabs.query surface for the startup sweepClosedTabs sweep.
-const tabsHostCandidate = (globalThis as {
-    browser?: { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } }
-    chrome?:  { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } }
-}).browser?.tabs ?? (globalThis as { chrome?: { tabs?: { query?: (q: Record<string, unknown>) => Promise<{ id?: number }[]> } } }).chrome?.tabs;
-
-const hydrateTabsHost = tabsHostCandidate?.query === undefined
-    ? undefined
-    : { tabs: { query: tabsHostCandidate.query.bind(tabsHostCandidate) } };
-
-// Capture the hydration promise so alarm handlers can gate on it. When
-// storage is unavailable, hydration is a no-op — use an immediately-resolved
-// promise so the alarm handler sweeps without waiting.
+// Capture the hydration promise so dispatch can gate on it. When storage is
+// unavailable, hydration is a no-op — use an immediately-resolved promise.
 const hydratePromise: Promise<void> = backgroundStorage === undefined
     ? Promise.resolve()
     : hydrateBackgroundState({
         storage: backgroundStorage,
-        refMap,
+        refHwm,
         buffers,
-        host:    hydrateTabsHost,
-        refMapFlusher,
-        navTombstone,
     });
 
 /**
@@ -204,9 +182,9 @@ const hydratePromise: Promise<void> = backgroundStorage === undefined
  *   3. `HYDRATE_TIMEOUT_MS` elapses (defensive time-box).
  *
  * Case 3 guards against Safari-specific hangs in `chrome.storage.local.*`
- * callbacks or `chrome.tabs.query({})` — both of which Safari 26 may
- * implement as Promise-returning APIs whose callbacks are never invoked
- * when called through the webextension-polyfill. If hydration stalls, we
+ * callbacks, which Safari 26 may implement as Promise-returning APIs whose
+ * callbacks are never invoked when called through the webextension-polyfill.
+ * If hydration stalls, we
  * proceed with whatever state was already applied rather than deadlocking
  * the MCP server for the full 30 s request timeout.
  *
@@ -226,13 +204,6 @@ const hydrateReady: Promise<void> = Promise.race([
     }),
 ]);
 
-// Backstop for the alarms-absent path: if alarmsCandidate is undefined (test
-// env or unsupported Safari version), hydratePromise has no consumer and an
-// unhandled rejection would surface. The hydrateReady derivation above already
-// attaches a .catch() — the rejection is consumed. No additional backstop
-// needed; kept as documentation anchor.
-// (Previously: `void hydratePromise.catch(() => {})` — replaced by hydrateReady.)
-
 /**
  * Adapter that lets `ext-drains` consume `BufferStore` without a hard
  * dependency. Bind the methods so the handler can call them without `this`
@@ -247,7 +218,7 @@ const browserApi = resolveBrowserApi();
 
 const registry = browserApi === undefined
     ? undefined
-    : buildProductionRegistry({ browser: browserApi, refMap, drainSource });
+    : buildProductionRegistry({ browser: browserApi, refHwm, drainSource });
 
 // ──────────────────── runtime.onMessage — shim listener only ─────────────────
 //
@@ -294,8 +265,8 @@ const alarmsCandidate = (globalThis as {
 // processes started after a Safari restart will have fresh UUIDs anyway).
 
 // Storage schema version for the greeted-set blob.  v1 is intentionally
-// independent of PROTOCOL_VERSION (currently 2) and STORAGE_KEY_REFMAP
-// (csc:refmap:v2): the greeted-set schema has never changed, so its key
+// independent of PROTOCOL_VERSION (currently 2) and the other storage keys:
+// the greeted-set schema has never changed, so its key
 // carries v1.  Do not silently bump this without a migration strategy —
 // clearing the stored set causes one redundant directed-hello per MCP server
 // on the next bg-page wake (harmless, but noisy).
@@ -395,7 +366,6 @@ bridge.onStatus((status: BridgeStatus) => {
     // peer's next reconnect starts with up-to-date persisted state.
     if(status === 'disconnected' || status === 'error') {
         void bufferFlusher?.commitNow();
-        void refMapFlusher?.commitNow();
     }
 });
 
@@ -406,25 +376,13 @@ bridge.connect();
 // entries in the bridge (indices 0-2) do not need an alarm.
 if(alarmsCandidate !== undefined) {
     installBridgeAlarms({ alarms: alarmsCandidate, bridge });
-    // Wire the ref-map TTL sweep alarm (every 10 minutes). The refMapFlusher
-    // is optional; if storage is unavailable we still sweep the in-memory store.
-    installRefMapAlarms({
-        alarms:       alarmsCandidate as RefMapAlarmsLike,
-        refMap,
-        refMapFlusher,
-        // Gate sweep on hydration completion to prevent freshly-restored entries
-        // from being immediately evicted (M5).
-        readyPromise: hydratePromise,
-    });
 }
 
 // ─────────────────────────── tab lifecycle cleanup ────────────────────────────
-// Drop ref-map, capture-buffer, and gif-recorder state on tab close / same-
-// tab navigation. Without these listeners, Safari's tab-id recycling lets
-// stale `ref_id`s resolve against newly-opened tabs (the model could click
-// `ref_42` and hit a button on a different site entirely). Same-tab navigation
-// is detected via `tabs.onUpdated` (`changeInfo.url` set) — this keeps the
-// manifest at minimum permissions. The gif-recorder dropper additionally
+// On tab close: drop the tab's capture buffers and gif-recorder state. On
+// same-tab navigation (`tabs.onUpdated` with `changeInfo.url`): drop only the
+// gif-recorder state. (The ref high-water mark is global, not per tab, and
+// needs no lifecycle handling.) The gif-recorder dropper
 // keeps a forgotten recording from accreting frames after the tab it targeted
 // went away (its 6000-frame * ~500 KB worst-case buffer would otherwise live
 // until the bg page restarts). See `./lifecycle.ts` for the full reasoning.
@@ -433,11 +391,9 @@ if(alarmsCandidate !== undefined) {
 // intentionally comes second. MV3 fires `tabs.onRemoved` listeners in FIFO
 // order within the same turn, so lifecycle cleanup runs before the flush.
 wireTabLifecycleListeners({
-    refMap,
     buffers,
     dropGifState: dropTabFromGifState,
     host:         globalThis as LifecycleHost,
-    navTombstone,
 });
 
 // ─────────────────────────── page-world CSP-bypass bootstrap ─────────────────
@@ -489,7 +445,7 @@ if(browserApi !== undefined) {
 // ─────────────────────────── commit-now triggers ──────────────────────────────
 // These listeners force an immediate storage flush (bypassing the debounce
 // window) at points where the bg page is about to lose in-flight state:
-//   • `tabs.onRemoved` — a tab-close drops refMap + buffer state; the updated
+//   • `tabs.onRemoved` — a tab-close drops the tab's buffer state; the updated
 //     (smaller) snapshot must be committed before Safari recycles the tab ID.
 //   • `runtime.onSuspend` — Safari is about to unload the bg page. The timer
 //     in DebouncedFlusher won't survive the unload, so commitNow() serialises
@@ -509,7 +465,6 @@ const onSuspend = onSuspendHost.browser?.runtime?.onSuspend
 if(onSuspend !== undefined) {
     onSuspend.addListener(() => {
         void bufferFlusher?.commitNow();
-        void refMapFlusher?.commitNow();
     });
 }
 
@@ -518,8 +473,9 @@ if(onSuspend !== undefined) {
 //
 // ORDERING DEPENDENCY: this listener must be registered AFTER
 // `wireTabLifecycleListeners` above so that, within a single `tabs.onRemoved`
-// event, the lifecycle listener runs first (clearing refMap + buffer state)
+// event, the lifecycle listener runs first (dropping the tab's buffer state)
 // and this flush listener runs second (persisting the now-smaller snapshot).
+// (The ref high-water mark has no per-tab state and is written through.)
 // The MV3 service-worker event model dispatches `onRemoved` to listeners in
 // FIFO registration order within the same event loop turn, so the order of
 // `addListener` calls is load-bearing. Do not reorder these registrations.
@@ -533,7 +489,6 @@ const tabsOnRemovedForFlush = tabsOnRemovedHost.browser?.tabs?.onRemoved
 if(tabsOnRemovedForFlush !== undefined) {
     tabsOnRemovedForFlush.addListener(() => {
         void bufferFlusher?.commitNow();
-        void refMapFlusher?.commitNow();
     });
 }
 

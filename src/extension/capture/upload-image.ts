@@ -4,8 +4,8 @@
  * Sets a previously-captured screenshot onto a page `<input type="file">`,
  * resolved by `ref` (from `find` / `read_page`). The shipped surface is
  * **ref-only**:
- *   - `ref` arm (REAL): resolve `ref` → ISOLATED-world registry key → file
- *     input, then synthesize a `DataTransfer` carrying the screenshot bytes and
+ *   - `ref` arm (REAL): look the ref's number up in the ISOLATED-world ref
+ *     registry → file input, then synthesize a `DataTransfer` carrying the screenshot bytes and
  *     assign it to `input.files`. The screenshot is identified by `imageId`,
  *     which must have been minted by a `computer` `screenshot` / `zoom` call in
  *     the SAME background-page session (see `screenshot.ts` in-session byte
@@ -19,19 +19,17 @@
  * The two arms are mutually exclusive per the schema ("either ref or
  * coordinate, not both"); supplying both is `invalid_params`.
  *
- * This reuses the exact ref-resolution + ISOLATED-registry machinery that
- * `form_input` uses (`refMap.resolve` → `inj_<N>` key →
- * `executeScript({ world: 'ISOLATED', func })`).
+ * This reuses the exact ref-resolution machinery `form_input` uses (ref
+ * number → `executeScript({ world: 'ISOLATED', func })` → registry lookup,
+ * then `ref_stale` / `ref_unknown` by the global high-water mark).
  */
 
 import {
     InvalidParamsError,
     NotSupportedError,
-    RefStaleError,
-    RefUnknownError,
     TabNotFoundError
 } from '../../errors';
-import { type RefMap, validateRefId } from '../../shared';
+import { type ExecuteScriptBrowserApi, type ExecuteScriptFrameResult, type RefHwm, refMissError, refNumber, validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 import {
     type InjectedUploadImageArgs,
@@ -39,28 +37,16 @@ import {
     uploadImageInjected
 } from './injected-upload-image';
 
-interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
-
 /** Slice of `browser.scripting` the ref arm needs (ISOLATED-world inject). */
-export interface UploadImageBrowserApi {
-    scripting: {
-        executeScript: <T, A extends unknown[]>(
-            details: {
-                target: { tabId: number, allFrames?: boolean }
-                func:   (...args: A) => T
-                args:   A
-                world?: 'MAIN' | 'ISOLATED'
-            }
-        ) => Promise<ExecuteScriptFrameResult<T>[]>
-    }
-}
+export type UploadImageBrowserApi = ExecuteScriptBrowserApi;
 
 /** Resolve a minted `imageId` to its retained PNG data URL (in-session). */
 export type ResolveImageBytes = (imageId: string) => string | undefined;
 
 interface UploadImageDeps {
     browser:           UploadImageBrowserApi
-    refMap:            RefMap
+    /** The global ref high-water mark (`refHwm` singleton in production). */
+    refHwm:            RefHwm
     resolveImageBytes: ResolveImageBytes
 }
 
@@ -134,7 +120,7 @@ function parseParams(raw: unknown): UploadImageParams {
     let refId: string | undefined;
     if(ref !== undefined) {
         // Allowlist enforcement at the boundary (same as form_input): reject
-        // anything outside `ref_<digits>` before it reaches the RefMap.
+        // anything outside `ref_<digits>` before its number reaches the page.
         validateRefId(ref, 'upload_image');
         refId = ref;
     }
@@ -203,8 +189,8 @@ function unwrapFrame(
 
 export function buildUploadImageHandler(
     deps: UploadImageDeps
-): (params: unknown, ctx: { mcpUuid: string }) => Promise<UploadImageResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<UploadImageResult> => {
+): (params: unknown) => Promise<UploadImageResult> {
+    return async (rawParams: unknown): Promise<UploadImageResult> => {
         const params = parseParams(rawParams);
         // The `coordinate` arm needs a trusted native drag the connector cannot
         // synthesize — it stays not_supported. `parseParams` guarantees exactly
@@ -234,16 +220,9 @@ export function buildUploadImageHandler(
                 { tool: 'upload_image', imageId: params.imageId }
             );
         }
-        const entry = deps.refMap.resolve(params.tabId, ctx.mcpUuid, ref);
-        if(entry === undefined) {
-            throw new RefUnknownError(
-                `upload_image: ref "${ref}" not found for tab ${params.tabId.toString()}`,
-                { ref, tabId: params.tabId }
-            );
-        }
         // Honor the upstream-documented `filename` param; default `image.png`.
         const filename = params.filename ?? DEFAULT_UPLOAD_FILENAME;
-        const args: InjectedUploadImageArgs = { refKey: entry.selector, dataUrl, filename };
+        const args: InjectedUploadImageArgs = { ref: refNumber(ref), dataUrl, filename };
         let frames: ExecuteScriptFrameResult<InjectedUploadImageResult>[];
         try {
             frames = await deps.browser.scripting.executeScript<InjectedUploadImageResult, [InjectedUploadImageArgs]>({
@@ -259,13 +238,10 @@ export function buildUploadImageHandler(
             throw err;
         }
         const result = unwrapFrame(frames, params.tabId);
-        // Map page-world staleness signals to the wire ref_stale code, mirroring
-        // form_input.
-        if(!result.applied && (result.reason === 'ref-stale' || result.reason === 'stale_generation')) {
-            throw new RefStaleError(
-                `upload_image: ref "${ref}" is stale — re-issue read_page/find to get a fresh ref`,
-                { ref, tabId: params.tabId, reason: result.reason }
-            );
+        deps.refHwm.observe(result.counter);
+        // A ref that did not resolve is ref_stale or ref_unknown, as in form_input.
+        if(!result.applied && (result.reason === 'element-not-found' || result.reason === 'disconnected')) {
+            throw refMissError('upload_image', ref, params.tabId, deps.refHwm.get(), result.reason);
         }
         if(!result.applied) {
             // A non-staleness page-world failure (not a file input, malformed

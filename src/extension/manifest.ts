@@ -233,17 +233,12 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // background pages because alarms are delivered by the browser
             // even after the page has been unloaded and reloaded.
             'alarms',
-            // `tabs` covers both the explicit tab APIs we use AND
-            // `tabs.onUpdated`, which fires with `changeInfo.url` set on every
-            // top-frame URL change. `lifecycle.ts` listens to that event to
-            // drop stale ref-map entries on same-tab navigation — without it,
-            // a `ref_id` allocated against `https://bank.example` could resolve
-            // against a different document after the user navigates away.
-            // We deliberately keep the permission surface to this minimum
-            // (Apple App Store reviewers favor minimum permissions); the
-            // tabs-level event handles top-frame navigations and skips
-            // subframe ones, which is exactly what we want since refs are
-            // scoped to top-frame elements.
+            // `tabs` covers both the explicit tab APIs we use AND the
+            // `tabs.onUpdated` / `tabs.onRemoved` events `lifecycle.ts`
+            // listens to (gif-recorder cleanup on top-frame navigation;
+            // gif-recorder and buffer cleanup on tab close). We
+            // deliberately keep the permission surface to this minimum
+            // (Apple App Store reviewers favor minimum permissions).
             'tabs',
             'scripting',
             'storage',
