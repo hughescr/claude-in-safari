@@ -31,6 +31,21 @@ import os.log
 /// hit-testing breaks; keyboard events cannot use the HID tap because the
 /// tap delivers to whichever app is frontmost — not necessarily Safari.
 ///
+/// ### Modifier flags: always explicit, never left held
+///
+/// Events are built from a `.hidSystemState` source, and a new event starts
+/// with that source's CURRENT modifier state. Posting a mouse event with
+/// modifier flags at the HID tap changes that state: the flags stay "held"
+/// after the call until a real modifier key changes them. Before this was
+/// handled, a `left_click` with `modifiers: "shift+alt+cmd"` made every later
+/// `type` / plain `key` event (which set no flags) arrive as a
+/// shift+alt+cmd chord, and every later unmodified click re-posted them. So:
+/// every event the bridge posts gets its modifier flags set explicitly to
+/// exactly what the call asked for (none for `type`, a move, a scroll or an
+/// unmodified click), and a modified mouse action ends by releasing each
+/// modifier it added (`withModifiersReleased`), restoring the modifiers the
+/// user held before it.
+///
 /// ### Coordinate space
 ///
 /// `point` values are global screen points (top-left origin), which is
@@ -100,32 +115,54 @@ public final class CGEventBridge: InputEventBridge {
     /// callers leave it nil (events post and the cursor warps normally).
     /// Records `(type, location, flags, clickState)` per event so tests can
     /// assert that requested modifier masks and the double/triple-click
-    /// state sequence are applied to the synthesized events.
-    public var mouseEventRecorderForTest: ((CGEventType, CGPoint, CGEventFlags, Int64) -> Void)?
+    /// state sequence are applied to the synthesized events. The recorder may
+    /// throw, standing in for a post that fails part-way through an action.
+    public var mouseEventRecorderForTest: ((CGEventType, CGPoint, CGEventFlags, Int64) throws -> Void)?
 
     /// Test seam: when non-nil, each cursor warp (including the final restore)
     /// is reported here with its target point. Warps are never performed while
     /// either recorder is installed.
     public var cursorWarpRecorderForTest: ((CGPoint) -> Void)?
 
+    /// Test seam: when non-nil, every keyboard event the bridge would post
+    /// (via `postToPid` or the HID tap) goes here instead and is NOT posted.
+    public var keyEventRecorderForTest: ((RecordedKeyEvent) -> Void)?
+
+    /// Test seam: when non-nil, every event the bridge builds starts with
+    /// the flags this returns at build time added, as an event built from a
+    /// `CGEventSource` whose state table holds modifiers would
+    /// (`CGEvent(…Source:…)` copies the source's modifier state into the new
+    /// event). Real sources cannot be put in that state without posting real
+    /// events, so tests use this to prove that no event the bridge posts keeps
+    /// inherited flags.
+    public var simulatedSourceFlagsForTest: (() -> CGEventFlags)?
+
     /// The ONE injected sleeper: every deliberate pause (button hold, drag
     /// pacing, post-action cursor settle) goes through it, so tests advance
     /// time explicitly instead of waiting on the wall clock.
     private let sleeper: (TimeInterval) -> Void
 
+    /// Reads the modifiers the system currently believes are held (the HID
+    /// system state table, the one our source's events are built from and
+    /// our HID-tap posts update). Injected so tests can model a user holding
+    /// a key; production reads `CGEventSource.flagsState(.hidSystemState)`.
+    private let modifierState: () -> CGEventFlags
+
     public init(
         source: CGEventSource? = CGEventSource(stateID: .hidSystemState),
-        sleeper: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+        sleeper: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        modifierState: @escaping () -> CGEventFlags = { CGEventSource.flagsState(.hidSystemState) }
     ) {
         self.source = source
         self.sleeper = sleeper
+        self.modifierState = modifierState
     }
 
     /// Post `event` of type `type` at `location` via the HID tap, OR hand it
     /// to the test recorder when one is installed (and skip the real post).
-    private func postOrRecordMouseEvent(_ event: CGEvent, type: CGEventType, at location: CGPoint) {
+    private func postOrRecordMouseEvent(_ event: CGEvent, type: CGEventType, at location: CGPoint) throws {
         if let recorder = mouseEventRecorderForTest {
-            recorder(type, location, event.flags, event.getIntegerValueField(.mouseEventClickState))
+            try recorder(type, location, event.flags, event.getIntegerValueField(.mouseEventClickState))
             return
         }
         event.post(tap: .cghidEventTap)
@@ -185,7 +222,7 @@ public final class CGEventBridge: InputEventBridge {
         // Retained in the signature for protocol source-compatibility.
         _ = targetPid
         try performWithCursorRestore {
-            self.mouseMoveCore(to: point)
+            try self.mouseMoveCore(to: point)
         }
     }
 
@@ -197,7 +234,7 @@ public final class CGEventBridge: InputEventBridge {
         logger.debug(
             "drag: from=(\(start.x, format: .fixed(precision: 1)), \(start.y, format: .fixed(precision: 1))) to=(\(end.x, format: .fixed(precision: 1)), \(end.y, format: .fixed(precision: 1)))"
         )
-        try performWithCursorRestore {
+        try performWithCursorRestore(modifiers: modifiers) {
             // Warp to the drag-start point so the mouseDown lands at the right
             // element; warp the cursor along each interpolated step and to the
             // end before the mouseUp. Events are delivered via the HID tap to
@@ -206,19 +243,10 @@ public final class CGEventBridge: InputEventBridge {
             // warp routes through the test seam (warpOrSkipCursor) so recording
             // unit tests don't move the developer's physical cursor.
             warpOrSkipCursor(to: start)
-            let mkEvent: (CGEventType, CGPoint) throws -> CGEvent = { [source] type, point in
-                guard let event = CGEvent(
-                    mouseEventSource: source,
-                    mouseType: type,
-                    mouseCursorPosition: point,
-                    mouseButton: .left
-                ) else {
-                    throw BridgeError.invalidInput("Failed to construct mouse event \(type)")
-                }
-                if !modifiers.isEmpty {
-                    event.flags = modifiers
-                }
-                return event
+            // Every event carries exactly the requested modifiers (none when
+            // none were asked for) — see "Event construction".
+            let mkEvent: (CGEventType, CGPoint) throws -> CGEvent = { type, point in
+                try self.makeMouseEvent(type, at: point, button: .left, flags: modifiers)
             }
             // A real OS drag is mouseDown → a stream of mouseDragged → mouseUp.
             // Emit `dragInterpolationSteps` evenly-spaced intermediate points
@@ -246,15 +274,15 @@ public final class CGEventBridge: InputEventBridge {
             }
             let up = try mkEvent(.leftMouseUp, end)
 
-            postOrRecordMouseEvent(down, type: .leftMouseDown, at: start)
+            try postOrRecordMouseEvent(down, type: .leftMouseDown, at: start)
             sleeper(Self.buttonHoldInterval)
             for (index, move) in moves.enumerated() {
                 if index > 0 { sleeper(Self.dragStepInterval) }
                 warpOrSkipCursor(to: move.point)
-                postOrRecordMouseEvent(move.event, type: .leftMouseDragged, at: move.point)
+                try postOrRecordMouseEvent(move.event, type: .leftMouseDragged, at: move.point)
             }
             sleeper(Self.buttonHoldInterval)
-            postOrRecordMouseEvent(up, type: .leftMouseUp, at: end)
+            try postOrRecordMouseEvent(up, type: .leftMouseUp, at: end)
         }
     }
 
@@ -274,7 +302,7 @@ public final class CGEventBridge: InputEventBridge {
             // location of their own). mouseMoveCore also warps the hardware
             // cursor to `point` and posts via the HID tap so the scroll event
             // hits the intended element.
-            self.mouseMoveCore(to: point)
+            try self.mouseMoveCore(to: point)
             // CGEvent scroll-wheel sign is INVERTED relative to DOM WheelEvent.deltaY
             // and Element.scrollBy convention. ToolDispatcher passes DOM-convention
             // deltas (down/right = positive, matching the JS fallback in
@@ -296,9 +324,11 @@ public final class CGEventBridge: InputEventBridge {
             ) else {
                 throw BridgeError.invalidInput("Failed to construct scroll event")
             }
+            // A scroll takes no modifiers: it carries none, not the source's.
+            stamp(event, flags: [])
             // Scroll wheel events are delivered via the HID tap so they
             // reach the frontmost (gated) Safari window.
-            postOrRecordMouseEvent(event, type: .scrollWheel, at: point)
+            try postOrRecordMouseEvent(event, type: .scrollWheel, at: point)
         }
     }
 
@@ -317,6 +347,9 @@ public final class CGEventBridge: InputEventBridge {
     /// Keyboard events use `postToPid` (not the HID tap) so they reach
     /// Safari's process regardless of which app is frontmost. This lets
     /// the tool type into Safari while the user's terminal stays in focus.
+    ///
+    /// Every event carries NO modifier flags (set explicitly, never inherited
+    /// from the source), so typed text is never turned into shortcuts.
     public func type(text: String, targetPid: pid_t) throws {
         try requirePermission()
         logger.debug("type: length=\(text.count) targetPid=\(targetPid)")
@@ -337,25 +370,27 @@ public final class CGEventBridge: InputEventBridge {
     ///
     /// Keyboard events use `postToPid` (not the HID tap) so they reach
     /// Safari's process regardless of which app is frontmost.
+    ///
+    /// The key-down and key-up both carry exactly `modifiers` (none when
+    /// empty), set explicitly, never inherited from the source. No modifier
+    /// key-down is posted, so there is nothing to release afterwards: a
+    /// `postToPid` event does not change the HID system state table (on-device,
+    /// a `cmd+a` posted this way did not change the flags later events
+    /// inherited). The state is still read before and after and any modifier
+    /// left held is logged.
     public func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags = [], times: Int = 1, targetPid: pid_t) throws {
         try requirePermission()
         logger.debug("pressKey: keyCode=\(keyCode) times=\(times) targetPid=\(targetPid)")
         guard times > 0 else {
             throw BridgeError.invalidInput("times must be > 0, got \(times)")
         }
+        let before = heldModifiers()
+        defer { logModifiersLeftBehind(before: before, action: "pressKey") }
         for _ in 0..<times {
-            guard
-                let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-                let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
-            else {
-                throw BridgeError.invalidInput("Failed to construct keyboard event for keyCode \(keyCode)")
-            }
-            if !modifiers.isEmpty {
-                down.flags = modifiers
-                up.flags = modifiers
-            }
-            down.postToPid(targetPid)
-            up.postToPid(targetPid)
+            let down = try makeKeyEvent(keyCode, keyDown: true, flags: modifiers)
+            let up = try makeKeyEvent(keyCode, keyDown: false, flags: modifiers)
+            postOrRecordKeyEvent(down, delivery: .pid(targetPid))
+            postOrRecordKeyEvent(up, delivery: .pid(targetPid))
         }
     }
 
@@ -441,7 +476,18 @@ public final class CGEventBridge: InputEventBridge {
     /// practical in CI (it would move the real cursor on developer machines).
     /// Permission-gating tests pass because requirePermission() is called by
     /// all public methods before this helper is invoked.
-    private func performWithCursorRestore(_ body: () throws -> Void) throws {
+    ///
+    /// `modifiers` are the ones `body`'s events carry; when there are any, the
+    /// whole action (settle and cursor restore included) runs inside
+    /// `withModifiersReleased`, so they are released last, on success and on
+    /// error alike.
+    private func performWithCursorRestore(modifiers: CGEventFlags = [], _ body: () throws -> Void) throws {
+        try withModifiersReleased(modifiers) {
+            try performWithCursorRestoreCore(body)
+        }
+    }
+
+    private func performWithCursorRestoreCore(_ body: () throws -> Void) throws {
         let original = CGEvent(source: nil)?.location
         if original == nil {
             logger.debug("performWithCursorRestore: could not snapshot cursor position; restore skipped")
@@ -480,7 +526,7 @@ public final class CGEventBridge: InputEventBridge {
         logger.debug(
             "click: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1))) button=\(button == .right ? "right" : "left", privacy: .public) clickCount=\(clickCount) targetPid=\(targetPid)"
         )
-        try performWithCursorRestore {
+        try performWithCursorRestore(modifiers: modifiers) {
             // Warp the hardware cursor to the target point.
             //
             // Why the warp is required:
@@ -509,44 +555,26 @@ public final class CGEventBridge: InputEventBridge {
             // mouseMoved events updating hover/focus state; without this,
             // elements relying on :hover CSS or mouseover listeners may not be
             // in the expected state when the mouseDown arrives.
-            if let moveEvent = CGEvent(
-                mouseEventSource: source,
-                mouseType: .mouseMoved,
-                mouseCursorPosition: point,
-                mouseButton: button
-            ) {
-                postOrRecordMouseEvent(moveEvent, type: .mouseMoved, at: point)
+            //
+            // Every event of the click (this move included, as when a user
+            // holds the keys while pointing) carries exactly the requested
+            // modifiers — none when none were asked for — see "Event
+            // construction". Failing to build the move is not fatal.
+            if let moveEvent = try? makeMouseEvent(.mouseMoved, at: point, button: button, flags: modifiers) {
+                try postOrRecordMouseEvent(moveEvent, type: .mouseMoved, at: point)
             }
 
             // Build every click's events BEFORE posting any, so a construction
             // failure can never leave the button held down.
             var clicks: [(down: CGEvent, up: CGEvent)] = []
             for clickIndex in 1...clickCount {
-                guard
-                    let down = CGEvent(
-                        mouseEventSource: source,
-                        mouseType: downType,
-                        mouseCursorPosition: point,
-                        mouseButton: button
-                    ),
-                    let up = CGEvent(
-                        mouseEventSource: source,
-                        mouseType: upType,
-                        mouseCursorPosition: point,
-                        mouseButton: button
-                    )
-                else {
-                    throw BridgeError.invalidInput("Failed to construct click events")
-                }
+                let down = try makeMouseEvent(downType, at: point, button: button, flags: modifiers)
+                let up = try makeMouseEvent(upType, at: point, button: button, flags: modifiers)
                 // The "click count" field is what makes the OS treat repeated
                 // clicks as double-/triple-click rather than independent
                 // single clicks. CoreGraphics exposes it via setIntegerValueField.
                 down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
                 up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIndex))
-                if !modifiers.isEmpty {
-                    down.flags = modifiers
-                    up.flags = modifiers
-                }
                 clicks.append((down, up))
             }
 
@@ -558,9 +586,9 @@ public final class CGEventBridge: InputEventBridge {
             // click-state sequence (1, 2, 3) is unchanged.
             for (index, click) in clicks.enumerated() {
                 if index > 0 { sleeper(Self.buttonHoldInterval) }
-                postOrRecordMouseEvent(click.down, type: downType, at: point)
+                try postOrRecordMouseEvent(click.down, type: downType, at: point)
                 sleeper(Self.buttonHoldInterval)
-                postOrRecordMouseEvent(click.up, type: upType, at: point)
+                try postOrRecordMouseEvent(click.up, type: upType, at: point)
             }
         }
     }
@@ -571,38 +599,33 @@ public final class CGEventBridge: InputEventBridge {
     /// Called by `mouseMove` (via `performWithCursorRestore`) and directly by
     /// `scroll` (which manages its own single save/settle/restore around the
     /// entire move+wheel action so the cursor is only snapshotted once).
-    private func mouseMoveCore(to point: CGPoint) {
+    private func mouseMoveCore(to point: CGPoint) throws {
         warpOrSkipCursor(to: point)
         logger.debug(
             "mouseMove: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1)))"
         )
-        guard let event = CGEvent(
-            mouseEventSource: source,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) else {
+        // A move takes no modifiers: it carries none, not the source's.
+        guard let event = try? makeMouseEvent(.mouseMoved, at: point, button: .left, flags: []) else {
             // Non-fatal: log and return. Event construction failures here are
             // extremely rare and the scroll/hover action can still proceed.
             logger.debug("mouseMove: failed to construct mouseMoved event; skipping post")
             return
         }
-        postOrRecordMouseEvent(event, type: .mouseMoved, at: point)
+        try postOrRecordMouseEvent(event, type: .mouseMoved, at: point)
     }
 
     private func postUnicode(utf16: [UInt16], keyDown: Bool, targetPid: pid_t) throws {
         // virtualKey 0 is a placeholder; the unicode string overrides it.
         // Keyboard events use postToPid so they reach Safari regardless of
-        // which app is frontmost — see the class-level doc comment.
-        guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else {
-            throw BridgeError.invalidInput("Failed to construct unicode keyboard event")
-        }
+        // which app is frontmost — see the class-level doc comment. Typed
+        // text carries no modifiers (set explicitly, never inherited).
+        let event = try makeKeyEvent(0, keyDown: keyDown, flags: [])
         utf16.withUnsafeBufferPointer { buffer in
             if let base = buffer.baseAddress {
                 event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
             }
         }
-        event.postToPid(targetPid)
+        postOrRecordKeyEvent(event, delivery: .pid(targetPid), text: String(decoding: utf16, as: UTF16.self))
     }
 
     // MARK: - Key code map
@@ -709,4 +732,165 @@ public final class CGEventBridge: InputEventBridge {
         "?":  (0x2C, .maskShift),  // shift+/ (slash → question-mark)
         "~":  (0x32, .maskShift),  // shift+` (grave → tilde)
     ]
+}
+
+// MARK: - Event construction and modifier state (the ONE place flags are set)
+//
+// An event built with `CGEvent(…Source: source, …)` starts with the source's
+// CURRENT modifier state, and the HID system state table is changed by the
+// flags of events posted at the HID tap. Every event the bridge posts is
+// therefore built here, and each builder takes the flags it must carry as a
+// required argument: the event carries exactly those, never whatever the
+// table held when it was built.
+extension CGEventBridge {
+    /// How a keyboard event leaves the bridge: `postToPid` for `type` /
+    /// `pressKey`, the HID tap for the modifier releases after a modified
+    /// mouse action (see `withModifiersReleased`).
+    public enum KeyDelivery: Equatable {
+        case hidTap
+        case pid(pid_t)
+    }
+
+    /// One keyboard event as the key recorder sees it.
+    public struct RecordedKeyEvent: Equatable {
+        public let type: CGEventType
+        public let keyCode: CGKeyCode
+        public let flags: CGEventFlags
+        /// The Unicode payload of a `type` event; nil for a key press.
+        public let text: String?
+        public let delivery: KeyDelivery
+    }
+
+    /// The modifier bits that can be "held": what a call may ask for, plus
+    /// Caps Lock (part of the user's real state, kept when restoring it).
+    static let heldModifierMask: CGEventFlags = [
+        .maskShift, .maskControl, .maskAlternate, .maskCommand, .maskAlphaShift
+    ]
+
+    /// The modifier keys a modified mouse action releases afterwards, in
+    /// release order, with their virtual keycodes (`kVK_Command`,
+    /// `kVK_Option`, `kVK_Control`, `kVK_Shift`). These are the only
+    /// modifiers `ToolDispatcher.parseModifiers` produces.
+    static let modifierKeys: [(flag: CGEventFlags, keyCode: CGKeyCode)] = [
+        (.maskCommand, 0x37),
+        (.maskAlternate, 0x3A),
+        (.maskControl, 0x3B),
+        (.maskShift, 0x38)
+    ]
+
+    /// The modifier bits an event can inherit from its source's state: the
+    /// held modifiers plus their device-dependent left/right bits
+    /// (`NX_DEVICE*KEYMASK`, 0x207F). `stamp` replaces exactly these.
+    static let inheritableModifierMask: CGEventFlags = heldModifierMask.union(CGEventFlags(rawValue: 0x207F))
+
+    /// Give `event` exactly the modifiers `flags`: every inheritable modifier
+    /// bit it was built with is cleared, then `flags` is added. The other
+    /// bits the event was built with (non-coalesced, and the numeric-pad /
+    /// fn bits CoreGraphics sets for arrow and function keys) are kept, as
+    /// before. The test seam first adds the modelled source state.
+    private func stamp(_ event: CGEvent, flags: CGEventFlags) {
+        if let inherited = simulatedSourceFlagsForTest {
+            event.flags = event.flags.union(inherited())
+        }
+        event.flags = event.flags.subtracting(Self.inheritableModifierMask).union(flags)
+    }
+
+    private func makeMouseEvent(
+        _ type: CGEventType,
+        at point: CGPoint,
+        button: CGMouseButton,
+        flags: CGEventFlags
+    ) throws -> CGEvent {
+        guard let event = CGEvent(
+            mouseEventSource: source,
+            mouseType: type,
+            mouseCursorPosition: point,
+            mouseButton: button
+        ) else {
+            throw BridgeError.invalidInput("Failed to construct mouse event \(type)")
+        }
+        stamp(event, flags: flags)
+        return event
+    }
+
+    private func makeKeyEvent(_ keyCode: CGKeyCode, keyDown: Bool, flags: CGEventFlags) throws -> CGEvent {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: keyDown) else {
+            throw BridgeError.invalidInput("Failed to construct keyboard event for keyCode \(keyCode)")
+        }
+        stamp(event, flags: flags)
+        return event
+    }
+
+    /// Post a keyboard event the given way, OR hand it to the key recorder
+    /// when one is installed (and skip the real post). While only the mouse
+    /// recorder is installed nothing is posted either, so a recorded mouse
+    /// test never sends a real modifier release.
+    private func postOrRecordKeyEvent(_ event: CGEvent, delivery: KeyDelivery, text: String? = nil) {
+        if let recorder = keyEventRecorderForTest {
+            recorder(RecordedKeyEvent(
+                type: event.type,
+                keyCode: CGKeyCode(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode)),
+                flags: event.flags,
+                text: text,
+                delivery: delivery
+            ))
+            return
+        }
+        if mouseEventRecorderForTest != nil { return }
+        switch delivery {
+        case .hidTap: event.post(tap: .cghidEventTap)
+        case .pid(let pid): event.postToPid(pid)
+        }
+    }
+
+    /// The modifiers the system believes are held right now (held bits only).
+    private func heldModifiers() -> CGEventFlags {
+        modifierState().intersection(Self.heldModifierMask)
+    }
+
+    /// Log (it cannot be fixed from here) any modifier the system believes is
+    /// held after an action that was not held before it: that would be state
+    /// left behind by our own events.
+    private func logModifiersLeftBehind(before: CGEventFlags, action: StaticString) {
+        let left = heldModifiers().subtracting(before)
+        if !left.isEmpty {
+            logger.error(
+                "\(action, privacy: .public): modifier state still holds 0x\(String(left.rawValue, radix: 16), privacy: .public) after the action"
+            )
+        }
+    }
+
+    /// Run a mouse action whose events carry `modifiers`, then put the
+    /// system's modifier state back to what the user held before it.
+    ///
+    /// Posting a mouse event with modifier flags at the HID tap changes the
+    /// HID system state table: the flags stay "held" after the call, every
+    /// later event built from a `.hidSystemState` source inherits them, and
+    /// they stay until a real modifier key changes them. So once `body` has
+    /// run (or thrown), each modifier the action added is released with a
+    /// `flagsChanged` key-up posted at the HID tap, the last one carrying
+    /// exactly the modifiers the user held before the action. Every
+    /// release event is built BEFORE `body` runs, so nothing can stop the
+    /// release once the first modified event may have been posted.
+    private func withModifiersReleased(_ modifiers: CGEventFlags, _ body: () throws -> Void) throws {
+        let requested = modifiers.intersection(Self.heldModifierMask)
+        guard !requested.isEmpty else {
+            try body()
+            return
+        }
+        let userHeld = heldModifiers()
+        var stillHeld = requested.union(userHeld)
+        var releases: [CGEvent] = []
+        for key in Self.modifierKeys where requested.contains(key.flag) && !userHeld.contains(key.flag) {
+            stillHeld.remove(key.flag)
+            releases.append(try makeKeyEvent(key.keyCode, keyDown: false, flags: stillHeld))
+        }
+        defer {
+            for release in releases {
+                postOrRecordKeyEvent(release, delivery: .hidTap)
+            }
+            logModifiersLeftBehind(before: userHeld, action: "mouse")
+        }
+        try body()
+    }
 }

@@ -557,7 +557,9 @@ This only occurs when Safari is already the key/frontmost window, matching
 real automated-click behavior. `CGWarpMouseCursorPosition` requires only
 Accessibility permission (already held for the fast-path); no extra
 entitlement is needed. If event construction throws after the warp, the
-cursor is restored immediately (no settle) before the error propagates.
+cursor is restored immediately (no settle) before the error propagates. A
+click or drag with `modifiers` then releases each modifier it added (see
+"Keyboard caveats" below for why).
 
 **Residual risks (accepted best-effort):**
 - Chrome or a sheet may steal first-responder between the predicate check and
@@ -644,6 +646,24 @@ don't mistake them for failures:
   rely on Cmd-based editing shortcuts unless Safari is frontmost — prefer
   explicit selection (`triple_click` to select a field's contents) or
   character-level edits (`Backspace` with `repeat`), which work regardless.
+
+- **Every posted event carries exactly the modifiers its call asked for.**
+  Events are built from a `.hidSystemState` `CGEventSource`, and a new event
+  starts with that source's current modifier state; posting a mouse event with
+  modifier flags at the HID tap changes that state, and it stays changed until
+  a real modifier key changes it. Before this was handled, a native click with
+  `modifiers: "shift+alt+cmd"` made every later `type` and plain `key` event
+  arrive as a shift+alt+cmd chord (no text inserted, `Tab` / `Backspace`
+  ignored) until a modifier key was pressed. `CGEventBridge` now sets the
+  modifier flags of every event it builds explicitly, keeping the other bits
+  CoreGraphics gives the event (none for `type`, plain keys,
+  moves, scrolls and unmodified clicks; the chord's for `key "cmd+a"`; the
+  `modifiers` for a modified click or drag), and a modified click or drag ends,
+  even when it fails part-way, by posting a `flagsChanged` key-up at the HID
+  tap for each modifier it added, the last one carrying the modifiers the user
+  held before the action. Keyboard events go through `postToPid`, which does
+  not change that state. Any modifier still held after an action that was not
+  held before it is logged as an error (`CGEventBridge` category).
 
 - **Pre-delivery tab-verify guard.** Before posting keystrokes the dispatcher
   runs a verify hop to confirm the target tab is still the resolvable front tab.

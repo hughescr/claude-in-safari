@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 708 tests across 35 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 718 tests across 36 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -370,7 +370,12 @@ sandboxed-TCC permission model are documented in
   mouseUp and between the clicks of a double/triple click; drag: after the
   down, 8 ms between moves, before the up) because WebKit reads the held
   buttons from the system (`+[NSEvent pressedMouseButtons]`) when it handles
-  an event, not from the posted event. Keyboard still uses `postToPid` (background
+  an event, not from the posted event. Every event `CGEventBridge` posts
+  (mouse and keyboard) is built by `makeMouseEvent` / `makeKeyEvent` with its
+  modifier flags set explicitly — never inherited from the `.hidSystemState` source,
+  whose modifier state a flagged HID-tap post changes — and a click or drag
+  with `modifiers` ends by releasing them (`withModifiersReleased`), or later
+  `type` / `key` events arrive as chords. Keyboard still uses `postToPid` (background
   delivery to Safari's pid; HID tap would send to whichever app is
   frontmost). ANY predicate miss silently falls back to JS synthetic DOM
   events (`isTrusted: false`). The dispatcher MUST NEVER call

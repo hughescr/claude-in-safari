@@ -314,10 +314,10 @@ final class CGEventBridgeTests: XCTestCase {
     /// The recorder now captures each event's `CGEventFlags`, so we assert BOTH
     /// that the drag still produces the full sequence (a modifier-induced
     /// event-construction regression would change the count) AND that the
-    /// requested modifier mask is actually written onto the events. The latter
-    /// guards the `if !modifiers.isEmpty { event.flags = modifiers }` block in
-    /// `mouseDrag`'s `mkEvent`: without it the recorded flags would not contain
-    /// the requested mask and this test would fail.
+    /// requested modifier mask is actually written onto the events (by
+    /// `makeMouseEvent`, which `mouseDrag`'s `mkEvent` calls): without it the
+    /// recorded flags would not contain the requested mask and this test would
+    /// fail.
     func testMouseDrag_withModifiers_stillEmitsFullSequence() throws {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge(sleeper: { _ in })
@@ -343,9 +343,10 @@ final class CGEventBridgeTests: XCTestCase {
             return
         }
         XCTAssertEqual(down.type, .leftMouseDown, "first recorded event must be the mouseDown")
-        XCTAssertEqual(down.flags, modifiers,
-                       "the mouseDown's flags must equal the requested modifier mask")
-        XCTAssertTrue(recorded.allSatisfy { $0.flags == modifiers },
+        let modifierBits = { (flags: CGEventFlags) in flags.intersection(CGEventBridge.inheritableModifierMask) }
+        XCTAssertEqual(modifierBits(down.flags), modifiers,
+                       "the mouseDown's modifier flags must equal the requested modifier mask")
+        XCTAssertTrue(recorded.allSatisfy { modifierBits($0.flags) == modifiers },
                       "every drag event must carry the requested modifier mask")
     }
 
