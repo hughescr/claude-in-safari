@@ -3,6 +3,7 @@ import {
     attachShimListener,
     BufferStore,
     handleShimMessage,
+    persistableBuffers,
     type RuntimeOnMessageLike,
     type SenderLike
 } from '@/extension/background/buffers';
@@ -365,6 +366,78 @@ describe('BufferStore.snapshot', () => {
         // Mutate the snapshot array — the live store should be unaffected.
         snap.console[1]?.push({ t: 999, level: 'log', args: ['injected'] });
         expect(store.sizes(1).console).toBe(1);
+    });
+});
+
+describe('BufferStore.persistedSnapshot / persistableBuffers', () => {
+    const bodied: CapturedNetworkRequest = {
+        t:                 5,
+        type:              'fetch',
+        method:            'POST',
+        url:               'https://api.example.com/x',
+        status:            200,
+        requestHeaders:    { 'content-type': 'application/json' },
+        requestBody:       '{"q":1}',
+        requestTruncated:  true,
+        responseHeaders:   { 'content-type': 'application/json' },
+        responseBody:      'response-body-text',
+        responseTruncated: true,
+        captureError:      'headers: boom',
+    };
+
+    function storeWithBodies(): BufferStore {
+        const store = new BufferStore();
+        const noBody: CapturedNetworkRequest = { t: 6, type: 'fetch', method: 'GET', url: 'https://nobody', requestBody: null };
+        for(const payload of [
+            { kind: 'captured', channel: 'network', entry: { ...bodied } },
+            { kind: 'captured', channel: 'network', entry: noBody },
+            consolePayload('hello'),
+        ] as CapturedPayload[]) {
+            store.push(1, payload);
+        }
+        return store;
+    }
+
+    it('drops request/response bodies and their truncation flags, keeps everything else', () => {
+        const persisted = storeWithBodies().persistedSnapshot().network[1] ?? [];
+        expect(persisted[0]).toEqual({
+            t:               5,
+            type:            'fetch',
+            method:          'POST',
+            url:             'https://api.example.com/x',
+            status:          200,
+            requestHeaders:  { 'content-type': 'application/json' },
+            responseHeaders: { 'content-type': 'application/json' },
+            captureError:    'headers: boom',
+        });
+        // `null` means "no body was sent": a fact about the request, kept.
+        expect(persisted[1]?.requestBody).toBeNull();
+    });
+
+    it('leaves the in-memory buffers (and snapshot()) with their bodies', () => {
+        const store = storeWithBodies();
+        store.persistedSnapshot();
+        const live = store.drainNetwork(1);
+        expect(live[0]).toEqual(bodied);
+        expect(store.snapshot().network[1]?.[0]).toEqual(bodied);
+    });
+
+    it('persistableBuffers stamps savedAt and prunes oldest-first across tabs and channels to the budget', () => {
+        const store = new BufferStore();
+        const big = 'x'.repeat(500);
+        for(const [tab, t] of [[1, 10], [2, 20], [1, 30], [2, 40]] as const) {
+            store.push(tab, { kind: 'captured', channel: 'console', entry: { t, level: 'log', args: [big] } });
+        }
+        const full = JSON.stringify({ ...store.persistedSnapshot(), savedAt: 7 }).length;
+        const value = persistableBuffers(store, 7, full - 1) as {
+            console: Record<string, { t: number }[]>
+            savedAt: number
+        };
+        expect(value.savedAt).toBe(7);
+        expect(value.console['1']?.map(e => e.t)).toEqual([30]);
+        expect(value.console['2']?.map(e => e.t)).toEqual([20, 40]);
+        // Not mutated: the live store keeps all four.
+        expect(store.sizes(1).console + store.sizes(2).console).toBe(4);
     });
 });
 

@@ -15,7 +15,7 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from 'bun:test';
 import { createMockStorageLocal } from '../../helpers/mock-browser';
 import { isolateRefMap } from '../../helpers/ref-map';
-import { BufferStore } from '@/extension/background/buffers';
+import { BufferStore, persistableBuffers } from '@/extension/background/buffers';
 import { hydrateBackgroundState } from '@/extension/background/hydrate';
 import { makeNavTombstone } from '@/extension/background/lifecycle';
 import { makeBackgroundStorage, STORAGE_KEY_BUFFERS, STORAGE_KEY_REFMAP, STORAGE_KEY_REFMAP_V1 } from '@/extension/background/storage';
@@ -358,6 +358,74 @@ describe('hydrateBackgroundState — buffers', () => {
         expect(consoleEntries[0]?.level).toBe('log');
         const networkEntries = buffers.drainNetwork(1);
         expect(networkEntries[0]?.url).toBe('https://example.com');
+    });
+
+    it('restores body-less network entries (the persisted shape) without inventing bodies', async () => {
+        const snap = {
+            console: {},
+            network: {
+                '1': [{
+                    t:               1,
+                    type:            'fetch' as const,
+                    method:          'POST',
+                    url:             'https://x.com/api',
+                    status:          201,
+                    requestHeaders:  { a: 'b' },
+                    responseHeaders: { c: 'd' },
+                }],
+            },
+            savedAt: Date.now(),
+        };
+        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
+        const buffers = makeStore();
+
+        await hydrateBackgroundState({ storage: makeBackgroundStorage(local), refMap, buffers });
+
+        const [entry] = buffers.drainNetwork(1);
+        expect(entry).toEqual(snap.network['1'][0]);
+        expect(entry).not.toHaveProperty('requestBody');
+        expect(entry).not.toHaveProperty('responseBody');
+    });
+
+    it('still restores legacy snapshots whose network entries carry bodies', async () => {
+        const legacy = {
+            t:                 1,
+            type:              'xhr' as const,
+            method:            'POST',
+            url:               'https://x.com/api',
+            requestBody:       '{"q":1}',
+            requestTruncated:  true,
+            responseBody:      'resp',
+            responseTruncated: false,
+        };
+        const snap = { console: {}, network: { '1': [legacy] }, savedAt: Date.now() };
+        const local = createMockStorageLocal({ [STORAGE_KEY_BUFFERS]: snap });
+        const buffers = makeStore();
+
+        await hydrateBackgroundState({ storage: makeBackgroundStorage(local), refMap, buffers });
+
+        expect(buffers.drainNetwork(1)).toEqual([legacy]);
+    });
+
+    it('round-trips a persisted snapshot: bodies gone from storage, present in memory', async () => {
+        const live = makeStore();
+        live.push(1, {
+            kind:    'captured',
+            channel: 'network',
+            entry:   { t: 1, type: 'fetch', method: 'POST', url: 'https://x.com', requestBody: 'rq', responseBody: 'rs' },
+        });
+        const local = createMockStorageLocal({});
+        const storage = makeBackgroundStorage(local);
+        await storage.set(STORAGE_KEY_BUFFERS, persistableBuffers(live, 5));
+
+        const stored = local._dump()[STORAGE_KEY_BUFFERS] as { network: Record<string, object[]> };
+        expect(stored.network['1']?.[0]).not.toHaveProperty('requestBody');
+        expect(stored.network['1']?.[0]).not.toHaveProperty('responseBody');
+        expect(live.drainNetwork(1)[0]).toMatchObject({ requestBody: 'rq', responseBody: 'rs' });
+
+        const restored = makeStore();
+        await hydrateBackgroundState({ storage, refMap, buffers: restored });
+        expect(restored.drainNetwork(1)).toEqual([{ t: 1, type: 'fetch', method: 'POST', url: 'https://x.com' }]);
     });
 
     it('keeps the optional captureError field on restored network entries', async () => {

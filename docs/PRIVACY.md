@@ -124,11 +124,16 @@ below.
 
 - **No analytics or telemetry.** The connector does not phone home,
   count tool calls, log usage, or report crashes to any service.
-- **No persistent storage of captured content by default.** Tab snapshots,
-  console buffers, network buffers, and screenshot frames live only in the
-  extension background page's process memory. They are cleared when the
-  tab closes, when the buffer's bounded capacity is exceeded, or when
-  Safari restarts the background page. Two exceptions, both written to
+- **No persistent storage of captured content by default.** Tab snapshots
+  and screenshot frames live only in the extension background page's
+  process memory, as do request and response bodies of network entries.
+  Console and network buffers are also mirrored to the extension's own
+  Safari storage (`storage.local`, sandboxed to this extension) so they
+  survive Safari unloading the idle background page; that mirror holds
+  console entries and network entries without their request/response
+  bodies, is capped at about 4 MB (oldest entries dropped first), and is
+  cleared with the tab's buffer when the tab closes or the buffer's
+  bounded capacity is exceeded. Two exceptions, both written to
   the app's sandbox-container Caches directory and deleted automatically
   (see Data retention below): if the client explicitly passes
   `save_to_disk: true` to `computer { action: "screenshot" }`, the PNG is
@@ -179,8 +184,8 @@ The user retains direct, immediate control at every level:
 
 | Surface | Retention |
 | --- | --- |
-| Per-tab console buffer | In-memory only; bounded ring; cleared on tab close. |
-| Per-tab network buffer | Same. |
+| Per-tab console buffer | Bounded ring in background-page memory, mirrored to the extension's Safari `storage.local` (capped at about 4 MB across all buffers, oldest dropped first); cleared on tab close. |
+| Per-tab network buffer | Same, except the `storage.local` mirror omits request and response bodies (they stay in memory only). |
 | Recording frames (`gif_creator`) | In-memory only; bounded by `MAX_FRAMES` and `MAX_RECORDING_MS`; cleared on stop / tab close. |
 | Tool call inputs / outputs | Not buffered; pass through to Claude immediately. |
 | Bookmark to user's Claude config | Persisted in `UserDefaults` for the .app bundle. Cleared by the Settings "Reset" button. |

@@ -15,7 +15,8 @@
  *     queues exactly one trailing write (burst protection).
  *
  *   - {@link prune} — drops oldest entries when a write would exceed the
- *     storage quota. Used by `BackgroundStorage.set`'s retry-once path.
+ *     storage quota. Used by `BackgroundStorage.set`'s remove-then-retry-once
+ *     path.
  *
  * ## Storage key naming convention
  *
@@ -48,20 +49,20 @@ export interface StorageLocalLike {
 }
 
 /**
- * Error shape emitted by `chrome.storage.local.set` when the write would
- * exceed the per-extension quota.
+ * True when `err` is a `storage.local.set` quota rejection. The wording is
+ * engine-specific, so match case-insensitively on "quota":
+ *   - Chrome: `QUOTA_BYTES quota exceeded` / `QuotaExceededError`.
+ *   - Safari: `Invalid call to browser.storage.local.set(). Exceeded storage quota.`
+ * Safari may reject with a plain object carrying `message` rather than an
+ * `Error` instance, so read `name` / `message` structurally.
  */
-interface QuotaExceededError extends Error {
-    message: string
-}
-
-function isQuotaExceeded(err: unknown): err is QuotaExceededError {
-    if(!(err instanceof Error)) {
+function isQuotaExceeded(err: unknown): boolean {
+    if(typeof err !== 'object' || err === null) {
         return false;
     }
-    // Chrome / Safari both surface this as a message containing "QUOTA_BYTES"
-    // or "QuotaExceeded".
-    return err.message.includes('QUOTA_BYTES') || err.message.includes('QuotaExceeded');
+    const { name, message } = err as { name?: unknown, message?: unknown };
+    const text = `${typeof name === 'string' ? name : ''} ${typeof message === 'string' ? message : ''}`;
+    return /quota/i.test(text);
 }
 
 /**
@@ -80,13 +81,34 @@ export interface BackgroundStorage {
     get<T>(key: string, schema: (raw: unknown) => T | undefined): Promise<T | undefined>
 
     /**
-     * Write `value` to `key`. On `QuotaExceededError`, calls `prune` on the
-     * value and retries once. Further errors are swallowed.
+     * Write `value` to `key`. On a quota-exceeded rejection (Chrome or Safari
+     * wording), prunes the value, removes the existing value at `key` (Safari
+     * does not credit a replaced value against the quota, so a key sitting
+     * near the quota could otherwise never be rewritten) and retries the write
+     * once. If the retry also fails the key stays removed: stale oversized
+     * data is worse than none. The remove happens only after a quota
+     * rejection, never before an ordinary write, so a bg-page unload cannot
+     * lose a snapshot that would have fit. Further errors are swallowed.
      */
     set(key: string, value: unknown): Promise<void>
 
     /** Remove `key`. Errors are swallowed. */
     remove(key: string): Promise<void>
+}
+
+/**
+ * Maximum bytes target used by the default prune pass: 4 MB of Safari's 10 MB
+ * `storage.local` quota (and within a legacy 5 MB quota), leaving headroom for
+ * the other keys that share the quota. The buffers snapshot is built under this
+ * budget (see `persistableBuffers`) so the first write normally fits.
+ */
+export const DEFAULT_MAX_BYTES = 4_000_000;
+
+const utf8Encoder = new TextEncoder();
+
+/** UTF-8 byte length of the JSON serialization of `value`. */
+function jsonBytes(value: unknown): number {
+    return utf8Encoder.encode(JSON.stringify(value)).byteLength;
 }
 
 export function makeBackgroundStorage(local: StorageLocalLike): BackgroundStorage {
@@ -107,12 +129,26 @@ export function makeBackgroundStorage(local: StorageLocalLike): BackgroundStorag
                 if(!isQuotaExceeded(err)) {
                     return;
                 }
-                // Prune and retry once.
-                const pruned = prune({ payload: value });
+                // Prune, free the old value, and retry once. The retry budget
+                // is half the size of the value that was just rejected (capped
+                // at the default budget), so the retry always writes strictly
+                // less than the write the quota refused, even when that write
+                // was already within the default budget (other keys share the
+                // quota).
+                //
+                // The old value must be removed first: Safari checks
+                // `existing total + new item size > quota` without crediting
+                // the value being replaced, so once a key holds a value near
+                // the quota no `set` of that key can ever succeed.
+                const rejectedBytes = jsonBytes(value);
+                const pruned = prune({ payload: value, maxBytes: Math.min(DEFAULT_MAX_BYTES, Math.floor(rejectedBytes / 2)) });
                 try {
+                    await local.remove(key);
                     await local.set({ [key]: pruned });
                 } catch{
-                    // Give up — persistence is best-effort.
+                    // Give up — persistence is best-effort. If the remove
+                    // succeeded the key stays absent: stale oversized data
+                    // is worse than none.
                 }
             }
         },
@@ -130,12 +166,6 @@ export function makeBackgroundStorage(local: StorageLocalLike): BackgroundStorag
 // ─────────────────────────── prune ────────────────────────────────────────────
 
 /**
- * Maximum bytes target used by the default prune pass (4 MB of the 5 MB quota,
- * leaving headroom for concurrent writes from other keys).
- */
-export const DEFAULT_MAX_BYTES = 4_000_000;
-
-/**
  * Per-tab entry shape required by `prune` (flat-shape buffers).
  * We only need the `capturedAt` timestamp (or `t` as used by the actual entry
  * shapes) for ordering; the rest is passed through opaquely.
@@ -146,14 +176,8 @@ interface PrunableEntry {
     [k: string]: unknown
 }
 
-/**
- * Per-tab bucket shape for the flat (buffers) serialization format.
- * The `byTab` values are arrays of entries with timestamp fields.
- */
-interface FlatPrunablePayload {
-    byTab:       Record<string, PrunableEntry[]>
-    [k: string]: unknown
-}
+/** `tabId → entries (oldest first)`, the per-tab bucket used by every flat shape. */
+type EntriesByTab = Record<string, PrunableEntry[]>;
 
 /**
  * Per-tab bucket shape for the nested (refMap v2) serialization format.
@@ -166,28 +190,39 @@ interface NestedPrunablePayload {
 }
 
 /**
- * Prune oldest entries from a `byTab`-shaped payload until it fits within
- * `maxBytes` (JSON-encoded size).
+ * Prune oldest entries from a payload until its estimated UTF-8 JSON size is
+ * within `maxBytes`.
  *
- * Handles two shapes:
- *   - **Flat** (buffers): `byTab → string → PrunableEntry[]`. Evicts the
+ * Handles three shapes:
+ *   - **Flat** (`byTab`): `byTab → string → PrunableEntry[]`. Evicts the
  *     oldest entry globally (oldest `t` / `capturedAt` timestamp).
+ *   - **Buffers** (`console` + `network`): `console|network → tabId → PrunableEntry[]`.
+ *     Evicts the oldest entry across every tab and both channels.
  *   - **Nested** (refMap v2): `byTab → string → Record<mcpUuid, { entries, nextSeq }>`.
  *     Evicts entire MCP scopes (the smallest granularity available) from the
  *     tab with the most total entries until the payload fits.
  *
- * Returns the (potentially modified) payload. If the payload doesn't have
- * a recognizable `byTab` shape, returns it unchanged.
+ * The flat and buffers shapes are sized once: each entry is serialized a single
+ * time and eviction just subtracts that entry's size (the estimate never
+ * undercounts, so the result is always within budget). A payload already within
+ * budget is returned as-is.
+ *
+ * Returns the (potentially modified) payload without mutating the input. If
+ * the payload doesn't have a recognizable shape, returns it unchanged.
  */
 export function prune(opts: { payload: unknown, maxBytes?: number }): unknown {
     const { payload, maxBytes = DEFAULT_MAX_BYTES } = opts;
 
-    if(!hasByTab(payload)) {
+    if(typeof payload !== 'object' || payload === null) {
         return payload;
     }
 
-    if(isFlatPrunablePayload(payload)) {
-        return pruneFlatByTab(payload, maxBytes);
+    if(hasEntryGroups(payload, ['byTab'])) {
+        return pruneEntryGroups(payload, ['byTab'], maxBytes);
+    }
+
+    if(hasEntryGroups(payload, ['console', 'network'])) {
+        return pruneEntryGroups(payload, ['console', 'network'], maxBytes);
     }
 
     if(isNestedPrunablePayload(payload)) {
@@ -197,27 +232,19 @@ export function prune(opts: { payload: unknown, maxBytes?: number }): unknown {
     return payload;
 }
 
-function hasByTab(value: unknown): boolean {
-    if(typeof value !== 'object' || value === null) {
-        return false;
-    }
-    const byTab = (value as { byTab?: unknown }).byTab;
-    return byTab !== undefined && typeof byTab === 'object' && byTab !== null;
-}
-
-function isFlatPrunablePayload(value: unknown): value is FlatPrunablePayload {
-    if(typeof value !== 'object' || value === null) {
-        return false;
-    }
+/**
+ * True when every `groupKeys` field of `value` is a plain (non-array) object
+ * whose values are all arrays — i.e. an {@link EntriesByTab}.
+ */
+function hasEntryGroups(value: object, groupKeys: readonly string[]): value is Record<string, EntriesByTab> {
     const obj = value as Record<string, unknown>;
-    if(typeof obj.byTab !== 'object' || obj.byTab === null) {
-        return false;
-    }
-    // Flat shape: byTab is a plain object (not an array) whose values are arrays.
-    if(Array.isArray(obj.byTab)) {
-        return false;
-    }
-    return Object.values(obj.byTab as Record<string, unknown>).every(v => Array.isArray(v));
+    return groupKeys.every((key) => {
+        const group = obj[key];
+        return typeof group === 'object'
+          && group !== null
+          && !Array.isArray(group)
+          && Object.values(group).every(v => Array.isArray(v));
+    });
 }
 
 function isNestedPrunablePayload(value: unknown): value is NestedPrunablePayload {
@@ -240,48 +267,97 @@ function isNestedPrunablePayload(value: unknown): value is NestedPrunablePayload
     );
 }
 
-function pruneFlatByTab(payload: FlatPrunablePayload, maxBytes: number): unknown {
-    const byTab: Record<string, PrunableEntry[]> = {};
-    for(const [tabId, entries] of Object.entries(payload.byTab)) {
-        byTab[tabId] = [...entries];
-    }
-    const copy: FlatPrunablePayload = { ...payload, byTab };
-
-    while(JSON.stringify(copy).length > maxBytes) {
-        const oldestTabId = findOldestFlatTabId(byTab);
-        if(oldestTabId === undefined) {
-            break;
-        }
-        byTab[oldestTabId]?.shift();
-        if((byTab[oldestTabId]?.length ?? 0) === 0) {
-            delete byTab[oldestTabId];
-        }
-    }
-
-    return copy;
+/**
+ * One tab's entries during an eviction pass. `sizes[i]` is the serialized size
+ * of `entries[i]`, computed once; `head` indexes the oldest surviving entry, so
+ * evicting is an index bump rather than an O(n) `shift()`.
+ */
+interface EvictionLane {
+    group:   string
+    tabId:   string
+    entries: PrunableEntry[]
+    sizes:   number[]
+    head:    number
 }
 
-function findOldestFlatTabId(byTab: Record<string, PrunableEntry[]>): string | undefined {
-    let oldestTabId: string | undefined;
-    let oldestTime = Infinity;
+function laneHeadTime(lane: EvictionLane): number {
+    const entry = lane.entries[lane.head];
+    return entry?.t ?? entry?.capturedAt ?? 0;
+}
 
-    for(const [tabId, entries] of Object.entries(byTab)) {
-        if(entries.length === 0) {
+/**
+ * The lane whose oldest surviving entry is globally oldest. Ties go to the lane
+ * with more surviving entries. `undefined` when every lane is exhausted.
+ */
+function findOldestLane(lanes: readonly EvictionLane[]): EvictionLane | undefined {
+    let oldest: EvictionLane | undefined;
+    let oldestTime = Infinity;
+    let oldestLeft = 0;
+    for(const lane of lanes) {
+        const left = lane.entries.length - lane.head;
+        if(left === 0) {
             continue;
         }
-        const entry = entries[0];
-        if(entry === undefined) {
-            continue;
-        }
-        const t = entry.t ?? entry.capturedAt ?? 0;
-        const currentOldestLen = oldestTabId === undefined ? 0 : (byTab[oldestTabId]?.length ?? 0);
-        if(t < oldestTime || (t === oldestTime && currentOldestLen < entries.length)) {
+        const t = laneHeadTime(lane);
+        if(t < oldestTime || (t === oldestTime && left > oldestLeft)) {
+            oldest = lane;
             oldestTime = t;
-            oldestTabId = tabId;
+            oldestLeft = left;
         }
     }
+    return oldest;
+}
 
-    return oldestTabId;
+/**
+ * Prune a payload made of one or more `group → tabId → entries[]` records
+ * (`byTab`, or `console` + `network`), evicting the globally oldest entries
+ * until the estimated size is within `maxBytes`.
+ *
+ * Size estimate = size of the payload with every entry array emptied, plus
+ * `size + 1` (the comma) per entry. Eviction subtracts only the entry's own
+ * size, so the estimate is never below the real size of what remains: removed
+ * brackets, keys and commas are not credited back.
+ */
+function pruneEntryGroups(payload: Record<string, EntriesByTab>, groupKeys: readonly string[], maxBytes: number): unknown {
+    const lanes: EvictionLane[] = [];
+    const skeleton: Record<string, unknown> = { ...payload };
+    let total = 0;
+    for(const group of groupKeys) {
+        const emptied: Record<string, never[]> = {};
+        for(const [tabId, entries] of Object.entries(payload[group] ?? {})) {
+            const sizes = entries.map(entry => jsonBytes(entry));
+            total += sizes.reduce((sum, size) => sum + size + 1, 0);
+            lanes.push({ group, tabId, entries, sizes, head: 0 });
+            emptied[tabId] = [];
+        }
+        skeleton[group] = emptied;
+    }
+    total += jsonBytes(skeleton);
+
+    let evicted = false;
+    while(total > maxBytes) {
+        const lane = findOldestLane(lanes);
+        if(lane === undefined) {
+            break;
+        }
+        total -= lane.sizes[lane.head] ?? 0;
+        lane.head += 1;
+        evicted = true;
+    }
+    if(!evicted) {
+        return payload;
+    }
+
+    const result: Record<string, unknown> = { ...payload };
+    for(const group of groupKeys) {
+        result[group] = {};
+    }
+    for(const lane of lanes) {
+        if(lane.head < lane.entries.length) {
+            (result[lane.group] as EntriesByTab)[lane.tabId] = lane.entries.slice(lane.head);
+        }
+    }
+    return result;
 }
 
 function pruneNestedByTab(payload: NestedPrunablePayload, maxBytes: number): unknown {

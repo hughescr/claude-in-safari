@@ -30,6 +30,7 @@ import {
     type CapturedPayload,
     isCapturedPayload
 } from '../shims';
+import { prune } from './storage';
 
 /**
  * Capacity bounds. The defaults match `Config.maxConsoleBufferPerTab` /
@@ -191,6 +192,21 @@ export class BufferStore {
     }
 
     /**
+     * The snapshot that is written to `storage.local`: identical to
+     * {@link snapshot} except that network entries carry no request/response
+     * bodies (see {@link withoutBodies}). The in-memory buffers keep their
+     * bodies; only the persisted copy drops them, so a bg-page restart restores
+     * body-less entries.
+     */
+    public persistedSnapshot(): { console: Record<number, CapturedConsoleMessage[]>, network: Record<number, CapturedNetworkRequest[]> } {
+        const snap = this.snapshot();
+        for(const [tabId, entries] of this.networkByTab) {
+            snap.network[tabId] = entries.map(entry => withoutBodies(entry));
+        }
+        return snap;
+    }
+
+    /**
      * Hydration entry point. Bulk-restores a persisted buffer snapshot without
      * firing `onMutate`, so the flusher's startup restore doesn't trigger an
      * immediate re-flush of data just read from storage.
@@ -226,6 +242,35 @@ export class BufferStore {
             network: this.networkByTab.get(tabId)?.length ?? 0,
         };
     }
+}
+
+/**
+ * Copy of `entry` without its request/response bodies, for persistence. A
+ * string `requestBody` and both `*Truncated` flags (which only describe a body
+ * that is no longer there) are dropped; `requestBody: null` ("no body was
+ * sent") is kept, being a fact about the request rather than a body. This is
+ * the same "body not available" shape `read_network_requests` already emits for
+ * `details: "headers"` / `"none"`, so no new field is introduced.
+ */
+function withoutBodies(entry: CapturedNetworkRequest): CapturedNetworkRequest {
+    const out = { ...entry };
+    delete out.responseBody;
+    delete out.responseTruncated;
+    delete out.requestTruncated;
+    if(typeof out.requestBody === 'string') {
+        delete out.requestBody;
+    }
+    return out;
+}
+
+/**
+ * The value `index.ts` persists under `STORAGE_KEY_BUFFERS`: the body-less
+ * {@link BufferStore.persistedSnapshot} stamped with `savedAt`, then pruned
+ * (oldest first, across tabs and channels) to `maxBytes` so the write fits the
+ * storage quota on the first attempt.
+ */
+export function persistableBuffers(store: BufferStore, savedAt: number, maxBytes?: number): unknown {
+    return prune({ payload: { ...store.persistedSnapshot(), savedAt }, maxBytes });
 }
 
 /**

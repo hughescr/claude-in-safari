@@ -40,7 +40,7 @@ import { type AlarmsLike, type BridgeStatus, installBridgeAlarms, makeRecoverAla
 import { dropTabFromGifState } from '../capture';
 import { refMap } from '../dom';
 import type { DrainSource } from '../drains';
-import { attachShimListener, BufferStore, type RuntimeOnMessageLike } from './buffers';
+import { attachShimListener, BufferStore, persistableBuffers, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type GreetedSet, type ProductionBrowserApi } from './dispatch';
 import { hydrateBackgroundState } from './hydrate';
@@ -125,7 +125,7 @@ const bufferFlusher = backgroundStorage === undefined
     ? undefined
     : new DebouncedFlusher(
         STORAGE_KEY_BUFFERS,
-        () => ({ ...buffers.snapshot(), savedAt: Date.now() }),
+        () => persistableBuffers(buffers, Date.now()),
         { storage: backgroundStorage }
     );
 
