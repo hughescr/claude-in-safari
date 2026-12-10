@@ -2,9 +2,9 @@ import XCTest
 @testable import ClaudeSafariConnector
 
 /// Tests the `escapeForAppleScriptString` helper. The bridge interpolates
-/// caller-provided JS source into a `do JavaScript "<text>"` AppleScript
-/// literal, so escaping bugs would let user input break out of the string
-/// and inject AppleScript commands.
+/// caller-provided URLs into AppleScript string literals, so escaping bugs
+/// would let user input break out of the string and inject AppleScript
+/// commands.
 final class AppleScriptBridgeTests: XCTestCase {
 
     func testEscapesBackslashFirst() {
@@ -50,117 +50,51 @@ final class AppleScriptBridgeTests: XCTestCase {
 
     /// `-1743` is the canonical "Automation pane has not been granted for
     /// this app/target" code. The bridge must surface it as
-    /// `appleEventsDenied` (no extra hint) so the dispatcher's
-    /// `mapBridgeError` emits `requires: "apple_events_grant"` with the
-    /// default System-Settings remediation message.
+    /// `appleEventsDenied` so the dispatcher's `mapBridgeError` emits
+    /// `requires: "apple_events_grant"` with the System-Settings
+    /// remediation message.
     func testMapsMinus1743ToAppleEventsDenied() {
         let target = "com.apple.Safari"
         let err = AppleScriptBridge.mapAppleScriptErrorCode(-1_743, message: "ignored", target: target)
-        guard case .appleEventsDenied(let bundleId, let hint) = err else {
+        guard case .appleEventsDenied(let bundleId) = err else {
             XCTFail("expected appleEventsDenied for -1743, got \(err)")
             return
         }
         XCTAssertEqual(bundleId, target)
-        XCTAssertNil(hint, "no override hint for the canonical Automation-denial code")
         XCTAssertEqual(err.errorCode, "permission_denied")
-    }
-
-    /// -1743 stays an Automation denial regardless of the JS-call flag —
-    /// it's an unconditional Apple Events permission code, not Safari's
-    /// Develop-menu toggle. Defends against a future change accidentally
-    /// gating it on `isJavaScriptCall`.
-    func testMapsMinus1743ToAppleEventsDeniedEvenInJSContext() {
-        let err = AppleScriptBridge.mapAppleScriptErrorCode(
-            -1_743,
-            message: "ignored",
-            target: "com.apple.Safari",
-            isJavaScriptCall: true
-        )
-        guard case .appleEventsDenied = err else {
-            XCTFail("expected appleEventsDenied for -1743 in JS context, got \(err)")
-            return
-        }
     }
 
     /// `-10005` (`errAENotPermittedToSend`) is the older variant of the
     /// same denial. Some macOS releases / inter-app paths surface it
-    /// instead of `-1743`. Same mapping target — `appleEventsDenied`
-    /// without a hint override.
+    /// instead of `-1743`. Same mapping target — `appleEventsDenied`.
     func testMapsMinus10005ToAppleEventsDenied() {
         let target = "com.apple.Safari"
         let err = AppleScriptBridge.mapAppleScriptErrorCode(-10_005, message: "ignored", target: target)
-        guard case .appleEventsDenied(let bundleId, let hint) = err else {
+        guard case .appleEventsDenied(let bundleId) = err else {
             XCTFail("expected appleEventsDenied for -10005, got \(err)")
             return
         }
         XCTAssertEqual(bundleId, target)
-        XCTAssertNil(hint, "no override hint for the older Automation-denial code")
         XCTAssertEqual(err.errorCode, "permission_denied")
     }
 
-    /// Review pass #10 — `1002` is the Safari-specific code returned by
-    /// `do JavaScript` when the user has not toggled "Develop > Allow
-    /// JavaScript from Apple Events". The mapping is now narrowed: the
-    /// bridge only treats `1002` as a permissions denial when the caller
-    /// passes `isJavaScriptCall: true`. The remediation lives inside
-    /// Safari's menu (not System Settings), so the bridge attaches a
-    /// custom hint that the dispatcher surfaces as `data.hint`. Wire-level
-    /// code is still `permission_denied`.
-    func testMaps1002ToAppleEventsDeniedWithJavaScriptHintWhenJSContext() {
-        let target = "com.apple.Safari"
-        let err = AppleScriptBridge.mapAppleScriptErrorCode(
-            1_002,
-            message: "ignored",
-            target: target,
-            isJavaScriptCall: true
-        )
-        guard case .appleEventsDenied(let bundleId, let hint) = err else {
-            XCTFail("expected appleEventsDenied for 1002 in JS context, got \(err)")
-            return
-        }
-        XCTAssertEqual(bundleId, target)
-        XCTAssertNotNil(hint, "1002 must carry a Safari-specific hint when from do JavaScript")
-        XCTAssertTrue(hint?.contains("Develop") == true,
-                      "hint should mention the Develop menu, got: \(hint ?? "nil")")
-        XCTAssertTrue(hint?.contains("JavaScript from Apple Events") == true,
-                      "hint should mention 'JavaScript from Apple Events', got: \(hint ?? "nil")")
-        XCTAssertEqual(err.errorCode, "permission_denied")
-    }
-
-    /// Review pass #10 — outside the `do JavaScript` path, `1002` is a
-    /// generic AppleScript application error (wrong argument count, syntax
-    /// errors, etc.). Misclassifying it as a "Develop menu" denial would
-    /// confuse the user about a problem that has nothing to do with the
-    /// Safari JS toggle. The mapper now falls through to
-    /// `appleScriptFailed` when `isJavaScriptCall` is false — the
-    /// dispatcher then emits `internal_error` carrying the underlying
-    /// AppleScript message.
-    func testMaps1002ToAppleScriptFailedWhenNotJSContext() {
-        let target = "com.apple.Safari"
+    /// `1002` is a generic AppleScript application error (wrong argument
+    /// count, syntax errors, etc.), not a permissions denial, so it maps to
+    /// `appleScriptFailed` and the dispatcher emits `internal_error`
+    /// carrying the underlying AppleScript message.
+    func testMaps1002ToAppleScriptFailed() {
         let err = AppleScriptBridge.mapAppleScriptErrorCode(
             1_002,
             message: "Some application isn't running",
-            target: target,
-            isJavaScriptCall: false
+            target: "com.apple.Safari"
         )
         guard case .appleScriptFailed(let msg, let code) = err else {
-            XCTFail("expected appleScriptFailed for 1002 in non-JS context, got \(err)")
+            XCTFail("expected appleScriptFailed for 1002, got \(err)")
             return
         }
         XCTAssertEqual(msg, "Some application isn't running")
         XCTAssertEqual(code, 1_002)
         XCTAssertEqual(err.errorCode, "internal_error")
-    }
-
-    /// Default value of `isJavaScriptCall` is `false`. A bare call (without
-    /// the flag) must NOT classify 1002 as a permission denial — the safe
-    /// default is "treat as generic AppleScript error".
-    func testMaps1002WithDefaultIsAppleScriptFailed() {
-        let err = AppleScriptBridge.mapAppleScriptErrorCode(1_002, message: "ignored", target: "x")
-        guard case .appleScriptFailed = err else {
-            XCTFail("expected default 1002 to be appleScriptFailed, got \(err)")
-            return
-        }
     }
 
     /// Negative control: an unrelated AppleScript error code (e.g. a
@@ -178,21 +112,6 @@ final class AppleScriptBridgeTests: XCTestCase {
         XCTAssertEqual(err.errorCode, "internal_error")
     }
 
-    /// The bridge's description text honors the optional hint override:
-    /// for the 1002 case (Safari Develop-menu remediation), the hint
-    /// replaces the default System-Settings boilerplate so log lines
-    /// surface the right fix-up path.
-    func testDescriptionUsesOverrideHintFor1002() {
-        let err = AppleScriptBridge.mapAppleScriptErrorCode(
-            1_002,
-            message: "ignored",
-            target: "com.apple.Safari",
-            isJavaScriptCall: true
-        )
-        XCTAssertTrue(err.description.contains("Develop"),
-                      "description must surface the Safari-specific hint, got: \(err.description)")
-    }
-
     // MARK: - setSafariWindowFront
 
     /// `setSafariWindowFront(matchingTabURL:)` builds the iterate-windows-
@@ -205,11 +124,9 @@ final class AppleScriptBridgeTests: XCTestCase {
         let bridge = AppleScriptBridge()
         var seenSource: String?
         var seenTarget: String?
-        var seenIsJS: Bool?
-        bridge.executeAppleScriptOverride = { source, target, isJS in
+        bridge.executeAppleScriptOverride = { source, target in
             seenSource = source
             seenTarget = target
-            seenIsJS = isJS
             return NSAppleEventDescriptor.null()
         }
         try bridge.setSafariWindowFront(matchingTabURL: "https://example.com/page")
@@ -230,19 +147,15 @@ final class AppleScriptBridgeTests: XCTestCase {
         XCTAssertFalse(seenSource?.contains("activate") == true,
                        "setSafariWindowFront MUST NOT call `activate` — that would foreground Safari")
         XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
-        // `set index` is not a `do JavaScript` call — surfacing `1002`
-        // from it must NOT be misclassified as a Develop-menu denial.
-        XCTAssertEqual(seenIsJS, false)
     }
 
     /// URLs with embedded double-quotes and backslashes are escaped so
     /// they don't break out of the AppleScript string literal. The
-    /// bridge reuses `escapeForAppleScriptString` (the same helper used
-    /// for `do JavaScript` payloads).
+    /// bridge uses `escapeForAppleScriptString` for this.
     func testSetSafariWindowFront_escapesQuotesAndBackslashes() throws {
         let bridge = AppleScriptBridge()
         var seenSource: String?
-        bridge.executeAppleScriptOverride = { source, _, _ in
+        bridge.executeAppleScriptOverride = { source, _ in
             seenSource = source
             return NSAppleEventDescriptor.null()
         }
@@ -266,7 +179,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     func testSetSafariWindowFront_rejectsEmptyURL() {
         let bridge = AppleScriptBridge()
         var overrideInvoked = false
-        bridge.executeAppleScriptOverride = { _, _, _ in
+        bridge.executeAppleScriptOverride = { _, _ in
             overrideInvoked = true
             return NSAppleEventDescriptor.null()
         }
@@ -291,7 +204,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     func testSetSafariWindowFront_rejectsNewlinesAndNullBytes() {
         let bridge = AppleScriptBridge()
         var overrideInvoked = false
-        bridge.executeAppleScriptOverride = { _, _, _ in
+        bridge.executeAppleScriptOverride = { _, _ in
             overrideInvoked = true
             return NSAppleEventDescriptor.null()
         }
@@ -319,7 +232,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     /// — but the bridge itself surfaces them honestly.
     func testSetSafariWindowFront_propagatesAppleScriptFailure() {
         let bridge = AppleScriptBridge()
-        bridge.executeAppleScriptOverride = { _, _, _ in
+        bridge.executeAppleScriptOverride = { _, _ in
             throw BridgeError.appleScriptFailed(
                 message: "Safari got an error: …",
                 code: -1728
@@ -346,14 +259,14 @@ final class AppleScriptBridgeTests: XCTestCase {
     /// integration check.
     func testSetSafariWindowFront_propagatesAppleEventsDenied() {
         let bridge = AppleScriptBridge()
-        bridge.executeAppleScriptOverride = { _, target, _ in
+        bridge.executeAppleScriptOverride = { _, target in
             throw BridgeError.appleEventsDenied(bundleId: target)
         }
         do {
             try bridge.setSafariWindowFront(matchingTabURL: "https://example.com/")
             XCTFail("expected appleEventsDenied")
         } catch let err as BridgeError {
-            guard case .appleEventsDenied(let bundleId, _) = err else {
+            guard case .appleEventsDenied(let bundleId) = err else {
                 XCTFail("expected appleEventsDenied, got \(err)")
                 return
             }
@@ -367,7 +280,7 @@ final class AppleScriptBridgeTests: XCTestCase {
 
     /// `frontWindowCurrentTabURL()` must send the exact script
     /// `tell application "Safari" to return URL of current tab of front window`
-    /// with `isJavaScriptCall: false` and return the descriptor's stringValue.
+    /// and return the descriptor's stringValue.
     ///
     /// The strict no-activate invariant: the script must NOT contain
     /// `activate` — passive read only.
@@ -375,11 +288,9 @@ final class AppleScriptBridgeTests: XCTestCase {
         let bridge = AppleScriptBridge()
         var seenSource: String?
         var seenTarget: String?
-        var seenIsJS: Bool?
-        bridge.executeAppleScriptOverride = { source, target, isJS in
+        bridge.executeAppleScriptOverride = { source, target in
             seenSource = source
             seenTarget = target
-            seenIsJS = isJS
             // Return a descriptor with the test URL as its string value.
             let desc = NSAppleEventDescriptor(string: "https://current.example.test/page")
             return desc
@@ -397,9 +308,6 @@ final class AppleScriptBridgeTests: XCTestCase {
         // The no-activate invariant.
         XCTAssertFalse(seenSource?.contains("activate") == true,
                        "frontWindowCurrentTabURL MUST NOT call `activate` — passive read only")
-        // Not a JavaScript call — `1002` must not be misclassified.
-        XCTAssertEqual(seenIsJS, false,
-                       "frontWindowCurrentTabURL must pass isJavaScriptCall: false")
         XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
     }
 
@@ -407,7 +315,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     /// `frontWindowCurrentTabURL()` must return "" rather than crashing.
     func testFrontWindowCurrentTabURL_nilDescriptorStringValue_returnsEmpty() throws {
         let bridge = AppleScriptBridge()
-        bridge.executeAppleScriptOverride = { _, _, _ in
+        bridge.executeAppleScriptOverride = { _, _ in
             // NSAppleEventDescriptor.null() has no string value.
             return NSAppleEventDescriptor.null()
         }
@@ -422,14 +330,14 @@ final class AppleScriptBridgeTests: XCTestCase {
     /// error correctly so callers can decide how to handle it.
     func testFrontWindowCurrentTabURL_appleEventsDenied_throws() {
         let bridge = AppleScriptBridge()
-        bridge.executeAppleScriptOverride = { _, target, _ in
+        bridge.executeAppleScriptOverride = { _, target in
             throw BridgeError.appleEventsDenied(bundleId: target)
         }
         do {
             _ = try bridge.frontWindowCurrentTabURL()
             XCTFail("expected appleEventsDenied")
         } catch let err as BridgeError {
-            guard case .appleEventsDenied(let bundleId, _) = err else {
+            guard case .appleEventsDenied(let bundleId) = err else {
                 XCTFail("expected appleEventsDenied, got \(err)")
                 return
             }
@@ -450,18 +358,14 @@ final class AppleScriptBridgeTests: XCTestCase {
     /// (and only that window), sets its bounds from the window's own top-left
     /// corner and reads the bounds back. It addresses the
     /// window by id, never as `front window`, and does not reorder or
-    /// activate anything. It is NOT a `do JavaScript` call, so a transient
-    /// `1002` from it must NOT be misclassified as a Develop-menu denial
-    /// (`isJavaScriptCall == false`).
+    /// activate anything.
     func testResizeSafariWindow_resizesOnlyTheWindowShowingTheURL_andReturnsItsMeasuredSize() throws {
         let bridge = AppleScriptBridge()
         var seenSource: String?
         var seenTarget: String?
-        var seenIsJS: Bool?
-        bridge.executeAppleScriptOverride = { source, target, isJS in
+        bridge.executeAppleScriptOverride = { source, target in
             seenSource = source
             seenTarget = target
-            seenIsJS = isJS
             return self.resizeReply("ok 0 25 1200 780")
         }
         let size = try bridge.resizeSafariWindow(
@@ -484,7 +388,6 @@ final class AppleScriptBridgeTests: XCTestCase {
         XCTAssertFalse(source.contains("set index"), "no window is reordered: \(source)")
         XCTAssertFalse(source.contains("activate"), "resize MUST NOT call `activate`")
         XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
-        XCTAssertEqual(seenIsJS, false, "set bounds is not a do-JavaScript call")
     }
 
     /// The window keeps its top-left position: the script reads the matched
@@ -493,7 +396,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     func testResizeSafariWindow_keepsTheWindowsTopLeftOrigin() throws {
         let bridge = AppleScriptBridge()
         var seenSource = ""
-        bridge.executeAppleScriptOverride = { source, _, _ in
+        bridge.executeAppleScriptOverride = { source, _ in
             seenSource = source
             return self.resizeReply("ok 300 120 1580 920")
         }
@@ -514,7 +417,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     func testResizeSafariWindow_scriptResizesOnlyAfterTheMatchCountChecks() throws {
         let bridge = AppleScriptBridge()
         var seenSource = ""
-        bridge.executeAppleScriptOverride = { source, _, _ in
+        bridge.executeAppleScriptOverride = { source, _ in
             seenSource = source
             return self.resizeReply("ok 0 0 100 100")
         }
@@ -545,7 +448,7 @@ final class AppleScriptBridgeTests: XCTestCase {
         ]
         for expected in expectations {
             let bridge = AppleScriptBridge()
-            bridge.executeAppleScriptOverride = { _, _, _ in self.resizeReply(expected.reply) }
+            bridge.executeAppleScriptOverride = { _, _ in self.resizeReply(expected.reply) }
             XCTAssertThrowsError(try bridge.resizeSafariWindow(matchingTabURL: "https://a.test/", width: 800, height: 600),
                                  expected.reply) { error in
                 XCTAssertEqual(error as? BridgeError, .windowNotIdentified(expected.failure))
@@ -575,7 +478,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     /// not "no window".
     func testResizeSafariWindow_automationDenied_propagates() {
         let bridge = AppleScriptBridge()
-        bridge.executeAppleScriptOverride = { _, target, _ in
+        bridge.executeAppleScriptOverride = { _, target in
             throw BridgeError.appleEventsDenied(bundleId: target)
         }
         XCTAssertThrowsError(try bridge.resizeSafariWindow(matchingTabURL: "https://a.test/", width: 800, height: 600)) { error in
@@ -588,7 +491,7 @@ final class AppleScriptBridgeTests: XCTestCase {
     func testResizeSafariWindow_rejectsBadInputBeforeAnyAppleEvent() {
         let bridge = AppleScriptBridge()
         var overrideInvoked = false
-        bridge.executeAppleScriptOverride = { _, _, _ in
+        bridge.executeAppleScriptOverride = { _, _ in
             overrideInvoked = true
             return NSAppleEventDescriptor.null()
         }

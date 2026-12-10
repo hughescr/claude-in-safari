@@ -42,10 +42,9 @@
         the early sandbox era), this entitlement is NOT deprecated. It
         remains the documented path for sandboxed apps whose targets
         publish no com.apple.security.scripting-targets access group —
-        Safari is one such target. App Store Review accepts this
-        entitlement when the per-target need is justified (which we
-        have: Safari is the only AppleScript target, used for the
-        resize_window tool and AppleScript-backed fallbacks).
+        Safari is one such target. Safari is the only AppleScript
+        target, used for the resize_window tool and AppleScript-backed
+        fallbacks.
 
         See docs/ENTITLEMENTS.md for the full rationale, sources, and
         a step-by-step guide for adding new targets.

@@ -3282,16 +3282,9 @@ final class ToolDispatcher: @unchecked Sendable {
         case .accessibilityDenied:
             requires = "accessibility_grant"
             data["hint"] = .string("Open System Settings > Privacy & Security > Accessibility and grant access to MCP Connector.")
-        case .appleEventsDenied(let bundleId, let overrideHint):
+        case .appleEventsDenied(let bundleId):
             requires = "apple_events_grant"
-            // `overrideHint` (set on the 1002 path inside
-            // `AppleScriptBridge.executeAppleScript`) wins over the default
-            // System-Settings nudge so callers see Safari-specific remediation
-            // instructions when the failure was Develop-menu-related, not a
-            // TCC denial. The default covers -1743 and -10005.
-            let hint = overrideHint
-                ?? "Open System Settings > Privacy & Security > Automation and allow MCP Connector to control \(bundleId)."
-            data["hint"] = .string(hint)
+            data["hint"] = .string("Open System Settings > Privacy & Security > Automation and allow MCP Connector to control \(bundleId).")
             data["bundleId"] = .string(bundleId)
         case .appleScriptFailed(_, let osCode):
             data["appleScriptCode"] = .int(Int64(osCode))

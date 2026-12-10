@@ -71,7 +71,7 @@ public enum PermissionsHelper {
     ///   2. **Post Event access** — the privilege to POST synthesized
     ///      `CGEvent`s to other apps. Queried via `CGPreflightPostEventAccess()`,
     ///      requested via `CGRequestPostEventAccess()` (which prompts AND adds
-    ///      the app to the list). This **IS sandbox- and App-Store-compatible**
+    ///      the app to the list). This **IS sandbox-compatible**
     ///      and lives in the same Accessibility pane (since macOS 10.15).
     ///
     /// This app is sandboxed and ONLY posts events (keyboard via `postToPid`,

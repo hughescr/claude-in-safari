@@ -8,7 +8,7 @@ This page covers common setup questions and troubleshooting steps for MCP Connec
 
 If you're setting up for the first time, work through these steps in order:
 
-1. **Install from the Mac App Store and launch the app.** The app needs to run at least once to register itself with Safari.
+1. **Put MCP Connector in your Applications folder and launch it.** The app needs to run at least once to register itself with Safari.
 2. **Enable the Safari extension.** Open Safari → Settings → Extensions. Find "MCP Connector" in the list and tick the checkbox next to it.
 3. **Click "Connect to Claude" in the app's Status tab.** A file picker will appear. Select your Claude config file — `~/.claude.json` for Claude Code, or `~/Library/Application Support/Claude/claude_desktop_config.json` for Claude Desktop. The app will update that file automatically.
 4. **Grant Accessibility permission when prompted.** This lets Claude send keyboard and mouse input to Safari. If the prompt doesn't appear, open the app's Permissions tab and click "Open Privacy Settings".

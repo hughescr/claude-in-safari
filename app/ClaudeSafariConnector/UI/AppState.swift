@@ -427,7 +427,7 @@ final class AppState: ObservableObject {
     /// The grant we need is **Post Event access** (`CGRequestPostEventAccess()`),
     /// NOT full Accessibility (`AXIsProcessTrusted*`). Both live in the same
     /// System Settings pane (Privacy & Security → Accessibility), but only
-    /// Post-Event access is sandbox- and App-Store-compatible — this app only
+    /// Post-Event access is sandbox-compatible — this app only
     /// POSTS synthetic CGEvents and never reads another app's AX tree.
     /// `CGRequestPostEventAccess()` reliably shows the system prompt AND adds
     /// this sandboxed app to the Accessibility list, then returns the current

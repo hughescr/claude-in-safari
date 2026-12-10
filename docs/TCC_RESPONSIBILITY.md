@@ -4,11 +4,11 @@ This document records a piece of institutional knowledge that no longer
 exists in the codebase: the `responsibility_spawnattrs_setdisclaim`
 ("disclaim") re-exec trick that 'MCP Connector' used to clean up TCC
 permission attribution for its terminal-launched stdio MCP server. The
-trick was **removed** because it relies on a non-public Apple symbol and
-that got the app rejected from the Mac App Store under Guideline 2.5.1.
+trick was **removed** because it relies on a non-public Apple symbol, and
+the app uses only public API.
 
 The disclaim mechanism is documented here in full for reference, along
-with **why** it was removed, the **App-Store-compliant design the
+with **why** it was removed, the **public-API design the
 connector uses** (an SMAppService worker behind a thin shim; the
 load-bearing attribution spike passed on-device — see §4 and §6), the
 alternatives that were weighed against it, and the on-device validation
@@ -68,8 +68,7 @@ regardless of how the process is parented.
 
 > **This code no longer exists.** It is reproduced in prose here so the
 > design and its hard-won details are not lost. Do **not** reintroduce
-> it into the MAS build — it is the exact thing that got the app
-> rejected (see §3).
+> it — it is a private symbol (see §3).
 
 **Removed mechanism:** the `responsibility_spawnattrs_setdisclaim`
 ("disclaim") re-exec trick.
@@ -135,21 +134,18 @@ own responsible process, and TCC attributed Apple Events and PostEvent to
 
 **Industry context.** This is the *de facto* industry pattern. LLDB,
 Chromium, Firefox, iTerm2, Qt Creator, Ghostty, Meta's `sado`, and even
-Claude.app's own `Contents/Helpers/disclaimer` all use it. But **every
-one of those ships via Developer ID / direct download, not the Mac App
-Store.** Apple DTS (Quinn "eskimo") has stated there is **no public API**
-to manage TCC responsibility.
+Claude.app's own `Contents/Helpers/disclaimer` all use it. **Every one
+of those ships via Developer ID / direct download.** Apple DTS (Quinn
+"eskimo") has stated there is **no public API** to manage TCC
+responsibility.
 
 ---
 
 ## 3. Why it was removed
 
-**Mac App Store review rejected it under Guideline 2.5.1 (use of
-non-public API)** because `responsibility_spawnattrs_setdisclaim` is a
-private symbol, found in `Contents/MacOS` via a symbol scan.
-
-- Submission `ea207308`, version **2.2.2**.
-- Review date **2026-06-02**.
+`responsibility_spawnattrs_setdisclaim` is a private symbol, and Apple
+rejected a build that contained it under App Store Guideline 2.5.1 (use of
+non-public API).
 
 **Removing `DisclaimRelaunch` entirely is safe.** It was invoked only as
 the first line of `App.swift` `runMCPServerMode()` and had an explicit
@@ -178,10 +174,10 @@ finds the symbol names only in this posterity document.
 
 **Added verification check (do not skip).** After removal, confirm
 **empirically** — via `nm -u` / `strings` / `otool -L` on the **final
-Release MAS binary** *and* the **embedded `Extension.appex`** — that no
+Release binary** *and* the **embedded `Extension.appex`** — that no
 `responsibility_spawnattrs_setdisclaim` (or other known-private) symbol
-remains. Do **not** infer whole-binary cleanliness from the source delete
-alone; a transitively-linked flagged symbol could still trip 2.5.1.
+remains. Do **not** infer whole-binary cleanliness from the source alone;
+a transitively-linked private symbol could still be present.
 
 ---
 
@@ -201,7 +197,7 @@ on-device end-to-end validation in [`MANUAL_SMOKE.md`](MANUAL_SMOKE.md) §21
 **Name.** SMAppService-registered launchd worker
 (`AssociatedBundleIdentifiers`) + a thin stdio shim, bridged over the
 existing App-Group Unix-socket mailbox. Single binary, both channels; the
-MAS build carries **no** private symbol.
+built app carries **no** private symbol.
 
 ### 4.1 Summary
 
@@ -227,7 +223,7 @@ The shape is otherwise identical to what the disclaim trick achieved:
 
 Deployment target is already **13.0**, so SMAppService is available.
 
-**Confidence:** *high* on App-Store compliance and on the IPC transport
+**Confidence:** *high* on public-API-only and on the IPC transport
 (both confirmed). The one remaining unknown — whether SMAppService +
 `AssociatedBundleIdentifiers` actually re-homes **both** Automation
 **and** Post-Event prompts to our bundle for a **sandboxed** worker — is
@@ -333,9 +329,9 @@ JSON-RPC inside the existing `MailboxFraming`.
 The appex path is untouched (always launchd/Safari-parented and correctly
 attributed; no work needed there).
 
-### 4.3 Why it's App-Store-compliant
+### 4.3 Why it uses only public API
 
-- **No private/undocumented symbols** anywhere in the MAS binary.
+- **No private/undocumented symbols** anywhere in the binary.
   SMAppService (`.agent`/`.daemon` registration, the
   `AssociatedBundleIdentifiers` plist key) is fully public, documented,
   and available since macOS 13 (the project's deployment target).
@@ -351,10 +347,10 @@ attributed; no work needed there).
   entitlements (`automation.apple-events` +
   `temporary-exception.apple-events` for `com.apple.Safari`) and
   PostEvent access (`CGRequestPostEventAccess`) are public,
-  sandbox-compatible, App-Store-acceptable, and bundle-static, so they
+  sandbox-compatible, and bundle-static, so they
   apply unchanged to the worker (same signed bundle).
 - Removing the `responsibility_spawnattrs_setdisclaim` `@_silgen_name`
-  binding eliminates the exact 2.5.1 violation that was rejected — but
+  binding removes the only private symbol — but
   confirm removal **empirically** (§3, §4.4 step 8).
 
 ### 4.4 Steps
@@ -515,7 +511,7 @@ attributed; no work needed there).
 
 8. **Empirical private-symbol verification in CI.** After removing
    `DisclaimRelaunch.swift` and the `CSC_DISCLAIMED` sentinel, run
-   `nm -u`, `strings`, and `otool -L` on the final Release MAS binary
+   `nm -u`, `strings`, and `otool -L` on the final Release binary
    **and** the embedded `Extension.appex`, asserting **no**
    `responsibility_spawnattrs_setdisclaim` (and no other known-private
    symbol) appears. Do not infer cleanliness from the source delete alone.
@@ -557,21 +553,18 @@ attributed; no work needed there).
 - **App-Group socket boundary is a HARD constraint, not a nicety.** Any
   socket outside
   `/Library/Group Containers/group.com.rungie.claude-in-safari/` will be
-  blocked by the sandbox and rejected by review if exposed via a path
-  temporary-exception. Keep the shim↔worker socket strictly inside the
-  App Group container.
+  blocked by the sandbox unless exposed via a path temporary-exception.
+  Keep the shim↔worker socket strictly inside the App Group container.
 
 - **Empirical-symbol-scan dependency.** "Removed all private symbols" is a
-  whole-binary property; a transitively-linked flagged symbol could still
-  trip 2.5.1 even after the disclaim delete. CI `nm`/`strings`/`otool` on
+  whole-binary property; a transitively-linked private symbol could still
+  be present after the disclaim delete. CI `nm`/`strings`/`otool` on
   the final binary + appex is required, not optional.
 
-- **Review residual.** Even an SMAppService self-relaunch-to-change-
-  attribution could draw scrutiny, but this is the path Apple DTS itself
-  names, so it is maximally defensible. A pre-submission DTS/forum note is
-  still prudent. If reviewers somehow balk, the
+- **Fallback.** If SMAppService attribution stops working, the
   `open(self) + createsNewApplicationInstance` variant is the documented
-  fallback with the identical shim↔worker shape.
+  fallback with the identical shim↔worker shape. SMAppService is the path
+  Apple DTS itself names.
 
 ### 4.6 Effort
 
@@ -617,20 +610,20 @@ Login-Item UX is unacceptable, run the open-variant spike (same step-1
 checks) — its lighter lifecycle is genuinely preferable **if** its
 attribution holds on-device.
 
-### 5.2 Keep disclaim for direct-download only; build the compliant path for MAS only (two code paths)
+### 5.2 Keep disclaim alongside the public path (two code paths)
 
 **Summary.** Compile the private
-`responsibility_spawnattrs_setdisclaim` re-exec into the notarized
-direct-download build (notarization tolerates private symbols) and `#if`
-it out for the MAS target, which uses the shim/worker path.
+`responsibility_spawnattrs_setdisclaim` re-exec into the notarized build
+(notarization tolerates private symbols) next to the shim/worker path,
+selected with `#if`.
 
-**Why not chosen.** You must build the compliant path for MAS regardless,
+**Why not chosen.** You must build the public path regardless,
 so it buys little. It leaves two divergent permission code paths to
 maintain and test, keeps a latent fragility (the private symbol can break
 on a future macOS, exactly as `DisclaimRelaunch.swift`'s own header
 warned), and risks bit-rot. Since the recommended public path works for
-the terminal-child case in **both** channels, prefer using it everywhere
-and deleting disclaim entirely.
+the terminal-child case, prefer using it everywhere and deleting disclaim
+entirely.
 
 ### 5.3 Do nothing about attribution; accept the terminal-named prompt
 
@@ -639,7 +632,7 @@ binary already has a stable bundle id (`com.rungie.claude-in-safari`) and
 the Apple Events entitlements, so once granted the grant persists by
 bundle id. The first prompt would read "iTerm wants to control Safari".
 
-**Why not chosen.** Fast App-Store unblock (zero re-architecture) but does
+**Why not chosen.** Zero re-architecture, but does
 **not** meet the stated goal: the app never appears cleanly under its own
 name in Privacy → Automation / Accessibility for the stdio path; the grant
 rows up under the terminal. Exactly the symptom the project flagged.
@@ -727,7 +720,7 @@ the wrong move.
   There is intentionally NO upgrade/plist-migration step.
   `WorkerService.ensureRegistered()` treats `.enabled` as a **steady-state
   no-op** rather than speculatively re-registering on every shim startup: this
-  is a single-installer, pre-App-Store tool with no fleet of old resident-plist
+  is a single-installer tool with no fleet of old resident-plist
   installs to migrate, and an unconditional `register()` on an already-`.enabled`
   job does NOT re-submit the launchd job (it just succeeds / no-ops), so it would
   be pure churn on the happy path.

@@ -447,8 +447,7 @@ describe('build pipeline smoke', () => {
      * encoder spawns it via `runtime.getURL`). gif.js itself is bundled into
      * background.js, NOT copied — so the WAR list must reference gif.worker.js
      * and MUST NOT reference gif.js (a WAR entry pointing at a non-existent
-     * packaged file is misleading config and a plausible Transporter
-     * validation rejection).
+     * packaged file is misleading config).
      */
     it('ships gif.worker.js and lists it as a web_accessible_resource, but not gif.js', async () => {
         const workerFile = Bun.file(path.resolve(RESOURCES_DIR, 'gif.worker.js'));

@@ -236,8 +236,7 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // `tabs.onUpdated` / `tabs.onRemoved` events `lifecycle.ts`
             // listens to (gif-recorder cleanup on top-frame navigation;
             // gif-recorder and buffer cleanup on tab close). We
-            // deliberately keep the permission surface to this minimum
-            // (Apple App Store reviewers favor minimum permissions).
+            // deliberately keep the permission surface to this minimum.
             'tabs',
             'scripting',
             'storage',
@@ -275,9 +274,8 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // `background.js` (its constructor pinned onto `globalThis.GIF` by
             // the build's background wrapper) and is never resolved via
             // `runtime.getURL`, so a WAR entry for it would point at a file
-            // that does not ship — misleading config that risks Apple
-            // Transporter validation rejection. See `tools/build-extension.ts`
-            // judgment call #4.
+            // that does not ship — misleading config. See
+            // `tools/build-extension.ts` judgment call #4.
             {
                 resources: ['gif.worker.js', 'regex-worker.js'],
                 matches:   ['<all_urls>'],

@@ -40,8 +40,8 @@ typically needs both.
 > **Related — TCC responsible-process attribution (which app a grant is
 > filed under) for the terminal-launched stdio MCP server:** see
 > [`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md). It documents the
-> removed `responsibility_spawnattrs_setdisclaim` ("disclaim") trick and
-> the App-Store-compliant SMAppService design the connector uses
+> private `responsibility_spawnattrs_setdisclaim` ("disclaim") call the app
+> must never use, and the public-API SMAppService design the connector uses
 > — a thin terminal-spawned **shim** (zero TCC-protected work) that
 > relays JSON-RPC over the App-Group socket to a launchd-parented
 > **worker** (`SMAppService.agent` +
@@ -55,11 +55,10 @@ Each key in our entitlement plist:
 
 ### `com.apple.security.app-sandbox` (true)
 
-Mac App Store requirement. Engages the sandbox container; everything
-else in this list is meaningful only in that context. We keep this on
-unconditionally — both for App Store eligibility and because the
-sandbox is also what enforces the App-Group container we use for the
-extension-↔-app mailbox.
+Engages the sandbox container; everything else in this list is
+meaningful only in that context. We keep this on unconditionally — the
+sandbox limits what the app can reach, and it is also what enforces the
+App-Group container we use for the extension-↔-app mailbox.
 
 ### `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`)
 
@@ -106,8 +105,7 @@ to the boolean above. The "temporary" in the name is purely
 historical; this entitlement remains the documented path for
 sandboxed apps targeting bundles that don't publish a
 `com.apple.security.scripting-targets` access group — which is the
-case for Safari today. App Store Review accepts it when justified
-(per-target need, no modern alternative).
+case for Safari today.
 
 ### `com.apple.security.files.user-selected.read-write` (true)
 
@@ -236,7 +234,6 @@ A small cheat sheet for the codes you'll see in
 | -10005 | `errAENotPermittedToSend`           | Older variant of the same denial; surfaces in some inter-app paths.                            |
 | -1744  | `errAEEventWouldRequireUserConsent` | `askUserIfNeeded:false` + no decision recorded yet. Treat as "ask again later".                |
 | -600   | `procNotFound`                      | Target isn't running AND/OR sandbox blocked bundle-id resolution. Inspect entitlements first.  |
-| 1002   | (context-dependent)                 | Only meaningful from a `do JavaScript` Safari call ("Develop > Allow JavaScript from AE" off); no tool makes one. |
 
 ## 4. Adding a new Apple-Events target
 
@@ -252,12 +249,11 @@ A small cheat sheet for the codes you'll see in
    TCC consent prompt.
 4. Document the new target in this file's §2 list.
 
-## 5. App Store Review considerations
+## 5. Why the Apple Events entitlements
 
 Both `com.apple.security.automation.apple-events` and
-`com.apple.security.temporary-exception.apple-events` are acceptable
-on the Mac App Store. Reviewers may ask for justification of the
-latter; the answer for this project is:
+`com.apple.security.temporary-exception.apple-events` are required. The
+reason for the latter:
 
 - Safari is our only AppleScript target, used for browser automation
   (specifically window resizing via `AppleScriptBridge.resizeSafariWindow`,
@@ -417,7 +413,7 @@ one works in a sandbox:
 | Purpose | READ / control other apps' UI (`AX*` element trees) | POST synthesized `CGEvent`s to other apps |
 | Query | `AXIsProcessTrusted()` | `CGPreflightPostEventAccess()` |
 | Request / prompt | `AXIsProcessTrustedWithOptions(prompt:true)` + `kAXTrustedCheckOptionPrompt` | `CGRequestPostEventAccess()` |
-| Sandbox / Mac App Store | **BLOCKED** — prompt never fires, app never added to the list | **Compatible** (since macOS 10.15) |
+| Sandbox | **BLOCKED** — prompt never fires, app never added to the list | **Compatible** (since macOS 10.15) |
 | Used by this app | NO — must not be reintroduced | YES — gate is `PermissionsHelper.isAccessibilityGranted()` |
 
 This app is **sandboxed** (bundle id `com.rungie.claude-in-safari`) and ONLY
@@ -527,8 +523,8 @@ key-window predicate and, when it passes, dispatches via the HID event tap
    round-trip.
 3. `resolveOnly()` JS hop — returns `screenCoordinate` and `windowMatchURL`.
 4. `AppleScriptBridge.frontWindowCurrentTabURL()` — reads the URL of the
-   current tab of Safari's front window (already-granted AE channel;
-   `isJavaScriptCall: false`). Matches against `windowMatchURL`.
+   current tab of Safari's front window (already-granted AE channel).
+   Matches against `windowMatchURL`.
 5. On match: `requireSafariPid()` + `CGEventBridge.<method>(at: screenCoordinate)`.
    Result carries `method: "native"`.
 6. Any miss or throw at any gate → `os_log` + `return nil` → JS fallback.
@@ -800,8 +796,8 @@ terminal-side shim to the sandboxed worker is only sandbox-permitted when
 both ends are same-team and the socket is in the shared App-Group
 container. The worker **hard-gates** on this: if the App-Group container
 resolves to nil it exits non-zero rather than falling back to `$TMPDIR`
-(a `/tmp` socket would silently break appex routing AND would be rejected
-by App Store review if exposed via a path temporary-exception). Do **not**
+(a `/tmp` socket would silently break appex routing AND would need a
+path temporary-exception entitlement). Do **not**
 introduce any `/tmp` or temporary-exception-path socket.
 
 **Background-helper onboarding.** SMAppService registration surfaces a

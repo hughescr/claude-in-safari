@@ -260,9 +260,9 @@ responsibility is harmless. All Apple Events / `CGEvent` work runs in the
 worker — a direct launchd child registered via `SMAppService.agent(plistName:)`
 whose plist sets `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`, so
 TCC files both the Automation prompt and the Post-Event grant under our bundle.
-This replaced the removed `responsibility_spawnattrs_setdisclaim` ("disclaim")
-re-exec trick (a private symbol that got the app rejected under App Store
-2.5.1). See `app/ClaudeSafariConnector/MCPShim.swift` /
+It uses only public API; the private
+`responsibility_spawnattrs_setdisclaim` ("disclaim") call must never come
+back. See `app/ClaudeSafariConnector/MCPShim.swift` /
 `WorkerService.swift`, and `docs/TCC_RESPONSIBILITY.md` for the full design.
 
 **User-facing experience on first use:**
@@ -355,8 +355,8 @@ the Safari extension:
    without replacing anything (`renameatx_np` with `RENAME_EXCL`), so a final
    name only ever holds a complete file. A failed write removes the temp file.
    The file lives in a `screenshots/` subdirectory inside the
-   app's sandbox-container Caches directory. The binary is always App-Sandboxed
-   (Mac App Store requirement), so the path is:
+   app's sandbox-container Caches directory. The binary is always App-Sandboxed,
+   so the path is:
    `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`.
    Files are marked `isExcludedFromBackup = true` so they are not included in
    Time Machine or iCloud backups.
@@ -933,8 +933,7 @@ before landing.
 
 The user-facing privacy policy that complements this technical table —
 covering retention, third parties, and user controls — lives at
-[`docs/PRIVACY.md`](PRIVACY.md). When App Store submission asks for a
-privacy-policy URL, that file is what it points to.
+[`docs/PRIVACY.md`](PRIVACY.md).
 
 ## Limitations
 

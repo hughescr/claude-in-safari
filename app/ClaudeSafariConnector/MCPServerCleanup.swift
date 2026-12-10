@@ -69,7 +69,7 @@ enum MCPServerCleanup {
         // sa_mask: mask SIGINT while the SIGTERM handler is running (and vice versa)
         // so that a signal arriving mid-handler does not re-enter unlink(2) on the
         // same C strings. unlink(2) is async-signal-safe and idempotent, so nested
-        // delivery is benign in practice, but belt-and-braces is the App Store bar.
+        // delivery is benign in practice, but the mask is cheap insurance.
         var termMask = sigset_t()
         sigemptyset(&termMask)
         sigaddset(&termMask, SIGINT)

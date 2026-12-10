@@ -5,9 +5,7 @@ _Last updated: see `git log docs/PRIVACY.md` for the authoritative timestamp._
 This document describes what data MCP Connector accesses, how it
 is used, and what controls the user retains. It is the human-readable
 companion to the technical "Known information leaks" table in
-[`docs/PROTOCOL.md`](PROTOCOL.md#known-information-leaks). When the App
-Store submission lists a privacy-policy URL, this is the file it points
-to.
+[`docs/PROTOCOL.md`](PROTOCOL.md#known-information-leaks).
 
 In one sentence: **the connector forwards what you ask Claude to see in
 Safari, to Claude, and to nowhere else.**

@@ -642,16 +642,15 @@ fi
 echo "Profile authorizes App Groups"
 
 # ---------------------------------------------------------------------------
-# 6a. Empirical private-symbol scan (App Store Guideline 2.5.1 gate).
+# 6a. Empirical private-symbol scan.
 #     Asserts the built app + embedded appex binaries contain NO
-#     responsibility_spawnattrs_setdisclaim (or related private) symbol —
-#     the exact thing that got submission ea207308 rejected. Run BEFORE the
-#     slow notary round-trip so a regression fails fast. See
+#     responsibility_spawnattrs_setdisclaim (or related private) symbol.
+#     Run BEFORE the slow notary round-trip so a regression fails fast. See
 #     docs/TCC_RESPONSIBILITY.md §3 / §4 and app/scripts/verify-no-private-symbols.sh.
 # ---------------------------------------------------------------------------
 step "Scanning for banned private symbols (nm/strings/otool on .app + .appex)"
 bash "${SCRIPT_DIR}/verify-no-private-symbols.sh" "${APP_PATH}" \
-    || die "Private-symbol scan failed — see output above. Do NOT submit. (docs/TCC_RESPONSIBILITY.md §3)"
+    || die "Private-symbol scan failed — see output above. Do NOT install this build. (docs/TCC_RESPONSIBILITY.md §3)"
 
 # ---------------------------------------------------------------------------
 # 7. Zip the .app for notarization.

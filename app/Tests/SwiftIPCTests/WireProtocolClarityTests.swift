@@ -908,52 +908,6 @@ final class WireProtocolClarityTests: XCTestCase {
         }
     }
 
-    /// Pass #9 addition: `appleEventsDenied` carries an optional `hint`
-    /// override. When set (the `1002` Safari Develop-menu case), the
-    /// dispatcher must surface THAT hint as `data.hint` rather than the
-    /// default System-Settings boilerplate. Wire code stays
-    /// `permission_denied` and `requires` stays `apple_events_grant`.
-    func testAppleEventsDenialHintOverrideIsPropagated() async throws {
-        let bundleId = "com.apple.Safari"
-        let customHint = "Open Safari > Develop > Allow JavaScript from Apple Events."
-        let dispatcher = try makeDispatcher(
-            window: DenyingWindowBridge(
-                error: .appleEventsDenied(bundleId: bundleId, hint: customHint)
-            )
-        )
-        do {
-            _ = try await dispatcher.call(name: "resize_window", params: .object([
-                "width": .int(1024),
-                "height": .int(768),
-                "tabId": .int(1)
-            ]))
-            XCTFail("expected apple events denial to throw")
-        } catch let err as ToolDispatcher.DispatchError {
-            guard case .toolError(.permissionDenied, _, let requires, let data) = err else {
-                XCTFail("expected permission_denied, got \(err)")
-                return
-            }
-            // Wire code stays unchanged — only the hint differs.
-            XCTAssertEqual(requires, "apple_events_grant")
-            guard case let .object(payload)? = data else {
-                XCTFail("expected non-nil object data, got \(String(describing: data))")
-                return
-            }
-            XCTAssertNil(payload["requires"],
-                         "requires must be lifted out of data, got payload \(payload)")
-            // The custom hint takes priority over the default
-            // System-Settings nudge so callers see Safari-specific
-            // remediation when the failure was 1002.
-            guard case let .string(hint)? = payload["hint"] else {
-                XCTFail("data.hint missing: \(payload)")
-                return
-            }
-            XCTAssertEqual(hint, customHint)
-            XCTAssertFalse(hint.contains("System Settings"),
-                           "custom-hint path must NOT include the default System-Settings string")
-        }
-    }
-
     /// Negative control: a non-permission `BridgeError` (e.g.
     /// `invalidInput`) must NOT carry a `requires` field — `requires` is
     /// scoped to OS-permission denials by design. Adding it elsewhere

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# verify-no-private-symbols.sh — App Store Guideline 2.5.1 gate.
+# verify-no-private-symbols.sh — private-symbol gate.
 #
 # Empirically asserts that the built product contains NO known-private Apple
 # symbol — most importantly the `responsibility_spawnattrs_setdisclaim`
-# ("disclaim") symbol that got submission ea207308 (v2.2.2) rejected under
-# 2.5.1 (see docs/TCC_RESPONSIBILITY.md §3). The compliant SMAppService-worker
-# replacement carries no private symbol, but "removed all private symbols" is a
-# WHOLE-BINARY property: a transitively-linked flagged symbol could still trip
-# review even after the source delete. So we scan the *built* Mach-O binaries,
+# ("disclaim") symbol, which must never come back (see
+# docs/TCC_RESPONSIBILITY.md §3). The app uses only public API; the
+# SMAppService worker carries no private symbol. "No private symbols" is a
+# WHOLE-BINARY property: a transitively-linked private symbol could still be
+# present even after a source delete. So we scan the *built* Mach-O binaries,
 # not the source.
 #
 # Authoritative check: `nm -u` (undefined/imported symbols) on each binary.
@@ -42,7 +42,7 @@ APPEX_BIN="${APP_PATH}/Contents/PlugIns/Extension.appex/Contents/MacOS/Extension
 
 # ---------------------------------------------------------------------------
 # Banned private symbols. `responsibility_spawnattrs_setdisclaim` is the one
-# that caused the 2.5.1 rejection; the rest are other commonly-flagged private
+# that the shim/worker split replaced; the rest are other private
 # TCC/responsibility/quarantine symbols from the same family, included so a
 # future regression that reaches for "another disclaim-like trick" is caught
 # too. Matched as fixed strings (grep -F) against both `nm -u` and `strings`.
@@ -107,7 +107,7 @@ scan_one() {
             # nm clean but the literal string is present — could be a benign
             # string (e.g. this very script's name embedded in a log line) OR a
             # dlsym() lookup. We FAIL conservatively: a dlsym of a private
-            # symbol is exactly the kind of thing review flags, and there is no
+            # symbol is private API use by another route, and there is no
             # legitimate reason for this string to appear in a shipping binary.
             echo "FAIL: ${label} contains banned private symbol string (possible dlsym): ${sym}" >&2
             printf '       %s\n' ${hit_strings} >&2
@@ -119,7 +119,7 @@ scan_one() {
 
     # Informational: linked libraries. We do not hard-fail here (a private
     # *framework* link is rarer and harder to enumerate exhaustively), but we
-    # print it so a reviewer of the CI log can eyeball it.
+    # print it so a reader of the CI log can eyeball it.
     echo "  linked libraries (otool -L):"
     otool -L "${bin}" 2>/dev/null | tail -n +2 | sed 's/^/    /' || true
 }
@@ -130,7 +130,7 @@ scan_binary "appex" "${APPEX_BIN}"
 echo
 if [[ "${FOUND}" -ne 0 ]]; then
     echo "================================================================" >&2
-    echo "  PRIVATE-SYMBOL SCAN FAILED — do NOT submit to the App Store." >&2
+    echo "  PRIVATE-SYMBOL SCAN FAILED — do NOT install or ship this build." >&2
     echo "  See docs/TCC_RESPONSIBILITY.md §3 / §4." >&2
     echo "================================================================" >&2
     exit 1
@@ -139,5 +139,5 @@ fi
 echo "================================================================"
 echo "  Private-symbol scan PASSED (app + appex)."
 echo "  No responsibility_spawnattrs_setdisclaim or related private"
-echo "  symbol present. 2.5.1 clean."
+echo "  symbol present."
 echo "================================================================"

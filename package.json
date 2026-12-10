@@ -1,7 +1,7 @@
 {
   "name": "claude-safari-connector",
   "version": "0.1.0",
-  "description": "Port of Anthropic's Claude in Chrome connector to Safari, distributed as a single Mac App Store .app.",
+  "description": "Port of Anthropic's Claude in Chrome connector to Safari, packaged as a single notarized Developer ID .app.",
   "type": "module",
   "private": true,
   "license": "MIT",
@@ -11,9 +11,6 @@
     "url": "https://github.com/hughescr/claude-safari-connector.git"
   },
   "scripts": {
-    "asc:dry": "bun scripts/asc-sync.mjs --dry-run",
-    "asc:pull": "bun scripts/asc-sync.mjs --pull",
-    "asc:sync": "bun scripts/asc-sync.mjs",
     "build": "bun run tools/build.ts",
     "build:extension": "bun run tools/build-extension.ts",
     "build:manifest": "bun run tools/build-manifest.ts",
@@ -43,7 +40,6 @@
   },
   "devDependencies": {
     "@ast-grep/cli": "^0.43.0",
-    "@expo/apple-utils": "^2.1.21",
     "@hughescr/eslint-config-default": "^6.0.1",
     "@hughescr/eslint-plugin-module-boundaries": "^1.0.0",
     "@hughescr/eslint-plugin-test-hygiene": "^1.0.0",

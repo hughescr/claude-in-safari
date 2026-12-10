@@ -1,7 +1,7 @@
 # MCP Connector — Native macOS App
 
-This directory contains the Swift / Xcode side of the project: a Mac App Store
-`.app` that bundles a Safari Web Extension (`.appex`) and doubles as the MCP
+This directory contains the Swift / Xcode side of the project: a sandboxed,
+notarized Developer ID `.app` that bundles a Safari Web Extension (`.appex`) and doubles as the MCP
 server Claude Code talks to over stdio.
 
 ## Overview
@@ -50,10 +50,10 @@ sees a prompt for *our* app and we never appear in System Settings → Privacy &
 Security → Automation / Accessibility. By moving all protected work into a
 **direct launchd child** (the SMAppService worker), TCC files both the
 Automation prompt and the Post-Event grant under `com.rungie.claude-in-safari`.
-The `responsibility_spawnattrs_setdisclaim` ("disclaim") re-exec trick uses a
-private Apple symbol and got the app rejected under App Store Guideline 2.5.1,
-so this path carries **no** private symbol — verified whole-binary (app +
-appex) by `app/scripts/verify-no-private-symbols.sh`.
+The app uses only public API: the private
+`responsibility_spawnattrs_setdisclaim` ("disclaim") call must never come
+back, so this path carries **no** private symbol — verified whole-binary
+(app + appex) by `app/scripts/verify-no-private-symbols.sh`.
 
 The launch role is selected in `App.swift main()` (arg checks before stdin
 sniffing): `--mcp-stdio` (hermetic direct-stdio smoke seam), `--worker`
@@ -140,11 +140,11 @@ script also runs `bun run build`, so an Xcode build refreshes the bundle.
   `1.0.0-Debug`, `1.0.0-dirty-Debug`). Falls back to a short hash
   then a literal `0.0.0-unknown` for tarball checkouts.
 - `CFBundleVersion` ← a 17-char nanosecond timestamp
-  (`YYYY.MM.DDHHMMSSnnn`), monotonic per App Store rules. The
+  (`YYYY.MM.DDHHMMSSnnn`), a monotonic build stamp. The
   timestamp is computed once per `xcodebuild` invocation via a
   marker file in `${OBJROOT}` so the host app and embedded extension
   end up with **identical** values (the embedded-binary validator
-  warns otherwise, and the App Store rejects).
+  warns otherwise).
 
 The static `MARKETING_VERSION: "0.1.0"` and `CURRENT_PROJECT_VERSION: "1"`
 in `project.yml` are kept as fallbacks for consumers that don't run
@@ -293,7 +293,7 @@ Before the slow notary round-trip the script runs
 `app/scripts/verify-no-private-symbols.sh` against the freshly-exported
 `.app` + embedded `Extension.appex`, failing the build if any banned
 private symbol (notably `responsibility_spawnattrs_setdisclaim`) is
-present — the App Store Guideline 2.5.1 gate (see
+present — the private-symbol gate (see
 `docs/TCC_RESPONSIBILITY.md` §3/§4). It also `launchctl bootout`s any
 registered `com.rungie.claude-in-safari.worker` agent before reinstall so
 a stale worker can't pin the old binary, and the post-install "Next steps"
@@ -304,7 +304,7 @@ SMAppService worker.
 > as a hard gate, invoked on the built bundle:
 > `app/scripts/verify-no-private-symbols.sh "<path>/MCP Connector.app"`
 > (exit non-zero = banned symbol found). It is whole-binary verification —
-> do NOT infer 2.5.1 cleanliness from the source delete alone. The
+> do NOT infer private-symbol cleanliness from the source alone. The
 > non-hermetic on-device TCC-attribution validation (Login Item, both-
 > services attribution, `ppid==1`, concurrent-session isolation, resident
 > grant persistence) is a manual release sign-off — see
@@ -377,60 +377,15 @@ If you're forking and don't have access to the maintainer's team:
 Debug / local builds without a Developer ID cert require the
 unsigned-extensions toggle in Safari (see "Debug builds" above).
 
-### Code signing for distribution (App Store)
-
-For TestFlight or App Store distribution you need:
-
-- A paid Apple Developer account.
-- A **Mac App** distribution certificate **and** a **Mac Installer
-  Distribution** certificate in your Keychain.
-- Two App Store Connect provisioning profiles — one for the main app
-  bundle id (`com.rungie.claude-in-safari`) and one for the
-  extension bundle id (`com.rungie.claude-in-safari.Extension`).
-  Both must enable the App Group capability for
-  `group.com.rungie.claude-in-safari`.
-
-Either let Xcode manage signing automatically (set
-`DEVELOPMENT_TEAM`, leave `CODE_SIGN_STYLE: Automatic` as
-`project.yml` already does), or override at archive time:
-
-```bash
-xcodebuild archive \
-  -project ClaudeSafariConnector.xcodeproj \
-  -scheme ClaudeSafariConnector \
-  -archivePath build/ClaudeSafariConnector.xcarchive \
-  DEVELOPMENT_TEAM=GVYZ6YPF25 \
-  PROVISIONING_PROFILE_SPECIFIER="Mac App Store: ClaudeSafariConnector"
-```
-
 ## Privacy
 
 The connector accesses Safari tabs, page DOM, console output, and in-page
 network calls only when an MCP tool call requires it; nothing is collected
-passively or persisted. App Store reviewers and distribution maintainers:
-see [`../docs/PRIVACY.md`](../docs/PRIVACY.md) for the full privacy policy
-(this is the URL referenced from the App Store privacy-policy field).
+passively or persisted. See [`../docs/PRIVACY.md`](../docs/PRIVACY.md) for
+the full privacy policy.
 
-## App Store distribution
-
-Uploading does not go through Xcode; the flow uses App Store Connect's
-zip-upload path:
-
-1. `xcodebuild archive` to produce a `.xcarchive`.
-2. Export a notarized `.pkg` (or `.app`) via `xcodebuild -exportArchive
-   -exportOptionsPlist ExportOptions.plist`.
-3. Upload the resulting bundle through the **Transporter** app or
-   `xcrun altool --upload-package` — Apple performs review &
-   notarization.
-
-`app/scripts/build-and-upload-to-appstore.sh` does steps 1–3 for the Mac App
-Store (Apple Distribution signing, a `.pkg`, upload with `xcrun altool`), and
-`app/scripts/upload-to-appstore.sh` uploads an existing `.pkg`. Both read App
-Store Connect API-key settings from `.env.local` (see `.env.local.example`).
-
-Hardened runtime is already enabled (`ENABLE_HARDENED_RUNTIME: YES`).
-The App Store flow does not require a separate notarization step — App
-Store ingestion notarizes as part of review.
+Hardened runtime is enabled (`ENABLE_HARDENED_RUNTIME: YES`); notarization
+requires it.
 
 ## Bundles and entitlements
 
@@ -447,11 +402,11 @@ add a new Apple-Events target), see
 
 | Entitlement | Why |
 | --- | --- |
-| `com.apple.security.app-sandbox` | App Store requirement. |
+| `com.apple.security.app-sandbox` | Runs the app in the App Sandbox. |
 | `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
 | `com.apple.security.network.client` | The sandbox treats Unix sockets as network use, so the local mailbox needs it. No outbound network traffic. |
 | `com.apple.security.automation.apple-events` | Drive Safari via AppleScript (`AppleScriptBridge`). Necessary but NOT sufficient in sandboxed contexts; the array entitlement below is also required. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
-| `com.apple.security.temporary-exception.apple-events` (`com.apple.Safari`) | Sandbox bundle-id resolution gate for Apple Events. Required IN ADDITION to the boolean entitlement above — they protect different layers and are NOT redundant. The "temporary-exception" name is historical; the entitlement is App-Review acceptable with documented per-target need. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
+| `com.apple.security.temporary-exception.apple-events` (`com.apple.Safari`) | Sandbox bundle-id resolution gate for Apple Events. Required IN ADDITION to the boolean entitlement above — they protect different layers and are NOT redundant. The "temporary-exception" name is historical; the entitlement is still the way to name a Safari target. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
 | `com.apple.security.files.user-selected.read-write` | Security-scoped bookmark for `~/.claude.json` / `claude_desktop_config.json` (first-launch onboarding). |
 
 ### Extension — `Extension.entitlements`
@@ -602,12 +557,10 @@ app/
 │   └── Set-Bundle-Version.zsh           # Stamps CFBundleShortVersionString / CFBundleVersion
 ├── scripts/
 │   ├── build-and-install.sh             # Notarized Release install into /Applications
-│   ├── build-and-upload-to-appstore.sh  # Mac App Store build + upload
-│   ├── upload-to-appstore.sh            # Upload an existing .pkg
 │   ├── clean-registrations.sh           # Unregisters stray LaunchServices copies
 │   ├── validate-fixtures.swift          # Cross-language fixture validator
 │   ├── validate-fragment-fixtures/      # Golden fragment validator (compiled with Shared/Fragment.swift)
-│   ├── verify-no-private-symbols.sh     # nm/strings/otool scan of .app + .appex (App Store 2.5.1 gate)
+│   ├── verify-no-private-symbols.sh     # nm/strings/otool scan of .app + .appex (private-symbol gate)
 │   └── tests/                           # Installer regression tests (`bun run test:scripts`)
 ├── test/
 │   ├── smoke-mcp.sh                     # End-to-end MCP smoke driver

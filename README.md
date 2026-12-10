@@ -1,6 +1,6 @@
 # MCP Connector
 
-> Port of Anthropic's Claude in Chrome to Safari, distributed as a single Mac App Store `.app`.
+> Port of Anthropic's Claude in Chrome to Safari, packaged as a single sandboxed, notarized Developer ID `.app`.
 
 ## What it is
 
@@ -13,10 +13,11 @@ connector without prompt changes. Because it's a standard MCP stdio
 server, any MCP client — Claude Code, Claude Desktop, Codex, opencode,
 Cursor, and others — can drive it.
 
-The whole thing ships as one Mac App Store-style `.app`. That bundle
-embeds a Safari Web Extension (`.appex`) and the .app's main binary
-doubles as both the SwiftUI settings/onboarding UI **and** the stdio MCP
-server that your MCP client spawns. The binary picks its role at launch:
+The whole thing is one sandboxed `.app`, signed with a Developer ID and
+notarized. That bundle embeds a Safari Web Extension (`.appex`) and the
+.app's main binary doubles as both the SwiftUI settings/onboarding UI
+**and** the stdio MCP server that your MCP client spawns. The binary
+picks its role at launch:
 `--mcp-stdio` (direct stdio server, for smoke tests), `--worker` (the
 background helper that does all Apple Events and CGEvent work), piped stdin
 (a thin shim that relays to the worker), or else the UI. See
@@ -36,9 +37,13 @@ Active development. The version is the git tag (`git describe --tags`).
 Requires **macOS 13+** (the deployment target in `app/project.yml`) on
 Apple Silicon.
 
-## Install (eventual)
+## Install
 
-Mac App Store link: _TBD — will be added on first AppStore release._
+`app/scripts/build-and-install.sh` builds the Release configuration, signs
+it with a Developer ID, notarizes and staples it, and installs
+`MCP Connector.app` into `/Applications`. Safari loads the extension from
+that copy without the "Allow Unsigned Extensions" toggle. See
+[`docs/MANUAL_SMOKE.md`](docs/MANUAL_SMOKE.md) for the steps.
 
 ## Install (developer)
 

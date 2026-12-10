@@ -3,7 +3,9 @@
 ## What this project is
 
 A Safari port of Anthropic's `claude-in-chrome` MCP connector, packaged
-as a single Mac App Store-style `.app`. The `.app` embeds a Safari Web
+as a single sandboxed `.app`, signed with a Developer ID, notarized, and
+installed to `/Applications` by `app/scripts/build-and-install.sh`. The
+`.app` embeds a Safari Web
 Extension (`.appex`) and the main binary doubles as the stdio MCP
 server. It exposes 20 tools whose names and schemas exactly mirror
 `mcp__claude-in-chrome__*`; the only externally visible difference is
@@ -39,7 +41,7 @@ registration layer.
   - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — wire protocol spec and the
     "known information leaks" surface table.
   - [`docs/PRIVACY.md`](docs/PRIVACY.md) — human-readable privacy policy
-    (the file the App Store privacy-policy field points to).
+    (the app's privacy policy).
   - [`docs/MANUAL_SMOKE.md`](docs/MANUAL_SMOKE.md) — manual end-to-end
     smoke procedure for release sign-off.
 
@@ -137,7 +139,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 721 tests across 36 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 715 tests across 36 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -251,7 +253,7 @@ stub survives. The inline-injected-helpers transform rewrites injected
 modules in memory only. Never write generated text into `src/`.
 `CFBundleShortVersionString` comes from `git describe --tags --dirty`; a
 dirty tree must stay visibly `-dirty`. `CFBundleVersion` is intentionally a
-build-time stamp (monotonic for App Store uploads) and differs per build.
+monotonic build-time stamp and differs per build.
 
 ## Build & run quickstart
 
@@ -323,8 +325,9 @@ sandboxed-TCC permission model are documented in
   a generous (~30 s) accept backoff for worker cold-launch. SMAppService
   `.status`/registration and the heartbeat read run OFF the main thread (the
   shim, not the UI, is the registrar) to avoid the first-launch UI hang. The
-  `responsibility_spawnattrs_setdisclaim` ("disclaim") trick got the app
-  rejected under App Store 2.5.1. **Never reintroduce any
+  app uses only public API: the private
+  `responsibility_spawnattrs_setdisclaim` ("disclaim") call must never
+  come back. **Never reintroduce any
   private symbol** — `app/scripts/verify-no-private-symbols.sh` gates
   this whole-binary (app + appex) in CI. The **appex is correctly
   attributed** (launchd/Safari-parented, never a terminal child) and needs
@@ -396,8 +399,8 @@ sandboxed-TCC permission model are documented in
 
 ## Out of scope
 
-- The App Store review process itself. `app/scripts/build-and-upload-to-appstore.sh`
-  builds and uploads the `.pkg`; the listing copy is in `docs/APP_STORE.md`.
+- Mac App Store distribution. The app ships only as the notarized
+  Developer ID build.
 - A mitmproxy-style companion for capturing browser-initiated network
   requests. `read_network_requests` sees page-initiated requests only.
 - iOS Safari support. macOS only.

@@ -59,44 +59,11 @@ final class BridgeErrorTests: XCTestCase {
         )
     }
 
-    /// The `hint` associated value (Pass #9 addition) is part of the
-    /// equatable identity: two `appleEventsDenied` cases with the same
-    /// bundleId but different hints must not compare equal. Without this,
-    /// a `1002`-derived denial (Safari Develop menu) would be
-    /// indistinguishable from a `-1743`-derived one (Automation pane) at
-    /// the type level, defeating the whole point of the override.
-    func testAppleEventsDeniedHintIsPartOfEquatableIdentity() {
-        let withoutHint = BridgeError.appleEventsDenied(bundleId: "com.apple.Safari")
-        let withHint = BridgeError.appleEventsDenied(
-            bundleId: "com.apple.Safari",
-            hint: "Open Safari > Develop > Allow JavaScript from Apple Events."
-        )
-        XCTAssertNotEqual(withoutHint, withHint)
-        // Same hint round-trips equal.
-        let alsoWithHint = BridgeError.appleEventsDenied(
-            bundleId: "com.apple.Safari",
-            hint: "Open Safari > Develop > Allow JavaScript from Apple Events."
-        )
-        XCTAssertEqual(withHint, alsoWithHint)
-    }
-
-    /// The dispatcher's `mapBridgeError` (verified via the
-    /// `WireProtocolClarityTests` suite) honors the optional hint: an
-    /// `.appleEventsDenied` with a non-nil hint surfaces THAT string as
-    /// `data.hint` rather than the default System-Settings boilerplate.
-    /// Type-level sanity check here mirrors the public-API behavior.
-    func testAppleEventsDeniedDescriptionReflectsHint() {
-        let withDefault = BridgeError.appleEventsDenied(bundleId: "com.apple.Safari")
-        XCTAssertTrue(withDefault.description.contains("System Settings"),
-                      "default-hint description should reference System Settings")
-
-        let withCustom = BridgeError.appleEventsDenied(
-            bundleId: "com.apple.Safari",
-            hint: "Open Safari > Develop > Allow JavaScript from Apple Events."
-        )
-        XCTAssertFalse(withCustom.description.contains("System Settings"),
-                       "custom-hint description must NOT include the default System-Settings wording")
-        XCTAssertTrue(withCustom.description.contains("Develop"),
-                      "custom-hint description must surface the Safari-specific instruction")
+    /// The description of an `appleEventsDenied` error points at System
+    /// Settings, where the Automation grant lives.
+    func testAppleEventsDeniedDescriptionReferencesSystemSettings() {
+        let err = BridgeError.appleEventsDenied(bundleId: "com.apple.Safari")
+        XCTAssertTrue(err.description.contains("System Settings"),
+                      "description should reference System Settings")
     }
 }

@@ -12,7 +12,7 @@ cd "${PROJECT_DIR}"
 # Version string: prefer `git describe --tags --dirty` so a dirty tree
 # is visible in the bundle. Fall back to a short hash, then to a
 # literal "0.0.0-unknown" so a tarball checkout still produces a valid
-# build (the App Store rejects empty CFBundleShortVersionString).
+# build (CFBundleShortVersionString must not be empty).
 GIT_REVISION=$(git describe --tags --dirty 2>/dev/null \
             || git rev-parse --short=8 HEAD 2>/dev/null \
             || echo "0.0.0-unknown")
@@ -21,9 +21,9 @@ GIT_REVISION=$(git describe --tags --dirty 2>/dev/null \
 # glance whether a copy is dev or release.
 [ "${CONFIGURATION}" != "Release" ] && DEV_SUFFIX="-${CONFIGURATION}"
 
-# CFBundleVersion must be monotonic per App Store rules AND must match
-# between the host app and its embedded extension (otherwise
-# embeddedBinaryValidationUtility warns and the App Store rejects).
+# CFBundleVersion is a monotonic build stamp AND must match between the
+# host app and its embedded extension (otherwise
+# embeddedBinaryValidationUtility warns).
 # We compute the timestamp once per xcodebuild invocation and cache
 # it in a marker file under the shared intermediates directory
 # (OBJROOT) so both targets' postBuildScripts see the same value.
@@ -41,10 +41,9 @@ fi
 if [ ${MARKER_AGE} -lt 60 ]; then
     BUILD_DATESTAMP=$(<"${BUILD_DATESTAMP_MARKER}")
 else
-    # Nanosecond-resolution timestamp truncated to 17 chars (App Store
-    # limit is 18). The `tr 'N' '0'` pads the literal `N` if `date`
-    # lacks %N (BSD date does not), preserving monotonicity to second
-    # resolution.
+    # Nanosecond-resolution timestamp truncated to 17 chars. The
+    # `tr 'N' '0'` pads the literal `N` if `date` lacks %N (BSD date
+    # does not), preserving monotonicity to second resolution.
     BUILD_DATESTAMP=$(date +'%Y.%m.%d%H%M%S%N' | tr 'N' '0' | cut -c1-17)
     mkdir -p "${OBJROOT}"
     print -r -- "${BUILD_DATESTAMP}" > "${BUILD_DATESTAMP_MARKER}"

@@ -251,39 +251,6 @@ const eslintConfig = [
         },
     },
     {
-        // ── App Store Connect metadata-as-code tooling ───────────────────────
-        // `appstore/` is the typed source-of-truth for ASC listing metadata and
-        // `scripts/asc-sync.mjs` is the dev-only CLI that pushes/pulls it via the
-        // ASC REST API (@expo/apple-utils). Neither ships in the extension bundle
-        // or the .app; both are build/maintenance tooling. Several rules tuned for
-        // the production extension are genuinely wrong here:
-        //
-        //  - @expo/apple-utils is a devDependency (release tooling, not shipped),
-        //    so devDependencies are allowed in this tree.
-        //  - The CLI prints human-readable progress/diff output, so `no-console`
-        //    is off.
-        //  - Credential validation MUST `process.exit()` on missing env / over-limit
-        //    metadata before any network write, so the process-exit bans are off.
-        //  - It reads .env.local and the .p8 synchronously at startup (one-shot
-        //    CLI, no event loop to block), so `n/no-sync` is off.
-        //  - The per-locale sync awaits sequentially in bounded loops (each ASC
-        //    call depends on the prior resource state and Apple rate-limits), so
-        //    `no-await-in-loop` is off.
-        //  - `__dir` mirrors Node's `__dirname` convention, so the no-underscore-
-        //    dangle and id-match concerns don't apply.
-        files: ['appstore/**/*.ts', 'scripts/asc-sync.mjs'],
-        rules: {
-            'import-x/no-extraneous-dependencies': ['error', {
-                devDependencies: true,
-            }],
-            'no-console':              'off',
-            'n/no-sync':               'off',
-            'n/no-process-exit':       'off',
-            'unicorn/no-process-exit': 'off',
-            'no-await-in-loop':        'off',
-        },
-    },
-    {
         // The e2e tool-test files use the bun:test runner like the unit tests,
         // so they get the same jest-plugin + hygiene rule surface (so the
         // downstream per-tool agents are held to the same standard).

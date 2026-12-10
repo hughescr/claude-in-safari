@@ -21,16 +21,7 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// Apple Events / Automation has not been granted for the named target
     /// bundle identifier (typically `com.apple.Safari`). The user must
     /// grant it in System Settings > Privacy & Security > Automation.
-    ///
-    /// `hint` is an optional override for the user-facing remediation
-    /// string the dispatcher attaches as `data.hint`. Pass `nil` (the
-    /// default-construction site) to fall back on the standard
-    /// "open System Settings > Privacy & Security > Automation" message;
-    /// pass a non-nil string for codes that need a different fix-up path
-    /// (notably Safari's `1002`, which requires the user to toggle
-    /// "Develop > Allow JavaScript from Apple Events" inside Safari rather
-    /// than touching System Settings).
-    case appleEventsDenied(bundleId: String, hint: String? = nil)
+    case appleEventsDenied(bundleId: String)
 
     /// `NSAppleScript` returned a non-nil error dictionary while compiling
     /// or executing the source. `code` is the `NSAppleScript.errorNumber`
@@ -87,10 +78,7 @@ public enum BridgeError: Error, Equatable, Sendable {
         case .accessibilityDenied:
             return "Accessibility permission is required to synthesize keyboard or mouse input. " +
                 "Grant access in System Settings > Privacy & Security > Accessibility."
-        case .appleEventsDenied(let bundleId, let hint):
-            if let hint = hint {
-                return "Automation permission for \(bundleId) is required. \(hint)"
-            }
+        case .appleEventsDenied(let bundleId):
             return "Automation permission for \(bundleId) is required. " +
                 "Grant access in System Settings > Privacy & Security > Automation."
         case .appleScriptFailed(let message, let code):

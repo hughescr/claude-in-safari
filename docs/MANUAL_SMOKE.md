@@ -183,12 +183,12 @@ builds (`CODE_SIGN_IDENTITY=-`) need the toggle for the same reason.
 Safari resets this every restart; re-toggle if you re-launch Safari.
 
 **Why:** Safari's Web Extension trust model only loads extensions
-without this toggle when the host .app is either (a) distributed via
-the Mac App Store, or (b) signed with a `Developer ID Application`
-cert **and** notarized via `xcrun notarytool`. `Apple Development`
-certs (what Xcode automatic signing picks for local development) are
-treated as untrusted regardless of paid-team status. The notarized
-Release install (`app/scripts/build-and-install.sh`) is path (b) — see
+without this toggle when the host .app is signed with a
+`Developer ID Application` cert **and** notarized via
+`xcrun notarytool`. `Apple Development` certs (what Xcode automatic
+signing picks for local development) are treated as untrusted regardless
+of paid-team status. The notarized Release install
+(`app/scripts/build-and-install.sh`) meets that — see
 `app/README.md` "Code signing".
 
 ## 3. Enable the extension in Safari [PERM]

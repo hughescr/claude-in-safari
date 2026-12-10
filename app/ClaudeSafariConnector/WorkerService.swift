@@ -158,7 +158,7 @@ enum WorkerService {
             // armed for MachServices demand-launch. Nothing to do — return as-is.
             //
             // We intentionally do NOT speculatively re-register on every shim
-            // startup. This is a single-installer, pre-App-Store tool (Craig is
+            // startup. This is a single-installer tool (Craig is
             // the only person who has ever installed it), so there is no fleet of
             // old resident-KeepAlive registrations to upgrade, and an
             // unconditional `register()` on an already-`.enabled` job does NOT
