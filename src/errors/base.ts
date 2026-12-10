@@ -325,9 +325,8 @@ export class InvalidStateError extends SafariConnectorError {
  * the short-load-wait window (`no_load_event`).
  *
  * The {@link data} bag MUST carry a `reason` string drawn from the closed set
- * documented under {@link ErrorCode.InvalidUrl}; downstream code (the batch
- * abort logic, and any future client-side recovery) discriminates on
- * `error.data.reason`.
+ * documented under {@link ErrorCode.InvalidUrl}; client-side recovery
+ * discriminates on `error.data.reason`.
  *
  * This is a *fast-fail* error: the navigate handler returns it without
  * touching the browser, so the round-trip cost is the mailbox latency, not

@@ -270,35 +270,162 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Dispatch a tool call. Returns the tool's `result` payload on success;
     /// throws `DispatchError` on any failure.
+    ///
+    /// `browser_batch` runs here (`runBatch`): each step goes through the
+    /// same single-tool path (`dispatchTool`) as that tool called alone.
+    /// Every result, native, from the extension or a whole batch, goes
+    /// through the one post-processing path, so the reply's inline limits
+    /// hold for all tools.
     func call(name: String, params: JSONValue) async throws -> JSONValue {
         guard registry.getTool(name: name) != nil else {
             throw DispatchError.unknownTool("Unknown tool: \(name)")
         }
-
-        // Native fast-path: a small subset of tools can't be served by the
-        // .appex (Safari WebExtension API can't synthesize OS-level HID
-        // events, and `browser.windows.update` doesn't reliably resize the
-        // actual window). Route those through the appropriate native
-        // bridge before falling through to the IPC mailbox.
-        // Every result, native or from the extension, goes through the one
-        // post-processing path, so the reply's inline limits hold for all
-        // tools.
-        if let nativeResult = try await tryNativeDispatch(name: name, params: params) {
-            return try postProcess(toolName: name, params: params, result: nativeResult)
+        if name == Self.batchToolName {
+            let actions = try Self.parseBatchActions(params)
+            let result = try await runBatch(actions)
+            return try postProcess(toolName: name, params: Self.batchParams(actions), result: result)
         }
-
-        let result = try await dispatchViaSafari(name: name, params: params)
+        let result = try await dispatchTool(name: name, params: params)
         return try postProcess(toolName: name, params: params, result: result)
+    }
+
+    /// The single-tool path, for a top-level call and for every
+    /// `browser_batch` step. Native fast-path first: a small subset of tools
+    /// can't be served by the .appex (Safari WebExtension API can't
+    /// synthesize OS-level HID events, and `browser.windows.update` doesn't
+    /// reliably resize the actual window), so those go through the
+    /// appropriate native bridge before falling through to the extension.
+    private func dispatchTool(name: String, params: JSONValue) async throws -> JSONValue {
+        if let nativeResult = try await tryNativeDispatch(name: name, params: params) {
+            return nativeResult
+        }
+        return try await dispatchViaSafari(name: name, params: params)
+    }
+
+    // MARK: - browser_batch (the one batch loop)
+
+    static let batchToolName = "browser_batch"
+
+    /// One `browser_batch` action: a tool name (never `browser_batch`) and
+    /// its input, already stripped of `_`-prefixed sentinels.
+    struct BatchAction: Equatable {
+        let name: String
+        let input: JSONValue
+    }
+
+    /// Parse `browser_batch` params before any step runs. Every refusal is
+    /// `invalid_params` for the whole call, with `data.received` holding the
+    /// offending value: params not an object, `actions` not a non-empty
+    /// array, an action not an object, a `name` not a non-empty string, a
+    /// nested `browser_batch` (no nesting), or an `input` present but not an
+    /// object. A missing `input` is `{}`. Each input is sanitized like a
+    /// top-level call's arguments (`MCPServer.sanitizeMCPArguments`), so a
+    /// step can never carry a dispatcher-internal sentinel such as
+    /// `_resolveOnly`.
+    static func parseBatchActions(_ params: JSONValue) throws -> [BatchAction] {
+        guard case let .object(obj) = params else {
+            throw batchParamsError("browser_batch: params must be an object", received: params)
+        }
+        guard case let .array(list)? = obj["actions"], !list.isEmpty else {
+            throw batchParamsError("browser_batch: actions must be a non-empty array", received: obj["actions"])
+        }
+        return try list.enumerated().map { index, item in
+            guard case let .object(action) = item else {
+                throw batchParamsError("browser_batch: actions[\(index)] must be an object", received: item)
+            }
+            guard case let .string(name)? = action["name"], !name.isEmpty else {
+                throw batchParamsError("browser_batch: actions[\(index)].name must be a non-empty string",
+                                       received: action["name"])
+            }
+            guard name != batchToolName else {
+                throw batchParamsError("browser_batch: actions[\(index)].name cannot be \"browser_batch\" (no nesting)",
+                                       received: action["name"])
+            }
+            let input = action["input"] ?? .object([:])
+            guard case .object = input else {
+                throw batchParamsError("browser_batch: actions[\(index)].input must be an object", received: input)
+            }
+            return BatchAction(name: name, input: MCPServer.sanitizeMCPArguments(input))
+        }
+    }
+
+    private static func batchParamsError(_ message: String, received: JSONValue?) -> DispatchError {
+        .toolError(.invalidParams, message, nil, .object(received.map { ["received": $0] } ?? [:]))
+    }
+
+    /// The params the batch's post-processing reads (`postProcessBatch`:
+    /// `actions[i].input` is step i's params), built from the parsed actions
+    /// so it sees exactly the inputs the steps ran with.
+    static func batchParams(_ actions: [BatchAction]) -> JSONValue {
+        .object(["actions": .array(actions.map { .object(["name": .string($0.name), "input": $0.input]) })])
+    }
+
+    /// Run the actions in order, each through `runBatchStep`, and stop at
+    /// the first error. Returns `{results, stoppedAt?}`: `results[i]` is
+    /// `{ok: true, name, result}` or, for the step that stopped the batch,
+    /// `{ok: false, name, error: {code, message, requires?, data?}}`
+    /// (`batchErrorEntry`), and `stoppedAt` is that step's index (absent when
+    /// every step succeeded). An unknown tool name fails the whole call
+    /// (`unknown_tool`, `data: {tool, actionIndex}`) when its turn comes,
+    /// after the steps before it ran. Cancellation fails the whole call too.
+    private func runBatch(_ actions: [BatchAction]) async throws -> JSONValue {
+        var results: [JSONValue] = []
+        for (index, action) in actions.enumerated() {
+            guard registry.getTool(name: action.name) != nil else {
+                throw DispatchError.toolError(
+                    .unknownTool, "browser_batch: sub-action references unknown tool \"\(action.name)\"", nil,
+                    .object(["tool": .string(action.name), "actionIndex": .int(Int64(index))])
+                )
+            }
+            do {
+                let result = try await runBatchStep(action)
+                results.append(.object(["ok": .bool(true), "name": .string(action.name), "result": result]))
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                results.append(Self.batchErrorEntry(name: action.name, error: error))
+                return .object(["results": .array(results), "stoppedAt": .int(Int64(index))])
+            }
+        }
+        return .object(["results": .array(results)])
+    }
+
+    /// One step: the argument check a top-level call gets
+    /// (`ToolRegistry.argumentProblem`; a failure is `invalid_params`), then
+    /// the single-tool path (`dispatchTool`).
+    private func runBatchStep(_ action: BatchAction) async throws -> JSONValue {
+        if let problem = registry.argumentProblem(name: action.name, arguments: action.input) {
+            throw DispatchError.toolError(.invalidParams, problem, nil, nil)
+        }
+        return try await dispatchTool(name: action.name, params: action.input)
+    }
+
+    /// The error entry of the step that stopped a batch: the error's
+    /// `{code, message, requires?, data?}`, the shape of an extension error
+    /// envelope, whether the error came from the extension or a native
+    /// bridge. Any other error is `internal_error`.
+    static func batchErrorEntry(name: String, error: Error) -> JSONValue {
+        var body: [String: JSONValue]
+        if let err = error as? DispatchError {
+            body = ["code": .string(err.code.rawValue), "message": .string(err.message)]
+            if let requires = err.requires { body["requires"] = .string(requires) }
+            if let data = err.data { body["data"] = data }
+        } else {
+            body = ["code": .string(MailboxErrorCode.internalError.rawValue),
+                    "message": .string(String(describing: error))]
+        }
+        return .object(["ok": .bool(false), "name": .string(name), "error": .object(body)])
     }
 
     // MARK: - Result post-processing (one path, top level and batch steps)
 
-    /// Post-process a tool result from the extension. A `browser_batch`
-    /// result has each step's result post-processed by the SAME
-    /// `postProcessStep` as a top-level call, with that step's own `input` as
-    /// its params. A top-level `save_to_disk` save failure throws; inside a
-    /// batch the step has already succeeded in the extension, so the failure
-    /// is reported on that step instead (`saveError`) and the image is kept.
+    /// Post-process a tool result (native or from the extension). A
+    /// `browser_batch` result (`runBatch`) has each step's result
+    /// post-processed by the SAME `postProcessStep` as a top-level call, with
+    /// that step's own `input` as its params. A top-level `save_to_disk` save
+    /// failure throws; inside a batch the step has already run, so the
+    /// failure is reported on that step instead (`saveError`) and the image
+    /// is kept.
     /// An image over the inline budget has no inline copy to keep, so its
     /// save failure is always reported on its result, never thrown.
     ///

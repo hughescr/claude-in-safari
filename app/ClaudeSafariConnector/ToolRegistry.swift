@@ -55,6 +55,21 @@ final class ToolRegistry {
         lookup[name]
     }
 
+    /// The one argument check of a tool call, for a top-level call
+    /// (`MCPServer`, a JSON-RPC -32602 error) and for every `browser_batch`
+    /// step (`ToolDispatcher.runBatch`, an `invalid_params` step error):
+    /// `arguments` validated against the tool's OVERLAID schema, the same
+    /// schema `tools/list` serves. Returns `nil` when they are valid (or the
+    /// tool is unknown), else the message naming the failing path.
+    func argumentProblem(name: String, arguments: JSONValue) -> String? {
+        guard let def = getTool(name: name) else { return nil }
+        let schema = Self.applyOverlay(name: name, base: def.inputSchema)
+        guard case let .invalid(path, message) = SchemaValidator.validate(arguments, against: schema) else {
+            return nil
+        }
+        return "Invalid params for tool '\(name)': \(path): \(message)"
+    }
+
     // MARK: - Safari-specific description addenda
 
     /// The element-ref contract, stated in the `find` and `read_page`

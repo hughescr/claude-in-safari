@@ -16,8 +16,8 @@ import boundariesPlugin from 'eslint-plugin-boundaries';
  *    ext-capture - Screenshot/GIF capture/computer
  *    ext-shims   - Console/network shim primitives
  *    ext-drains  - Console/network drain handlers
- *    ext-batch   - browser_batch handler (depends on lookup adapter only)
- *    ext-stubs   - NotSupportedError-throwing stubs (file_upload, switch_browser, ...)
+ *    ext-stubs   - NotSupportedError-throwing stubs (file_upload, switch_browser,
+ *                  browser_batch: the app runs batches, ...)
  * 6. ext-content - Content-script orchestration
  * 7. ext-bg      - Background service worker (composition for the extension)
  * 8. app         - Build-time composition root (src/extension/manifest.ts).
@@ -39,7 +39,6 @@ export const boundaryElements = [
     { type: 'ext-capture', pattern: 'src/extension/capture/**' },
     { type: 'ext-shims',   pattern: 'src/extension/shims/**' },
     { type: 'ext-drains',  pattern: 'src/extension/drains/**' },
-    { type: 'ext-batch',   pattern: 'src/extension/batch/**' },
     { type: 'ext-stubs',   pattern: 'src/extension/stubs/**' },
     { type: 'ext-content', pattern: 'src/extension/content/**' },
     { type: 'ext-bg',      pattern: 'src/extension/background/**' },
@@ -79,16 +78,15 @@ export const boundariesConfig = {
                 { from: { type: 'ext-capture' }, allow: { to: { type: ['shared', 'errors', 'utils'] } } },
                 { from: { type: 'ext-shims' },   allow: { to: { type: ['shared', 'utils'] } } },
                 { from: { type: 'ext-drains' },  allow: { to: { type: ['shared', 'errors', 'utils'] } } },
-                { from: { type: 'ext-batch' },   allow: { to: { type: ['shared', 'errors', 'utils'] } } },
                 { from: { type: 'ext-stubs' },   allow: { to: { type: ['shared', 'errors', 'utils'] } } },
                 { from: { type: 'ext-content' }, allow: { to: { type: ['ext-shims', 'ext-dom', 'ext-input', 'shared', 'utils'] } } },
-                { from: { type: 'ext-bg' },      allow: { to: { type: ['ext-bridge', 'ext-tabs', 'ext-dom', 'ext-input', 'ext-capture', 'ext-shims', 'ext-drains', 'ext-batch', 'ext-stubs', 'ext-content', 'shared', 'errors', 'utils', 'config'] } } },
-                { from: { type: 'app' },         allow: { to: { type: ['shared', 'utils', 'errors', 'config', 'ext-bridge', 'ext-tabs', 'ext-dom', 'ext-input', 'ext-capture', 'ext-shims', 'ext-drains', 'ext-batch', 'ext-stubs', 'ext-content', 'ext-bg'] } } },
+                { from: { type: 'ext-bg' },      allow: { to: { type: ['ext-bridge', 'ext-tabs', 'ext-dom', 'ext-input', 'ext-capture', 'ext-shims', 'ext-drains', 'ext-stubs', 'ext-content', 'shared', 'errors', 'utils', 'config'] } } },
+                { from: { type: 'app' },         allow: { to: { type: ['shared', 'utils', 'errors', 'config', 'ext-bridge', 'ext-tabs', 'ext-dom', 'ext-input', 'ext-capture', 'ext-shims', 'ext-drains', 'ext-stubs', 'ext-content', 'ext-bg'] } } },
                 // Entry-point enforcement: only `index.ts` files are public
                 {
                     disallow: {
                         to: {
-                            type:         ['shared', 'utils', 'errors', 'config', 'ext-bridge', 'ext-tabs', 'ext-dom', 'ext-input', 'ext-capture', 'ext-shims', 'ext-drains', 'ext-batch', 'ext-stubs', 'ext-content', 'ext-bg', 'app'],
+                            type:         ['shared', 'utils', 'errors', 'config', 'ext-bridge', 'ext-tabs', 'ext-dom', 'ext-input', 'ext-capture', 'ext-shims', 'ext-drains', 'ext-stubs', 'ext-content', 'ext-bg', 'app'],
                             internalPath: '!index.ts'
                         }
                     }

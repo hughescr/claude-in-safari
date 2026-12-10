@@ -179,9 +179,9 @@ function looksLikeIpv4Attempt(host: string): boolean {
  * `data.reason` drawn from {@link InvalidUrlReason}.
  *
  * The checks are intentionally cheap and run client-side BEFORE we touch the
- * browser API — that's the whole point of the H-03 fix. A bad URL inside a
- * `browser_batch` previously hung the mailbox for ~30 s per step; now it
- * fails sub-millisecond and the batch handler aborts the remaining steps.
+ * browser API — that's the whole point of the H-03 fix. A bad URL fails
+ * sub-millisecond instead of costing a mailbox timeout, and inside a
+ * `browser_batch` its error stops the batch at that step.
  *
  * Input is the **post-`resolveUrl`** form (so a bare `example.com` has
  * already been promoted to `https://example.com`).

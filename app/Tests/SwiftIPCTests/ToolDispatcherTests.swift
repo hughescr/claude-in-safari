@@ -3472,4 +3472,261 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
+    // MARK: - browser_batch: the app runs the loop, each step on the single-tool path
+
+    /// The extension side of a batch test: answers the JS resolve and verify
+    /// hops of the native paths (Safari key, the tab at `url`) and serves
+    /// any other request with `{"servedByExtension": <tool>}`, recording
+    /// those full requests (tool, params) in `served`.
+    private func makeBatchDispatcher(
+        input: FakeInputBridge,
+        window: FakeWindowBridge,
+        served: LockedBox<[(String, JSONValue)]>,
+        url: String = "https://batch.test/"
+    ) throws -> ToolDispatcher {
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = url
+        let dispatcher = try makeDispatcher(input: input, window: window)
+        dispatcher.dispatchViaSafariOverride = { name, p in
+            guard case let .object(req) = p else { return .object([:]) }
+            var resp: [String: JSONValue] = ["ok": .bool(true), "windowMatchURL": .string(url)]
+            if case .bool(true)? = req["_skipActivate"] {
+                resp["activeTabIdInWindow"] = req["tabId"] ?? .null
+                resp["activeUrlInWindow"] = .string(url)
+                return .object(resp)
+            }
+            if case .bool(true)? = req["_resolveOnly"] {
+                if let coord = req["coordinate"] { resp["screenCoordinate"] = coord }
+                return .object(resp)
+            }
+            served.mutate { $0.append((name, p)) }
+            return .object(["servedByExtension": .string(name)])
+        }
+        return dispatcher
+    }
+
+    private func batchAction(_ name: String, _ input: [String: JSONValue]) -> JSONValue {
+        .object(["name": .string(name), "input": .object(input)])
+    }
+
+    private func batchEntries(_ result: JSONValue) -> [[String: JSONValue]] {
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"] else { return [] }
+        return items.compactMap { item in
+            guard case let .object(entry) = item else { return nil }
+            return entry
+        }
+    }
+
+    /// Every step goes through the same path as the tool called alone: mouse
+    /// and keyboard `computer` actions and `resize_window` through their
+    /// native bridges (never the extension), the rest to the extension as
+    /// their own requests; the app never sends `browser_batch` itself. Each
+    /// step's result equals the result of the same call made alone.
+    func testBatch_stepsRunThroughTheSingleToolPathIncludingNativeBridges() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let served = LockedBox<[(String, JSONValue)]>([])
+        let dispatcher = try makeBatchDispatcher(input: bridge, window: window, served: served)
+        let actions: [(String, [String: JSONValue])] = [
+            ("computer", ["action": .string("left_click"), "coordinate": .array([.int(100), .int(200)]), "tabId": .int(1)]),
+            ("computer", ["action": .string("key"), "text": .string("Return"), "tabId": .int(1)]),
+            ("computer", ["action": .string("type"), "text": .string("hi"), "tabId": .int(1)]),
+            ("resize_window", ["width": .int(800), "height": .int(600), "tabId": .int(1)]),
+            ("tabs_context", [:])
+        ]
+
+        let result = try await dispatcher.call(name: "browser_batch", params: params([
+            "actions": .array(actions.map { batchAction($0.0, $0.1) })
+        ]))
+
+        guard case let .object(batch) = result else { return XCTFail("expected an object, got \(result)") }
+        XCTAssertNil(batch["stoppedAt"], "every step succeeded")
+        let entries = batchEntries(result)
+        guard entries.count == actions.count else {
+            return XCTFail("expected \(actions.count) entries, got \(result)")
+        }
+        XCTAssertEqual(entries.map { $0["ok"] ?? .null }, Array(repeating: JSONValue.bool(true), count: actions.count))
+        XCTAssertEqual(entries.map { $0["name"] ?? .null }, actions.map { JSONValue.string($0.0) })
+        guard case let .object(click)? = entries.first?["result"] else { return XCTFail("no click result") }
+        XCTAssertEqual(click["method"], .string("native"), "a batched click takes the trusted fast-path")
+        XCTAssertEqual(bridge.clicks.count, 1)
+        XCTAssertEqual(bridge.keyPresses.count, 1, "a batched key is delivered natively")
+        XCTAssertEqual(bridge.typed.map(\.text), ["hi"], "a batched type is delivered natively")
+        XCTAssertEqual(window.resizeCalls.count, 1, "a batched resize_window uses the window bridge")
+        XCTAssertEqual(served.value.map { $0.0 }, ["tabs_context"],
+                       "only the step with no native path reaches the extension, and never as browser_batch")
+
+        // The same calls made alone give the same results.
+        for (index, (name, input)) in actions.enumerated() {
+            let alone = try await dispatcher.call(name: name, params: .object(input))
+            XCTAssertEqual(entries[index]["result"], alone, "step \(index) (\(name))")
+        }
+    }
+
+    /// The batch stops at the first error. A native-path error (here the
+    /// Accessibility denial of a `key` step) becomes the step's error entry
+    /// with exactly the code, message, `requires` and `data` the same call
+    /// made alone throws; later steps never run.
+    func testBatch_stopsAtTheFirstErrorWithTheTopLevelErrorShape() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        let served = LockedBox<[(String, JSONValue)]>([])
+        let dispatcher = try makeBatchDispatcher(input: bridge, window: window, served: served)
+        PermissionsHelper.accessibilityOverride = false
+        let key: [String: JSONValue] = ["action": .string("key"), "text": .string("Return"), "tabId": .int(1)]
+
+        let result = try await dispatcher.call(name: "browser_batch", params: params(["actions": .array([
+            batchAction("tabs_context", [:]),
+            batchAction("computer", key),
+            batchAction("navigate", ["url": .string("https://never.test/"), "tabId": .int(1)])
+        ])]))
+
+        var aloneError: ToolDispatcher.DispatchError?
+        do {
+            _ = try await dispatcher.call(name: "computer", params: .object(key))
+        } catch let err as ToolDispatcher.DispatchError {
+            aloneError = err
+        }
+        let err = try XCTUnwrap(aloneError, "the key call alone must fail")
+        XCTAssertEqual(err.code, .permissionDenied)
+        var errorBody: [String: JSONValue] = ["code": .string(err.code.rawValue), "message": .string(err.message)]
+        if let requires = err.requires { errorBody["requires"] = .string(requires) }
+        if let data = err.data { errorBody["data"] = data }
+        XCTAssertEqual(errorBody["requires"], .string("accessibility_grant"))
+
+        XCTAssertEqual(result, .object([
+            "results": .array([
+                .object(["ok": .bool(true), "name": .string("tabs_context"),
+                         "result": .object(["servedByExtension": .string("tabs_context")])]),
+                .object(["ok": .bool(false), "name": .string("computer"), "error": .object(errorBody)])
+            ]),
+            "stoppedAt": .int(1)
+        ]))
+        XCTAssertEqual(served.value.map { $0.0 }, ["tabs_context"], "the step after the error never ran")
+        XCTAssertTrue(bridge.keyPresses.isEmpty)
+    }
+
+    /// An extension error ends the batch with an entry of the extension's
+    /// error envelope shape, `requires` included.
+    func testBatch_extensionErrorBecomesTheStopEntry() async throws {
+        let dispatcher = try makeDispatcher(input: FakeInputBridge())
+        let calls = LockedBox<[String]>([])
+        dispatcher.dispatchViaSafariOverride = { name, _ in
+            calls.mutate { $0.append(name) }
+            throw ToolDispatcher.DispatchError.toolError(.tabNotFound, "navigate: tab 9 not found", "a_capability",
+                                                         .object(["tabId": .int(9)]))
+        }
+        let result = try await dispatcher.call(name: "browser_batch", params: params(["actions": .array([
+            batchAction("navigate", ["url": .string("https://x.test/"), "tabId": .int(9)]),
+            batchAction("tabs_context", [:])
+        ])]))
+        XCTAssertEqual(result, .object([
+            "results": .array([.object(["ok": .bool(false), "name": .string("navigate"), "error": .object([
+                "code": .string("tab_not_found"), "message": .string("navigate: tab 9 not found"),
+                "requires": .string("a_capability"), "data": .object(["tabId": .int(9)])
+            ])])]),
+            "stoppedAt": .int(0)
+        ]))
+        XCTAssertEqual(calls.value, ["navigate"])
+    }
+
+    /// A step gets the argument handling of a top-level call: `_`-prefixed
+    /// sentinels stripped, then the tool's schema check, whose failure is an
+    /// `invalid_params` step error carrying the message a top-level call
+    /// would get, before anything is sent.
+    func testBatch_stepArgumentsAreSanitizedAndSchemaChecked() async throws {
+        let registry = try ToolRegistry(bundle: .main)
+        let dispatcher = try makeDispatcher(input: FakeInputBridge())
+        let seen = LockedBox<[(String, JSONValue)]>([])
+        dispatcher.dispatchViaSafariOverride = { name, p in
+            seen.mutate { $0.append((name, p)) }
+            return .object(["tabs": .array([])])
+        }
+        let noURL: [String: JSONValue] = ["tabId": .int(1)]
+        let problem = try XCTUnwrap(registry.argumentProblem(name: "navigate", arguments: .object(noURL)))
+
+        let result = try await dispatcher.call(name: "browser_batch", params: params(["actions": .array([
+            batchAction("tabs_context", ["createIfEmpty": .bool(false), "_resolveOnly": .bool(true),
+                                         "_secret": .object(["_nested": .bool(true)])]),
+            batchAction("navigate", noURL),
+            batchAction("tabs_context", [:])
+        ])]))
+
+        XCTAssertEqual(seen.value.count, 1, "the invalid step and the one after it are never sent")
+        XCTAssertEqual(seen.value.first?.1, .object(["createIfEmpty": .bool(false)]), "sentinels stripped")
+        let entries = batchEntries(result)
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries.last, [
+            "ok": .bool(false), "name": .string("navigate"),
+            "error": .object(["code": .string("invalid_params"), "message": .string(problem)])
+        ])
+        XCTAssertTrue(problem.hasPrefix("Invalid params for tool 'navigate': "), problem)
+    }
+
+    /// Malformed params and a nested `browser_batch` are refused before any
+    /// step runs; an unknown tool fails the whole call when its turn comes,
+    /// after the steps before it ran, with `data: {tool, actionIndex}`.
+    func testBatch_refusalsNestedUnknownAndMalformed() async throws {
+        let dispatcher = try makeDispatcher(input: FakeInputBridge())
+        let calls = LockedBox<[String]>([])
+        dispatcher.dispatchViaSafariOverride = { name, _ in
+            calls.mutate { $0.append(name) }
+            return .object([:])
+        }
+        func refusal(_ actions: JSONValue?) async -> ToolDispatcher.DispatchError? {
+            var p: [String: JSONValue] = [:]
+            if let actions { p["actions"] = actions }
+            do {
+                _ = try await dispatcher.call(name: "browser_batch", params: .object(p))
+                return nil
+            } catch {
+                return error as? ToolDispatcher.DispatchError
+            }
+        }
+
+        let nested = await refusal(.array([batchAction("tabs_context", [:]),
+                                           batchAction("browser_batch", ["actions": .array([])])]))
+        guard case let .toolError(code, message, requires, data)? = nested else { return XCTFail("nested: \(String(describing: nested))") }
+        XCTAssertEqual(code, .invalidParams)
+        XCTAssertEqual(message, "browser_batch: actions[1].name cannot be \"browser_batch\" (no nesting)")
+        XCTAssertNil(requires)
+        XCTAssertEqual(data, .object(["received": .string("browser_batch")]))
+        XCTAssertEqual(calls.value, [], "a nested batch is refused before any step runs")
+
+        let unknown = await refusal(.array([batchAction("tabs_context", [:]),
+                                            batchAction("definitely_not_a_tool", [:]),
+                                            batchAction("tabs_context", [:])]))
+        guard case let .toolError(ucode, umessage, urequires, udata)? = unknown else { return XCTFail("unknown: \(String(describing: unknown))") }
+        XCTAssertEqual(ucode, .unknownTool)
+        XCTAssertEqual(umessage, "browser_batch: sub-action references unknown tool \"definitely_not_a_tool\"")
+        XCTAssertNil(urequires)
+        XCTAssertEqual(udata, .object(["tool": .string("definitely_not_a_tool"), "actionIndex": .int(1)]))
+        XCTAssertEqual(calls.value, ["tabs_context"], "the step before the unknown tool ran; none after it")
+
+        let malformed: [(JSONValue?, String)] = [
+            (nil, "browser_batch: actions must be a non-empty array"),
+            (.array([]), "browser_batch: actions must be a non-empty array"),
+            (.string("x"), "browser_batch: actions must be a non-empty array"),
+            (.array([.int(1)]), "browser_batch: actions[0] must be an object"),
+            (.array([.object(["input": .object([:])])]), "browser_batch: actions[0].name must be a non-empty string"),
+            (.array([batchAction("", [:])]), "browser_batch: actions[0].name must be a non-empty string"),
+            (.array([.object(["name": .string("tabs_context"), "input": .null])]),
+             "browser_batch: actions[0].input must be an object")
+        ]
+        for (actions, expected) in malformed {
+            guard case let .toolError(mcode, mmessage, _, _)? = await refusal(actions) else {
+                return XCTFail("expected a refusal for \(String(describing: actions))")
+            }
+            XCTAssertEqual(mcode, .invalidParams)
+            XCTAssertEqual(mmessage, expected)
+        }
+        XCTAssertEqual(calls.value, ["tabs_context"], "malformed params run no step")
+
+        // A missing input is `{}`.
+        _ = try await dispatcher.call(name: "browser_batch", params: params(["actions": .array([
+            .object(["name": .string("tabs_context")])
+        ])]))
+        XCTAssertEqual(calls.value, ["tabs_context", "tabs_context"])
+    }
+
 }

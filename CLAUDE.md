@@ -110,7 +110,7 @@ The TS side enforces an architectural hierarchy via
 [`eslint-boundaries.config.mjs`](eslint-boundaries.config.mjs). Roughly:
 
 1. `shared`, `utils`, `errors`, `config` (independent).
-2. Per-subsystem modules under `src/extension/{bridge,tabs,dom,input,capture,shims,drains,batch,stubs}`.
+2. Per-subsystem modules under `src/extension/{bridge,tabs,dom,input,capture,shims,drains,stubs}`.
 3. `ext-content` (orchestration), `ext-bg` (composition root for the
    background page), `app` (final entry-points: the background-page
    composition root `src/extension/background/index.ts`, the
@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 664 tests across 34 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 669 tests across 34 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -472,6 +472,13 @@ sandboxed-TCC permission model are documented in
   cap global. Reply text is measured with `MCPServer.jsonData`, the one reply
   encoder (`MCPServer.replyTextBytes` for a whole reply). See
   `docs/PROTOCOL.md` "Result data: inline result limit".
+  `browser_batch` runs in the app, never in the extension:
+  `ToolDispatcher.runBatch` is the ONE batch loop, and each step goes
+  through `dispatchTool`, the same single-tool path (native bridge first,
+  else its own request to the extension) as that tool called alone, after
+  the same argument sanitization and schema check
+  (`MCPServer.sanitizeMCPArguments`, `ToolRegistry.argumentProblem`). The
+  extension's `browser_batch` entry is a `not_supported` stub.
   `ToolDispatcher.postProcess` / `postProcessStep` is the ONE result
   post-processing path (top-level calls and every `browser_batch` step), and
   `MCPServer.buildContentBlocks` the ONE `dataUrl` → image-block lifter (it

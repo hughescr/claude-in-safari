@@ -11,8 +11,9 @@ import os.log
 ///     fragments; undirected fragments are broadcast to every session;
 ///   - hop 4 (worker ↔ shim): messages larger than any frame cross
 ///     `MCPSocketConnection` / `MCPSocketClient` intact;
-///   - the full chain: a >16 MiB `browser_batch` response travels appex →
-///     mailbox → dispatcher → MCP result → worker→shim channel intact.
+///   - the full chain: a `browser_batch` whose steps' responses (~5 MiB
+///     each) travel appex → mailbox → dispatcher, and whose >16 MiB MCP
+///     result crosses the worker→shim channel intact.
 ///
 /// The extension's half (hop 2 sending, hop 1 receiving) is covered by the
 /// TS tests (`tests/unit/bridge/*`); the golden fixtures keep the two
@@ -36,19 +37,12 @@ final class FragmentTransportTests: XCTestCase {
         }
     }
 
-    private func screenshotBatch(steps: Int, base64Bytes: Int) -> JSONValue {
-        let payload = String(repeating: "A", count: base64Bytes)
-        return .object(["results": .array((0..<steps).map { i in
-            .object([
-                "ok": .bool(true),
-                "name": .string("computer"),
-                "result": .object([
-                    "imageId": .string("img_\(i)"),
-                    "format": .string("png"),
-                    "dataUrl": .string("data:image/png;base64,\(payload)")
-                ])
-            ])
-        })])
+    private func screenshotResult(_ index: Int, base64Bytes: Int) -> JSONValue {
+        .object([
+            "imageId": .string("img_\(index)"),
+            "format": .string("png"),
+            "dataUrl": .string("data:image/png;base64,\(String(repeating: "A", count: base64Bytes))")
+        ])
     }
 
     // MARK: - Hops 2-3: appex forwarding into the mailbox
@@ -302,9 +296,10 @@ final class FragmentTransportTests: XCTestCase {
 
     // MARK: - Full chain
 
-    /// A `browser_batch` response with four ~5 MiB screenshots (>16 MiB in
-    /// all) travels appex → mailbox → dispatcher → MCP result → worker→shim
-    /// channel and arrives intact.
+    /// A `browser_batch` of four screenshot steps: the app sends each step
+    /// as its own request, and each ~5 MiB response travels appex → mailbox
+    /// → dispatcher; the batch's MCP result (>16 MiB in all) then crosses
+    /// the worker→shim channel and arrives intact.
     func testLargeBatchResponseCrossesEveryHopIntact() async throws {
         let registry = try ToolRegistry(bundle: .main)
         let mailboxURL = tempURL(".sock")
@@ -314,11 +309,16 @@ final class FragmentTransportTests: XCTestCase {
         // budget (`ToolDispatcher.maxInlineImageBytes`; covered in
         // `SavedOutputStoreTests`) to keep the worker→shim hop over 16 MiB.
         dispatcher.inlineImageLimit = Int.max
-        let requested = XCTestExpectation(description: "tool_request dispatched")
+        // Steps after the first find the mailbox listening: never launch
+        // the real Safari for the cold-launch pre-check.
+        dispatcher.isSafariRunning = { true }
+        let steps = 4
+        let requested = (0..<steps).map { XCTestExpectation(description: "step \($0) tool_request dispatched") }
         let captured = LockedBox<[[String: Any]]>([])
         dispatcher.dispatchMessageOverride = { userInfo, completion in
-            captured.mutate { $0.append(userInfo) }
-            requested.fulfill()
+            var index = 0
+            captured.mutate { $0.append(userInfo); index = $0.count - 1 }
+            if index < requested.count { requested[index].fulfill() }
             completion(nil)
         }
 
@@ -338,30 +338,35 @@ final class FragmentTransportTests: XCTestCase {
         Thread { serverBox.value.run(); serverDone.fulfill() }.start()
 
         let call = #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"browser_batch","arguments":{"actions":["#
-            + (0..<4).map { _ in #"{"name":"computer","input":{"action":"screenshot","tabId":1}}"# }.joined(separator: ",")
+            + (0..<steps).map { _ in #"{"name":"computer","input":{"action":"screenshot","tabId":1}}"# }.joined(separator: ",")
             + "]}}}"
         try shim.send(Data(call.utf8))
 
-        // The mailbox is started only now, so the dispatcher's cold-launch
-        // pre-check (which needs a listening mailbox) never runs.
-        let waited = await XCTWaiter.fulfillment(of: [requested], timeout: 10)
-        XCTAssertEqual(waited, .completed)
+        // Each step's request is answered by a ~5 MiB screenshot response,
+        // delivered fragment by fragment in shuffled order.
         try mailbox.start()
         defer { mailbox.stop() }
-        await mailbox.waitForTestState { $0.responseWaiters == 1 }
-        let requestFragment = try XCTUnwrap(captured.value.first.flatMap { FragmentCodec.decode(foundationObject: $0) })
-        guard case .complete(_, _, let requestBytes) = FragmentReassembler().accept(requestFragment),
-              case .toolRequest(let req) = try MailboxFraming.decodeEnvelope(requestBytes) else {
-            return XCTFail("request was not a single complete fragment")
-        }
-
         let imageBytes = 5 * 1024 * 1024
-        let response = ToolResponse.okResponse(id: req.id, mcpUuid: uuid, result: screenshotBatch(steps: 4, base64Bytes: imageBytes))
-        let fragments = try extensionFragments(.toolResponse(response))
-        XCTAssertGreaterThan(fragments.count, 32, "a >16 MiB response must need many fragments")
-        for fragment in fragments.shuffled() {
-            XCTAssertEqual(AppexForwarder.forward(fragment, to: mailboxURL, logger: logger), .delivered)
+        var fragmentCount = 0
+        for step in 0..<steps {
+            let waited = await XCTWaiter.fulfillment(of: [requested[step]], timeout: 10)  // hang guard only
+            guard waited == .completed else { return XCTFail("step \(step): no request") }
+            await mailbox.waitForTestState { $0.responseWaiters == 1 }
+            let requestFragment = try XCTUnwrap(FragmentCodec.decode(foundationObject: captured.value[step]))
+            guard case .complete(_, _, let requestBytes) = FragmentReassembler().accept(requestFragment),
+                  case .toolRequest(let req) = try MailboxFraming.decodeEnvelope(requestBytes) else {
+                return XCTFail("step \(step): request was not a single complete fragment")
+            }
+            XCTAssertEqual(req.tool, "computer", "the app sends each step, never browser_batch itself")
+            let response = ToolResponse.okResponse(id: req.id, mcpUuid: uuid,
+                                                   result: screenshotResult(step, base64Bytes: imageBytes))
+            let fragments = try extensionFragments(.toolResponse(response))
+            fragmentCount += fragments.count
+            for fragment in fragments.shuffled() {
+                XCTAssertEqual(AppexForwarder.forward(fragment, to: mailboxURL, logger: logger), .delivered)
+            }
         }
+        XCTAssertGreaterThan(fragmentCount, 32, ">16 MiB of responses must need many fragments")
 
         // The shim receives the whole JSON-RPC response line.
         let line = try shim.receive(timeoutSeconds: 60)
@@ -371,7 +376,7 @@ final class FragmentTransportTests: XCTestCase {
         let result = try XCTUnwrap(rpc["result"] as? [String: Any])
         let content = try XCTUnwrap(result["content"] as? [[String: Any]])
         let images = content.filter { $0["type"] as? String == "image" }
-        XCTAssertEqual(images.count, 4)
+        XCTAssertEqual(images.count, steps)
         XCTAssertTrue(images.allSatisfy { ($0["data"] as? String)?.count == imageBytes })
 
         shim.disconnect()

@@ -140,7 +140,7 @@ appear under the `mcp__claude-in-safari__*` prefix.
 | `read_network_requests` | Drains | degraded | Only sees requests made via `fetch` / `XHR` from page JS — not browser-initiated requests (image, CSS, navigation). |
 | `gif_creator` | Capture | degraded | Captures the visible viewport only; export is deferred (frames collected, encoder TBD). |
 | `computer` | Capture/Input | mouse fast-path: requires Accessibility; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use a dual-path strategy: trusted CGEvent via HID tap (`isTrusted: true`, `method: "native"`) when Safari is the key window and the tab URL matches; synthetic DOM events (`isTrusted: false`) otherwise. `left_click_drag` uses the same dual-path strategy as the click family. Keyboard (`type`, `key`) always uses native CGEvent (`isTrusted: true`) and requires Accessibility grant. |
-| `browser_batch` | Misc | implemented | Sequential dispatcher over the rest of the registry; rejects nested calls. |
+| `browser_batch` | Misc | implemented | Runs in the app: each step, in order, goes through the same path as that tool called alone (native bridge included); stops at the first error; rejects nested calls. |
 | `file_upload` | Stub | not yet | Native bridge work is deferred. |
 | `upload_image` | Stub | not yet | Same. |
 | `switch_browser` | Stub | not applicable | Single-browser connector. |

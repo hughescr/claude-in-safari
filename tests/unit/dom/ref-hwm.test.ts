@@ -12,7 +12,6 @@ import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import { ErrorCode, InternalError, RefStaleError } from '@/errors';
-import { buildBrowserBatchHandler } from '@/extension/batch';
 import {
     buildFindHandler,
     buildReadPageHandler,
@@ -576,7 +575,7 @@ describe('refHwm — allocating calls run one at a time', () => {
         await expect(refHwm.allocate('find', RESERVE, hwm => Promise.resolve({ counter: hwm + 1 }))).resolves.toEqual({ counter: 4 });
     });
 
-    it('browser_batch steps take their own turns: a batch never deadlocks on itself, and a concurrent call interleaves without collision', async () => {
+    it('back-to-back calls (the app sends each browser_batch step as its own request) take their own turns, and a concurrent call interleaves without collision', async () => {
         const seen: number[] = [];
         let counter = 0;
         const browser = createMockBrowserApi({
@@ -592,16 +591,13 @@ describe('refHwm — allocating calls run one at a time', () => {
         });
         const find = buildFindHandler({ browser, refHwm });
         const read = buildReadPageHandler({ browser, refHwm });
-        const batch = buildBrowserBatchHandler(name => ({ find, read_page: read } as Record<string, (p: unknown) => Promise<unknown>>)[name]);
-        const [batchResult] = await Promise.all([
-            batch({ actions: [
-                { name: 'find', input: { query: 'a', tabId: 1 } },
-                { name: 'read_page', input: { tabId: 1 } },
-                { name: 'find', input: { query: 'b', tabId: 1 } },
-            ] }),
-            find({ query: 'c', tabId: 2 }),
-        ]);
-        expect(batchResult.results.map(r => r.ok)).toEqual([true, true, true]);
+        const steps = async (): Promise<unknown[]> => [
+            await find({ query: 'a', tabId: 1 }),
+            await read({ tabId: 1 }),
+            await find({ query: 'b', tabId: 1 }),
+        ];
+        const [stepResults] = await Promise.all([steps(), find({ query: 'c', tabId: 2 })]);
+        expect(stepResults).toHaveLength(3);
         // Four allocations, four distinct marks, each the previous counter.
         expect(seen).toEqual([0, 1, 2, 3]);
         expect(refHwm.get()).toBe(4);

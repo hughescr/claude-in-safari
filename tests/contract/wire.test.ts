@@ -28,10 +28,6 @@ import {
     type ToolRegistry
 } from '@/extension/background/dispatch';
 import {
-    type BatchHandlerLookup,
-    buildBrowserBatchHandler
-} from '@/extension/batch';
-import {
     buildComputerHandler,
     buildGifCreatorHandler,
     buildUploadImageHandler,
@@ -56,6 +52,7 @@ import {
     buildJavascriptHandler
 } from '@/extension/input';
 import {
+    buildBrowserBatchHandler,
     buildFileUploadHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
@@ -440,11 +437,9 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         switch_browser:        buildSwitchBrowserHandler(),
         shortcuts_execute:     buildShortcutsExecuteHandler(),
         shortcuts_list:        buildShortcutsListHandler(),
+        browser_batch:         buildBrowserBatchHandler(),
     };
-    const composed: Record<ToolName, ToolHandler> = { ...stubs, ...overlay };
-    const lookup: BatchHandlerLookup = name => composed[name as ToolName];
-    composed.browser_batch = buildBrowserBatchHandler(lookup);
-    return { registry: composed };
+    return { registry: { ...stubs, ...overlay } };
 }
 
 // ─── Per-tool contract cases ─────────────────────────────────────────────
@@ -771,9 +766,11 @@ const CONTRACTS: ToolContract[] = [
     {
         tool:  'browser_batch',
         cases: [{
-            name:    'happy',
+            // The app runs batches and sends each step as its own request;
+            // the extension refuses a stray browser_batch request.
+            name:    'runs-in-the-app',
             request: { tool: 'browser_batch', params: { actions: [{ name: 'tabs_context', input: {} }] } },
-            expect:  { ok: true },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
         }],
     },
     {
@@ -935,51 +932,6 @@ describe('wire-protocol contract', () => {
         // The data payload survives serialization unchanged — callers can
         // route off `tabId` and `action` to render targeted UI.
         expect(err.error.data).toEqual({ tabId: 1, action: 'start_recording' });
-    });
-
-    /**
-     * browser_batch with an unknown sub-tool fails the WHOLE batch at the top
-     * level: the handler throws `UnknownToolError`, the dispatcher serializes it
-     * into a top-level `tool_response` error envelope (NOT a `results` array with
-     * a per-item error). This pins the exact wire shape documented in the
-     * "unknown-tool" example of `tests/contract/fixtures/browser_batch.json`:
-     * message `browser_batch: sub-action references unknown tool "<name>"` and
-     * `data: { tool, actionIndex }`, with NO `requires` and NO partial `results`.
-     */
-    it('browser_batch unknown sub-tool raises a top-level unknown_tool envelope', async () => {
-        const { registry } = buildContractRegistry();
-        const id = 'req-browser_batch-unknown-tool';
-        const rawRequest: ToolRequest = {
-            v:       PROTOCOL_VERSION,
-            id,
-            kind:    'tool_request',
-            mcpUuid: CONTRACT_MCP_UUID,
-            tool:    'browser_batch',
-            params:  { actions: [{ name: 'definitely_not_a_tool', input: {} }] },
-        };
-        const reqEnv = parseEnvelope(structuredClone(rawRequest));
-        expect(reqEnv.kind).toBe('tool_request');
-
-        const responses: ToolResponse[] = [];
-        await dispatch(reqEnv, (r) => {
-            responses.push(r);
-        }, { registry });
-
-        expect(responses).toHaveLength(1);
-        const [resp] = responses as [ToolResponse];
-        const reparsed = parseEnvelope(structuredClone(resp));
-        expect(reparsed.kind).toBe('tool_response');
-        expect(reparsed.id).toBe(id);
-        expect(reparsed.v).toBe(PROTOCOL_VERSION);
-        // Top-level error envelope — NOT an ok:true response carrying `results`.
-        expect(reparsed.kind === 'tool_response' && reparsed.ok === false).toBe(true);
-        const err = reparsed as ToolResponseErr;
-        expect((err as { mcpUuid: string }).mcpUuid).toBe(CONTRACT_MCP_UUID);
-        expect(err.error.code).toBe(ErrorCode.UnknownTool);
-        expect(err.error.message).toBe('browser_batch: sub-action references unknown tool "definitely_not_a_tool"');
-        // Exact data shape: tool + 0-indexed actionIndex, no `requires`, no `results`.
-        expect(err.error.data).toEqual({ tool: 'definitely_not_a_tool', actionIndex: 0 });
-        expect((err.error as { requires?: unknown }).requires).toBeUndefined();
     });
 
     /**

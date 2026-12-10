@@ -2,7 +2,7 @@
   "tool": "browser_batch",
   "examples": [
     {
-      "name": "happy-path",
+      "name": "runs-in-the-app",
       "request": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000170",
@@ -13,161 +13,22 @@
             {
               "name": "tabs_context",
               "input": {}
-            },
-            {
-              "name": "navigate",
-              "input": {
-                "url": "https://example.com",
-                "tabId": 1
-              }
             }
           ]
         },
         "mcpUuid": "A1B2C3D4E5F6"
       },
-      "responseOk": {
+      "responseErr": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000170",
         "kind": "tool_response",
-        "ok": true,
-        "result": {
-          "results": [
-            {
-              "ok": true,
-              "name": "tabs_context",
-              "result": {
-                "tabs": []
-              }
-            },
-            {
-              "ok": true,
-              "name": "navigate",
-              "result": {
-                "tabId": 1,
-                "url": "https://example.com"
-              }
-            }
-          ]
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      }
-    },
-    {
-      "name": "stops-at-first-error",
-      "request": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000171",
-        "kind": "tool_request",
-        "tool": "browser_batch",
-        "params": {
-          "actions": [
-            {
-              "name": "switch_browser",
-              "input": {}
-            }
-          ]
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      },
-      "responseOk": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000171",
-        "kind": "tool_response",
-        "ok": true,
-        "result": {
-          "results": [
-            {
-              "ok": false,
-              "name": "switch_browser",
-              "error": {
-                "code": "not_supported",
-                "message": "switch_browser is not supported on Safari: there is a single Safari instance and a single extension, so there is no other browser to switch to.",
-                "requires": "platform_specific_capability",
-                "data": {
-                  "tool": "switch_browser"
-                }
-              }
-            }
-          ],
-          "stoppedAt": 0
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      }
-    },
-    {
-      "name": "envelope-parse-error",
-      "request": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000172",
-        "kind": "tool_request",
-        "tool": "browser_batch",
-        "params": {
-          "actions": [
-            {
-              "name": "navigate",
-              "input": {
-                "url": "https://example.com",
-                "tabId": 1
-              }
-            }
-          ]
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      },
-      "responseErr": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000172",
-        "kind": "tool_response",
         "ok": false,
         "error": {
-          "code": "envelope_parse_error",
-          "message": "browser_batch: failed to parse inbound batch envelope; Zod issue at params.actions[0].input.tabId",
+          "code": "not_supported",
+          "message": "browser_batch runs in the app, which sends each step to the extension as its own tool request; the extension does not run batches.",
+          "requires": "native_bridge",
           "data": {
-            "issues": [
-              {
-                "path": [
-                  "params",
-                  "actions",
-                  0,
-                  "input",
-                  "tabId"
-                ],
-                "message": "Expected number, received string"
-              }
-            ]
-          }
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      }
-    },
-    {
-      "name": "unknown-tool",
-      "request": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000173",
-        "kind": "tool_request",
-        "tool": "browser_batch",
-        "params": {
-          "actions": [
-            {
-              "name": "definitely_not_a_tool",
-              "input": {}
-            }
-          ]
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      },
-      "responseErr": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000173",
-        "kind": "tool_response",
-        "ok": false,
-        "error": {
-          "code": "unknown_tool",
-          "message": "browser_batch: sub-action references unknown tool \"definitely_not_a_tool\"",
-          "data": {
-            "tool": "definitely_not_a_tool",
-            "actionIndex": 0
+            "tool": "browser_batch"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"

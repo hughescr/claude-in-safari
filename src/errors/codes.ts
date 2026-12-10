@@ -63,9 +63,9 @@ export const ErrorCode = {
      *
      * Carries a `data.reason` discriminator naming which check failed
      * (`malformed_url`, `disallowed_scheme`, `reserved_tld`, `invalid_hostname`,
-     * `invalid_ip_literal`, `no_load_event`). The batch handler aborts the
-     * rest of the batch when it sees this code so a single bad URL doesn't
-     * waste the per-step navigation budget for every subsequent step.
+     * `invalid_ip_literal`, `no_load_event`). Like any step error, it stops a
+     * `browser_batch` (run by the app) at that step, so a single bad URL
+     * doesn't waste the per-step navigation budget for every later step.
      */
     InvalidUrl:         'invalid_url',
     /**

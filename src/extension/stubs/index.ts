@@ -6,6 +6,7 @@
  */
 
 export {
+    buildBrowserBatchHandler,
     buildFileUploadHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,

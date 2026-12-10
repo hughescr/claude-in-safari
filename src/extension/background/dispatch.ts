@@ -44,10 +44,6 @@ import {
 } from '../../shared';
 import { assertNever } from '../../utils';
 import {
-    buildBrowserBatchHandler,
-    type BatchHandlerLookup
-} from '../batch';
-import {
     buildComputerHandler,
     buildGifCreatorHandler,
     buildUploadImageHandler,
@@ -72,6 +68,7 @@ import {
     buildJavascriptHandler
 } from '../input';
 import {
+    buildBrowserBatchHandler,
     buildFileUploadHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
@@ -179,10 +176,9 @@ function makeTabUrlLookup(browser: ProductionBrowserApi): TabUrlLookup {
  * `NotSupportedError` stubs. Tools that haven't been implemented yet keep
  * their stub.
  *
- * `browser_batch` is wired last and gets a closure over the rest of the
- * registry via {@link BatchHandlerLookup}; the closure resolves at call time
- * so the lookup sees the final, composed registry (including itself, but the
- * handler rejects nested calls explicitly).
+ * `browser_batch` runs in the app (`ToolDispatcher.runBatch`), which sends
+ * each step here as its own tool request; its entry refuses a stray
+ * `browser_batch` request with `not_supported`.
  */
 export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegistry {
     const stubs = buildDefaultRegistry();
@@ -220,15 +216,10 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         switch_browser:    buildSwitchBrowserHandler(),
         shortcuts_execute: buildShortcutsExecuteHandler(),
         shortcuts_list:    buildShortcutsListHandler(),
+        // The app runs batches; each step arrives as its own request.
+        browser_batch:     buildBrowserBatchHandler(),
     };
-    const composed: Record<ToolName, ToolHandler> = { ...stubs, ...overlay };
-    // browser_batch wires last; closing over `composed` so it dispatches into
-    // the final overlay (the production handlers, not the default stubs).
-    // A `navigate` step returns once its new page has loaded, like a
-    // standalone `navigate`, so the next step runs in the new page.
-    const lookup: BatchHandlerLookup = name => composed[name as ToolName];
-    composed.browser_batch = buildBrowserBatchHandler(lookup);
-    return composed;
+    return { ...stubs, ...overlay };
 }
 
 /**

@@ -359,18 +359,11 @@ final class MCPServer {
         // `read_network_requests.details` enum is enforced (a bad value
         // is rejected with -32602 before the IPC hop). Tying validation
         // to the same view the client sees keeps the two paths from
-        // drifting.
-        if let def = registry.getTool(name: name) {
-            let effectiveSchema = ToolRegistry.applyOverlay(name: name, base: def.inputSchema)
-            let validation = SchemaValidator.validate(arguments, against: effectiveSchema)
-            if case let .invalid(path, message) = validation {
-                sendError(
-                    id: req.id,
-                    code: -32602,
-                    message: "Invalid params for tool '\(name)': \(path): \(message)"
-                )
-                return
-            }
+        // drifting. A `browser_batch` step's input gets the same check
+        // (`ToolRegistry.argumentProblem`, the one implementation).
+        if let problem = registry.argumentProblem(name: name, arguments: arguments) {
+            sendError(id: req.id, code: -32602, message: problem)
+            return
         }
 
         do {
@@ -456,7 +449,9 @@ final class MCPServer {
     /// privilege-escalation path silently.
     ///
     /// The static helper exists separately from `handleToolsCall` so
-    /// it can be unit-tested without driving the full MCP run loop.
+    /// it can be unit-tested without driving the full MCP run loop, and so
+    /// `ToolDispatcher.parseBatchActions` applies it to every
+    /// `browser_batch` step's input too.
     static func sanitizeMCPArguments(_ value: JSONValue) -> JSONValue {
         switch value {
         case .object(let dict):

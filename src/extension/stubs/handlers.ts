@@ -5,7 +5,8 @@
  * `NotSupportedError`. Stubs exist so the production registry covers every
  * tool name in the snapshot — callers always get a typed `not_supported`
  * response instead of `unknown_tool`, which they can interpret as
- * "intentionally absent on this platform" and surface a clearer message.
+ * "intentionally absent on this platform" (for `browser_batch`: served by the
+ * app, never by the extension) and surface a clearer message.
  *
  * The error envelope's `requires` field (top-level sibling of `code`/`message`
  * per `docs/PROTOCOL.md`) names the missing capability so external MCP
@@ -134,6 +135,21 @@ export function buildShortcutsExecuteHandler(): StubHandler {
         'shortcuts_execute is not supported on Safari. A future release may '
         + 'surface macOS Shortcuts.app integration via the native bridge.',
         { tool: 'shortcuts_execute', requires: 'native_bridge' }
+    );
+}
+
+/**
+ * `browser_batch` — runs in the Swift app (`ToolDispatcher.runBatch`), which
+ * sends each step to the extension as its own tool request through the same
+ * path as that tool called alone (native bridge first). The app never sends
+ * `browser_batch` itself; a stray one is refused here rather than run, so
+ * there is one batch loop.
+ */
+export function buildBrowserBatchHandler(): StubHandler {
+    return buildNotSupportedHandler(
+        'browser_batch runs in the app, which sends each step to the extension '
+        + 'as its own tool request; the extension does not run batches.',
+        { tool: 'browser_batch', requires: 'native_bridge' }
     );
 }
 

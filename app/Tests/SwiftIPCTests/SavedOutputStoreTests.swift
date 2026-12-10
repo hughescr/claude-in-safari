@@ -540,12 +540,53 @@ final class SavedOutputStoreTests: XCTestCase {
                             mcpUuid: String = "MCPUUID00001") throws -> ToolDispatcher {
         let mailbox = IPCMailbox(socketURL: tmpDir.appendingPathComponent("t.sock"), timeoutScheduler: { _, _ in })
         let d = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main), mcpUuid: mcpUuid)
-        d.dispatchViaSafariOverride = { _, _ in result }
+        d.dispatchViaSafariOverride = stepAnswers(result) ?? { _, _ in result }
         d.pageReadStore.directoryOverride = readsDir ?? tmpDir.appendingPathComponent("page-reads")
         d.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
         d.screenshotStore.directoryOverride = tmpDir.appendingPathComponent("screenshots")
         return d
     }
+
+    /// For a batch-shaped `{results: [...]}`: the extension's answers to the
+    /// batch's steps, which the app sends one request per step, in order.
+    /// Request i gets entry i's `result`, or its `error` thrown as the tool
+    /// error the extension would have sent. `nil` for any other result.
+    private func stepAnswers(_ batch: JSONValue) -> ((String, JSONValue) async throws -> JSONValue)? {
+        guard case let .object(obj) = batch, case let .array(entries)? = obj["results"] else { return nil }
+        let next = LockedBox(0)
+        return { _, _ in
+            var index = 0
+            next.mutate { index = $0; $0 += 1 }
+            guard index < entries.count, case let .object(entry) = entries[index] else {
+                throw ToolDispatcher.DispatchError.internalError("no answer for step \(index)")
+            }
+            if let result = entry["result"] { return result }
+            guard case let .object(error)? = entry["error"], case let .string(code)? = error["code"],
+                  let errorCode = MailboxErrorCode(rawValue: code), case let .string(message)? = error["message"] else {
+                throw ToolDispatcher.DispatchError.internalError("step \(index): malformed error entry")
+            }
+            var requires: String?
+            if case let .string(r)? = error["requires"] { requires = r }
+            throw ToolDispatcher.DispatchError.toolError(errorCode, message, requires, error["data"])
+        }
+    }
+
+    /// Valid inputs for the steps of a batch-shaped `{results: [...]}`, one
+    /// action per entry, for tests whose steps' params do not matter.
+    private func stepActions(_ batch: JSONValue) -> JSONValue {
+        guard case let .object(obj) = batch, case let .array(entries)? = obj["results"] else { return .array([]) }
+        return .array(entries.map { entry in
+            guard case let .object(e) = entry, case let .string(name)? = e["name"] else { return .null }
+            return action(name, Self.minimalInputs[name] ?? ["tabId": .int(1)])
+        })
+    }
+
+    private static let minimalInputs: [String: [String: JSONValue]] = [
+        "navigate": ["url": .string("https://x/"), "tabId": .int(1)],
+        "find": ["query": .string("q"), "tabId": .int(1)],
+        "javascript_tool": ["action": .string("javascript_exec"), "text": .string("x"), "tabId": .int(1)],
+        "computer": ["action": .string("screenshot"), "tabId": .int(1)]
+    ]
 
     private func fullOutput(_ content: String, ext: String, truncated: Bool = false) -> JSONValue {
         .object(["content": .string(content), "ext": .string(ext), "truncated": .bool(truncated)])
@@ -735,7 +776,7 @@ final class SavedOutputStoreTests: XCTestCase {
 
     func testBatch_nestedFullOutputGoesThroughTheSamePath() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
-        let d = try dispatcher(returning: .object([
+        let raw: JSONValue = .object([
             "results": .array([
                 .object(["ok": .bool(true), "name": .string("navigate"), "result": .object(["tabId": .int(1)])]),
                 .object(["ok": .bool(true), "name": .string("read_page"), "result": .object([
@@ -749,11 +790,13 @@ final class SavedOutputStoreTests: XCTestCase {
                     "method": .string("eval"),
                     "_fullOutput": fullOutput(String(repeating: "q", count: 2000), ext: "txt")
                 ])]),
-                .object(["ok": .bool(false), "name": .string("find"), "error": .object(["code": .string("x")])])
+                .object(["ok": .bool(false), "name": .string("find"),
+                         "error": .object(["code": .string("tab_not_found"), "message": .string("m")])])
             ])
-        ]), readsDir: readsDir)
+        ])
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
 
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
         guard case let .object(batch) = result, case let .array(items)? = batch["results"], items.count == 5 else {
             return XCTFail("unexpected batch shape \(result)")
         }
@@ -880,7 +923,7 @@ final class SavedOutputStoreTests: XCTestCase {
         try Data().write(to: blocker)
         d.screenshotStore.directoryOverride = blocker
 
-        // The batch itself succeeds: the extension already ran every step.
+        // The batch itself succeeds: every step has already run.
         let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
         let inner = try XCTUnwrap(stepResult(result, 1))
         guard case let .string(message)? = inner["saveError"] else { return XCTFail("no saveError") }
@@ -1193,7 +1236,7 @@ final class SavedOutputStoreTests: XCTestCase {
         })])
         let d = try dispatcher(returning: raw)
         d.inlineImageLimit = 0
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
 
         var paths: Set<String> = []
         for (i, img) in images.enumerated() {
@@ -1442,7 +1485,7 @@ final class SavedOutputStoreTests: XCTestCase {
         let img = image(3000)
         let pageText = String(repeating: "T", count: 1200)
         let errorEntry: JSONValue = .object(["ok": .bool(false), "name": .string("find"),
-                                             "error": .object(["code": .string("x"), "message": .string("m")])])
+                                             "error": .object(["code": .string("tab_not_found"), "message": .string("m")])])
         let raw: JSONValue = .object([
             "results": .array([
                 step("navigate", .object(["tabId": .int(1)])),
@@ -1458,7 +1501,7 @@ final class SavedOutputStoreTests: XCTestCase {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
         let d = try dispatcher(returning: raw, readsDir: readsDir)
         d.inlineTextLimit = 1500
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
 
         // Inline: 0, 1 (image too: it is not counted in the text budget), and
         // 3, a small step after a filed one. Filed: 2 (over the limit alone)
@@ -1505,7 +1548,7 @@ final class SavedOutputStoreTests: XCTestCase {
         ])])
         let d = try dispatcher(returning: raw)
         d.inlineTextLimit = 800
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
         XCTAssertNotNil(try XCTUnwrap(stepResult(result, 1))["fullOutputPath"])
         XCTAssertEqual(try XCTUnwrap(stepResult(result, 2)), ["tabId": .int(1)])
         let blocks = MCPServer.buildContentBlocks(toolName: "browser_batch", result: result, jsonString: replyText)
@@ -1524,7 +1567,7 @@ final class SavedOutputStoreTests: XCTestCase {
         let d = try dispatcher(returning: raw, readsDir: readsDir)
         d.inlineTextLimit = 0
         d.batchCeilingMargin = 1_000_000  // this test is about the count cap, not the batch ceiling
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
 
         var paths: Set<String> = []
         for i in 0 ..< 55 {
@@ -1551,7 +1594,7 @@ final class SavedOutputStoreTests: XCTestCase {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
         let d = try dispatcher(returning: raw, readsDir: readsDir)
         d.inlineTextLimit = 300
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
 
         // Step 0 used the whole budget; step 1 does not fit what is left, but
         // filing it would send more than it, so it is sent as it is.
@@ -1575,7 +1618,7 @@ final class SavedOutputStoreTests: XCTestCase {
         ])])
         let d = try dispatcher(returning: raw)
         d.inlineTextLimit = 1000
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
         let notes = try (0 ..< 4).map { try XCTUnwrap(stepResult(result, $0))["fullOutputNote"] }
         XCTAssertEqual(notes, [
             .string(ToolDispatcher.overLimitSavedNote(for: "javascript_tool")),
@@ -1604,7 +1647,7 @@ final class SavedOutputStoreTests: XCTestCase {
     func testBatch_overTheReplyCeilingIsSavedWholeAndItsImagesStillFollow() throws {
         let img = image(300)
         let errorEntry: JSONValue = .object(["ok": .bool(false), "name": .string("find"),
-                                             "error": .object(["code": .string("x"), "message": .string("m")])])
+                                             "error": .object(["code": .string("tab_not_found"), "message": .string("m")])])
         let raw: JSONValue = .object([
             "results": .array([
                 step("read_page", .object(["root": refTree(1), "truncated": .bool(false)])),
@@ -1616,7 +1659,7 @@ final class SavedOutputStoreTests: XCTestCase {
         let d = try dispatcher(returning: raw, readsDir: readsDir)
         d.inlineTextLimit = 0
         d.batchCeilingMargin = 1500
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
 
         guard case let .object(standIn) = result, case let .string(path)? = standIn["fullOutputPath"] else {
             return XCTFail("expected the whole batch filed, got \(result)")
@@ -1675,7 +1718,7 @@ final class SavedOutputStoreTests: XCTestCase {
         })])
         let d = try dispatcher(returning: raw)
         d.inlineTextLimit = 0
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
         XCTAssertLessThanOrEqual(MCPServer.replyTextBytes(toolName: "browser_batch", result: result), d.batchReplyCeiling)
         XCTAssertNotNil(stepResult(result, 3), "under the ceiling: the batch itself, steps filed one by one")
         XCTAssertEqual(ToolDispatcher.maxBatchReplyTextBytes, 58_000)
@@ -1687,7 +1730,7 @@ final class SavedOutputStoreTests: XCTestCase {
         let failing = try dispatcher(returning: raw, readsDir: blocker)
         failing.inlineTextLimit = 0
         failing.batchCeilingMargin = 0
-        guard case let .object(standIn) = try awaitCall(failing, name: "browser_batch", params: ["actions": .array([])]),
+        guard case let .object(standIn) = try awaitCall(failing, name: "browser_batch", params: ["actions": stepActions(raw)]),
               case let .string(message)? = standIn["saveError"] else { return XCTFail("expected saveError") }
         XCTAssertTrue(message.hasPrefix("browser_batch: could not save the result: could not create page-reads directory"),
                       message)
@@ -1756,7 +1799,7 @@ final class SavedOutputStoreTests: XCTestCase {
             "stoppedAt": .int(1)
         ])
         let d = try dispatcher(returning: raw)
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
         guard case let .object(batch) = result, case let .array(items)? = batch["results"],
               case let .object(entry) = items[1], case let .object(error)? = entry["error"],
               case let .string(message)? = error["message"], case let .string(data)? = error["data"] else {
@@ -1899,8 +1942,9 @@ final class SavedOutputStoreTests: XCTestCase {
             step("get_page_text", .object(["text": .string("t"), "truncated": .bool(true),
                                            "_fullOutput": fullOutput("page \(i)", ext: "txt")]))
         }
-        let d = try dispatcher(returning: .object(["results": .array(steps)]), readsDir: readsDir)
-        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let raw: JSONValue = .object(["results": .array(steps)])
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": stepActions(raw)])
 
         var paths: Set<String> = []
         for i in 0 ..< 55 {
@@ -2029,16 +2073,14 @@ final class SavedOutputStoreTests: XCTestCase {
                        "the action after the stop never ran, so nothing is saved for it")
     }
 
-    func testBatch_unnamedStepsAndNonObjectResults() throws {
+    func testBatch_strayFullOutputAndNonObjectResults() throws {
         let raw: JSONValue = .object(["results": .array([
-            .object(["ok": .bool(true), "result": .object(["v": .int(1), "_fullOutput": fullOutput("leak", ext: "txt")])]),
+            step("find", .object(["v": .int(1), "_fullOutput": fullOutput("leak", ext: "txt")])),
             step("computer", .string("not an object")),
-            step("get_page_text", .array([.int(1), .int(2)])),
-            .object(["ok": .bool(true), "name": .string("read_page")]),
-            .string("not an entry")
+            step("get_page_text", .array([.int(1), .int(2)]))
         ])])
         let actions: JSONValue = .array([
-            action("find", ["tabId": .int(1)]),
+            action("find", ["query": .string("q"), "tabId": .int(1)]),
             action("computer", ["action": .string("screenshot"), "tabId": .int(1), "save_to_disk": .bool(true)]),
             action("get_page_text", ["tabId": .int(1)])
         ])
@@ -2046,17 +2088,16 @@ final class SavedOutputStoreTests: XCTestCase {
         let d = try dispatcher(returning: raw, readsDir: readsDir)
         let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
 
-        guard case let .object(batch) = result, case let .array(items)? = batch["results"] else {
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"], items.count == 3 else {
             return XCTFail("unexpected batch shape \(result)")
         }
-        // An unnamed step still loses `_fullOutput`, and nothing is written for it.
-        XCTAssertEqual(items[0], .object(["ok": .bool(true), "result": .object(["v": .int(1)])]))
+        // A step of a tool that never carries `_fullOutput` still loses it,
+        // and nothing is written for it.
+        XCTAssertEqual(items[0], step("find", .object(["v": .int(1)])))
         // Non-object results pass through; a screenshot save that cannot
         // apply to one does not fail the batch.
         XCTAssertEqual(items[1], step("computer", .string("not an object")))
         XCTAssertEqual(items[2], step("get_page_text", .array([.int(1), .int(2)])))
-        XCTAssertEqual(items[3], .object(["ok": .bool(true), "name": .string("read_page")]))
-        XCTAssertEqual(items[4], .string("not an entry"))
         XCTAssertFalse(fm.fileExists(atPath: readsDir.path))
         XCTAssertFalse(fm.fileExists(atPath: tmpDir.appendingPathComponent("screenshots").path))
     }

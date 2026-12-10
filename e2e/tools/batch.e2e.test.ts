@@ -1,15 +1,15 @@
 /**
  * e2e tool suite: `browser_batch` + the one resilient real-network case.
  *
- * `browser_batch` sequentially dispatches a list of `{ name, input }` sub-actions
- * (sharing the same handler registry every other tool uses) and returns
+ * `browser_batch` runs in the app: it sends each `{ name, input }` sub-action
+ * through the same path as that tool called alone, in order, and returns
  * `{ results: Array<{ ok:true, name, result } | { ok:false, name, error }>,
  * stoppedAt? }`. Two error modes are top-level (NOT per-item) envelopes that
  * `callTool` surfaces as `isError` results:
  *   - an UNKNOWN sub-tool      → `unknown_tool`,  errorData `{ tool, actionIndex }`
  *   - a NESTED `browser_batch` → `invalid_params` (no nesting allowed)
- * (confirmed against `src/extension/batch/handlers.ts` +
- * `tests/contract/fixtures/browser_batch.json`).
+ * (confirmed against `ToolDispatcher.runBatch` / `parseBatchActions` in
+ * `app/ClaudeSafariConnector/ToolDispatcher.swift`).
  *
  * Wire-shape facts these tests rely on (re-confirmed against code):
  *   - tool names are BARE (`browser_batch`, `read_page`, `form_input`, ...).
