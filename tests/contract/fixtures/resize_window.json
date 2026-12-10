@@ -2,7 +2,7 @@
   "tool": "resize_window",
   "examples": [
     {
-      "name": "happy-path",
+      "name": "runs-in-the-app",
       "request": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000140",
@@ -15,43 +15,17 @@
         },
         "mcpUuid": "A1B2C3D4E5F6"
       },
-      "responseOk": {
+      "responseErr": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000140",
         "kind": "tool_response",
-        "ok": true,
-        "result": {
-          "windowId": 100,
-          "width": 1280,
-          "height": 800
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      }
-    },
-    {
-      "name": "tab-not-found",
-      "request": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000141",
-        "kind": "tool_request",
-        "tool": "resize_window",
-        "params": {
-          "width": 1280,
-          "height": 800,
-          "tabId": 999
-        },
-        "mcpUuid": "A1B2C3D4E5F6"
-      },
-      "responseErr": {
-        "v": 2,
-        "id": "00000000-0000-4000-8000-000000000141",
-        "kind": "tool_response",
         "ok": false,
         "error": {
-          "code": "tab_not_found",
-          "message": "resize_window: tab 999 not found",
+          "code": "not_supported",
+          "message": "resize_window runs in the app, which resizes the window through AppleScript; the extension cannot resize a Safari window.",
+          "requires": "native_bridge",
           "data": {
-            "tabId": 999
+            "tool": "resize_window"
           }
         },
         "mcpUuid": "A1B2C3D4E5F6"

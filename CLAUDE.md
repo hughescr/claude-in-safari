@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 691 tests across 35 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 702 tests across 35 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -444,6 +444,15 @@ sandboxed-TCC permission model are documented in
   miss is `internal_error`; neither burns the reserve); a consumer treats a
   missing registry as a miss. Never inline registry code in another
   injected function. See `docs/PROTOCOL.md` "`ref_id` namespace".
+- **`resize_window`** — served only by the app
+  (`ToolDispatcher.dispatchResizeWindowNatively` + `AppleScriptBridge.resizeSafariWindow`);
+  the extension's entry is a `not_supported` stub, and the app never forwards
+  the tool to it. The window is identified by the URL of its selected tab
+  (one extension hop for URL / `windowId` / selected tab, one AppleScript that
+  resizes only if exactly one window matches); when it cannot be pinned to the
+  tab the call is `tab_mismatch` and nothing is resized — never "the front
+  window". The result's `width`/`height` are read back from Safari. See
+  `docs/PROTOCOL.md` "`resize_window` result and window identification".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an
   injected seam: `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`).

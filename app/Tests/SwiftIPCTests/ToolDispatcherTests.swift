@@ -175,8 +175,13 @@ final class ToolDispatcherTests: XCTestCase {
     /// invocations so tests can assert per-tab window-focus routing and
     /// key-window predicate reads.
     final class FakeWindowBridge: WindowControlBridge {
-        var resizeCalls: [(width: Int, height: Int)] = []
-        var setBoundsCalls: [(x: Int, y: Int, width: Int, height: Int)] = []
+        /// Every `resizeSafariWindow` invocation, in order.
+        var resizeCalls: [(url: String, width: Int, height: Int)] = []
+        /// What Safari reports back after a resize; nil means the window
+        /// took exactly the requested size.
+        var measuredSize: WindowSize?
+        /// When non-nil, `resizeSafariWindow` throws this (resizing nothing).
+        var resizeError: BridgeError?
         /// Every `setSafariWindowFront` invocation, in order. The test
         /// can assert on the URL-match reorder requests.
         var setFrontCalls: [String] = []
@@ -193,11 +198,10 @@ final class ToolDispatcherTests: XCTestCase {
         /// Number of times `frontWindowCurrentTabURL()` was called.
         var frontTabReads: Int = 0
 
-        func resizeSafariWindow(width: Int, height: Int) throws {
-            resizeCalls.append((width, height))
-        }
-        func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws {
-            setBoundsCalls.append((x, y, width, height))
+        func resizeSafariWindow(matchingTabURL: String, width: Int, height: Int) throws -> WindowSize {
+            if let err = resizeError { throw err }
+            resizeCalls.append((matchingTabURL, width, height))
+            return measuredSize ?? WindowSize(width: width, height: height)
         }
         func setSafariWindowFront(matchingTabURL: String) throws {
             setFrontCalls.append(matchingTabURL)
@@ -2277,178 +2281,252 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
-    // MARK: - resize_window: target the window owning tabId
+    // MARK: - resize_window: identify the tab's window, resize it, report what it measures
     //
-    // `resizeSafariWindow` only ever hits Safari's FRONT window, so the
-    // dispatcher reorders Safari's window stack (by the tab's current URL)
-    // to put the window owning the requested tab at index 1 BEFORE resizing.
-    // Targeting is best-effort: a resolve/reorder failure must NOT block the
-    // resize. The identical-URL-window collision is an accepted caveat.
+    // The window is identified by the URL of its selected tab (Safari's
+    // AppleScript window ids are not the extension's). When the window cannot
+    // be pinned to the tab, the call fails with a typed error and resizes
+    // nothing: it never falls back to whichever window is in front.
 
-    /// resize_window with a tabId resolves the tab's URL and calls
-    /// `setSafariWindowFront(matchingTabURL:)` before resizing the front
-    /// window. The resolve hop uses a benign `hover` action.
-    func testResizeWindow_targetsWindowOwningTab() async throws {
-        let bridge = FakeInputBridge()
-        let window = FakeWindowBridge()
-        let dispatcher = try makeDispatcher(input: bridge, window: window)
-        var resolveActionSeen: String?
-        var skipActivateSeen = false
-        dispatcher.dispatchViaSafariOverride = { _, p in
-            // The targeting resolve hop carries _resolveOnly + the tab URL.
-            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
-                if case let .string(a)? = req["action"] { resolveActionSeen = a }
-                if case .bool(true)? = req["_skipActivate"] { skipActivateSeen = true }
-                return .object([
-                    "ok":             .bool(true),
-                    "windowMatchURL": .string("https://resize-target.test/")
-                ])
-            }
-            return .object(["ok": .bool(true)])
+    /// Which tab the hop says is selected in the requested tab's window.
+    private enum SelectedTab {
+        case requested
+        case other(Int64)
+        case unknown
+    }
+
+    /// The `_resolveOnly` + `_skipActivate` hop's reply for a tab whose
+    /// window shows `url` as its selected tab; a nil `url` / `windowId` is
+    /// left out of the reply.
+    private func resizeHopReply(
+        tabId: Int64, url: String? = "https://resize-target.test/", windowId: Int64? = 42,
+        selected: SelectedTab = .requested
+    ) -> JSONValue {
+        var reply: [String: JSONValue] = ["ok": .bool(true)]
+        if let url = url { reply["windowMatchURL"] = .string(url) }
+        if let windowId = windowId { reply["windowId"] = .int(windowId) }
+        switch selected {
+        case .requested:        reply["activeTabIdInWindow"] = .int(tabId)
+        case .other(let other): reply["activeTabIdInWindow"] = .int(other)
+        case .unknown:          break
         }
-        let result = try await dispatcher.call(name: "resize_window", params: params([
-            "width":  .int(1024),
-            "height": .int(768),
-            "tabId":  .int(7)
+        return .object(reply)
+    }
+
+    /// A dispatcher whose resolve hop answers `hopReply` and records every
+    /// request it was sent (in order), and the fake window bridge it uses.
+    private func makeResizeDispatcher(
+        hopReply: @escaping (Int64) -> JSONValue
+    ) throws -> (dispatcher: ToolDispatcher, window: FakeWindowBridge, hops: LockedBox<[[String: JSONValue]]>, forwarded: LockedBox<[String]>) {
+        let window = FakeWindowBridge()
+        let dispatcher = try makeDispatcher(input: FakeInputBridge(), window: window)
+        let hops = LockedBox<[[String: JSONValue]]>([])
+        let forwarded = LockedBox<[String]>([])
+        dispatcher.dispatchViaSafariOverride = { name, p in
+            guard case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] else {
+                forwarded.mutate { $0.append(name) }
+                return .object(["ok": .bool(true)])
+            }
+            hops.mutate { $0.append(req) }
+            var tabId: Int64 = -1
+            if case let .int(id)? = req["tabId"] { tabId = id }
+            return hopReply(tabId)
+        }
+        return (dispatcher, window, hops, forwarded)
+    }
+
+    private func resizeParams(tabId: JSONValue? = .int(7), width: Int64 = 1024, height: Int64 = 768) -> JSONValue {
+        var entries: [String: JSONValue] = ["width": .int(width), "height": .int(height)]
+        if let tabId = tabId { entries["tabId"] = tabId }
+        return params(entries)
+    }
+
+    /// The error `call` throws, or nil if it returns (or throws another type).
+    private func thrownDispatchError(_ call: () async throws -> JSONValue) async -> ToolDispatcher.DispatchError? {
+        do {
+            _ = try await call()
+            return nil
+        } catch let err as ToolDispatcher.DispatchError {
+            return err
+        } catch {
+            return nil
+        }
+    }
+
+    private func reason(of err: ToolDispatcher.DispatchError) -> String? {
+        guard case let .object(data)? = err.data, case let .string(reason)? = data["reason"] else { return nil }
+        return reason
+    }
+
+    /// resize_window resolves the tab's URL, window id and selected tab in
+    /// one non-activating hop, resizes the window showing that URL, and
+    /// returns the extension's window id for it. It reorders no window.
+    func testResizeWindow_resizesTheTabsWindow_andReturnsItsIdentity() async throws {
+        let (dispatcher, window, hops, forwarded) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+        let result = try await dispatcher.call(name: "resize_window", params: resizeParams())
+
+        XCTAssertEqual(hops.value.count, 1, "one hop identifies the window")
+        let hop = hops.value.first ?? [:]
+        XCTAssertEqual(hop["action"], .string("hover"), "the hop uses a benign computer action the extension accepts")
+        XCTAssertEqual(hop["tabId"], .int(7))
+        XCTAssertEqual(hop["_skipActivate"], .bool(true),
+                       "the hop must not foreground the tab")
+        XCTAssertEqual(window.resizeCalls.map(\.url), ["https://resize-target.test/"])
+        XCTAssertEqual(window.resizeCalls.map(\.width), [1024])
+        XCTAssertEqual(window.resizeCalls.map(\.height), [768])
+        XCTAssertTrue(window.setFrontCalls.isEmpty, "resize reorders no window")
+        XCTAssertTrue(forwarded.value.isEmpty, "the extension is never asked to resize")
+        XCTAssertEqual(result, .object([
+            "windowId": .int(42),
+            "tabId":    .int(7),
+            "width":    .int(1024),
+            "height":   .int(768)
         ]))
-        // Window was reordered to the tab-owning window before resize.
-        XCTAssertEqual(window.setFrontCalls, ["https://resize-target.test/"],
-                       "resize must front the window owning the requested tab first")
-        // The resize itself was applied.
+    }
+
+    /// The reply carries the size Safari reports after the resize, not the
+    /// requested one, so a clamped resize is visible to the caller.
+    func testResizeWindow_returnsTheMeasuredSize_soAClampIsVisible() async throws {
+        let (dispatcher, window, _, _) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+        window.measuredSize = WindowSize(width: 1440, height: 877)
+        let result = try await dispatcher.call(name: "resize_window", params: resizeParams(width: 3000, height: 2000))
+
+        XCTAssertEqual(window.resizeCalls.map(\.width), [3000], "the request is passed through")
+        XCTAssertEqual(window.resizeCalls.map(\.height), [2000])
+        guard case let .object(obj) = result else { return XCTFail("expected an object, got \(result)") }
+        XCTAssertEqual(obj["width"], .int(1440))
+        XCTAssertEqual(obj["height"], .int(877))
+    }
+
+    /// A fractional-but-integral JSON number is a valid tabId and is echoed
+    /// back as an integer.
+    func testResizeWindow_acceptsAnIntegralDoubleTabId() async throws {
+        let (dispatcher, window, _, _) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+        let result = try await dispatcher.call(name: "resize_window", params: resizeParams(tabId: .double(7.0)))
         XCTAssertEqual(window.resizeCalls.count, 1)
-        XCTAssertEqual(window.resizeCalls[0].width, 1024)
-        XCTAssertEqual(window.resizeCalls[0].height, 768)
-        // The resolve hop used a benign computer action accepted by JS.
-        XCTAssertEqual(resolveActionSeen, "hover",
-                       "URL-targeting resolve hop must use a valid computer action")
-        XCTAssertTrue(skipActivateSeen,
-                      "resize_window targeting resolve hop must carry _skipActivate: true so it never foregrounds the tab")
-        // Result echoes dimensions + tabId.
-        guard case let .object(obj) = result else { XCTFail("expected object"); return }
-        XCTAssertEqual(obj["width"], .int(1024))
-        XCTAssertEqual(obj["height"], .int(768))
+        guard case let .object(obj) = result else { return XCTFail("expected an object, got \(result)") }
         XCTAssertEqual(obj["tabId"], .int(7))
     }
 
-    /// resize_window with NO tabId resizes the front window directly — no
-    /// targeting resolve hop, no setSafariWindowFront call.
-    func testResizeWindow_noTabId_resizesFrontWindowDirectly() async throws {
-        let bridge = FakeInputBridge()
-        let window = FakeWindowBridge()
-        let dispatcher = try makeDispatcher(input: bridge, window: window)
-        var resolveHopFired = false
-        dispatcher.dispatchViaSafariOverride = { _, p in
-            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
-                resolveHopFired = true
-            }
-            return .object(["ok": .bool(true), "windowMatchURL": .string("https://x/")])
-        }
-        _ = try await dispatcher.call(name: "resize_window", params: params([
-            "width":  .int(800),
-            "height": .int(600)
-            // no tabId
-        ]))
-        XCTAssertFalse(resolveHopFired,
-                       "no tabId → no URL-targeting resolve hop")
-        XCTAssertTrue(window.setFrontCalls.isEmpty,
-                      "no tabId → no setSafariWindowFront")
-        XCTAssertEqual(window.resizeCalls.count, 1, "front window must still be resized")
+    /// Automation denied is `permission_denied` with `requires:
+    /// apple_events_grant`, and nothing is resized.
+    func testResizeWindow_automationDenied_isPermissionDenied() async throws {
+        let (dispatcher, window, _, forwarded) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+        window.resizeError = .appleEventsDenied(bundleId: "com.apple.Safari")
+        let thrown = await thrownDispatchError { try await dispatcher.call(name: "resize_window", params: resizeParams()) }
+        guard let err = thrown else { return XCTFail("expected resize_window to throw") }
+        XCTAssertEqual(err.code, .permissionDenied)
+        XCTAssertEqual(err.requires, "apple_events_grant")
+        XCTAssertTrue(window.resizeCalls.isEmpty, "nothing was resized")
+        XCTAssertTrue(forwarded.value.isEmpty, "a denial never falls back to the extension")
     }
 
-    /// Targeting is best-effort: if the resolve hop returns no URL, the
-    /// dispatcher skips the reorder and resizes the front window anyway.
-    func testResizeWindow_resolveNoURL_stillResizesFrontWindow() async throws {
-        let bridge = FakeInputBridge()
-        let window = FakeWindowBridge()
-        let dispatcher = try makeDispatcher(input: bridge, window: window)
+    /// The bridge could not find exactly one window showing the URL: a typed
+    /// `tab_mismatch` carrying the reason, and nothing resized.
+    func testResizeWindow_bridgeCannotIdentifyTheWindow_failsAndResizesNothing() async throws {
+        let failures: [WindowMatchFailure] = [.noWindowMatches, .severalWindowsMatch]
+        for failure in failures {
+            let (dispatcher, window, _, forwarded) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+            window.resizeError = .windowNotIdentified(failure)
+            let thrown = await thrownDispatchError { try await dispatcher.call(name: "resize_window", params: resizeParams()) }
+            guard let err = thrown else { return XCTFail("expected resize_window to throw for \(failure)") }
+            XCTAssertEqual(err.code, .tabMismatch, "\(failure)")
+            XCTAssertEqual(reason(of: err), failure.rawValue, "\(failure)")
+            XCTAssertTrue(err.message.contains("Nothing was resized"), "\(failure): \(err.message)")
+            XCTAssertTrue(window.resizeCalls.isEmpty, "\(failure): nothing was resized")
+            XCTAssertTrue(window.setFrontCalls.isEmpty, "\(failure): no window was raised either")
+            XCTAssertTrue(forwarded.value.isEmpty, "\(failure): the extension is never asked to resize")
+        }
+    }
+
+    /// The tab is not the selected tab of its window, so the URL of the
+    /// window's selected tab says nothing about this tab's window (another
+    /// window could be showing the same URL): refuse, resize nothing. A tab
+    /// the hop cannot place (no URL, no window id, no selected tab) is
+    /// refused the same way.
+    func testResizeWindow_tabThatCannotBePlaced_failsAndResizesNothing() async throws {
+        let cases: [(name: String, reply: JSONValue, reason: String)] = [
+            ("another tab is selected", resizeHopReply(tabId: 7, selected: .other(99)), "tab_not_selected_in_window"),
+            ("selected tab unknown",    resizeHopReply(tabId: 7, selected: .unknown),   "tab_not_selected_in_window"),
+            ("no readable URL",         resizeHopReply(tabId: 7, url: nil),             "tab_url_unavailable"),
+            ("no window id",            resizeHopReply(tabId: 7, windowId: nil),        "tab_window_unavailable")
+        ]
+        for testCase in cases {
+            let (dispatcher, window, _, forwarded) = try makeResizeDispatcher { _ in testCase.reply }
+            let thrown = await thrownDispatchError { try await dispatcher.call(name: "resize_window", params: resizeParams()) }
+            guard let err = thrown else { return XCTFail("\(testCase.name): expected resize_window to throw") }
+            XCTAssertEqual(err.code, .tabMismatch, testCase.name)
+            XCTAssertEqual(reason(of: err), testCase.reason, testCase.name)
+            XCTAssertTrue(window.resizeCalls.isEmpty, "\(testCase.name): nothing was resized")
+            XCTAssertTrue(window.setFrontCalls.isEmpty, "\(testCase.name): no window was raised either")
+            XCTAssertTrue(forwarded.value.isEmpty, "\(testCase.name): the extension is never asked to resize")
+        }
+    }
+
+    /// A failing hop is an error, not a licence to resize whichever window
+    /// is in front.
+    func testResizeWindow_hopFails_failsAndResizesNothing() async throws {
+        let (dispatcher, window, _, _) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
         dispatcher.dispatchViaSafariOverride = { _, _ in
-            // No windowMatchURL in the resolve response.
-            return .object(["ok": .bool(true)])
+            throw ToolDispatcher.DispatchError.browserUnavailable("Safari extension is not reachable")
         }
-        _ = try await dispatcher.call(name: "resize_window", params: params([
-            "width":  .int(640),
-            "height": .int(480),
-            "tabId":  .int(3)
-        ]))
-        XCTAssertTrue(window.setFrontCalls.isEmpty,
-                      "no resolved URL → skip reorder")
-        XCTAssertEqual(window.resizeCalls.count, 1,
-                       "resize must still happen against the front window")
+        let thrown = await thrownDispatchError { try await dispatcher.call(name: "resize_window", params: resizeParams()) }
+        XCTAssertEqual(thrown?.code, .browserUnavailable)
+        XCTAssertTrue(window.resizeCalls.isEmpty, "nothing was resized")
     }
 
-    /// Targeting failure must NOT block the resize: even if the AE reorder
-    /// throws, the resize still applies (best-effort targeting).
-    func testResizeWindow_reorderThrows_stillResizes() async throws {
-        let bridge = FakeInputBridge()
-        let window = FakeWindowBridge()
-        window.setFrontError = .appleScriptFailed(message: "reorder failed", code: -1728)
-        let dispatcher = try makeDispatcher(input: bridge, window: window)
-        dispatcher.dispatchViaSafariOverride = { _, p in
-            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
-                return .object([
-                    "ok":             .bool(true),
-                    "windowMatchURL": .string("https://resize-target.test/")
-                ])
-            }
+    /// `tabId` is required (the upstream schema says so): without one there
+    /// is no window to identify, so there is no hop and no resize.
+    func testResizeWindow_missingOrFractionalTabId_isInvalidParams() async throws {
+        let badTabIds: [JSONValue?] = [nil, .null, .string("7"), .double(7.5)]
+        for tabId in badTabIds {
+            let (dispatcher, window, hops, _) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+            let thrown = await thrownDispatchError { try await dispatcher.call(name: "resize_window", params: resizeParams(tabId: tabId)) }
+            XCTAssertEqual(thrown?.code, .invalidParams, "tabId \(String(describing: tabId))")
+            XCTAssertTrue(hops.value.isEmpty, "no hop for \(String(describing: tabId))")
+            XCTAssertTrue(window.resizeCalls.isEmpty, "nothing resized for \(String(describing: tabId))")
+        }
+    }
+
+    /// Without a window bridge the app refuses the call itself; it does not
+    /// hand `resize_window` to the extension.
+    func testResizeWindow_noWindowBridge_isNotSupported_andNeverReachesTheExtension() async throws {
+        let registry = try ToolRegistry(bundle: .main)
+        let socketURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("ClaudeSafariConnectorTests-\(UUID().uuidString).sock")
+        let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, _ in })
+        let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry)
+        let forwarded = LockedBox<[String]>([])
+        dispatcher.dispatchViaSafariOverride = { name, _ in
+            forwarded.mutate { $0.append(name) }
             return .object(["ok": .bool(true)])
         }
-        _ = try await dispatcher.call(name: "resize_window", params: params([
-            "width":  .int(1280),
-            "height": .int(720),
-            "tabId":  .int(5)
-        ]))
-        XCTAssertEqual(window.setFrontCalls, ["https://resize-target.test/"],
-                       "reorder was attempted")
-        XCTAssertEqual(window.resizeCalls.count, 1,
-                       "AE reorder failure must not block the resize (best-effort targeting)")
+        let thrown = await thrownDispatchError { try await dispatcher.call(name: "resize_window", params: resizeParams()) }
+        XCTAssertEqual(thrown?.code, .notSupported)
+        XCTAssertEqual(thrown?.requires, "native_bridge")
+        XCTAssertTrue(forwarded.value.isEmpty, "the extension is never asked to resize")
     }
 
     /// CONTRACT: resize_window with a tabId that names NO live tab is a hard
-    /// `tab_not_found` — it must NOT silently fall back to the front window.
-    ///
-    /// The JS resolve hop (`tryLookupTabURL` in `computer.ts`) THROWS
-    /// `TabNotFoundError` for a genuinely-unknown tabId, which surfaces here
-    /// (through `dispatchViaSafari`) as `DispatchError.toolError(.tabNotFound,
-    /// …)`. `targetWindowForResize` re-throws THAT, while every other targeting
-    /// failure (about:blank no-URL, AE reorder failure) stays best-effort.
-    /// Without the re-throw the resize would silently resize the wrong window,
-    /// violating the published `resize_window` contract.
+    /// `tab_not_found`. The extension's hop throws `TabNotFoundError` for an
+    /// unknown tabId, which surfaces here as `DispatchError.toolError(
+    /// .tabNotFound, …)`; nothing is resized.
     func testResizeWindow_unknownTabId_surfacesTabNotFound() async throws {
-        let bridge = FakeInputBridge()
-        let window = FakeWindowBridge()
-        let dispatcher = try makeDispatcher(input: bridge, window: window)
-        // Simulate the JS resolve hop's TabNotFoundError on the targeting hop
-        // (the `_resolveOnly` + `_skipActivate` request).
-        dispatcher.dispatchViaSafariOverride = { _, p in
-            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
-                throw ToolDispatcher.DispatchError.toolError(
-                    .tabNotFound,
-                    "computer: tab 999999 not found",
-                    nil,
-                    .object(["tabId": .int(999_999)])
-                )
-            }
-            return .object(["ok": .bool(true)])
+        let (dispatcher, window, _, _) = try makeResizeDispatcher { self.resizeHopReply(tabId: $0) }
+        dispatcher.dispatchViaSafariOverride = { _, _ in
+            throw ToolDispatcher.DispatchError.toolError(
+                .tabNotFound,
+                "computer: tab 999999 not found",
+                nil,
+                .object(["tabId": .int(999_999)])
+            )
         }
-        do {
-            _ = try await dispatcher.call(name: "resize_window", params: params([
-                "width":  .int(1024),
-                "height": .int(768),
-                "tabId":  .int(999_999)
-            ]))
-            XCTFail("expected resize_window with an unknown tabId to throw tab_not_found")
-        } catch let err as ToolDispatcher.DispatchError {
-            guard case let .toolError(code, _, _, _) = err, code == .tabNotFound else {
-                XCTFail("expected .tabNotFound DispatchError, got \(err)")
-                return
-            }
+        let thrown = await thrownDispatchError {
+            try await dispatcher.call(name: "resize_window", params: resizeParams(tabId: .int(999_999)))
         }
-        // The front window must NOT have been resized — the contract is a hard
-        // failure, not a swallow-and-resize.
-        XCTAssertTrue(window.resizeCalls.isEmpty,
-                      "unknown tabId must NOT fall back to resizing the front window")
-        XCTAssertTrue(window.setFrontCalls.isEmpty,
-                      "unknown tabId must not reorder any window")
+        XCTAssertEqual(thrown?.code, .tabNotFound)
+        XCTAssertTrue(window.resizeCalls.isEmpty, "unknown tabId must not resize any window")
+        XCTAssertTrue(window.setFrontCalls.isEmpty, "unknown tabId must not reorder any window")
     }
 
     // MARK: - Cold-launch pre-check condition (regression guard for readiness gating)
@@ -3557,6 +3635,7 @@ final class ToolDispatcherTests: XCTestCase {
             guard case let .object(req) = p else { return .object([:]) }
             var resp: [String: JSONValue] = ["ok": .bool(true), "windowMatchURL": .string(url)]
             if case .bool(true)? = req["_skipActivate"] {
+                resp["windowId"] = .int(7)
                 resp["activeTabIdInWindow"] = req["tabId"] ?? .null
                 resp["activeUrlInWindow"] = .string(url)
                 return .object(resp)

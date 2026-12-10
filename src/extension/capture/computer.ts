@@ -512,6 +512,12 @@ interface ComputerResult {
      */
     activeUrlInWindow?:   string
     /**
+     * Present on `_resolveOnly` + `_skipActivate` responses: the
+     * WebExtension window id of the requested tab (`tabs.get(tabId).windowId`).
+     * `resize_window` returns it as its `windowId`.
+     */
+    windowId?:            number
+    /**
      * Present for `zoom`: echo of the requested crop rect
      * `[x0, y0, x1, y1]` in viewport pixels. Lets callers correlate the
      * cropped image back to the original viewport coordinates.
@@ -965,7 +971,8 @@ async function doResolveOnly(
     // we identify the target window by its current-tab URL instead).
     // Best-effort: failure here doesn't block the resolve, the
     // dispatcher just skips the reorder when no URL comes back.
-    const windowMatchURL = await tryLookupTabURL(params.tabId, deps);
+    const requestedTab = await tryLookupTab(params.tabId, deps);
+    const windowMatchURL = requestedTab.url;
 
     // Verify hop short-circuit (H-02): when paired with `_skipActivate:
     // true`, the dispatcher is asking "what's the active tab in the
@@ -982,6 +989,9 @@ async function doResolveOnly(
         };
         if(windowMatchURL !== undefined) {
             out.windowMatchURL = windowMatchURL;
+        }
+        if(requestedTab.windowId !== undefined) {
+            out.windowId = requestedTab.windowId;
         }
         try {
             const lookup = await lookupActiveTabInRequestedWindow(params.tabId, deps);
@@ -1064,34 +1074,39 @@ async function doResolveOnly(
 }
 
 /**
- * Look up the target tab's URL via `chrome.tabs.get`. Returns
- * `undefined` on any failure (tab has no URL yet, `tabs.get` is
- * unavailable) — the dispatcher then skips the AE reorder rather than
- * surfacing the failure.
+ * Look up the target tab's URL and window id via `chrome.tabs.get`. Each
+ * field is `undefined` when it is unavailable (tab has no URL yet,
+ * `tabs.get` is unavailable) — the dispatcher then skips the AE reorder
+ * (or, for `resize_window`, refuses) rather than surfacing the failure.
+ * An unknown tab is a `TabNotFoundError`.
  *
  * The URL is Swift's window-match key: it iterates Safari's window
- * list via AppleScript and reorders the window whose `URL of current
+ * list via AppleScript and picks the window whose `URL of current
  * tab` matches this string. See `windowMatchURL` on `ComputerResult`
  * and `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)` for
  * the full rationale (the short version: Web Extension window ids
  * and Safari AppleScript window ids are different numbers).
  */
-async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promise<string | undefined> {
+async function tryLookupTab(tabId: number, deps: ComputerHandlerDeps): Promise<{ url?: string, windowId?: number }> {
     interface TabsGetLike {
-        get?: (tabId: number) => Promise<{ url?: string } | null | undefined>
+        get?: (tabId: number) => Promise<{ url?: string, windowId?: number } | null | undefined>
     }
     // boundary cast: ComputerHandlerDeps.browser is a minimal structural type; tabs.get exists at runtime but is not declared to avoid over-constraining the interface
     const tabs = (deps.browser as unknown as { tabs?: TabsGetLike }).tabs;
     if(tabs === undefined || typeof tabs.get !== 'function') {
-        return undefined;
+        return {};
     }
     const tab = await requireTab({ get: tabs.get.bind(tabs) }, 'computer', tabId);
-    // Tab exists — best-effort URL lookup; about:blank / mid-load tabs
-    // have no readable URL yet, return undefined rather than throwing.
+    // Tab exists — best-effort lookup; about:blank / mid-load tabs
+    // have no readable URL yet, return no URL rather than throwing.
+    const out: { url?: string, windowId?: number } = {};
     if(typeof tab.url === 'string' && tab.url.length > 0) {
-        return tab.url;
+        out.url = tab.url;
     }
-    return undefined;
+    if(typeof tab.windowId === 'number') {
+        out.windowId = tab.windowId;
+    }
+    return out;
 }
 
 /**

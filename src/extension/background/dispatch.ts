@@ -69,18 +69,17 @@ import {
 import {
     buildBrowserBatchHandler,
     buildFileUploadHandler,
+    buildResizeWindowHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
     buildSwitchBrowserHandler
 } from '../stubs';
 import {
     buildNavigateHandler,
-    buildResizeWindowHandler,
     buildTabsCloseHandler,
     buildTabsContextHandler,
     buildTabsCreateHandler,
     type NavigateBrowserApi,
-    type ResizeBrowserApi,
     type TabsBrowserApi
 } from '../tabs';
 
@@ -121,7 +120,7 @@ export const defaultRegistry: ToolRegistry = buildDefaultRegistry();
  * (`DomBrowserApi` also covers the input handlers: both are the shared
  * `ExecuteScriptBrowserApi`).
  */
-export type ProductionBrowserApi = NavigateBrowserApi & TabsBrowserApi & ResizeBrowserApi & DomBrowserApi & ComputerBrowserApi;
+export type ProductionBrowserApi = NavigateBrowserApi & TabsBrowserApi & DomBrowserApi & ComputerBrowserApi;
 
 interface ProductionRegistryDeps {
     browser:     ProductionBrowserApi
@@ -137,9 +136,9 @@ interface ProductionRegistryDeps {
 
 /**
  * Build a {@link TabUrlLookup} over `browser.tabs.get(tabId)`. The
- * `ProductionBrowserApi` types `tabs.get`'s result narrowly (just `windowId`
- * for `resize_window`), but the real `browser.tabs.get` returns a full
- * `Tabs.Tab` carrying `url`; we read it through a narrow cast. Rejections
+ * `ProductionBrowserApi` types `tabs.get`'s result narrowly, but the real
+ * `browser.tabs.get` returns a full `Tabs.Tab` carrying `url`; we read it
+ * through a narrow cast. Rejections
  * (closed / unknown tab) propagate so the handler's `try` swallows them into a
  * non-privileged fall-through.
  */
@@ -172,7 +171,6 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         find:                  buildFindHandler({ browser: deps.browser, refHwm: deps.refHwm }),
         javascript_tool:       buildJavascriptHandler({ browser: deps.browser }),
         form_input:            buildFormInputHandler({ browser: deps.browser, refHwm: deps.refHwm }),
-        resize_window:         buildResizeWindowHandler(deps.browser),
         // Capture / drain-backed handlers. `read_console_messages` and
         // `read_network_requests` get a live tab-URL lookup so they can report
         // `permission_denied` for tabs parked on a privileged URL (where the
@@ -197,6 +195,8 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         shortcuts_list:    buildShortcutsListHandler(),
         // The app runs batches; each step arrives as its own request.
         browser_batch:     buildBrowserBatchHandler(),
+        // The app resizes the window (AppleScript); the extension cannot.
+        resize_window:     buildResizeWindowHandler(),
     };
     return { ...stubs, ...overlay };
 }

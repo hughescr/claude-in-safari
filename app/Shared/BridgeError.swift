@@ -54,6 +54,13 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// caller can distinguish from a permission denial.
     case safariNotRunning
 
+    /// A window operation could not tell which Safari window to act on, so
+    /// it acted on none. Safari's AppleScript window ids are not the
+    /// WebExtension window ids, so a window is identified by the URL of its
+    /// selected tab; see `WindowMatchFailure`. Mapped to `tab_mismatch` on
+    /// the wire.
+    case windowNotIdentified(WindowMatchFailure)
+
     /// Wire-level error code consumed by the dispatcher when building a
     /// `ToolResponseErr` envelope.
     public var errorCode: String {
@@ -68,6 +75,8 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "invalid_params"
         case .safariNotRunning:
             return "browser_unavailable"
+        case .windowNotIdentified:
+            return "tab_mismatch"
         }
     }
 
@@ -92,6 +101,29 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "Invalid input: \(detail)"
         case .safariNotRunning:
             return "Safari is not running. Launch Safari and try again."
+        case .windowNotIdentified(let failure):
+            return failure.message
+        }
+    }
+}
+
+/// Why no single Safari window could be picked for a tab (the raw value is
+/// the wire `data.reason`).
+public enum WindowMatchFailure: String, Equatable, Sendable {
+    /// No Safari window has the tab's URL as the URL of its selected tab.
+    case noWindowMatches = "no_window_matches"
+    /// More than one Safari window has it, so the tab's window cannot be
+    /// told from the others.
+    case severalWindowsMatch = "several_windows_match"
+
+    var message: String {
+        switch self {
+        case .noWindowMatches:
+            return "No Safari window shows this tab's URL as its selected tab, "
+                + "so its window cannot be identified. Nothing was resized."
+        case .severalWindowsMatch:
+            return "More than one Safari window shows this tab's URL as its selected tab, "
+                + "so its window cannot be told apart from the others. Nothing was resized."
         }
     }
 }

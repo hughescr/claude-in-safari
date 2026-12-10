@@ -58,8 +58,7 @@ export type InvalidUrlReason = typeof InvalidUrlReason[keyof typeof InvalidUrlRe
  * Slice of `browser.tabs` the navigate handler depends on.
  *
  * `get` is used as a positive existence probe before the mutating call —
- * see `requireTab`. It mirrors the `resize_window` handler's
- * tab → window lookup pattern.
+ * see `requireTab`.
  */
 export interface NavigateBrowserApi {
     tabs: TabLoadEventsApi['tabs'] & {

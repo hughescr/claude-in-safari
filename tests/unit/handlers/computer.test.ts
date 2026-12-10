@@ -942,6 +942,22 @@ describe('computer', () => {
             // windowMatchURL must be absent — best-effort about:blank branch.
             expect(result.windowMatchURL).toBeUndefined();
         });
+
+        it('reports the requested tab\'s window id (resize_window returns it as windowId)', async () => {
+            const browser = makeBrowser({
+                tabs: [{ id: 42, windowId: 200, url: 'https://example.test/page' }],
+            });
+
+            const handler = buildComputerHandler({ browser, refHwm });
+            const result = await handler({
+                action:        'hover',
+                tabId:         42,
+                _resolveOnly:  true,
+                _skipActivate: true,
+            });
+            expect(result.windowId).toBe(200);
+            expect(result.windowMatchURL).toBe('https://example.test/page');
+        });
     });
 
     describe('findTabsUpdate binding (Safari WebExtension this-binding fix)', () => {

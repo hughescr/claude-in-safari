@@ -203,7 +203,7 @@ Defined values for `requires`:
 | `"platform_specific_capability"` | The tool exposes a capability that does not translate to Safari (e.g. `switch_browser` is a Chrome-only concept — Safari has a single browser instance and a single extension).                                                                       |
 | `"gif_encoder_bundle"`           | The tool needs the bundled gif.js encoder (or `runtime.getURL` to find its worker), which this background page does not have — a misbuilt bundle. Frame collection works; export does not.                                                          |
 | `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by keyboard actions (`type`, `key`) in the `computer` tool whose native CGEvent path was rejected by the Post-Event-access check (`CGPreflightPostEventAccess`). For mouse actions (`left_click`, `right_click`, etc.), Accessibility is checked as part of the trusted fast-path predicate (key-window gate); a missing grant causes the fast-path to skip silently to the JS synthetic-DOM fallback — no `accessibility_grant` error is emitted on the mouse path. The accompanying `hint` field carries a one-line user-facing instruction. |
-| `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation), and may additionally require Safari's "Develop > Allow JavaScript from Apple Events" toggle. Used by the AppleScript bridge for `resize_window`'s native fallback and for the `do JavaScript` escape hatch. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
+| `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation), and may additionally require Safari's "Develop > Allow JavaScript from Apple Events" toggle. Used by the AppleScript bridge for `resize_window` and for the `do JavaScript` escape hatch. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
 | `"regex_worker"`                 | The off-thread regex match worker could not be constructed in this runtime (no `Worker` / no `runtime.getURL`). Emitted by `read_console_messages` when a `pattern` filter is requested; re-call `read_console_messages` without `pattern` to read logs unfiltered (then filter the returned messages yourself). The off-thread worker exists to bound catastrophic-backtracking patterns, so the handler refuses to fall back to a same-thread match. |
 
 Stub and partial handlers that emit `requires` today:
@@ -220,7 +220,8 @@ Stub and partial handlers that emit `requires` today:
 | `computer` (action: `type`, fallback failure)               | `native_bridge`                 |
 | `computer` (action: `left_click_drag` with `ref` endpoint)  | *(no requires tag — `invalid_params` error; supply `start_coordinate` + `coordinate` instead)* |
 | `computer` (action: `type` or `key`, Accessibility denied)   | `accessibility_grant`          |
-| `resize_window` (AppleScript fallback, Automation denied)   | `apple_events_grant`            |
+| `resize_window` (Automation denied)                         | `apple_events_grant`            |
+| `resize_window` (the extension refuses it; the app serves it) | `native_bridge`               |
 | `read_console_messages` (with `pattern`, regex worker unavailable) | `regex_worker`            |
 
 OS-permission-denial paths emit through the dispatcher's `mapBridgeError`
@@ -1737,6 +1738,47 @@ After `waitedForLoad: false` the tab may still show the old page, and its
 refs may still resolve until the new page commits. Polling
 `document.readyState === "complete"` and `location.href` with
 `javascript_tool` is the recommended recovery pattern.
+
+## `resize_window` result and window identification
+
+`resize_window` runs in the app (`ToolDispatcher.dispatchResizeWindowNatively`)
+for a top-level call and for a `browser_batch` step alike, through
+AppleScript: Safari's `browser.windows.update` does not resize the real
+window. The extension answers a `resize_window` request with `not_supported`
+(`requires: "native_bridge"`), and the app never sends it one: without a window
+bridge the app itself fails with `not_supported`.
+
+Safari's AppleScript window ids are not the WebExtension window ids, so the
+window is identified by the URL of its selected tab. One extension hop reports
+the tab's URL, its WebExtension `windowId` and the selected tab of its window;
+the app then runs a single AppleScript that counts the Safari windows whose
+selected tab has that URL and resizes only if exactly one does. The window is
+addressed by its AppleScript id (never "front window") and is not reordered or
+activated. The script reads the window's current bounds first and sets the new
+ones from the same top-left corner, so the window keeps its position and only
+its size changes.
+
+On success the result is
+
+```json
+{ "windowId": 100, "tabId": 1, "width": 1280, "height": 800 }
+```
+
+- `windowId` — the WebExtension window id of `tabId`'s window.
+- `width`, `height` — the window's size read back from Safari right after the
+  resize, not the requested size: a size Safari clamped (to the screen or to
+  its minimum window size) shows as different from the request.
+
+Errors, with nothing resized:
+
+| Code                | When                                                                                                                                                                  |
+|---------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `invalid_params`    | `width`, `height` or `tabId` missing or not a positive number / integer.                                                                                              |
+| `tab_not_found`     | `tabId` names no tab.                                                                                                                                                 |
+| `permission_denied` | Automation for Safari not granted (`requires: "apple_events_grant"`).                                                                                                 |
+| `tab_mismatch`      | The tab's window cannot be pinned down. `data.reason`: `tab_url_unavailable` (no readable URL yet), `tab_window_unavailable`, `tab_not_selected_in_window` (the tab is not the selected tab of its window, so its URL does not identify the window), `no_window_matches`, `several_windows_match` (two windows show the same URL as their selected tab). `data.requestedTabId` is set on all but the last two. |
+
+A window the app cannot identify is never replaced by Safari's front window.
 
 ## Contract tests
 

@@ -439,16 +439,21 @@ final class AppleScriptBridgeTests: XCTestCase {
         }
     }
 
-    // MARK: - resizeSafariWindow (window op — front-window bounds)
+    // MARK: - resizeSafariWindow (window op — one window, picked by its selected tab's URL)
+
+    private func resizeReply(_ text: String) -> NSAppleEventDescriptor {
+        NSAppleEventDescriptor(string: text)
+    }
 
     /// `resizeSafariWindow` is a WINDOW op (distinct from the mouse hot path):
-    /// it emits a `set bounds of front window` Apple Event against Safari with
-    /// top-left origin {0, 0, width, height}. It is NOT a `do JavaScript`
-    /// call, so a transient `1002` from it must NOT be misclassified as a
-    /// Develop-menu denial (`isJavaScriptCall == false`). The dispatcher pairs
-    /// this with `setSafariWindowFront(matchingTabURL:)` so the FRONT window
-    /// it resizes is the one owning the requested tab.
-    func testResizeSafariWindow_emitsSetBoundsFrontWindow() throws {
+    /// ONE Apple Event picks the window whose selected tab shows the URL
+    /// (and only that window), sets its bounds from the window's own top-left
+    /// corner and reads the bounds back. It addresses the
+    /// window by id, never as `front window`, and does not reorder or
+    /// activate anything. It is NOT a `do JavaScript` call, so a transient
+    /// `1002` from it must NOT be misclassified as a Develop-menu denial
+    /// (`isJavaScriptCall == false`).
+    func testResizeSafariWindow_resizesOnlyTheWindowShowingTheURL_andReturnsItsMeasuredSize() throws {
         let bridge = AppleScriptBridge()
         var seenSource: String?
         var seenTarget: String?
@@ -457,38 +462,147 @@ final class AppleScriptBridgeTests: XCTestCase {
             seenSource = source
             seenTarget = target
             seenIsJS = isJS
-            return NSAppleEventDescriptor.null()
+            return self.resizeReply("ok 0 25 1200 780")
         }
-        try bridge.resizeSafariWindow(width: 1280, height: 800)
+        let size = try bridge.resizeSafariWindow(
+            matchingTabURL: "https://example.test/a?b=\"c\"", width: 1280, height: 800
+        )
 
-        XCTAssertNotNil(seenSource)
-        XCTAssertTrue(seenSource?.contains("set bounds of front window") == true,
-                      "resize must set bounds of the front window, got: \(seenSource ?? "nil")")
-        // Top-left origin {0,0}, bottom-right {width,height}.
-        XCTAssertTrue(seenSource?.contains("{0, 0, 1280, 800}") == true,
-                      "bounds must be {0, 0, width, height}, got: \(seenSource ?? "nil")")
-        XCTAssertFalse(seenSource?.contains("activate") == true,
-                       "resize MUST NOT call `activate`")
+        // The measured size comes from the reply, not from the request.
+        XCTAssertEqual(size, WindowSize(width: 1200, height: 755))
+        let source = seenSource ?? ""
+        XCTAssertFalse(source.isEmpty)
+        XCTAssertTrue(source.contains("URL of current tab of w"), "window picked by its selected tab's URL: \(source)")
+        XCTAssertTrue(source.contains("is \"https://example.test/a?b=\\\"c\\\"\""),
+                      "the URL must be an escaped string literal: \(source)")
+        XCTAssertTrue(
+            source.contains("set bounds of window id matchId to {originLeft, originTop, originLeft + 1280, originTop + 800}"),
+            "bounds must be {left, top, left + width, top + height} on the matched window: \(source)"
+        )
+        XCTAssertTrue(source.contains("set b to bounds of window id matchId"), "the size is read back: \(source)")
+        XCTAssertFalse(source.contains("front window"), "never the front window: \(source)")
+        XCTAssertFalse(source.contains("set index"), "no window is reordered: \(source)")
+        XCTAssertFalse(source.contains("activate"), "resize MUST NOT call `activate`")
         XCTAssertEqual(seenTarget, AppleScriptBridge.safariBundleId)
-        XCTAssertEqual(seenIsJS, false,
-                       "set bounds is not a do-JavaScript call")
+        XCTAssertEqual(seenIsJS, false, "set bounds is not a do-JavaScript call")
     }
 
-    /// Non-positive dimensions are rejected before any Apple Event is sent.
-    func testResizeSafariWindow_rejectsNonPositiveDimensions() {
+    /// The window keeps its top-left position: the script reads the matched
+    /// window's current bounds (by id) BEFORE it sets them, takes the origin
+    /// from items 1 and 2 of that read, and never writes a literal origin.
+    func testResizeSafariWindow_keepsTheWindowsTopLeftOrigin() throws {
+        let bridge = AppleScriptBridge()
+        var seenSource = ""
+        bridge.executeAppleScriptOverride = { source, _, _ in
+            seenSource = source
+            return self.resizeReply("ok 300 120 1580 920")
+        }
+        let size = try bridge.resizeSafariWindow(matchingTabURL: "https://a.test/", width: 1280, height: 800)
+        XCTAssertEqual(size, WindowSize(width: 1280, height: 800))
+        guard let read = seenSource.range(of: "set oldBounds to bounds of window id matchId"),
+              let setBounds = seenSource.range(of: "set bounds of window id matchId") else {
+            return XCTFail("script lacks the bounds read or write: \(seenSource)")
+        }
+        XCTAssertLessThan(read.lowerBound, setBounds.lowerBound, "the current bounds are read before they are set")
+        XCTAssertTrue(seenSource.contains("set originLeft to item 1 of oldBounds"), "left comes from the current bounds: \(seenSource)")
+        XCTAssertTrue(seenSource.contains("set originTop to item 2 of oldBounds"), "top comes from the current bounds: \(seenSource)")
+        XCTAssertFalse(seenSource.contains("{0, 0,"), "no literal origin is ever written: \(seenSource)")
+    }
+
+    /// The script resizes only when exactly one window matches: 0 and 2+
+    /// matches return before any `set bounds`.
+    func testResizeSafariWindow_scriptResizesOnlyAfterTheMatchCountChecks() throws {
+        let bridge = AppleScriptBridge()
+        var seenSource = ""
+        bridge.executeAppleScriptOverride = { source, _, _ in
+            seenSource = source
+            return self.resizeReply("ok 0 0 100 100")
+        }
+        _ = try bridge.resizeSafariWindow(matchingTabURL: "https://a.test/", width: 100, height: 100)
+        guard let none = seenSource.range(of: "if matchCount is 0 then return \"none\""),
+              let several = seenSource.range(of: "if matchCount is greater than 1 then return \"several\""),
+              let setBounds = seenSource.range(of: "set bounds") else {
+            return XCTFail("script lacks the match-count guards: \(seenSource)")
+        }
+        XCTAssertLessThan(none.lowerBound, setBounds.lowerBound)
+        XCTAssertLessThan(several.lowerBound, setBounds.lowerBound)
+        // The tab URL read is guarded per window, but the window list is not:
+        // an Automation denial listing the windows must surface, not become "none".
+        guard let tryStart = seenSource.range(of: "try"), let repeatStart = seenSource.range(of: "repeat with w in windows"),
+              let tabRead = seenSource.range(of: "set tabURL to URL of current tab of w") else {
+            return XCTFail("script lacks the guarded URL read: \(seenSource)")
+        }
+        XCTAssertLessThan(repeatStart.lowerBound, tryStart.lowerBound, "`windows` is evaluated outside the try")
+        XCTAssertLessThan(tryStart.lowerBound, tabRead.lowerBound)
+    }
+
+    /// No window, or several, showing the URL: a typed error naming which,
+    /// raised from the script's reply.
+    func testResizeSafariWindow_noMatchOrSeveralMatches_throwWindowNotIdentified() {
+        let expectations: [(reply: String, failure: WindowMatchFailure)] = [
+            ("none", .noWindowMatches),
+            ("several", .severalWindowsMatch)
+        ]
+        for expected in expectations {
+            let bridge = AppleScriptBridge()
+            bridge.executeAppleScriptOverride = { _, _, _ in self.resizeReply(expected.reply) }
+            XCTAssertThrowsError(try bridge.resizeSafariWindow(matchingTabURL: "https://a.test/", width: 800, height: 600),
+                                 expected.reply) { error in
+                XCTAssertEqual(error as? BridgeError, .windowNotIdentified(expected.failure))
+            }
+        }
+    }
+
+    /// A reply the bridge cannot read is a script failure, never a guessed size.
+    func testParseResizeReply_rejectsUnreadableReplies() {
+        let bad: [String?] = [nil, "", "ok", "ok 0 0 100", "ok 0 0 100 100 5", "fine 0 0 100 100",
+                              "ok 0 0 x 100", "ok 100 0 100 100", "ok 0 100 100 100"]
+        for reply in bad {
+            XCTAssertThrowsError(try AppleScriptBridge.parseResizeReply(reply), reply ?? "nil") { error in
+                guard case .appleScriptFailed = error as? BridgeError else {
+                    return XCTFail("expected appleScriptFailed for \(reply ?? "nil"), got \(error)")
+                }
+            }
+        }
+    }
+
+    func testParseResizeReply_measuresTheWindowFromItsBounds() throws {
+        XCTAssertEqual(try AppleScriptBridge.parseResizeReply("ok 0 0 1280 800"), WindowSize(width: 1280, height: 800))
+        XCTAssertEqual(try AppleScriptBridge.parseResizeReply("ok -50 25 750 625"), WindowSize(width: 800, height: 600))
+    }
+
+    /// Automation denied while listing the windows is `appleEventsDenied`,
+    /// not "no window".
+    func testResizeSafariWindow_automationDenied_propagates() {
+        let bridge = AppleScriptBridge()
+        bridge.executeAppleScriptOverride = { _, target, _ in
+            throw BridgeError.appleEventsDenied(bundleId: target)
+        }
+        XCTAssertThrowsError(try bridge.resizeSafariWindow(matchingTabURL: "https://a.test/", width: 800, height: 600)) { error in
+            XCTAssertEqual(error as? BridgeError, .appleEventsDenied(bundleId: AppleScriptBridge.safariBundleId))
+        }
+    }
+
+    /// Non-positive dimensions and an unusable URL are rejected before any
+    /// Apple Event is sent.
+    func testResizeSafariWindow_rejectsBadInputBeforeAnyAppleEvent() {
         let bridge = AppleScriptBridge()
         var overrideInvoked = false
         bridge.executeAppleScriptOverride = { _, _, _ in
             overrideInvoked = true
             return NSAppleEventDescriptor.null()
         }
-        XCTAssertThrowsError(try bridge.resizeSafariWindow(width: 0, height: 600)) { error in
-            guard case .invalidInput = error as? BridgeError else {
-                XCTFail("expected invalidInput for zero width, got \(error)")
-                return
+        let calls: [(url: String, width: Int, height: Int)] = [
+            ("https://a.test/", 0, 600), ("https://a.test/", 800, -1), ("", 800, 600), ("https://a.test/\nx", 800, 600)
+        ]
+        for call in calls {
+            XCTAssertThrowsError(try bridge.resizeSafariWindow(matchingTabURL: call.url, width: call.width, height: call.height),
+                                 "\(call)") { error in
+                guard case .invalidInput = error as? BridgeError else {
+                    return XCTFail("expected invalidInput for \(call), got \(error)")
+                }
             }
         }
-        XCTAssertFalse(overrideInvoked,
-                       "bad dimensions must fail fast before any Apple Event")
+        XCTAssertFalse(overrideInvoked, "bad input must fail fast before any Apple Event")
     }
 }

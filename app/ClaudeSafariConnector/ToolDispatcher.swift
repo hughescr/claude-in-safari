@@ -53,10 +53,15 @@ protocol InputEventBridge: AnyObject {
     func decodeKeyName(_ name: String) throws -> (CGKeyCode, CGEventFlags)
 }
 
-/// Manipulates the front Safari window. The dispatcher routes
-/// `resize_window` through this bridge in preference to the WebExtension's
-/// `browser.windows.update`, which Safari does not honor reliably from a
-/// Web Extension context.
+/// The size of a window in points, as Safari reports it.
+struct WindowSize: Equatable, Sendable {
+    let width: Int
+    let height: Int
+}
+
+/// Manipulates Safari windows. The dispatcher serves `resize_window`
+/// through this bridge only: the WebExtension's `browser.windows.update`
+/// does not resize the real window reliably from a Web Extension context.
 ///
 /// Also exposes `setSafariWindowFront` — used by the `computer` native
 /// fast-path to route ref-less keystrokes/clicks to the correct Safari
@@ -71,8 +76,13 @@ protocol InputEventBridge: AnyObject {
 ///
 /// Conformance is provided by `AppleScriptBridge`.
 protocol WindowControlBridge: AnyObject {
-    func resizeSafariWindow(width: Int, height: Int) throws
-    func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws
+    /// Resize the one Safari window whose selected tab's URL is
+    /// `matchingTabURL`, to `width` x `height` with its top-left corner where it
+    /// already is, and return the size the window has afterwards (read back
+    /// from Safari, so a clamped or refused resize shows). Resizes nothing and
+    /// throws `BridgeError.windowNotIdentified` unless exactly one window
+    /// matches.
+    func resizeSafariWindow(matchingTabURL: String, width: Int, height: Int) throws -> WindowSize
     /// Reorder Safari's internal window stack so that whichever window
     /// has a current tab whose URL equals `matchingTabURL` becomes the
     /// front-most window. Does NOT activate Safari at the macOS app level —
@@ -2637,6 +2647,8 @@ final class ToolDispatcher: @unchecked Sendable {
         let activeTabIdInWindow: Int64?
         let activeUrlInWindow: String?
         let requestedUrl: String?
+        /// WebExtension window id of the requested tab.
+        let windowId: Int64?
     }
 
     /// Ask the JS-side `computer` handler to report `(activeTabIdInWindow,
@@ -2678,7 +2690,8 @@ final class ToolDispatcher: @unchecked Sendable {
         return VerifyOnlyResult(
             activeTabIdInWindow: activeTabId,
             activeUrlInWindow: activeUrl,
-            requestedUrl: requestedUrl
+            requestedUrl: requestedUrl,
+            windowId: jsonNumberToInt64(resp["windowId"])
         )
     }
 
@@ -2857,113 +2870,102 @@ final class ToolDispatcher: @unchecked Sendable {
     /// the caller — that's also nicer for screen-reader / IME flows.
     static let maxTypeLength = 16384
 
-    /// True iff `value` is nil-or-`.null` (the JSON `null` sentinel).
-    /// Used by click-family routing to treat an explicit `null` the same
-    /// as a missing field.
-    private func isJSONNull(_ value: JSONValue?) -> Bool {
-        guard let value = value else { return true }
-        if case .null = value { return true }
-        return false
-    }
-
-    /// Native `resize_window`. `resizeSafariWindow` always targets Safari's
-    /// FRONT window, so before resizing we reorder Safari's window stack to
-    /// put the window owning the requested `tabId` at index 1 — otherwise a
-    /// tab in a background window silently resizes the wrong window.
+    /// Native `resize_window`, the only implementation: the extension's
+    /// handler refuses the tool (`browser.windows.update` does not resize the
+    /// real window), and this never falls through to it — a missing window
+    /// bridge is a typed `not_supported`, not a hand-off.
     ///
-    /// Targeting reuses the same URL-match mechanism as the keyboard
-    /// fast-path: a `_resolveOnly` hop looks up the tab's current URL, then
-    /// `setSafariWindowFront(matchingTabURL:)` reorders by URL (Web Extension
-    /// window ids and Safari AppleScript window ids are different numbers, so
-    /// the current-tab URL is the only cross-runtime match key). The hop uses
-    /// a benign `hover` action carrying only `tabId` (no coordinate/ref), so
-    /// `doResolveOnly` returns just `windowMatchURL`.
+    /// Safari's AppleScript window ids are not the WebExtension window ids,
+    /// so the window is identified by the URL of its selected tab. One
+    /// `_resolveOnly` + `_skipActivate` hop (a benign `hover` carrying only
+    /// `tabId`) reports the tab's URL, its WebExtension `windowId` and the
+    /// selected tab of its window; the bridge then resizes the one window
+    /// showing that URL as its selected tab. Nothing is resized, and the
+    /// error is `tab_mismatch` (`data.reason` says why), when the window
+    /// cannot be pinned to the tab:
+    ///   - the tab has no readable URL or window id yet (`tab_url_unavailable`,
+    ///     `tab_window_unavailable`);
+    ///   - the tab is not the selected tab of its window, so its URL does not
+    ///     identify its window (`tab_not_selected_in_window`);
+    ///   - no Safari window, or more than one, shows that URL as its selected
+    ///     tab (`no_window_matches`, `several_windows_match` — from the bridge).
+    /// An unknown tab is `tab_not_found`; Automation denied is
+    /// `permission_denied` with `requires: apple_events_grant`.
     ///
-    /// Accepted caveat (documented, not over-engineered): two tabs at the
-    /// SAME URL in different windows route to whichever window AppleScript's
-    /// iteration matches first — see
-    /// `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`. If JS can't
-    /// supply a URL (e.g. about:blank during load) we skip the reorder and
-    /// resize the front window as before — best-effort, never a hard failure.
-    private func dispatchResizeWindowNatively(params: JSONValue) async throws -> JSONValue? {
-        guard let bridge = windowBridge else { return nil }
-        guard case let .object(obj) = params else { return nil }
+    /// The reply carries the size read back from Safari after the resize, so
+    /// a clamped or refused resize shows in `width` / `height`.
+    private func dispatchResizeWindowNatively(params: JSONValue) async throws -> JSONValue {
+        guard case let .object(obj) = params else {
+            throw BridgeError.invalidInput("resize_window: params must be an object")
+        }
+        guard let bridge = windowBridge else {
+            throw DispatchError.toolError(
+                .notSupported,
+                "resize_window needs the app's Safari window bridge, which is not available here",
+                "native_bridge",
+                .object(["tool": .string("resize_window")])
+            )
+        }
 
         let width = try parsePositiveInt(obj["width"], field: "width")
         let height = try parsePositiveInt(obj["height"], field: "height")
+        let tabId = try parseResizeTabId(obj["tabId"])
 
-        // Target the window owning `tabId` before resizing (front-window-only
-        // resize would otherwise hit the wrong window for a background tab).
-        // Best-effort: a resolve/reorder failure must not block the resize.
-        if let tabId = obj["tabId"], !isJSONNull(tabId) {
-            try await targetWindowForResize(tabId: tabId)
-        }
+        let target = try await resizeTarget(tabId: tabId)
+        let size = try bridge.resizeSafariWindow(matchingTabURL: target.url, width: width, height: height)
 
-        try bridge.resizeSafariWindow(width: width, height: height)
-
-        var result: [String: JSONValue] = [
-            "width":  .int(Int64(width)),
-            "height": .int(Int64(height))
-        ]
-        if case let .int(tabId) = obj["tabId"] ?? .null {
-            result["tabId"] = .int(tabId)
-        } else if case let .double(tabId) = obj["tabId"] ?? .null {
-            result["tabId"] = .int(Int64(tabId))
-        }
-        return .object(result)
+        return .object([
+            "windowId": .int(target.windowId),
+            "tabId":    .int(tabId),
+            "width":    .int(Int64(size.width)),
+            "height":   .int(Int64(size.height))
+        ])
     }
 
-    /// Resolve the URL of the window owning `tabId` and reorder Safari's
-    /// window stack so that window is front, ahead of a `resize_window`.
-    ///
-    /// Targeting is best-effort with ONE exception: a genuine "no tab with
-    /// this id" miss re-throws as `tab_not_found`. The JS resolve hop
-    /// (`tryLookupTabURL` in `computer.ts`) distinguishes the two cases — it
-    /// THROWS `TabNotFoundError` (surfaced here as
-    /// `DispatchError.toolError(.tabNotFound, …)`) only for a genuinely
-    /// unknown tabId, but RETURNS undefined for a real tab that simply has no
-    /// readable URL yet (e.g. about:blank during load). The unknown-tabId case
-    /// must honour the published `resize_window` contract by failing with
-    /// `tab_not_found` rather than silently resizing the wrong (front) window;
-    /// every OTHER targeting failure (about:blank no-URL via the
-    /// `guard let matchingTabURL` below, AE reorder failure) stays best-effort
-    /// so the resize still proceeds against the front window.
-    private func targetWindowForResize(tabId: JSONValue) async throws {
-        let resolved: ResolveOnlyResult
-        do {
-            // `hover` is a benign computer action accepted by the JS resolve
-            // hop; with no coordinate/ref it returns only `windowMatchURL`.
-            // `skipActivate: true` resolves the tab's WINDOW without the
-            // `tabs.update({active: true})` foregrounding side-effect — the
-            // JS resize path never activated the target tab, so neither
-            // should this targeting hop.
-            resolved = try await resolveOnly(action: "hover", tabId: tabId, ref: nil, viewport: nil, skipActivate: true)
-        } catch let dispatchErr as DispatchError where dispatchErr.code == .tabNotFound {
-            // Genuine unknown tabId: honour the contract, do NOT fall back to
-            // the front window. `resize_window` with a tabId that names no
-            // live tab is a hard `tab_not_found`, mirroring `navigate` /
-            // `tabs_close`.
-            logger.warning(
-                "resize_window: tabId not found; surfacing tab_not_found instead of resizing front window"
-            )
-            throw dispatchErr
-        } catch {
-            logger.warning(
-                "resize_window: tab-URL resolve failed; resizing front window instead: \(String(describing: error), privacy: .public)"
-            )
-            return
+    /// `resize_window`'s required `tabId`: a number with an integer value.
+    private func parseResizeTabId(_ value: JSONValue?) throws -> Int64 {
+        switch value {
+        case .int(let v)?:
+            return v
+        case .double(let v)? where v.isFinite && v == v.rounded() && abs(v) < 9e15:
+            return Int64(v)
+        default:
+            throw BridgeError.invalidInput("tabId is required and must be an integer")
         }
-        guard let matchingTabURL = resolved.windowMatchURL else {
-            logger.debug("resize_window: no windowMatchURL for tab; resizing front window")
-            return
+    }
+
+    /// The URL and WebExtension window id of the window `resize_window`
+    /// should resize, once the hop has shown that URL identifies the tab's
+    /// window. See `dispatchResizeWindowNatively`.
+    private func resizeTarget(tabId: Int64) async throws -> (url: String, windowId: Int64) {
+        // `hover` is a benign computer action accepted by the JS resolve hop;
+        // `_skipActivate` reads the tab's window without foregrounding the tab.
+        let hop = try await verifyOnly(action: "hover", tabId: .int(tabId))
+        guard let url = hop.requestedUrl else {
+            throw resizeNotIdentified(tabId, "tab_url_unavailable", "the tab has no readable URL yet")
         }
-        do {
-            try bringTargetWindowFront(matchingTabURL: matchingTabURL, action: "resize_window")
-        } catch {
-            logger.warning(
-                "resize_window: AE window reorder failed; resizing front window instead: \(String(describing: error), privacy: .public)"
+        guard let windowId = hop.windowId else {
+            throw resizeNotIdentified(tabId, "tab_window_unavailable", "Safari reports no window for the tab")
+        }
+        guard hop.activeTabIdInWindow == tabId else {
+            throw resizeNotIdentified(
+                tabId, "tab_not_selected_in_window",
+                "the tab is not the selected tab of its window, so its URL does not identify its window"
             )
         }
+        return (url, windowId)
+    }
+
+    /// The `tab_mismatch` error for a `resize_window` whose window cannot be
+    /// pinned to its tab.
+    private func resizeNotIdentified(_ tabId: Int64, _ reason: String, _ why: String) -> DispatchError {
+        logger.warning("resize_window: window not identified (\(reason, privacy: .public)); nothing resized")
+        return .toolError(
+            .tabMismatch,
+            "resize_window: the window of tab \(tabId) cannot be identified: \(why). Nothing was resized.",
+            nil,
+            .object(["reason": .string(reason), "requestedTabId": .int(tabId)])
+        )
     }
 
     // MARK: - Native dispatch helpers
@@ -3261,6 +3263,7 @@ final class ToolDispatcher: @unchecked Sendable {
         case "internal_error":       code = .internalError
         case "browser_unavailable":  code = .browserUnavailable
         case "invariant_violation":  code = .invariantViolation
+        case "tab_mismatch":         code = .tabMismatch
         default:                     code = .internalError
         }
         var data: [String: JSONValue] = [:]
@@ -3289,6 +3292,8 @@ final class ToolDispatcher: @unchecked Sendable {
             data["bundleId"] = .string(bundleId)
         case .appleScriptFailed(_, let osCode):
             data["appleScriptCode"] = .int(Int64(osCode))
+        case .windowNotIdentified(let failure):
+            data["reason"] = .string(failure.rawValue)
         default:
             break
         }

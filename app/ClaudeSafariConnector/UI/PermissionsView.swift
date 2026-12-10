@@ -250,7 +250,7 @@ struct PermissionsView: View {
                     .foregroundStyle(statusOk ? .green : .secondary)
             }
 
-            Text("Required for resize_window fallback and AppleScript JS evaluation.")
+            Text("Required for resize_window and AppleScript JS evaluation.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

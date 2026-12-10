@@ -242,7 +242,7 @@ struct ClaudeSafariConnectorApp {
 
         // Wire the native bridges. CGEventBridge synthesizes mouse/keyboard
         // events for the `computer` tool's click / drag / type / key
-        // actions; AppleScriptBridge resizes the front Safari window for
+        // actions; AppleScriptBridge resizes the tab's Safari window for
         // `resize_window` (Safari's WebExtension `windows.update` doesn't
         // honor size changes from a Web Extension context, so we drive
         // the window from the host app via Apple Events).

@@ -263,7 +263,7 @@ on the Mac App Store. Reviewers may ask for justification of the
 latter; the answer for this project is:
 
 - Safari is our only AppleScript target, used for browser automation
-  (specifically window resizing via `AppleScriptBridge.setSafariWindowBounds`,
+  (specifically window resizing via `AppleScriptBridge.resizeSafariWindow`,
   window-stack reordering via `AppleScriptBridge.setSafariWindowFront`
   for the `computer` tool's `type`/`key` routing, and an AppleScript
   fallback for `do JavaScript`).

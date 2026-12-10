@@ -154,6 +154,21 @@ export function buildBrowserBatchHandler(): StubHandler {
 }
 
 /**
+ * `resize_window` — runs in the app (`ToolDispatcher.dispatchResizeWindowNatively`),
+ * which resizes the window through AppleScript. Safari does not reliably
+ * resize the real window from `browser.windows.update`, and the app never
+ * forwards the tool here (it refuses the call itself when it has no window
+ * bridge), so a stray request is refused rather than run.
+ */
+export function buildResizeWindowHandler(): StubHandler {
+    return buildNotSupportedHandler(
+        'resize_window runs in the app, which resizes the window through AppleScript; '
+        + 'the extension cannot resize a Safari window.',
+        { tool: 'resize_window', requires: 'native_bridge' }
+    );
+}
+
+/**
  * `shortcuts_list` — companion to `shortcuts_execute`; same reasoning.
  */
 export function buildShortcutsListHandler(): StubHandler {

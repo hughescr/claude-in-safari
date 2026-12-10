@@ -57,13 +57,13 @@ import {
 import {
     buildBrowserBatchHandler,
     buildFileUploadHandler,
+    buildResizeWindowHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
     buildSwitchBrowserHandler
 } from '@/extension/stubs';
 import {
     buildNavigateHandler,
-    buildResizeWindowHandler,
     buildTabsCloseHandler,
     buildTabsContextHandler,
     buildTabsCreateHandler
@@ -424,7 +424,6 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         find:                  buildFindHandler({ browser, refHwm }),
         javascript_tool:       buildJavascriptHandler({ browser }),
         form_input:            buildFormInputHandler({ browser, refHwm }),
-        resize_window:         buildResizeWindowHandler(browser),
         read_console_messages: buildReadConsoleMessagesHandler(drainSource),
         read_network_requests: buildReadNetworkRequestsHandler(drainSource),
         gif_creator:           buildGifCreatorHandler({ browser, timerApi: gifTimerApi }),
@@ -441,6 +440,7 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         shortcuts_execute:     buildShortcutsExecuteHandler(),
         shortcuts_list:        buildShortcutsListHandler(),
         browser_batch:         buildBrowserBatchHandler(),
+        resize_window:         buildResizeWindowHandler(),
     };
     return { registry: { ...stubs, ...overlay } };
 }
@@ -737,18 +737,13 @@ const CONTRACTS: ToolContract[] = [
     },
     {
         tool:  'resize_window',
-        cases: [
-            {
-                name:    'happy',
-                request: { tool: 'resize_window', params: { width: 1280, height: 800, tabId: 1 } },
-                expect:  { ok: true },
-            },
-            {
-                name:    'tab-not-found',
-                request: { tool: 'resize_window', params: { width: 1280, height: 800, tabId: 999 } },
-                expect:  { ok: false, errorCode: ErrorCode.TabNotFound },
-            },
-        ],
+        cases: [{
+            // The app resizes the window; the extension refuses a stray
+            // resize_window request.
+            name:    'runs-in-the-app',
+            request: { tool: 'resize_window', params: { width: 1280, height: 800, tabId: 1 } },
+            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
+        }],
     },
     {
         tool:  'shortcuts_execute',

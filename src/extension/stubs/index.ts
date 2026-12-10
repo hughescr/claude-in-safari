@@ -8,6 +8,7 @@
 export {
     buildBrowserBatchHandler,
     buildFileUploadHandler,
+    buildResizeWindowHandler,
     buildShortcutsExecuteHandler,
     buildShortcutsListHandler,
     buildSwitchBrowserHandler

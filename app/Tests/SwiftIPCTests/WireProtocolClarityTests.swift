@@ -754,8 +754,7 @@ final class WireProtocolClarityTests: XCTestCase {
     final class DenyingWindowBridge: WindowControlBridge {
         let error: BridgeError
         init(error: BridgeError) { self.error = error }
-        func resizeSafariWindow(width: Int, height: Int) throws { throw error }
-        func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws { throw error }
+        func resizeSafariWindow(matchingTabURL: String, width: Int, height: Int) throws -> WindowSize { throw error }
         func setSafariWindowFront(matchingTabURL: String) throws { throw error }
         func frontWindowCurrentTabURL() throws -> String { throw error }
     }
@@ -797,7 +796,8 @@ final class WireProtocolClarityTests: XCTestCase {
                case .bool(true)? = obj["_skipActivate"] {
                 var resp: [String: JSONValue] = [
                     "ok":             .bool(true),
-                    "windowMatchURL": .string("https://stub.test/")
+                    "windowMatchURL": .string("https://stub.test/"),
+                    "windowId":       .int(100)
                 ]
                 if let tabId = obj["tabId"] {
                     resp["activeTabIdInWindow"] = tabId

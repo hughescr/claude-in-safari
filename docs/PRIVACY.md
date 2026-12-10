@@ -47,7 +47,7 @@ actor, not a threat. It can:
   trusted CGEvent fast-path) — System Settings → Privacy & Security →
   Accessibility. Keyboard (`type`, `key`) hard-requires this; mouse
   silently falls back to JS synthetic DOM events without it.
-- **Apple Events for Safari** (for `resize_window` fallback and the
+- **Apple Events for Safari** (for `resize_window` and the
   `do JavaScript` AppleScript path) — System Settings → Privacy &
   Security → Automation.
 - **Develop > Allow JavaScript from Apple Events** (for the AppleScript
@@ -174,8 +174,7 @@ The user retains direct, immediate control at every level:
   to work, but with `isTrusted: false`). To fully disable input synthesis,
   also disable the Safari extension (see below).
 - **Decline Apple Events permission** for Safari to disable the
-  AppleScript-driven `do JavaScript` back-channel and `resize_window`
-  fallback.
+  AppleScript-driven `do JavaScript` back-channel and `resize_window`.
 - **Disable the Safari extension** in Settings → Extensions to halt all
   tab/DOM/console/network access. The MCP server can still be
   registered with Claude, but every tool call will fail because the

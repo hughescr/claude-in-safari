@@ -2,9 +2,9 @@ import Carbon
 import Foundation
 
 /// Wraps `NSAppleScript` so the dispatcher can drive Safari (or System
-/// Events) for things the Web Extension can't reach: resizing the front
-/// window, fetching window bounds, and (as a fallback) running JavaScript
-/// in the active tab.
+/// Events) for things the Web Extension can't reach: resizing a window,
+/// ordering windows, and (as a fallback) running JavaScript in the active
+/// tab.
 ///
 /// All public methods execute the AppleScript directly and let TCC's
 /// natural-trigger pattern surface the consent dialog on first use. The
@@ -58,23 +58,55 @@ public final class AppleScriptBridge: WindowControlBridge {
 
     // MARK: - Safari window management
 
-    /// Resizes the front Safari window so its bounds become
-    /// `{0, 0, width, height}` (top-left origin). Both dimensions must be
-    /// positive.
-    public func resizeSafariWindow(width: Int, height: Int) throws {
-        try setSafariWindowBounds(x: 0, y: 0, width: width, height: height)
-    }
-
-    /// Sets the front Safari window's bounds to an arbitrary rectangle.
-    public func setSafariWindowBounds(x: Int, y: Int, width: Int, height: Int) throws {
+    /// Resizes the Safari window whose selected tab's URL is
+    /// `matchingTabURL` so its size becomes `width` x `height` with its
+    /// top-left corner where it is now (it reads the window's bounds
+    /// `{left, top, right, bottom}` first and sets `{left, top, left + width,
+    /// top + height}`), and returns the size Safari reports for it right
+    /// afterwards. Both dimensions must be positive.
+    ///
+    /// One AppleScript does the whole job, so no other window can be
+    /// resized and nothing can change between choosing the window and
+    /// resizing it: it counts the windows whose current tab has that URL
+    /// and resizes only if exactly one does (none → `.noWindowMatches`,
+    /// several → `.severalWindowsMatch`; either way nothing is resized).
+    /// A window whose current tab cannot be read is skipped; a failure to
+    /// list the windows (Automation denied, say) is not, and surfaces as the
+    /// bridge error it is. The window is addressed by its AppleScript id,
+    /// never "front window", and is not reordered or activated.
+    ///
+    /// Why URL match: see `setSafariWindowFront(matchingTabURL:)`.
+    ///
+    /// Safari clamps a window to the screen and to its minimum size, so the
+    /// returned size can differ from the request; that is the point of
+    /// reading it back.
+    func resizeSafariWindow(matchingTabURL: String, width: Int, height: Int) throws -> WindowSize {
         guard width > 0, height > 0 else {
             throw BridgeError.invalidInput("width and height must be > 0; got \(width)x\(height)")
         }
-        let right = x + width
-        let bottom = y + height
+        let urlEscaped = try Self.validatedURLLiteral(matchingTabURL, caller: "resizeSafariWindow")
         let source = """
         tell application "Safari"
-            set bounds of front window to {\(x), \(y), \(right), \(bottom)}
+            set matchCount to 0
+            set matchId to 0
+            repeat with w in windows
+                set tabURL to ""
+                try
+                    set tabURL to URL of current tab of w
+                end try
+                if tabURL is "\(urlEscaped)" then
+                    set matchCount to matchCount + 1
+                    set matchId to id of w
+                end if
+            end repeat
+            if matchCount is 0 then return "none"
+            if matchCount is greater than 1 then return "several"
+            set oldBounds to bounds of window id matchId
+            set originLeft to item 1 of oldBounds
+            set originTop to item 2 of oldBounds
+            set bounds of window id matchId to {originLeft, originTop, originLeft + \(width), originTop + \(height)}
+            set b to bounds of window id matchId
+            return "ok " & (item 1 of b as text) & " " & (item 2 of b as text) & " " & (item 3 of b as text) & " " & (item 4 of b as text)
         end tell
         """
         // `set bounds` is a plain Apple Event, not a `do JavaScript` call,
@@ -83,7 +115,50 @@ public final class AppleScriptBridge: WindowControlBridge {
         // "Develop > Allow JavaScript from Apple Events" toggle. Pass
         // `isJavaScriptCall: false` so the mapper falls through to
         // `appleScriptFailed` for that code.
-        _ = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
+        let descriptor = try executeAppleScript(source, target: Self.safariBundleId, isJavaScriptCall: false)
+        return try Self.parseResizeReply(descriptor.stringValue)
+    }
+
+    /// Turns `resizeSafariWindow`'s AppleScript reply into a size or the
+    /// error it stands for. The success reply is `ok <left> <top> <right>
+    /// <bottom>`, the window's bounds after the resize.
+    static func parseResizeReply(_ reply: String?) throws -> WindowSize {
+        switch reply {
+        case "none":
+            throw BridgeError.windowNotIdentified(.noWindowMatches)
+        case "several":
+            throw BridgeError.windowNotIdentified(.severalWindowsMatch)
+        default:
+            break
+        }
+        let parts = (reply ?? "").split(separator: " ").map(String.init)
+        guard parts.count == 5, parts[0] == "ok" else {
+            throw BridgeError.appleScriptFailed(
+                message: "resize reply was not recognised: \(reply ?? "nil")", code: 0
+            )
+        }
+        let bounds = parts.dropFirst().compactMap { Int($0) }
+        guard bounds.count == 4, bounds[2] > bounds[0], bounds[3] > bounds[1] else {
+            throw BridgeError.appleScriptFailed(
+                message: "resize reply had unusable bounds: \(reply ?? "nil")", code: 0
+            )
+        }
+        return WindowSize(width: bounds[2] - bounds[0], height: bounds[3] - bounds[1])
+    }
+
+    /// `url` escaped for an AppleScript string literal. Rejects an empty
+    /// URL and the characters that would break the literal even after
+    /// escaping: newlines and null bytes don't appear in well-formed URLs
+    /// and would either inject extra statements or end the script
+    /// mid-literal.
+    private static func validatedURLLiteral(_ url: String, caller: String) throws -> String {
+        guard !url.isEmpty else {
+            throw BridgeError.invalidInput("\(caller): matchingTabURL must not be empty")
+        }
+        if url.contains("\n") || url.contains("\r") || url.contains("\0") {
+            throw BridgeError.invalidInput("\(caller): matchingTabURL must not contain newlines or null bytes")
+        }
+        return escapeForAppleScriptString(url)
     }
 
     /// Make the Safari window whose current tab's URL equals
@@ -134,19 +209,7 @@ public final class AppleScriptBridge: WindowControlBridge {
     /// strip it. TODO: implement sentinel-based matching if collisions
     /// are observed.
     public func setSafariWindowFront(matchingTabURL: String) throws {
-        guard !matchingTabURL.isEmpty else {
-            throw BridgeError.invalidInput("setSafariWindowFront: matchingTabURL must not be empty")
-        }
-        // Reject characters that would break the AppleScript string
-        // literal even after escaping. Newlines/null bytes don't appear
-        // in well-formed URLs and would either inject extra statements
-        // or terminate the script mid-literal.
-        if matchingTabURL.contains("\n") || matchingTabURL.contains("\r") || matchingTabURL.contains("\0") {
-            throw BridgeError.invalidInput(
-                "setSafariWindowFront: matchingTabURL must not contain newlines or null bytes"
-            )
-        }
-        let urlEscaped = Self.escapeForAppleScriptString(matchingTabURL)
+        let urlEscaped = try Self.validatedURLLiteral(matchingTabURL, caller: "setSafariWindowFront")
         let source = """
         tell application "Safari"
             repeat with w in windows
