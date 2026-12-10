@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 669 tests across 34 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 670 tests across 34 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The

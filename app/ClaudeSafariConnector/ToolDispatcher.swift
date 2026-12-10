@@ -366,17 +366,19 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `{ok: false, name, error: {code, message, requires?, data?}}`
     /// (`batchErrorEntry`), and `stoppedAt` is that step's index (absent when
     /// every step succeeded). An unknown tool name fails the whole call
-    /// (`unknown_tool`, `data: {tool, actionIndex}`) when its turn comes,
-    /// after the steps before it ran. Cancellation fails the whole call too.
+    /// (`unknown_tool`, `data: {tool, actionIndex}`) before any step runs:
+    /// every name is checked first. Cancellation fails the whole call too,
+    /// checked before each step.
     private func runBatch(_ actions: [BatchAction]) async throws -> JSONValue {
+        for (index, action) in actions.enumerated() where registry.getTool(name: action.name) == nil {
+            throw DispatchError.toolError(
+                .unknownTool, "browser_batch: sub-action references unknown tool \"\(action.name)\"", nil,
+                .object(["tool": .string(action.name), "actionIndex": .int(Int64(index))])
+            )
+        }
         var results: [JSONValue] = []
         for (index, action) in actions.enumerated() {
-            guard registry.getTool(name: action.name) != nil else {
-                throw DispatchError.toolError(
-                    .unknownTool, "browser_batch: sub-action references unknown tool \"\(action.name)\"", nil,
-                    .object(["tool": .string(action.name), "actionIndex": .int(Int64(index))])
-                )
-            }
+            try Task.checkCancellation()
             do {
                 let result = try await runBatchStep(action)
                 results.append(.object(["ok": .bool(true), "name": .string(action.name), "result": result]))

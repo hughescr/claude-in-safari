@@ -314,11 +314,18 @@ final class FragmentTransportTests: XCTestCase {
         dispatcher.isSafariRunning = { true }
         let steps = 4
         let requested = (0..<steps).map { XCTestExpectation(description: "step \($0) tool_request dispatched") }
-        let captured = LockedBox<[[String: Any]]>([])
+        // Only tool_request messages count as steps (decoded by content, so
+        // any other message the app dispatches, e.g. a hello re-send, cannot
+        // shift which request belongs to which step).
+        let requests = LockedBox<[ToolRequest]>([])
         dispatcher.dispatchMessageOverride = { userInfo, completion in
-            var index = 0
-            captured.mutate { $0.append(userInfo); index = $0.count - 1 }
-            if index < requested.count { requested[index].fulfill() }
+            if let fragment = FragmentCodec.decode(foundationObject: userInfo),
+               case .complete(_, _, let bytes) = FragmentReassembler().accept(fragment),
+               case .toolRequest(let req)? = try? MailboxFraming.decodeEnvelope(bytes) {
+                var index = 0
+                requests.mutate { $0.append(req); index = $0.count - 1 }
+                if index < requested.count { requested[index].fulfill() }
+            }
             completion(nil)
         }
 
@@ -352,10 +359,8 @@ final class FragmentTransportTests: XCTestCase {
             let waited = await XCTWaiter.fulfillment(of: [requested[step]], timeout: 10)  // hang guard only
             guard waited == .completed else { return XCTFail("step \(step): no request") }
             await mailbox.waitForTestState { $0.responseWaiters == 1 }
-            let requestFragment = try XCTUnwrap(FragmentCodec.decode(foundationObject: captured.value[step]))
-            guard case .complete(_, _, let requestBytes) = FragmentReassembler().accept(requestFragment),
-                  case .toolRequest(let req) = try MailboxFraming.decodeEnvelope(requestBytes) else {
-                return XCTFail("step \(step): request was not a single complete fragment")
+            guard let req = requests.value.dropFirst(step).first else {
+                return XCTFail("step \(step): fulfilled but no tool_request recorded")
             }
             XCTAssertEqual(req.tool, "computer", "the app sends each step, never browser_batch itself")
             let response = ToolResponse.okResponse(id: req.id, mcpUuid: uuid,

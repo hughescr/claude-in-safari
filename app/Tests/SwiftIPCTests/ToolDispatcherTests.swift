@@ -3701,7 +3701,7 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(umessage, "browser_batch: sub-action references unknown tool \"definitely_not_a_tool\"")
         XCTAssertNil(urequires)
         XCTAssertEqual(udata, .object(["tool": .string("definitely_not_a_tool"), "actionIndex": .int(1)]))
-        XCTAssertEqual(calls.value, ["tabs_context"], "the step before the unknown tool ran; none after it")
+        XCTAssertEqual(calls.value, [], "an unknown tool fails the call before any step runs")
 
         let malformed: [(JSONValue?, String)] = [
             (nil, "browser_batch: actions must be a non-empty array"),
@@ -3720,13 +3720,32 @@ final class ToolDispatcherTests: XCTestCase {
             XCTAssertEqual(mcode, .invalidParams)
             XCTAssertEqual(mmessage, expected)
         }
-        XCTAssertEqual(calls.value, ["tabs_context"], "malformed params run no step")
+        XCTAssertEqual(calls.value, [], "malformed params run no step")
 
         // A missing input is `{}`.
         _ = try await dispatcher.call(name: "browser_batch", params: params(["actions": .array([
             .object(["name": .string("tabs_context")])
         ])]))
-        XCTAssertEqual(calls.value, ["tabs_context", "tabs_context"])
+        XCTAssertEqual(calls.value, ["tabs_context"])
+    }
+
+    /// Cancellation is checked before each step: a call cancelled while a
+    /// step is running fails with `CancellationError` and the next step
+    /// never runs.
+    func testBatch_cancellationStopsBeforeTheNextStep() async throws {
+        let dispatcher = try makeDispatcher(input: FakeInputBridge())
+        let calls = LockedBox<[String]>([])
+        dispatcher.dispatchViaSafariOverride = { name, _ in
+            calls.mutate { $0.append(name) }
+            withUnsafeCurrentTask { $0?.cancel() }   // cancel this very call, mid-step
+            return .object([:])
+        }
+        let args = params(["actions": .array([batchAction("tabs_context", [:]), batchAction("tabs_context", [:])])])
+        let task = Task { try await dispatcher.call(name: "browser_batch", params: args) }
+        let outcome = await task.result
+        guard case let .failure(error) = outcome else { return XCTFail("expected cancellation, got \(outcome)") }
+        XCTAssertTrue(error is CancellationError, "\(error)")
+        XCTAssertEqual(calls.value, ["tabs_context"], "the step after the cancellation never ran")
     }
 
 }
