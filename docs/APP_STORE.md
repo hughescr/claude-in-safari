@@ -1,7 +1,5 @@
 # App Store Connect — Submission Content
 
-Last updated: 2026-05-22
-
 This document captures the human-authored copy and assets for the App Store Connect listing. Each section maps to a specific field in App Store Connect. Copy/paste into App Store Connect at submission time.
 
 ---
@@ -38,7 +36,7 @@ The connector ships as a single Mac app. That app embeds a Safari Web Extension 
 **What you can do with it**
 
 - Navigate Safari tabs to any URL, open and close tabs, and inspect every open tab across the current profile — not just tabs the connector opened.
-- Read the DOM of any page as a structured tree, extract text, and search by selector or content.
+- Read the DOM of any page as a structured tree, extract text, and find elements by their visible text or label.
 - Click, type, scroll, and drag with OS-level trusted events (when Accessibility permission is granted) or synthetic DOM events as a fallback.
 - Capture screenshots of the visible viewport on demand.
 - Drain the page console and intercept page-initiated network requests (fetch / XHR).
@@ -56,7 +54,7 @@ MCP Connector is a standard MCP stdio server, so any client that speaks MCP can 
 
 **Privacy**
 
-No analytics, no telemetry, and no outbound network calls. The connector is a local IPC bridge: Safari → the app → your MCP client (over stdio). Data flows only through the user's locally-installed MCP client. Nothing is stored on disk beyond the MCP server registration and a security-scoped bookmark for the config file. See the full privacy policy at the URL listed in this submission.
+No analytics, no telemetry, and no outbound network calls. The connector is a local IPC bridge: Safari → the app → your MCP client (over stdio). Data flows only through the user's locally-installed MCP client. Nothing is stored on disk beyond the MCP server registration, a security-scoped bookmark for the config file, and the screenshots, GIF recordings and oversized tool results it saves for your client in its Caches folder and deletes automatically. See the full privacy policy at the URL listed in this submission.
 
 **Source**
 
@@ -78,7 +76,7 @@ Character count: 98 (under 100 limit).
 
 ---
 
-## What's New (for 1.0.0)
+## What's New (first App Store release)
 
 Initial release.
 
@@ -143,7 +141,7 @@ All screenshots are for the **Mac** platform, 16:10 aspect ratio. Capture at 256
 
 **What's shown:** Claude Code conversation where the user asked `Find the search box on the page and type "Model Context Protocol".` The Claude response shows a `find` tool call returning a `ref_1` for the input, followed by a `form_input` call with the text, followed by Safari visibly showing the typed text in the search field.
 
-**Caption:** "Find elements by text or selector, then interact. Claude drives Safari like a user would."
+**Caption:** "Find elements by their text, then interact. Claude drives Safari like a user would."
 
 **Why this shot:** Illustrates the ref-based interaction model — the most technically distinctive capability — in a concrete, readable way.
 
@@ -229,7 +227,7 @@ If the Accessibility permission prompt appears during step 7, click Allow. This 
 
 **`com.apple.security.temporary-exception.apple-events` for `com.apple.Safari`**
 
-This entitlement is required because Safari does not publish a `com.apple.security.scripting-targets` access group, which is the modern mechanism for sandboxed Apple Events. Apple's own guidance (TQA QA1888, archived at https://developer.apple.com/library/archive/qa/qa1888/_index.html) documents `temporary-exception.apple-events` as the correct path for sandboxed apps targeting bundles that do not expose a scripting-targets group. This is a sandbox-layer entitlement that allows bundle-ID resolution to pass before TCC is consulted; runtime user consent is still required via the standard TCC automation prompt ("MCP Connector would like to control Safari"). The entitlement is scoped solely to `com.apple.Safari`. It is used by two code paths: `resize_window` (sets the Safari window frame via AppleScript) and the keyboard-input window-ordering path in the `computer` tool (reorders Safari's internal window stack WITHOUT activating Safari at the macOS app level, so keystrokes reach the correct window regardless of which app is frontmost). Full justification and source references: `docs/ENTITLEMENTS.md` in the project repository.
+This entitlement is required because Safari does not publish a `com.apple.security.scripting-targets` access group, which is the modern mechanism for sandboxed Apple Events. Apple's own guidance (TQA QA1888, archived at https://developer.apple.com/library/archive/qa/qa1888/_index.html) documents `temporary-exception.apple-events` as the correct path for sandboxed apps targeting bundles that do not expose a scripting-targets group. This is a sandbox-layer entitlement that allows bundle-ID resolution to pass before TCC is consulted; runtime user consent is still required via the standard TCC automation prompt ("MCP Connector would like to control Safari"). The entitlement is scoped solely to `com.apple.Safari`. It is used by three code paths: `resize_window` (sets the Safari window frame via AppleScript), the keyboard-input window-ordering path in the `computer` tool (reorders Safari's internal window stack WITHOUT activating Safari at the macOS app level, so keystrokes reach the correct window regardless of which app is frontmost), and a read-only check of the front window's current-tab URL before a trusted mouse action. Full justification and source references: `docs/ENTITLEMENTS.md` in the project repository.
 
 **`com.apple.security.automation.apple-events`**
 
@@ -249,7 +247,7 @@ The `<all_urls>` host permission is required because the connector's tool surfac
 
 ### Privacy
 
-The connector contains no analytics, no telemetry, and no outbound network calls of its own. Data flows exclusively through the user's locally-installed Claude client (Claude Code or Claude Desktop) over stdio. The MCP server delivers tool responses to the same Claude process that spawned it; from there, the data is subject to Anthropic's privacy policy for the Claude API (https://www.anthropic.com/legal/privacy). The connector persists nothing on disk beyond the user-selected MCP server registration and a security-scoped bookmark for the config file (`UserDefaults`). All tab snapshots, console buffers, network buffers, and screenshot frames live only in process memory and are cleared when the tab closes or Safari restarts the background page. Full policy: https://rungie.com/apps/claude-safari-connector/privacy (mirrors `docs/PRIVACY.md` in the repository).
+The connector contains no analytics, no telemetry, and no outbound network calls of its own. Data flows exclusively through the user's locally-installed Claude client (Claude Code or Claude Desktop) over stdio. The MCP server delivers tool responses to the same Claude process that spawned it; from there, the data is subject to Anthropic's privacy policy for the Claude API (https://www.anthropic.com/legal/privacy). The connector persists nothing on disk beyond the user-selected MCP server registration, a security-scoped bookmark for the config file (`UserDefaults`), and the files it saves for the client in the app's sandbox Caches directory (screenshots, GIF recordings, and tool results too large to send inline; readable only by the user, excluded from backups, and deleted automatically within 24 hours or sooner). Tab snapshots, console buffers, network buffers, and screenshot frames live in the extension's memory (console and network buffers are also mirrored to the extension's own `storage.local`) and are cleared when the tab closes. Full policy: https://rungie.com/apps/claude-safari-connector/privacy (mirrors `docs/PRIVACY.md` in the repository).
 
 ### Source code
 

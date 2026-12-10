@@ -18,8 +18,9 @@ This connector is designed to give Claude (the model) the same level of
 control over Safari that the user has. The model is treated as a TRUSTED
 actor, not a threat. It can:
 
-- Navigate to any URL Safari accepts, including `javascript:` URLs
-  (equivalent to `javascript_tool`).
+- Navigate to any `http`, `https`, `file` or `data` URL (`navigate` refuses
+  other schemes, including `javascript:`; `javascript_tool` runs script
+  directly).
 - Read all open tabs.
 - Run arbitrary JavaScript in any page.
 - Submit forms, click buttons (trusted CGEvent events when Accessibility
@@ -47,11 +48,9 @@ actor, not a threat. It can:
   trusted CGEvent fast-path) — System Settings → Privacy & Security →
   Accessibility. Keyboard (`type`, `key`) hard-requires this; mouse
   silently falls back to JS synthetic DOM events without it.
-- **Apple Events for Safari** (for `resize_window` and the
-  `do JavaScript` AppleScript path) — System Settings → Privacy &
-  Security → Automation.
-- **Develop > Allow JavaScript from Apple Events** (for the AppleScript
-  JS fallback).
+- **Apple Events for Safari** (for `resize_window`, the window ordering
+  behind `type` / `key`, and the mouse fast-path's front-window URL check)
+  — System Settings → Privacy & Security → Automation.
 
 Without these grants, the corresponding tools either fail with
 `permission_denied` and a `requires` field pointing to the relevant
@@ -79,7 +78,7 @@ nothing is collected proactively.
 | **Page console output** | `console.log` / `info` / `warn` / `error` / `debug` from the active page after the content script attaches; also uncaught exceptions and unhandled promise rejections, surfaced as `level: 'error'` entries. Stored per-tab in a bounded ring buffer in the extension's background page. Cleared on tab close. | On `read_console_messages` calls. |
 | **Network activity (in-page)** | Page-initiated `fetch` and `XMLHttpRequest` calls — URL, method, status, and a truncated body. **Not** intercepted: navigation, image / CSS / font loads, `WebSocket`, `EventSource`, `navigator.sendBeacon`. Same per-tab ring-buffer pattern as console messages. | On `read_network_requests` calls. |
 | **Screenshots** | Visible-viewport pixels of the current Safari tab. Frames are collected only while a `gif_creator` recording is active or for an explicit `computer.screenshot` call; nothing is captured passively. | On `gif_creator` (`start_recording` / `stop_recording` / `export` / `clear`) and `computer.screenshot` calls. |
-| **Synthetic input** | Mouse and keyboard events delivered to the active page. **Trusted CGEvent path** (keyboard `type`/`key` always; mouse fast-path when Safari is the key window and URL matches): OS-level events synthesized via the Accessibility API (`isTrusted: true`). **JS synthetic DOM path** (mouse fallback when the fast-path predicate misses): events injected into the page content world by the extension content script (`isTrusted: false`). The connector synthesizes — it does **not** observe — these events. | On `computer` calls. The trusted CGEvent path additionally requires Accessibility to be granted; the JS fallback runs regardless of Accessibility status. |
+| **Synthetic input** | Mouse and keyboard events delivered to the active page. **Trusted CGEvent path** (keyboard `type`/`key` always; mouse fast-path when Safari is the key window and URL matches): OS-level events synthesized as CGEvents, which needs the Accessibility pane's Post Event access (`isTrusted: true`). **JS synthetic DOM path** (mouse fallback when the fast-path predicate misses): events injected into the page content world by the extension content script (`isTrusted: false`). The connector synthesizes — it does **not** observe — these events. | On `computer` calls. The trusted CGEvent path additionally requires Accessibility to be granted; the JS fallback runs regardless of Accessibility status. |
 | **Bundle paths and config files** | The connector reads (and on first-launch consent, writes) the user's `~/.claude.json` or `~/Library/Application Support/Claude/claude_desktop_config.json` to register itself as an MCP server. The user picks the file via `NSOpenPanel`; the OS returns a sandboxed bookmark. | Once at first launch (or when the user clicks "Connect to Claude"). |
 
 ### Redaction
@@ -115,8 +114,8 @@ below.
   re-prompting (`UserDefaults`), screenshot files written by `computer {
   action: "screenshot", save_to_disk: true }` (when the client explicitly
   requests it, or when a screenshot is too large to send back in the
-  reply), and any tool result too large to send back in the reply (see
-  Data retention below).
+  reply), GIF files written by `gif_creator` `export`, and any tool result
+  too large to send back in the reply (see Data retention below).
 - **Does not transmit to any third-party server.** All network egress is
   whatever Claude itself does with the response; the connector has no
   network calls of its own to non-Anthropic infrastructure.
@@ -134,9 +133,10 @@ below.
   console entries and network entries without their request/response
   bodies, is capped at about 4 MB (oldest entries dropped first), and is
   cleared with the tab's buffer when the tab closes or the buffer's
-  bounded capacity is exceeded. Two exceptions, both written to
+  bounded capacity is exceeded. Three exceptions, all written to
   the app's sandbox-container Caches directory and deleted automatically
-  (see Data retention below): if the client explicitly passes
+  (see Data retention below): a `gif_creator` `export` saves the GIF (unless
+  `download` is `false`); if the client explicitly passes
   `save_to_disk: true` to `computer { action: "screenshot" }`, the PNG is
   saved, and a screenshot (or zoom) too large to send back in the reply —
   over 5,000,000 bytes of images in one reply — is saved there instead of
@@ -154,7 +154,7 @@ below.
   Claude Code / Desktop privacy settings and Anthropic's privacy
   policy, not ours.
 - **No access to other apps.** The Apple Events entitlement is scoped
-  to Safari and System Settings; the connector cannot drive Mail,
+  to Safari only; the connector cannot drive Mail,
   Notes, your password manager, or any other app.
 - **No background activity.** The extension's background page is
   spawned only when Safari has the extension enabled and a tool call
@@ -173,8 +173,10 @@ The user retains direct, immediate control at every level:
   silently degrades to JS synthetic DOM events — mouse actions continue
   to work, but with `isTrusted: false`). To fully disable input synthesis,
   also disable the Safari extension (see below).
-- **Decline Apple Events permission** for Safari to disable the
-  AppleScript-driven `do JavaScript` back-channel and `resize_window`.
+- **Decline Apple Events permission** for Safari to disable `resize_window`
+  and the window ordering behind `type` / `key`; without it the mouse
+  fast-path's front-window check fails and mouse actions use the JS
+  fallback.
 - **Disable the Safari extension** in Settings → Extensions to halt all
   tab/DOM/console/network access. The MCP server can still be
   registered with Claude, but every tool call will fail because the

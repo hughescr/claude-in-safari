@@ -16,8 +16,11 @@ Cursor, and others — can drive it.
 The whole thing ships as one Mac App Store-style `.app`. That bundle
 embeds a Safari Web Extension (`.appex`) and the .app's main binary
 doubles as both the SwiftUI settings/onboarding UI **and** the stdio MCP
-server that your MCP client spawns. Switching modes happens at launch
-based on whether stdin is a TTY.
+server that your MCP client spawns. The binary picks its role at launch:
+`--mcp-stdio` (direct stdio server, for smoke tests), `--worker` (the
+background helper that does all Apple Events and CGEvent work), piped stdin
+(a thin shim that relays to the worker), or else the UI. See
+[`app/README.md`](app/README.md).
 
 Wins over the Chrome connector:
 
@@ -29,8 +32,9 @@ Wins over the Chrome connector:
 
 ## Status
 
-Active development. Version `0.1.0`.
-Targets **Safari 16+** and **macOS 13+**.
+Active development. The version is the git tag (`git describe --tags`).
+Requires **macOS 13+** (the deployment target in `app/project.yml`) on
+Apple Silicon.
 
 ## Install (eventual)
 
@@ -70,12 +74,14 @@ Safari Web Extension toolbar icon (manifest `icons` /
 checked in and wired up — no extra steps. See
 [`app/README.md`](app/README.md#app-icon) for the layout.
 
-Xcode signs the .app and embedded extension automatically using the
-configured team. **All local developer builds — including paid-team
-ones — require the Safari "Allow Unsigned Extensions" toggle** (Develop
-menu → Allow Unsigned Extensions) because automatic signing uses an
-`Apple Development` certificate, which Safari treats as untrusted. The
-toggle resets on each Safari restart. See
+A Debug build signs the embedded extension automatically with the
+configured team's `Apple Development` certificate and leaves the host .app
+unsigned (`project.yml` sets `CODE_SIGNING_ALLOWED: NO` for the Debug host
+so the unsigned test bundle can load into it). **All local Debug builds —
+including paid-team ones — require the Safari "Allow Unsigned Extensions"
+toggle** (Develop menu → Allow Unsigned Extensions), because Safari treats
+`Apple Development` signing as untrusted. The toggle resets on each Safari
+restart. See
 [`app/README.md#code-signing`](app/README.md#code-signing) for the
 full explanation and the distribution paths that skip the toggle.
 
@@ -122,11 +128,11 @@ appear under the `mcp__claude-in-safari__*` prefix.
 
 ## Tools
 
-20 tools, in five rough categories. Status reflects the v0.1.0 release.
+20 tools, in five rough categories.
 
 | Tool | Category | Status | Notes |
 | --- | --- | --- | --- |
-| `navigate` | Navigation | implemented | |
+| `navigate` | Navigation | implemented | Returns once the new page has loaded (`waitedForLoad: false` if that takes over 10 s). Accepts `http`, `https`, `file`, `data` and `about:blank`; refuses names ending in `.invalid`. |
 | `tabs_create` | Tabs | implemented | |
 | `tabs_close` | Tabs | implemented | |
 | `tabs_context` | Tabs | implemented | Lists all open tabs, not just connector-opened ones. |
@@ -135,29 +141,28 @@ appear under the `mcp__claude-in-safari__*` prefix.
 | `find` | DOM | implemented | |
 | `javascript_tool` | DOM | implemented | |
 | `form_input` | Input | implemented | DOM-level. |
-| `resize_window` | Misc | implemented | |
-| `read_console_messages` | Drains | implemented | Drained from per-tab buffer populated by the content-script shim. |
+| `resize_window` | Misc | implemented | Served by the app through AppleScript; needs the Automation (Apple Events) grant. Resizes only the window whose selected tab is the target tab and returns the size measured afterwards. |
+| `read_console_messages` | Drains | implemented | Drained from per-tab buffer populated by the content-script shim. The `pattern` filter is a regex matched in an off-thread worker. |
 | `read_network_requests` | Drains | degraded | Only sees requests made via `fetch` / `XHR` from page JS — not browser-initiated requests (image, CSS, navigation). |
 | `gif_creator` | Capture | degraded | Captures the visible viewport, only while the tab is the active tab of its window; no click/label overlays. `export` saves the GIF to a file in the app's Caches (up to 50 MB) and returns its `path`; Safari has no browser download. |
-| `computer` | Capture/Input | mouse fast-path: requires Accessibility; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use a dual-path strategy: trusted CGEvent via HID tap (`isTrusted: true`, `method: "native"`) when Safari is the key window and the tab URL matches; synthetic DOM events (`isTrusted: false`) otherwise. `left_click_drag` uses the same dual-path strategy as the click family. Keyboard (`type`, `key`) always uses native CGEvent (`isTrusted: true`) and requires Accessibility grant; typing and plain keys reach Safari whether or not it is the active app, but a `cmd` chord (e.g. `cmd+a`) takes effect only while Safari is the active app. |
-| `browser_batch` | Misc | implemented | Runs in the app: each step, in order, goes through the same path as that tool called alone (native bridge included); stops at the first error; rejects nested calls. |
-| `file_upload` | Stub | not yet | Native bridge work is deferred. |
-| `upload_image` | Stub | not yet | Same. |
+| `computer` | Capture/Input | mouse fast-path: requires Accessibility; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use a dual-path strategy: trusted CGEvent via HID tap (`isTrusted: true`, `method: "native"`) when Safari is the key window and the tab URL matches; synthetic DOM events (`isTrusted: false`) otherwise. `left_click_drag` uses the same dual-path strategy as the click family. Keyboard (`type`, `key`) always uses native CGEvent (`isTrusted: true`) and requires Accessibility grant; typing and plain keys reach Safari whether or not it is the active app, but a `cmd` chord (e.g. `cmd+a`) takes effect only while Safari is the active app. Input actions run one at a time, so concurrent sessions never interleave events. |
+| `browser_batch` | Misc | implemented | Runs in the app: each step, in order, goes through the same path as that tool called alone (native bridge included); stops at the first error; refuses nested calls and unknown tool names before any step runs. |
+| `upload_image` | Input | implemented | The `ref` form (a file input and an `imageId` from a screenshot or zoom of the current session). The `coordinate` form returns `not_supported`. |
+| `file_upload` | Stub | not supported | Returns `not_supported`; the native bridge does not read host files for the extension. |
 | `switch_browser` | Stub | not applicable | Single-browser connector. |
-| `shortcuts_execute` | Stub | not yet | macOS Shortcuts bridge deferred. |
-| `shortcuts_list` | Stub | not yet | Same. |
+| `shortcuts_execute` | Stub | not supported | Returns `not_supported`; there is no macOS Shortcuts bridge. |
+| `shortcuts_list` | Stub | not supported | Same. |
 
 Categories at a glance:
 
 - **Tabs / navigation** — `navigate`, `tabs_create`, `tabs_close`,
   `tabs_context`.
 - **DOM** — `read_page`, `get_page_text`, `find`, `javascript_tool`.
-- **Input** — `form_input` (DOM), `computer` (mouse: trusted CGEvent fast-path when Safari is key window, synthetic DOM fallback; keyboard: native CGEvent).
+- **Input** — `form_input` (DOM), `computer` (mouse: trusted CGEvent fast-path when Safari is key window, synthetic DOM fallback; keyboard: native CGEvent), `upload_image`.
 - **Capture** — `gif_creator`.
 - **Drains** — `read_console_messages`, `read_network_requests`.
 - **Batch / misc** — `browser_batch`, `resize_window`.
-- **Deferred / stubs** — `file_upload`, `upload_image`, `switch_browser`,
-  `shortcuts_*`.
+- **Stubs** — `file_upload`, `switch_browser`, `shortcuts_*`.
 
 ## Limitations
 
@@ -166,7 +171,7 @@ Categories at a glance:
   `chrome.webRequest`, so we instrument `fetch` and `XMLHttpRequest`
   in-page. Browser-initiated requests (image loads, CSS, navigation
   itself) do not appear in the drain. A mitmproxy-style companion is
-  out of scope for v0.1.0.
+  out of scope.
 - **`gif_creator` is visible-viewport-only**, records frames only while
   the tab is the active tab of its window, and draws no overlays. Safari
   has no `downloads` WebExtension API, so `export` saves the GIF (up to
@@ -190,19 +195,22 @@ Categories at a glance:
   when Safari is the key window and the URL matches; JS synthetic DOM fallback on a
   predicate miss). Sites that gate on `event.isTrusted` may not respond on the
   fallback path.
-- **AppleScript-driven paths** (used as a back-channel for some Safari
-  operations) require:
-  - Safari → **Develop → Allow JavaScript from Apple Events**.
-  - A granted **Apple Events** permission for Safari (the Permissions
-    pane requests this on first use).
-- **`file_upload` / `upload_image`** are not yet wired to the native
-  bridge. They return `not_supported`.
-- **SPA `pushState` does not invalidate refs.** Single-page apps that
-  route via `history.pushState` / `replaceState` don't fire
-  `tabs.onUpdated` with a URL change, so refs allocated against the
-  pre-route DOM stay in the per-tab map. They fail gracefully at use
-  time with `RefStaleError`; re-call `read_page` or `find` after a
-  client-side route change. See
+- **AppleScript-driven paths** need a granted **Apple Events**
+  (Automation) permission for Safari; the Permissions pane requests it, and
+  it is also asked for on first use. `resize_window`, the window ordering
+  that `type` / `key` use, and the mouse fast-path's front-window URL check
+  use it. No tool runs JavaScript through Apple Events, so Safari's "Allow
+  JavaScript from Apple Events" setting is not needed.
+- **`file_upload`** is not supported (`not_supported`). `upload_image`
+  works only with a `ref` to a file input; its `coordinate` form returns
+  `not_supported`.
+- **Refs belong to one tab's current page.** An element keeps its `ref_N`
+  for as long as it stays in the page, and numbers are never reused in any
+  tab. A ref sent with another tab's `tabId`, or one issued before a
+  navigation (unless back/forward restores that page), returns `ref_stale`;
+  a ref that was never issued returns `ref_unknown`. A client-side route
+  change (`history.pushState`) keeps the document, so refs to elements
+  still in it keep working. See
   [`docs/PROTOCOL.md`](docs/PROTOCOL.md#limitations) for the full list.
 
 ## Develop
@@ -213,13 +221,14 @@ bun run build                     # one-shot build
 bun run test                      # TS unit + integration tests
 bun run test:contract             # wire-protocol contract tests
 bun run validate:swift-fixtures   # cross-language fixture validator
-bun run test:full                 # ast-grep + lint + typecheck + tests + validator + dead-code + dup
-cd app && xcodebuild test         # Swift unit tests (XCTest target deferred — see app/README.md)
+bun run test:full                 # ast-grep + lint + installer script tests + typecheck + tests + validator + dead-code + dup
+bun run test:e2e                  # manual end-to-end suite against installed app and real Safari (see e2e/README.md)
+cd app && xcodebuild test         # Swift unit tests (flags and derived-data path: app/README.md, "Testing")
 ```
 
-`bun run test:full` is the all-green TS gate; a clean run means
-everything except the deferred Xcode test target is happy (lint runs
-with `--max-warnings 0` — any warning is a failure).
+`bun run test:full` is the all-green TS gate; a clean run means every
+TS-side check passes (lint runs with `--max-warnings 0` — any warning is a
+failure). The Swift unit tests and the e2e suite run separately.
 
 ## Architecture overview
 
@@ -258,8 +267,10 @@ between Swift and TypeScript.
 
 MCP Connector accesses tabs, page DOM, console output, and
 in-page network calls only on explicit tool invocation, forwards the
-results to the user's local MCP client, and stores nothing
-persistently except the user-selected MCP server registration. See
+results to the user's local MCP client, and stores nothing persistently
+except the user-selected MCP server registration and the files it saves
+for the client in the app's Caches directory (screenshots, GIF exports and
+results too large to send inline, all pruned automatically). See
 [`docs/PRIVACY.md`](docs/PRIVACY.md) for the full policy and
 [`docs/PROTOCOL.md#known-information-leaks`](docs/PROTOCOL.md#known-information-leaks)
 for the technical leak surface.

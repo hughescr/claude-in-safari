@@ -22,7 +22,8 @@ confirms (see the safety gate below).
 When confirmed, it will:
 
 - move and click the **real** mouse, and type on the **real** keyboard;
-- bring **Safari to the foreground** and ensure a single Safari window;
+- bring **Safari and Finder to the foreground** repeatedly, and restore your
+  frontmost app at the end;
 - open and close **browser tabs** in your real Safari profile.
 
 **Do not touch the mouse/keyboard while it runs.** Close anything you do not
@@ -145,9 +146,8 @@ hermetic:
   example.com from the test process when it loads; only if this machine cannot
   reach it is that test registered as skipped (the reason is in its name).
   Otherwise it asserts unconditionally.
-- The `resize_window` test resizes your front Safari window and puts it back
-  at its original size afterwards; the window stays moved to the top-left
-  corner of the screen.
+- The `resize_window` test resizes the Safari window of its own tab and puts
+  it back at its original size afterwards. The window keeps its position.
 
 ## Layout
 

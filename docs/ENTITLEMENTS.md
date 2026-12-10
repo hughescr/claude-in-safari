@@ -41,7 +41,7 @@ typically needs both.
 > filed under) for the terminal-launched stdio MCP server:** see
 > [`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md). It documents the
 > removed `responsibility_spawnattrs_setdisclaim` ("disclaim") trick and
-> the App-Store-compliant SMAppService replacement that is now **built**
+> the App-Store-compliant SMAppService design the connector uses
 > — a thin terminal-spawned **shim** (zero TCC-protected work) that
 > relays JSON-RPC over the App-Group socket to a launchd-parented
 > **worker** (`SMAppService.agent` +
@@ -117,11 +117,11 @@ written by the first-launch onboarding flow so the user only has to
 grant access once. The sandbox blocks blind reads of `~`; the
 NSOpenPanel-issued bookmark is the only way to read those files.
 
-## 3. The Apple-Events saga (today's lesson)
+## 3. Apple Events: sandbox and TCC
 
-The state of the art for sandboxed Apple-Events permission is poorly
-documented in Apple's first-party material and surprisingly contested
-in third-party blogs. Here is what we verified empirically.
+Sandboxed Apple-Events permission is poorly documented in Apple's
+first-party material and contested in third-party blogs. This section is
+what we verified empirically.
 
 ### 3.1 The two-layer model
 
@@ -139,13 +139,10 @@ Sending an Apple Event from a sandboxed app traverses:
    process has a UI session — see §3.3). The user's answer is
    persisted per (app, target) pair.
 
-Both layers must say yes for an Apple Event to succeed. We learned
-this the hard way: commit `0d13cd7` (2026-05-13) removed the array
-entitlement on the assumption that the boolean was sufficient on
-macOS 10.15+. Apple-Events to Safari stopped working with
-`procNotFound`; the diagnostic logging in `94abe81` confirmed the
-fault was at layer 1, not layer 2. The fix is to keep both
-entitlements present.
+Both layers must say yes for an Apple Event to succeed. With the boolean
+entitlement alone (no array entitlement), Apple Events to Safari fail with
+`procNotFound`, and the fault is at layer 1, not layer 2. Both entitlements
+must be present.
 
 ### 3.2 Why we don't use `AEDeterminePermissionToAutomateTarget`
 
@@ -205,7 +202,7 @@ decision applies. We translate the result:
   `errAEEventWouldRequireUserConsent (-1744)` while a prompt is
   pending, syntax errors during refactors, …).
 
-`AppleScriptBridge.executeAppleScript` no longer pre-checks permission;
+`AppleScriptBridge.executeAppleScript` does not pre-check permission;
 it runs the real script and converts the same error codes via
 `AppleScriptBridge.mapAppleScriptErrorCode`. This means the consent
 prompt fires the very first time a user runs a tool that touches
@@ -214,7 +211,7 @@ experience for sandboxed Apple-Events.
 
 Two consequences worth knowing:
 
-1. **`refreshPermissions()` in the UI no longer auto-probes Apple
+1. **`refreshPermissions()` in the UI does not auto-probe Apple
    Events status.** A silent probe would mean popping the consent
    dialog every time the user opens the app. The UI shows
    `.notDetermined` until the user clicks "Request Apple Events
@@ -239,7 +236,7 @@ A small cheat sheet for the codes you'll see in
 | -10005 | `errAENotPermittedToSend`           | Older variant of the same denial; surfaces in some inter-app paths.                            |
 | -1744  | `errAEEventWouldRequireUserConsent` | `askUserIfNeeded:false` + no decision recorded yet. Treat as "ask again later".                |
 | -600   | `procNotFound`                      | Target isn't running AND/OR sandbox blocked bundle-id resolution. Inspect entitlements first.  |
-| 1002   | (context-dependent)                 | Only meaningful from a `do JavaScript` Safari call: "Develop > Allow JavaScript from AE" off.  |
+| 1002   | (context-dependent)                 | Only meaningful from a `do JavaScript` Safari call ("Develop > Allow JavaScript from AE" off); no tool makes one. |
 
 ## 4. Adding a new Apple-Events target
 
@@ -265,8 +262,9 @@ latter; the answer for this project is:
 - Safari is our only AppleScript target, used for browser automation
   (specifically window resizing via `AppleScriptBridge.resizeSafariWindow`,
   window-stack reordering via `AppleScriptBridge.setSafariWindowFront`
-  for the `computer` tool's `type`/`key` routing, and an AppleScript
-  fallback for `do JavaScript`).
+  for the `computer` tool's `type`/`key` routing, and a read-only probe of
+  the front window's URL via `AppleScriptBridge.frontWindowCurrentTabURL`
+  for the mouse fast-path).
 - Safari does not publish a `com.apple.security.scripting-targets`
   access group, so the modern `scripting-targets` mechanism doesn't
   apply.
@@ -303,14 +301,13 @@ with LaunchServices at different paths (typical when you have a
 `${TMPDIR}/.../DerivedData/...` debug builds), tccd attributes Apple
 Events to whichever instance LS chose at consent-prompt time. The
 result is a System-Settings → Privacy → Automation entry that points
-at a stale build and silently denies events from the current build.
-This triggered a 3-hour debugging session on 2026-05-14 where 4 stale
-registrations across different build paths caused TCC attribution to
-silently fail.
+at a stale build and silently denies events from the current build. Several stale
+registrations across different build paths can make TCC attribution
+fail silently.
 
 ### Automated cleanup (build-and-install.sh)
 
-`app/scripts/build-and-install.sh` now runs a pre-build stale
+`app/scripts/build-and-install.sh` runs a pre-build stale
 registration cleanup automatically (step 0) before any `xcodebuild`
 invocation. It delegates to `app/scripts/clean-registrations.sh` which
 scans all known dev build paths and removes every non-`/Applications`
@@ -412,8 +409,8 @@ by the user via System Settings → Privacy & Security → Accessibility.
 ### Two permissions, one Settings pane: Full AX vs. Post Event access
 
 macOS surfaces **two distinct privileges** under the **same** System Settings
-pane (Privacy & Security → Accessibility). Conflating them was a real bug,
-fixed on **2026-06-02**:
+pane (Privacy & Security → Accessibility). They are different APIs, and only
+one works in a sandbox:
 
 | | Full Accessibility | **Post Event access (what we use)** |
 |---|---|---|
@@ -428,12 +425,12 @@ posts events — keyboard via `CGEvent.postToPid`, mouse via the HID tap — and
 never reads another app's AX tree. Therefore it MUST use **Post Event access**,
 not Full Accessibility.
 
-**Diagnostic signature of the old bug:** Automation/Apple-Events worked fine,
-but the app **never appeared in the Accessibility list** even after a clean
+**Diagnostic signature of the wrong API:** Automation/Apple-Events work fine,
+but the app **never appears in the Accessibility list** even after a clean
 `tccutil reset Accessibility com.rungie.claude-in-safari`, and the
-"Request Accessibility access" button did nothing visible. That is the
+"Request Accessibility access" button does nothing visible. That is the
 fingerprint of calling the sandbox-blocked `AXIsProcessTrusted*` APIs instead
-of the Post-Event APIs. The runtime gate now uses
+of the Post-Event APIs. The runtime gate uses
 `CGPreflightPostEventAccess()` (silent check) and `CGRequestPostEventAccess()`
 (prompts AND lists the app) in `PermissionsHelper`.
 
@@ -458,20 +455,18 @@ mismatch, etc.) the JS fallback is taken unconditionally. See the
 "Mouse: key-window fast-path + JS synthetic DOM events fallback" subsection
 below for the full gate sequence and residual risks.
 
-### Why `CGEvent.postToPid` instead of the foreground HID tap
+### Why keyboard uses `CGEvent.postToPid`, not the foreground HID tap
 
-Earlier versions called `event.post(tap: .cghidEventTap)` which routes
-synthesized events to whatever app currently owns keyboard focus. When
-the user is reading their terminal or editor while the tool issues a
-`computer.type "hello"`, those keystrokes land in the user's
-foreground app — NOT Safari. Today's smoke testing reproduced exactly
-that bug.
+`event.post(tap: .cghidEventTap)` routes synthesized events to whatever app
+currently owns keyboard focus. When the user is reading their terminal or
+editor while the tool issues a `computer.type "hello"`, those keystrokes
+would land in the user's foreground app — NOT Safari.
 
-The current implementation calls `event.postToPid(safariPid)` instead,
-which delivers events directly to the Safari process regardless of
-which app has foreground focus. Same `isTrusted: true` semantics
-(sites can't distinguish from real input); same Accessibility gate
-(macOS still requires the grant before posting).
+Keyboard events therefore use `event.postToPid(safariPid)`, which delivers
+events directly to the Safari process regardless of which app has
+foreground focus. Same `isTrusted: true` semantics (sites can't distinguish
+from real input); same Accessibility gate (macOS still requires the grant
+before posting).
 
 ### Why a sandboxed app CANNOT use cross-app AX for coordinate translation
 
@@ -504,19 +499,21 @@ Both operations silently fail on sandboxed callers.
 Mouse events are delivered via `event.post(tap: .cghidEventTap)` — the HID
 event tap — which routes to the frontmost/key window. The ToolDispatcher
 key-window gate ensures Safari is that window before any mouse method is
-called. `CGEvent.postToPid` was originally used for mouse events but was
-found not to work: even with the correct coordinate embedded in the event and
-the cursor warped to the target, WebKit does not reliably hit-test `postToPid`
-mouse events at the intended location. The HID tap route resolves this because
+called. `CGEvent.postToPid` does not work for mouse events: even with the
+correct coordinate embedded in the event and the cursor warped to the target,
+WebKit does not reliably hit-test `postToPid`
+mouse events at the intended location. The HID tap route works because
 the OS uses the real cursor position (which we warp beforehand) for hit-testing.
 No new entitlement is required — Accessibility is already held. Mouse events
 cannot be delivered via `postToPid`; keyboard events cannot use the HID tap
 (they must reach Safari's pid regardless of which app is frontmost).
 
 **Fast-path (when the target window IS already the key window):** For the
-6 scoped actions (`left_click`, `right_click`, `double_click`, `triple_click`,
-`hover`, `scroll`), the dispatcher runs a passive key-window predicate and,
-when it passes, dispatches via the HID event tap (`isTrusted: true`):
+7 scoped actions (`left_click`, `right_click`, `double_click`, `triple_click`,
+`hover`, `scroll`, `left_click_drag`), the dispatcher runs a passive
+key-window predicate and, when it passes, dispatches via the HID event tap
+(`isTrusted: true`). `left_click_drag` needs both `start_coordinate` and
+`coordinate`; the other six follow the same gates with their single point:
 
 1. `inputBridge != nil` and `PermissionsHelper.isAccessibilityGranted()` —
    accessibility gate checked as a plain Bool (no throw, no `permission_denied`
@@ -583,7 +580,7 @@ DOM events dispatched by the JS content-script world:
 3. Events have `isTrusted: false`. Sites with anti-bot protections that gate on
    `event.isTrusted` may not respond.
 
-`left_click_drag` and `scroll_to` are always JS-only (not in the scoped-action set).
+`scroll_to` is always JS-only (not in the scoped-action set).
 
 ### Keyboard: JS resolve hop then CGEvent.postToPid
 
@@ -623,12 +620,10 @@ For `type` and `key`, the CGEvent path is still used:
 Safari stays in the background throughout; the user's terminal never
 receives the keyboard input.
 
-#### Keyboard caveats (verified empirically 2026-06-02 via live MCP exercise)
+#### Keyboard caveats (verified empirically)
 
-The Post-Event-access fix (above) was confirmed working end-to-end: `type`,
-`key`, and the mouse fast-path all returned `method: "native"` with the grant
-in place. While exercising them, two behaviors are worth recording so callers
-don't mistake them for failures:
+With the Post-Event grant in place, `type`, `key`, and the mouse fast-path
+all return `method: "native"`. These behaviors are not failures:
 
 - **`type` and PLAIN `key` presses work regardless of focus.** Because they
   post raw events via `postToPid(safariPid)`, ordinary characters, `Backspace`,
@@ -741,7 +736,7 @@ This is the entitlements-side companion to
 the on-device spike result). It records *which process holds which grant*
 under the built architecture.
 
-The single `MCP Connector` binary now selects one of **four** roles in
+The single `MCP Connector` binary selects one of **four** roles in
 `App.swift main()` (arg checks BEFORE stdin sniffing, so a launchd-spawned
 worker can never misroute on stdin shape):
 
@@ -752,15 +747,13 @@ worker can never misroute on stdin shape):
 | **direct-stdio** | `--mcp-stdio` (hermetic smoke seam) | all, in-process | whatever launched it (test only) |
 | **UI** | none of the above | onboarding probes | the app itself (Finder/Terminal launch) |
 
-**Why this fixes attribution.** The old terminal-spawned stdio server did
-its Apple Events / `CGEvent` work directly, so TCC walked the parent chain
-to the terminal and filed the grant there. Now that work lives only in the
+**Why this fixes attribution.** A terminal-spawned stdio server that did
+its Apple Events / `CGEvent` work directly would have TCC walk the parent
+chain to the terminal and file the grant there. That work lives only in the
 worker, which is a **direct launchd child** registered via
 `SMAppService.agent(plistName:)` whose plist sets
 `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`. The original
-on-device attribution spike (a **deleted throwaway** branch once named
-`spike/tcc-attribution`, recoverable via `git reflog`; no longer in
-`git branch -a`) confirmed this re-homes **both** the Automation prompt
+on-device attribution spike confirmed this re-homes **both** the Automation prompt
 **and** the Post-Event (Accessibility) grant to our bundle for the sandboxed
 worker, with `ppid==1`. That spike proved attribution under `RunAtLoad=true`;
 it did NOT cover demand-launch or `register()`-on-`.enabled` approval
@@ -790,11 +783,11 @@ launchd-registered string, not a filesystem path, so it imposes no `sun_path`
 budget and no per-user path; the App-Group socket constraint below still
 governs the Unix rendezvous/relay sockets, which the worker self-binds.)
 
-**The appex was always correctly attributed.** The Safari Web Extension
+**The appex is correctly attributed.** The Safari Web Extension
 (`.appex`) is launched by launchd / Safari, never as a terminal child, so
-its Apple Events and `CGRequestPostEventAccess` grants have always filed
-under `com.rungie.claude-in-safari.Extension`. It was never disclaimed and
-needs no change — the split above is exclusively about the stdio path.
+its Apple Events and `CGRequestPostEventAccess` grants file under
+`com.rungie.claude-in-safari.Extension`. It needs no disclaim step — the
+split above is exclusively about the stdio path.
 
 **App-Group socket is a HARD sandbox constraint, not a `/tmp` nicety.**
 The shim↔worker JSON-RPC channel (`<mcpUuid>.mcp.sock`) and the worker

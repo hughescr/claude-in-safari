@@ -51,9 +51,9 @@ After adding it, restart your client. The `mcp__claude-in-safari__*` tools appea
 
 ### The toolbar button in Safari doesn't open the app
 
-The toolbar button in Safari sends a signal to MCP Connector. If the app isn't running, nothing happens.
+The toolbar button in Safari sends a signal to MCP Connector's running MCP server. If no MCP client session is connected, nothing happens.
 
-- Make sure MCP Connector is running. Look for it in the Dock or the menu bar.
+- Make sure an MCP client (Claude Code, Claude Desktop, …) has a session open with the `claude-in-safari` server.
 - If the app is running but the button still does nothing, check that the extension is enabled in Safari → Settings → Extensions.
 - If the extension is disabled, re-enable it and try again.
 
@@ -104,7 +104,7 @@ If Claude's tool calls are failing with timeout errors:
 
 - **Check that the Safari extension is still enabled.** It's easy to accidentally disable it in Safari → Settings → Extensions. If it was disabled during a session, tool calls will time out because there's nothing in Safari to respond to them.
 - **Restart Claude Code or Claude Desktop.** If the session was running for a long time or the app was restarted mid-session, the connection may have dropped. A full restart re-establishes everything cleanly.
-- **Check that MCP Connector is running.** Find it in the Dock or the menu bar. If it's not running, tool calls will fail immediately rather than timing out, but a hung or crashed app may behave differently.
+- **Check that MCP Connector's background helper is allowed.** Open System Settings → General → Login Items & Extensions and make sure "MCP Connector" is switched on ("Allow in Background"). The helper starts when your client connects and exits shortly after the last session ends, and it normally has no Dock icon.
 
 ### How do I uninstall?
 
@@ -135,7 +135,7 @@ To help diagnose the problem, please include:
 
 ## Privacy & security
 
-MCP Connector has no analytics, no telemetry, and no account of its own. When your MCP client asks it to do something — read your tabs, click a link, take a screenshot — the result goes directly to that local client over a private local connection, and nowhere else. The app stores nothing from your browsing sessions; all captured data lives only in memory and is discarded when the tab closes or Safari restarts.
+MCP Connector has no analytics, no telemetry, and no account of its own. When your MCP client asks it to do something — read your tabs, click a link, take a screenshot — the result goes directly to that local client over a private local connection, and nowhere else. The app keeps captured data in memory and discards it when the tab closes or Safari restarts. The only files it writes are the screenshots, GIF recordings and oversized tool results it saves for your client in its Caches folder, which it deletes automatically (the retention rules are in the privacy policy).
 
 For the complete privacy policy — including a full table of what data each tool accesses and when — see [docs/PRIVACY.md](PRIVACY.md).
 

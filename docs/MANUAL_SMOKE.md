@@ -7,10 +7,10 @@ and a real Claude Code session.
 
 Each step is annotated:
 
-- **[OK]** known-working in v0.1.0.
+- **[OK]** expected to work.
 - **[PERM]** requires a one-time permission grant.
-- **[PARTIAL]** known-degraded in v0.1.0; see notes.
-- **[STUB]** not yet implemented; included so you can confirm the
+- **[PARTIAL]** works with a known limitation; see notes.
+- **[STUB]** not supported; included so you can confirm the
   rejection is wired through correctly.
 
 ## Quick install (notarized) — recommended
@@ -105,9 +105,10 @@ and notary credentials stored as keychain profile `claude-safari-notary`
 ## 1. Manual / Debug install (faster, requires toggle) [OK]
 
 > **This path is for inner-loop development** where the notarization
-> round-trip (30 s – 5 min) is too slow. The Debug build is signed
-> with an `Apple Development` cert, so Safari's "Allow Unsigned
-> Extensions" toggle (step 2 below) is **always required**.
+> round-trip (30 s – 5 min) is too slow. The Debug build's extension is
+> signed with an `Apple Development` cert (the host .app is left unsigned),
+> so Safari's "Allow Unsigned Extensions" toggle (step 2 below) is
+> **always required**.
 
 From a clean checkout:
 
@@ -125,8 +126,8 @@ xcodebuild \
 ```
 
 This uses the team configured in `project.yml` (`GVYZ6YPF25` for the
-maintainer's keychain) and produces a signed .app + signed embedded
-.appex. Setting `-derivedDataPath "${TMPDIR}/claude-safari-build"` puts
+maintainer's keychain) to sign the embedded .appex; the host .app is not
+signed in Debug. Setting `-derivedDataPath "${TMPDIR}/claude-safari-build"` puts
 the output at `${TMPDIR}/claude-safari-build/Build/Products/Debug/MCP Connector.app`.
 Note: despite being under `${TMPDIR}`, macOS LaunchServices **does**
 auto-index this location — run `app/scripts/clean-registrations.sh`
@@ -146,7 +147,7 @@ ditto "${TMPDIR}/claude-safari-build/Build/Products/Debug/MCP Connector.app" \
 metadata (resource forks, extended attributes, code-signature
 sidecars).
 
-If you previously built with `-derivedDataPath build` (the old default),
+If you built with `-derivedDataPath build` (or any project-relative path),
 clean up any stale LaunchServices registration before proceeding:
 
 ```bash
@@ -190,11 +191,11 @@ treated as untrusted regardless of paid-team status. The notarized
 Release install (`app/scripts/build-and-install.sh`) is path (b) — see
 `app/README.md` "Code signing".
 
-## 3. Enable Develop → Allow JavaScript from Apple Events [PERM]
+## 3. Enable the extension in Safari [PERM]
 
-In the same Develop menu, tick **Allow JavaScript from Apple Events**.
-This is required for the AppleScript-driven back-channel
-(`AppleScriptBridge`).
+Safari → Settings → Extensions → tick **MCP Connector**. (No tool runs
+JavaScript through Apple Events, so Safari's "Allow JavaScript from Apple
+Events" setting stays off.)
 
 ## 4. Open the .app — UI appears [OK]
 
@@ -224,8 +225,8 @@ session is active, run `app/test/smoke-toolbar.sh` to reproduce and diagnose
 the regression.
 
 The **Settings** tab's `Version` row should show the git-tag
-revision and a 17-char build timestamp — e.g. `1.0.0 (2026.05.071230188)`
-for a clean Release tag, `1.0.0-dirty-Debug (...)` for a dirty Debug
+revision and a 17-char build timestamp — e.g. `2.5.0 (2026.05.071230188)`
+for a clean Release tag, `2.5.0-dirty-Debug (...)` for a dirty Debug
 build. This is stamped by `app/Build Scripts/Set-Bundle-Version.zsh`
 during `xcodebuild`; if you see `0.1.0 (1)` the script didn't run.
 
@@ -295,7 +296,7 @@ Expected behaviour:
   a list of every open tab with `url`, `title`, and a tab id.
 - Cold-launch total round-trip is typically 8–15 s (Safari boot +
   extension load + bg-page init), well within the 30 s request timeout.
-  The **first** call no longer times out; retry is no longer needed.
+  The **first** call does not time out.
 
 This is the win-vs-Chrome moment: the Chrome connector only sees tabs
 it opened itself. We see all of them.
@@ -303,7 +304,7 @@ it opened itself. We see all of them.
 ## 8. `navigate` to a URL [OK]
 
 ```text
-Use mcp__claude-in-safari__navigate { "url": "https://example.com" }
+Use mcp__claude-in-safari__navigate { "url": "https://example.com", "tabId": <id> }
 ```
 
 The active Safari tab loads `https://example.com` and the tool
@@ -320,24 +321,24 @@ Returns the visible text of the current page.
 ## 10. `javascript_tool` — run `1 + 1` [OK]
 
 ```text
-Use mcp__claude-in-safari__javascript_tool { "code": "1 + 1" }
+Use mcp__claude-in-safari__javascript_tool { "action": "javascript_exec", "text": "1 + 1", "tabId": <id> }
 ```
 
-Returns `{ "result": 2 }` (or the structured equivalent — see the
-upstream tool's schema). This exercises the content-script eval path.
+Returns `{ "result": 2, "method": "eval" }`. This exercises the
+content-script eval path.
 
 ## 11. `read_console_messages` after a `console.log` [OK / PARTIAL]
 
 First, run a JS that produces a log:
 
 ```text
-Use mcp__claude-in-safari__javascript_tool { "code": "console.log('hello from smoke')" }
+Use mcp__claude-in-safari__javascript_tool { "action": "javascript_exec", "text": "console.log('hello from smoke')", "tabId": <id> }
 ```
 
 Then drain:
 
 ```text
-Use mcp__claude-in-safari__read_console_messages
+Use mcp__claude-in-safari__read_console_messages { "tabId": <id> }
 ```
 
 Expected: an entry whose `args` contain `"hello from smoke"` and
@@ -351,14 +352,14 @@ captured. The shim hooks `log/info/warn/error/debug`.
 ## 12. `read_network_requests` — page-initiated only [PARTIAL]
 
 ```text
-Use mcp__claude-in-safari__javascript_tool { "code": "fetch('https://example.com')" }
-Use mcp__claude-in-safari__read_network_requests
+Use mcp__claude-in-safari__javascript_tool { "action": "javascript_exec", "text": "fetch('https://example.com')", "tabId": <id> }
+Use mcp__claude-in-safari__read_network_requests { "tabId": <id> }
 ```
 
 Expected: one entry for the `fetch`. **Browser-initiated** requests
 (image / CSS / nav itself) will NOT appear — the Safari Web Extension
 API doesn't expose Chrome's `chrome.webRequest` equivalent and the
-v0.1.0 connector instruments `fetch` / `XHR` only. See the README's
+connector instruments `fetch` / `XHR` only. See the README's
 Limitations section.
 
 ## 13. `computer` — mouse / keyboard [PERM]
@@ -409,7 +410,7 @@ Expected:
 - The page's `mousedown` / `click` events show `event.isTrusted === true`.
 
 Repeat with `right_click`, `double_click`, `triple_click`, `hover`
-(CSS `:hover` now applies), and `scroll` (page scrolls at the cursor in
+(CSS `:hover` applies), and `scroll` (page scrolls at the cursor in
 the requested direction — `scroll_direction: "down"` must scroll the page
 DOWN, i.e. `window.scrollY` increases; `"up"` must decrease it).
 
@@ -420,7 +421,7 @@ DOWN, i.e. `window.scrollY` increases; `"up"` must decrease it).
 
 Expected:
 - Result object does **not** contain `"method": "native"`.
-- The page sees `isTrusted: false` (JS synthetic DOM event — unchanged behavior).
+- The page sees `isTrusted: false` (JS synthetic DOM event).
 - The user's focus is NOT stolen.
 
 ### Regression guard — no permission_denied on accessibility-denied machine
@@ -439,14 +440,14 @@ Re-grant Accessibility and relaunch the .app afterwards.
 
 ```text
 Use mcp__claude-in-safari__file_upload      # NotSupported
-Use mcp__claude-in-safari__upload_image     # NotSupported
 Use mcp__claude-in-safari__switch_browser   # NotSupported (single-browser connector)
 Use mcp__claude-in-safari__shortcuts_list   # NotSupported
 Use mcp__claude-in-safari__shortcuts_execute # NotSupported
+Use mcp__claude-in-safari__upload_image { "coordinate": [10, 10], ... }  # NotSupported (the `ref` form works)
 ```
 
 Each returns a `tool_response` with `ok: false` and `error.code: "not_supported"`.
-This is correct for v0.1.0 — see the README's Tools table.
+See the README's Tools table.
 
 ## 16. Logs surface in the UI [OK]
 
@@ -461,8 +462,8 @@ Navigate to a Wikipedia article that contains the word "the" (or any
 other extremely common phrase):
 
 ```text
-Use mcp__claude-in-safari__navigate { "url": "https://en.wikipedia.org/wiki/Safari_(web_browser)" }
-Use mcp__claude-in-safari__find { "pattern": "the" }
+Use mcp__claude-in-safari__navigate { "url": "https://en.wikipedia.org/wiki/Safari_(web_browser)", "tabId": <id> }
+Use mcp__claude-in-safari__find { "query": "the", "tabId": <id> }
 ```
 
 Expected:
@@ -481,8 +482,8 @@ traversal filter regressed.
 ```text
 Use mcp__claude-in-safari__browser_batch {
   "actions": [
-    { "name": "navigate", "input": { "url": "https://httpbin.org/get" } },
-    { "name": "javascript_tool", "input": { "code": "document.location.host" } }
+    { "name": "navigate", "input": { "url": "https://httpbin.org/get", "tabId": <id> } },
+    { "name": "javascript_tool", "input": { "action": "javascript_exec", "text": "document.location.host", "tabId": <id> } }
   ]
 }
 ```
@@ -501,14 +502,15 @@ did not finish loading within 10 s (retry).
 
 ## 19. `read_network_requests` — `limit: N` returns the N most recent [OK]
 
-Generate more than 100 fetch requests so the default limit applies,
-then verify ordering:
+Generate 110 fetch requests, then verify ordering:
 
 ```text
 Use mcp__claude-in-safari__javascript_tool {
-  "code": "for (let i = 0; i < 110; i++) await fetch(`https://httpbin.org/anything/${i}`)"
+  "action": "javascript_exec",
+  "text": "for (let i = 0; i < 110; i++) await fetch(`https://httpbin.org/anything/${i}`)",
+  "tabId": <id>
 }
-Use mcp__claude-in-safari__read_network_requests { "limit": 10 }
+Use mcp__claude-in-safari__read_network_requests { "limit": 10, "tabId": <id> }
 ```
 
 Expected:
@@ -541,16 +543,17 @@ Expected:
 - The response includes tools with a "Safari note" addendum appended to
   their description. The authoritative list is
   `ToolRegistry.safariDescriptionAddenda` in
-  `app/ClaudeSafariConnector/ToolRegistry.swift`; currently that covers
-  15 tools: `computer`, `file_upload`, `find`, `get_page_text`,
+  `app/ClaudeSafariConnector/ToolRegistry.swift`; it covers 16 tools:
+  `browser_batch`, `computer`, `file_upload`, `find`, `get_page_text`,
   `gif_creator`, `javascript_tool`, `navigate`, `read_network_requests`,
   `read_page`, `resize_window`, `shortcuts_execute`, `shortcuts_list`,
   `switch_browser`, `tabs_context`, `upload_image`.
-- Each addendum is separated from the upstream description by a blank
+- Each note is separated from the upstream description by a blank
   line and begins with `**Safari note**:`.
-- Tools not listed in `safariDescriptionAddenda` carry no addendum text
-  (currently: `browser_batch`, `form_input`, and the six stub/batch tools
-  not in the list above). Check the registry for the up-to-date set.
+- The other four tools (`form_input`, `read_console_messages`,
+  `tabs_create`, `tabs_close`) get a `**Safari note**:` holding only the
+  shared inline-limit sentence (`ToolRegistry.inlineLimitNote`); every tool's
+  note ends with it.
 
 If a tool is missing its addendum, `ToolRegistry.safariDescriptionAddenda`
 was not populated for that entry or `applyAddendum` is failing silently.
@@ -652,12 +655,10 @@ demand-launched worker multiplexes both) and confirm both route tool calls
 correctly with no cross-talk — each shim's `tools/call` reaches Safari and
 returns to the right client.
 
-(e) **Idle-exit + re-activation, grant persists across re-launch.** This
-replaces the old resident-`KeepAlive` persistence check. The grant is
+(e) **Idle-exit + re-activation, grant persists across re-launch.** The grant is
 **bundle-attributed, not residency-dependent** — a freshly demand-launched
 worker carries the same `AssociatedBundleIdentifiers`, so prior grants apply
-unchanged ([`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md) §4 / task #40 is
-superseded). Verify:
+unchanged ([`TCC_RESPONSIBILITY.md`](TCC_RESPONSIBILITY.md) §4). Verify:
 
 1. **Idle-exit.** Disconnect the last session. Within ~5 s the worker exits:
    ```bash
@@ -678,8 +679,7 @@ PASS on (a)–(e) clears this gate for release.
 
 > Note: there is intentionally NO upgrade/re-registration step.
 > `WorkerService.ensureRegistered()` does NOT migrate an older plist — on
-> `.enabled` it simply succeeds. This is a single-installer, pre-App-Store
-> tool; no plist migration is needed.
+> `.enabled` it simply succeeds.
 >
 > Note: `unregister()`+`register()` on an approved agent is
 > **approval-preserving** (verified on-device, macOS 26) — the agent

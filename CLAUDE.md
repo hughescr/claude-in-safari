@@ -31,6 +31,9 @@ registration layer.
     build` and lands in `app/Extension/Resources/`.
 - `tests/` — Bun test suite (TS), with the contract fixture corpus
   under `tests/contract/fixtures/`.
+- `e2e/` — manual end-to-end suite (`bun run test:e2e`): asserts the
+  published tool contract against the installed app and real Safari, behind
+  a TTY confirmation. See [`e2e/README.md`](e2e/README.md).
 - `tools/`, `scripts/` — Bun-runnable build & maintenance helpers.
 - `docs/` — public-facing documentation. Notable entries:
   - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — wire protocol spec and the
@@ -41,7 +44,7 @@ registration layer.
     smoke procedure for release sign-off.
 
 The TS bundle landing zone (`app/Extension/Resources/`) is the only
-cross-language coupling at build time. P7 owns that pipeline.
+cross-language coupling at build time. `tools/build-extension.ts` fills it.
 
 ## Wire protocol contract
 
@@ -295,11 +298,10 @@ sandboxed-TCC permission model are documented in
   `SMAppService.agent(plistName:)` with
   `AssociatedBundleIdentifiers=com.rungie.claude-in-safari`), which
   re-homes BOTH the Automation prompt AND the Post-Event grant to our
-  bundle (proven on-device, `spike/tcc-attribution` — a deleted throwaway
-  branch, recoverable via `git reflog`; proved attribution under
-  `RunAtLoad=true` but NOT demand-launch or register-on-`.enabled`
-  approval-persistence, which are covered by the post-sleep self-heal
-  probe — see `docs/TCC_RESPONSIBILITY.md` §6/§7). The worker is
+  bundle (proven on-device by an attribution spike under `RunAtLoad=true`;
+  demand-launch and register-on-`.enabled` approval persistence are covered
+  by the post-sleep self-heal probe — see `docs/TCC_RESPONSIBILITY.md`
+  §6/§7). The worker is
   **MachServices demand-launched, NOT resident**: the plist sets
   `RunAtLoad=false` / `KeepAlive=false` and declares a `MachServices` entry
   (`group.com.rungie.claude-in-safari.worker.xpc` — the app-group prefix is
@@ -313,22 +315,20 @@ sandboxed-TCC permission model are documented in
   being open (a `mayIdleExit` predicate wired from `runWorkerMode()`; the
   timer re-arms when the window closes) — with launchd re-launching on the
   next wakeup.
-  Grants persist across re-launch (bundle-attributed, not residency-dependent),
-  so the old resident-`KeepAlive` grant-persistence concern is moot. The
-  shim hardens the idle-exit/mid-handshake race with a deadline-bounded
+  Grants persist across re-launch (bundle-attributed, not residency-dependent).
+  The shim hardens the idle-exit/mid-handshake race with a deadline-bounded
   XPC-wakeup-then-handshake retry (`MCPShim.driveHandshake`: 100 ms doubling
   to a 1 s back-off until the 50 s call budget; the worker stops advertising
   readiness the moment idle-exit commits), and keeps
   a generous (~30 s) accept backoff for worker cold-launch. SMAppService
   `.status`/registration and the heartbeat read run OFF the main thread (the
-  shim, not the UI, is the registrar) to avoid the first-launch UI hang. This
-  replaced the
-  removed `responsibility_spawnattrs_setdisclaim` ("disclaim") trick that
-  got the app rejected under App Store 2.5.1. **Never reintroduce any
+  shim, not the UI, is the registrar) to avoid the first-launch UI hang. The
+  `responsibility_spawnattrs_setdisclaim` ("disclaim") trick got the app
+  rejected under App Store 2.5.1. **Never reintroduce any
   private symbol** — `app/scripts/verify-no-private-symbols.sh` gates
-  this whole-binary (app + appex) in CI. The **appex was always
-  correctly attributed** (launchd/Safari-parented, never a terminal
-  child) and needs no change. See `docs/TCC_RESPONSIBILITY.md` §4 + §6
+  this whole-binary (app + appex) in CI. The **appex is correctly
+  attributed** (launchd/Safari-parented, never a terminal child) and needs
+  no change. See `docs/TCC_RESPONSIBILITY.md` §4 + §6
   and `docs/ENTITLEMENTS.md` §9.
 - **App-Group socket is a HARD sandbox constraint — never `/tmp`.** The
   shim↔worker channel (`<mcpUuid>.mcp.sock`) and the accept rendezvous
@@ -349,7 +349,7 @@ sandboxed-TCC permission model are documented in
   pattern instead (`PermissionsHelper.executeProbeScript`).
 - **Mouse fast-path is passively gated — do not add activation.**
   `left_click`, `right_click`, `double_click`, `triple_click`, `hover`,
-  and `scroll` use a key-window predicate: (1) `CGWindowList` owner-PID
+  `scroll` and `left_click_drag` use a key-window predicate: (1) `CGWindowList` owner-PID
   check (session-independent, no Screen Recording needed) — no Apple Events,
   (2) AppleScript read of front window's current-tab URL (already-granted
   channel; the only AppleEvents call on the hot path, bounded by a 200 ms
@@ -394,14 +394,12 @@ sandboxed-TCC permission model are documented in
   rare AE-probe timeout under system stress — all accepted as best-effort
   (worst case: a swallowed click the model can retry).
 
-## Out of scope for v1
+## Out of scope
 
-- App Store submission and signing certs (the .app builds and runs
-  locally; release flow is documented in `app/README.md` but not
-  exercised).
+- The App Store review process itself. `app/scripts/build-and-upload-to-appstore.sh`
+  builds and uploads the `.pkg`; the listing copy is in `docs/APP_STORE.md`.
 - A mitmproxy-style companion for capturing browser-initiated network
-  requests. `read_network_requests` will keep its
-  page-initiated-only limitation until a future milestone.
+  requests. `read_network_requests` sees page-initiated requests only.
 - iOS Safari support. macOS only.
 
 ## Where to look first

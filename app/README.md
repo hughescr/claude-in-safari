@@ -11,7 +11,7 @@ Two targets, one shared bundle:
 | Target | Type | Purpose |
 | --- | --- | --- |
 | `ClaudeSafariConnector` | `application` | Main `.app`. Hosts the SwiftUI settings/logs UI **and** doubles as the MCP server when Claude Code launches it with stdin/stdout piped. Embeds the extension. |
-| `Extension` | `app-extension` | Safari Web Extension `.appex`. The JavaScript payload (built from `src/extension/` at the repo root) is dropped into `Extension/Resources/` by the TS build pipeline (P7). |
+| `Extension` | `app-extension` | Safari Web Extension `.appex`. The JavaScript payload (built from `src/extension/` at the repo root) is dropped into `Extension/Resources/` by the TS build pipeline. |
 
 The two communicate over an **App Group** container
 (`group.com.rungie.claude-in-safari`) using a Unix-socket mailbox
@@ -50,11 +50,10 @@ sees a prompt for *our* app and we never appear in System Settings → Privacy &
 Security → Automation / Accessibility. By moving all protected work into a
 **direct launchd child** (the SMAppService worker), TCC files both the
 Automation prompt and the Post-Event grant under `com.rungie.claude-in-safari`.
-This replaced the old `responsibility_spawnattrs_setdisclaim` ("disclaim")
-re-exec trick, which used a private Apple symbol and got the app rejected under
-App Store Guideline 2.5.1. The compliant path carries **no** private symbol —
-verified whole-binary (app + appex) by
-`app/scripts/verify-no-private-symbols.sh`.
+The `responsibility_spawnattrs_setdisclaim` ("disclaim") re-exec trick uses a
+private Apple symbol and got the app rejected under App Store Guideline 2.5.1,
+so this path carries **no** private symbol — verified whole-binary (app +
+appex) by `app/scripts/verify-no-private-symbols.sh`.
 
 The launch role is selected in `App.swift main()` (arg checks before stdin
 sniffing): `--mcp-stdio` (hermetic direct-stdio smoke seam), `--worker`
@@ -119,7 +118,7 @@ xcodebuild \
 ### Building the TS extension bundle
 
 The extension's JavaScript is built from `src/extension/` at the repo root and
-copied into `app/Extension/Resources/` by the build pipeline (P7). From the
+copied into `app/Extension/Resources/` by the build pipeline. From the
 repo root:
 
 ```bash
@@ -127,7 +126,8 @@ bun run build
 ```
 
 The Swift build will pick up whatever `.js`, `manifest.json`, and assets are
-in `Extension/Resources/` at build time.
+in `Extension/Resources/` at build time. The Extension target's pre-build
+script also runs `bun run build`, so an Xcode build refreshes the bundle.
 
 ### Bundle version stamping
 
@@ -194,15 +194,14 @@ Developer team) and a **dual signing strategy**:
 
 | Configuration | Cert | Toggle needed? | Install path |
 | --- | --- | --- | --- |
-| **Debug** | `Apple Development` (Automatic signing) | Yes — "Allow Unsigned Extensions" | Inner-loop dev only |
-| **Release** | `Developer ID Application` (Manual signing) | **No** | `app/scripts/build-and-install.sh` |
+| **Debug** | Extension: `Apple Development` (Automatic signing). Host .app: unsigned (`CODE_SIGNING_ALLOWED: NO`, so the unsigned test bundle can load into it) | Yes — "Allow Unsigned Extensions" | Inner-loop dev only |
+| **Release** | Archive built with Automatic signing, exported with `Developer ID Application` (`method: developer-id`) | **No** | `app/scripts/build-and-install.sh` |
 
 ### Debug builds (inner-loop development)
 
-Debug builds use Automatic signing and produce an `Apple Development`
-certificate. `spctl -a -vv` rejects these as "origin=Apple
-Development: …" — Safari treats them as untrusted regardless of
-paid-team status and requires the toggle:
+`spctl -a -vv` rejects an `Apple Development` signature ("origin=Apple
+Development: …"). Safari treats it as untrusted regardless of paid-team
+status and requires the toggle:
 
 1. Safari → **Settings → Advanced → Show Develop menu**.
 2. **Develop → Allow Unsigned Extensions** (Safari resets this every
@@ -216,8 +215,8 @@ The canonical Release install is:
 app/scripts/build-and-install.sh
 ```
 
-The script builds the Release configuration, verifies the Developer ID
-signature, notarizes via `xcrun notarytool` (keychain profile
+The script archives the Release configuration, exports it with Developer ID
+signing, verifies the signature, notarizes via `xcrun notarytool` (keychain profile
 `claude-safari-notary`), staples the ticket, and installs to
 `/Applications`. After it completes, Safari loads the embedded
 extension **without** the "Allow Unsigned Extensions" toggle.
@@ -368,8 +367,9 @@ If you're forking and don't have access to the maintainer's team:
    (a paid Apple Developer account is recommended).
 2. Update bundle IDs (see "Bundle IDs" above) so they match a
    namespace your team owns.
-3. Update the `CODE_SIGN_IDENTITY` values in `project.yml`'s Release
-   `configs:` blocks to match your own Developer ID Application identity.
+3. Change `teamID` in the `ExportOptions.plist` that
+   `app/scripts/build-and-install.sh` writes, so the export signs with your
+   own Developer ID Application identity.
 4. Re-run `xcrun notarytool store-credentials claude-safari-notary ...`
    with your own Apple ID and team ID.
 5. Re-run `xcodegen generate`, then run `app/scripts/build-and-install.sh`.
@@ -413,8 +413,8 @@ see [`../docs/PRIVACY.md`](../docs/PRIVACY.md) for the full privacy policy
 
 ## App Store distribution
 
-As of late 2024 you no longer need to upload directly from Xcode — the
-recommended flow uses App Store Connect's zip-upload path:
+Uploading does not go through Xcode; the flow uses App Store Connect's
+zip-upload path:
 
 1. `xcodebuild archive` to produce a `.xcarchive`.
 2. Export a notarized `.pkg` (or `.app`) via `xcodebuild -exportArchive
@@ -422,6 +422,11 @@ recommended flow uses App Store Connect's zip-upload path:
 3. Upload the resulting bundle through the **Transporter** app or
    `xcrun altool --upload-package` — Apple performs review &
    notarization.
+
+`app/scripts/build-and-upload-to-appstore.sh` does steps 1–3 for the Mac App
+Store (Apple Distribution signing, a `.pkg`, upload with `xcrun altool`), and
+`app/scripts/upload-to-appstore.sh` uploads an existing `.pkg`. Both read App
+Store Connect API-key settings from `.env.local` (see `.env.local.example`).
 
 Hardened runtime is already enabled (`ENABLE_HARDENED_RUNTIME: YES`).
 The App Store flow does not require a separate notarization step — App
@@ -444,7 +449,7 @@ add a new Apple-Events target), see
 | --- | --- |
 | `com.apple.security.app-sandbox` | App Store requirement. |
 | `com.apple.security.application-groups` (`group.com.rungie.claude-in-safari`) | Shared container for the Unix-domain mailbox between the .app and the extension. |
-| `com.apple.security.network.client` | Local mailbox + future telemetry. |
+| `com.apple.security.network.client` | The sandbox treats Unix sockets as network use, so the local mailbox needs it. No outbound network traffic. |
 | `com.apple.security.automation.apple-events` | Drive Safari via AppleScript (`AppleScriptBridge`). Necessary but NOT sufficient in sandboxed contexts; the array entitlement below is also required. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
 | `com.apple.security.temporary-exception.apple-events` (`com.apple.Safari`) | Sandbox bundle-id resolution gate for Apple Events. Required IN ADDITION to the boolean entitlement above — they protect different layers and are NOT redundant. The "temporary-exception" name is historical; the entitlement is App-Review acceptable with documented per-target need. See [`docs/ENTITLEMENTS.md`](../docs/ENTITLEMENTS.md). |
 | `com.apple.security.files.user-selected.read-write` | Security-scoped bookmark for `~/.claude.json` / `claude_desktop_config.json` (first-launch onboarding). |
@@ -460,22 +465,18 @@ The extension does **not** request `automation.apple-events`. Only the
 main app drives Safari directly; the extension's only external surface
 is the Web-Extension JS API.
 
-## Phase status (Swift side)
+## Swift source map
 
-As of P14 the Swift side is fully wired. The placeholders that shipped
-with P8 have been replaced; per-phase ownership:
-
-| Phase | Files | Status |
-| --- | --- | --- |
-| **P8** (skeleton) | `project.yml`, Info.plists, `.entitlements`, `Shared/Constants.swift`, `.gitignore`, format/lint config | done |
-| **P9** (MCP server) | `App.swift`, `MCPServer.swift`, `ToolRegistry.swift`, `ToolDispatcher.swift`, `IPCMailbox.swift`, `Shared/MailboxProtocol.swift` | done — `app/test/smoke-mcp.sh` exercises end-to-end |
-| **P10** (extension handler) | `Extension/SafariWebExtensionHandler.swift`, `Shared/MailboxClient.swift`, `Shared/AppexForwarder.swift` | done |
-| **P11** (native bridges) | `Bridges/CGEventBridge.swift`, `Bridges/AppleScriptBridge.swift`, `Bridges/PermissionsHelper.swift`, `Shared/BridgeError.swift` | done — Accessibility / Apple Events gated |
-| **P12** (UI) | `ClaudeSafariConnector/FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift` | done |
-| **P13** (contract tests) | `scripts/validate-fixtures.swift`, fixture corpus under repo's `tests/contract/fixtures/` | done — runs as `bun run validate:swift-fixtures` |
-| **P14** (docs / release prep) | this file, repo `README.md`, `CLAUDE.md`, `docs/PROTOCOL.md`, `docs/MANUAL_SMOKE.md` | done |
-| **post-P14** | `McpInstanceId.swift`, `MCPServerCleanup.swift`, `SchemaValidator.swift`, `UIWindowClaim.swift`, toolbar-button integration, multi-MCP session support | done — see `test/smoke-multi-mcp.sh`, `test/smoke-toolbar.sh` |
-| **TCC re-attribution** | shim/SMAppService-worker split: `MCPShim.swift`, `WorkerService.swift` + `com.rungie.claude-in-safari.worker.plist`, `WorkerSessionManager.swift`, `MCPTransport.swift`, `Shared/MCPSocketChannel.swift`, `App.swift` 4-way launch discriminator, background-helper onboarding in `UI/{AppState,PermissionsView,StatusView}.swift`, `scripts/verify-no-private-symbols.sh` | done — replaces the removed `DisclaimRelaunch.swift`; see `docs/TCC_RESPONSIBILITY.md` |
+| Area | Files |
+| --- | --- |
+| Project skeleton | `project.yml`, Info.plists, `.entitlements`, `Shared/Constants.swift`, `.gitignore`, format/lint config |
+| MCP server | `App.swift`, `MCPServer.swift`, `ToolRegistry.swift`, `ToolDispatcher.swift`, `GifExport.swift`, `SavedOutputStore.swift`, `IPCMailbox.swift`, `Shared/MailboxProtocol.swift`; `app/test/smoke-mcp.sh` exercises it end to end |
+| Extension handler | `Extension/SafariWebExtensionHandler.swift`, `Shared/MailboxClient.swift`, `Shared/AppexForwarder.swift` |
+| Native bridges | `Bridges/CGEventBridge.swift`, `Bridges/InputActionLock.swift`, `Bridges/AppleScriptBridge.swift`, `Bridges/SafariUIQueries.swift`, `Bridges/PermissionsHelper.swift`, `Shared/BridgeError.swift` |
+| UI | `FirstLaunch.swift`, `UI/ContentView.swift`, `UI/SettingsView.swift`, `UI/LogsView.swift`, `UI/PermissionsView.swift`, `UI/StatusView.swift`, `UI/AppState.swift`, `UI/LogStore.swift`, `UI/MCPHeartbeatReader.swift` |
+| Contract tests | `scripts/validate-fixtures.swift`, `scripts/validate-fragment-fixtures/main.swift`, the fixture corpus under the repo's `tests/contract/` (`bun run validate:swift-fixtures`) |
+| Multi-session and toolbar button | `McpInstanceId.swift`, `MCPServerCleanup.swift`, `MCPHeartbeat.swift`, `SchemaValidator.swift`, `UIWindowClaim.swift`; `test/smoke-multi-mcp.sh`, `test/smoke-toolbar.sh` |
+| TCC attribution (shim and worker) | `MCPShim.swift`, `WorkerService.swift` + `com.rungie.claude-in-safari.worker.plist`, `WorkerSessionManager.swift`, `WorkerStartup.swift`, `WorkerXPCListener.swift`, `MCPTransport.swift`, `Shared/MCPSocketChannel.swift`, the 4-way launch discriminator in `App.swift`, background-helper onboarding in `UI/{AppState,PermissionsView,StatusView}.swift`, `scripts/verify-no-private-symbols.sh`; see `docs/TCC_RESPONSIBILITY.md` |
 
 XCTest sources live under `app/Tests/`. Three of the four
 subdirectories — `BridgeTests/`, `SwiftIPCTests/`, and `UITests/` —
@@ -525,6 +526,7 @@ Two layers of Swift-side gates:
    xcodegen generate
    xcodebuild test \
      -scheme ClaudeSafariConnector \
+     -derivedDataPath "${TMPDIR}/claude-safari-build" \
      CODE_SIGN_IDENTITY="-" \
      CODE_SIGNING_REQUIRED=NO \
      CODE_SIGNING_ALLOWED=NO
@@ -535,7 +537,9 @@ Two layers of Swift-side gates:
    command-line level, so no per-target signing tweaks are needed for
    CI; the test bundle's own `project.yml` settings only cover the
    xctest target itself. Omitting `-destination` lets `xcodebuild`
-   pick the host Mac, which is what the CI invocation expects.
+   pick the host Mac. `app/test/smoke-mcp.sh` is a separate smoke test of
+   the `--mcp-stdio` path (`initialize`, `tools/list`, `ping`); it needs no
+   worker or launchd.
 
    For the current test count and suite listing, run the command above
    and look for the `Executed N tests` summary line, or run
@@ -555,10 +559,10 @@ a permission that macOS gates separately:
 
 | Bridge | Permission | What it does |
 | --- | --- | --- |
-| `CGEventBridge` | **Accessibility — Post Event access** (`CGPreflightPostEventAccess` / `CGRequestPostEventAccess`; sandbox-compatible, NOT the AX-trust APIs) | Synthesizes OS-level input events for the `computer` tool. **Keyboard** (`type`, `key`): `CGEvent.postToPid(safariPid)` — delivers to Safari regardless of which app is frontmost, `isTrusted: true`; typing and plain keys take effect either way, but a chord with the command key (e.g. `cmd+a`) takes effect only while Safari is the active app (see `docs/ENTITLEMENTS.md` "Keyboard caveats"). **Mouse** (`leftClick`, `rightClick`, `doubleClick`, `tripleClick`, `mouseMove`, `scroll`, `mouseDrag`): `event.post(tap: .cghidEventTap)` — delivers to the key window via the HID event stream; only called when the ToolDispatcher key-window predicate passes (Safari frontmost + URL match). When the predicate misses, mouse actions fall back to content-script synthetic DOM events (`isTrusted: false`). `mouseDrag` is on the same trusted fast-path as the click family — `left_click_drag` posts a trusted HID-tap CGEvent when the key-window predicate passes, and falls back to JS synthetic DOM events on a miss. |
+| `CGEventBridge` | **Accessibility — Post Event access** (`CGPreflightPostEventAccess` / `CGRequestPostEventAccess`; sandbox-compatible, NOT the AX-trust APIs) | Synthesizes OS-level input events for the `computer` tool. **Keyboard** (`type`, `key`): `CGEvent.postToPid(safariPid)` — delivers to Safari regardless of which app is frontmost, `isTrusted: true`; typing and plain keys take effect either way, but a chord with the command key (e.g. `cmd+a`) takes effect only while Safari is the active app (see `docs/ENTITLEMENTS.md` "Keyboard caveats"). **Mouse** (`leftClick`, `rightClick`, `doubleClick`, `tripleClick`, `mouseMove`, `scroll`, `mouseDrag`): `event.post(tap: .cghidEventTap)` — delivers to the key window via the HID event stream; only called when the ToolDispatcher key-window predicate passes (Safari frontmost + URL match). When the predicate misses, mouse actions fall back to content-script synthetic DOM events (`isTrusted: false`). `mouseDrag` is on the same trusted fast-path as the click family — `left_click_drag` posts a trusted HID-tap CGEvent when the key-window predicate passes, and falls back to JS synthetic DOM events on a miss. The mouse button is held 30 ms between press and release (drag moves are paced), so `MouseEvent.buttons` is correct. Every posted event carries exactly its own modifier flags, and a modified click or drag clears the modifiers it added afterwards. All input actions run under one `InputActionLock`, so concurrent sessions never interleave events (a `browser_batch` holds it per step). |
 | `SafariUIQueries` | **None** (PID lookup via `NSWorkspace`; CGWindowList frontmost check — no AX/Post-Event grant needed) | Looks up Safari's running PID via `NSWorkspace`. No cross-app AX is performed — a sandboxed app cannot use cross-app AX to read another process's window geometry (`AXUIElementCopyAttributeValue` silently fails at the sandbox-IPC layer regardless of TCC grants; confirmed by Apple DTS threads 794253 and 805556). All viewport→screen coordinate translation is owned by the JS content-script world via the `_resolveOnly` dispatch hop. |
-| `AppleScriptBridge` | **Apple Events** for Safari (and System Settings) | Two roles: (1) `setSafariWindowFront(matchingTabURL:)` — iterates Safari's `windows` list via AppleScript, finds the window whose `URL of current tab` matches the URL returned by the JS `_resolveOnly` hop, then runs `set index of w to 1` to move that window to the front of Safari's internal window stack WITHOUT activating Safari at the macOS app level (`activate` would foreground Safari; `set index` does not — empirically confirmed). URL matching is used instead of AppleScript window ids because Web Extension `chrome.windows` ids and Safari AppleScript window ids are different numbers with no mapping between them. Called by the `computer` dispatcher for `type` / `key` actions to route keystrokes to the correct Safari window. (2) `do JavaScript` in the active Safari tab as a back-channel for tool calls that need it; also opens System Settings panes. |
-| `PermissionsHelper` | n/a | Static façade over `AXIsProcessTrusted` and the NSAppleScript probe pattern (see `docs/ENTITLEMENTS.md`); deep-links into the relevant System Settings panes. |
+| `AppleScriptBridge` | **Apple Events** for Safari | Three roles: (1) `setSafariWindowFront(matchingTabURL:)` — iterates Safari's `windows` list via AppleScript, finds the window whose `URL of current tab` matches the URL returned by the JS `_resolveOnly` hop, then runs `set index of w to 1` to move that window to the front of Safari's internal window stack WITHOUT activating Safari at the macOS app level (`activate` would foreground Safari; `set index` does not — empirically confirmed). URL matching is used instead of AppleScript window ids because Web Extension `chrome.windows` ids and Safari AppleScript window ids are different numbers with no mapping between them. Called by the `computer` dispatcher for `type` / `key` actions to route keystrokes to the correct Safari window. (2) `frontWindowCurrentTabURL()` — a read-only probe (200 ms timeout) of the front window's current-tab URL, used by the mouse fast-path's key-window check. (3) `resizeSafariWindow(matchingTabURL:width:height:)` for `resize_window`: resizes the one window whose selected tab has that URL, keeping its top-left corner, and reads the size back. |
+| `PermissionsHelper` | n/a | Static façade over `CGPreflightPostEventAccess` / `CGRequestPostEventAccess` (never `AXIsProcessTrusted`) and the NSAppleScript probe pattern (see `docs/ENTITLEMENTS.md`); deep-links into the relevant System Settings panes with `x-apple.systempreferences:` URLs. |
 
 The .app's Permissions pane (`UI/PermissionsView.swift`) drives both
 prompts so users don't hit a `permission_denied` error inside a tool
@@ -594,9 +598,17 @@ app/
 ├── .swift-format                        # 4-space, 120-col, sort imports
 ├── .swiftlint.yml                       # Hygiene rules (advisory)
 ├── README.md                            # This file
+├── Build Scripts/
+│   └── Set-Bundle-Version.zsh           # Stamps CFBundleShortVersionString / CFBundleVersion
 ├── scripts/
-│   ├── validate-fixtures.swift          # Cross-language fixture validator (P13)
-│   └── verify-no-private-symbols.sh     # nm/strings/otool scan of .app + .appex (App Store 2.5.1 gate)
+│   ├── build-and-install.sh             # Notarized Release install into /Applications
+│   ├── build-and-upload-to-appstore.sh  # Mac App Store build + upload
+│   ├── upload-to-appstore.sh            # Upload an existing .pkg
+│   ├── clean-registrations.sh           # Unregisters stray LaunchServices copies
+│   ├── validate-fixtures.swift          # Cross-language fixture validator
+│   ├── validate-fragment-fixtures/      # Golden fragment validator (compiled with Shared/Fragment.swift)
+│   ├── verify-no-private-symbols.sh     # nm/strings/otool scan of .app + .appex (App Store 2.5.1 gate)
+│   └── tests/                           # Installer regression tests (`bun run test:scripts`)
 ├── test/
 │   ├── smoke-mcp.sh                     # End-to-end MCP smoke driver
 │   ├── smoke-multi-mcp.sh               # Multi-session MCP smoke driver
@@ -605,48 +617,53 @@ app/
 │   ├── Info.plist
 │   ├── ClaudeSafariConnector.entitlements
 │   ├── App.swift                        # @main; 4-way launch role: --mcp-stdio / --worker / shim / UI
-│   ├── MCPServer.swift                  # JSON-RPC over an injected MCPTransport (P9)
+│   ├── MCPServer.swift                  # JSON-RPC over an injected MCPTransport
 │   ├── MCPTransport.swift               # Transport seam: StdioTransport / MailboxTransport
 │   ├── MCPShim.swift                    # Thin terminal-side shim (relays to worker; zero TCC work)
+│   ├── MCPHeartbeat.swift               # Heartbeat the MCP server publishes for the UI
 │   ├── WorkerService.swift             # SMAppService.agent registration (ensureRegistered)
 │   ├── WorkerSessionManager.swift      # Demand-launched worker accept loop + per-mcpUuid session quartet
+│   ├── WorkerStartup.swift              # Worker startup: serve first, sweep stale sockets afterwards
+│   ├── WorkerXPCListener.swift          # MachServices wakeup seam (demand-launch)
 │   ├── com.rungie.claude-in-safari.worker.plist  # SMAppService LaunchAgent (→ Contents/Library/LaunchAgents/)
-│   ├── ToolRegistry.swift               # Snapshot loader (P9)
-│   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
+│   ├── ToolRegistry.swift               # Snapshot loader; Safari description notes and schema overlays
+│   ├── ToolDispatcher.swift             # Routes calls to native bridges or the extension; batch loop; result post-processing
 │   ├── SavedOutputStore.swift           # The one file-saving path: screenshots/ + page-reads/ + recordings/ in Caches
 │   ├── GifExport.swift                  # gif_creator export: saves the extension's _gifData GIF (recordings/)
-│   ├── IPCMailbox.swift                 # Unix-socket server (P9)
-│   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
+│   ├── IPCMailbox.swift                 # Unix-socket server
+│   ├── FirstLaunch.swift                # ~/.claude.json onboarding
 │   ├── McpInstanceId.swift              # Per-process MCP instance identity
 │   ├── MCPServerCleanup.swift           # Graceful shutdown / cleanup helpers
 │   ├── SchemaValidator.swift            # Runtime JSON-Schema validation
 │   ├── UIWindowClaim.swift              # Flock-based single-window arbitration
 │   ├── Bridges/
-│   │   ├── CGEventBridge.swift          # Accessibility-gated input via CGEvent.postToPid (P11)
-│   │   ├── SafariUIQueries.swift        # Safari PID + WebArea screen-frame lookup (P11)
-│   │   ├── AppleScriptBridge.swift      # Apple Events / NSAppleScript (P11)
-│   │   └── PermissionsHelper.swift      # Permissions façade (P11)
+│   │   ├── CGEventBridge.swift          # Accessibility-gated input: keyboard via CGEvent.postToPid, mouse via the HID tap
+│   │   ├── InputActionLock.swift        # Async mutex: one input action at a time
+│   │   ├── SafariUIQueries.swift        # Safari PID + frontmost check (CGWindowList)
+│   │   ├── AppleScriptBridge.swift      # Apple Events / NSAppleScript
+│   │   └── PermissionsHelper.swift      # Permissions façade
 │   └── UI/
-│       ├── AppState.swift               # Observable app state (P12)
-│       ├── ContentView.swift            # Top-level TabView (P12)
-│       ├── StatusView.swift             # Connection / install status (P12)
-│       ├── PermissionsView.swift        # Accessibility / Apple Events prompts (P12)
-│       ├── SettingsView.swift           # Onboarding + reset (P12)
-│       ├── LogsView.swift               # Live log stream (P12)
-│       └── LogStore.swift               # In-memory log ring buffer (P12)
+│       ├── AppState.swift               # Observable app state
+│       ├── ContentView.swift            # Top-level TabView
+│       ├── StatusView.swift             # Connection / install status
+│       ├── PermissionsView.swift        # Accessibility / Apple Events prompts
+│       ├── SettingsView.swift           # Onboarding + reset
+│       ├── LogsView.swift               # Live log stream
+│       ├── MCPHeartbeatReader.swift     # Reads the MCP server heartbeat
+│       └── LogStore.swift               # In-memory log ring buffer
 ├── Extension/
 │   ├── Info.plist
 │   ├── Extension.entitlements
-│   ├── SafariWebExtensionHandler.swift  # appex entry-point: routes each fragment, acks it (P10)
-│   └── Resources/                       # Populated by `bun run build` (P7)
+│   ├── SafariWebExtensionHandler.swift  # appex entry-point: routes each fragment, acks it
+│   └── Resources/                       # Populated by `bun run build`
 ├── Shared/
 │   ├── Constants.swift                  # Bundle IDs / App Group / MCP name
-│   ├── BridgeError.swift                # Shared error -> wire-code mapping (P11)
+│   ├── BridgeError.swift                # Shared error -> wire-code mapping
 │   ├── Fragment.swift                   # Fragment layer: splitter + reassembler (every hop)
 │   ├── AppexForwarder.swift             # appex fragment routing + undirected broadcast
-│   ├── MailboxClient.swift              # appex send-only Unix-socket client (P10)
+│   ├── MailboxClient.swift              # appex send-only Unix-socket client
 │   ├── MCPSocketChannel.swift           # Fragmented Swift↔Swift JSON-RPC channel (shim↔worker)
-│   └── MailboxProtocol.swift            # Envelope + framing (P9)
+│   └── MailboxProtocol.swift            # Envelope + framing
 └── Tests/                              # ConnectorTests xctest bundle
     ├── BridgeTests/                     # wired
     ├── SwiftIPCTests/                   # wired (framing + schema validator)
