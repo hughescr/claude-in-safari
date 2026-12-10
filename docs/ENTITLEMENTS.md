@@ -69,11 +69,13 @@ Extension `.appex` (browser-automation side). Without this, the two
 processes can't share files.
 
 Screenshot output from `computer { action: "screenshot", save_to_disk: true }` (and
-any screenshot or zoom over the reply's inline image limit) and
+any screenshot or zoom over the reply's inline image limit),
+`gif_creator` `export` GIFs, and
 every tool result over the reply's inline result limit are deliberately
 written to the per-app sandbox-container Caches directory
-(`~/Library/Containers/<bundle-id>/Data/Library/Caches/screenshots/` and
-`…/Caches/page-reads/`, via `SavedOutputStore`), not to this App Group container.
+(`~/Library/Containers/<bundle-id>/Data/Library/Caches/screenshots/`,
+`…/Caches/recordings/` and `…/Caches/page-reads/`, via `SavedOutputStore`),
+not to this App Group container.
 The sandbox container is the right surface: these files are single-process output
 (no cross-process sharing needed), OS-evictable, and the per-app isolation is
 stronger than the shared App Group path.

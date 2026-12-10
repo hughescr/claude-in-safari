@@ -142,8 +142,7 @@ export type ManifestPermission
       | 'tabs'
       | 'scripting'
       | 'storage'
-      | 'nativeMessaging'
-      | 'downloads';
+      | 'nativeMessaging';
 
 export interface ManifestWebAccessibleResource {
     resources: readonly string[]
@@ -243,17 +242,6 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             'scripting',
             'storage',
             'nativeMessaging',
-            // `downloads` is the delivery channel for `gif_creator` action
-            // `export`: the background page encodes the captured frames into an
-            // animated GIF (via the bundled `gif.js` worker) and hands the
-            // resulting Blob to `chrome.downloads.download(...)` so the browser
-            // writes it through the user's normal download manager. There is no
-            // other WebExtension API that lets a non-persistent background page
-            // surface a generated binary to the user. We keep the permission
-            // surface otherwise minimal (Apple App Store reviewers favor the
-            // minimum); `downloads` is a standard WebExtension permission, not a
-            // TCC-gated macOS one.
-            'downloads',
         ],
         host_permissions:         ['<all_urls>'],
         web_accessible_resources: [

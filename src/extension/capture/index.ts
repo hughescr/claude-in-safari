@@ -4,7 +4,7 @@
  * Exposes:
  *   - `screenshot` — `captureVisibleTab` wrapper used by `computer.screenshot`
  *     and `gif_creator`.
- *   - `gif_creator` — periodic capture + (planned) GIF encode.
+ *   - `gif_creator` — periodic capture + GIF encode (the app saves the export).
  *   - `computer` — partial implementation of the kitchen-sink `computer` tool;
  *     real OS-level pointer/keyboard events are deferred to P11.
  *
@@ -20,7 +20,6 @@ export { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDp
 export { captureTabScreenshot, resetImageStoreForTesting, resolveImageBytes } from './screenshot';
 
 export type {
-    DownloadsApi,
     GifEncoder,
     GifEncoderApi,
     GifPlatformApi,
@@ -29,6 +28,7 @@ export type {
 export {
     buildGifCreatorHandler,
     dropTabFromGifState,
+    GIF_EXPORT_MAX_BYTES,
     MAX_FRAMES,
     MAX_GIF_TABS,
     MAX_RECORDING_MS,

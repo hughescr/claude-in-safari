@@ -55,6 +55,7 @@ export {
     FragmentSizeError,
     UNDIRECTED_MCP_UUID,
     decodeEnvelopeBytes,
+    encodeBase64,
     encodeEnvelopeBytes,
     envelopeRouteUuid,
     splitMessage,

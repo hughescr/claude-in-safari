@@ -53,7 +53,8 @@ export interface CaptureBrowserApi {
             windowId: number | undefined,
             options: { format?: 'png' | 'jpeg', quality?: number }
         ) => Promise<string>
-        get: (tabId: number) => Promise<{ windowId?: number } | null | undefined>
+        /** `active`: whether the tab is the active tab of its window (`gif_creator` frame check). */
+        get: (tabId: number) => Promise<{ windowId?: number, active?: boolean } | null | undefined>
     }
 }
 

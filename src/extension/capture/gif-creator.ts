@@ -1,20 +1,30 @@
 /**
  * `gif_creator` tool handler.
  *
- * Records a sequence of screenshots at ~5fps via `captureVisibleTab` and (in a
- * future iteration) encodes them into a GIF. The four actions:
+ * Records a sequence of screenshots at ~5fps via `captureVisibleTab` and
+ * encodes them into an animated GIF. The four actions:
  *
  *   - `start_recording` — begin a periodic capture timer for the tab. No-op
  *     if already recording.
  *   - `stop_recording`  — clear the timer; keep the captured frames.
  *   - `export`          — encode the retained PNG frames into an animated GIF
- *     (via the bundled `gif.js` + `gif.worker.js`) and, when `download` is not
- *     explicitly `false`, deliver the bytes through `chrome.downloads`. The
- *     result reports `gifSize` (bytes) and, on a download, the `downloadId` and
- *     `filename`. This is a **download-only** surface: the encoded bytes are
- *     handed to the browser's download manager, NOT returned inline in the
- *     result (the wire envelope carries no image block for `gif_creator`).
+ *     (via the bundled `gif.js` + `gif.worker.js`). The result reports
+ *     `gifSize` (bytes). Unless `download` is explicitly `false`, the GIF's
+ *     bytes go to the app in the reserved `_gifData` result field (base64);
+ *     the app saves them to a file and replaces the field with `path` and
+ *     `filename` (`ToolDispatcher.persistGifExport`), so the bytes never
+ *     reach the MCP client. Safari has no `downloads` WebExtension API.
  *   - `clear`           — drop captured frames and any timer state.
+ *
+ * ## Frames are of the recorded tab only
+ *
+ * Every frame (the initial one, each interval tick, the final one) is taken
+ * only while `tabId` is the active tab of its window, checked with
+ * `tabs.get` just before AND just after `captureVisibleTab` (which captures
+ * whatever tab is active in the window). A frame is skipped when either check
+ * fails, so another tab's pixels are never recorded; the recorder never
+ * activates the tab itself. A tab moved to another window is captured in the
+ * window it is now in.
  *
  * ## v1 limitations (documented inline; not bugs)
  *
@@ -38,10 +48,8 @@
  *   fields). WebExtensions has no CDP frame-compositing path; the encoder here
  *   emits the raw captured viewport frames only. The `options.show*` flags are
  *   accepted (schema parity) but ignored; `options.quality` IS honored.
- * - **Download-only export** — `export` encodes the retained PNG frames with
- *   `gif.js` and hands the resulting Blob to `chrome.downloads.download`. The
- *   bytes are NOT returned inline in the tool result; the result carries
- *   `gifSize` / `downloadId` / `filename` metadata only.
+ * - **Export size cap** — a GIF over {@link GIF_EXPORT_MAX_BYTES} is not sent
+ *   to the app; `export` fails with `invalid_state` (frames kept).
  *
  * ## Bounded buffer (Pass #9 fix)
  *
@@ -86,7 +94,7 @@ import {
     InvalidStateError,
     NotSupportedError
 } from '../../errors';
-import { requireTab } from '../../shared';
+import { encodeBase64, requireTab } from '../../shared';
 import { isObject } from '../../utils';
 import type { CaptureBrowserApi } from './screenshot';
 
@@ -116,35 +124,31 @@ export interface GifEncoderApi {
 }
 
 /**
- * Slice of `chrome.downloads` used to deliver the encoded GIF. Production wraps
- * `browser.downloads.download`; tests pass a spy that records the args and
- * returns a synthetic id.
- */
-export interface DownloadsApi {
-    download: (opts: { url: string, filename: string, saveAs?: boolean }) => Promise<number>
-}
-
-/**
- * Object-URL + frame-decode helpers the export path needs from the background
- * page's DOM globals (`URL.createObjectURL`, `runtime.getURL`, and a data-URL →
- * drawable decoder). Injected so the handler is unit-testable without a real
- * browser/canvas.
+ * Frame-decode helpers the export path needs from the background page's DOM
+ * globals (`runtime.getURL` and a data-URL → drawable decoder). Injected so
+ * the handler is unit-testable without a real browser/canvas.
  */
 export interface GifPlatformApi {
     /** Resolve a packaged resource (e.g. `gif.worker.js`) to a loadable URL. */
-    getResourceUrl:  (path: string) => string
-    /** Wrap a Blob in an object URL for `chrome.downloads`. */
-    createObjectUrl: (blob: Blob) => string
-    /** Release an object URL once the download has been handed off. */
-    revokeObjectUrl: (url: string) => void
+    getResourceUrl: (path: string) => string
     /**
      * Decode a PNG data URL into something `GifEncoder.addFrame` accepts
      * (an `ImageBitmap`, `HTMLCanvasElement`, or 2D context). Returns the
      * drawable plus its pixel dimensions so the encoder/canvas can be sized to
      * the first frame.
      */
-    decodeFrame:     (dataUrl: string) => Promise<{ frame: CanvasImageSource, width: number, height: number }>
+    decodeFrame:    (dataUrl: string) => Promise<{ frame: CanvasImageSource, width: number, height: number }>
 }
+
+/**
+ * The largest GIF `export` sends to the app, in bytes (50 MB). The base64
+ * text of a GIF this size (~67 MB) stays well inside the fragment layer's
+ * per-message ceiling and the app's memory. A larger GIF fails `export` with
+ * `invalid_state` instead of being sent. Mirrors
+ * `ToolDispatcher.gifExportMaxBytes`, which the app re-applies before saving;
+ * the two must stay equal (`tests/contract/inline-limits-parity.test.ts`).
+ */
+export const GIF_EXPORT_MAX_BYTES = 50_000_000;
 
 /** ~5fps. Tunable in a future phase if perf data warrants. */
 const CAPTURE_INTERVAL_MS = 200;
@@ -242,15 +246,6 @@ interface GifTabState {
     /** Cumulative ms across `start → stop` cycles before the most recent start. */
     pausedMs:        number
     /**
-     * Resolved windowId at `start_recording` time. Locked here so subsequent
-     * captures (interval ticks AND the final-frame capture in
-     * `stop_recording`) target the window the recording started against,
-     * even if the user moves the tab between windows mid-recording. Without
-     * this, `stop_recording` would refetch via `tabs.get` and potentially
-     * capture a different window.
-     */
-    windowId?:       number
-    /**
      * Promise representing an in-flight `start_recording` call's setup
      * (i.e. the work between `state.recording = true` and the registered
      * `setInterval`). Concurrent `start_recording` callers MUST await this
@@ -341,7 +336,6 @@ interface GifCreatorParams {
     action:    'start_recording' | 'stop_recording' | 'export' | 'clear'
     tabId:     number
     download?: boolean
-    filename?: string
     /**
      * Parsed from the schema's `options` object. Only `quality` is honored by
      * the Safari encoder (1-30, lower = better/slower; default 10). The visual
@@ -366,8 +360,13 @@ interface GifCreatorResult {
     frameCount:        number
     durationMs:        number
     gifSize?:          number
-    downloadId?:       number
-    filename?:         string
+    /**
+     * Reserved side channel: the exported GIF's bytes, base64. Present only on
+     * an `export` that delivers the GIF (`download` not `false`). The app
+     * always removes it, saves the bytes and adds `path` + `filename` in its
+     * place (see the file header).
+     */
+    _gifData?:         string
     /**
      * L-05: set to `true` when `start_recording` is called against a tab that
      * already has a recording in progress (timer already scheduled, slot
@@ -401,15 +400,14 @@ function parseParams(raw: unknown): GifCreatorParams {
     if(download !== undefined && typeof download !== 'boolean') {
         throw new InvalidParamsError('gif_creator: download must be a boolean', { received: download });
     }
+    // `filename` names the saved GIF; the app reads it from the params when it
+    // saves the file, so it is only validated here.
     if(filename !== undefined && typeof filename !== 'string') {
         throw new InvalidParamsError('gif_creator: filename must be a string', { received: filename });
     }
     const out: GifCreatorParams = { action, tabId };
     if(download !== undefined) {
         out.download = download;
-    }
-    if(typeof filename === 'string') {
-        out.filename = filename;
     }
     const quality = parseQualityOption(options);
     if(quality !== undefined) {
@@ -507,27 +505,21 @@ function elapsedMs(state: GifTabState, timerApi: GifTimerApi): number {
 }
 
 interface GifCreatorDeps {
-    browser:    CaptureBrowserApi
-    timerApi?:  GifTimerApi
+    browser:      CaptureBrowserApi
+    timerApi?:    GifTimerApi
     /**
      * GIF encoder factory. Defaults to {@link defaultGifEncoderApi}, which
      * wraps the `gif.js` UMD global packaged in the background page. Tests
      * inject a deterministic stub.
      */
-    encoder?:   GifEncoderApi
+    encoder?:     GifEncoderApi
     /**
-     * `chrome.downloads`-backed delivery channel. Defaults to undefined; the
-     * handler probes `deps.downloads` at export time and falls through to a
-     * runtime-capability error if absent (Safari without the `downloads`
-     * permission, or a test that doesn't supply it).
+     * Frame-decode helpers. Defaults to {@link defaultGifPlatformApi}, which
+     * uses the background page's DOM globals. Tests inject deterministic stubs.
      */
-    downloads?: DownloadsApi
-    /**
-     * Object-URL + frame-decode helpers. Defaults to
-     * {@link defaultGifPlatformApi}, which uses the background page's DOM
-     * globals. Tests inject deterministic stubs.
-     */
-    platform?:  GifPlatformApi
+    platform?:    GifPlatformApi
+    /** Export size cap. Defaults to {@link GIF_EXPORT_MAX_BYTES}; test seam. */
+    maxGifBytes?: number
 }
 
 /**
@@ -557,8 +549,8 @@ const defaultGifEncoderApi: GifEncoderApi = {
 /**
  * Production {@link GifPlatformApi}: uses the background page's DOM globals.
  * The background is a classic background PAGE (not an MV3 service worker — see
- * `manifest.ts`), so `Image`, `document`/`<canvas>`, `URL.createObjectURL`,
- * and `runtime.getURL` are all available here.
+ * `manifest.ts`), so `Image`, `document`/`<canvas>` and `runtime.getURL` are
+ * all available here.
  */
 const defaultGifPlatformApi: GifPlatformApi = {
     getResourceUrl: (path) => {
@@ -573,9 +565,7 @@ const defaultGifPlatformApi: GifPlatformApi = {
         }
         return runtime.getURL(path);
     },
-    createObjectUrl: blob => URL.createObjectURL(blob),
-    revokeObjectUrl: (url) => { URL.revokeObjectURL(url); },
-    decodeFrame:     decodeFrameViaImage,
+    decodeFrame: decodeFrameViaImage,
 };
 
 /**
@@ -624,9 +614,9 @@ export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) 
             }
             case 'export': {
                 return exportRecording(parsed, timerApi, {
-                    encoder:   deps.encoder ?? defaultGifEncoderApi,
-                    downloads: deps.downloads,
-                    platform:  deps.platform ?? defaultGifPlatformApi,
+                    encoder:     deps.encoder ?? defaultGifEncoderApi,
+                    platform:    deps.platform ?? defaultGifPlatformApi,
+                    maxGifBytes: deps.maxGifBytes ?? GIF_EXPORT_MAX_BYTES,
                 });
             }
             case 'clear': {
@@ -814,12 +804,10 @@ async function startRecordingInner(
     state: GifTabState,
     session: number
 ): Promise<GifCreatorResult> {
-    // Resolve the windowId once up front so the periodic capture doesn't pay
-    // the lookup cost per frame.
-    let windowId: number | undefined;
+    // Check the tab exists before claiming success: a missing tab is a
+    // `tab_not_found` error, not a recording that never captures a frame.
     try {
-        const tab = await requireTab(browser.tabs, 'gif_creator', params.tabId);
-        windowId = tab.windowId;
+        await requireTab(browser.tabs, 'gif_creator', params.tabId);
     } catch (err) {
         // Release the slot we claimed pre-await before propagating, but only
         // if we still own it (a concurrent clear/stop may have already torn
@@ -842,22 +830,21 @@ async function startRecordingInner(
     if(isStateSuperseded(params.tabId, state, session)) {
         throw startRecordingCanceledError(params.tabId);
     }
-    state.windowId = windowId;
     state.startTime = timerApi.now();
     // Capture the initial frame synchronously (before the first interval
     // tick fires) so the GIF reflects the page's pre-action state. The
     // schema description for `gif_creator` documents this contract: "When
     // starting recording, take a screenshot immediately after to capture
-    // the initial state as the first frame." A failure here is non-fatal —
-    // the recording still starts; the frame counter will simply skip frame
-    // 0. We swallow the error per the same best-effort policy used by the
-    // periodic capture below.
+    // the initial state as the first frame." A failure here (or the tab not
+    // being active in its window) is non-fatal — the recording still starts;
+    // the frame counter will simply skip frame 0. We swallow the error per
+    // the same best-effort policy used by the periodic capture below.
     try {
-        const initial = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+        const initial = await captureTabFrame(browser, params.tabId);
         // Concurrent stop/clear during this await would have re-bumped the
         // session OR replaced/deleted the map entry; only push if we still
         // own the slot.
-        if(!isStateSuperseded(params.tabId, state, session)) {
+        if(initial !== undefined && !isStateSuperseded(params.tabId, state, session)) {
             state.frames.push(initial);
         }
     } catch (error) {
@@ -899,20 +886,20 @@ async function startRecordingInner(
                 return;
             }
         }
-        // Use the windowId resolved at start_recording time so a tab moved
-        // between windows mid-recording still captures against the original
-        // window. This is the captured `state` reference — if `clear`
-        // deleted the map entry, the in-callback ownership check below
-        // rejects the push (and ideally we'd also short-circuit the capture
-        // call, but the only authoritative answer comes from the map and
-        // the capture is already in flight by the time we re-check).
-        browser.tabs.captureVisibleTab(state.windowId, { format: 'png' })
+        // A frame only while the tab is active in its window (see
+        // `captureTabFrame`). This is the captured `state` reference — if
+        // `clear` deleted the map entry, the in-callback ownership check
+        // below rejects the push (and ideally we'd also short-circuit the
+        // capture call, but the only authoritative answer comes from the map
+        // and the capture is already in flight by the time we re-check).
+        captureTabFrame(browser, params.tabId)
             .then((dataUrl) => {
-                // Reject late-arriving frames whose session has been
-                // superseded by a stop/clear/restart, OR whose `state`
-                // reference is no longer the live entry in the map (clear
-                // deletes the entry entirely).
-                if(isStateSuperseded(params.tabId, state, session)) {
+                // Skip a frame of a tab that was not active, and reject
+                // late-arriving frames whose session has been superseded by a
+                // stop/clear/restart, OR whose `state` reference is no longer
+                // the live entry in the map (clear deletes the entry
+                // entirely).
+                if(dataUrl === undefined || isStateSuperseded(params.tabId, state, session)) {
                     return undefined;
                 }
                 state.frames.push(dataUrl);
@@ -938,13 +925,39 @@ async function startRecordingInner(
 }
 
 /**
+ * The window `tabId` is the active tab of, or `undefined` when it is not
+ * active (or `tabs.get` reports no window). One `tabs.get` call; a missing tab
+ * rejects (`tab_not_found`, through the shared probe).
+ */
+async function activeWindowOf(browser: CaptureBrowserApi, tabId: number): Promise<number | undefined> {
+    const tab = await requireTab(browser.tabs, 'gif_creator', tabId);
+    return tab.active === true && typeof tab.windowId === 'number' ? tab.windowId : undefined;
+}
+
+/**
+ * Capture one frame of `tabId`, or `undefined` when the frame must be skipped
+ * because the tab is not the active tab of its window. `captureVisibleTab`
+ * captures whichever tab is active in the window, so the tab is checked just
+ * before the capture and again just after it (same window, still active):
+ * a frame of another tab is never returned. Never activates the tab. Rejects
+ * when `tabs.get` or the capture rejects (the callers treat that as a skipped
+ * frame too).
+ */
+async function captureTabFrame(browser: CaptureBrowserApi, tabId: number): Promise<string | undefined> {
+    const windowId = await activeWindowOf(browser, tabId);
+    if(windowId === undefined) {
+        return undefined;
+    }
+    const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+    return await activeWindowOf(browser, tabId) === windowId ? dataUrl : undefined;
+}
+
+/**
  * Capture the final frame for `stopRecording` and (if we still own the slot
  * after the await) push it onto the just-stopped session's frames array.
- * Best-effort: a failed capture is swallowed so a network blip doesn't
- * prevent `stop_recording` from completing.
- *
- * Uses the windowId stored at `start_recording` time, so a tab moved between
- * windows mid-recording still captures against the original window.
+ * Best-effort: a failed or skipped capture (see {@link captureTabFrame}) is
+ * swallowed so a network blip doesn't prevent `stop_recording` from
+ * completing.
  */
 async function captureFinalFrame(
     params: GifCreatorParams,
@@ -953,8 +966,8 @@ async function captureFinalFrame(
 ): Promise<void> {
     const session = state.session;
     try {
-        const final = await browser.tabs.captureVisibleTab(state.windowId, { format: 'png' });
-        if(stateByTab.get(params.tabId) === state && state.session === session) {
+        const final = await captureTabFrame(browser, params.tabId);
+        if(final !== undefined && stateByTab.get(params.tabId) === state && state.session === session) {
             state.frames.push(final);
         }
     } catch (error) {
@@ -1034,9 +1047,9 @@ async function stopRecording(
 }
 
 interface ExportDeps {
-    encoder:    GifEncoderApi
-    downloads?: DownloadsApi
-    platform:   GifPlatformApi
+    encoder:     GifEncoderApi
+    platform:    GifPlatformApi
+    maxGifBytes: number
 }
 
 /** Frame inter-delay in the encoded GIF, matching the ~5fps capture cadence. */
@@ -1044,7 +1057,8 @@ const GIF_FRAME_DELAY_MS = CAPTURE_INTERVAL_MS;
 
 /**
  * Encode the retained PNG frames into an animated GIF and (unless
- * `download === false`) deliver the bytes via `chrome.downloads`.
+ * `download === false`) hand its bytes to the app in `_gifData` (base64) for
+ * the app to save.
  *
  * Failure modes, all typed:
  *   - zero retained frames → `InvalidStateError` (nothing to encode; the
@@ -1053,12 +1067,10 @@ const GIF_FRAME_DELAY_MS = CAPTURE_INTERVAL_MS;
  *     → `NotSupportedError(requires: 'gif_encoder_bundle')` — surfaced from the
  *     default encoder/platform deps so a misbuilt bundle degrades cleanly
  *     rather than throwing an opaque internal error.
- *   - `download !== false` but `chrome.downloads` is unavailable →
- *     `NotSupportedError(requires: 'downloads_permission')`.
+ *   - a GIF to deliver over `maxGifBytes` → `InvalidStateError` (frames kept).
  *
- * On success the result carries `gifSize` (bytes) plus, when a download fired,
- * `downloadId` and the resolved `filename`. The encoded bytes are NOT returned
- * inline (download-only surface).
+ * On success the result carries `gifSize` (bytes) and, when delivering,
+ * `_gifData`.
  */
 async function exportRecording(
     params: GifCreatorParams,
@@ -1069,9 +1081,11 @@ async function exportRecording(
     const frames = state?.frames ?? [];
     if(frames.length === 0) {
         // Nothing to encode. Distinct from a missing tab: the recorder slot may
-        // exist but hold no frames (export before any capture, or after clear).
+        // exist but hold no frames (export before any capture, after clear, or
+        // a recording whose tab was never the active tab of its window).
         throw new InvalidStateError(
-            'gif_creator: export has no frames to encode — start_recording and capture at least one frame first.',
+            'gif_creator: export has no frames to encode — start_recording and capture at least one frame first '
+            + '(frames are captured only while the tab is the active tab of its window).',
             { tool: 'gif_creator', action: 'export', tabId: params.tabId, frameCount: 0 }
         );
     }
@@ -1088,9 +1102,14 @@ async function exportRecording(
     // to true for the 'export' action"). Only an explicit `false` skips
     // delivery — useful for callers that just want the encoded size.
     if(params.download !== false) {
-        const { downloadId, filename } = await deliverGif(blob, params, deps);
-        out.downloadId = downloadId;
-        out.filename = filename;
+        if(blob.size > deps.maxGifBytes) {
+            throw new InvalidStateError(
+                `gif_creator: the GIF is ${blob.size.toString()} bytes, over the ${deps.maxGifBytes.toString()}-byte `
+                + 'export limit. Clear and record a shorter clip.',
+                { tool: 'gif_creator', action: 'export', tabId: params.tabId, gifSize: blob.size, limit: deps.maxGifBytes }
+            );
+        }
+        out._gifData = encodeBase64(new Uint8Array(await blob.arrayBuffer()));
     }
     return out;
 }
@@ -1128,41 +1147,6 @@ async function encodeFramesToGif(
     }
     gif.render();
     return finished;
-}
-
-/**
- * Hand the encoded GIF Blob to `chrome.downloads`. Resolves the filename
- * (caller-supplied or a `recording-<ts>.gif` default) and the numeric
- * downloadId, then revokes the object URL.
- */
-async function deliverGif(
-    blob: Blob,
-    params: GifCreatorParams,
-    deps: ExportDeps
-): Promise<{ downloadId: number, filename: string }> {
-    if(deps.downloads === undefined) {
-        throw new NotSupportedError(
-            'gif_creator: the browser download channel (chrome.downloads) is unavailable; '
-            + 'cannot deliver the encoded GIF. Retry with download:false to get the encoded size only.',
-            { tool: 'gif_creator', action: 'export', requires: 'downloads_permission' }
-        );
-    }
-    const filename = params.filename ?? defaultGifFilename();
-    const url = deps.platform.createObjectUrl(blob);
-    try {
-        const downloadId = await deps.downloads.download({ url, filename });
-        return { downloadId, filename };
-    } finally {
-        deps.platform.revokeObjectUrl(url);
-    }
-}
-
-/**
- * Default export filename: `recording-<base36 timestamp>.gif`. Deterministic
- * within a millisecond; the schema documents `recording-[timestamp].gif`.
- */
-function defaultGifFilename(): string {
-    return `recording-${Date.now().toString(36)}.gif`;
 }
 
 function clearRecording(params: GifCreatorParams, timerApi: GifTimerApi): GifCreatorResult {

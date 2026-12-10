@@ -485,7 +485,7 @@ final class SavedOutputStoreTests: XCTestCase {
             asked.append(policy.subdirectory)
             return self.tmpDir.appendingPathComponent(policy.subdirectory)
         }
-        XCTAssertEqual(asked, ["screenshots", "page-reads"])
+        XCTAssertEqual(asked, ["screenshots", "page-reads", "recordings"])
         XCTAssertEqual(try names(in: readsDir), ["LIVE-read_page-2.txt"])
     }
 
@@ -504,6 +504,9 @@ final class SavedOutputStoreTests: XCTestCase {
         try plant(killed, in: shotsDir, modified: workerStart.addingTimeInterval(-60))
         try plant("img_old.png", in: shotsDir, modified: workerStart.addingTimeInterval(-3600))
         try plant("LIVE-read_page-1.json", in: readsDir, modified: workerStart.addingTimeInterval(5))
+        let gifsDir = tmpDir.appendingPathComponent("recordings")
+        try plant(killed, in: gifsDir, modified: workerStart.addingTimeInterval(-60))
+        try plant("clip.gif", in: gifsDir, modified: workerStart.addingTimeInterval(-3600))
 
         SavedOutputStore.sweepAtWorkerStart(workerStartedAt: workerStart, isAdmittedSession: { _ in false }) { policy in
             self.tmpDir.appendingPathComponent(policy.subdirectory)
@@ -511,6 +514,7 @@ final class SavedOutputStoreTests: XCTestCase {
 
         XCTAssertEqual(try names(in: readsDir), [newer, "LIVE-read_page-1.json"])
         XCTAssertEqual(try names(in: shotsDir), ["img_old.png"], "only the temp file goes; the PNG keeps its retention")
+        XCTAssertEqual(try names(in: gifsDir), ["clip.gif"], "only the temp file goes; the GIF keeps its retention")
     }
 
     /// S3: a file of a session this worker admitted survives the sweep even

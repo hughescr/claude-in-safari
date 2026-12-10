@@ -128,7 +128,8 @@ const BASE64_PATTERN = /^(?:[A-Za-z\d+/]{4})*(?:[A-Za-z\d+/][AQgw]==|[A-Za-z\d+/
 /** Chunk size for `String.fromCharCode` so the argument list stays small. */
 const BASE64_ENCODE_CHUNK = 0x80_00;
 
-function encodeBase64(bytes: Uint8Array): string {
+/** Standard padded base64 of `bytes` (also the `gif_creator` export's `_gifData`). */
+export function encodeBase64(bytes: Uint8Array): string {
     let binary = '';
     for(let i = 0; i < bytes.length; i += BASE64_ENCODE_CHUNK) {
         // eslint-disable-next-line unicorn/prefer-code-point -- builds a binary string of byte values (0-255) for btoa; code points are not involved

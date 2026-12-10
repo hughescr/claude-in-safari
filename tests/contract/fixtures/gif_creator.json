@@ -65,7 +65,8 @@
         "params": {
           "action": "export",
           "tabId": 1,
-          "download": true
+          "download": true,
+          "filename": "demo.gif"
         },
         "mcpUuid": "A1B2C3D4E5F6"
       },
@@ -77,11 +78,39 @@
         "result": {
           "tabId": 1,
           "action": "export",
-          "frameCount": 5,
-          "durationMs": 1000,
-          "gifSize": 20480,
-          "downloadId": 7,
-          "filename": "recording-abc123.gif"
+          "frameCount": 2,
+          "durationMs": 0,
+          "gifSize": 42,
+          "_gifData": "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "export-size-only",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000125",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": {
+          "action": "export",
+          "tabId": 1,
+          "download": false
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000125",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabId": 1,
+          "action": "export",
+          "frameCount": 2,
+          "durationMs": 0,
+          "gifSize": 42
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }
@@ -107,7 +136,7 @@
         "ok": false,
         "error": {
           "code": "invalid_state",
-          "message": "gif_creator: export has no frames to encode — start_recording and capture at least one frame first.",
+          "message": "gif_creator: export has no frames to encode — start_recording and capture at least one frame first (frames are captured only while the tab is the active tab of its window).",
           "data": {
             "tool": "gif_creator",
             "action": "export",

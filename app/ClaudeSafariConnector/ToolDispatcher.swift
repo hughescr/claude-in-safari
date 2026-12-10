@@ -987,8 +987,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// result's `fullOutputPath` / `path` (only ones `scope` wrote) still
     /// exist. A vanished full-output file (its content is not in the reply)
     /// gets `saveError` and the could-not-be-saved note instead of its file
-    /// fields. A vanished screenshot loses `path` and is reported as a
-    /// failed save: the
+    /// fields. A vanished screenshot or GIF export loses `path` (and a GIF its
+    /// `filename`) and is reported as a failed save: the
     /// returned error, or, for an image moved to disk for being over the
     /// inline budget (it has `imageNote` and no inline copy), `saveError`
     /// and the unsaved `imageNote` on the result.
@@ -1010,7 +1010,13 @@ final class ToolDispatcher: @unchecked Sendable {
         var error: DispatchError?
         if let path = isGone(obj["path"]) {
             obj.removeValue(forKey: "path")
-            let gone = DispatchError.internalError("computer.screenshot: the saved file was removed before the call returned: \(path)")
+            var label = "computer.screenshot"
+            if toolName == "gif_creator" {
+                // A GIF export's `filename` names the same vanished file.
+                obj.removeValue(forKey: "filename")
+                label = toolName
+            }
+            let gone = DispatchError.internalError("\(label): the saved file was removed before the call returned: \(path)")
             if obj["imageNote"] != nil {
                 logger.error("\(gone.message, privacy: .public)")
                 obj["saveError"] = .string(gone.message)
@@ -1028,12 +1034,15 @@ final class ToolDispatcher: @unchecked Sendable {
     ///      complete page content or script result never reaches the MCP
     ///      client inline; save
     ///      it and add the file fields (`persistFullOutput`).
-    ///   2. Inline image budget: a result with an image `dataUrl` (one
+    ///   2. GIF side channel: ALWAYS strip `_gifData`; for `gif_creator`, save
+    ///      the GIF and add `path` + `filename` (`persistGifExport`). A failed
+    ///      save is the step's save error (thrown at the top level).
+    ///   3. Inline image budget: a result with an image `dataUrl` (one
     ///      `MCPServer.buildContentBlocks` would lift, `InlineImage`) that does
     ///      not fit what is left of `budget` is saved and loses its
     ///      `dataUrl` (`moveImageToDisk`), whatever the tool and whether or
     ///      not `save_to_disk` was asked.
-    ///   3. Otherwise, `computer` screenshot / zoom with `save_to_disk: true`:
+    ///   4. Otherwise, `computer` screenshot / zoom with `save_to_disk: true`:
     ///      write the PNG and add `path` (`postProcessScreenshot`).
     /// Returns the processed result, what became of its `_fullOutput`, and,
     /// when a `save_to_disk` save of an image kept inline failed, the error
@@ -1042,8 +1051,11 @@ final class ToolDispatcher: @unchecked Sendable {
     private func postProcessStep(toolName: String, params: JSONValue, result: JSONValue,
                                  scope: SavedOutputStore.CallScope,
                                  images: inout InlineImageBudget, text: inout InlineTextBudget) -> StepOutcome {
-        let (stripped, fullOutput) = persistFullOutput(toolName: toolName, result: result, scope: scope,
-                                                       notes: &text.notes)
+        let (withoutFullOutput, fullOutput) = persistFullOutput(toolName: toolName, result: result, scope: scope,
+                                                                notes: &text.notes)
+        let (stripped, gifError) = persistGifExport(toolName: toolName, params: params, result: withoutFullOutput,
+                                                    scope: scope)
+        if let gifError { return StepOutcome(result: stripped, saveError: gifError, fullOutput: fullOutput) }
         if let image = InlineImage(result: stripped) {
             let bytes = image.decodedByteCount
             if !images.admit(bytes) {
@@ -1063,7 +1075,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// One result after `postProcessStep`.
     private struct StepOutcome {
         let result: JSONValue
-        /// A failed `save_to_disk` save of an image kept inline.
+        /// A failed `save_to_disk` save of an image kept inline, or a failed
+        /// `gif_creator` export save.
         let saveError: DispatchError?
         let fullOutput: FullOutputSave
     }
@@ -1313,6 +1326,14 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Tests point `screenshotStore.directoryOverride` / `nowOverride` /
     /// `pruneOverrideForTest` at fixtures.
     let screenshotStore = SavedOutputStore(policy: .screenshots)
+
+    /// Where `gif_creator` exports are saved (`Caches/recordings/`,
+    /// `SavedOutputPolicy.recordings`; see `persistGifExport`). Tests point
+    /// `directoryOverride` / `nowOverride` at fixtures.
+    let recordingStore = SavedOutputStore(policy: .recordings)
+
+    /// The GIF export cap this dispatcher applies. Test seam.
+    var gifExportLimit = ToolDispatcher.gifExportMaxBytes
 
     private func postProcessScreenshot(result: JSONValue, params: JSONValue,
                                        scope: SavedOutputStore.CallScope) throws -> JSONValue {

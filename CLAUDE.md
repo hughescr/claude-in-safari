@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 672 tests across 34 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 691 tests across 35 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -453,8 +453,15 @@ sandboxed-TCC permission model are documented in
 - **Files saved for the agent** — `app/ClaudeSafariConnector/SavedOutputStore.swift`
   is the ONE file-saving path (directory, collision-safe naming, 0600/0700,
   backup exclusion, pruning, session deletion, startup sweep), parameterised
-  by `SavedOutputPolicy` (`.screenshots`, `.pageReads`). Never write a second
-  copy. Every reply carries at most `ToolDispatcher.maxInlineTextBytes`
+  by `SavedOutputPolicy` (`.screenshots`, `.pageReads`, `.recordings`). Never
+  write a second copy. A `gif_creator` `export` GIF travels from the extension
+  in the reserved `_gifData` result field (base64, at most
+  `GIF_EXPORT_MAX_BYTES` = `ToolDispatcher.gifExportMaxBytes`, 50,000,000
+  bytes; Safari has no `downloads` API); `ToolDispatcher.persistGifExport`
+  (`GifExport.swift`, called from `postProcessStep`, so batch steps too)
+  always strips it, saves it via `.recordings` (`Caches/recordings/`, 24 h /
+  20 files / 250 MB, not session-scoped) under the call's sanitized
+  `filename`, and adds `path` / `filename` / `gifSize`. Every reply carries at most `ToolDispatcher.maxInlineTextBytes`
   (50,000) bytes of result text (mirrored by `INLINE_RESULT_MAX_BYTES` in
   `src/shared/full-output.ts`), for all tools, native results included: a
   result (or `browser_batch` step, against a running budget in step order)

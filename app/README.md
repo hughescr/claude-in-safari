@@ -613,7 +613,8 @@ app/
 │   ├── com.rungie.claude-in-safari.worker.plist  # SMAppService LaunchAgent (→ Contents/Library/LaunchAgents/)
 │   ├── ToolRegistry.swift               # Snapshot loader (P9)
 │   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
-│   ├── SavedOutputStore.swift           # The one file-saving path: screenshots/ + page-reads/ in Caches
+│   ├── SavedOutputStore.swift           # The one file-saving path: screenshots/ + page-reads/ + recordings/ in Caches
+│   ├── GifExport.swift                  # gif_creator export: saves the extension's _gifData GIF (recordings/)
 │   ├── IPCMailbox.swift                 # Unix-socket server (P9)
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
 │   ├── McpInstanceId.swift              # Per-process MCP instance identity

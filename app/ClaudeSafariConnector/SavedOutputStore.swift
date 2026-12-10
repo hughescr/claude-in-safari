@@ -63,15 +63,30 @@ struct SavedOutputPolicy: Equatable {
         sessionScoped: true
     )
 
+    /// `gif_creator` `export` GIFs (`ToolDispatcher.persistGifExport`), each at
+    /// most `ToolDispatcher.gifExportMaxBytes`. Like screenshots, not tied to
+    /// a session (a GIF is a deliverable that outlives the session that made
+    /// it): 24 hours, 20 files, 250 MB across the directory.
+    static let recordings = SavedOutputPolicy(
+        subdirectory: "recordings",
+        maxAge: 24 * 60 * 60,
+        maxCount: 20,
+        maxTotalBytes: 250_000_000,
+        fileExtensions: ["gif"],
+        filePermissions: 0o600,
+        directoryPermissions: 0o700,
+        sessionScoped: false
+    )
+
     /// The kinds whose files are tied to an MCP session.
     static let sessionScopedKinds: [SavedOutputPolicy] = [.pageReads]
 
     /// Every kind (the worker's startup sweep visits each).
-    static let allKinds: [SavedOutputPolicy] = [.screenshots, .pageReads]
+    static let allKinds: [SavedOutputPolicy] = [.screenshots, .pageReads, .recordings]
 }
 
-/// The one file-saving path for output saved for the agent (screenshots and
-/// every result too large to send inline).
+/// The one file-saving path for output saved for the agent (screenshots,
+/// `gif_creator` exports, and every result too large to send inline).
 ///
 /// `save` creates the subdirectory, opens it `O_DIRECTORY|O_NOFOLLOW` (a
 /// symlink in its place is refused before anything is written) and tightens
@@ -599,7 +614,8 @@ final class SavedOutputStore: @unchecked Sendable {
     /// (this worker's launch time): the content of a write that a crash or
     /// SIGKILL cut off between write and rename. Every write of this process
     /// holds the store lock, so none of its own temp files can be in flight.
-    /// Real screenshot files keep their normal retention (24 h / 100 files).
+    /// Real screenshot and GIF files keep their normal retention (24 h / 100
+    /// and 20 files).
     /// For every session-scoped kind, also delete every file modified before
     /// `workerStartedAt` unless it belongs to a session this worker has
     /// admitted (`isAdmittedSession`, i.e.

@@ -138,7 +138,7 @@ appear under the `mcp__claude-in-safari__*` prefix.
 | `resize_window` | Misc | implemented | |
 | `read_console_messages` | Drains | implemented | Drained from per-tab buffer populated by the content-script shim. |
 | `read_network_requests` | Drains | degraded | Only sees requests made via `fetch` / `XHR` from page JS — not browser-initiated requests (image, CSS, navigation). |
-| `gif_creator` | Capture | degraded | Captures the visible viewport only; export is deferred (frames collected, encoder TBD). |
+| `gif_creator` | Capture | degraded | Captures the visible viewport, only while the tab is the active tab of its window; no click/label overlays. `export` saves the GIF to a file in the app's Caches (up to 50 MB) and returns its `path`; Safari has no browser download. |
 | `computer` | Capture/Input | mouse fast-path: requires Accessibility; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use a dual-path strategy: trusted CGEvent via HID tap (`isTrusted: true`, `method: "native"`) when Safari is the key window and the tab URL matches; synthetic DOM events (`isTrusted: false`) otherwise. `left_click_drag` uses the same dual-path strategy as the click family. Keyboard (`type`, `key`) always uses native CGEvent (`isTrusted: true`) and requires Accessibility grant. |
 | `browser_batch` | Misc | implemented | Runs in the app: each step, in order, goes through the same path as that tool called alone (native bridge included); stops at the first error; rejects nested calls. |
 | `file_upload` | Stub | not yet | Native bridge work is deferred. |
@@ -167,9 +167,12 @@ Categories at a glance:
   in-page. Browser-initiated requests (image loads, CSS, navigation
   itself) do not appear in the drain. A mitmproxy-style companion is
   out of scope for v0.1.0.
-- **`gif_creator` is visible-viewport-only**, with frames collected but
-  encoded export deferred (frame collection is wired; the GIF encoder
-  bundle ships in a later milestone).
+- **`gif_creator` is visible-viewport-only**, records frames only while
+  the tab is the active tab of its window, and draws no overlays. Safari
+  has no `downloads` WebExtension API, so `export` saves the GIF (up to
+  50 MB) to `recordings/` in the app's sandbox Caches and returns its
+  `path`; saved GIFs are removed after 24 hours (or once there are more
+  than 20, or 250 MB).
 - **`computer` keyboard actions** (`type`, `key`) need **Accessibility**
   permission — they use native CGEvent (`isTrusted: true`). The Permissions
   pane in the .app's UI links you to System Settings; until granted, keyboard

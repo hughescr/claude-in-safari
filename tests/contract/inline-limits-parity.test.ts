@@ -8,6 +8,9 @@
  *     applies to the reply.
  *   - `FULL_OUTPUT_MAX` ↔ `ToolDispatcher.fullOutputMax`: the app re-applies
  *     the extension's cap to every `_fullOutput` it saves.
+ *   - `GIF_EXPORT_MAX_BYTES` (src/extension/capture/gif-creator.ts) ↔
+ *     `ToolDispatcher.gifExportMaxBytes` (GifExport.swift): the app re-applies
+ *     the extension's cap to every `_gifData` it saves.
  *
  * The Swift constants are read from the source, so a change on either side
  * that the other does not match fails here.
@@ -15,14 +18,17 @@
 import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { GIF_EXPORT_MAX_BYTES } from '@/extension/capture';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
-const DISPATCHER = path.join(import.meta.dir, '..', '..', 'app', 'ClaudeSafariConnector', 'ToolDispatcher.swift');
+const APP_SOURCES = path.join(import.meta.dir, '..', '..', 'app', 'ClaudeSafariConnector');
+const DISPATCHER = path.join(APP_SOURCES, 'ToolDispatcher.swift');
+const GIF_EXPORT = path.join(APP_SOURCES, 'GifExport.swift');
 
 function swiftIntConstant(source: string, name: string): number {
     const match = new RegExp(String.raw`static let ${name} = ([0-9_]+)\n`).exec(source);
     if(match?.[1] === undefined) {
-        throw new Error(`ToolDispatcher.swift: no integer literal for static let ${name}`);
+        throw new Error(`no integer literal for static let ${name}`);
     }
     return Number(match[1].replaceAll('_', ''));
 }
@@ -36,5 +42,9 @@ describe('inline limits agree between the extension and the app', () => {
 
     it('FULL_OUTPUT_MAX equals ToolDispatcher.fullOutputMax', () => {
         expect(swiftIntConstant(source, 'fullOutputMax')).toBe(FULL_OUTPUT_MAX);
+    });
+
+    it('GIF_EXPORT_MAX_BYTES equals ToolDispatcher.gifExportMaxBytes', () => {
+        expect(swiftIntConstant(readFileSync(GIF_EXPORT, 'utf8'), 'gifExportMaxBytes')).toBe(GIF_EXPORT_MAX_BYTES);
     });
 });

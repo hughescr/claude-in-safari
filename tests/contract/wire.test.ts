@@ -19,6 +19,8 @@
  */
 
 import { beforeEach, describe, expect, it } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { makeListenerSet, missingTabError, type MockListenerSet, type MockTabChangeInfo, normalLoadEvents } from '../helpers/mock-browser';
 import { isolateRefState } from '../helpers/ref-hwm';
 import { ErrorCode, InvalidStateError } from '@/errors';
@@ -31,6 +33,7 @@ import {
     buildComputerHandler,
     buildGifCreatorHandler,
     buildUploadImageHandler,
+    type GifEncoderApi,
     resetGifStateForTesting
 } from '@/extension/capture';
 import {
@@ -119,7 +122,7 @@ interface ContractBrowserOptions {
 
 interface ContractBrowser {
     tabs: {
-        get:               (tabId: number) => Promise<{ id: number, windowId?: number }>
+        get:               (tabId: number) => Promise<{ id: number, windowId?: number, active?: boolean }>
         update:            (tabId: number, props: { url: string }) => Promise<{ id: number, url: string }>
         goForward:         (tabId: number) => Promise<void>
         goBack:            (tabId: number) => Promise<void>
@@ -171,7 +174,7 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
                 if(tab === undefined) {
                     return Promise.reject(missingTabError(tabId));
                 }
-                return Promise.resolve({ id: tab.id, windowId: tab.windowId });
+                return Promise.resolve({ id: tab.id, windowId: tab.windowId, active: tab.active });
             },
             update(tabId, props) {
                 const tab = findTab(tabId);
@@ -1121,5 +1124,66 @@ describe('wire-protocol contract', () => {
             truncated:   true,
             _fullOutput: { content: text, ext: 'txt', truncated: false },
         });
+    });
+
+    /**
+     * `gif_creator` `export`: the GIF's bytes travel to the app in the
+     * reserved `_gifData` field (base64), round-tripping through the wire
+     * envelope unchanged; `download: false` sends only `gifSize`. Each result
+     * equals its example in `tests/contract/fixtures/gif_creator.json`
+     * ("export-ok", "export-size-only").
+     */
+    it('gif_creator export results round-trip as their fixture examples', async () => {
+        const fixture = JSON.parse(readFileSync(path.join(import.meta.dir, 'fixtures', 'gif_creator.json'), 'utf8')) as {
+            examples: { name: string, request: ToolRequest, responseOk?: ToolResponseOk }[]
+        };
+        const gifBytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+        const encoder: GifEncoderApi = {
+            create: () => {
+                let finished: ((blob: Blob) => void) | undefined;
+                return {
+                    addFrame: () => undefined,
+                    on:       (_event, cb) => {
+                        finished = cb;
+                    },
+                    render: () => finished?.(new Blob([gifBytes], { type: 'image/gif' })),
+                };
+            },
+        };
+        const { registry: baseRegistry } = buildContractRegistry();
+        const registry: ToolRegistry = {
+            ...baseRegistry,
+            gif_creator: buildGifCreatorHandler({
+                browser:  makeContractBrowser(),
+                timerApi: { setInterval: () => 0, clearInterval: () => undefined, now: () => SEED_TIMESTAMP },
+                encoder,
+                platform: {
+                    getResourceUrl: p => p,
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- stub drawable; the encoder stub never reads it
+                    decodeFrame:    () => Promise.resolve({ frame: {} as any, width: 1, height: 1 }),
+                },
+            }),
+        };
+        const call = async (request: ToolRequest): Promise<ToolResponseOk> => {
+            const responses: ToolResponse[] = [];
+            await dispatch(parseEnvelope(structuredClone(request)), (r) => {
+                responses.push(r);
+            }, { registry });
+            const reparsed = parseEnvelope(structuredClone(responses[0]));
+            expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+            return reparsed as ToolResponseOk;
+        };
+        const base = { v: PROTOCOL_VERSION, kind: 'tool_request', mcpUuid: CONTRACT_MCP_UUID, tool: 'gif_creator' } as const;
+        // Two frames: the initial one and the final one.
+        await call({ ...base, id: 'gif-start', params: { action: 'start_recording', tabId: 1 } });
+        await call({ ...base, id: 'gif-stop', params: { action: 'stop_recording', tabId: 1 } });
+        for(const name of ['export-ok', 'export-size-only']) {
+            const example = fixture.examples.find(e => e.name === name);
+            if(example?.responseOk === undefined) {
+                throw new Error(`fixture example ${name} missing`);
+            }
+            const ok = await call(example.request);
+            expect(ok.result).toEqual(example.responseOk.result);
+        }
     });
 });
