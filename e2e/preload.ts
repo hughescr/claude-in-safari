@@ -8,12 +8,16 @@
  *      If it IS a TTY, we print a prominent warning and require the user to type
  *      `yes` on `/dev/tty` before proceeding. There is NO env-var override.
  *   2. Start the loopback fixture server once.
- *   3. Connect ONE MCP client over the SHIM path and run preflight (skip-not-fail).
+ *   3. Connect ONE MCP client over the SHIM path and run preflight. The human
+ *      has confirmed a real run by now, so a preflight failure FAILS the run:
+ *      `beforeAll` throws, and every `gatedIt` fails with the reason and its
+ *      remediation.
  *   4. Install SIGINT/SIGTERM + exit handlers that tear down the spawned binary.
  *   5. `afterAll`: close client + transport + fixture server, remove handlers.
  *
- * On any skip path we set a module-global skip reason (read by the tool-test
- * files through `context.getSkipReason()`); no Safari is touched.
+ * The TTY gate is the only skip path: it sets a module-global skip reason
+ * (read by the tool-test files through `context.topLevelSkipReason()`), and
+ * no Safari is touched.
  */
 
 import { openSync, readSync, closeSync } from 'node:fs';
@@ -24,6 +28,7 @@ import {
     clearContext,
     installContext,
     restoreFrontmostApp,
+    setPreflightFailure,
     setSkipReason
 } from './harness/context';
 import { FixtureServer } from './harness/fixture-server';
@@ -128,9 +133,9 @@ function passesTtyGate(): boolean {
               + 'drives the real mouse/keyboard and only runs from an interactive '
               + 'terminal where you can confirm. (Agents, CI, and piped input skip.)';
         warn(['', reason, '']);
-        // topLevel: this runs synchronously at preload top-level, so test files
-        // can `describe.skip` on it (see context.gatedDescribe).
-        setSkipReason(reason, true);
+        // This runs synchronously at preload top-level, so test files can
+        // `describe.skip` on it (see context.gatedDescribe).
+        setSkipReason(reason);
         return false;
     }
 
@@ -140,7 +145,7 @@ function passesTtyGate(): boolean {
     if(answer !== 'yes') {
         const reason = `E2E suite skipped: confirmation was "${answer}" (not "yes").`;
         warn(['', reason, '']);
-        setSkipReason(reason, true);
+        setSkipReason(reason);
         return false;
     }
     return true;
@@ -183,8 +188,8 @@ function installSignalHandlers(): void {
 // → test body. The gate must set its skip reason BEFORE the test files'
 // top-level code runs, so a non-TTY / declined run is visible the instant the
 // suite loads and nothing async (connect/spawn) is even attempted. The async
-// preflight, which cannot run synchronously, stays in `beforeAll` below and its
-// skip reason is consumed at *runtime* by the per-test guard (`gatedIt`).
+// preflight, which cannot run synchronously, stays in `beforeAll` below; its
+// failure is recorded for the per-test guard (`gatedIt`), which then fails.
 const ttyGatePassed = passesTtyGate();
 
 /** Return the current time as a compact ISO-8601 string (millisecond precision). */
@@ -214,37 +219,37 @@ beforeAll(async () => {
     fixture = new FixtureServer();
     fixture.start();
 
-    // 4. Connect + preflight (skip-not-fail).
+    // 4. Connect + preflight. The run was confirmed, so a failure here FAILS
+    //    it: record the reason for every gatedIt, then throw.
     try {
         const result = await runPreflight();
         client = result.client;
         installContext(client, fixture.baseUrl);
     } catch (err) {
-        if(err instanceof PreflightError) {
-            const reason = `E2E suite skipped (${err.status}): ${err.message}\n  → ${err.remediation}`;
-            warn(['', reason, '']);
-            setSkipReason(reason);
-            // Tear down the fixture server; nothing else holds the binary.
-            fixture.stop();
-            fixture = undefined;
-            // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
-            console.error(`[${ts()}] ── beforeAll done (skipped — preflight ${err.status})`);
-            return;
-        }
-        // Unexpected (non-preflight) error — skip with the raw message rather
-        // than failing the whole suite red on a setup hiccup.
-        const reason = `E2E suite skipped (unexpected preflight error): ${errMessage(err)}`;
+        const reason = preflightFailureReason(err);
         warn(['', reason, '']);
-        setSkipReason(reason);
+        setPreflightFailure(reason);
+        // Tear down the fixture server; nothing else holds the binary.
         fixture.stop();
         fixture = undefined;
         // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
-        console.error(`[${ts()}] ── beforeAll done (skipped — unexpected error)`);
-        return;
+        console.error(`[${ts()}] ── beforeAll FAILED (preflight)`);
+        throw new Error(reason, { cause: err });
     }
     // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
     console.error(`[${ts()}] ── beforeAll done (context ready)`);
 });
+
+/**
+ * The failure message for a preflight error: its category, message and
+ * remediation for a {@link PreflightError}, the raw message otherwise.
+ */
+function preflightFailureReason(err: unknown): string {
+    if(err instanceof PreflightError) {
+        return `E2E run FAILED (preflight ${err.status}): ${err.message}\n  → ${err.remediation}`;
+    }
+    return `E2E run FAILED (unexpected preflight error): ${errMessage(err)}`;
+}
 
 /** Stringify an unknown caught value without risking `[object Object]`. */
 function errMessage(err: unknown): string {

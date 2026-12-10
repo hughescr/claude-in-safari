@@ -89,6 +89,16 @@ const FORM_HTML = htmlDoc(
   function mirrorName() { mirror.textContent = nameEl.value; }
   nameEl.addEventListener('input', mirrorName);
   nameEl.addEventListener('change', mirrorName);
+  // Every input/change event on a form control, as "<id>:<type>", in
+  // arrival order (form_input must fire them like a user edit would).
+  window.__e2eFormEvents = [];
+  ['name', 'email', 'agree', 'color', 'colors'].forEach(function (id) {
+    ['input', 'change'].forEach(function (type) {
+      document.getElementById(id).addEventListener(type, function () {
+        window.__e2eFormEvents.push(id + ':' + type);
+      });
+    });
+  });
 
   document.getElementById('form').addEventListener('submit', function () {
     var colorsEl = document.getElementById('colors');
@@ -145,12 +155,29 @@ function networkHtml(origin: string): string {
     );
 }
 
+/**
+ * /click — a button (`#clickme`) whose mouse events are recorded, plus an
+ * empty, unselectable drag pad (`#dragpad`, viewport 0,120 → 400,420) for the
+ * `left_click_drag` tests.
+ *
+ *   - `window.__e2eMouse`: every mousedown / mouseup / click / dblclick /
+ *     contextmenu / mouseover / mouseenter / mousemove on `#clickme`.
+ *   - `window.__e2eDrag`: every mousedown / mousemove / mouseup anywhere in
+ *     the page (window, capture phase).
+ *
+ * Each record carries `type`, `button`, `buttons`, `isTrusted`, `clientX`,
+ * `clientY` and the four modifier flags.
+ */
 const CLICK_HTML = htmlDoc(
     'E2E Click',
-    '',
+    `<style>
+  #dragpad { position: absolute; left: 0; top: 120px; width: 400px; height: 300px;
+             background: #eee; user-select: none; -webkit-user-select: none; }
+</style>`,
     `<button id="clickme">Click me</button>
 <div id="count">0</div>
 <ul id="log"></ul>
+<div id="dragpad"></div>
 <script>
 (function () {
   window.__e2eClicks = 0;
@@ -174,16 +201,27 @@ const CLICK_HTML = htmlDoc(
   });
   // Every mouse event the click tests assert on, in arrival order, with the
   // fields the UI Events spec pins down (read back as JSON by the tests).
+  function record(e) {
+    return {
+      type: e.type,
+      button: e.button,
+      buttons: e.buttons,
+      isTrusted: e.isTrusted,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      ctrlKey: e.ctrlKey,
+      shiftKey: e.shiftKey,
+      altKey: e.altKey,
+      metaKey: e.metaKey
+    };
+  }
   window.__e2eMouse = [];
-  ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'].forEach(function (type) {
-    btn.addEventListener(type, function (e) {
-      window.__e2eMouse.push({
-        type: e.type,
-        button: e.button,
-        buttons: e.buttons,
-        isTrusted: e.isTrusted
-      });
-    });
+  ['mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'mouseover', 'mouseenter', 'mousemove'].forEach(function (type) {
+    btn.addEventListener(type, function (e) { window.__e2eMouse.push(record(e)); });
+  });
+  window.__e2eDrag = [];
+  ['mousedown', 'mousemove', 'mouseup'].forEach(function (type) {
+    window.addEventListener(type, function (e) { window.__e2eDrag.push(record(e)); }, true);
   });
 })();
 </script>`
@@ -220,7 +258,8 @@ const SCROLL_HTML = htmlDoc(
 const BATCH_HTML = htmlDoc(
     'E2E Batch',
     '',
-    `<input id="bi" type="text">
+    `<h1>BATCH_MARKER</h1>
+<input id="bi" type="text" placeholder="Batch input">
 <div id="bresult"></div>
 <script>
 (function () {
@@ -268,15 +307,27 @@ const UPLOAD_HTML = htmlDoc(
 (function () {
   // Mirror the file input's selection into observable DOM nodes so a tool can
   // verify upload_image populated the input via read_page / javascript_tool.
+  // The first file's MIME type, size and first 8 bytes (read with
+  // arrayBuffer(), comma-joined decimals) land in window.__e2eUpload{Type,
+  // Size,Magic}; __e2eUploadMagic is set last, once the read completes.
   var input = document.getElementById('file');
   var count = document.getElementById('filecount');
   var name = document.getElementById('filename');
   function mirror() {
     var files = input.files;
+    var first = (files && files[0]) ? files[0] : null;
     count.textContent = String(files ? files.length : 0);
-    name.textContent = (files && files[0]) ? files[0].name : '';
+    name.textContent = first ? first.name : '';
     window.__e2eUploadCount = files ? files.length : 0;
-    window.__e2eUploadName = (files && files[0]) ? files[0].name : '';
+    window.__e2eUploadName = first ? first.name : '';
+    window.__e2eUploadType = first ? first.type : '';
+    window.__e2eUploadSize = first ? first.size : 0;
+    window.__e2eUploadMagic = '';
+    if (first) {
+      first.arrayBuffer().then(function (buf) {
+        window.__e2eUploadMagic = Array.prototype.join.call(new Uint8Array(buf.slice(0, 8)), ',');
+      });
+    }
   }
   input.addEventListener('input', mirror);
   input.addEventListener('change', mirror);
@@ -306,34 +357,70 @@ ${pickMeButtons}`
 );
 
 /**
- * /modkeys — a text input whose keydown events are recorded into
- * `window.__e2eModLog` as JSON objects: `{key, ctrlKey, shiftKey, altKey, metaKey}`.
+ * /modkeys — the keyboard fixture: two text inputs (`#k1`, then `#k2` in tab
+ * order). Every keydown / keypress / keyup anywhere in the page (window,
+ * capture phase) is recorded into `window.__e2eKeys` as
+ * `{type, key, isTrusted, target, ctrlKey, shiftKey, altKey, metaKey}`
+ * (`target` is the event target's id).
  *
- * Used to assert that `computer` actions with a `modifiers` param (or
- * key-chord strings like "cmd+a") deliver the documented modifier flags to
- * the page on the native path. The stable on-page marker is "MODKEYS_MARKER".
+ * Used to assert that `computer` `type` / `key` deliver real keystrokes
+ * (`isTrusted: true`) to the focused field, that a chord such as "cmd+a"
+ * carries its modifier flags, and that `Tab` moves focus. The stable on-page
+ * marker is "MODKEYS_MARKER".
  */
 const MODKEYS_MARKER = 'MODKEYS_MARKER';
 const MODKEYS_HTML = htmlDoc(
     'E2E Mod Keys',
     '',
     `<h1>${MODKEYS_MARKER}</h1>
-<input id="mk" type="text">
+<input id="k1" type="text">
+<input id="k2" type="text">
 <script>
 (function () {
-  window.__e2eModLog = [];
-  document.getElementById('mk').addEventListener('keydown', function (e) {
-    window.__e2eModLog.push(JSON.stringify({
-      key:      e.key,
-      ctrlKey:  e.ctrlKey,
-      shiftKey: e.shiftKey,
-      altKey:   e.altKey,
-      metaKey:  e.metaKey
-    }));
+  window.__e2eKeys = [];
+  ['keydown', 'keypress', 'keyup'].forEach(function (type) {
+    window.addEventListener(type, function (e) {
+      window.__e2eKeys.push({
+        type: e.type,
+        key: e.key,
+        isTrusted: e.isTrusted,
+        target: (e.target && e.target.id) || '',
+        ctrlKey: e.ctrlKey,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        metaKey: e.metaKey
+      });
+    }, true);
   });
 })();
 </script>`
 );
+
+/** A colour accepted by the /swatch route: six hex digits, no `#`. */
+const HEX_COLOUR = /^[\da-f]{6}$/i;
+
+/**
+ * /swatch?bg=<hex>&block=<hex> — a page whose whole viewport is the solid
+ * colour `bg`, with one `block`-coloured square `#block` at viewport
+ * (200, 100) → (300, 200) (CSS pixels). No text, no scrollbars. The capture
+ * tests decode screenshot / zoom pixels to prove WHICH tab and WHICH region
+ * was captured. Colours default to red (bg) and blue (block); a malformed
+ * colour falls back to its default. Title: "E2E Swatch".
+ */
+function swatchHtml(url: URL): string {
+    const bg = url.searchParams.get('bg') ?? '';
+    const block = url.searchParams.get('block') ?? '';
+    const bgColour = HEX_COLOUR.test(bg) ? bg : 'ff0000';
+    const blockColour = HEX_COLOUR.test(block) ? block : '0000ff';
+    return htmlDoc(
+        'E2E Swatch',
+        `<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #${bgColour}; }
+  #block { position: absolute; left: 200px; top: 100px; width: 100px; height: 100px; background: #${blockColour}; }
+</style>`,
+        '<div id="block"></div>'
+    );
+}
 
 /** `count` paragraphs of 88 ASCII characters each (`innerText` adds a blank line between them). */
 function bigParagraphs(count: number): string {
@@ -411,6 +498,9 @@ function routeResponse(url: URL, origin: string): Response | undefined {
     switch(url.pathname) {
         case '/network': {
             return new Response(networkHtml(origin), { headers: htmlHeaders() });
+        }
+        case '/swatch': {
+            return new Response(swatchHtml(url), { headers: htmlHeaders() });
         }
         case '/echo': {
             const tag = url.searchParams.get('tag') ?? '';

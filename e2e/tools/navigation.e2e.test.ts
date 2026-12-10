@@ -28,19 +28,13 @@
  *     windowId, index, url}`; `tabs_close {tabId}` → `{tabId, closed:true}` and
  *     `tab_not_found` on a double-close; `tabs_context {}` → `{tabs:[...]}` with
  *     entries `{tabId, windowId, url, title, active, index}`.
- *   - `src/extension/tabs/resize.ts` + `app/.../ToolDispatcher.swift`
- *     (`dispatchResizeWindowNatively` ~1985-2010) — params `{width, height,
- *     tabId}` (all required); the production (shim/worker) path is intercepted
- *     by `tryNativeDispatch` and served by the native `WindowControlBridge`,
- *     returning `{width, height, tabId}`. The native path resizes Safari's
- *     FRONT window, with `tabId` targeting split into two cases by
- *     `targetWindowForResize`: a genuinely UNKNOWN tabId (the JS resolve hop's
- *     `tryLookupTabURL` THROWS `TabNotFoundError`) re-throws as a hard
- *     `tab_not_found` — honouring the published `resize_window` contract — while
- *     a real tab that simply has no readable URL yet (about:blank during load;
- *     `tryLookupTabURL` RETURNS undefined) stays BEST-EFFORT and the front
- *     window is resized anyway. So the native path DOES raise `tab_not_found`
- *     for an unknown tabId, but NOT for an about:blank no-URL tab.
+ *   - `resize_window` (its Safari note in `ToolRegistry.swift`) — params
+ *     `{width, height, tabId}` (all required); the app resizes the window of
+ *     `tabId` with AppleScript and returns `{windowId, tabId, width, height}`,
+ *     `width`/`height` MEASURED after the resize. `tabId` must be the selected
+ *     tab of its window (else `tab_mismatch`, nothing resized); an unknown
+ *     tabId is `tab_not_found`. The tests check the measured size against
+ *     the page's `window.outerWidth/outerHeight`; `windowId` is not asserted.
  *   - `src/errors/codes.ts` — `invalid_url`, `tab_not_found` codes.
  *   - `tests/fixtures/tool-schemas.snapshot.json` — required param keys.
  *   - `tests/contract/wire.test.ts` ~410-705 — param coverage mirror.
@@ -50,8 +44,8 @@
  */
 
 import { expect } from 'bun:test';
-import { expectOk, expectToolError, pollUntil, readBackString } from '../harness/assertions';
-import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
+import { expectOk, expectToolError, pollUntil, readBackNumber, readBackString } from '../harness/assertions';
+import { closeTab, gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
 
 /** Poll budget for a `navigate` readback (a load that outlasted navigate's wait). */
 const NAV_POLL = { timeoutMs: 20_000, intervalMs: 250 } as const;
@@ -122,7 +116,7 @@ gatedDescribe('tabs_context', () => {
 gatedDescribe('resize_window', () => {
     resizeWindowHappyTest();
     resizeWindowUnknownTabTest();
-    resizeWindowAboutBlankBestEffortTest();
+    resizeWindowNotSelectedTest();
 });
 
 // ─── navigate ────────────────────────────────────────────────────────────────
@@ -232,17 +226,22 @@ function navigateTabNotFoundTest(): void {
 // ─── tabs_create / tabs_close ───────────────────────────────────────────────
 
 function tabsCreateTest(): void {
-    gatedIt('tabs_create returns a numeric tabId + windowId', async () => {
+    gatedIt('tabs_create opens a real tab: its tabId + windowId appear in tabs_context', async () => {
         const client = getClient();
         const data = expectOk(await client.callTool('tabs_create', {})) as Record<string, unknown>;
-        const tabId = data.tabId;
-        const windowId = data.windowId;
-        expect(typeof tabId).toBe('number');
-        expect(typeof windowId).toBe('number');
-        // Clean up the tab we just opened (this suite does not use withTab here
-        // because the assertion target IS the create result).
-        if(typeof tabId === 'number') {
-            await client.callTool('tabs_close', { tabId });
+        const { tabId, windowId } = data;
+        if(typeof tabId !== 'number' || typeof windowId !== 'number') {
+            throw new TypeError(`tabs_create returned no numeric tabId/windowId: ${JSON.stringify(data)}`);
+        }
+        try {
+            const context = expectOk(await client.callTool('tabs_context', {})) as { tabs?: unknown };
+            const entries = (context.tabs as unknown[]).filter(isContextEntry);
+            const ours = entries.find(e => e.tabId === tabId);
+            expect(ours?.windowId).toBe(windowId);
+        } finally {
+            // This test does not use withTab because the assertion target IS
+            // the create result.
+            await closeTab(tabId);
         }
     });
 }
@@ -324,47 +323,70 @@ function tabsContextTest(): void {
 
 // ─── resize_window ──────────────────────────────────────────────────────────
 
+/** Allowed difference (px) between a requested / reported window size and the page's `outerWidth/outerHeight`. */
+const WINDOW_SIZE_TOLERANCE_PX = 4;
+
+/** Two window sizes small enough for any Mac screen, and different in both dimensions. */
+const RESIZE_SIZES = [
+    { width: 1100, height: 720 },
+    { width: 900, height: 640 },
+] as const;
+
+/** The window size the page in `tabId` sees. */
+async function outerSize(tabId: number): Promise<{ width: number, height: number }> {
+    return {
+        width:  await readBackNumber(tabId, 'window.outerWidth'),
+        height: await readBackNumber(tabId, 'window.outerHeight'),
+    };
+}
+
+/** True when `a` and `b` agree within {@link WINDOW_SIZE_TOLERANCE_PX} in both dimensions. */
+function sameSize(a: { width: number, height: number }, b: { width: number, height: number }): boolean {
+    return Math.abs(a.width - b.width) <= WINDOW_SIZE_TOLERANCE_PX
+      && Math.abs(a.height - b.height) <= WINDOW_SIZE_TOLERANCE_PX;
+}
+
+/**
+ * Resize the window of `tabId` to `want` and assert the effect: the reported
+ * (measured) `width`/`height` are the requested size, and the page's
+ * `window.outerWidth/outerHeight` match them. `windowId` is not asserted here.
+ */
+async function resizeAndCheck(tabId: number, want: { width: number, height: number }): Promise<void> {
+    const data = expectOk(
+        await getClient().callTool('resize_window', { ...want, tabId })
+    ) as { width?: unknown, height?: unknown, tabId?: unknown };
+    expect(data.tabId).toBe(tabId);
+    const reported = { width: Number(data.width), height: Number(data.height) };
+    expect(sameSize(reported, want), `reported ${JSON.stringify(reported)} vs requested ${JSON.stringify(want)}`).toBe(true);
+    // The page sees the new size (it may arrive a moment after the call).
+    await pollUntil(async () => sameSize(await outerSize(tabId), reported), NAV_POLL);
+}
+
 function resizeWindowHappyTest(): void {
-    gatedIt('resize_window applies the requested width + height', async () => {
+    gatedIt('resize_window resizes the real window to each requested size', async () => {
         await withTab(async (tabId) => {
-            const client = getClient();
-            // Give the tab a real page so the native window-targeting URL match
-            // has something to resolve before the resize.
-            const url = `${getBaseUrl()}/basic?resize=ok`;
-            await navigateTo(tabId, url, '/basic?resize=ok');
+            // A unique URL, so this tab's window is the only one showing it.
+            const url = `${getBaseUrl()}/basic?resize=${Date.now().toString()}`;
+            await navigateTo(tabId, url, url.slice(getBaseUrl().length));
             await waitForPageText(tabId, 'Hello E2E');
-
-            const data = expectOk(
-                await client.callTool('resize_window', { width: 1024, height: 768, tabId })
-            ) as { width?: unknown, height?: unknown };
-            expect(data.width).toBe(1024);
-            expect(data.height).toBe(768);
-
-            // Side-effect cross-check: the page's own viewport reflects the new
-            // window size. We don't pin exact innerWidth (chrome insets vary),
-            // only that the inner viewport is non-trivial and plausibly the
-            // resized window — proves the resize reached the real window, not
-            // just the echoed args.
-            const innerW = await readBackString(tabId, 'String(window.innerWidth)');
-            expect(Number(innerW)).toBeGreaterThan(0);
+            const original = await outerSize(tabId);
+            try {
+                for(const size of RESIZE_SIZES) {
+                    await resizeAndCheck(tabId, size);
+                }
+            } finally {
+                // Courtesy: put the user's window back to its size.
+                await getClient().callTool('resize_window', { ...original, tabId });
+            }
         });
     });
 }
 
 function resizeWindowUnknownTabTest(): void {
     gatedIt('resize_window with an unknown tabId is a tab_not_found error', async () => {
-        // PRODUCTION-PATH CONTRACT: resize_window is intercepted by the Swift
-        // `tryNativeDispatch` and served by `dispatchResizeWindowNatively`,
-        // which targets the window owning `tabId` via `targetWindowForResize`.
-        // A genuinely UNKNOWN tabId makes the JS resolve hop's `tryLookupTabURL`
-        // THROW `TabNotFoundError`, which `targetWindowForResize` re-throws as a
-        // hard `tab_not_found` (it no longer silently falls back to the front
-        // window). This honours the published `resize_window` contract, mirroring
-        // `navigate` / `tabs_close`'s `tab_not_found` on an unknown tabId.
-        //
-        // width/height are still required by `parsePositiveInt`, which runs
-        // BEFORE any targeting — so they are supplied here to ensure the call
-        // reaches the targeting hop (param validation would otherwise mask it).
+        // An unknown tabId is `tab_not_found`, as for `navigate` / `tabs_close`;
+        // nothing is resized. width/height are valid so the call reaches the
+        // tab lookup (param validation would otherwise mask it).
         const res = await getClient().callTool(
             'resize_window', { width: 1024, height: 768, tabId: 999_999 }
         );
@@ -372,28 +394,24 @@ function resizeWindowUnknownTabTest(): void {
     });
 }
 
-function resizeWindowAboutBlankBestEffortTest(): void {
-    gatedIt('resize_window on a real about:blank tab still best-effort resizes', async () => {
-        // SURVIVOR CASE for the tab_not_found fix: a REAL, live tab must stay
-        // BEST-EFFORT even when the AE window-reorder can't find a match. The
-        // unknown-tabId fix ONLY re-throws when the JS resolve hop's
-        // `tryLookupTabURL` THROWS `TabNotFoundError` ("no tab with id …"). A
-        // genuine tab whose id resolves — whether its URL is empty mid-load or
-        // the literal `about:blank` (which won't match any Safari window's
-        // current-tab URL) — does NOT throw, so `targetWindowForResize` falls
-        // through to the best-effort branch and the front window is resized
-        // anyway. The call SUCCEEDS, proving the fix did not regress the
-        // legitimate "tab exists, no useful match URL" branch.
-        await withTab(async (tabId) => {
-            // Navigate the tab to about:blank so it is a genuine live tab whose
-            // resolve succeeds but whose URL won't drive a window match.
-            await getClient().callTool('navigate', { url: 'about:blank', tabId });
+function resizeWindowNotSelectedTest(): void {
+    gatedIt('resize_window for a tab that is not its window\'s selected tab is tab_mismatch and resizes nothing', async () => {
+        // The Safari note: `tabId` must be the selected tab of its window;
+        // otherwise the call fails with `tab_mismatch`
+        // (`data.reason: tab_not_selected_in_window`) and resizes nothing.
+        await withTab(async (backTab) => {
+            await waitForPageText(backTab, 'Hello E2E');
+            // The tab opened second is the selected one in the same window.
+            await withTab(async (frontTab) => {
+                await waitForPageText(frontTab, 'Hello E2E');
+                const before = await outerSize(frontTab);
+                const target = sameSize(before, RESIZE_SIZES[0]) ? RESIZE_SIZES[1] : RESIZE_SIZES[0];
 
-            const data = expectOk(await getClient().callTool(
-                'resize_window', { width: 1024, height: 768, tabId }
-            )) as { width?: unknown, height?: unknown };
-            expect(data.width).toBe(1024);
-            expect(data.height).toBe(768);
-        });
+                const res = await getClient().callTool('resize_window', { ...target, tabId: backTab });
+                const errData = expectToolError(res, 'tab_mismatch') as { reason?: unknown };
+                expect(errData.reason).toBe('tab_not_selected_in_window');
+                expect(await outerSize(frontTab)).toEqual(before);
+            }, `${getBaseUrl()}/basic?resize=front-${Date.now().toString()}`);
+        }, `${getBaseUrl()}/basic?resize=back-${Date.now().toString()}`);
     });
 }

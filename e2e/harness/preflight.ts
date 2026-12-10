@@ -1,10 +1,12 @@
 /**
  * Preflight checks — decide whether the machine is set up to run the real
- * Safari-driving suite, and if not, WHY (so the preload can skip with an
- * actionable message instead of failing).
+ * Safari-driving suite, and if not, WHY (so the preload can fail the run with
+ * an actionable message).
  *
- * The suite is skip-not-fail by design: a developer machine that hasn't been
- * built/installed/granted should report a clean skip, never a red suite.
+ * The preflight runs only after the human confirmed a real run at the TTY
+ * gate, so a machine that hasn't been built/installed/granted FAILS the run
+ * (every test red with the category and remediation below); it never passes
+ * silently.
  *
  * Three gated stages, each mapping to a {@link PreflightStatus} on failure:
  *   1. binary present + executable           → `NOT_INSTALLED`
@@ -52,7 +54,7 @@ export interface PreflightOk {
     client: E2EClient
 }
 
-/** Per-category remediation text, printed once by the preload on skip. */
+/** Per-category remediation text, part of the preload's failure message. */
 const REMEDIATION: Record<Exclude<PreflightStatus, 'PASS'>, string> = {
     NOT_INSTALLED:
         'Install the connector: run `app/scripts/build-and-install.sh`, which builds, '

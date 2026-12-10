@@ -66,9 +66,10 @@ to run it.
    surface the system permission prompts.
 
 If any precondition is missing, the **preflight** classifies the failure and
-skips the whole suite with a one-line remediation (it never fails red on a
-not-set-up machine). Categories: `NOT_INSTALLED`, `WORKER_UNREACHABLE`,
-`WRONG_BINARY`, `EXTENSION_NOT_CONNECTED`, `EXTENSION_ERROR`.
+**fails** the run: you confirmed a real run, so every test goes red with the
+category and a one-line remediation (it never passes silently). Categories:
+`NOT_INSTALLED`, `WORKER_UNREACHABLE`, `WRONG_BINARY`,
+`EXTENSION_NOT_CONNECTED`, `EXTENSION_ERROR`.
 
 ## How to run
 
@@ -118,12 +119,14 @@ hermetic:
   content/URL appears before asserting, to cover that slow case. A readiness
   poll must not use `get_page_text`'s `text`: on a page whose text is over the
   50,000-byte inline limit the result carries no `text` (it is filed).
-- `computer` click/type results can **silently** fall back from trusted-native
-  delivery to synthetic DOM events; tests prove delivery via a **page
-  side-effect** read-back (a counter / input value the fixture records), never
-  the tool return value.
-- A transient `tab_activation_lost` (multi-window contention) is **retried**,
-  not failed, by wrapping side-effect reads in `pollUntil`.
+- `computer` mouse results fall back from trusted-native delivery to
+  synthetic DOM events when Safari is not the key window; the tests set the
+  foreground themselves (Safari, then Finder) and prove delivery, and which
+  path delivered it, via a **page side-effect** read-back (the event logs and
+  counters the fixtures record, including `isTrusted`), never the tool return
+  value alone.
+- A transient `tab_activation_lost` (multi-window contention) is **retried**
+  a bounded number of times; still failing after the retries fails the test.
 - Per-tab console/network buffers **bleed** across navigations and cases; each
   test opens its own tab via `withTab` and uses unique per-case tokens. Refs do
   not bleed: a ref resolves only in the tab that issued it, numbers are never
@@ -132,8 +135,13 @@ hermetic:
   `ref_stale`, never a silent match.
 - `tabs_context` returns **all** of your real Safari tabs; tests filter to their
   own tabId and never assert a total tab count.
-- One test navigates to `https://example.com`; it is resilient to transient
-  network/DNS failure (tolerates/skips rather than failing the suite).
+- One test navigates to `https://example.com`. The test file probes
+  example.com from the test process when it loads; only if this machine cannot
+  reach it is that test registered as skipped (the reason is in its name).
+  Otherwise it asserts unconditionally.
+- The `resize_window` test resizes your front Safari window and puts it back
+  at its original size afterwards; the window stays moved to the top-left
+  corner of the screen.
 
 ## Layout
 
@@ -146,14 +154,16 @@ e2e/
     config.ts              binary-path resolution + timeout/host constants
     mcp-client.ts          E2EClient + ToolResult (the frozen client surface)
     fixture-server.ts      loopback HTTP fixtures (no CSP, no-store) + routes
-    preflight.ts           skip-not-fail preflight + categories + remediation
-    context.ts             getClient/getBaseUrl/withTab + gatedDescribe/gatedIt
-                           + the exercised-tool-name recorder
+    preflight.ts           preflight stages + failure categories + remediation
+    context.ts             getClient/getBaseUrl/withTab + gatedDescribe/gatedIt/
+                           gatedItUnless + foreground control
     assertions.ts          expectOk/expectToolError/pollUntil/readBack* helpers
+    page.ts                waitForTitle/refByElementId + shared poll budgets
+    png.ts                 minimal PNG decoder for the screenshot/zoom checks
   tools/
-    *.e2e.test.ts          the per-tool suites (added incrementally)
+    *.e2e.test.ts          the per-tool suites
 ```
 
-Per-tool files import **only** from `harness/context` and `harness/assertions`
-(never `bun:test`'s `describe`/`it` directly — use `gatedDescribe`/`gatedIt` so
-both skip paths are honored).
+Per-tool files import from `harness/` (never `bun:test`'s `describe`/`it`
+directly — use `gatedDescribe`/`gatedIt` so the TTY-gate skip and the
+preflight failure are honored).

@@ -15,33 +15,22 @@
  *   - `read_network_requests` → `{ requests: Entry[], cleared: boolean }`,
  *     each entry `{ t, type: 'fetch'|'xhr', method, url, status?, … }`.
  *     Params: `tabId` (req), `urlPattern`, `excludeHosts`, `limit`, `clear`.
- *   - `pattern` matching is worker-backed (`regex-worker.js`, which ships in
- *     `app/Extension/Resources/` and is spawned via `new Worker(runtime.getURL
- *     (...))`). The published description tells the model to ALWAYS pass
- *     `pattern` (it is the filter), so a VALID pattern must NEVER report a
- *     bad-parameter error. When the off-thread worker is unavailable — whether
- *     it could NEVER be constructed (no `Worker` ctor / no `runtime.getURL`) OR
- *     it WAS constructed but its `error` event fired at runtime — the handler
- *     maps BOTH to the same documented `regex_worker` DEGRADATION:
- *     `not_supported` with `requires: regex_worker` (see
- *     `src/extension/drains/handlers.ts`). So the pattern case accepts SUCCESS
- *     (filtering worked) OR `not_supported`. The `regex_worker` capability is
- *     promoted to a top-level `error.requires` sibling and STRIPPED from
- *     `error.data` by `SafariConnectorError.toJSON`; the Swift MCP boundary now
- *     threads it into `_meta.requires` (readable as `res.errorRequires`), so on
- *     the `not_supported` arm we assert the CODE AND the capability token
- *     structurally. `invalid_params` is reserved
- *     for genuinely malformed input or a catastrophic-backtracking watchdog
- *     timeout — neither of which a trivially-valid pattern like 'E2E_ERROR' can
- *     trigger — so it is NOT an accepted outcome for this case.
- *   - Buffers PERSIST across navigation and bleed between cases sharing a tab,
- *     so every case opens its own tab via `withTab`.
+ *   - `pattern` is a regex (the upstream description; the published contract
+ *     tells the model to ALWAYS pass it). On Safari it is matched in an
+ *     off-thread worker (`regex-worker.js`); a valid pattern must filter. The
+ *     `not_supported` / `regex_worker` degradation exists for a runtime with
+ *     no worker at all, which the shipped extension on Safari is not, so the
+ *     pattern case requires success.
+ *   - `limit: N` keeps the N MOST RECENT entries (network: the Safari note;
+ *     console: the same tail slice, `handlers.ts`).
+ *   - Buffers PERSIST across navigation, including cross-domain (the
+ *     `read_network_requests` Safari note), and bleed between cases sharing a
+ *     tab, so every case opens its own tab via `withTab`.
  *   - `read_network_requests` is PAGE-INITIATED-ONLY: only the page's own
  *     `fetch`/`XHR` are captured — never the document/image subresource loads.
  *
- * No clicks/types here, so there is nothing to prove by side-effect; the only
- * page interaction is `navigate` + `javascript_tool` read-backs through the
- * harness helpers.
+ * The only page interaction is `navigate` + `javascript_tool` (read-backs,
+ * and firing extra page requests) through the harness helpers.
  */
 
 import { expect } from 'bun:test';
@@ -81,6 +70,7 @@ interface NetworkEntry {
     method:           string
     url:              string
     status?:          number
+    error?:           string
     responseHeaders?: Record<string, string>
     responseBody?:    string
 }
@@ -106,17 +96,22 @@ function countEntriesWith(entries: readonly ConsoleEntry[], needle: string): num
     return entries.filter(entry => joinArgs(entry).includes(needle)).length;
 }
 
-/** Narrow an `expectOk` payload to the console-drain result shape. */
+/** Narrow an `expectOk` payload to the console-drain result shape (fails on any other shape). */
 function consoleResult(data: unknown): ConsoleResult {
     const d = data as { messages?: unknown, cleared?: unknown };
-    const messages = Array.isArray(d.messages) ? (d.messages as ConsoleEntry[]) : [];
-    return { messages, cleared: d.cleared === true };
+    if(!Array.isArray(d.messages) || typeof d.cleared !== 'boolean') {
+        throw new TypeError(`read_console_messages result is not { messages[], cleared }: ${JSON.stringify(data)}`);
+    }
+    return { messages: d.messages as ConsoleEntry[], cleared: d.cleared };
 }
 
-/** Narrow an `expectOk` payload to the network-drain `requests` array. */
+/** Narrow an `expectOk` payload to the network-drain `requests` array (fails on any other shape). */
 function networkRequests(data: unknown): NetworkEntry[] {
     const requests = (data as { requests?: unknown }).requests;
-    return Array.isArray(requests) ? (requests as NetworkEntry[]) : [];
+    if(!Array.isArray(requests)) {
+        throw new TypeError(`read_network_requests result has no requests[]: ${JSON.stringify(data)}`);
+    }
+    return requests as NetworkEntry[];
 }
 
 /**
@@ -197,16 +192,52 @@ function pollUntilNetworkReady(tabId: number): Promise<NetworkEntry[]> {
  * against `new URL(entry.url).hostname` — port-stripped (`handlers.ts`
  * `extractHost`). `.host` would yield `"127.0.0.1:PORT"`, which the recorder's
  * port-stripped hostname (`"127.0.0.1"`) never equals, so the literal-host
- * exclusion would silently match nothing. Mirroring the documented hostname
- * form is what proves the filter actually drops the loopback entries.
+ * exclusion would silently match nothing.
  */
 function hostFromUrl(url: string): string {
-    try {
-        return new URL(url).hostname;
-    } catch{
-        // Shouldn't happen with our controlled base URL — surface a clear string.
-        return url;
+    return new URL(url).hostname;
+}
+
+/** The fixture server's port (from the runtime base URL). */
+function fixturePort(): string {
+    return new URL(getBaseUrl()).port;
+}
+
+/**
+ * Fire extra page-initiated `fetch`es to `urls` from the page itself (MAIN
+ * world, so the page's capture shim records them). Failures (e.g. a host that
+ * does not resolve) are swallowed by the page: the shim records a failed
+ * request too, with its `error`.
+ */
+async function firePageFetches(tabId: number, urls: readonly string[]): Promise<void> {
+    const calls = urls.map(url => `fetch(${JSON.stringify(url)}).catch(function () { return 0; })`).join(', ');
+    expect(await readBackString(tabId, `(${calls}, "fired")`)).toBe('fired');
+}
+
+/** Poll the network drain until it holds an entry whose URL contains each of `tags`. */
+function pollUntilRequestsWith(tabId: number, tags: readonly string[]): Promise<NetworkEntry[]> {
+    return pollFor(async () => {
+        const requests = await drainNetwork(tabId);
+        return tags.every(tag => requests.some(r => r.url.includes(tag))) ? requests : undefined;
+    });
+}
+
+/** The value of header `name` (case-insensitive), or `undefined`. */
+function headerValue(headers: Record<string, string> | undefined, name: string): string | undefined {
+    if(headers === undefined) {
+        return undefined;
     }
+    const key = Object.keys(headers).find(k => k.toLowerCase() === name);
+    return key === undefined ? undefined : headers[key];
+}
+
+/** The /network fixture's fetch entry (fails when absent). */
+function fetchEntryOf(entries: readonly NetworkEntry[]): NetworkEntry {
+    const entry = entries.find(r => r.url.includes('E2E_FETCH'));
+    if(entry === undefined) {
+        throw new Error(`no E2E_FETCH entry in ${JSON.stringify(entries.map(r => r.url))}`);
+    }
+    return entry;
 }
 
 gatedDescribe('drains: read_console_messages', () => {
@@ -254,15 +285,15 @@ gatedDescribe('drains: read_console_messages', () => {
             const before = countEntriesWith(cleared.messages, 'E2E_');
             expect(before).toBeGreaterThan(0);
 
-            // The buffer was discarded; a follow-up read returns strictly fewer
-            // E2E_* matches. The page logs only at load time, so the markers do
-            // not reappear after a clear.
+            // The buffer was discarded, and the page logs only at load time:
+            // nothing remains.
             const after = await drainConsole(tabId);
-            expect(countEntriesWith(after.messages, 'E2E_')).toBeLessThan(before);
+            expect(after.cleared).toBe(false);
+            expect(after.messages).toEqual([]);
         });
     });
 
-    gatedIt('limit:1 returns exactly one entry (tail slice)', async () => {
+    gatedIt('limit:1 returns the most recent entry (E2E_ERROR boom, logged last)', async () => {
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
             // Ensure the full buffer is populated before applying a limit, so a
@@ -271,59 +302,27 @@ gatedDescribe('drains: read_console_messages', () => {
 
             const { messages } = await drainConsole(tabId, { limit: 1 });
 
-            // The handler's `slice(-limit)` keeps the LAST entry — exactly 1.
-            // The documented effect: limit controls how many entries are returned.
-            expect(messages.length).toBe(1);
+            // The tail slice keeps the newest entry: the fixture logs
+            // log → info → warn → error, so it is the error line.
+            expect(messages).toHaveLength(1);
+            expect(messages[0]?.level).toBe('error');
+            expect(anyEntryHas(messages, 'E2E_ERROR boom')).toBe(true);
         });
     });
 
-    gatedIt('pattern filters to E2E_ERROR (or surfaces the worker-backed degradation)', async () => {
+    gatedIt('pattern is a regex filter: keeps the matching entries and drops the rest', async () => {
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
             // Ensure the buffer is populated first, so a pattern-empty result can
             // only mean "filtered out", not "not yet captured".
             await pollUntilConsoleReady(tabId);
 
-            const res = await getClient().callTool(
-                'read_console_messages',
-                { tabId, pattern: 'E2E_ERROR' }
-            );
-
-            if(res.isError) {
-                // `pattern` matching is worker-backed (`regex-worker.js`, spawned
-                // by the background page via `new Worker(runtime.getURL(...))`).
-                // The published description tells the model to ALWAYS pass
-                // `pattern` (it is the filter), so a VALID pattern like the
-                // trivially-non-pathological 'E2E_ERROR' must NEVER report a
-                // bad-parameter error. On the REAL Safari path the worker can be
-                // unavailable two ways, and BOTH are now the same documented
-                // `regex_worker` DEGRADATION → `not_supported` (see
-                // `src/extension/drains/handlers.ts` + `docs/PROTOCOL.md`
-                // "requires" table):
-                //   - the worker could NEVER be constructed
-                //     (`spawnRegexWorker()` → `undefined`) → `workerUnavailableError`;
-                //   - the worker WAS constructed but its `error` event fired at
-                //     runtime → `workerErroredError`.
-                // Both carry `requires: regex_worker`; the recovery is identical
-                // ("re-call without `pattern`, then filter yourself"). `invalid_params`
-                // is reserved for genuinely malformed input (a compile-error reply)
-                // or a catastrophic-backtracking watchdog timeout — NEITHER of which
-                // 'E2E_ERROR' can trigger — so it is NOT an accepted outcome here.
-                // (The `regex_worker` capability is promoted to a top-level
-                // `error.requires` sibling that the Swift MCP boundary now threads
-                // into `_meta.requires` — readable as `res.errorRequires` — so we
-                // assert BOTH the code AND the capability token structurally.)
-                const { errorCode } = res;
-                expect(errorCode).toBe('not_supported');
-                expect(res.errorRequires).toBe('regex_worker');
-                return;
-            }
-
-            // Pattern matched: only entries whose joined args contain E2E_ERROR
-            // come back; the E2E_LOG / E2E_INFO lines are filtered out.
-            const { messages } = consoleResult(res.data);
-            expect(messages.length).toBeGreaterThan(0);
-            expect(messages.every(entry => joinArgs(entry).includes('E2E_ERROR'))).toBe(true);
+            // An alternation, so only a regex match (not a substring match)
+            // keeps both the warn and the error line.
+            const { messages } = await drainConsole(tabId, { pattern: 'E2E_(WARN|ERROR)' });
+            expect(messages.every(entry => /E2E_(?:WARN|ERROR)/.test(joinArgs(entry)))).toBe(true);
+            expect(anyEntryHas(messages, 'E2E_WARN')).toBe(true);
+            expect(anyEntryHas(messages, 'E2E_ERROR boom')).toBe(true);
             expect(anyEntryHas(messages, 'E2E_LOG')).toBe(false);
             expect(anyEntryHas(messages, 'E2E_INFO')).toBe(false);
         });
@@ -372,54 +371,32 @@ gatedDescribe('drains: read_network_requests', () => {
         });
     });
 
-    gatedIt('details enum: none drops responseHeaders+responseBody; headers drops only responseBody', async () => {
-        // This test asserts the L-AB `details` param (a Safari overlay addendum)
-        // backed by `projectByDetails` in drains/handlers.ts. The /echo route
-        // returns a JSON body with CORS headers, and the page-world recorder
-        // captures responseHeaders + responseBody for same-origin + CORS
-        // responses. We assert the DROP direction unconditionally (absent under
-        // none/headers means drop worked) and guard the PRESENCE sub-assertion
-        // for details:'all' so an environment where the recorder never populated
-        // those fields doesn't flake.
+    gatedIt('details enum: all has headers + body, headers drops the body, none drops both', async () => {
+        // The Safari `details` param: "all" (default) returns responseHeaders
+        // and responseBody, "headers" omits responseBody, "none" omits both.
+        // The /echo route is same-origin, answers JSON with a Content-Type,
+        // and echoes the request's tag in its body.
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
             await pollUntilNetworkReady(tabId);
 
-            // ── details:'none' ── both response fields must be absent.
+            // ── details:'all' ── the fetch's body carries the echoed marker,
+            // and its headers include the content type.
+            const all = fetchEntryOf(await drainNetwork(tabId, { details: 'all' }));
+            expect(all.responseBody).toContain('E2E_FETCH');
+            expect(headerValue(all.responseHeaders, 'content-type')).toContain('application/json');
+
+            // ── details:'headers' ── headers kept, body dropped.
+            const headers = fetchEntryOf(await drainNetwork(tabId, { details: 'headers' }));
+            expect(headerValue(headers.responseHeaders, 'content-type')).toContain('application/json');
+            expect(headers.responseBody).toBeUndefined();
+
+            // ── details:'none' ── both dropped, on every entry.
             const noneEntries = await drainNetwork(tabId, { details: 'none' });
-            expect(noneEntries.length).toBeGreaterThan(0);
+            fetchEntryOf(noneEntries);
             for(const entry of noneEntries) {
                 expect(entry.responseHeaders).toBeUndefined();
                 expect(entry.responseBody).toBeUndefined();
-            }
-
-            // ── details:'headers' ── responseBody absent; responseHeaders may remain.
-            const headersEntries = await drainNetwork(tabId, { details: 'headers' });
-            expect(headersEntries.length).toBeGreaterThan(0);
-            for(const entry of headersEntries) {
-                expect(entry.responseBody).toBeUndefined();
-                // responseHeaders presence is NOT required — guard to avoid
-                // asserting what the recorder may not have captured.
-            }
-
-            // ── details:'all' (default) ── entries arrive untouched.
-            // Presence guard: only assert a response field is present when at
-            // least one entry actually has it (the recorder may not populate
-            // these in all environments, e.g. if CORS headers are stripped).
-            const allEntries = await drainNetwork(tabId, { details: 'all' });
-            expect(allEntries.length).toBeGreaterThan(0);
-            const hasHeaders = allEntries.some(e => e.responseHeaders !== undefined);
-            const hasBody    = allEntries.some(e => e.responseBody !== undefined);
-            // If the recorder DID capture either field under 'all', then the
-            // 'none' entries must NOT have it (cross-validates the drop effect).
-            // (We already asserted the drop above; this comment records why we
-            // do NOT hard-assert presence — it is environment-dependent.)
-            // Log for observability on a real on-device run:
-            if(!hasHeaders && !hasBody) {
-                // Neither field was captured — recorder may not have populated
-                // them (e.g. response is opaque or the recorder path didn't fire).
-                // The drop assertions above still validated 'none'/'headers' were
-                // correct: absent in both cases == correct regardless of 'all'.
             }
         });
     });
@@ -431,30 +408,79 @@ gatedDescribe('drains: read_network_requests', () => {
         //   2. [<loopback>]   — literal loopback host, /echo entries excluded.
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
-            await pollUntilNetworkReady(tabId);
+            const captured = await pollUntilNetworkReady(tabId);
+            expect(captured.length).toBeGreaterThan(0);
 
             // ── bare-* everything-wildcard ──
             const starFiltered = await drainNetwork(tabId, { excludeHosts: ['*'] });
-            expect(starFiltered.length).toBe(0);
+            expect(starFiltered).toEqual([]);
 
             // ── literal loopback host ──
             const loopbackHost = hostFromUrl(getBaseUrl());
             const hostFiltered = await drainNetwork(tabId, { excludeHosts: [loopbackHost] });
             // All captured entries are requests TO the loopback fixture server,
             // so the literal-host filter must drop ALL of them too.
-            expect(hostFiltered.length).toBe(0);
+            expect(hostFiltered).toEqual([]);
         });
     });
 
-    gatedIt('limit:1 returns exactly one entry (post-filter tail slice)', async () => {
-        // read_network_requests `limit` param slices the post-filter array to the
-        // last `limit` entries (handlers.ts `filtered.slice(-parsed.limit)`).
+    gatedIt('excludeHosts "*.foo.com" form drops every subdomain but not the apex (case-insensitive)', async () => {
+        // The documented left-anchored wildcard. The page fetches /echo on two
+        // subdomains and on the apex of `e2e-sub.localhost` (served by the
+        // fixture server when `*.localhost` resolves to loopback; recorded as
+        // a failed request with its `error` when it does not — the entry's
+        // hostname is what the filter matches either way).
+        await withTab(async (tabId) => {
+            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+            await pollUntilNetworkReady(tabId);
+            const port = fixturePort();
+            await firePageFetches(tabId, [
+                `http://a.e2e-sub.localhost:${port}/echo?tag=E2E_SUB_A`,
+                `http://b.c.e2e-sub.localhost:${port}/echo?tag=E2E_SUB_BC`,
+                `http://e2e-sub.localhost:${port}/echo?tag=E2E_SUB_APEX`,
+            ]);
+            await pollUntilRequestsWith(tabId, ['E2E_SUB_A', 'E2E_SUB_BC', 'E2E_SUB_APEX']);
+
+            const kept = await drainNetwork(tabId, { excludeHosts: ['*.E2E-SUB.localhost'] });
+            const urls = kept.map(r => r.url);
+            expect(urls.some(url => url.includes('E2E_SUB_A'))).toBe(false);
+            expect(urls.some(url => url.includes('E2E_SUB_BC'))).toBe(false);
+            expect(urls.some(url => url.includes('E2E_SUB_APEX'))).toBe(true);
+            expect(urls.some(url => url.includes('E2E_FETCH'))).toBe(true);
+            expect(urls.some(url => url.includes('E2E_XHR'))).toBe(true);
+        });
+    });
+
+    gatedIt('limit:1 returns the most recent request', async () => {
+        // The Safari note: `limit: N` returns the N most recent requests. The
+        // fixture's own fetch + XHR settle in either order, so a third request
+        // is made after both are captured: it is the newest.
+        await withTab(async (tabId) => {
+            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+            await pollUntilNetworkReady(tabId);
+            await firePageFetches(tabId, [`${getBaseUrl()}/echo?tag=E2E_LAST`]);
+            await pollUntilRequestsWith(tabId, ['E2E_LAST']);
+
+            const one = await drainNetwork(tabId, { limit: 1 });
+            expect(one).toHaveLength(1);
+            expect(one[0]?.url).toContain('/echo?tag=E2E_LAST');
+        });
+    });
+
+    gatedIt('the buffer persists across a cross-domain navigation', async () => {
+        // The Safari note: entries from before a navigation (including
+        // cross-domain) stay readable until `clear: true` or the tab closes.
+        // 127.0.0.1 → localhost is a different host on the same fixture server.
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
             await pollUntilNetworkReady(tabId);
 
-            const one = await drainNetwork(tabId, { limit: 1 });
-            expect(one.length).toBe(1);
+            const otherHost = `http://localhost:${fixturePort()}/basic`;
+            await navigateAndWait(tabId, otherHost, 'location.hostname === "localhost" && document.title === "E2E Basic Page" ? "ready" : ""');
+
+            const after = await drainNetwork(tabId);
+            expect(after.some(r => r.url.includes('E2E_FETCH'))).toBe(true);
+            expect(after.some(r => r.url.includes('E2E_XHR'))).toBe(true);
         });
     });
 });

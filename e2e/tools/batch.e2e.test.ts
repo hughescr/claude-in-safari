@@ -1,11 +1,12 @@
 /**
- * e2e tool suite: `browser_batch` + the one resilient real-network case.
+ * e2e tool suite: `browser_batch` + the one real-network case.
  *
  * `browser_batch` runs in the app: it sends each `{ name, input }` sub-action
- * through the same path as that tool called alone, in order, and returns
+ * through the same path as that tool called alone, in order, stops at the
+ * first failing step, and returns
  * `{ results: Array<{ ok:true, name, result } | { ok:false, name, error }>,
  * stoppedAt? }`. Two error modes are top-level (NOT per-item) envelopes that
- * `callTool` surfaces as `isError` results:
+ * `callTool` surfaces as `isError` results, refused before any step runs:
  *   - an UNKNOWN sub-tool      → `unknown_tool`,  errorData `{ tool, actionIndex }`
  *   - a NESTED `browser_batch` → `invalid_params` (no nesting allowed)
  * (confirmed against `ToolDispatcher.runBatch` / `parseBatchActions` in
@@ -29,15 +30,21 @@ import {
     expectOk,
     expectToolError,
     pollUntil,
+    readBackJson,
+    readBackNumber,
     readBackString
 } from '../harness/assertions';
 import {
     gatedDescribe,
     gatedIt,
+    gatedItUnless,
     getBaseUrl,
     getClient,
+    topLevelSkipReason,
+    withForeground,
     withTab
 } from '../harness/context';
+import { refByElementId, waitForTitle } from '../harness/page';
 
 /** Per-call poll budget. navigate's 10 s load wait can expire, so reads must ride it out. */
 const POLL = { timeoutMs: 20_000, intervalMs: 400 } as const;
@@ -66,6 +73,75 @@ function asBatch(data: unknown): BatchData {
     const d = data as { results?: unknown, stoppedAt?: unknown };
     expect(Array.isArray(d.results)).toBe(true);
     return d as BatchData;
+}
+
+/** The `result` of an ok batch entry; fails the test on an error entry. */
+function okResult(entry: BatchSub | undefined): unknown {
+    if(entry?.ok !== true) {
+        throw new Error(`expected an ok batch entry, got ${JSON.stringify(entry)}`);
+    }
+    return entry.result;
+}
+
+/** A batch step that sets #bi on the /batch fixture to `value`. */
+function setBi(ref: string, value: string, tabId: number): { name: string, input: object } {
+    return { name: 'form_input', input: { ref, value, tabId } };
+}
+
+/** The /batch fixture's #bi value and its #bresult mirror. */
+async function biState(tabId: number): Promise<{ value: string, mirror: string }> {
+    return {
+        value:  await readBackString(tabId, "document.getElementById('bi').value"),
+        mirror: await readBackString(tabId, "document.getElementById('bresult').textContent"),
+    };
+}
+
+/** Every refId in a `read_page` tree. */
+function allRefs(node: ReadPageNode): string[] {
+    return [node.refId, ...node.children.flatMap(child => allRefs(child))];
+}
+
+const EXAMPLE_URL = 'https://example.com';
+
+/**
+ * Probe, from this test process, whether https://example.com answers. The
+ * real-network case is skipped (with the reason) only when it does not; when
+ * it does, the case asserts unconditionally. Not probed when the TTY gate
+ * skipped the run (the suite is registered skipped anyway).
+ */
+async function exampleComUnreachableReason(): Promise<string | undefined> {
+    if(topLevelSkipReason() !== undefined) {
+        return undefined;
+    }
+    try {
+        const res = await fetch(EXAMPLE_URL, { signal: AbortSignal.timeout(10_000) });
+        return res.ok ? undefined : `${EXAMPLE_URL} answered HTTP ${res.status.toString()} to this machine`;
+    } catch (err) {
+        return `${EXAMPLE_URL} is unreachable from this machine (${err instanceof Error ? err.message : String(err)})`;
+    }
+}
+
+const exampleComUnreachable = await exampleComUnreachableReason();
+
+/** The real-network case's body (see its registration below). */
+async function driveExampleCom(): Promise<void> {
+    await withTab(async (tabId) => {
+        const client = getClient();
+        expectOk(await client.callTool('navigate', { url: EXAMPLE_URL, tabId }));
+
+        // navigate returns after the load (or its 10 s wait) → poll the
+        // page text for a load that outlasted the wait.
+        const pageText = await pollUntil(
+            async () => {
+                const res = await client.callTool('get_page_text', { tabId });
+                const text = (expectOk(res) as { text?: unknown }).text;
+                return typeof text === 'string' && text.includes('Example Domain') ? text : '';
+            },
+            { timeoutMs: 30_000, intervalMs: 500 }
+        );
+        expect(pageText).toContain('Example Domain');
+        expect(pageText).toContain('Learn more');
+    });
 }
 
 /**
@@ -123,7 +199,7 @@ gatedDescribe('browser_batch + real-network', () => {
      * in order and all come back `ok:true`. Proves the batch shares the real
      * handler registry and returns one ordered `results` entry per action.
      */
-    gatedIt('runs a multi-read batch (tabs_context, find, get_page_text) in order', async () => {
+    gatedIt('runs a multi-read batch (tabs_context, find, get_page_text) in order, each with its own result', async () => {
         await withTab(async (tabId) => {
             const client = getClient();
             const url = `${getBaseUrl()}/batch`;
@@ -138,7 +214,8 @@ gatedDescribe('browser_batch + real-network', () => {
             const res = await client.callTool('browser_batch', {
                 actions: [
                     { name: 'tabs_context', input: {} },
-                    { name: 'find', input: { query: 'bi', tabId } },
+                    // `find` scores the placeholder: this matches the #bi input.
+                    { name: 'find', input: { query: 'Batch input', tabId } },
                     { name: 'get_page_text', input: { tabId } },
                 ],
             });
@@ -152,6 +229,17 @@ gatedDescribe('browser_batch + real-network', () => {
                 ['find', true],
                 ['get_page_text', true],
             ]);
+            const [contextStep, findStep, textStep] = batch.results.map(r => okResult(r));
+
+            const tabs = (contextStep as { tabs?: { tabId: number, url: string }[] }).tabs ?? [];
+            expect(tabs.find(tab => tab.tabId === tabId)?.url).toBe(url);
+
+            const matches = (findStep as { matches?: { tagName: string, attributes: Record<string, string> }[] }).matches ?? [];
+            expect(matches.some(m => m.tagName === 'INPUT' && m.attributes.id === 'bi')).toBe(true);
+
+            const text = textStep as { text?: unknown, title?: unknown };
+            expect(text.title).toBe('E2E Batch');
+            expect(String(text.text)).toContain('BATCH_MARKER');
         });
     });
 
@@ -417,20 +505,108 @@ gatedDescribe('browser_batch + real-network', () => {
     });
 
     /**
-     * Unknown sub-tool fails the WHOLE batch at the top level: a top-level
-     * `unknown_tool` error envelope (NOT a per-item `results` entry), with
-     * `errorData = { tool, actionIndex }`.
+     * Unknown sub-tool fails the WHOLE batch at the top level, BEFORE any step
+     * runs: a top-level `unknown_tool` error envelope (NOT a per-item
+     * `results` entry), with `errorData = { tool, actionIndex }`, and the
+     * valid step ahead of it never ran (the page is untouched).
      */
-    gatedIt('rejects an unknown sub-tool with a top-level unknown_tool error', async () => {
-        const res = await getClient().callTool('browser_batch', {
-            actions: [{ name: 'definitely_not_a_tool', input: {} }],
-        });
-        const errData = expectToolError(res, 'unknown_tool') as {
-            tool?:        unknown
-            actionIndex?: unknown
-        };
-        expect(errData.tool).toBe('definitely_not_a_tool');
-        expect(errData.actionIndex).toBe(0);
+    gatedIt('refuses a batch naming an unknown sub-tool before any step runs (unknown_tool)', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Batch');
+            const ref = await refByElementId(tabId, 'bi');
+            const res = await getClient().callTool('browser_batch', {
+                actions: [
+                    setBi(ref, 'SHOULD_NOT_APPEAR', tabId),
+                    { name: 'definitely_not_a_tool', input: {} },
+                ],
+            });
+            const errData = expectToolError(res, 'unknown_tool') as {
+                tool?:        unknown
+                actionIndex?: unknown
+            };
+            expect(errData.tool).toBe('definitely_not_a_tool');
+            expect(errData.actionIndex).toBe(1);
+            expect(await biState(tabId)).toEqual({ value: '', mirror: '' });
+        }, `${getBaseUrl()}/batch?case=unknown-tool`);
+    });
+
+    /**
+     * A step that fails stops the batch: its entry is `ok: false` with the
+     * error's code, `stoppedAt` is its index, the earlier step's result is
+     * kept (and its effect happened), and the later step never ran.
+     */
+    gatedIt('stops at a failing step: ok:false entry + stoppedAt, earlier results kept, later steps not run', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Batch');
+            const tree = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as { root: ReadPageNode | null };
+            const ref = refIdForDomId(tree, 'bi');
+            if(tree.root === null) {
+                throw new Error('read_page returned a null root');
+            }
+            // Above every number issued so far: never issued → ref_unknown.
+            const neverIssued = `ref_${(Math.max(...allRefs(tree.root).map(r => Number(r.slice('ref_'.length)))) * 1000).toString()}`;
+
+            const res = await getClient().callTool('browser_batch', {
+                actions: [
+                    setBi(ref, 'FIRST', tabId),
+                    { name: 'computer', input: { action: 'scroll_to', ref: neverIssued, tabId } },
+                    setBi(ref, 'THIRD', tabId),
+                ],
+            });
+            const batch = asBatch(expectOk(res));
+            expect(batch.stoppedAt).toBe(1);
+            expect(batch.results).toHaveLength(2);
+            expect((okResult(batch.results[0]) as { applied?: unknown }).applied).toBe(true);
+            const failed = batch.results[1];
+            expect(failed?.ok).toBe(false);
+            expect(failed?.name).toBe('computer');
+            expect((failed as BatchSubErr).error.code).toBe('ref_unknown');
+            expect(await biState(tabId)).toEqual({ value: 'FIRST', mirror: 'FIRST' });
+        }, `${getBaseUrl()}/batch?case=stop`);
+    });
+
+    /**
+     * Batch steps run through the same path as single calls, so a batched
+     * `computer` click with Safari frontmost takes the trusted native path:
+     * `method: "native"`, and the page's click is `isTrusted`.
+     */
+    gatedIt('a batched left_click with Safari frontmost is native and trusted', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Click');
+            const ref = await refByElementId(tabId, 'clickme');
+            const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
+                actions: [{ name: 'computer', input: { action: 'left_click', ref, tabId } }],
+            }));
+            const batch = asBatch(expectOk(res));
+            expect(batch.stoppedAt).toBeUndefined();
+            const click = okResult(batch.results[0]) as { clicked?: unknown, method?: unknown };
+            expect(click).toMatchObject({ clicked: true, method: 'native' });
+            await pollUntil(async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1, POLL);
+            const mouse = await readBackJson<{ type: string, isTrusted: boolean }[]>(tabId, 'window.__e2eMouse');
+            const clicks = mouse.filter(rec => rec.type === 'click');
+            expect(clicks).toEqual([expect.objectContaining({ type: 'click', isTrusted: true })]);
+        }, `${getBaseUrl()}/click?case=batch-native`);
+    });
+
+    /** Batched `type` and `key` deliver real keystrokes to the focused field. */
+    gatedIt('batched type + key edit the focused field with trusted keystrokes', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Mod Keys');
+            expect(await readBackString(tabId, 'document.getElementById("k1").focus(), document.activeElement.id')).toBe('k1');
+            const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
+                actions: [
+                    { name: 'computer', input: { action: 'type', text: 'abc', tabId } },
+                    { name: 'computer', input: { action: 'key', text: 'Backspace', tabId } },
+                ],
+            }));
+            const batch = asBatch(expectOk(res));
+            expect(batch.results.map(r => [r.name, r.ok])).toEqual([['computer', true], ['computer', true]]);
+            await pollUntil(async () => (await readBackString(tabId, 'document.getElementById("k1").value')) === 'ab', POLL);
+            const keys = await readBackJson<{ type: string, key: string, isTrusted: boolean }[]>(tabId, 'window.__e2eKeys');
+            expect(keys.filter(rec => rec.type === 'keydown').map(rec => [rec.key, rec.isTrusted])).toEqual([
+                ['a', true], ['b', true], ['c', true], ['Backspace', true],
+            ]);
+        }, `${getBaseUrl()}/modkeys?case=batch-keys`);
     });
 
     /**
@@ -446,58 +622,18 @@ gatedDescribe('browser_batch + real-network', () => {
     });
 
     /**
-     * REAL-NETWORK (resilient): navigate to https://example.com, poll until the
-     * page text shows "Example Domain", then assert the SAME `get_page_text`
-     * body also carries the stable "Learn more" link text. We read content
-     * via `get_page_text` (whose result is `document.body.innerText` — see
-     * `src/extension/dom/injected-get-page-text.ts`) rather than `find`: `find`'s
-     * scorer is non-deterministic on real pages and returned 0 matches for the
-     * IANA link on the first live run, so a scorer miss must not be read as a
-     * network failure.
+     * REAL-NETWORK: navigate to https://example.com, poll until the page text
+     * shows "Example Domain", then assert the SAME `get_page_text` body also
+     * carries the stable "Learn more" link text (the current example.com
+     * renders `<a href="https://iana.org/domains/example">Learn more</a>`). We
+     * read content via `get_page_text` (`document.body.innerText`) rather than
+     * `find`, whose literal scorer is not the subject here.
      *
-     * NOTE on the link text: the current example.com (verified live 2026-06)
-     * renders `<a href="https://iana.org/domains/example">Learn more</a>` — the
-     * older "More information..." copy was retired in a page redesign. Asserting
-     * the stale phrase would always miss and, because of the try/skip wrapper
-     * below, would masquerade as a permanent "transient network skip" — a silent
-     * no-op. "Learn more" is what `body.innerText` actually contains today.
-     *
-     * Both marker strings live in the visible body, so one `innerText` read is
-     * the authoritative proof of real-network nav + content read. The whole body
-     * is wrapped so a transient DNS/network failure SKIPS (logs + returns) rather
-     * than failing the suite — example.com being briefly unreachable is not a
-     * regression in this connector.
+     * The fixture server cannot stand in for this case: its purpose is a page
+     * from the public internet. So the test file probes example.com from this
+     * process at load time and registers the case SKIPPED (with the reason)
+     * only when this machine cannot reach it; otherwise every assertion is
+     * unconditional.
      */
-    gatedIt('drives the real example.com page (resilient to transient network failure)', async () => {
-        try {
-            await withTab(async (tabId) => {
-                const client = getClient();
-                expectOk(await client.callTool('navigate', { url: 'https://example.com', tabId }));
-
-                // navigate returns after the load (or its 10 s wait) → poll the
-                // page text for a load that outlasted the wait.
-                const pageText = await pollUntil(
-                    async () => {
-                        const res = await client.callTool('get_page_text', { tabId });
-                        if(res.isError) {
-                            return '';
-                        }
-                        const text = (res.data as { text?: unknown } | undefined)?.text;
-                        const str = typeof text === 'string' ? text : '';
-                        return str.includes('Example Domain') ? str : '';
-                    },
-                    { timeoutMs: 30_000, intervalMs: 500 }
-                );
-                // Both stable example.com strings come from the same visible
-                // body.innerText read — robust proof, no scorer dependency.
-                expect(pageText).toContain('Example Domain');
-                expect(pageText).toContain('Learn more');
-            });
-        } catch (err) {
-            // Transient network / DNS failure → SKIP, do not fail the suite.
-            const msg = err instanceof Error ? err.message : String(err);
-            // eslint-disable-next-line no-console -- surfacing the real-network skip note once is intended
-            console.warn(`[e2e] real-network example.com case skipped (transient failure): ${msg}`);
-        }
-    });
+    gatedItUnless(exampleComUnreachable, 'drives the real example.com page', driveExampleCom);
 });

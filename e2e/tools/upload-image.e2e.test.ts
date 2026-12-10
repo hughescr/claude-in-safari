@@ -8,9 +8,10 @@
  *   3. `read_page` the file input to mint a REAL `ref`,
  *   4. `upload_image{imageId, ref, tabId, filename}` → EXPECT OK with
  *      `applied:true`, and verify via read-back that the input now has
- *      `files.length === 1` and the file name matches the caller-supplied
+ *      `files.length === 1`, the file name matches the caller-supplied
  *      `filename` (a param-effect assertion — the documented `filename` param,
- *      default `image.png`, must propagate to the synthesized File).
+ *      default `image.png`, must propagate to the synthesized File), and the
+ *      file is a real PNG (type `image/png`, non-empty, PNG signature bytes).
  *
  * Plus the three error arms the contract promises:
  *   - unknown / evicted `imageId` → `invalid_params`,
@@ -25,9 +26,6 @@
  *     a synthesized `DataTransfer` and dispatches `input`/`change`.
  *   - `app/ClaudeSafariConnector/ToolRegistry.swift` — the `upload_image`
  *     addendum (ref path supported; coordinate path not_supported).
- *
- * Imports ONLY from `../harness/context` and `../harness/assertions`, per the
- * frozen harness API.
  */
 
 import { expect } from 'bun:test';
@@ -39,54 +37,7 @@ import {
     readBackString
 } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
-
-/** A `read_page` node, as returned by the live handler (subset we read). */
-interface PageNode {
-    refId:      string
-    attributes: Record<string, string>
-    children:   PageNode[]
-}
-
-const READY_POLL = { timeoutMs: 20_000, intervalMs: 250 } as const;
-const EFFECT_POLL = { timeoutMs: 15_000, intervalMs: 200 } as const;
-
-/** Wait until the tab's document.title equals `expected` (navigate is async). */
-async function waitForTitle(tabId: number, expected: string): Promise<void> {
-    await pollUntil(
-        async () => (await readBackString(tabId, 'document.title')) === expected,
-        READY_POLL
-    );
-}
-
-/** Depth-first search for the node whose `attributes.id` matches `id`. */
-function findNodeById(node: PageNode, id: string): PageNode | undefined {
-    if(node.attributes.id === id) {
-        return node;
-    }
-    for(const child of node.children) {
-        const hit = findNodeById(child, id);
-        if(hit !== undefined) {
-            return hit;
-        }
-    }
-    return undefined;
-}
-
-/** Resolve a fresh `ref_<N>` for the element with the given DOM `id`. */
-async function refByElementId(tabId: number, id: string): Promise<string> {
-    const data = expectOk(
-        await getClient().callTool('read_page', { tabId, filter: 'all' })
-    ) as { root: PageNode | null };
-    const root = data.root;
-    if(root === null) {
-        throw new Error(`read_page returned a null root for tab ${tabId}`);
-    }
-    const found = findNodeById(root, id);
-    if(found === undefined) {
-        throw new Error(`no read_page node with id="${id}" in tab ${tabId}`);
-    }
-    return found.refId;
-}
+import { EFFECT_POLL, refByElementId, waitForTitle } from '../harness/page';
 
 /**
  * Take a `computer` screenshot and return its minted `imageId`. The screenshot
@@ -117,6 +68,24 @@ async function mintImageId(tabId: number): Promise<string> {
 
 function uploadUrl(): string {
     return `${getBaseUrl()}/upload`;
+}
+
+/** The PNG signature as the fixture reports a file's first 8 bytes (comma-joined decimals). */
+const PNG_MAGIC = '137,80,78,71,13,10,26,10';
+
+/**
+ * The file the page holds is the screenshot as a PNG: MIME type `image/png`,
+ * non-empty, and its bytes (read in the page with `arrayBuffer()`) start with
+ * the PNG signature.
+ */
+async function expectUploadedPng(tabId: number): Promise<void> {
+    expect(await readBackString(tabId, 'window.__e2eUploadType')).toBe('image/png');
+    expect(await readBackNumber(tabId, 'window.__e2eUploadSize')).toBeGreaterThan(0);
+    const magic = await pollUntil(async () => {
+        const read = await readBackString(tabId, 'window.__e2eUploadMagic');
+        return read.length > 0 ? read : undefined;
+    }, EFFECT_POLL);
+    expect(magic).toBe(PNG_MAGIC);
 }
 
 gatedDescribe('upload_image (ref arm)', () => {
@@ -150,6 +119,7 @@ gatedDescribe('upload_image (ref arm)', () => {
             );
             const name = await readBackString(tabId, 'window.__e2eUploadName');
             expect(name).toBe(wantFilename);
+            await expectUploadedPng(tabId);
         }, uploadUrl());
     });
 
@@ -171,6 +141,7 @@ gatedDescribe('upload_image (ref arm)', () => {
             );
             const name = await readBackString(tabId, 'window.__e2eUploadName');
             expect(name).toBe('image.png');
+            await expectUploadedPng(tabId);
         }, uploadUrl());
     });
 

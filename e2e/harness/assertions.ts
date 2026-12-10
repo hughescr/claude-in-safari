@@ -181,15 +181,28 @@ export async function readBackNumber(tabId: number, jsExpr: string): Promise<num
 }
 
 /**
+ * Read a JSON-serialisable value back from the page: evaluates
+ * `JSON.stringify(<jsExpr>)` and parses it. Use for the fixtures' event logs
+ * (`window.__e2eMouse`, `window.__e2eKeys`, …), whose records the tests then
+ * assert field by field. The `T` is the caller's claim about the shape.
+ */
+export async function readBackJson<T>(tabId: number, jsExpr: string): Promise<T> {
+    const json = await readBackString(tabId, `JSON.stringify(${jsExpr})`);
+    return JSON.parse(json) as T;
+}
+
+/**
  * Pull the evaluated value out of a `javascript_tool` success payload.
  *
- * The handler returns an object; the evaluated value lives under `result`. If
- * the shape is unexpected, fall back to the whole `data` so callers still get
- * *something* to coerce (and the test surfaces a clear mismatch).
+ * The handler returns an object; the evaluated value lives under `result`.
+ * When the expression threw, the payload is `{ error: { name, message } }`
+ * instead (still a tool success): that throws here with the page's error, as
+ * does any other shape, so a read-back never coerces an error object into a
+ * value a test could mistake for page state.
  */
 function extractEvalResult(data: unknown): unknown {
     if(data !== null && typeof data === 'object' && 'result' in data) {
         return (data).result;
     }
-    return data;
+    throw new Error(`javascript_tool read-back returned no result: ${JSON.stringify(data)}`);
 }

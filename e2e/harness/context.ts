@@ -1,10 +1,12 @@
 /**
- * Shared per-suite context — the ONLY harness surface (besides
- * `assertions.ts`) the tool-test files import.
+ * Shared per-suite context — the client, fixture base URL, tab helpers and
+ * the skip/fail-aware test registration the tool-test files use.
  *
- * The preload (`e2e/preload.ts`) installs the live client, base URL, and skip
- * reason here via {@link installContext} / {@link setSkipReason} during its
- * global `beforeAll`. Tool-test files then read them through the accessors.
+ * The preload (`e2e/preload.ts`) records the TTY-gate skip reason
+ * ({@link setSkipReason}) at its top level, then installs the live client and
+ * base URL ({@link installContext}) — or records why it could not
+ * ({@link setPreflightFailure}) — in its global `beforeAll`. Tool-test files
+ * then read them through the accessors.
  *
  * Keeping this state in one module (rather than passing it through every test)
  * lets the 8 tool-test files share a single Safari/worker/client without any of
@@ -22,7 +24,7 @@ interface SuiteContext {
 
 let context: SuiteContext | undefined;
 let skipReason: string | undefined;
-let topLevelSkip: string | undefined;
+let preflightFailure: string | undefined;
 
 /**
  * Install the live context. Called once by the preload after preflight PASS.
@@ -33,41 +35,38 @@ export function installContext(client: E2EClient, baseUrl: string): void {
 }
 
 /**
- * Record the reason the suite is skipping (no live context).
+ * Record why the run is SKIPPED: no interactive TTY, or the human did not
+ * confirm. Called synchronously at the preload's TOP LEVEL (the TTY gate).
  *
  * Bun evaluates code as: preload top-level → test-file top-level → `beforeAll`
- * → test body. A reason set at the preload's TOP LEVEL (the synchronous TTY
- * gate) is visible to the test files' top-level code, so they can
- * `describe.skip` via {@link topLevelSkipReason}. A reason set inside
- * `beforeAll` (async preflight failure) is NOT visible at test-file top-level;
- * the per-test {@link gatedIt} guard consumes it at runtime instead.
- *
- * @param topLevel - true when called synchronously at preload top-level (TTY
- *   gate). Defaults to false (the async-preflight path).
+ * → test body, so the reason is visible to the test files' top-level code,
+ * which registers every suite with `describe.skip` (see {@link gatedDescribe}).
+ * This is the ONLY skip path: once the human has confirmed, a setup failure
+ * fails the run (see {@link setPreflightFailure}).
  */
-export function setSkipReason(reason: string, topLevel = false): void {
+export function setSkipReason(reason: string): void {
     skipReason = reason;
-    if(topLevel) {
-        topLevelSkip = reason;
-    }
 }
 
-/** The skip reason, if the suite is skipping; `undefined` when ready to run. */
-export function getSkipReason(): string | undefined {
+/**
+ * The TTY-gate skip reason, if the run is skipped; `undefined` once the human
+ * confirmed. Visible to test-file top-level code.
+ */
+export function topLevelSkipReason(): string | undefined {
     return skipReason;
 }
 
 /**
- * The skip reason known at preload TOP LEVEL (the TTY gate). Visible to
- * test-file top-level code, so it can pick `describe` vs `describe.skip`. Note
- * this does NOT include an async-preflight failure — that surfaces only at
- * runtime through {@link gatedIt}.
+ * Record why the preflight failed AFTER the human confirmed the run. Every
+ * {@link gatedIt} then FAILS with this reason: a confirmed run on a machine
+ * that is not set up (app missing, worker or extension unreachable, Safari
+ * erroring) is a red run, never a silent pass.
  */
-export function topLevelSkipReason(): string | undefined {
-    return topLevelSkip;
+export function setPreflightFailure(reason: string): void {
+    preflightFailure = reason;
 }
 
-/** True when preflight passed and a live client is installed. */
+/** True once the preflight passed and the live client is installed. */
 export function isReady(): boolean {
     return context !== undefined;
 }
@@ -81,8 +80,9 @@ export function clearContext(): void {
 function requireContext(): SuiteContext {
     if(context === undefined) {
         throw new Error(
-            'E2E context not installed — getClient()/getBaseUrl() called while the '
-            + 'suite is skipped. Guard tests with the harness skip wrapper.'
+            preflightFailure
+            ?? 'E2E context not installed — getClient()/getBaseUrl() called before the '
+            + 'preload\'s beforeAll connected (or after its afterAll tore down).'
         );
     }
     return context;
@@ -184,29 +184,30 @@ export async function withTab<T>(
     }
 }
 
-// ─── Skip-aware test registration ────────────────────────────────────────────
-// The per-tool files register their suites through these so the two skip paths
-// are honored without each file re-implementing the ordering dance:
+// ─── Skip/fail-aware test registration ───────────────────────────────────────
+// The per-tool files register their suites through these so the run's state
+// is honored without each file re-implementing the ordering dance:
 //
-//   * TTY-gate skip (known at preload top-level) → the whole `describe` block is
-//     replaced with `describe.skip`, so the suite shows as skipped, not run.
-//   * Preflight skip (discovered async in `beforeAll`) → the block registers
-//     normally, but each `gatedIt` body short-circuits at RUNTIME (logs once,
-//     no-ops) because the live context was never installed.
+//   * TTY-gate skip (no TTY, or not confirmed; known at preload top-level) →
+//     the whole `describe` block is replaced with `describe.skip`, so the
+//     suite shows as skipped, not run. Nothing connects.
+//   * Confirmed run whose preflight failed (discovered async in `beforeAll`) →
+//     the block registers normally and each `gatedIt` FAILS with the
+//     preflight's reason and remediation: the human asked for a real run, so
+//     a machine that cannot do one is a red result, not a green no-op.
 
 /** True once the top-level skip banner has been printed (print only once). */
 let bannerPrinted = false;
 
-/** Print the active skip reason once per process. */
+/** Print the TTY-gate skip reason once per process. */
 function printSkipBannerOnce(): void {
     if(bannerPrinted) {
         return;
     }
     bannerPrinted = true;
-    const reason = getSkipReason();
-    if(reason !== undefined) {
+    if(skipReason !== undefined) {
         // eslint-disable-next-line no-console -- surfacing the skip remediation once is the intended behavior
-        console.error(`\n[e2e] suite skipped:\n${reason}\n`);
+        console.error(`\n[e2e] suite skipped:\n${skipReason}\n`);
     }
 }
 
@@ -224,10 +225,10 @@ export function gatedDescribe(name: string, body: () => void): void {
 }
 
 /**
- * `it` that runs `body` only when the live context is ready (preflight passed).
- * When a skip reason is present (preflight failed in `beforeAll`), it logs the
- * reason once and no-ops so the machine-not-set-up path stays green rather than
- * red — the printed banner makes the skip obvious to the human running it.
+ * `it` for a confirmed run. When the live context is not installed (the
+ * preflight failed after the human confirmed), the test FAILS with the
+ * preflight's reason — never a silent pass. (A TTY-gate skip never reaches
+ * here: {@link gatedDescribe} registered the block with `describe.skip`.)
  *
  * Emits timestamped STDERR breadcrumbs so a hung run shows the last test that
  * started (and whether it was still running):
@@ -237,10 +238,8 @@ export function gatedDescribe(name: string, body: () => void): void {
  */
 export function gatedIt(name: string, body: () => Promise<void> | void): void {
     it(name, async () => {
-        if(!isReady()) {
-            printSkipBannerOnce();
-            return;
-        }
+        // Throws with the preflight failure (or a missing-context error).
+        requireContext();
         const start = Date.now();
         // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
         console.error(`[${ts()}] ▶ ${name}`);
@@ -257,6 +256,25 @@ export function gatedIt(name: string, body: () => Promise<void> | void): void {
             throw err;
         }
     });
+}
+
+/**
+ * {@link gatedIt}, or — when `unmetPrecondition` is a string — the same test
+ * registered as SKIPPED with that reason in its name. For a test whose
+ * precondition lies outside this machine (e.g. the public internet), checked
+ * by the test file at its top level; the body, when it runs, asserts
+ * unconditionally.
+ */
+export function gatedItUnless(
+    unmetPrecondition: string | undefined,
+    name: string,
+    body: () => Promise<void> | void
+): void {
+    if(unmetPrecondition === undefined) {
+        gatedIt(name, body);
+        return;
+    }
+    it.skip(`${name} [skipped: ${unmetPrecondition}]`, () => { /* precondition unmet */ });
 }
 
 // ─── Foreground control (the dual-path regression seam) ──────────────────────

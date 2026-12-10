@@ -162,7 +162,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             // Envelope fields.
             expect(data.title).toBe('E2E Basic Page');
             expect(data.url.endsWith('/basic')).toBe(true);
-            expect(typeof data.chars).toBe('number');
+            expect(data.chars).toBeGreaterThan(0);
             expect(data.root).not.toBeNull();
 
             // Root is the <body>: tagName is emitted verbatim (UPPER-case) per
@@ -186,28 +186,14 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
-    gatedIt('read_page rejects a non-numeric tabId (SDK reject OR invalid_params)', async () => {
-        // The wire-shape contract: a malformed params SHAPE may be rejected at
-        // the JSON-RPC schema layer (SDK throws, -32602) OR by the dispatcher's
-        // own validation (a tool-level isError with errorCode "invalid_params").
-        // Either is an acceptable rejection of a string tabId; accept both, but
-        // a SILENT SUCCESS is a real failure. `callTool`'s return type carries
-        // through `Awaited<...>` so `res` is correctly typed without importing
-        // ToolResult (the suite imports only from context/assertions).
-        type CallResult = Awaited<ReturnType<ReturnType<typeof getClient>['callTool']>>;
-        let res: CallResult | undefined;
-        try {
-            res = await getClient().callTool('read_page', { tabId: 'not-a-number' });
-        } catch{
-            // SchemaValidator rejected at the JSON-RPC layer before dispatch —
-            // an acceptable rejection path; nothing further to assert.
-            res = undefined;
-        }
-        if(res !== undefined) {
-            // Did not throw at the SDK layer → must be a tool-level invalid_params
-            // error; this also fails the test if the call silently succeeded.
-            expectToolError(res, 'invalid_params');
-        }
+    gatedIt('read_page rejects a non-numeric tabId with JSON-RPC invalid params (-32602)', async () => {
+        // The MCP server checks `arguments` against the tool's declared
+        // inputSchema before dispatching (`MCPServer` → `ToolRegistry.
+        // argumentProblem`) and answers a mismatch with the JSON-RPC error
+        // -32602, which the SDK client surfaces as a thrown McpError.
+        const call = getClient().callTool('read_page', { tabId: 'not-a-number' });
+        await expect(call).rejects.toMatchObject({ code: -32_602 });
+        await expect(call).rejects.toThrow('tabId');
     });
 
     gatedIt('get_page_text extracts text + metadata for /basic', async () => {
@@ -233,10 +219,9 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             const res = await getClient().callTool('find', { query: 'Item 3', tabId });
             const data = expectOk(res) as FindData;
 
-            expect(typeof data.total).toBe('number');
-            expect(typeof data.returned).toBe('number');
             expect(data.matches.length).toBeGreaterThan(0);
             expect(data.returned).toBe(data.matches.length);
+            expect(data.total).toBeGreaterThanOrEqual(data.returned);
 
             // At least one match is the "Item 3" button — a BUTTON whose text
             // contains "Item 3" and whose refId is a fresh wire ref.
@@ -313,28 +298,28 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
-    gatedIt('read_page depth:1 clamps to root+children only (no grandchildren)', async () => {
-        // read_page.depth is a documented param that limits the recursion depth
-        // of the accessibility-tree walk. depth:1 means: include the root and its
-        // direct children, but NO grandchildren (depth 2 and below).
-        // We assert on /basic which has a known 2-level structure (<body> →
-        // <h1>/<p>/<a>), so depth:1 always has children but never grandchildren.
-        const url = `${getBaseUrl()}/basic`;
+    gatedIt('read_page depth limits the walk: depth:1 has no grandchildren, depth:3 reaches the buttons', async () => {
+        // read_page.depth limits the recursion depth of the tree walk: depth:1
+        // is the root and its direct children only. /refs nests
+        // <body> → <ul> → <li> → <button>, so depth:1 must stop at the <ul>
+        // (which does have children in the page), and depth:3 must reach
+        // the buttons three levels down.
+        const url = `${getBaseUrl()}/refs`;
         await withTab(async (tabId) => {
-            await navigateAndAwait(tabId, url, 'Hello E2E');
+            await navigateAndAwait(tabId, url, 'Item 3');
 
-            const res = await getClient().callTool('read_page', { tabId, depth: 1 });
-            const data = expectOk(res) as ReadPageData;
-
-            // Root must be present and have at least one child.
-            expect(data.root).not.toBeNull();
-            const root = data.root!;
-            expect(root.children.length).toBeGreaterThan(0);
-
-            // No child may itself have children (depth:1 clamps at level 1).
+            const shallow = expectOk(await getClient().callTool('read_page', { tabId, depth: 1, filter: 'all' })) as ReadPageData;
+            const root = shallow.root!;
+            expect(root.tagName).toBe('BODY');
+            expect(root.children.map(child => child.tagName)).toEqual(['UL']);
             for(const child of root.children) {
-                expect(child.children.length).toBe(0);
+                expect(child.children).toEqual([]);
             }
+
+            const deep = expectOk(await getClient().callTool('read_page', { tabId, depth: 3, filter: 'all' })) as ReadPageData;
+            const levelThree = deep.root!.children.flatMap(ul => ul.children).flatMap(li => li.children);
+            expect(levelThree.map(node => node.name)).toEqual(['Item 1', 'Item 2', 'Item 3', 'Item 4', 'Item 5']);
+            expect(levelThree.every(node => node.tagName === 'BUTTON')).toBe(true);
         }, url);
     });
 
@@ -357,11 +342,11 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             expect(data).not.toHaveProperty('_fullOutput');
             const path = String(data.fullOutputPath);
             expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
-            expect(typeof data.fullOutputBytes).toBe('number');
             expect(data.fullOutputTruncated).toBe(false);
-            expect(typeof data.fullOutputNote).toBe('string');
+            expect(String(data.fullOutputNote).length).toBeGreaterThan(0);
             const saved = readFileSync(path, 'utf8');
             expect(data.chars).toBe(saved.length);
+            expect(data.fullOutputBytes).toBe(statSync(path).size);
             const tree = JSON.parse(saved) as ReadPageNode;
             const button = flattenTree(tree).find(n => n.tagName === 'BUTTON');
             expect(button?.refId).toMatch(/^ref_\d+$/);

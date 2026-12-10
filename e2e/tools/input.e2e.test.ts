@@ -3,80 +3,48 @@
  *
  * Both tools deliver effects the return value can NOT prove on its own, so
  * every mutating case here is verified by a PAGE side-effect read-back (a
- * mirrored value, a counter, a `window.__e2e*` marker) via `readBack*`, never
- * by the tool's own success payload. This is the deliberate design: a synthetic
- * DOM click and a trusted native CGEvent click return the SAME JS shape
- * (`clicked: true`), so only a page-recorded counter distinguishes "the click
- * landed" from "the call returned ok but nothing happened".
+ * mirrored value, a counter, an event log the fixture records) via
+ * `readBack*`, never by the tool's own success payload alone. A synthetic DOM
+ * click and a trusted native CGEvent click return the SAME shape
+ * (`clicked: true`), so only what the page saw distinguishes "the click landed
+ * (as the contract says it should)" from "the call returned ok".
  *
- * ## The native discriminator (resolves fact 5's open item)
+ * ## The published contract these tests assert
  *
- * `computer`'s mouse/keyboard FAST-PATH does carry a wire discriminator: the
- * Swift `ToolDispatcher` stamps `method: "native"` onto the result object when
- * the trusted-CGEvent path fires — confirmed in
- * `app/ClaudeSafariConnector/ToolDispatcher.swift` (`dispatchMouseNatively`,
- * `dispatchDragNatively`, `mouseSuccessFields`, and the `type`/`key` cases:
- * `successPayload(..., extra: ["method": .string("native")])`). The JS
- * synthetic fallback (`src/extension/capture/computer.ts`) sets NO `method`
- * field for the click family, `hover`, `scroll`, or `left_click_drag` — only
- * the `type` action's JS fallback sets a `method` (`"value-set" | "execCommand"`).
+ * The `computer` Safari note (`app/ClaudeSafariConnector/ToolRegistry.swift`):
+ *   - mouse actions (the click family, `hover`, `scroll`, `left_click_drag`)
+ *     are dual-path: trusted CGEvents (`isTrusted: true`, result
+ *     `method: "native"`) when Safari is the key window and its front tab is
+ *     the target, else synthetic DOM events (`isTrusted: false`, no `method`);
+ *   - the click family and `left_click_drag` honour `modifiers`;
+ *   - keyboard input (`type`, `key`) is ALWAYS real OS input with
+ *     `isTrusted: true`, regardless of window focus;
+ *   - `zoom` crops the viewport capture to `region`, DPR-correct;
+ *   - `screenshot` raises the target tab before capturing; `tab_activation_lost`
+ *     is transient and retried (exhausting the retries fails the test).
  *
- * So `data.method === 'native'` is the real "we delivered a trusted event"
- * signal, and ABSENCE of `method` (equivalently `method !== 'native'`) is the
- * synthetic signal.
+ * ## Dual-path parameterization
  *
- * ## Dual-path parameterization (the regression guard for the focus-shape bug)
+ * Which mouse path fires depends on which app is frontmost, so every mouse
+ * and keyboard case runs under BOTH foreground states via the harness's
+ * `withForeground(...)`:
  *
- * The fast-path is a PASSIVE key-window predicate (CGWindowList + front-tab-URL
- * probe, see CLAUDE.md "Mouse fast-path"). Whichever path fires therefore
- * depends on which app is frontmost at call time — so a suite that tests
- * "whatever happens to be in front" only ever exercises ONE path, which is
- * exactly how a focus-dependent result-SHAPE bug (native vs synthetic returning
- * DIFFERENT success fields) slipped through. The Swift fix makes both paths
- * return IDENTICAL success fields; to lock that in, every mouse fast-path tool
- * (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`,
- * `scroll`, `left_click_drag`) is now run under BOTH foreground states via the
- * harness's `withForeground(...)` control:
+ *   - Safari frontmost → `method === 'native'`, page events `isTrusted: true`.
+ *   - Finder frontmost → mouse: no `method`, page events `isTrusted: false`;
+ *     keyboard: still trusted (the contract says regardless of focus).
  *
- *   - Safari frontmost  → assert the success field(s) AND `method === 'native'`
- *     (proves the trusted native path actually ran).
- *   - Finder frontmost  → assert the SAME success field(s) AND
- *     `method !== 'native'` (the synthetic path sets no `method`).
- *
- * The success-field IDENTITY across the two states IS the regression assertion
- * for the just-fixed bug. The native discriminator is asserted HARD here (not
- * soft) precisely because the harness has deterministically set the foreground —
- * a Safari-frontmost mouse call that comes back synthetic is now a real failure
- * (the predicate's second gate, the front-window current-tab-URL match, is
- * satisfied by opening the test tab in the front Safari window). The side-effect
- * read-back stays the load-bearing proof of delivery on BOTH paths.
- *
- * Confirmed against:
- *   - `src/extension/capture/computer.ts` — action enum, param keys
- *     (`coordinate`, `start_coordinate`, `region`, `duration`,
- *     `scroll_direction`, `scroll_amount`, `ref`, `text`), result fields
- *     (`clicked`, `hovered`, `scrolled`, `waitedMs`, `region`, `method`,
- *     `coordinate`), and the `key` JS-path `NotSupportedError`
- *     (`requires: 'native_bridge'`).
- *   - `src/extension/input/handlers.ts` — `form_input` params
- *     (`ref`/`value`/`tabId`), result (`ref`/`value`/`applied`), the
- *     `string[]` multi-select arm, and the `ref_unknown` path for a
- *     well-formed-but-absent ref.
- *   - `app/ClaudeSafariConnector/ToolDispatcher.swift` — the `method: "native"`
- *     stamp on the trusted fast-path.
- *   - `tests/fixtures/tool-schemas.snapshot.json` — bare tool names + param
- *     keys; `tests/contract/fixtures/{form_input,computer}.json` — wire shapes,
- *     incl. `left_click_drag` ref → `invalid_params` (ref endpoints unsupported).
- *
- * Imports ONLY from `../harness/context` and `../harness/assertions`, per the
- * frozen harness API.
+ * Fixtures: `e2e/harness/fixture-server.ts` (`/click` records mouse events with
+ * coordinates and modifier flags; `/modkeys` records key events; `/swatch`
+ * paints known colours for the capture tests; `/form` records input/change).
  */
 
+import { readFileSync } from 'node:fs';
 import { expect } from 'bun:test';
 import {
     expectOk,
     expectToolError,
     pollUntil,
+    readBackJson,
     readBackNumber,
     readBackString
 } from '../harness/assertions';
@@ -89,54 +57,11 @@ import {
     withForeground,
     withTab
 } from '../harness/context';
+import type { ToolResult } from '../harness/mcp-client';
+import { EFFECT_POLL, type PageNode, refByElementId, waitForTitle } from '../harness/page';
+import { classifySwatch, type DecodedPng, decodePng, hasPngSignature, type SwatchColour } from '../harness/png';
 
 // ─── shared helpers ──────────────────────────────────────────────────────────
-
-/** A `read_page` node, as returned by the live handler (subset we read). */
-interface PageNode {
-    refId:      string
-    attributes: Record<string, string>
-    children:   PageNode[]
-}
-
-/** Poll budgets — generous enough to ride out a load that outlasted navigate's 10 s wait. */
-const READY_POLL = { timeoutMs: 20_000, intervalMs: 250 } as const;
-const EFFECT_POLL = { timeoutMs: 15_000, intervalMs: 200 } as const;
-
-/**
- * Wait until the tab's `document.title` equals `expected`. `withTab(body, url)`
- * creates the tab and `navigate`s it to `url`; `navigate` returns after the load
- * or after its 10 s wait (`waitedForLoad: false`) — so before reading refs we
- * poll for the page to actually be present (fact 4).
- */
-async function waitForTitle(tabId: number, expected: string): Promise<void> {
-    await pollUntil(
-        async () => (await readBackString(tabId, 'document.title')) === expected,
-        READY_POLL
-    );
-}
-
-/**
- * Resolve a fresh `ref_<N>` for the element with the given DOM `id` by walking
- * a fresh `read_page` tree (filter `'all'` so non-interactive nodes like the
- * scroll markers are included). Re-run this immediately before consuming a ref
- * and NEVER cache the result across a navigation: the old element's ref is
- * `ref_stale` once the page has changed, and the new page is numbered afresh.
- */
-async function refByElementId(tabId: number, id: string): Promise<string> {
-    const data = expectOk(
-        await getClient().callTool('read_page', { tabId, filter: 'all' })
-    ) as { root: PageNode | null };
-    const root = data.root;
-    if(root === null) {
-        throw new Error(`read_page returned a null root for tab ${tabId}`);
-    }
-    const found = findNodeById(root, id);
-    if(found === undefined) {
-        throw new Error(`no read_page node with id="${id}" in tab ${tabId}`);
-    }
-    return found.refId;
-}
 
 /** The numeric part of a `ref_<N>` wire ref. */
 function refNumber(refId: string): number {
@@ -147,17 +72,17 @@ function refNumber(refId: string): number {
  * A well-formed `ref_<N>` that was never issued in ANY tab, so it is
  * `ref_unknown` rather than `ref_stale`. Refs use one global high-water mark
  * (the highest number ever issued across all tabs), so a fixed literal can fall
- * at or below it as the session grows. Instead, take the
- * highest number in a fresh `read_page` of this tab: that walk has just issued
- * the newest numbers, so the mark is at that value, and scaling it well past
- * the mark is above anything issued.
+ * at or below it as the session grows. Instead, take the highest number in a
+ * fresh `read_page` of this tab: that walk has just issued the newest numbers,
+ * so the mark is at that value, and scaling it well past the mark is above
+ * anything issued.
  */
 async function neverIssuedRef(tabId: number): Promise<string> {
     const data = expectOk(
         await getClient().callTool('read_page', { tabId, filter: 'all' })
     ) as { root: PageNode | null };
     if(data.root === null) {
-        throw new Error(`read_page returned a null root for tab ${tabId}`);
+        throw new Error(`read_page returned a null root for tab ${tabId.toString()}`);
     }
     const highest = Math.max(...flattenRefs(data.root).map(refId => refNumber(refId)));
     return `ref_${(highest * 1000).toString()}`;
@@ -168,33 +93,14 @@ function flattenRefs(node: PageNode): string[] {
     return [node.refId, ...node.children.flatMap(child => flattenRefs(child))];
 }
 
-/** Depth-first search for the node whose `attributes.id` matches `id`. */
-function findNodeById(node: PageNode, id: string): PageNode | undefined {
-    if(node.attributes.id === id) {
-        return node;
-    }
-    for(const child of node.children) {
-        const hit = findNodeById(child, id);
-        if(hit !== undefined) {
-            return hit;
-        }
-    }
-    return undefined;
-}
-
-/** True when a `computer` result advertises the trusted native fast-path. */
-function isNativeMethod(data: unknown): boolean {
-    if(typeof data !== 'object' || data === null) {
-        return false;
-    }
-    return (data as { method?: unknown }).method === 'native';
+/** Promise-based delay — only for the backoff between retries of a retryable error. */
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
 }
 
 // ─── dual-path harness (native vs synthetic, deterministically) ──────────────
-// Each mouse fast-path tool runs TWICE: once with Safari frontmost (trusted
-// native path → `method: "native"`) and once with Finder frontmost (synthetic
-// DOM path → no `method`). The success fields MUST be identical across both —
-// that identity is the regression guard for the focus-dependent-shape bug.
 
 /** The foreground states to exercise, with the discriminator each must yield. */
 interface PathCase {
@@ -202,7 +108,7 @@ interface PathCase {
     label:        string
     /** App the harness brings frontmost before the tool call. */
     app:          ForegroundApp
-    /** True iff this state is expected to take the trusted native path. */
+    /** True iff this state is expected to take the trusted native mouse path. */
     expectNative: boolean
 }
 
@@ -212,37 +118,31 @@ const PATH_CASES: readonly PathCase[] = [
 ];
 
 /**
- * Assert the method discriminator matches the foreground state.
- *
- * Safari-frontmost: the harness has satisfied the key-window predicate AND the
- * test tab is in the front Safari window, so the trusted path MUST have fired —
- * `method === 'native'` is asserted HARD (a synthetic result here is a real
- * regression, not a tolerated predicate miss).
- *
- * Finder-frontmost: Safari is not key, so the call MUST fall through to the
- * synthetic DOM path, which sets NO `method` field. We assert `method !==
- * 'native'` precisely (the synthetic path's `method` is ABSENT — confirmed in
- * `computer.ts`; the click family / hover / scroll / drag handlers never set
- * one). Asserting absence-as-`!== 'native'` is the contract-true check.
+ * Assert the mouse-path discriminator matches the foreground state: Safari
+ * frontmost (with the test tab in the front window) MUST take the trusted path
+ * (`method === 'native'`); Finder frontmost MUST fall through to the
+ * synthetic path, which sets no `method`.
  */
 function expectPathMethod(data: unknown, expectNative: boolean): void {
-    const method = (typeof data === 'object' && data !== null)
-        ? (data as { method?: unknown }).method
-        : undefined;
+    const method = (data as { method?: unknown }).method;
     if(expectNative) {
         expect(method).toBe('native');
     } else {
-        // Synthetic path sets no `method`; assert it is anything-but-native.
-        expect(method).not.toBe('native');
+        expect(method).toBeUndefined();
     }
 }
 
+/** Run one `computer` call with `pathCase.app` frontmost; return its ok payload. */
+async function computerUnder(pathCase: PathCase, args: Record<string, unknown>): Promise<unknown> {
+    const res = await withForeground(pathCase.app, () => getClient().callTool('computer', args));
+    return expectOk(res);
+}
+
 // ─── mouse event field read-back ─────────────────────────────────────────────
-// The /click fixture records `{type, button, buttons, isTrusted}` for every
-// mousedown / mouseup / click / dblclick / contextmenu on #clickme in
-// `window.__e2eMouse`. The click tests assert the UI Events spec values below on
-// BOTH paths (the synthetic path builds them in `synthetic-events.ts`; the native
-// path gets them from the real HID events), plus `isTrusted` (true iff native).
+// The /click fixture records every mousedown / mouseup / click / dblclick /
+// contextmenu / mouseover / mouseenter / mousemove on #clickme in
+// `window.__e2eMouse`, and every mousedown / mousemove / mouseup anywhere in
+// the page in `window.__e2eDrag`.
 
 /** One mouse event as recorded by the /click fixture. */
 interface MouseRecord {
@@ -250,6 +150,12 @@ interface MouseRecord {
     button:    number
     buttons:   number
     isTrusted: boolean
+    clientX:   number
+    clientY:   number
+    ctrlKey:   boolean
+    shiftKey:  boolean
+    altKey:    boolean
+    metaKey:   boolean
 }
 
 /** What a test expects of every recorded event of one `type`. */
@@ -260,17 +166,27 @@ interface MouseExpectation {
     buttons?: number
 }
 
+/** The fixture's log names. */
+type MouseLog = '__e2eMouse' | '__e2eDrag';
+
 /** The fixture's recorded mouse events, in arrival order. */
-async function readMouseLog(tabId: number): Promise<MouseRecord[]> {
-    const json = await readBackString(tabId, 'JSON.stringify(window.__e2eMouse)');
-    return JSON.parse(json) as MouseRecord[];
+function readMouseLog(tabId: number, log: MouseLog = '__e2eMouse'): Promise<MouseRecord[]> {
+    return readBackJson<MouseRecord[]>(tabId, `window.${log}`);
+}
+
+/** Wait until the log holds at least one event of every type in `types`; return it. */
+async function waitForMouseTypes(tabId: number, types: readonly string[], log: MouseLog = '__e2eMouse'): Promise<MouseRecord[]> {
+    await pollUntil(async () => {
+        const records = await readMouseLog(tabId, log);
+        return types.every(type => records.some(rec => rec.type === type));
+    }, EFFECT_POLL);
+    return readMouseLog(tabId, log);
 }
 
 /**
  * Wait until the page has recorded at least one event of every expected type
- * (the listeners fire a tick after the call returns, and the native order of
- * `contextmenu` vs `mouseup` is Safari's), then assert, for every recorded
- * event of each expected type, `button`, `buttons` (when given) and
+ * (the listeners fire a tick after the call returns), then assert, for every
+ * recorded event of each expected type, `button`, `buttons` (when given) and
  * `isTrusted === native`.
  */
 async function expectMouseLog(
@@ -278,11 +194,7 @@ async function expectMouseLog(
     native: boolean,
     expectations: readonly MouseExpectation[]
 ): Promise<void> {
-    await pollUntil(async () => {
-        const log = await readMouseLog(tabId);
-        return expectations.every(want => log.some(rec => rec.type === want.type));
-    }, EFFECT_POLL);
-    const log = await readMouseLog(tabId);
+    const log = await waitForMouseTypes(tabId, expectations.map(want => want.type));
     for(const want of expectations) {
         const records = log.filter(rec => rec.type === want.type);
         expect(records.length).toBeGreaterThan(0);
@@ -306,9 +218,23 @@ gatedDescribe('form_input (e2e)', () => {
     formInputInvalidRefTest();
 });
 
+/** The /form fixture's input/change log ("<id>:<type>", in arrival order). */
+function readFormEvents(tabId: number): Promise<string[]> {
+    return readBackJson<string[]>(tabId, 'window.__e2eFormEvents');
+}
+
+/** Wait until the /form fixture has recorded every event in `want`. */
+async function expectFormEvents(tabId: number, want: readonly string[]): Promise<void> {
+    await pollUntil(async () => {
+        const events = await readFormEvents(tabId);
+        return want.every(event => events.includes(event));
+    }, EFFECT_POLL);
+    expect(await readFormEvents(tabId)).toEqual(expect.arrayContaining([...want]));
+}
+
 /** Set a text input's value and read it back off the live element. */
 function formInputTextTest(): void {
-    gatedIt('sets a text input value (read back from the element)', async () => {
+    gatedIt('sets a text input value (read back from the element) and fires input + change', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Form');
             const ref = await refByElementId(tabId, 'name');
@@ -321,32 +247,35 @@ function formInputTextTest(): void {
             // The fixture mirrors #name on input/change — confirm the event fired.
             const mirror = await readBackString(tabId, 'document.getElementById("nameMirror").textContent');
             expect(mirror).toBe('Ada');
+            await expectFormEvents(tabId, ['name:input', 'name:change']);
         }, `${getBaseUrl()}/form`);
     });
 }
 
-/** Toggle a checkbox via boolean value; read back `.checked`. */
+/** Toggle a checkbox via boolean value; read back `.checked` and the change event. */
 function formInputCheckboxTest(): void {
-    gatedIt('checks a checkbox (boolean value → .checked)', async () => {
+    gatedIt('checks a checkbox (boolean value → .checked) and fires change', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Form');
             const ref = await refByElementId(tabId, 'agree');
             expectOk(await getClient().callTool('form_input', { ref, value: true, tabId }));
             const checked = await readBackString(tabId, 'String(document.getElementById("agree").checked)');
             expect(checked).toBe('true');
+            await expectFormEvents(tabId, ['agree:change']);
         }, `${getBaseUrl()}/form`);
     });
 }
 
-/** Select a single-select option by value; read back `.value`. */
+/** Select a single-select option by value; read back `.value` and the change event. */
 function formInputSelectTest(): void {
-    gatedIt('selects a <select> option (value → .value)', async () => {
+    gatedIt('selects a <select> option (value → .value) and fires change', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Form');
             const ref = await refByElementId(tabId, 'color');
             expectOk(await getClient().callTool('form_input', { ref, value: 'green', tabId }));
             const value = await readBackString(tabId, 'document.getElementById("color").value');
             expect(value).toBe('green');
+            await expectFormEvents(tabId, ['color:change']);
         }, `${getBaseUrl()}/form`);
     });
 }
@@ -360,7 +289,7 @@ function formInputSelectTest(): void {
  * (string|number|boolean).
  */
 function formInputSelectMultipleTest(): void {
-    gatedIt('selects multiple options on <select multiple> (string[] arm)', async () => {
+    gatedIt('selects multiple options on <select multiple> (string[] arm) and fires change', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Form');
             const ref = await refByElementId(tabId, 'colors');
@@ -369,11 +298,12 @@ function formInputSelectMultipleTest(): void {
             });
             expectOk(res);
             // Read the actually-selected option values, in document order.
-            const selectedJson = await readBackString(
+            const selected = await readBackJson<string[]>(
                 tabId,
-                'JSON.stringify(Array.from(document.getElementById("colors").selectedOptions).map(o => o.value))'
+                'Array.from(document.getElementById("colors").selectedOptions).map(o => o.value)'
             );
-            expect(JSON.parse(selectedJson)).toEqual(['red', 'blue']);
+            expect(selected).toEqual(['red', 'blue']);
+            await expectFormEvents(tabId, ['colors:change']);
         }, `${getBaseUrl()}/form`);
     });
 }
@@ -395,147 +325,299 @@ function formInputInvalidRefTest(): void {
     });
 }
 
-// ─── computer: capture + non-click actions ──────────────────────────────────
+// ─── computer: screenshot / zoom (decoded pixels) ────────────────────────────
 
-gatedDescribe('computer capture/scroll/wait (e2e)', () => {
+/** Capture attempts before a persistent `tab_activation_lost` fails the test. */
+const CAPTURE_ATTEMPTS = 4;
+/** Backoff between capture retries (ms). */
+const CAPTURE_BACKOFF_MS = 250;
+/** Allowed difference, in image pixels, between a capture's size and the expected size. */
+const SIZE_TOLERANCE_PX = 2;
+/** Where each axis is sampled (fractions of the image), away from the edges. */
+const SAMPLE_FRACTIONS = [0.1, 0.5, 0.9] as const;
+
+/** URL of the /swatch fixture with background `bg` and block `block` (hex, no `#`). */
+function swatchUrl(bg: string, block: string): string {
+    return `${getBaseUrl()}/swatch?bg=${bg}&block=${block}`;
+}
+
+/**
+ * Run a `computer` screenshot / zoom, retrying the documented-transient
+ * `tab_activation_lost` (docs/PROTOCOL.md N-01) with a short backoff. Any
+ * other error fails at once; still `tab_activation_lost` after
+ * {@link CAPTURE_ATTEMPTS} attempts FAILS the test.
+ */
+async function captureOk(args: Record<string, unknown>): Promise<ToolResult> {
+    let last: ToolResult | undefined;
+    for(let attempt = 1; attempt <= CAPTURE_ATTEMPTS; attempt += 1) {
+        const res = await getClient().callTool('computer', args);
+        if(!res.isError || res.errorCode !== 'tab_activation_lost') {
+            expectOk(res);
+            return res;
+        }
+        last = res;
+        await delay(CAPTURE_BACKOFF_MS);
+    }
+    throw new Error(`computer ${String(args.action)} stayed tab_activation_lost after ${CAPTURE_ATTEMPTS.toString()} attempts: ${last?.text ?? ''}`);
+}
+
+/** The result's image block, decoded. Fails when there is no PNG image block. */
+function decodeImageBlock(res: ToolResult): DecodedPng {
+    if(res.image === undefined) {
+        throw new Error(`expected an image block: ${res.text}`);
+    }
+    expect(res.image.mimeType).toBe('image/png');
+    return decodePng(Buffer.from(res.image.base64, 'base64'));
+}
+
+/** Assert `png` is `cssWidth` × `cssHeight` CSS pixels at `dpr` (within tolerance). */
+function expectImageSize(png: DecodedPng, cssWidth: number, cssHeight: number, dpr: number): void {
+    const want = { width: Math.round(cssWidth * dpr), height: Math.round(cssHeight * dpr) };
+    expect(Math.abs(png.width - want.width), `width ${png.width.toString()} vs ${want.width.toString()}`).toBeLessThanOrEqual(SIZE_TOLERANCE_PX);
+    expect(Math.abs(png.height - want.height), `height ${png.height.toString()} vs ${want.height.toString()}`).toBeLessThanOrEqual(SIZE_TOLERANCE_PX);
+}
+
+/** Assert every sampled pixel of `png` is the /swatch colour `want`. */
+function expectSwatchColour(png: DecodedPng, want: SwatchColour): void {
+    const mismatches: { x: number, y: number, colour: string }[] = [];
+    for(const fx of SAMPLE_FRACTIONS) {
+        for(const fy of SAMPLE_FRACTIONS) {
+            const x = Math.floor(png.width * fx);
+            const y = Math.floor(png.height * fy);
+            const colour = classifySwatch(png.pixel(x, y));
+            if(colour !== want) {
+                mismatches.push({ x, y, colour });
+            }
+        }
+    }
+    expect(mismatches).toEqual([]);
+}
+
+/** The tab's viewport size (CSS pixels) and devicePixelRatio. */
+async function viewportOf(tabId: number): Promise<{ width: number, height: number, dpr: number }> {
+    return {
+        width:  await readBackNumber(tabId, 'window.innerWidth'),
+        height: await readBackNumber(tabId, 'window.innerHeight'),
+        dpr:    await readBackNumber(tabId, 'window.devicePixelRatio'),
+    };
+}
+
+gatedDescribe('computer screenshot / zoom (e2e)', () => {
     computerScreenshotTest();
+    computerScreenshotSaveToDiskTest();
     computerZoomTest();
+});
+
+/**
+ * screenshot → a PNG of the viewport at devicePixelRatio, of the TARGET tab:
+ * two tabs (red, then blue — the blue one, opened last, is the active one)
+ * and a screenshot of each must show its own colour.
+ */
+function computerScreenshotTest(): void {
+    gatedIt('screenshot captures the target tab, at viewport × devicePixelRatio', async () => {
+        await withTab(async (redTab) => {
+            await waitForTitle(redTab, 'E2E Swatch');
+            await withTab(async (blueTab) => {
+                await waitForTitle(blueTab, 'E2E Swatch');
+
+                const red = decodeImageBlock(await captureOk({ action: 'screenshot', tabId: redTab }));
+                const view = await viewportOf(redTab);
+                expectImageSize(red, view.width, view.height, view.dpr);
+                expectSwatchColour(red, 'red');
+
+                const blue = decodeImageBlock(await captureOk({ action: 'screenshot', tabId: blueTab }));
+                expectSwatchColour(blue, 'blue');
+            }, swatchUrl('0000ff', '0000ff'));
+        }, swatchUrl('ff0000', 'ff0000'));
+    });
+}
+
+/** screenshot with save_to_disk → `path` names an existing PNG of the same capture. */
+function computerScreenshotSaveToDiskTest(): void {
+    gatedIt('screenshot with save_to_disk returns the path of an existing PNG of the capture', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Swatch');
+            const res = await captureOk({ action: 'screenshot', tabId, save_to_disk: true });
+            const data = expectOk(res) as { path?: unknown, saveError?: unknown };
+            expect(data.saveError).toBeUndefined();
+            const path = String(data.path);
+            expect(path).toMatch(/\/Caches\/screenshots\/[^/]+\.png$/);
+            const bytes = new Uint8Array(readFileSync(path));
+            expect(hasPngSignature(bytes)).toBe(true);
+            const saved = decodePng(bytes);
+            const inline = decodeImageBlock(res);
+            expect({ width: saved.width, height: saved.height }).toEqual({ width: inline.width, height: inline.height });
+            expectSwatchColour(saved, 'red');
+        }, swatchUrl('ff0000', 'ff0000'));
+    });
+}
+
+/**
+ * zoom → the crop of the requested viewport region, at devicePixelRatio:
+ * over the fixture's blue block (viewport 200,100 → 300,200) every sampled
+ * pixel is blue; over the red background it is red; both are smaller than a
+ * full screenshot. A crop not scaled by the DPR would land elsewhere (red) and
+ * have the wrong size.
+ */
+function computerZoomTest(): void {
+    gatedIt('zoom returns the DPR-correct crop of the requested region', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Swatch');
+            const view = await viewportOf(tabId);
+            const full = decodeImageBlock(await captureOk({ action: 'screenshot', tabId }));
+
+            const blockRes = await captureOk({ action: 'zoom', region: [200, 100, 300, 200], tabId });
+            expect((expectOk(blockRes) as { region?: unknown }).region).toEqual([200, 100, 300, 200]);
+            const block = decodeImageBlock(blockRes);
+            expectImageSize(block, 100, 100, view.dpr);
+            expectSwatchColour(block, 'blue');
+
+            const background = decodeImageBlock(await captureOk({ action: 'zoom', region: [20, 20, 120, 70], tabId }));
+            expectImageSize(background, 100, 50, view.dpr);
+            expectSwatchColour(background, 'red');
+
+            expect(block.width).toBeLessThan(full.width);
+            expect(block.height).toBeLessThan(full.height);
+        }, swatchUrl('ff0000', '0000ff'));
+    });
+}
+
+// ─── computer: wait / scroll / scroll_to / hover ─────────────────────────────
+
+gatedDescribe('computer wait/scroll/hover (e2e)', () => {
     computerWaitTest();
-    computerScrollTests();
-    computerScrollHorizontalTest();
+    computerScrollVerticalTests();
+    computerScrollHorizontalTests();
     computerScrollToTest();
     computerHoverTests();
 });
 
-/** screenshot → image block present, PNG-magic-validated base64. */
-function computerScreenshotTest(): void {
-    gatedIt('screenshot returns a decodable PNG image block', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Basic Page');
-            const res = await getClient().callTool('computer', { action: 'screenshot', tabId });
-            expectOk(res);
-            expect(res.image).toBeDefined();
-            expect(res.image?.mimeType).toBe('image/png');
-            const bytes = Buffer.from(res.image?.base64 ?? '', 'base64');
-            // PNG magic: 0x89 'P' 'N' 'G'.
-            expect(bytes[0]).toBe(0x89);
-            expect(bytes[1]).toBe(0x50);
-            expect(bytes[2]).toBe(0x4E);
-            expect(bytes[3]).toBe(0x47);
-        }, `${getBaseUrl()}/basic`);
-    });
-}
+/** Slack over the requested wait allowed for the round trip (ms). */
+const WAIT_SLACK_MS = 5000;
 
-/** zoom → image block present, and the result echoes the requested region. */
-function computerZoomTest(): void {
-    gatedIt('zoom returns a cropped image and echoes the region', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Basic Page');
-            const res = await getClient().callTool('computer', {
-                action: 'zoom', region: [0, 0, 200, 200], tabId,
-            });
-            const data = expectOk(res) as { region?: unknown };
-            expect(res.image).toBeDefined();
-            expect(res.image?.mimeType).toBe('image/png');
-            expect(data.region).toEqual([0, 0, 200, 200]);
-        }, `${getBaseUrl()}/basic`);
-    });
-}
-
-/** wait → result carries the clamped waitedMs (~ duration * 1000). */
+/** wait → the call takes at least the requested time (measured here) and reports it. */
 function computerWaitTest(): void {
-    gatedIt('wait returns the elapsed waitedMs', async () => {
+    gatedIt('wait blocks for the requested duration', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Basic Page');
-            const res = await getClient().callTool('computer', {
-                action: 'wait', duration: 0.2, tabId,
-            });
+            const started = performance.now();
+            const res = await getClient().callTool('computer', { action: 'wait', duration: 1, tabId });
+            const elapsed = performance.now() - started;
             const data = expectOk(res) as { waitedMs?: unknown };
-            expect(data.waitedMs).toBe(200);
+            expect(data.waitedMs).toBe(1000);
+            expect(elapsed).toBeGreaterThanOrEqual(1000);
+            expect(elapsed).toBeLessThan(1000 + WAIT_SLACK_MS);
         }, `${getBaseUrl()}/basic`);
     });
+}
+
+/** A scroll axis and the page property holding its position. */
+type Axis = 'x' | 'y';
+const SCROLL_POSITION: Readonly<Record<Axis, string>> = { x: 'window.scrollX', y: 'window.scrollY' };
+/** Poll for a settled scroll position (a native wheel scroll may animate). */
+const SETTLE_POLL = { timeoutMs: 15_000, intervalMs: 300 } as const;
+
+/**
+ * The tab's scroll position on `axis` once it has stopped changing (two equal
+ * reads one poll interval apart).
+ */
+async function settledScroll(tabId: number, axis: Axis): Promise<number> {
+    let previous: number | undefined;
+    const settled = await pollUntil(async () => {
+        const now = await readBackNumber(tabId, SCROLL_POSITION[axis]);
+        const stable = now === previous;
+        previous = now;
+        return stable ? { position: now } : undefined;
+    }, SETTLE_POLL);
+    if(settled === undefined) {
+        throw new Error('settledScroll: unreachable — pollUntil resolves only on a truthy value');
+    }
+    return settled.position;
+}
+
+/** The scroll directions of one axis: forward (down/right) and back (up/left). */
+interface AxisCase {
+    axis:    Axis
+    forward: 'down' | 'right'
+    back:    'up' | 'left'
+    /** The result field carrying this axis's delta. */
+    field:   'scrolledY' | 'scrolledX'
+    /** The other axis's delta field, which must be 0. */
+    other:   'scrolledX' | 'scrolledY'
+}
+
+const VERTICAL: AxisCase = { axis: 'y', forward: 'down', back: 'up', field: 'scrolledY', other: 'scrolledX' };
+const HORIZONTAL: AxisCase = { axis: 'x', forward: 'right', back: 'left', field: 'scrolledX', other: 'scrolledY' };
+
+/**
+ * One `scroll` call under `pathCase`, anchored at viewport (100, 100) over the
+ * 5000×5000 spacer (the native wheel event needs a screen point; the
+ * synthetic path uses the same point). Asserts the path discriminator and the
+ * reported deltas' direction (DOM convention: down/right positive), then
+ * returns the settled page position.
+ */
+async function scrollOnce(
+    pathCase: PathCase,
+    tabId: number,
+    axisCase: AxisCase,
+    direction: string,
+    amount: number
+): Promise<number> {
+    const data = await computerUnder(pathCase, {
+        action:           'scroll',
+        coordinate:       [100, 100],
+        scroll_direction: direction,
+        scroll_amount:    amount,
+        tabId,
+    }) as Record<string, unknown>;
+    expectPathMethod(data, pathCase.expectNative);
+    const sign = direction === axisCase.forward ? 1 : -1;
+    expect(Math.sign(Number(data[axisCase.field]))).toBe(sign);
+    expect(data[axisCase.other]).toBe(0);
+    return settledScroll(tabId, axisCase.axis);
 }
 
 /**
- * scroll down → the page-recorded max scrollY rises above zero, under BOTH
- * foreground states. The success fields are the DOM-convention pixel deltas
- * `scrolledX`/`scrolledY` (present and numeric on both the native and synthetic
- * paths — identity across the two is the regression guard); the load-bearing
- * proof of delivery is the page-recorded `__e2eMaxScrollY`, true on both paths.
- *
- * Why scroll passes an explicit `coordinate` while the click family / hover use
- * a `ref`: the trusted-native CGEvent scroll-wheel needs a SCREEN POINT to post
- * the wheel event at, and a `scroll` call carries neither a `ref` nor (by
- * default) a coordinate. Without an anchor the dispatcher's resolve hop returns
- * no `screenCoordinate`, so the native fast-path's gate-4 misses and scroll
- * silently (and contract-correctly) falls through to the JS synthetic path —
- * which sets NO `method` field. That anchorless miss is exactly why a bare
- * `scroll` came back `method: undefined` even with Safari frontmost. To
- * deterministically exercise the NATIVE path (so the HARD `method === 'native'`
- * assertion is a real regression guard, matching the click/hover/drag cases) we
- * supply an in-viewport `coordinate` over the 5000×5000 spacer; the synthetic
- * path defaults the same anchor to the viewport centre, so the page-recorded
- * side-effect (`__e2eMaxScrollY`) is identical across both states. The native
- * branch is unit-covered by `ToolDispatcherTests.testMouseFastPath_scroll_*`
- * (all of which likewise pass a `coordinate`).
+ * The scroll contract on one axis, under one foreground state: scrolling
+ * forward moves the page forward, a larger `scroll_amount` moves it farther
+ * (from the same start), and scrolling back moves it back.
  */
-function computerScrollTests(): void {
+async function runScrollCase(pathCase: PathCase, axisCase: AxisCase, tabId: number): Promise<void> {
+    await waitForTitle(tabId, 'E2E Scroll');
+    const small = await scrollOnce(pathCase, tabId, axisCase, axisCase.forward, 1);
+    expect(small).toBeGreaterThan(0);
+
+    // Back to the origin, so the larger scroll starts where the small one did.
+    expect(await readBackString(tabId, 'window.scrollTo(0, 0), "reset"')).toBe('reset');
+    expect(await settledScroll(tabId, axisCase.axis)).toBe(0);
+
+    const large = await scrollOnce(pathCase, tabId, axisCase, axisCase.forward, 5);
+    expect(large).toBeGreaterThan(small);
+
+    const back = await scrollOnce(pathCase, tabId, axisCase, axisCase.back, 2);
+    expect(back).toBeLessThan(large);
+}
+
+function computerScrollVerticalTests(): void {
     for(const pathCase of PATH_CASES) {
-        gatedIt(`scroll down moves the viewport (page records max scrollY) — ${pathCase.label}`, async () => {
-            await withTab(async (tabId) => {
-                await waitForTitle(tabId, 'E2E Scroll');
-                const data = expectOk(await withForeground(pathCase.app, () =>
-                    getClient().callTool('computer', {
-                        action:           'scroll',
-                        // Anchor over the spacer so the native CGEvent scroll has a
-                        // screen point to post at — see the docstring above. The
-                        // synthetic path defaults to the viewport centre, so the
-                        // readback is identical on both paths.
-                        coordinate:       [100, 100],
-                        scroll_direction: 'down',
-                        scroll_amount:    5,
-                        tabId,
-                    })
-                )) as { scrolledX?: unknown, scrolledY?: unknown };
-                expectPathMethod(data, pathCase.expectNative);
-                // Identical success fields on both paths: numeric pixel deltas.
-                expect(typeof data.scrolledX).toBe('number');
-                expect(typeof data.scrolledY).toBe('number');
-                // The scroll listener may fire a tick after the call returns.
-                await pollUntil(
-                    async () => (await readBackNumber(tabId, 'window.__e2eMaxScrollY')) > 0,
-                    EFFECT_POLL
-                );
-            }, `${getBaseUrl()}/scroll?case=down-${pathCase.app}`);
+        gatedIt(`scroll down/up moves the page vertically, farther for a larger scroll_amount — ${pathCase.label}`, async () => {
+            await withTab(
+                tabId => runScrollCase(pathCase, VERTICAL, tabId),
+                `${getBaseUrl()}/scroll?case=vertical-${pathCase.app}`
+            );
         });
     }
 }
 
-/**
- * scroll right → the page-recorded max scrollX rises above zero.
- *
- * The /scroll fixture's #spacer is now 5000px WIDE as well as tall (additive
- * tweak to fixture-server.ts), and the page records `window.__e2eMaxScrollX`
- * alongside `__e2eMaxScrollY`. We use scroll_direction:'right' to assert the
- * horizontal scroll_direction enum arm and confirm scroll_amount is honoured.
- * The 'left' arm mirrors the 'right' arm (inverse sign) — once 'right' is
- * proven the symmetry is structural; we skip a duplicate 'left' readback to
- * avoid resetting X back to 0 mid-test.
- */
-function computerScrollHorizontalTest(): void {
-    gatedIt('scroll right moves the viewport horizontally (page records max scrollX)', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Scroll');
-            expectOk(await getClient().callTool('computer', {
-                action: 'scroll', scroll_direction: 'right', scroll_amount: 5, tabId,
-            }));
-            // The scroll listener fires a tick after the call returns.
-            await pollUntil(
-                async () => (await readBackNumber(tabId, 'window.__e2eMaxScrollX')) > 0,
-                EFFECT_POLL
+function computerScrollHorizontalTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`scroll right/left moves the page horizontally, farther for a larger scroll_amount — ${pathCase.label}`, async () => {
+            await withTab(
+                tabId => runScrollCase(pathCase, HORIZONTAL, tabId),
+                `${getBaseUrl()}/scroll?case=horizontal-${pathCase.app}`
             );
-        }, `${getBaseUrl()}/scroll`);
-    });
+        });
+    }
 }
 
 /** scroll_to(ref) → scrolled:true, and the bottom marker enters the viewport. */
@@ -555,29 +637,51 @@ function computerScrollToTest(): void {
                     'document.getElementById("bottom").getBoundingClientRect().top'
                 );
                 const inner = await readBackNumber(tabId, 'window.innerHeight');
-                return top < inner;
+                return top >= 0 && top < inner;
             }, EFFECT_POLL);
         }, `${getBaseUrl()}/scroll`);
     });
 }
 
 /**
- * hover(ref) → hovered:true, under BOTH foreground states. Hover has no reliable
- * DOM-mutation side-effect to read back (the fixture records no hover marker),
- * so this is a return-level assertion only — the brief explicitly allows that
- * for hover. `hovered:true` must be reported identically on both paths; the
- * native path additionally stamps `method:"native"`, the synthetic sets none.
+ * Drive one mouse fast-path tool under one foreground state.
+ *
+ * Opens a fresh tab at `url` (a UNIQUE per-(tool,state) query token avoids
+ * identical-URL window collisions in the fast-path predicate), waits for the
+ * page, brings `pathCase.app` frontmost, issues the tool call, asserts the
+ * method discriminator for the state, then runs `verify(tabId, data)` for the
+ * success-field + side-effect checks.
  */
+async function runMousePathCase(
+    pathCase: PathCase,
+    url: string,
+    callArgs: (ref: string) => Record<string, unknown>,
+    verify: (tabId: number, data: unknown) => Promise<void>
+): Promise<void> {
+    await withTab(async (tabId) => {
+        await waitForTitle(tabId, 'E2E Click');
+        const ref = await refByElementId(tabId, 'clickme');
+        const data = await computerUnder(pathCase, { ...callArgs(ref), tabId });
+        expectPathMethod(data, pathCase.expectNative);
+        await verify(tabId, data);
+    }, url);
+}
+
+/** hover(ref) → hovered:true, and the target saw mouseover / mouseenter / mousemove. */
 function computerHoverTests(): void {
     for(const pathCase of PATH_CASES) {
-        gatedIt(`hover over a ref reports hovered:true — ${pathCase.label}`, async () => {
+        gatedIt(`hover over a ref fires mouseover/mouseenter/mousemove on it — ${pathCase.label}`, async () => {
             await runMousePathCase(
                 pathCase,
                 `${getBaseUrl()}/click?case=hover-${pathCase.app}`,
-                'E2E Click',
                 ref => ({ action: 'hover', ref }),
-                async (_tabId, data) => {
+                async (tabId, data) => {
                     expect((data as { hovered?: unknown }).hovered).toBe(true);
+                    await expectMouseLog(tabId, pathCase.expectNative, [
+                        { type: 'mouseover',  button: 0, buttons: 0 },
+                        { type: 'mouseenter', button: 0, buttons: 0 },
+                        { type: 'mousemove',  button: 0, buttons: 0 },
+                    ]);
                 }
             );
         });
@@ -591,43 +695,10 @@ gatedDescribe('computer click family (e2e)', () => {
     computerDoubleClickTests();
     computerRightClickTests();
     computerTripleClickTests();
+    computerModifierTests();
     computerDragTests();
     computerDragRefRejectedTest();
 });
-
-/**
- * Drive one mouse fast-path tool under one foreground state.
- *
- * Opens a fresh tab at `url` (a UNIQUE per-(tool,state) query token avoids
- * identical-URL window collisions in the fast-path predicate), waits for the
- * page, brings `pathCase.app` frontmost (deterministic native-vs-synthetic
- * selection), issues the tool call, asserts the method discriminator for the
- * state, then runs `verify(tabId, data)` for the success-field + side-effect
- * checks (which MUST be identical across the two states — that identity is the
- * regression guard).
- */
-async function runMousePathCase(
-    pathCase: PathCase,
-    url: string,
-    title: string,
-    callArgs: (ref: string) => Record<string, unknown>,
-    verify: (tabId: number, data: unknown) => Promise<void>
-): Promise<void> {
-    await withTab(async (tabId) => {
-        await waitForTitle(tabId, title);
-        const ref = await refByElementId(tabId, 'clickme');
-        // Bring the chosen app frontmost RIGHT BEFORE the call so the
-        // key-window predicate is in the intended state at delivery time.
-        const res = await withForeground(pathCase.app, () =>
-            getClient().callTool('computer', { ...callArgs(ref), tabId })
-        );
-        const data = expectOk(res);
-        // HARD method assertion: the harness has deterministically set the
-        // foreground, so the path is no longer a coin-flip (see file header).
-        expectPathMethod(data, pathCase.expectNative);
-        await verify(tabId, data);
-    }, url);
-}
 
 /**
  * left_click(ref) → prove the page counter incremented (load-bearing, true on
@@ -639,7 +710,6 @@ function computerLeftClickTests(): void {
             await runMousePathCase(
                 pathCase,
                 `${getBaseUrl()}/click?case=left-${pathCase.app}`,
-                'E2E Click',
                 ref => ({ action: 'left_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -665,7 +735,6 @@ function computerDoubleClickTests(): void {
             await runMousePathCase(
                 pathCase,
                 `${getBaseUrl()}/click?case=double-${pathCase.app}`,
-                'E2E Click',
                 ref => ({ action: 'double_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -689,7 +758,6 @@ function computerRightClickTests(): void {
             await runMousePathCase(
                 pathCase,
                 `${getBaseUrl()}/click?case=right-${pathCase.app}`,
-                'E2E Click',
                 ref => ({ action: 'right_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -717,8 +785,7 @@ function computerRightClickTests(): void {
 
 /**
  * triple_click(ref) → three `click` events, so the fixture's click counter
- * reaches 3 (the fixture has no dedicated triple marker; the counter IS the
- * recorded side-effect). Under both foreground states.
+ * reaches 3. Under both foreground states.
  */
 function computerTripleClickTests(): void {
     for(const pathCase of PATH_CASES) {
@@ -726,48 +793,200 @@ function computerTripleClickTests(): void {
             await runMousePathCase(
                 pathCase,
                 `${getBaseUrl()}/click?case=triple-${pathCase.app}`,
-                'E2E Click',
                 ref => ({ action: 'triple_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
                     await pollUntil(
-                        async () => (await readBackNumber(tabId, 'window.__e2eClicks')) >= 3,
+                        async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 3,
                         EFFECT_POLL
                     );
+                    await expectMouseLog(tabId, pathCase.expectNative, [
+                        { type: 'click', button: 0, buttons: 0 },
+                    ]);
                 }
             );
         });
     }
 }
 
+/** The four modifier flags a MouseEvent carries. */
+interface ModifierFlags {
+    ctrlKey:  boolean
+    shiftKey: boolean
+    altKey:   boolean
+    metaKey:  boolean
+}
+
+/** One `modifiers` case: the call, the log and event types it records, and the flags they must carry. */
+interface ModifierCase {
+    action:    string
+    modifiers: string
+    args:      (ref: string) => Record<string, unknown>
+    log:       MouseLog
+    types:     readonly string[]
+    flags:     ModifierFlags
+}
+
+/** The drag path the drag tests use, inside the /click fixture's empty #dragpad. */
+const DRAG_START = [40, 160] as const;
+const DRAG_END = [240, 360] as const;
+
 /**
- * left_click_drag with COORDINATES (start + end), under both foreground states.
- * Ref-based drag endpoints are unsupported (see the ref-rejected test below),
- * so the drag happy-path supplies pixel coordinates. There is no reliable
- * cross-path DOM side-effect for a drag in this fixture, so the success proof is
- * the return-level `clicked:true` (+ echoed end coordinate). The native path
- * stamps `method:"native"`; the synthetic path sets none — both must report
- * `clicked:true` identically.
+ * Each mouse action that honours `modifiers` (the click family and
+ * `left_click_drag`), with a modifier set that has no side effect on a plain
+ * button (no ctrl on a left click: on macOS that is a context-menu click).
+ */
+const MODIFIER_CASES: readonly ModifierCase[] = [
+    {
+        action:    'left_click',
+        modifiers: 'shift+alt+cmd',
+        args:      ref => ({ action: 'left_click', ref, modifiers: 'shift+alt+cmd' }),
+        log:       '__e2eMouse',
+        types:     ['mousedown', 'mouseup', 'click'],
+        flags:     { ctrlKey: false, shiftKey: true, altKey: true, metaKey: true },
+    },
+    {
+        action:    'right_click',
+        modifiers: 'ctrl+shift',
+        args:      ref => ({ action: 'right_click', ref, modifiers: 'ctrl+shift' }),
+        log:       '__e2eMouse',
+        types:     ['mousedown', 'mouseup', 'contextmenu'],
+        flags:     { ctrlKey: true, shiftKey: true, altKey: false, metaKey: false },
+    },
+    {
+        action:    'double_click',
+        modifiers: 'shift',
+        args:      ref => ({ action: 'double_click', ref, modifiers: 'shift' }),
+        log:       '__e2eMouse',
+        types:     ['mousedown', 'mouseup', 'click', 'dblclick'],
+        flags:     { ctrlKey: false, shiftKey: true, altKey: false, metaKey: false },
+    },
+    {
+        action:    'triple_click',
+        modifiers: 'alt',
+        args:      ref => ({ action: 'triple_click', ref, modifiers: 'alt' }),
+        log:       '__e2eMouse',
+        types:     ['mousedown', 'mouseup', 'click'],
+        flags:     { ctrlKey: false, shiftKey: false, altKey: true, metaKey: false },
+    },
+    {
+        action:    'left_click_drag',
+        modifiers: 'cmd',
+        args:      () => ({ action: 'left_click_drag', start_coordinate: DRAG_START, coordinate: DRAG_END, modifiers: 'cmd' }),
+        log:       '__e2eDrag',
+        types:     ['mousedown', 'mousemove', 'mouseup'],
+        flags:     { ctrlKey: false, shiftKey: false, altKey: false, metaKey: true },
+    },
+];
+
+/**
+ * The part of a drag log from the first mousedown through the last mouseup.
+ * The native path warps the cursor to the start point before pressing and
+ * restores it after releasing, which records unpressed, unmodified moves
+ * outside the drag itself.
+ */
+function dragSpan(log: readonly MouseRecord[]): MouseRecord[] {
+    const firstDown = log.findIndex(rec => rec.type === 'mousedown');
+    const lastUp = log.findLastIndex(rec => rec.type === 'mouseup');
+    return log.slice(firstDown, lastUp + 1);
+}
+
+/**
+ * Assert every recorded event of each of `types` carries exactly `flags` and
+ * `isTrusted === native` (for the drag, within {@link dragSpan}).
+ */
+async function expectModifierFlags(
+    tabId: number,
+    modifierCase: ModifierCase,
+    native: boolean
+): Promise<void> {
+    const all = await waitForMouseTypes(tabId, modifierCase.types, modifierCase.log);
+    const log = modifierCase.log === '__e2eDrag' ? dragSpan(all) : all;
+    for(const type of modifierCase.types) {
+        const records = log.filter(rec => rec.type === type);
+        expect(records.length).toBeGreaterThan(0);
+        for(const rec of records) {
+            const got = { ctrlKey: rec.ctrlKey, shiftKey: rec.shiftKey, altKey: rec.altKey, metaKey: rec.metaKey };
+            expect({ type, flags: got, isTrusted: rec.isTrusted }).toEqual({ type, flags: modifierCase.flags, isTrusted: native });
+        }
+    }
+}
+
+/** `modifiers` reach the page on every event of the click family and drag, on both paths. */
+function computerModifierTests(): void {
+    for(const modifierCase of MODIFIER_CASES) {
+        for(const pathCase of PATH_CASES) {
+            gatedIt(`${modifierCase.action} with modifiers "${modifierCase.modifiers}" sets the event flags — ${pathCase.label}`, async () => {
+                await runMousePathCase(
+                    pathCase,
+                    `${getBaseUrl()}/click?case=mod-${modifierCase.action}-${pathCase.app}`,
+                    modifierCase.args,
+                    async (tabId, data) => {
+                        expect((data as { clicked?: unknown }).clicked).toBe(true);
+                        await expectModifierFlags(tabId, modifierCase, pathCase.expectNative);
+                    }
+                );
+            });
+        }
+    }
+}
+
+/** Max distance, in CSS pixels, between a requested drag point and the recorded event. */
+const DRAG_TOLERANCE_PX = 3;
+
+/** Assert a recorded event is at viewport point `at` (within tolerance). */
+function expectAt(rec: MouseRecord, at: readonly [number, number]): void {
+    expect(Math.abs(rec.clientX - at[0]), `${rec.type} clientX ${rec.clientX.toString()} vs ${at[0].toString()}`).toBeLessThanOrEqual(DRAG_TOLERANCE_PX);
+    expect(Math.abs(rec.clientY - at[1]), `${rec.type} clientY ${rec.clientY.toString()} vs ${at[1].toString()}`).toBeLessThanOrEqual(DRAG_TOLERANCE_PX);
+}
+
+/**
+ * The page saw ONE drag from {@link DRAG_START} to {@link DRAG_END}: one
+ * mousedown at the start (button 0, buttons 1), at least one mousemove after
+ * it with the button held (buttons 1), and one mouseup at the end (button 0,
+ * buttons 0) — every one with `isTrusted === native`.
+ */
+async function expectDragLog(tabId: number, native: boolean): Promise<void> {
+    const log = await waitForMouseTypes(tabId, ['mousedown', 'mouseup'], '__e2eDrag');
+    const downs = log.filter(rec => rec.type === 'mousedown');
+    const ups = log.filter(rec => rec.type === 'mouseup');
+    expect(downs).toHaveLength(1);
+    expect(ups).toHaveLength(1);
+    const [down] = downs;
+    const [up] = ups;
+    if(down === undefined || up === undefined) {
+        throw new Error('drag log lost its mousedown/mouseup after the length check');
+    }
+    expectAt(down, DRAG_START);
+    expect({ button: down.button, buttons: down.buttons, isTrusted: down.isTrusted }).toEqual({ button: 0, buttons: 1, isTrusted: native });
+    expectAt(up, DRAG_END);
+    expect({ button: up.button, buttons: up.buttons, isTrusted: up.isTrusted }).toEqual({ button: 0, buttons: 0, isTrusted: native });
+
+    const moves = dragSpan(log).filter(rec => rec.type === 'mousemove');
+    expect(moves.length).toBeGreaterThan(0);
+    for(const move of moves) {
+        expect({ type: move.type, buttons: move.buttons, isTrusted: move.isTrusted }).toEqual({ type: 'mousemove', buttons: 1, isTrusted: native });
+    }
+}
+
+/**
+ * left_click_drag with COORDINATES (start + end), under both foreground states:
+ * the page records the drag's start, intermediate moves and end.
  */
 function computerDragTests(): void {
     for(const pathCase of PATH_CASES) {
-        gatedIt(`left_click_drag (coordinates) reports clicked:true — ${pathCase.label}`, async () => {
+        gatedIt(`left_click_drag (coordinates) drags from start to end — ${pathCase.label}`, async () => {
             await withTab(async (tabId) => {
                 await waitForTitle(tabId, 'E2E Click');
-                const data = expectOk(await withForeground(pathCase.app, () =>
-                    getClient().callTool('computer', {
-                        action:           'left_click_drag',
-                        start_coordinate: [20, 20],
-                        coordinate:       [120, 120],
-                        tabId,
-                    })
-                )) as { clicked?: unknown, coordinate?: unknown };
+                const data = await computerUnder(pathCase, {
+                    action:           'left_click_drag',
+                    start_coordinate: DRAG_START,
+                    coordinate:       DRAG_END,
+                    tabId,
+                }) as { clicked?: unknown };
                 expectPathMethod(data, pathCase.expectNative);
                 expect(data.clicked).toBe(true);
-                // The synthetic-fallback echoes the end coordinate it dispatched at.
-                if(data.coordinate !== undefined) {
-                    expect(data.coordinate).toEqual([120, 120]);
-                }
+                await expectDragLog(tabId, pathCase.expectNative);
             }, `${getBaseUrl()}/click?case=drag-${pathCase.app}`);
         });
     }
@@ -791,94 +1010,158 @@ function computerDragRefRejectedTest(): void {
     });
 }
 
-// ─── computer: keyboard (environment-dependent) ──────────────────────────────
+// ─── computer: keyboard (always trusted OS input) ────────────────────────────
 
 gatedDescribe('computer keyboard (e2e)', () => {
-    computerTypeTest();
-    computerKeyTest();
+    computerTypeTests();
+    computerKeyTabTests();
+    computerKeyChordTests();
+    computerKeyRepeatTests();
 });
 
-/**
- * type → environment-dependent. On a fully-permissioned machine the native
- * Swift `InputEventBridge` handles it (success, `method: "native"`); we then
- * read the keystrokes back off the focused #name input. If the native bridge
- * is unavailable and the call falls to the JS path which fails, the handler
- * raises `not_supported` (`requires: native_bridge`) — we SOFT-PASS by
- * asserting that error envelope instead.
- *
- * We give the field focus first via a side-effect-verified click (the counter
- * is on #clickme on /click, but here on /form we focus #name by clicking its
- * ref) so the keystrokes have a destination.
- */
-function computerTypeTest(): void {
-    gatedIt('type enters text into the focused input (or soft-passes not_supported)', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
-            const nameRef = await refByElementId(tabId, 'name');
-            // Focus #name. left_click on the ref; on success the element is focused.
-            expectOk(await getClient().callTool('computer', {
-                action: 'left_click', ref: nameRef, tabId,
-            }));
-            // Belt-and-braces: ensure focus regardless of click path, so the
-            // keystroke destination is deterministic for the readback.
-            await readBackString(tabId, 'document.getElementById("name").focus(), "ok"');
+/** One key event as recorded by the /modkeys fixture. */
+interface KeyRecord {
+    type:      string
+    key:       string
+    isTrusted: boolean
+    target:    string
+    ctrlKey:   boolean
+    shiftKey:  boolean
+    altKey:    boolean
+    metaKey:   boolean
+}
 
-            const res = await getClient().callTool('computer', {
-                action: 'type', text: 'hello', tabId,
-            });
-            if(res.isError) {
-                // SOFT-PASS: JS fallback path reached and refused. The
-                // `native_bridge` capability is PROMOTED out of `error.data` to
-                // a top-level `error.requires` sibling, which the Swift MCP
-                // boundary now threads into `_meta.requires` — readable as
-                // `res.errorRequires`. Assert the code AND the capability token
-                // structurally; the message substring is a secondary smoke.
-                expectToolError(res, 'not_supported');
-                expect(res.errorRequires).toBe('native_bridge');
-                expect(res.text).toContain('native bridge');
-                return;
-            }
-            // Native path: prove the keystrokes landed on the real element.
-            await pollUntil(
-                async () => (await readBackString(tabId, 'document.getElementById("name").value')) === 'hello',
-                EFFECT_POLL
-            );
-        }, `${getBaseUrl()}/form`);
-    });
+/** The /modkeys fixture's key log, in arrival order. */
+function readKeyLog(tabId: number): Promise<KeyRecord[]> {
+    return readBackJson<KeyRecord[]>(tabId, 'window.__e2eKeys');
 }
 
 /**
- * key → on a permissioned machine the native bridge presses the key (ok,
- * `method: "native"`); the JS path throws `not_supported` (`requires:
- * native_bridge`). Either is a pass: a non-native environment legitimately
- * cannot synthesize a trusted key press. We use `Tab` (a benign navigation
- * key) so a successful native press has no destructive effect on the page.
+ * Give #k1 the value `value` with the caret at its end and focus it; assert
+ * the page reports #k1 focused.
  */
-function computerKeyTest(): void {
-    gatedIt('key press succeeds natively or soft-passes not_supported', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
-            const res = await getClient().callTool('computer', {
-                action: 'key', text: 'Tab', tabId,
+async function focusK1(tabId: number, value: string): Promise<void> {
+    const focused = await readBackString(
+        tabId,
+        `var el = document.getElementById("k1"); el.value = ${JSON.stringify(value)}; el.focus(); `
+        + 'el.setSelectionRange(el.value.length, el.value.length); document.activeElement.id'
+    );
+    expect(focused).toBe('k1');
+}
+
+/** Poll until #k1's value is `want`. */
+async function expectK1Value(tabId: number, want: string): Promise<void> {
+    await pollUntil(
+        async () => (await readBackString(tabId, 'document.getElementById("k1").value')) === want,
+        EFFECT_POLL
+    );
+}
+
+/** Every recorded key event is trusted (real OS input, per the contract). */
+function expectAllTrusted(log: readonly KeyRecord[]): void {
+    expect(log.length).toBeGreaterThan(0);
+    expect(log.filter(rec => !rec.isTrusted)).toEqual([]);
+}
+
+/** The keydown keys the page recorded, in order. */
+function keydownKeys(log: readonly KeyRecord[]): string[] {
+    return log.filter(rec => rec.type === 'keydown').map(rec => rec.key);
+}
+
+/** Open /modkeys under one foreground state and run `body` in it. */
+async function withKeysPage(pathCase: PathCase, kind: string, body: (tabId: number) => Promise<void>): Promise<void> {
+    await withTab(async (tabId) => {
+        await waitForTitle(tabId, 'E2E Mod Keys');
+        await body(tabId);
+    }, `${getBaseUrl()}/modkeys?case=${kind}-${pathCase.app}`);
+}
+
+/** type → the text lands in the focused field, one trusted keydown/keypress per character. */
+function computerTypeTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`type enters text into the focused field as trusted keystrokes — ${pathCase.label}`, async () => {
+            await withKeysPage(pathCase, 'type', async (tabId) => {
+                await focusK1(tabId, '');
+                const data = await computerUnder(pathCase, { action: 'type', text: 'hello', tabId }) as { typed?: unknown, method?: unknown };
+                expect(data.typed).toBe(true);
+                expect(data.method).toBe('native');
+                await expectK1Value(tabId, 'hello');
+                const log = await readKeyLog(tabId);
+                expectAllTrusted(log);
+                expect(keydownKeys(log)).toEqual(['h', 'e', 'l', 'l', 'o']);
+                expect(log.filter(rec => rec.type === 'keypress').map(rec => rec.key)).toEqual(['h', 'e', 'l', 'l', 'o']);
+                expect(log.filter(rec => rec.target !== 'k1')).toEqual([]);
             });
-            if(res.isError) {
-                // The `native_bridge` capability is promoted to a top-level
-                // `error.requires` and now reaches `_meta.requires` at the Swift
-                // MCP boundary — readable as `res.errorRequires`. Assert the
-                // code AND the capability token structurally; the message
-                // substring is a secondary smoke.
-                expectToolError(res, 'not_supported');
-                expect(res.errorRequires).toBe('native_bridge');
-                expect(res.text).toContain('native bridge');
-                return;
-            }
-            // Native path returns ok; the discriminator should be present.
-            expectOk(res);
-            if(isNativeMethod(res.data)) {
-                expect((res.data as { method?: unknown }).method).toBe('native');
-            }
-        }, `${getBaseUrl()}/form`);
-    });
+        });
+    }
+}
+
+/** key "Tab" → a trusted Tab keydown in #k1 and focus moves to #k2. */
+function computerKeyTabTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`key Tab moves focus to the next field — ${pathCase.label}`, async () => {
+            await withKeysPage(pathCase, 'tab', async (tabId) => {
+                await focusK1(tabId, '');
+                const data = await computerUnder(pathCase, { action: 'key', text: 'Tab', tabId }) as { pressed?: unknown, repeat?: unknown };
+                expect(data.pressed).toBe('Tab');
+                expect(data.repeat).toBe(1);
+                await pollUntil(
+                    async () => (await readBackString(tabId, 'document.activeElement.id')) === 'k2',
+                    EFFECT_POLL
+                );
+                const log = await readKeyLog(tabId);
+                expectAllTrusted(log);
+                expect(log.filter(rec => rec.type === 'keydown').map(rec => [rec.key, rec.target])).toEqual([['Tab', 'k1']]);
+            });
+        });
+    }
+}
+
+/**
+ * key "cmd+a" → a trusted keydown of "a" with `metaKey: true`, which selects
+ * the field's text: typing then REPLACES it.
+ */
+function computerKeyChordTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`key cmd+a sends a meta chord that selects all — ${pathCase.label}`, async () => {
+            await withKeysPage(pathCase, 'chord', async (tabId) => {
+                await focusK1(tabId, 'abcdef');
+                const data = await computerUnder(pathCase, { action: 'key', text: 'cmd+a', tabId }) as { pressed?: unknown };
+                expect(data.pressed).toBe('cmd+a');
+                await pollUntil(
+                    async () => (await readBackNumber(tabId, 'document.getElementById("k1").selectionEnd - document.getElementById("k1").selectionStart')) === 6,
+                    EFFECT_POLL
+                );
+                const log = await readKeyLog(tabId);
+                expectAllTrusted(log);
+                const chord = log.filter(rec => rec.type === 'keydown' && rec.key.toLowerCase() === 'a');
+                expect(chord.map(rec => ({ metaKey: rec.metaKey, ctrlKey: rec.ctrlKey, altKey: rec.altKey, shiftKey: rec.shiftKey }))).toEqual([
+                    { metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+                ]);
+
+                expectOk(await withForeground(pathCase.app, () => getClient().callTool('computer', { action: 'type', text: 'Z', tabId })));
+                await expectK1Value(tabId, 'Z');
+            });
+        });
+    }
+}
+
+/** key with `repeat: 3` → the key is pressed three times (three Backspaces delete three characters). */
+function computerKeyRepeatTests(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`key with repeat presses the key that many times — ${pathCase.label}`, async () => {
+            await withKeysPage(pathCase, 'repeat', async (tabId) => {
+                await focusK1(tabId, 'abcdef');
+                const data = await computerUnder(pathCase, { action: 'key', text: 'Backspace', repeat: 3, tabId }) as { pressed?: unknown, repeat?: unknown };
+                expect(data.pressed).toBe('Backspace');
+                expect(data.repeat).toBe(3);
+                await expectK1Value(tabId, 'abc');
+                const log = await readKeyLog(tabId);
+                expectAllTrusted(log);
+                expect(keydownKeys(log)).toEqual(['Backspace', 'Backspace', 'Backspace']);
+            });
+        });
+    }
 }
 
 // ─── computer: parameter-validation negatives ────────────────────────────────

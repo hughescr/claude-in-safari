@@ -189,6 +189,39 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
         }, url);
     });
 
+    gatedIt('serialises arrays and objects to their first 50 items / keys', async () => {
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
+
+            // The Safari note: arrays and objects are cut to their first 50
+            // items or keys.
+            const array = await evalOk(tabId, 'Array.from({ length: 120 }, (_, i) => i)');
+            expect(array.result).toEqual(Array.from({ length: 50 }, (_, i) => i));
+
+            const object = await evalOk(tabId, 'Object.fromEntries(Array.from({ length: 80 }, (_, i) => ["k" + i, i]))');
+            expect(object.result).toEqual(Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i.toString()}`, i])));
+        }, url);
+    });
+
+    gatedIt('serialises 6 levels of nesting; deeper values become "[Truncated]"', async () => {
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
+
+            // Ten objects nested under `n`: the value itself is level 0, and
+            // the levels below it are serialised down to level 6; the object
+            // at level 7 is replaced by "[Truncated]".
+            const data = await evalOk(tabId, '(() => { let o = { leaf: true }; for (let i = 0; i < 10; i++) { o = { n: o }; } return o; })()');
+            let node: unknown = data.result;
+            for(let level = 0; level <= 6; level += 1) {
+                expect({ level, isObject: typeof node === 'object' && node !== null }).toEqual({ level, isObject: true });
+                node = (node as { n?: unknown }).n;
+            }
+            expect(node).toBe('[Truncated]');
+        }, url);
+    });
+
     gatedIt('returns no part of the value and saves it to a file when the result is over the inline limit', async () => {
         const url = `${getBaseUrl()}/basic`;
         await withTab(async (tabId) => {
