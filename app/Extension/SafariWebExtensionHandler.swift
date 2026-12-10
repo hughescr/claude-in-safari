@@ -204,9 +204,10 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     /// Broadcast an undirected fragment (the extension's startup hello and
     /// heartbeats carry the sentinel mcpUuid) to every MCP session mailbox.
     ///
-    /// When the bg page boots it emits a proactive hello before any
-    /// tool_request arrives; each mailbox that receives it flips
-    /// `isBgPageReady`, unblocking its cold-launch `waitForBgPageReady`.
+    /// When the bg page opens its port it emits a proactive hello before any
+    /// tool_request arrives; each mailbox that receives it advances its
+    /// startup-hello generation, waking `waitForStartupHello` (the cold-launch
+    /// wait, and the re-send of a request the loading page may have missed).
     ///
     /// ## Cold-launch port-lifetime fix
     ///
@@ -214,7 +215,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     /// to the bg page via `port.onMessage` on the active `connectNative`
     /// port. That port is held open by the .appex for the lifetime of the
     /// current `NSExtensionRequestHandling` request — i.e. until
-    /// `completeRequest` is called here. After the app's `waitForBgPageReady`
+    /// `completeRequest` is called here. After the app's `waitForStartupHello`
     /// wakes on the hello, its async continuation resumes on a thread pool;
     /// if the .appex has already called `completeRequest` (closing the port)
     /// by the time `dispatchMessage` fires, Safari silently drops the payload

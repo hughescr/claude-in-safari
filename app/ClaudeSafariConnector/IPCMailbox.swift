@@ -53,31 +53,26 @@ final class IPCMailbox: @unchecked Sendable {
     /// True iff a peer is currently connected.
     private(set) var isConnected: Bool = false
 
-    /// True iff the current Safari session's background page has sent a Hello
-    /// envelope and is therefore ready to receive `dispatchMessage` payloads.
+    /// Number of startup hellos delivered so far: the background page's
+    /// UNDIRECTED hello (`mcpUuid == nil`), which it sends each time it opens
+    /// its `connectNative` port — on boot and on every port reconnect — and
+    /// which the appex broadcasts to every socket in `<App Group>/mailboxes/`.
+    /// Directed hellos (first contact with this server, sent only after the
+    /// page received one of our requests) and heartbeats do not count.
     ///
-    /// Set to `true` when a `.hello` envelope is delivered via the inbound
-    /// stream. Reset to `false` whenever the .appex disconnects (in
-    /// `_closeClientLocked`). This is distinct from `isConnected` (a live
-    /// socket) and `hasEverBeenConnected` (any connection ever): it tracks
-    /// whether the CURRENT Safari session's background script has finished
-    /// its startup handshake and is subscribed to `port.onMessage`.
-    ///
-    /// ## Readiness signal
-    ///
-    /// The bg page emits a proactive startup hello (mcpUuid: nil) when it
-    /// boots. `SafariWebExtensionHandler` receives this undirected hello and
-    /// broadcasts it to every socket in `<App Group>/mailboxes/`. Each
-    /// `IPCMailbox.deliver()` receives the hello and sets `isBgPageReady = true`,
-    /// waking any `waitForBgPageReady` callers.
-    ///
-    /// `ToolDispatcher` awaits `waitForBgPageReady` on both the primary
-    /// cold-launch path (before the first `dispatchMessage`) and the error-
-    /// triggered retry path (`launchSafariAndRetryDispatch`). The flag resets
-    /// to `false` on .appex disconnect (after every transient response delivery),
-    /// so it is NOT reliable for warm-Safari calls — `ToolDispatcher` only uses
-    /// it during the cold-launch window.
-    private(set) var isBgPageReady: Bool = false
+    /// A startup hello means the page is now subscribed to `port.onMessage`,
+    /// so a `dispatchMessage` sent before it may have been dropped. Callers
+    /// read `startupHelloGeneration` before sending and then
+    /// `waitForStartupHello(after:timeout:)` to learn about a hello that
+    /// arrived since — whether it arrived before or after they started
+    /// waiting, and whatever connections came and went in between. Only
+    /// touched on `ipcQueue`.
+    private var helloGeneration: UInt64 = 0
+
+    /// Current startup-hello generation (see `helloGeneration`).
+    var startupHelloGeneration: UInt64 {
+        ipcQueue.sync { helloGeneration }
+    }
 
     // MARK: - Private state
 
@@ -185,16 +180,14 @@ final class IPCMailbox: @unchecked Sendable {
     }
     private var firstConnectionWaiters: [FirstConnectionWaiter] = []
 
-    /// Waiters registered by `waitForBgPageReady(timeout:)`. Resolved when
-    /// a `.hello` envelope arrives on the inbound stream (meaning the
-    /// background page has finished its startup handshake). All waiting
-    /// continuations are resumed at once; after the Hello lands `isBgPageReady`
-    /// is `true` and new callers return immediately.
-    private struct BgPageReadyWaiter {
+    /// Waiters registered by `waitForStartupHello(after:timeout:)`, each
+    /// parked while `helloGeneration <= after`. The next startup hello
+    /// resumes all of them with the new generation.
+    private struct StartupHelloWaiter {
         let id: UUID
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: CheckedContinuation<UInt64, Error>
     }
-    private var bgPageReadyWaiters: [BgPageReadyWaiter] = []
+    private var startupHelloWaiters: [StartupHelloWaiter] = []
 
     // MARK: - Init / start
 
@@ -251,14 +244,19 @@ final class IPCMailbox: @unchecked Sendable {
     /// deterministically (`queue.sync {}`) instead of polling a wall-clock window.
     var testHookIPCQueue: DispatchQueue { ipcQueue }
 
+    /// Test hook: awaited at the start of every `awaitResponse`, before the
+    /// waiter registers, so a test can hold registration back. Set before use.
+    var testHookBeforeResponseRegistration: (() async -> Void)?
+
     struct TestState {
         let connected: Bool
-        let ready: Bool
+        /// `helloGeneration`: startup hellos delivered so far.
+        let startupHellos: UInt64
         let pendingClients: Int
         let receiveWaiters: Int
         let responseWaiters: Int
         let connectionWaiters: Int
-        let readinessWaiters: Int
+        let startupHelloWaiters: Int
         let deliveries: Int
         let connections: Int
         /// Incomplete fragment sets held by the reassembler.
@@ -284,9 +282,9 @@ final class IPCMailbox: @unchecked Sendable {
 
     private func testHookStateChanged() {
         let state = TestState(
-            connected: isConnected, ready: isBgPageReady, pendingClients: _pendingClientFds.count,
+            connected: isConnected, startupHellos: helloGeneration, pendingClients: _pendingClientFds.count,
             receiveWaiters: nextEnvelopeWaiters.count, responseWaiters: pendingResponses.count,
-            connectionWaiters: firstConnectionWaiters.count, readinessWaiters: bgPageReadyWaiters.count,
+            connectionWaiters: firstConnectionWaiters.count, startupHelloWaiters: startupHelloWaiters.count,
             deliveries: testDeliveries, connections: testConnections,
             pendingFragmentSets: reassembler.pendingCount, fragments: testFragments,
             acceptPaused: acceptPaused
@@ -770,53 +768,68 @@ final class IPCMailbox: @unchecked Sendable {
     /// does NOT mean no further response can arrive. Only the timeout
     /// (already implemented below) or a mid-receive disconnect surfaced via
     /// `_closeClientLocked` should resolve the continuation as an error.
-    func awaitResponse(id: String, timeout: TimeInterval) async throws -> ToolResponse {
+    ///
+    /// `onRegistered` is called once, on the I/O queue, right after the
+    /// waiter is in place (so `isAwaitingResponse(id:)` is true from then
+    /// until the waiter settles) — or at once if the task was cancelled
+    /// before it could register, in which case it never does.
+    func awaitResponse(
+        id: String, timeout: TimeInterval, onRegistered: (@Sendable () -> Void)? = nil
+    ) async throws -> ToolResponse {
+        #if DEBUG
+        if let hook = testHookBeforeResponseRegistration { await hook() }
+        #endif
         // withTaskCancellationHandler makes the waiter cancellation-aware:
         // when the enclosing async-let is cancelled (e.g. because the
         // surrounding scope threw before it could await), the cancellation
-        // handler fires on the ipcQueue, removes the pending entry, and
-        // resumes the continuation with CancellationError immediately —
-        // rather than holding the slot for the full 30 s timeout.
-        //
-        // This fixes the "dispatch error delays to 30 s" bug (FIX 3):
-        // `async let response = mailbox.awaitResponse(...)` is cancelled on
-        // scope exit when a subsequent dispatch throws; without this handler
-        // the CheckedContinuation has no cancellation path and parks until
-        // ETIMEDOUT, holding the toolsCallLimiter slot for the full window.
-        try await withTaskCancellationHandler {
+        // handler removes the pending entry and resumes the continuation
+        // with CancellationError immediately — rather than holding the slot
+        // for the full 30 s timeout (and the toolsCallLimiter slot with it).
+        // `CancellationGate` orders that removal after the registration, and
+        // keeps a waiter whose task was cancelled first from registering.
+        let gate = CancellationGate()
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<ToolResponse, Error>) in
-                ipcQueue.async {
-                    // Defense-in-depth: detect a duplicate registration on the
-                    // same id before we overwrite it. This shouldn't happen in
-                    // practice (request ids are UUIDs), but if it ever does, the
-                    // overwritten continuation would leak forever.
-                    if let existing = self.pendingResponses.removeValue(forKey: id) {
-                        self.logger.warning(
-                            "awaitResponse: pendingResponses already had entry for id \(id, privacy: .public); resuming previous waiter with error"
-                        )
-                        existing.resume(throwing: POSIXError(.EALREADY))
+                let started = gate.start {
+                    ipcQueue.async {
+                        // Defense-in-depth: detect a duplicate registration on the
+                        // same id before we overwrite it. This shouldn't happen in
+                        // practice (request ids are UUIDs), but if it ever does, the
+                        // overwritten continuation would leak forever.
+                        if let existing = self.pendingResponses.removeValue(forKey: id) {
+                            self.logger.warning(
+                                "awaitResponse: pendingResponses already had entry for id \(id, privacy: .public); resuming previous waiter with error"
+                            )
+                            existing.resume(throwing: POSIXError(.EALREADY))
+                        }
+                        self.pendingResponses[id] = cont
+                        #if DEBUG
+                        self.testHookStateChanged()
+                        #endif
+                        onRegistered?()
                     }
-                    self.pendingResponses[id] = cont
-                    #if DEBUG
-                    self.testHookStateChanged()
-                    #endif
+                }
+                guard started else {
+                    onRegistered?()
+                    return cont.resume(throwing: CancellationError())
                 }
                 scheduleTimeout(timeout) { [weak self] in
-                    guard let self else { return }
-                    self.ipcQueue.async {
-                        if let pending = self.pendingResponses.removeValue(forKey: id) {
-                            pending.resume(throwing: POSIXError(.ETIMEDOUT))
-                        }
-                    }
+                    self?.resumeResponseWaiter(id, throwing: POSIXError(.ETIMEDOUT))
                 }
             }
         } onCancel: { [weak self] in
-            guard let self else { return }
-            self.ipcQueue.async {
-                if let pending = self.pendingResponses.removeValue(forKey: id) {
-                    pending.resume(throwing: CancellationError())
-                }
-            }
+            gate.cancel { self?.resumeResponseWaiter(id, throwing: CancellationError()) }
+        }
+    }
+
+    /// Remove the response waiter for `id` (if still parked) and fail it.
+    private func resumeResponseWaiter(_ id: String, throwing error: Error) {
+        ipcQueue.async {
+            guard let pending = self.pendingResponses.removeValue(forKey: id) else { return }
+            #if DEBUG
+            self.testHookStateChanged()
+            #endif
+            pending.resume(throwing: error)
         }
     }
 
@@ -825,6 +838,14 @@ final class IPCMailbox: @unchecked Sendable {
     /// into `pendingResponses` for the full request timeout.
     var pendingResponsesCount: Int {
         ipcQueue.sync { pendingResponses.count }
+    }
+
+    /// Whether an `awaitResponse(id:)` waiter for `id` is parked: registered,
+    /// and its response not yet delivered (nor timed out, nor cancelled).
+    /// False before registration too; a caller that must tell the two apart
+    /// waits for `awaitResponse`'s `onRegistered` first.
+    func isAwaitingResponse(id: String) -> Bool {
+        ipcQueue.sync { pendingResponses[id] != nil }
     }
 
     /// Park until the .appex has connected at least once, or the timeout fires.
@@ -875,59 +896,58 @@ final class IPCMailbox: @unchecked Sendable {
         }
     }
 
-    /// Park until the current Safari session's background page has sent its
-    /// Hello envelope (meaning it is alive and subscribed to `port.onMessage`),
-    /// or until `timeout` seconds elapse.
+    /// Park until a startup hello newer than `generation` has been delivered
+    /// (see `helloGeneration`), then return the generation reached. Returns
+    /// at once when one already has — a hello that landed between reading
+    /// `startupHelloGeneration` and calling this is never missed.
     ///
-    /// ## Readiness handshake
+    /// The background page sends a startup hello when it opens its
+    /// `connectNative` port; the appex (`AppexForwarder.broadcast`) fans it
+    /// out to every mailbox. `ToolDispatcher` uses it to (a) wait for the
+    /// page after launching Safari and (b) re-send an in-flight request the
+    /// page may have missed while it was loading.
     ///
-    /// On startup the bg page emits a proactive hello (mcpUuid: nil).
-    /// The appex (`AppexForwarder.broadcast`) fans its fragment out to every
-    /// socket in `<App Group>/mailboxes/`. `IPCMailbox` reassembles and
-    /// delivers the hello, sets `isBgPageReady = true`, and wakes all callers
-    /// parked here. This is the correct pre-dispatch gate for cold-launch:
-    ///
-    /// 1. `ToolDispatcher` detects Safari is not running → launches Safari.
-    /// 2. `ToolDispatcher` calls `waitForBgPageReady(timeout: 25s)`.
-    /// 3. Bg page boots → emits proactive hello (mcpUuid: nil).
-    /// 4. `SafariWebExtensionHandler` broadcasts hello to all mailbox sockets.
-    /// 5. This mailbox's `deliver()` fires → `isBgPageReady = true` → this call returns.
-    /// 6. `ToolDispatcher` calls `dispatchMessage` → bg page processes it.
-    ///
-    /// Returns immediately when `isBgPageReady` is already `true`.
-    /// Throws `POSIXError(.ETIMEDOUT)` if no Hello arrives within `timeout`.
-    func waitForBgPageReady(timeout: TimeInterval) async throws {
+    /// Throws `POSIXError(.ETIMEDOUT)` after `timeout` seconds; with
+    /// `timeout == nil` only cancellation (`CancellationError`) ends the wait,
+    /// so registration is ordered against cancellation (`CancellationGate`):
+    /// a waiter whose task is cancelled before it registers never parks.
+    func waitForStartupHello(after generation: UInt64, timeout: TimeInterval?) async throws -> UInt64 {
         let waiterId = UUID()
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                ipcQueue.async {
-                    // Already ready — return immediately.
-                    if self.isBgPageReady {
-                        cont.resume()
-                        return
+        let gate = CancellationGate()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<UInt64, Error>) in
+                let started = gate.start {
+                    ipcQueue.async {
+                        if self.helloGeneration > generation {
+                            cont.resume(returning: self.helloGeneration)
+                            return
+                        }
+                        self.startupHelloWaiters.append(StartupHelloWaiter(id: waiterId, continuation: cont))
+                        #if DEBUG
+                        self.testHookStateChanged()
+                        #endif
                     }
-                    // Park until a Hello envelope is delivered.
-                    self.bgPageReadyWaiters.append(BgPageReadyWaiter(id: waiterId, continuation: cont))
-                    #if DEBUG
-                    self.testHookStateChanged()
-                    #endif
                 }
+                guard started else { return cont.resume(throwing: CancellationError()) }
+                guard let timeout else { return }
                 scheduleTimeout(timeout) { [weak self] in
-                    guard let self else { return }
-                    self.ipcQueue.async {
-                        guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
-                        let waiter = self.bgPageReadyWaiters.remove(at: idx)
-                        waiter.continuation.resume(throwing: POSIXError(.ETIMEDOUT))
-                    }
+                    self?.resumeStartupHelloWaiter(waiterId, throwing: POSIXError(.ETIMEDOUT))
                 }
             }
         } onCancel: { [weak self] in
-            guard let self else { return }
-            self.ipcQueue.async {
-                guard let idx = self.bgPageReadyWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
-                let waiter = self.bgPageReadyWaiters.remove(at: idx)
-                waiter.continuation.resume(throwing: CancellationError())
-            }
+            gate.cancel { self?.resumeStartupHelloWaiter(waiterId, throwing: CancellationError()) }
+        }
+    }
+
+    /// Remove one startup-hello waiter (if still parked) and fail it.
+    private func resumeStartupHelloWaiter(_ waiterId: UUID, throwing error: Error) {
+        ipcQueue.async {
+            guard let idx = self.startupHelloWaiters.firstIndex(where: { $0.id == waiterId }) else { return }
+            let waiter = self.startupHelloWaiters.remove(at: idx)
+            #if DEBUG
+            self.testHookStateChanged()
+            #endif
+            waiter.continuation.resume(throwing: error)
         }
     }
 
@@ -1191,19 +1211,18 @@ final class IPCMailbox: @unchecked Sendable {
         testDeliveries += 1
         defer { testHookStateChanged() }
         #endif
-        // 0) Hello envelopes mark the background page as ready. Set the flag
-        //    and wake any `waitForBgPageReady` waiters. This happens before
-        //    the generic delivery routing below — the Hello is a handshake
-        //    signal, not a tool envelope, and we want the flag set regardless
-        //    of whether any other hook or waiter is registered.
-        if case .hello = env {
-            isBgPageReady = true
-            logger.info("Bg page ready (Hello received)")
-            if !bgPageReadyWaiters.isEmpty {
-                let waiters = bgPageReadyWaiters
-                bgPageReadyWaiters.removeAll()
-                for w in waiters { w.continuation.resume() }
-            }
+        // 0) A startup hello (undirected: no mcpUuid) means the background
+        //    page just opened its port. Advance the generation and wake every
+        //    `waitForStartupHello` waiter before the generic routing below,
+        //    whatever other hook or waiter is registered. Directed hellos
+        //    answer one of our requests, so they say nothing new about the
+        //    page's readiness.
+        if case .hello(let hello) = env, hello.mcpUuid == nil {
+            helloGeneration += 1
+            logger.info("Startup hello received (generation \(self.helloGeneration, privacy: .public))")
+            let waiters = startupHelloWaiters
+            startupHelloWaiters.removeAll()
+            for waiter in waiters { waiter.continuation.resume(returning: helloGeneration) }
         }
 
         // 1) Tool responses route to the dispatcher's id-keyed waiters first.
@@ -1279,10 +1298,6 @@ final class IPCMailbox: @unchecked Sendable {
         #endif
         guard isConnected else { return }
         isConnected = false
-        // Reset bg-page readiness: the .appex disconnect means the current
-        // Safari session's background page may no longer be alive. The next
-        // connection must re-establish readiness by sending a fresh Hello.
-        isBgPageReady = false
         // Reset clientFd NOW, before cancelling the read source. The cancel
         // handler used to reset clientFd=-1 but was changed to close-by-
         // captured-value so it doesn't race with _promoteClient. We reset
@@ -1296,9 +1311,9 @@ final class IPCMailbox: @unchecked Sendable {
         // left intact. The .appex reconnects per-request; a disconnect does
         // not mean the response is lost. Timeout handlers clean up orphaned
         // entries after 30s.
-        // NOTE: bgPageReadyWaiters are also intentionally left intact on
-        // disconnect. The bg page will reconnect and send Hello — no need
-        // to fail existing waiters; they will be resolved by the next Hello.
+        // NOTE: startupHelloWaiters are also left intact (every hello
+        // arrives on its own transient connection) and the hello generation
+        // is not reset: a disconnect says nothing about the page.
         logger.info("Mailbox client disconnected")
         onDisconnect?()
 
@@ -1361,5 +1376,34 @@ final class IPCMailbox: @unchecked Sendable {
         testConnections += 1
         #endif
         onConnect?()
+    }
+}
+
+/// Orders one waiter's registration against its task's cancellation.
+/// `withTaskCancellationHandler` runs the cancel handler BEFORE the operation
+/// when the task is already cancelled, or concurrently with it; a removal
+/// enqueued on `ipcQueue` ahead of the registration would find nothing and
+/// leave the waiter parked. Both sides enqueue under this lock, so a removal
+/// is always queued after its registration, and a waiter cancelled first is
+/// never registered (`start` returns false).
+private final class CancellationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var started = false
+
+    func start(_ register: () -> Void) -> Bool {
+        lock.withLock {
+            guard !cancelled else { return false }
+            started = true
+            register()
+            return true
+        }
+    }
+
+    func cancel(_ remove: () -> Void) {
+        lock.withLock {
+            cancelled = true
+            if started { remove() }
+        }
     }
 }

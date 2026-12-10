@@ -252,6 +252,50 @@ final class IPCMailboxTests: XCTestCase {
         XCTAssertEqual(mailbox.pendingResponsesCount, 0)
     }
 
+    /// The cancellation handler runs BEFORE the operation when the task is
+    /// already cancelled. Such a response waiter never registers: it throws
+    /// `CancellationError` at once, schedules no deadline (it would otherwise
+    /// hold its slot for the full request timeout), and still reports
+    /// `onRegistered`, so a caller waiting for registration does not hang.
+    func testResponseWaiterCancelledBeforeRegisteringNeverParks() async throws {
+        let mailbox = IPCMailbox(socketURL: makeSocketURL(), timeoutScheduler: timeouts.schedule)
+        try mailbox.start()
+        defer { mailbox.stop() }
+        let reported = XCTestExpectation(description: "onRegistered called")
+        let finished = XCTestExpectation(description: "cancelled waiter returned")
+        let waitTask = Task { () async -> Error? in
+            withUnsafeCurrentTask { $0?.cancel() }
+            defer { finished.fulfill() }
+            do {
+                _ = try await mailbox.awaitResponse(id: "cancelled", timeout: 5, onRegistered: { reported.fulfill() })
+                return nil
+            } catch {
+                return error
+            }
+        }
+        // Hang guard: a waiter that parked would wait for a deadline nobody fires.
+        let returned = await XCTWaiter.fulfillment(of: [finished, reported], timeout: 2)
+        XCTAssertEqual(returned, .completed, "the pre-cancelled waiter parked")
+        guard returned == .completed else { return }
+        let error = await waitTask.value
+        XCTAssertTrue(error is CancellationError, "got \(String(describing: error))")
+        let afterCancelled = await mailbox.currentTestState()
+        XCTAssertEqual(afterCancelled.responseWaiters, 0)
+        XCTAssertEqual(timeouts.count, 0, "a waiter that registers always schedules its deadline")
+
+        // Control: the same call on a live task registers and schedules one.
+        let live = Task { try await mailbox.awaitResponse(id: "live", timeout: 5) }
+        await mailbox.waitForTestState { $0.responseWaiters == 1 }
+        await timeouts.waitForCount(1)
+        live.cancel()
+        do {
+            _ = try await live.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {}
+        let afterLive = await mailbox.currentTestState()
+        XCTAssertEqual(afterLive.responseWaiters, 0)
+    }
+
     /// `handleAccept` drains the backlog on a single readiness edge AND the
     /// `pendingClientFds` queue promotes queued connections when the active
     /// peer disconnects.
@@ -1111,6 +1155,22 @@ extension IPCMailbox {
         let result = await XCTWaiter.fulfillment(of: [reached], timeout: 2)
         XCTAssertEqual(result, .completed, file: file, line: line)
     }
+
+    /// The state once everything already queued on the I/O queue has run.
+    func currentTestState() async -> TestState {
+        /// Touched only on the I/O queue (the predicate may run twice).
+        final class Snapshot: @unchecked Sendable { var state: TestState? }
+        let snapshot = Snapshot()
+        return await withCheckedContinuation { (cont: CheckedContinuation<TestState, Never>) in
+            testHookObserveState({ state in
+                if snapshot.state == nil { snapshot.state = state }
+                return true
+            }) {
+                guard let state = snapshot.state else { return XCTFail("no state captured") }
+                cont.resume(returning: state)
+            }
+        }
+    }
 }
 
 /// Stores exactly the production timeout work items. Tests explicitly fire
@@ -1145,4 +1205,7 @@ final class ManualMailboxTimeouts: @unchecked Sendable {
     }
 
     func delay(_ index: Int) -> TimeInterval { lock.withLock { entries[index].0 } }
+
+    /// Deadlines scheduled so far.
+    var count: Int { lock.withLock { entries.count } }
 }

@@ -124,14 +124,17 @@ The `.appex` extension handler reads `mcpUuid` from each incoming fragment
 (never the payload) and routes it to the originating MCP server's socket. There
 is no coordinator daemon; routing is purely by `mcpUuid` keying.
 
-**Proactive startup hello (undirected):** when the bg page boots it emits a
+**Proactive startup hello (undirected):** each time the bg page opens its
+`connectNative` port (when it boots, and on every port reconnect) it emits a
 `hello` envelope with `mcpUuid: nil` before any tool request arrives. The
 `.appex`'s `SafariWebExtensionHandler` receives this undirected hello and
 broadcasts it to every socket in `<App Group>/mailboxes/` (one connect → send →
-disconnect cycle per `.sock` file). Each MCP server's `IPCMailbox` receives the
-hello and marks itself ready (`isBgPageReady = true`), unblocking the
-`waitForBgPageReady` call in `ToolDispatcher`'s cold-launch path. Sockets that
-are no longer listening (`ECONNREFUSED` / `ENOENT`) are skipped silently.
+disconnect cycle per `.sock` file). Each MCP server's `IPCMailbox` counts it
+(its startup-hello generation; directed hellos and heartbeats do not count) and
+wakes `waitForStartupHello`, which `ToolDispatcher` uses to wait for the page
+after launching Safari and to re-send an in-flight request the page may have
+missed (see [Sending](#sending)). Sockets that are no longer
+listening (`ECONNREFUSED` / `ENOENT`) are skipped silently.
 
 **Directed hello:** when the extension's background page receives a
 `tool_request` carrying an `mcpUuid` it has not greeted before (its greeted
@@ -568,7 +571,7 @@ graceful failures or partial results rather than wire-level errors.
 | **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | **Anomaly (2026-05-21 pass-2).** Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** `javascript_tool` returns a structured `TypeError` envelope on these pages. **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the H-04 strict-CSP eval limit. |
 | **`navigate` to a bare-host URL may land on an unbindable frame** | `navigate` (and the next `read_page` / `find` on that tab) | **L-AA (2026-05-21 pass-2).** Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the navigation was queued and the top-level frame loaded — but the *next* content-script-backed tool call (`read_page`, `find`, `computer` with a `ref`) on that tab fails with `[internal_error] Extension does not have access to this frame`. The connector does NOT auto-detect-and-retry this: the failure mode is a brittle WebKit-error-string match and surfaces only on the follow-up call, not at `navigate` time, and `navigate` is deliberately fire-and-forget (it does not block on load completion — only `browser_batch` waits for `complete`). **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host. If a bare-host `navigate` is followed by a frame-access `internal_error`, re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry the read. |
 | **Bg-page unload — brief ref-ID staleness window**  | All `ref`-based tools (`computer`, `form_input`, `find`) | Safari may unload the nonpersistent background page during idle periods. The bg page persists refMap and buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`). A narrow window exists where mutations written after the last flush but before unload are lost — this is a best-effort persistence model. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
-| **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (the `isBgPageReady` signal), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) `waitForBgPageReady` re-check (non-fatal if it times out — the dispatch proceeds regardless). The primary cold-launch pre-check path also calls `waitForBgPageReady` with a **25 s** window before the very first `dispatchMessage` call (separate from the retry path). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
+| **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
 | **Viewport coordinates assume page zoom = 100%**    | `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | The viewport pixel coordinates the model supplies (and the ones it reads back from `read_page` / `find` element rects) are CSS pixels at the page's native zoom level. Mouse actions use `document.elementFromPoint(x, y)` and dispatch at the client coordinate, so the coordinate space is always the viewport (CSS pixels). Zoom level affects element positions but `elementFromPoint` operates in CSS pixels, so the coordinate supplied must match what `getBoundingClientRect()` returns (i.e. coordinates at the page's current zoom level). |
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 | **`browser_batch` halts on first failure; `stoppedAt` reports where** | `browser_batch` | The batch executes actions sequentially and halts on the first failure, but the two failure kinds surface differently. A **runtime `ok: false` sub-action** breaks the batch at that entry: the failing entry IS recorded in the `results` array and the envelope carries `stoppedAt: number` (0-indexed position of the action where execution halted). By contrast, an **unknown sub-tool** fails the ENTIRE batch at the TOP LEVEL: the handler throws and the response is a top-level error envelope (`ok: false`, `error.code: "unknown_tool"`, `error.data: {tool, actionIndex}`) with NO `results` array and NO `stoppedAt` — the unknown tool is NOT recorded as a per-item `results` entry. For the runtime-failure case, `stoppedAt` is present **only when the batch did not run all actions to completion**; pre-M-02 callers reading only the `results` array see no behavior change (the field is additive), and when every action returns `ok: true` the field is absent. Use `stoppedAt` to recover and retry from the failing step without re-parsing the `results` tail for the boundary. |
@@ -749,12 +752,33 @@ lockstep by the golden fixtures under
     final fragment), the call fails although its result was sent, and the
     real response is then dropped as unsolicited. Nothing handles this.
 - The app (hop 1) sends a request's fragments as one
-  `SFSafariApplication.dispatchMessage` each, in order; if one fails, the
-  Safari-launch retry re-sends the whole sequence. Fragments the extension
-  already holds are identical duplicates and are ignored, and so is every
-  fragment of a request the extension already completed in the last 60 s,
-  so a re-sent request never runs twice (see the completed-message rule
-  below).
+  `SFSafariApplication.dispatchMessage` each, in order. Two things re-send
+  the whole sequence:
+  - **Send error:** if a `dispatchMessage` fails, the Safari-launch retry
+    (up to 3 attempts; see Limitations, "Cold-launch").
+  - **Startup hello:** a background page that is still loading (its first
+    load after an install, or a restart) can accept `dispatchMessage`
+    without error and still drop the request, because no `port.onMessage`
+    listener exists yet. So while a request's response is awaited, each
+    startup hello that arrives after the request was sent re-sends it, at
+    most **2** times per request. A hello that arrived before the send, a
+    directed hello and a heartbeat never trigger a re-send. A hello the
+    Safari-launch retry already waited for does not cause a second re-send.
+    The app registers its response waiter before the first send and starts
+    a re-send only after checking that the response is still awaited, so a
+    re-send starts within the 30 s request timeout. The check and the send
+    are not atomic: the response, the timeout or a cancellation can land
+    just before a re-send's first `dispatchMessage`. The call then returns
+    without waiting for that `dispatchMessage` to complete, and the re-send
+    stops before its next fragment.
+
+  Fragments the extension already holds are identical duplicates and are
+  ignored, and so is every fragment of a request the extension already
+  completed in the last 60 s, so a re-sent request does not run twice on
+  the same background page (see the completed-message rule below; its
+  memory lives as long as the page and survives port reconnects). Accepted
+  risk: if the page restarted between two sends, the new page has no record
+  of the first, and a tool the old page had already started runs again.
 - **Cold launch, not yet verified on device:** `dispatchMessage` gets no
   per-fragment acknowledgement from the extension. The appex keeps the
   `connectNative` port open for a cold-launch `dispatchMessage` only for
@@ -790,9 +814,12 @@ interleaved with other messages.
 - **Completed messages are remembered.** For 60 s after a message completes
   (at most 4,096 keys, oldest forgotten first; injected clock in both
   languages) its (`mcpUuid`, `id`) is kept, and any later fragment for it is
-  an ignored duplicate: a re-sent sequence never builds a new message. A
-  hop-1 retry is the only sender that re-sends a sequence, and it does so
-  within seconds. After 60 s the key is new again.
+  an ignored duplicate: a re-sent sequence never builds a new message. Hop 1
+  is the only hop that re-sends a sequence: the Safari-launch retry, whose
+  attempts follow the failed send by Safari's launch time plus at most
+  about 16.4 s of waiting, and the startup-hello re-send, which starts
+  within the app's 30 s request timeout (see [Sending](#sending)). After
+  60 s the key is new again.
 - A new multi-fragment message is refused (`too_many_incomplete` /
   `over_budget`) when the reassembler already holds 64 incomplete messages
   or when its declared `bytes` would take the declared sizes of all

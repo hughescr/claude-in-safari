@@ -99,15 +99,14 @@ final class FragmentTransportTests: XCTestCase {
         XCTAssertTrue(AppexForwarder.isUndirected(fragment))
         XCTAssertEqual(try AppexForwarder.sessionMailboxes(in: dir).map(\.lastPathComponent).sorted(),
                        ["A1B2C3D4E5F6.sock", "B1B2C3D4E5F6.sock"])
-        // Park the readiness waiters first, as the cold-launch path does:
-        // `isBgPageReady` resets when the appex's transient connection closes.
-        let firstReady = Task { try await first.waitForBgPageReady(timeout: 30) }
-        let secondReady = Task { try await second.waitForBgPageReady(timeout: 30) }
-        await first.waitForTestState { $0.readinessWaiters == 1 }
-        await second.waitForTestState { $0.readinessWaiters == 1 }
+        // Park the startup-hello waiters first, as the cold-launch path does.
+        let firstReady = Task { try await first.waitForStartupHello(after: 0, timeout: 30) }
+        let secondReady = Task { try await second.waitForStartupHello(after: 0, timeout: 30) }
+        await first.waitForTestState { $0.startupHelloWaiters == 1 }
+        await second.waitForTestState { $0.startupHelloWaiters == 1 }
         XCTAssertEqual(AppexForwarder.broadcast(fragment, mailboxesDir: dir, logger: logger), 2)
-        try await firstReady.value
-        try await secondReady.value
+        _ = try await firstReady.value
+        _ = try await secondReady.value
     }
 
     // MARK: - Mailbox reassembly state
@@ -172,9 +171,9 @@ final class FragmentTransportTests: XCTestCase {
         let mailbox = IPCMailbox(socketURL: tempURL(".sock"), timeoutScheduler: timeouts.schedule)
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry, mcpUuid: uuid)
         let captured = LockedBox<[[String: Any]]>([])
-        dispatcher.dispatchMessageOverride = { userInfo in
+        dispatcher.dispatchMessageOverride = { userInfo, completion in
             captured.mutate { $0.append(userInfo) }
-            return nil
+            completion(nil)
         }
         let text = String(repeating: "ü", count: FragmentLimits.sliceBytes)   // 2 bytes each
         let call = Task {
@@ -182,7 +181,8 @@ final class FragmentTransportTests: XCTestCase {
                 "action": .string("javascript_exec"), "text": .string(text), "tabId": .int(1)
             ]))
         }
-        await mailbox.waitForTestState { $0.responseWaiters == 1 }
+        // The startup-hello re-sender parks only after the first send.
+        await mailbox.waitForTestState { $0.responseWaiters == 1 && $0.startupHelloWaiters == 1 }
 
         // Reassemble exactly what Safari would hand the extension.
         let reassembler = FragmentReassembler()
@@ -312,10 +312,10 @@ final class FragmentTransportTests: XCTestCase {
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry, mcpUuid: uuid)
         let requested = XCTestExpectation(description: "tool_request dispatched")
         let captured = LockedBox<[[String: Any]]>([])
-        dispatcher.dispatchMessageOverride = { userInfo in
+        dispatcher.dispatchMessageOverride = { userInfo, completion in
             captured.mutate { $0.append(userInfo) }
             requested.fulfill()
-            return nil
+            completion(nil)
         }
 
         // Worker ↔ shim channel with a real MCPServer on the worker side.

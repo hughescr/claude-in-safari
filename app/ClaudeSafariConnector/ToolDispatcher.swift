@@ -99,7 +99,9 @@ protocol WindowControlBridge: AnyObject {
 ///     where dispatchMessage itself reports a launch failure — 1 initial
 ///     attempt in `dispatchViaSafari` plus up to 3 retries inside
 ///     `launchSafariAndRetryDispatch`, for up to 4 total dispatchMessage
-///     attempts.
+///     attempts. Independently, a request whose response is still awaited is
+///     re-sent (at most twice) when the background page announces it just
+///     opened its port (`resendOnStartupHello`).
 final class ToolDispatcher: @unchecked Sendable {
 
     private let mailbox: IPCMailbox
@@ -147,13 +149,25 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Whether `dispatchViaSafari` must launch Safari proactively and wait for
     /// the bg page's startup hello before the first `dispatchMessage`.
     ///
-    /// Deliberately a function of ONLY these two inputs: `isBgPageReady` is false
-    /// after every transient .appex disconnect, so gating on it would stall every
+    /// Deliberately a function of ONLY these two inputs: a warm Safari's page
+    /// sent its startup hello long ago, so waiting for one would stall every
     /// warm-Safari call (the regression this signature guards against). Pure, so
     /// tests pin the decision without a running Safari.
     static func needsColdLaunchPreCheck(mailboxListening: Bool, safariRunning: Bool) -> Bool {
         mailboxListening && !safariRunning
     }
+
+    /// Whether Safari is running (input to `needsColdLaunchPreCheck`). Tests
+    /// replace it so a listening mailbox never launches the real Safari.
+    var isSafariRunning: () -> Bool = {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty
+    }
+
+    /// Most times one request is re-sent because a startup hello arrived
+    /// while its response was awaited (`resendOnStartupHello`). A page that
+    /// keeps restarting is broken, and every re-send is a chance to run the
+    /// tool again on a page that lost the first copy's completion record.
+    static let maxStartupHelloResends = 2
 
     /// Test seam for the JS-side dispatch. When non-nil, ALL calls to
     /// `dispatchViaSafari` use this closure instead of the real
@@ -167,28 +181,30 @@ final class ToolDispatcher: @unchecked Sendable {
     /// + extension. Production callers leave it nil.
     var dispatchViaSafariOverride: ((String, JSONValue) async throws -> JSONValue)?
 
-    /// Test seam for every `SFSafariApplication.dispatchMessage` call, including
-    /// the initial attempt in `dispatchViaSafari` AND each retry-loop attempt in
-    /// `launchSafariAndRetryDispatch`. When non-nil, the closure is invoked
-    /// instead of the real Apple API once per fragment (its argument is the
-    /// fragment's userInfo; a small request is one fragment).
+    /// Test seam for every `SFSafariApplication.dispatchMessage` call: the
+    /// first send in `dispatchViaSafari`, each retry-loop attempt in
+    /// `launchSafariAndRetryDispatch` and each startup-hello re-send. When
+    /// non-nil, the closure is invoked instead of the real Apple API once per
+    /// fragment (its first argument is the fragment's userInfo; a small
+    /// request is one fragment).
     ///
-    /// The closure returns an optional `Error`: `nil` means success (no error),
-    /// non-nil simulates a dispatchMessage completion-handler error. This matches
-    /// the shape of the real completion-handler parameter.
+    /// Same shape as the real API: the closure calls its completion handler
+    /// with `nil` (accepted) or an error, from any thread, whenever it likes —
+    /// a test may hold it back to model a send whose completion is slow or
+    /// never fires.
     ///
-    /// Used by `ToolDispatcherRetryTests` to exercise the initial dispatch and
-    /// the multi-attempt retry loop through the public `call()` entry point,
+    /// Lets tests drive the sends through the public `call()` entry point
     /// without a running Safari process. Production callers leave it nil.
-    var dispatchMessageOverride: (([String: Any]) -> Error?)?
+    var dispatchMessageOverride: (([String: Any], @escaping (Error?) -> Void) -> Void)?
 
-    /// Test seam for the `NSWorkspace.shared.openApplication` call inside
-    /// `launchSafariAndRetryDispatch`. When non-nil, the real NSWorkspace call
-    /// is skipped and this closure's return value is used as the launch error
-    /// (nil = success). Production callers leave it nil.
+    /// Test seam for every `NSWorkspace.shared.openApplication` launch of
+    /// Safari (the cold-launch pre-check and `launchSafariAndRetryDispatch`).
+    /// When non-nil, the real NSWorkspace call is skipped and this closure's
+    /// return value is used as the launch error (nil = success). Production
+    /// callers leave it nil.
     var openApplicationOverride: (() -> Error?)?
 
-    /// Timeout (seconds) for the initial `waitForBgPageReady` call inside
+    /// Timeout (seconds) for the initial `waitForStartupHello` call inside
     /// `launchSafariAndRetryDispatch`. Defaults to 15.0s (production). Tests
     /// fire the mailbox's injected timeout scheduler without real waiting.
     var retryInitialReadinessTimeout: TimeInterval = 15.0
@@ -197,12 +213,12 @@ final class ToolDispatcher: @unchecked Sendable {
     /// this seam without advancing wall-clock time.
     var retrySleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
 
-    /// Timeout (seconds) for the between-attempt `waitForBgPageReady` re-checks
+    /// Timeout (seconds) for the between-attempt `waitForStartupHello` re-checks
     /// inside the retry loop in `launchSafariAndRetryDispatch`. Defaults to 0.5s
     /// (production). Tests fire the injected mailbox timeout scheduler.
     ///
-    /// 0.5s is chosen because the bg page either re-readies quickly after a
-    /// failed attempt or it's a deeper failure that a long wait won't fix.
+    /// 0.5s is chosen because the bg page either re-opens its port quickly
+    /// after a failed attempt or it's a deeper failure that a long wait won't fix.
     /// Worst-case additional latency for the retry loop: ~1.3s
     /// (2 jitter sleeps × ~150ms + 2 readiness re-checks × 500ms).
     var retryBetweenAttemptReadinessTimeout: TimeInterval = 0.5
@@ -615,74 +631,57 @@ final class ToolDispatcher: @unchecked Sendable {
         // is silently dropped; the mailbox waiter then times out at 30s.
         //
         // Fix: if Safari isn't running, launch Safari proactively and then
-        // wait up to 25s for `isBgPageReady` to flip. The readiness signal
-        // comes from the bg page's proactive startup hello (mcpUuid: nil)
-        // which `SafariWebExtensionHandler` now broadcasts to every socket
-        // in `<App Group>/mailboxes/` instead of dropping. Each MCP server's
-        // `IPCMailbox.deliver` receives the hello, sets `isBgPageReady = true`,
-        // and wakes any `waitForBgPageReady` waiters — which is exactly us.
+        // wait up to 25s for a startup hello newer than the one we last saw:
+        // the bg page's proactive hello (mcpUuid: nil), which
+        // `SafariWebExtensionHandler` broadcasts to every socket in
+        // `<App Group>/mailboxes/`. Each MCP server's `IPCMailbox.deliver`
+        // advances its hello generation and wakes `waitForStartupHello`.
         //
         // 25s gives generous headroom (empirically Safari + extension +
         // bg page bootstrap in 7-13s under cold load) while leaving 5s for
         // the actual dispatchMessage round-trip under the 30s total timeout.
         //
-        // When Safari IS running we do NOT gate on `isBgPageReady`. The
-        // .appex's `MailboxClient` is transient by design — Safari creates a
-        // new client per `beginRequest`, sends the response frame, then
-        // disconnects. `_closeClientLocked()` fires after every request and
-        // resets `isBgPageReady = false`, so that flag is unreliable for
-        // warm-Safari calls. The normal `dispatchMessage` path handles all
-        // warm cases correctly, including bg-page idle-unload-and-wake
-        // (Safari wakes the bg page before delivering the message).
-        //
-        // `launchSafariAndRetryDispatch` — the error-triggered fallback below
-        // — also uses `waitForBgPageReady` for the case where dispatchMessage
-        // itself fails: that path genuinely needs to wait for a fresh Hello
-        // from the newly-launched bg page.
+        // When Safari IS running we do NOT wait first: the page's startup
+        // hello came long ago and will not repeat. A page that is loading
+        // anyway (first load after an install, or a restart) can accept
+        // `dispatchMessage` without error yet drop it; its startup hello
+        // then triggers a re-send (`resendOnStartupHello`) after the send.
         //
         // The pre-check is only meaningful when the mailbox is actually
         // listening. In unit tests that exercise only the native dispatch
         // fast-path, the mailbox is constructed but never started — the
         // pre-check would wait forever for a Hello that can never arrive.
         // Skip entirely in that case.
-        let safariRunning = !NSRunningApplication.runningApplications(
-            withBundleIdentifier: "com.apple.Safari"
-        ).isEmpty
+        //
+        // The hello generation is read BEFORE asking whether Safari runs: a
+        // Safari launched (by anyone) right after that check, whose page sends
+        // its startup hello before we park, still counts, instead of costing
+        // the full 25 s wait.
+        let launchGeneration = mailbox.startupHelloGeneration
         if Self.needsColdLaunchPreCheck(mailboxListening: mailbox.isListening,
-                                        safariRunning: safariRunning) {
+                                        safariRunning: isSafariRunning()) {
             logger.info(
                 "Cold-launch pre-check: Safari not running — launching Safari proactively"
             )
-            // Launch Safari pro-actively. NSWorkspace.openApplication is
-            // idempotent when Safari is already running (returns the existing
-            // instance). We use `activates: false` so we don't steal focus
-            // from whatever the user is doing.
-            let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            config.addsToRecentItems = false
             // Fire-and-forget: if the launch fails, dispatchMessage will
             // also fail and the error-triggered fallback handles it. We
-            // don't block the launch call itself because failing-fast on a
+            // don't block on the launch itself because failing-fast on a
             // launch error would miss the case where Safari is already
             // starting up (race condition with startup timing).
-            NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { [weak self] _, launchError in
+            openSafari { [weak self] launchError in
                 if let launchError {
                     self?.logger.warning(
                         "Cold-launch: Safari launch returned error (may already be starting): \(String(describing: launchError), privacy: .public)"
                     )
                 }
             }
-            // Wait for the bg page's proactive startup hello (mcpUuid: nil),
-            // which SafariWebExtensionHandler now broadcasts to every socket
-            // in <App Group>/mailboxes/ instead of dropping. Once broadcast,
-            // IPCMailbox.deliver() receives the hello, sets isBgPageReady = true,
-            // and wakes us here.
+            // Wait for the new bg page's startup hello (any hello newer than
+            // `launchGeneration`, even one that lands before we park).
             //
             // 25s timeout: generous for Safari cold launch (empirically 7-13s)
             // while keeping 5s headroom for the subsequent dispatchMessage.
             do {
-                try await mailbox.waitForBgPageReady(timeout: 25.0)
+                _ = try await mailbox.waitForStartupHello(after: launchGeneration, timeout: 25.0)
                 logger.info("Cold-launch pre-check: bg page ready — proceeding to dispatchMessage")
             } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
                 logger.warning(
@@ -690,10 +689,10 @@ final class ToolDispatcher: @unchecked Sendable {
                 )
                 // Proceed: dispatchMessage may still succeed if the extension
                 // loaded but the hello was missed, or it will fail fast and
-                // the retry path will try again with a fresh waitForBgPageReady.
+                // the retry path will wait for a hello again.
             } catch {
                 logger.warning(
-                    "Cold-launch pre-check: waitForBgPageReady error: \(String(describing: error), privacy: .public) — proceeding anyway"
+                    "Cold-launch pre-check: waitForStartupHello error: \(String(describing: error), privacy: .public) — proceeding anyway"
                 )
             }
         }
@@ -716,48 +715,81 @@ final class ToolDispatcher: @unchecked Sendable {
             throw DispatchError.internalError("Request encode failed: \(error)")
         }
 
-        // Register the response waiter BEFORE dispatching — eliminates the
-        // race where a very fast response arrives before we'd registered.
+        // Register the response waiter, and wait until it IS registered,
+        // BEFORE the first send — eliminates the race where a very fast
+        // response arrives before we'd registered.
         //
         // The multi-hop response chain (dispatchMessage → Safari routes to
         // .appex → .appex's SafariWebExtensionHandler calls beginRequest →
         // MailboxClient connects → writes frame → disconnects) can complete
-        // in under 10ms in practice.  The Swift async runtime's suspension
-        // point between the dispatchMessage continuation resuming and the
-        // subsequent `async let response` registration is NOT microseconds
-        // in production — it is an arbitrary scheduler hop.  Registering
-        // after dispatch is an observable race, not a theoretical one.
+        // in under 10ms in practice, and an `async let` child registers after
+        // an arbitrary scheduler hop, so starting it is not enough: we wait
+        // for its `onRegistered`. Being registered before any send also lets
+        // `resendOnStartupHello` read `isAwaitingResponse == false` as
+        // "settled" (delivered, timed out or cancelled), never as "not yet
+        // registered".
         //
-        // The "continuation leak on failed dispatch" that commit 4b96627
-        // tried to avoid is NOT a real correctness problem: when dispatch
-        // fails the 30s timeout will clean up the orphaned continuation in
-        // pendingResponses[id].  A brief slot occupancy during the timeout
-        // window is acceptable; silently dropping a real response is not.
-        //
-        // completionHandler runs on an arbitrary thread; errors are
-        // surfaced as DispatchError so the MCP layer sees a stable
-        // wire-level code.
-        async let response: ToolResponse = mailbox.awaitResponse(id: id, timeout: requestTimeout)
+        // A failed dispatch leaves the waiter parked; the 30s timeout (or the
+        // cancellation when this scope throws) cleans it up.
+        let (registration, registered) = AsyncStream<Never>.makeStream()
+        async let response: ToolResponse = mailbox.awaitResponse(
+            id: id, timeout: requestTimeout, onRegistered: { registered.finish() }
+        )
+        for await _ in registration {}
 
-        if let error = await dispatchFragments(userInfos) {
+        // Read the hello generation BEFORE sending: a startup hello counted
+        // after this point means the page (re)opened its port around or
+        // after our send and may have dropped it (see `resendOnStartupHello`).
+        let firstGeneration = mailbox.startupHelloGeneration
+        let firstError = await dispatchFragments(userInfos)
+        logDispatch(id: id, fragments: userInfos.count, error: firstError, generation: firstGeneration, attempt: .first)
+        if firstError is CancellationError { throw CancellationError() }
+        let sentGeneration: UInt64
+        if let firstError {
             // dispatchMessage failed — extension not installed/enabled or
             // Safari could not be launched. Launch Safari via NSWorkspace and
             // retry the whole fragment sequence up to 3 times with jitter (an
             // identical re-sent fragment is ignored by the extension's
-            // reassembler).
+            // reassembler). Its hello waits consume the hellos up to its
+            // successful attempt, so the hello re-send below starts from there
+            // and never re-sends for a hello the retry path already acted on.
             logger.warning(
-                "dispatchMessage failed: \(String(describing: error), privacy: .public). Attempting Safari launch fallback."
+                "dispatchMessage failed: \(String(describing: firstError), privacy: .public). Attempting Safari launch fallback."
             )
-            try await launchSafariAndRetryDispatch(userInfos: userInfos)
+            sentGeneration = try await launchSafariAndRetryDispatch(
+                id: id, userInfos: userInfos, since: firstGeneration
+            )
+        } else {
+            sentGeneration = firstGeneration
         }
+
+        // Await the response while re-sending on each new startup hello. Once
+        // the response settles (delivered, timed out, or cancelled with this
+        // call) the re-sender is cancelled and awaited, so no hello waiter
+        // outlives this call. That await is prompt: every wait and send in
+        // the re-sender ends at cancellation — a `dispatchMessage` already
+        // handed to Safari still goes, but its completion is not awaited.
+        let resender = Task {
+            await self.resendOnStartupHello(id: id, userInfos: userInfos, after: sentGeneration)
+        }
+        let outcome: Result<ToolResponse, Error>
+        do {
+            outcome = .success(try await response)
+        } catch {
+            outcome = .failure(error)
+        }
+        resender.cancel()
+        await resender.value
 
         let resp: ToolResponse
         do {
-            resp = try await response
+            resp = try outcome.get()
         } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
             throw DispatchError.mailboxTimeout(
                 "Tool \(name) did not respond within \(Int(requestTimeout))s"
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw DispatchError.browserUnavailable("Mailbox receive failed: \(error)")
         }
@@ -787,46 +819,134 @@ final class ToolDispatcher: @unchecked Sendable {
 
     // MARK: - dispatchMessage helpers
 
+    /// Re-send a request's fragments each time a startup hello newer than
+    /// `generation` arrives while its response is still awaited, at most
+    /// `maxStartupHelloResends` times. Returns when the cap is reached or the
+    /// task is cancelled (the caller cancels it once the response settles:
+    /// delivered, timed out, or cancelled with the call).
+    ///
+    /// Why: while the extension's background page is loading (first load
+    /// after an install, or a restart), `dispatchMessage` can complete
+    /// without error yet reach no `port.onMessage` listener, and nothing
+    /// else would ever re-send. The page's startup hello marks the moment it
+    /// can receive.
+    ///
+    /// When a re-send can start: only after `isAwaitingResponse` said the
+    /// response is still awaited. The waiter registered before the first
+    /// send (`dispatchViaSafari`), so `false` always means settled, and a
+    /// re-send starts within `requestTimeout` (30 s) of the first send. The
+    /// check and the send are not atomic: the response or the deadline can
+    /// land between them, so one re-send can begin just after the response
+    /// arrived. The cancellation that follows stops it before its next
+    /// fragment, and the call does not wait for the `dispatchMessage`
+    /// already in flight (`dispatchOne`).
+    ///
+    /// Double execution: a page that already received the request ignores
+    /// the copy. Its fragment reassembler lives as long as the page (it
+    /// survives port reconnects) and treats every fragment of a message it
+    /// completed within the last 60 s as a duplicate (`completed` memory in
+    /// src/shared/fragment.ts), and fragments of a partly received request
+    /// are byte-identical, so the request is still assembled and run once.
+    /// Accepted residual risk: if the page restarted in between (unloaded
+    /// and loaded again), the new page has no record of the first copy; if
+    /// the old page had already started the tool, the new page runs it
+    /// again.
+    private func resendOnStartupHello(id: String, userInfos: [[String: Any]], after generation: UInt64) async {
+        var seen = generation
+        for resend in 1...Self.maxStartupHelloResends {
+            guard let next = try? await mailbox.waitForStartupHello(after: seen, timeout: nil),
+                  !Task.isCancelled, mailbox.isAwaitingResponse(id: id) else { return }
+            seen = next
+            let error = await dispatchFragments(userInfos)
+            logDispatch(id: id, fragments: userInfos.count, error: error, generation: next, attempt: .resend(resend))
+            if error is CancellationError { return }
+        }
+    }
+
+    /// Which send of a request a `logDispatch` line reports.
+    private enum SendAttempt: CustomStringConvertible {
+        /// The first send in `dispatchViaSafari`.
+        case first
+        /// Attempt n of the Safari-launch retry (`launchSafariAndRetryDispatch`).
+        case retry(Int)
+        /// Re-send n on a startup hello (`resendOnStartupHello`).
+        case resend(Int)
+
+        var description: String {
+            switch self {
+            case .first: return "first"
+            case .retry(let attempt): return "retry-\(attempt)"
+            case .resend(let attempt): return "resend-\(attempt)"
+            }
+        }
+    }
+
+    /// The one log line per send of a request's fragment sequence, whichever
+    /// path sent it. Never logs payload contents.
+    private func logDispatch(id: String, fragments: Int, error: Error?, generation: UInt64, attempt: SendAttempt) {
+        let errorText = error.map { String(describing: $0) } ?? "nil"
+        logger.info(
+            "dispatchMessage id=\(id, privacy: .public) send=\(attempt.description, privacy: .public) fragments=\(fragments, privacy: .public) error=\(errorText, privacy: .public) helloGeneration=\(generation, privacy: .public)"
+        )
+    }
+
     /// Send a request's fragments in order, one `dispatchMessage` each,
     /// stopping at (and returning) the first failure. `nil` = all sent.
+    /// A cancelled task gets `CancellationError` before its next fragment,
+    /// or at once while one is in flight (see `dispatchOne`).
     private func dispatchFragments(_ userInfos: [[String: Any]]) async -> Error? {
         for userInfo in userInfos {
+            if Task.isCancelled { return CancellationError() }
             if let error = await dispatchOne(userInfo) { return error }
         }
         return nil
     }
 
     /// One `SFSafariApplication.dispatchMessage`, or `dispatchMessageOverride`
-    /// when a test set it. Returns the completion handler's error.
+    /// when a test set it. Returns the completion handler's error — or
+    /// `CancellationError` as soon as the task is cancelled, without waiting
+    /// for that completion (Safari still delivers a message it was already
+    /// handed; its late completion is ignored). A task cancelled before the
+    /// send never sends.
     private func dispatchOne(_ userInfo: [String: Any]) async -> Error? {
-        if let override = dispatchMessageOverride {
-            return override(userInfo)
-        }
-        return await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
-            SFSafariApplication.dispatchMessage(
-                withName: "tool_request",
-                toExtensionWithIdentifier: AppConstants.extensionBundleId,
-                userInfo: userInfo
-            ) { err in
-                cont.resume(returning: err)
+        let completion = DispatchCompletion()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
+                guard completion.park(cont) else { return }
+                if let override = dispatchMessageOverride {
+                    override(userInfo) { completion.settle($0) }
+                    return
+                }
+                SFSafariApplication.dispatchMessage(
+                    withName: "tool_request",
+                    toExtensionWithIdentifier: AppConstants.extensionBundleId,
+                    userInfo: userInfo
+                ) { completion.settle($0) }
             }
+        } onCancel: {
+            completion.settle(CancellationError())
         }
     }
 
-    /// Open Safari via NSWorkspace (or `openApplicationOverride`); returns
-    /// the launch error, if any.
-    private func openSafari() async -> Error? {
+    /// Open Safari via NSWorkspace (or `openApplicationOverride`) without
+    /// activating it; `completion` gets the launch error, if any.
+    private func openSafari(completion: @escaping (Error?) -> Void) {
         if let openOverride = openApplicationOverride {
-            return openOverride()
+            return completion(openOverride())
         }
         let safariURL = URL(fileURLWithPath: "/Applications/Safari.app")
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         config.addsToRecentItems = false
-        return await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
-            NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { _, launchError in
-                cont.resume(returning: launchError)
-            }
+        NSWorkspace.shared.openApplication(at: safariURL, configuration: config) { _, launchError in
+            completion(launchError)
+        }
+    }
+
+    /// `openSafari(completion:)`, awaited.
+    private func openSafari() async -> Error? {
+        await withCheckedContinuation { (cont: CheckedContinuation<Error?, Never>) in
+            openSafari { cont.resume(returning: $0) }
         }
     }
 
@@ -842,8 +962,15 @@ final class ToolDispatcher: @unchecked Sendable {
     /// The bg-page readiness wait (up to 15s for the initial wait, 0.5s between
     /// subsequent attempts) is the same mechanism as the cold-launch primary
     /// path: `AppexForwarder.broadcast` fans out the undirected hello to all
-    /// listening MCP servers; `IPCMailbox` reassembles it and flips
-    /// `isBgPageReady = true`, waking `waitForBgPageReady`.
+    /// listening MCP servers; `IPCMailbox` reassembles it and advances its
+    /// startup-hello generation, waking `waitForStartupHello`. The initial
+    /// wait accepts any hello newer than `generation` (read before the failed
+    /// first send), so a hello that landed before we got here is not missed;
+    /// each re-check accepts any hello since the previous failed attempt.
+    ///
+    /// Returns the hello generation read just before the successful attempt,
+    /// from which `dispatchViaSafari` watches for further hellos. Each attempt
+    /// logs one `logDispatch` line, like every other send of the request.
     ///
     /// 15s timeout for the initial readiness wait (vs. 25s on the primary
     /// path): the primary path's `awaitResponse` is already in-flight with
@@ -856,7 +983,9 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Worst-case additional latency for the retry loop: ~1.3s
     /// (2 jitter sleeps × ~150ms + 2 readiness re-checks × 500ms),
     /// on top of the existing 15s initial launch wait.
-    private func launchSafariAndRetryDispatch(userInfos: [[String: Any]]) async throws {
+    private func launchSafariAndRetryDispatch(
+        id: String, userInfos: [[String: Any]], since generation: UInt64
+    ) async throws -> UInt64 {
         if let launchError = await openSafari() {
             logger.error(
                 "Safari launch fallback failed: \(String(describing: launchError), privacy: .public)"
@@ -870,7 +999,7 @@ final class ToolDispatcher: @unchecked Sendable {
         // before retrying. Timeout is `retryInitialReadinessTimeout` (15s in
         // production; tests fire the injected scheduler).
         do {
-            try await mailbox.waitForBgPageReady(timeout: retryInitialReadinessTimeout)
+            _ = try await mailbox.waitForStartupHello(after: generation, timeout: retryInitialReadinessTimeout)
             logger.info("launchSafariAndRetryDispatch: bg page ready — beginning dispatch retry loop")
         } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
             logger.warning(
@@ -878,7 +1007,7 @@ final class ToolDispatcher: @unchecked Sendable {
             )
         } catch {
             logger.warning(
-                "launchSafariAndRetryDispatch: waitForBgPageReady error: \(String(describing: error), privacy: .public) — retrying anyway"
+                "launchSafariAndRetryDispatch: waitForStartupHello error: \(String(describing: error), privacy: .public) — retrying anyway"
             )
         }
 
@@ -886,6 +1015,7 @@ final class ToolDispatcher: @unchecked Sendable {
         let maxAttempts = 3
         let retryStart = Date()
         var lastError: Error?
+        var failedGeneration = generation
 
         for attempt in 1...maxAttempts {
             if attempt > 1 {
@@ -893,11 +1023,14 @@ final class ToolDispatcher: @unchecked Sendable {
                 let jitterNs = UInt64.random(in: 100_000_000...200_000_000)
                 try? await retrySleep(jitterNs)
 
-                // Short re-synchronisation wait so we re-confirm the bg page
-                // is still ready after the sleep. A timeout here is non-fatal
-                // — we attempt the dispatch regardless.
+                // Short re-synchronisation wait: go at once if the page
+                // (re)opened its port since the previous failed attempt, else
+                // give it a moment. A timeout here is non-fatal — we attempt
+                // the dispatch regardless.
                 do {
-                    try await mailbox.waitForBgPageReady(timeout: retryBetweenAttemptReadinessTimeout)
+                    _ = try await mailbox.waitForStartupHello(
+                        after: failedGeneration, timeout: retryBetweenAttemptReadinessTimeout
+                    )
                 } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
                     logger.info(
                         "launchSafariAndRetryDispatch: attempt \(attempt) readiness re-check timed out — proceeding anyway"
@@ -909,23 +1042,14 @@ final class ToolDispatcher: @unchecked Sendable {
                 }
             }
 
-            let latencyMs = Int(Date().timeIntervalSince(retryStart) * 1000)
-            logger.info(
-                "launchSafariAndRetryDispatch: dispatch attempt \(attempt)/\(maxAttempts) (latency=\(latencyMs)ms)"
-            )
-
+            let attemptGeneration = mailbox.startupHelloGeneration
             let dispatchError = await dispatchFragments(userInfos)
-            let latencyAfterMs = Int(Date().timeIntervalSince(retryStart) * 1000)
-            guard let dispatchError else {
-                logger.info(
-                    "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) succeeded (latency=\(latencyAfterMs)ms)"
-                )
-                return
-            }
-            logger.info(
-                "launchSafariAndRetryDispatch: attempt \(attempt)/\(maxAttempts) failed (latency=\(latencyAfterMs)ms): \(String(describing: dispatchError), privacy: .public)"
-            )
+            logDispatch(id: id, fragments: userInfos.count, error: dispatchError,
+                        generation: attemptGeneration, attempt: .retry(attempt))
+            guard let dispatchError else { return attemptGeneration }
+            if dispatchError is CancellationError { throw dispatchError }
             lastError = dispatchError
+            failedGeneration = attemptGeneration
         }
 
         let totalMs = Int(Date().timeIntervalSince(retryStart) * 1000)
@@ -2327,5 +2451,54 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         let payload: JSONValue? = data.isEmpty ? nil : .object(data)
         return .toolError(code, error.description, requires, payload)
+    }
+}
+
+/// Resumes one `dispatchOne` continuation exactly once: with the
+/// `dispatchMessage` completion's error, or with `CancellationError` when the
+/// task is cancelled first (the later completion is then ignored). The
+/// cancellation handler can run before the continuation exists (task already
+/// cancelled); `park` then resumes it at once and the send never starts.
+private final class DispatchCompletion: @unchecked Sendable {
+    private enum State {
+        case idle
+        case parked(CheckedContinuation<Error?, Never>)
+        case settledEarly(Error?)
+        case finished
+    }
+    private let lock = NSLock()
+    private var state = State.idle
+
+    /// Park `continuation`; false (and `continuation` already resumed) if
+    /// the result came first, i.e. the task was cancelled before sending.
+    func park(_ continuation: CheckedContinuation<Error?, Never>) -> Bool {
+        let early: Error?? = lock.withLock {
+            if case .settledEarly(let result) = state {
+                state = .finished
+                return .some(result)
+            }
+            state = .parked(continuation)
+            return .none
+        }
+        guard let early else { return true }
+        continuation.resume(returning: early)
+        return false
+    }
+
+    /// Deliver the result; only the first call counts.
+    func settle(_ result: Error?) {
+        let parked: CheckedContinuation<Error?, Never>? = lock.withLock {
+            switch state {
+            case .idle:
+                state = .settledEarly(result)
+                return nil
+            case .parked(let continuation):
+                state = .finished
+                return continuation
+            case .settledEarly, .finished:
+                return nil
+            }
+        }
+        parked?.resume(returning: result)
     }
 }

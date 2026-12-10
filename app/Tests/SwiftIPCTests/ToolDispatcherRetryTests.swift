@@ -8,14 +8,14 @@ import CoreGraphics
 ///
 /// `launchSafariAndRetryDispatch` bridges the completion-handler-based
 /// `SFSafariApplication.dispatchMessage` into async/await via a
-/// `CheckedContinuation<Void, Error>`. The function is called when the
+/// `CheckedContinuation` (`dispatchOne`). The function is called when the
 /// FIRST dispatchMessage attempt fails in `dispatchViaSafari`.
 ///
 /// Injected seams enable isolated testing without a running Safari process:
 ///   - `openApplicationOverride`: bypasses `NSWorkspace.openApplication`.
-///   - `dispatchMessageOverride`: substitutes a synchronous closure for every
-///     `SFSafariApplication.dispatchMessage` call — both the initial attempt in
-///     `dispatchViaSafari` and each retry-loop attempt in
+///   - `dispatchMessageOverride`: substitutes a closure (completed at once
+///     here) for every `SFSafariApplication.dispatchMessage` call — both the
+///     initial attempt in `dispatchViaSafari` and each retry-loop attempt in
 ///     `launchSafariAndRetryDispatch`.
 ///   - The mailbox timeout scheduler explicitly fires every scheduled deadline
 ///     (no Hello or response is sent), and `retrySleep` completes immediately.
@@ -88,10 +88,10 @@ final class ToolDispatcherRetryTests: XCTestCase {
         // Control per-attempt outcomes via a shared counter.
         var callCount = 0
         let results = dispatchResults
-        dispatcher.dispatchMessageOverride = { _ in
+        dispatcher.dispatchMessageOverride = { _, completion in
             let idx = callCount
             callCount += 1
-            return idx < results.count ? results[idx] : nil
+            completion(idx < results.count ? results[idx] : nil)
         }
 
         return (dispatcher, {

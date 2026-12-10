@@ -312,14 +312,15 @@ const storageSession = storageSessionHost.browser?.storage?.session
  * In-memory greeted-set. Hydrated from `chrome.storage.session` at startup
  * (fire-and-forget) and written back on every `add()`. Starts empty; directed
  * hellos are re-sent once after each bg-page reload until hydration completes,
- * which is idempotent (the host just flips `isBgPageReady` again).
+ * which is harmless: the host changes no state on a directed hello (only the
+ * undirected startup hello advances its startup-hello generation).
  *
  * `chrome.storage.session` is available from Safari 17+ (MV3). On older builds
  * (or in the test/Node environment) `storageSession` is `undefined` and the
  * greeted-set falls back to purely in-memory state: it is reset on every bg-page
  * wake, so a redundant directed hello fires once per wake for any MCP server that
- * was already greeted in a prior session. This is safe because the host handles
- * directed hellos idempotently (it just re-sets `isBgPageReady`).
+ * was already greeted in a prior session. This is safe for the same reason: a
+ * directed hello changes nothing on the host.
  */
 const greetedSet: GreetedSet = ((): GreetedSet => {
     const mem = new Set<string>();

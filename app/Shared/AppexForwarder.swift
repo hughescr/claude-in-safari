@@ -143,8 +143,8 @@ public enum AppexForwarder {
     /// number of mailboxes written.
     ///
     /// This is how the extension's proactive startup hello reaches every MCP
-    /// session: each `IPCMailbox` that reassembles it flips `isBgPageReady`
-    /// and wakes its cold-launch `waitForBgPageReady`.
+    /// session: each `IPCMailbox` that reassembles it advances its
+    /// startup-hello generation and wakes its `waitForStartupHello` waiters.
     @discardableResult
     public static func broadcast(_ fragment: Fragment, mailboxesDir: URL, logger: Logger) -> Int {
         let sockets: [URL]

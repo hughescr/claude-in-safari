@@ -29,7 +29,7 @@ import os.log
 // The plan preferred factoring the shared socket/bind/flock/listen/accept
 // bring-up out of `IPCMailbox`. That was NOT done: `IPCMailbox`'s bring-up is
 // interleaved with `Envelope`-decode, single-active-peer promotion, and the
-// `pendingResponses`/`bgPageReady` waiter machinery — extracting it cleanly
+// `pendingResponses`/startup-hello waiter machinery — extracting it cleanly
 // would be a larger, riskier change than this part's "minimal + idiomatic"
 // bar allows. This file therefore reimplements the SAME flock-guarded
 // listener discipline (open `<path>.lock` O_NOFOLLOW|O_CLOEXEC, LOCK_EX|LOCK_NB,

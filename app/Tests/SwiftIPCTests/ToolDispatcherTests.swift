@@ -171,59 +171,6 @@ final class ToolDispatcherTests: XCTestCase {
         }
     }
 
-    /// Minimal Unix-socket client used to simulate the broadcast hello
-    /// fragment that the appex (`AppexForwarder.broadcast`, called from
-    /// `SafariWebExtensionHandler.broadcastUndirected`) writes to each
-    /// mailbox socket. Mirrors `BgPageReadinessTests.FakeMailboxPeer`
-    /// but lives here so the retry-path test is self-contained.
-    final class FakeSocketPeer {
-        private(set) var fd: Int32 = -1
-
-        init(socketURL: URL) throws {
-            let s = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-            guard s >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-
-            var addr = sockaddr_un()
-            addr.sun_family = sa_family_t(AF_UNIX)
-            let path = socketURL.path
-            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: path.utf8.count + 1) { cptr in
-                    _ = strcpy(cptr, path)
-                }
-            }
-            let sunLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-            let result = withUnsafePointer(to: &addr) { ptr -> Int32 in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.connect(s, saPtr, sunLen)
-                }
-            }
-            guard result == 0 else {
-                let e = errno
-                Darwin.close(s)
-                throw POSIXError(.init(rawValue: e) ?? .EIO)
-            }
-            self.fd = s
-        }
-
-        deinit { if fd >= 0 { Darwin.close(fd) } }
-
-        func send(_ envelope: Envelope) throws {
-            var remaining = Data(try MailboxFraming.fragmentFrames(for: envelope).joined())
-            while !remaining.isEmpty {
-                let n = remaining.withUnsafeBytes { (ptr: UnsafeRawBufferPointer) -> Int in
-                    guard let base = ptr.baseAddress else { return 0 }
-                    return Darwin.write(self.fd, base, remaining.count)
-                }
-                if n <= 0 { throw POSIXError(.EIO) }
-                remaining = remaining.advanced(by: n)
-            }
-        }
-
-        func close() {
-            if fd >= 0 { Darwin.close(fd); fd = -1 }
-        }
-    }
-
     /// Records `setSafariWindowFront` and `frontWindowCurrentTabURL`
     /// invocations so tests can assert per-tab window-focus routing and
     /// key-window predicate reads.
@@ -2438,13 +2385,12 @@ final class ToolDispatcherTests: XCTestCase {
                       "unknown tabId must not reorder any window")
     }
 
-    // MARK: - Cold-launch pre-check condition (regression guard for isBgPageReady gating)
+    // MARK: - Cold-launch pre-check condition (regression guard for readiness gating)
 
     /// When Safari IS running, the cold-launch pre-check must NOT fire —
-    /// even when `isBgPageReady` is `false` (which it always is after every
-    /// transient .appex disconnect). The pre-check now gates only on
-    /// `!safariRunning`; warm-Safari calls fall straight through to the
-    /// `dispatchMessage` normal path.
+    /// a warm page sent its startup hello long ago and will not send another.
+    /// The pre-check gates only on `!safariRunning`; warm-Safari calls fall
+    /// straight through to the `dispatchMessage` normal path.
     ///
     /// Pinned through the pure decision function `needsColdLaunchPreCheck`
     /// (the exact predicate `dispatchViaSafari` branches on), so the test needs
@@ -2454,7 +2400,7 @@ final class ToolDispatcherTests: XCTestCase {
     func testColdLaunchPreCheck_doesNotFireWhenSafariIsRunning() {
         XCTAssertFalse(
             ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: true, safariRunning: true),
-            "warm Safari must go straight to dispatchMessage, whatever isBgPageReady says"
+            "warm Safari must go straight to dispatchMessage, without waiting for a hello"
         )
         XCTAssertFalse(
             ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: false, safariRunning: true)
@@ -2472,53 +2418,6 @@ final class ToolDispatcherTests: XCTestCase {
             ToolDispatcher.needsColdLaunchPreCheck(mailboxListening: false, safariRunning: false),
             "unstarted mailbox (native-fast-path unit tests) must skip the pre-check"
         )
-    }
-
-    // MARK: - Retry-path waitForBgPageReady (broadcast hello unblocks dispatch)
-
-    /// Verifies that `launchSafariAndRetryDispatch` DOES await
-    /// `waitForBgPageReady` and that a simulated broadcast hello unblocks it
-    /// promptly so dispatch proceeds.
-    func testRetryPath_waitForBgPageReadyUnblockedByBroadcastHello() async throws {
-        let shortID = UUID().uuidString.prefix(8)
-        let socketURL = URL(fileURLWithPath: "/tmp/csc-retry2-\(shortID).sock")
-        let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, _ in })
-        try mailbox.start()
-        defer { mailbox.stop() }
-
-        XCTAssertFalse(mailbox.isBgPageReady,
-                       "isBgPageReady must be false before any Hello — prerequisite for this test")
-
-        let waitTask = Task {
-            try await mailbox.waitForBgPageReady(timeout: 5.0)
-        }
-
-        await mailbox.waitForTestState { $0.readinessWaiters == 1 }
-
-        let peer = try FakeSocketPeer(socketURL: socketURL)
-        defer { peer.close() }
-
-        await mailbox.waitForTestState { $0.connected }
-        XCTAssertTrue(mailbox.isConnected, "mailbox must accept our fake peer")
-
-        let undirectedHello = Envelope.hello(Hello(
-            v: mailboxProtocolVersion,
-            id: UUID().uuidString,
-            kind: "hello",
-            extensionVersion: "1.0.0-test",
-            userAgent: "TestAgent/1.0",
-            mcpUuid: nil
-        ))
-        try peer.send(undirectedHello)
-
-        do {
-            try await waitTask.value
-        } catch {
-            XCTFail("waitForBgPageReady should have resolved, got \(error)")
-            return
-        }
-        XCTAssertTrue(mailbox.isBgPageReady,
-                      "isBgPageReady should be true after hello — retry path can proceed to dispatchMessage")
     }
 
     // MARK: - save_to_disk: screenshot persistence
