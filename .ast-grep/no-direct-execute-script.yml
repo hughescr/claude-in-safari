@@ -1,0 +1,26 @@
+id: no-direct-execute-script
+language: typescript
+severity: error
+files:
+  - src/**
+ignores:
+  # The ONE shared wrapper (`callExecuteScript`) every injected-function call goes through.
+  - src/shared/execute-script.ts
+  # The documented MAIN-world bootstrap (`installPageWorldShim` on tabs.onUpdated).
+  - src/extension/background/inject-page-world.ts
+message: |
+  `<x>.scripting.executeScript(...)` may be called only in `src/shared/execute-script.ts`
+  (`callExecuteScript`) and `src/extension/background/inject-page-world.ts` (the
+  MAIN-world bootstrap). Everything else goes through `callExecuteScript`: it picks the
+  world, keeps the call on Safari's owner object, and is what
+  `tools/injected-call-sites.ts` checks, so each `func` handed to the page is an injected
+  function that the build has made self-contained. A direct call skips all of that.
+# Matches any `<x>.executeScript(...)` call (plain, optional-call, or with type arguments), whatever
+# `<x>` is. Blind spot: a call through a method that was first copied into a variable, which
+# `no-detached-browser-api-method` rejects.
+rule:
+  any:
+    - pattern: $X.executeScript($$$)
+    - pattern: $X.executeScript<$$$>($$$)
+    - pattern: $X?.executeScript($$$)
+    - pattern: $X.executeScript?.($$$)

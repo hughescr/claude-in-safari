@@ -254,6 +254,7 @@ function isActiveTabPermissionError(err: unknown): boolean {
     if(!(err instanceof Error)) {
         return false;
     }
+    // ast-grep-ignore: no-error-message-matching -- Safari's captureVisibleTab rejects with a plain Error whose text is the only signal; a miss only costs the retry
     return /activeTab.*permission|tabs\.captureVisibleTab/i.test(err.message);
 }
 

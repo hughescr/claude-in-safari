@@ -1,0 +1,33 @@
+id: no-e2e-swallowed-assertion
+language: typescript
+severity: error
+files:
+  - e2e/**/*.e2e.test.ts
+message: |
+  An assertion (`expect(...)`, `expectOk(...)`, `expectToolError(...)`) sits inside a `try`
+  whose `catch` does not rethrow, so a failed assertion is swallowed and the test passes
+  having checked nothing. Move the assertion out of the `try`, or have the `catch` throw
+  (adding the diagnostics it gathered). A `try`/`finally` with no `catch` is fine.
+# Flagged: a try_statement with a catch clause that contains no `throw` anywhere, and whose try
+# block calls expect / expectOk / expectToolError at any depth. Blind spots: a catch that throws
+# only on some paths counts as rethrowing; a catch that rethrows through a helper call does not
+# (add the `throw` or an inline ignore with the reason).
+rule:
+  kind: try_statement
+  all:
+    - has:
+        field: body
+        has:
+          kind: call_expression
+          stopBy: end
+          has:
+            field: function
+            kind: identifier
+            regex: ^(expect|expectOk|expectToolError)$
+    - has:
+        field: handler
+        kind: catch_clause
+        not:
+          has:
+            kind: throw_statement
+            stopBy: end

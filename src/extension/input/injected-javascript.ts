@@ -160,6 +160,7 @@ function looksLikeCspBlock(err: unknown): boolean {
     if(err.name === 'EvalError') {
         return true;
     }
+    // ast-grep-ignore: no-error-message-matching -- the page-world eval error names its cause only in the message (name is a plain `EvalError` or `Error`); a false positive just runs the script-tag fallback
     const msg = typeof err.message === 'string' ? err.message.toLowerCase() : '';
     return msg.includes('content security policy')
       || msg.includes('unsafe-eval')

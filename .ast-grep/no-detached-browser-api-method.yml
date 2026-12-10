@@ -6,23 +6,35 @@ files:
 message: |
   A `browser.*` / `chrome.*` API method is read without being called. On Safari
   these methods lose their `this` when detached (stored in a variable, passed as
-  an argument, returned, put in an object or array) and then return a wrong
-  result or fail: a detached `runtime.getURL` gave a Worker a 404 URL,
-  `runtime.connectNative` and `tabs.query` broke the same way. Call it as a
-  method of its owner (`runtime.getURL(path)`), keep the owner (`const runtime =
-  host.runtime`) instead of the method, or bind it where it is read
+  an argument, returned, put in an object or array, chosen by a ternary) and
+  then return a wrong result or fail: a detached `runtime.getURL` gave a Worker
+  a 404 URL, `runtime.connectNative` and `tabs.query` broke the same way. Call
+  it as a method of its owner (`runtime.getURL(path)`), keep the owner (`const
+  runtime = host.runtime`) instead of the method, or bind it where it is read
   (`tabs.update.bind(tabs)`). Destructuring a method out of an API object
-  (`const { getURL } = browser.runtime`) is the same bug.
+  (`const { getURL } = browser.runtime`) is the same bug. The same goes for an
+  event's `addListener` / `removeListener` / `hasListener` and a port's
+  `postMessage` / `disconnect`.
+# Two shapes are flagged.
+#  1. A method of an API namespace (owner text ends in runtime, tabs, ...) read in a value position.
+#  2. An event or port method (`addListener`, `removeListener`, `hasListener`, `postMessage`,
+#     `disconnect`) read in a value position on ANY owner. Our own objects have `postMessage`
+#     too and a detached one breaks the same way, so they are held to the same rule; a called
+#     or `.bind(owner)`ed read is never flagged.
+# Value positions: variable initialiser, assignment right-hand side, call argument, object property
+# value, array element, return value, arrow body, ternary branch. Blind spots: a read inside `as`,
+# `!`, parentheses, `??` / `||`, spread or `await`; an owner reached through an alias whose name
+# does not end in a namespace word; destructuring from anything but a namespace-named value.
 rule:
   any:
     - kind: member_expression
-      has:
-        field: property
-        regex: ^(getURL|getManifest|connectNative|sendMessage|sendNativeMessage|executeScript|captureVisibleTab|query|get|set|update|create|remove|clear|goBack|goForward|reload)$
       all:
         - has:
+            field: property
+            regex: ^(getURL|getManifest|getPlatformInfo|getFrameId|connect|connectNative|sendMessage|sendNativeMessage|executeScript|insertCSS|removeCSS|registerContentScripts|unregisterContentScripts|captureVisibleTab|query|get|getAll|getCurrent|getLastFocused|getSelected|set|update|create|remove|clear|duplicate|move|highlight|goBack|goForward|reload|getMessage|getUILanguage|getAcceptLanguages|contains|request|setBadgeText|setIcon|setTitle|setPopup|openPopup|getViews|getBackgroundPage)$
+        - has:
             field: object
-            regex: (runtime|tabs|windows|storage|scripting|alarms|action|local|session)$
+            regex: (runtime|tabs|windows|storage|scripting|alarms|action|permissions|i18n|extension|local|session|sync|managed)$
         - any:
             - inside: { kind: variable_declarator, field: value, stopBy: neighbor }
             - inside: { kind: assignment_expression, field: right, stopBy: neighbor }
@@ -31,9 +43,26 @@ rule:
             - inside: { kind: array, stopBy: neighbor }
             - inside: { kind: return_statement, stopBy: neighbor }
             - inside: { kind: arrow_function, field: body, stopBy: neighbor }
+            - inside: { kind: ternary_expression, field: consequence, stopBy: neighbor }
+            - inside: { kind: ternary_expression, field: alternative, stopBy: neighbor }
+    - kind: member_expression
+      all:
+        - has:
+            field: property
+            regex: ^(addListener|removeListener|hasListener|postMessage|disconnect)$
+        - any:
+            - inside: { kind: variable_declarator, field: value, stopBy: neighbor }
+            - inside: { kind: assignment_expression, field: right, stopBy: neighbor }
+            - inside: { kind: arguments, stopBy: neighbor }
+            - inside: { kind: pair, field: value, stopBy: neighbor }
+            - inside: { kind: array, stopBy: neighbor }
+            - inside: { kind: return_statement, stopBy: neighbor }
+            - inside: { kind: arrow_function, field: body, stopBy: neighbor }
+            - inside: { kind: ternary_expression, field: consequence, stopBy: neighbor }
+            - inside: { kind: ternary_expression, field: alternative, stopBy: neighbor }
     - kind: variable_declarator
       all:
         - has: { field: name, kind: object_pattern }
         - has:
             field: value
-            regex: (browser|chrome|runtime|tabs|windows|scripting|alarms|action)$
+            regex: (browser|chrome|runtime|tabs|windows|scripting|alarms|action|permissions|i18n|extension|storage|local|session|sync|managed)$

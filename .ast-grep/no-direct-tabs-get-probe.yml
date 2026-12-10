@@ -1,0 +1,34 @@
+id: no-direct-tabs-get-probe
+language: typescript
+severity: error
+files:
+  - src/**
+ignores:
+  # `requireTab`, the one tab-existence probe.
+  - src/shared/tab-probe.ts
+message: |
+  Do not ask whether a tab exists with a direct `tabs.get(...)` call. Use `requireTab`
+  (`src/shared/tab-probe.ts`): it treats ANY rejection, and a `null` / `undefined` result,
+  as "tab gone" and throws `TabNotFoundError` (wire `tab_not_found`). Chrome rejects an
+  unknown tab with "No tab with id", Safari with other wording, so code that reads the
+  rejection itself works on one browser only. `requireTab` also returns the tab, so a
+  caller that needs `url` or `windowId` uses its result. Pass the owner, not the method:
+  `requireTab(browser.tabs, …)`; if only a method is in hand, `{ get: tabs.get.bind(tabs) }`.
+  A site that must see the raw rejection carries `// ast-grep-ignore: no-direct-tabs-get-probe`
+  and the reason on the line above.
+# Matches a call of a method named `get` on a value whose text ends in `tabs`
+# (`browser.tabs.get(id)`, `tabs.get(id)`, `host.tabs?.get(id)`). Not flagged: `tabs.get.bind(tabs)`
+# (no call of `get` itself). Blind spot: the tabs object under another name (`api.get(id)` where
+# `api` is `browser.tabs`).
+rule:
+  kind: call_expression
+  has:
+    field: function
+    kind: member_expression
+    all:
+      - has:
+          field: property
+          regex: ^get$
+      - has:
+          field: object
+          regex: (^|\.)tabs$

@@ -144,6 +144,7 @@ interface ProductionRegistryDeps {
  */
 function makeTabUrlLookup(browser: ProductionBrowserApi): TabUrlLookup {
     return async (tabId: number): Promise<string | undefined> => {
+        // ast-grep-ignore: no-direct-tabs-get-probe -- reads the tab's url, not its existence; every rejection is swallowed by the caller as "no url", same outcome as requireTab's
         const tab = await browser.tabs.get(tabId) as { url?: unknown };
         return typeof tab.url === 'string' ? tab.url : undefined;
     };

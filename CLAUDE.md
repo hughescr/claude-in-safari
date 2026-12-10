@@ -169,13 +169,28 @@ are hang guards only, not the event that makes a test pass.
   Prefer extracting small helpers (in injected functions too: see "Injected
   functions" below). Functions that genuinely cannot be split carry
   justified `eslint-disable` comments instead.
-- **Detached browser API methods** (`bun run check:ast-grep`, rule
-  `no-detached-browser-api-method`): Safari's `browser.*` / `chrome.*` methods
-  lose `this` when read into a variable, destructured, or passed as a callback
-  (a detached `runtime.getURL` returned a 404 URL for the regex Worker). Call
-  them as methods of their owner, or `.bind(owner)` where read. Test fakes of
-  such methods are built with `ownerChecked` (`tests/helpers/owner-checked.ts`),
-  which throws when called detached.
+- **ast-grep Safari/e2e rules** (`bun run check:ast-grep`, `.ast-grep/*.yml`;
+  a hit fails the gate; exempt one site with `// ast-grep-ignore: <rule-id> --
+  <reason>` on the line above). `no-detached-browser-api-method`: no
+  `browser.*` / `chrome.*` method, event `addListener` / `removeListener`, or
+  port `postMessage` / `disconnect` read into a value, destructured, or passed
+  as a callback (it loses `this` on Safari); call it on its owner or
+  `.bind(owner)`; test fakes use `ownerChecked`
+  (`tests/helpers/owner-checked.ts`), which throws when called detached.
+  `no-error-message-matching` (`src/extension/**`): no deciding on an error's
+  message text (`/…/.test(err.message)`, `.message.includes(...)`,
+  `String(err)` matched); wording differs per browser. `no-direct-execute-script`:
+  `*.executeScript(...)` only in `src/shared/execute-script.ts` and
+  `background/inject-page-world.ts`. `no-direct-tabs-get-probe`: `tabs.get(...)`
+  only inside `requireTab` (`src/shared/tab-probe.ts`).
+  `no-unavailable-webextension-namespace`: no `browser.<ns>` / `chrome.<ns>`
+  outside what Safari 27.2's background page lists (action, alarms,
+  permissions, scripting, storage, tabs, windows, i18n, runtime, dom,
+  extension). e2e tests (`e2e/**/*.e2e.test.ts`): `no-e2e-swallowed-assertion`
+  (an `expect*` call in a `try` whose `catch` does not rethrow),
+  `no-e2e-vacuous-assertion` (`toBeGreaterThanOrEqual(0)`),
+  `no-e2e-either-outcome` (an `if`/`else` or ternary with `expectToolError` in
+  one branch and `expectOk` in the other).
 - **Clones** (`bun run clones`, jscpd over `src/`): the `.jscpd.json`
   `threshold` is 0, so any clone fails the gate. Share the code instead:
   types and `executeScript` plumbing live in `src/shared/`

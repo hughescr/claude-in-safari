@@ -1,0 +1,14 @@
+id: no-e2e-vacuous-assertion
+language: typescript
+severity: error
+files:
+  - e2e/**/*.e2e.test.ts
+message: |
+  This assertion cannot fail for the value it is given: a count or length is never below
+  zero, so `toBeGreaterThanOrEqual(0)` (or `toBeGreaterThan(-1)`) checks nothing. State the
+  bound the tool's contract actually promises (an exact value, `toBeGreaterThan(0)`, or a
+  closed range such as `expect([0, 1]).toContain(n)`).
+rule:
+  any:
+    - pattern: $A.toBeGreaterThanOrEqual(0)
+    - pattern: $A.toBeGreaterThan(-1)

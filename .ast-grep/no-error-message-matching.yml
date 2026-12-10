@@ -1,0 +1,39 @@
+id: no-error-message-matching
+language: typescript
+severity: error
+files:
+  - src/extension/**
+message: |
+  Behaviour is decided by matching an error's message text. Error wording differs
+  between browsers (Chrome says "No tab with id", Safari says something else) and
+  between versions, so the match works on one browser and silently fails on the
+  other: a `/no tab with id/` test gave the wrong error for a closed tab on
+  Safari in eight places. Decide from something structural instead: a positive
+  existence probe (`requireTab` in `src/shared/tab-probe.ts`), the error's class
+  or `name`, or whether the call rejected at all. Where the wording is the only
+  signal there is, put `// ast-grep-ignore: no-error-message-matching` and the
+  reason on the line above.
+# Flagged forms: `<regex>.test(<x>.message)`, `<regex>.exec(...)`, `<x>.message.includes / match /
+# startsWith / endsWith / indexOf / search / toLowerCase / toUpperCase(...)`, `<regex>.test(String(<x>))`
+# and `String(<x>).includes / match / ...`. Blind spot: the message first copied into a variable
+# (`const msg = err.message; /x/.test(msg)`), which cannot be told from any other string test.
+rule:
+  any:
+    - pattern: $RE.test($X.message)
+    - pattern: $RE.exec($X.message)
+    - pattern: $RE.test(String($X))
+    - pattern: $RE.exec(String($X))
+    - pattern: $X.message.includes($$$)
+    - pattern: $X.message.match($$$)
+    - pattern: $X.message.startsWith($$$)
+    - pattern: $X.message.endsWith($$$)
+    - pattern: $X.message.indexOf($$$)
+    - pattern: $X.message.search($$$)
+    - pattern: $X.message.toLowerCase()
+    - pattern: $X.message.toUpperCase()
+    - pattern: String($X).includes($$$)
+    - pattern: String($X).match($$$)
+    - pattern: String($X).startsWith($$$)
+    - pattern: String($X).endsWith($$$)
+    - pattern: String($X).indexOf($$$)
+    - pattern: String($X).search($$$)

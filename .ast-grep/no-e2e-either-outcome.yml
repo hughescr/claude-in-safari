@@ -1,0 +1,39 @@
+id: no-e2e-either-outcome
+language: typescript
+severity: error
+files:
+  - e2e/**/*.e2e.test.ts
+message: |
+  One branch asserts the call is an error (`expectToolError(...)`) and the other asserts it
+  succeeded (`expectOk(...)`), so the test passes whichever way the tool behaves. Decide what
+  the published contract promises and assert exactly that; if the outcome truly depends on
+  the environment, make the test conditional on a probe of that environment and assert one
+  outcome per environment.
+# Flagged: an `if`/`else` or a ternary with expectToolError( in one branch and expectOk( in the
+# other, in either order. It cannot check that both calls are on the same result.
+rule:
+  any:
+    - kind: if_statement
+      all:
+        - has:
+            field: consequence
+            has: { pattern: expectToolError($$$), stopBy: end }
+        - has:
+            field: alternative
+            has: { pattern: expectOk($$$), stopBy: end }
+    - kind: if_statement
+      all:
+        - has:
+            field: consequence
+            has: { pattern: expectOk($$$), stopBy: end }
+        - has:
+            field: alternative
+            has: { pattern: expectToolError($$$), stopBy: end }
+    - kind: ternary_expression
+      all:
+        - has: { field: consequence, pattern: expectToolError($$$) }
+        - has: { field: alternative, pattern: expectOk($$$) }
+    - kind: ternary_expression
+      all:
+        - has: { field: consequence, pattern: expectOk($$$) }
+        - has: { field: alternative, pattern: expectToolError($$$) }

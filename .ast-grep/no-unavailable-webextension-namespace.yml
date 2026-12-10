@@ -1,0 +1,32 @@
+id: no-unavailable-webextension-namespace
+language: typescript
+severity: error
+files:
+  - src/**
+message: |
+  Safari's background page does not provide `browser.<ns>` (list checked on Safari 27.2). If a newer Safari does, confirm with `Object.keys(browser)` in Develop → Web Extension Background Pages, then add it here.
+  (Gif export once depended on `browser.downloads`, which does not exist on Safari.)
+# List as reported by Safari 27.2's background page, December 2026. Safari may add namespaces later.
+# Allowed namespaces, exactly what `Object.keys(browser)` reports there:
+#   action, alarms, permissions, scripting, storage, tabs, windows, i18n, runtime, dom, extension
+# Roots checked: the identifiers `browser` and `chrome`, and any `<x>.browser` / `<x>.chrome`
+# (`deps.browser`, `globalThis.browser`, `host.chrome`). A member of one of those whose name is not in
+# the list is an error. Blind spots: bracket access (`browser['downloads']`), destructuring
+# (`const { downloads } = browser`), and a root reached through an alias (`const b = browser; b.downloads`).
+rule:
+  kind: member_expression
+  all:
+    - has:
+        field: object
+        any:
+          - kind: identifier
+            regex: ^(browser|chrome)$
+          - kind: member_expression
+            has:
+              field: property
+              regex: ^(browser|chrome)$
+    - has:
+        field: property
+        kind: property_identifier
+        not:
+          regex: ^(action|alarms|permissions|scripting|storage|tabs|windows|i18n|runtime|dom|extension)$

@@ -107,7 +107,8 @@ async function recordFrames(tabId: number): Promise<GifResult> {
         const started = asGifResult(expectOk(await client.callTool('gif_creator', { action: 'start_recording', tabId })));
         expect(started.tabId).toBe(tabId);
         expect(started.action).toBe('start_recording');
-        expect(started.frameCount).toBeGreaterThanOrEqual(0);
+        // A fresh start is a clean slate: at most the one initial frame (best-effort, skipped when the tab is not active).
+        expect([0, 1]).toContain(started.frameCount);
         await bringToFront(tabId);
         await delay(RECORD_MS);
         const stopped = asGifResult(expectOk(await client.callTool('gif_creator', { action: 'stop_recording', tabId })));
