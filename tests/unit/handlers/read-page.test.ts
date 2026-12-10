@@ -710,11 +710,10 @@ describe('read_page — full-output second pass', () => {
         expect(Object.keys(result)).not.toContain('_fullOutput');
     });
 
-    it('runs pass 2 when the untruncated inline result is over the inline limit, so the file is ref-free', async () => {
+    it('fits a walk over the inline limit by bytes and runs pass 2, so the complete file is ref-free', async () => {
         resetRefMapForTesting();
-        // An untruncated tree (max_chars large enough) whose result JSON is
-        // over INLINE_RESULT_MAX_BYTES: the app will not send it inline, and
-        // must save a ref-free tree instead of this ref-bearing one.
+        // A tree under max_chars whose result JSON is over the inline limit:
+        // the inline tree is cut to fit, and the complete tree is saved.
         let calls = 0;
         const browser = createMockBrowserApi({
             executeScriptStub: () => {
@@ -724,8 +723,10 @@ describe('read_page — full-output second pass', () => {
         });
         const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 1_000_000 }, TEST_CTX);
         const { _fullOutput: full, ...inline } = result;
-        expect(inline.truncated).toBe(false);
-        expect(new TextEncoder().encode(JSON.stringify(inline)).length).toBeGreaterThan(INLINE_RESULT_MAX_BYTES);
+        expect(inline.truncated).toBe(true);
+        expect(new TextEncoder().encode(JSON.stringify(inline)).length).toBeLessThanOrEqual(INLINE_RESULT_MAX_BYTES - 1000);
+        expect(inline.root?.children.length).toBeGreaterThan(0);
+        expect(inline.root?.children.length).toBeLessThan(1500);
         expect(browser.calls.executeScript).toHaveLength(2);
         expect(full?.ext).toBe('json');
         expect(full?.content).not.toContain('refId');
@@ -935,5 +936,160 @@ describe('read_page — full-output second pass', () => {
         expect(result._fullOutput?.truncated).toBe(false);
         expect(result._fullOutput?.content.length).toBeLessThanOrEqual(5_000_000);
         expect((JSON.parse(result._fullOutput?.content ?? 'null') as Node).children).toHaveLength(4);
+    });
+});
+
+describe('read_page — inline tree fitted to the inline result limit', () => {
+    interface Node { refId?: string, selector?: string, tagName: string, role: string, name: string, attributes: Record<string, string>, children: Node[] }
+
+    const BUDGET = INLINE_RESULT_MAX_BYTES - 1000;
+    const encoder = new TextEncoder();
+
+    /** UTF-8 bytes of the result as the app measures it (without `_fullOutput`). */
+    function inlineBytes(result: { _fullOutput?: unknown }): number {
+        const { _fullOutput: _ignored, ...inline } = result;
+        return encoder.encode(JSON.stringify(inline)).length;
+    }
+
+    function bigTree(n: number, withIds: boolean, name: (i: number) => string): Node {
+        const ids = (key: string): Partial<Node> => (withIds ? { refId: key, selector: key } : {});
+        return {
+            ...ids('inj_root'),
+            tagName:    'BODY',
+            role:       'body',
+            name:       '',
+            attributes: {},
+            children:   Array.from({ length: n }, (_, i) => ({
+                ...ids(`inj_${i.toString()}`),
+                tagName:    'A',
+                role:       'link',
+                name:       name(i),
+                attributes: { href: `/item/${i.toString()}` },
+                children:   [],
+            })),
+        };
+    }
+
+    function frame(root: Node | null, extra: Record<string, unknown> = {}): unknown {
+        return [{ result: { root, truncated: false, chars: 0, url: 'https://x.com/', title: 'X', ...extra } }];
+    }
+
+    /** Pass 1 returns `first`; pass 2 returns the same tree without ids. */
+    function stub(first: Node, extra: Record<string, unknown> = {}): () => unknown {
+        let calls = 0;
+        return () => {
+            calls += 1;
+            return calls === 1 ? frame(first, extra) : frame(stripIds(first));
+        };
+    }
+
+    function stripIds(node: Node): Node {
+        return { tagName: node.tagName, role: node.role, name: node.name, attributes: node.attributes, children: node.children.map(c => stripIds(c)) };
+    }
+
+    function allNodes(root: Node | null): Node[] {
+        const out: Node[] = root === null ? [] : [root];
+        // The iterator sees nodes appended while it runs.
+        for(const n of out) {
+            out.push(...n.children);
+        }
+        return out;
+    }
+
+    it('fits a default read of a large page with refs and saves the complete ref-free tree', async () => {
+        resetRefMapForTesting();
+        const page = bigTree(3000, true, i => `Product listing number ${i.toString()} with a description`);
+        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
+        expect(result.truncated).toBe(true);
+        expect(result.chars).toBe(JSON.stringify(result.root).length);
+        expect(result.chars).toBeLessThanOrEqual(50_000);
+        const nodes = allNodes(result.root);
+        expect(nodes.length).toBeGreaterThan(100);
+        for(const n of nodes) {
+            expect(refMap.resolve(1, MCP_A, n.refId ?? '')).toBeDefined();
+        }
+        const full = result._fullOutput;
+        expect(full?.content).not.toContain('refId');
+        expect((JSON.parse(full?.content ?? 'null') as Node).children).toHaveLength(3000);
+    });
+
+    it('fits a multi-byte tree that is under max_chars but over the byte budget', async () => {
+        resetRefMapForTesting();
+        const page = bigTree(250, true, () => '漢字😀'.repeat(15));
+        expect(JSON.stringify(stripIds(page)).length).toBeLessThan(50_000);
+        expect(encoder.encode(JSON.stringify(stripIds(page))).length).toBeGreaterThan(BUDGET);
+        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
+        expect(result.truncated).toBe(true);
+        expect(result.root?.children.length).toBeGreaterThan(0);
+        expect(result.root?.children.length).toBeLessThan(250);
+        expect(result._fullOutput).toBeDefined();
+    });
+
+    it('returns a small page unchanged with no _fullOutput', async () => {
+        resetRefMapForTesting();
+        const page = bigTree(5, true, i => `b${i.toString()}`);
+        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(browser.calls.executeScript).toHaveLength(1);
+        expect(Object.keys(result)).toEqual(['root', 'truncated', 'chars', 'url', 'title']);
+        expect(result.truncated).toBe(false);
+        expect(result.chars).toBe(JSON.stringify(result.root).length);
+        expect(result.root?.children.map(c => c.name)).toEqual(['b0', 'b1', 'b2', 'b3', 'b4']);
+    });
+
+    it('lets a max_chars smaller than the byte budget govern', async () => {
+        resetRefMapForTesting();
+        const page = bigTree(3000, true, i => `item ${i.toString()}`);
+        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 2000 }, TEST_CTX);
+        expect(result.truncated).toBe(true);
+        expect(result.chars).toBe(JSON.stringify(result.root).length);
+        expect(result.chars).toBeLessThanOrEqual(2000);
+        expect(result.chars).toBeGreaterThan(1800);
+        expect(result._fullOutput).toBeDefined();
+    });
+
+    it('fits filter: "interactive" and ref_id reads the same way', async () => {
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, MCP_A, 'inj_42');
+        const page = bigTree(3000, true, i => `Product listing number ${i.toString()} with a description`);
+        for(const params of [{ tabId: 1, filter: 'interactive' }, { tabId: 1, ref_id: entry.refId }]) {
+            const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
+            const result = await buildReadPageHandler({ browser, refMap })(params, TEST_CTX);
+            expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
+            expect(result.truncated).toBe(true);
+            expect(result.root?.refId).toMatch(/^ref_\d+$/);
+            expect(result._fullOutput).toBeDefined();
+        }
+    });
+
+    it('cuts a huge url and title and still returns a tree', async () => {
+        resetRefMapForTesting();
+        const page = bigTree(5, true, i => `b${i.toString()}`);
+        const url = `https://x.com/?q=${'q'.repeat(200_000)}`;
+        const browser = createMockBrowserApi({ executeScriptStub: stub(page, { url, title: '😀'.repeat(100_000) }) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
+        expect(result.truncated).toBe(true);
+        expect(result.url.endsWith('…')).toBe(true);
+        expect(result.title.endsWith('…')).toBe(true);
+        expect(result.root?.children).toHaveLength(5);
+    });
+
+    it('returns a placeholder root when the root node alone is over the budget', async () => {
+        resetRefMapForTesting();
+        const page = bigTree(5, true, i => `b${i.toString()}`);
+        page.name = 'x'.repeat(100_000);
+        const browser = createMockBrowserApi({ executeScriptStub: stub(page) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(inlineBytes(result)).toBeLessThanOrEqual(BUDGET);
+        expect(result.truncated).toBe(true);
+        expect(result.root?.name).toBe('');
+        expect(result.root?.children).toEqual([]);
+        expect(refMap.resolve(1, MCP_A, result.root?.refId ?? '')?.selector).toBe('inj_root');
     });
 });

@@ -13,9 +13,9 @@
  * before asserting:
  *   - read_page result: { root, truncated, chars, url, title }, plus
  *       fullOutputPath / fullOutputBytes / fullOutputTruncated / fullOutputNote
- *       when truncated and the full tree was saved. Over the 50,000-byte
- *       inline result limit there is no `root`: only the short fields and the
- *       file fields.
+ *       when truncated and the full tree was saved. The inline tree is cut so
+ *       the result, file fields included, fits the 50,000-byte inline result
+ *       limit.
  *       root node: { refId, tagName, role, name, attributes, children, value? }.
  *   - get_page_text result: { text, url, title, truncated }; over the inline
  *       result limit { url, title, truncated: true } plus the file fields.
@@ -398,7 +398,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
-    gatedIt('read_page on a ~5 MB page sends no tree and saves a multi-MB ref-free tree file', async () => {
+    gatedIt('read_page on a ~5 MB page sends a fitted tree with refs and saves a multi-MB ref-free tree file', async () => {
         const url = `${getBaseUrl()}/bigpage`;
         await withTab(async (tabId) => {
             await navigateAndAwait(tabId, url, 'BIGPAGE_MARKER');
@@ -406,12 +406,14 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             const res = await getClient().callTool('read_page', { tabId });
             const data = expectOk(res) as Partial<ReadPageData> & Record<string, unknown>;
 
-            // The default max_chars (50,000) tree plus its fields is over the
-            // 50,000-byte inline result limit, so no tree is sent.
+            // The inline tree is cut so the whole result, file fields
+            // included, fits the 50,000-byte inline result limit.
             expect(data.truncated).toBe(true);
-            expect(data).not.toHaveProperty('root');
+            expect(new TextEncoder().encode(JSON.stringify(data)).length).toBeLessThanOrEqual(50_000);
+            expect(data.root?.refId).toMatch(/^ref_\d+$/);
+            expect(data.chars).toBe(JSON.stringify(data.root).length);
             expect(data).not.toHaveProperty('_fullOutput');
-            expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit');
+            expect(String(data.fullOutputNote)).toContain('no element refs');
             const path = String(data.fullOutputPath);
             expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
             const bytes = Number(data.fullOutputBytes);

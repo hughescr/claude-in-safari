@@ -1082,20 +1082,24 @@ final class ToolDispatcher: @unchecked Sendable {
     // MARK: - Full output side channel (`_fullOutput`)
 
     /// Reserved result field the extension uses to carry the complete output
-    /// of a `read_page` (cut, or over the inline limit), or of a
+    /// of a `read_page` whose inline tree is cut, or of a
     /// `get_page_text` / `javascript_tool` result over the inline limit (see
     /// `src/shared/full-output.ts`). Never forwarded to the MCP client.
     static let fullOutputField = "_fullOutput"
 
     /// `fullOutputNote` of a `read_page` whose cut tree is still inline
     /// beside the saved complete tree (its result fits the inline limit).
-    static let readPageCutNote = "The complete accessibility tree was saved to fullOutputPath. "
-        + "The saved tree has no element refs. To act on an element you find there, call `find` with its text, "
-        + "or `read_page` with `ref_id` set to a nearby element from this result."
+    /// The extension's inline fit reserves room for at most 231 UTF-8 bytes
+    /// of this note (`FILE_FIELDS_RESERVE_BYTES` in
+    /// `src/extension/dom/inline-fit.ts`; guarded by
+    /// `tests/contract/inline-limits-parity.test.ts`).
+    static let readPageCutNote = "The complete accessibility tree was saved to fullOutputPath; "
+        + "the saved tree has no element refs. To act on an element, use its ref from this result, "
+        + "call `find`, or call `read_page` with `ref_id` or `filter: \"interactive\"`."
 
     /// The tools whose results may carry `_fullOutput`. `read_page` attaches
-    /// it when its tree was cut (keeping the cut tree inline) or its result
-    /// is over the inline limit; the others (`sideChannelOnlyTools`) only
+    /// it whenever its inline tree is cut, by `max_chars` or to fit the
+    /// inline limit (keeping the cut tree inline); the others (`sideChannelOnlyTools`) only
     /// when over the limit, in place of their content.
     static let fullOutputTools: Set<String> = ["read_page", "get_page_text", "javascript_tool"]
 

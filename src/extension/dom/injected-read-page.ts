@@ -484,9 +484,9 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
      * a child that would blow past `maxChars`. The estimate is intentionally
      * coarse — tag/role identifier overhead + a per-child constant — because
      * the goal is a soft pressure valve, not a precise byte count. The
-     * handler-side hard-trim (`hardTrimToMaxChars` in `dom/handlers.ts`)
-     * provides the final guarantee that the envelope-wide JSON never exceeds
-     * `maxChars`.
+     * handler-side fit (`fitInlineReadPage` in `dom/inline-fit.ts`)
+     * provides the final guarantee that the tree JSON never exceeds
+     * `maxChars` and the result fits the inline result limit.
      */
     function projectedNodeSize(el: Element): number {
         const tagLen = el.tagName.length;

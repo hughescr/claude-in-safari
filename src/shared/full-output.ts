@@ -17,8 +17,8 @@
  *
  * ## Side channel
  *
- * When a tool's inline result is over the limit (`read_page` also when it is
- * cut at `max_chars`), its handler attaches the complete output (up to
+ * When a tool's inline result is over the limit (`read_page` whenever its
+ * inline tree is cut, by `max_chars` or to fit the limit), its handler attaches the complete output (up to
  * {@link FULL_OUTPUT_MAX}) in the reserved `_fullOutput` result field. The
  * Swift dispatcher always strips that field before the result reaches the MCP
  * client, writes the content to a file in the app's sandbox Caches directory,

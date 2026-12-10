@@ -369,7 +369,11 @@ sandboxed-TCC permission model are documented in
   always strips it, re-caps it at `fullOutputMax`, and a tool may carry one
   only if it is in `ToolDispatcher.fullOutputTools`), else the result's own
   JSON (`read_page` with every `refId` removed: a saved `read_page` file
-  never has refs). A result no larger than its stand-in is sent as it is;
+  never has refs). `read_page` cuts its own inline tree to fit the limit
+  (`fitInlineReadPage` in `src/extension/dom/inline-fit.ts`, refs kept), so
+  only a `browser_batch` step of it is ever filed by the app; the inline fit
+  reserves room for `ToolDispatcher.readPageCutNote` (≤ 231 bytes, checked
+  by `tests/contract/inline-limits-parity.test.ts`). A result no larger than its stand-in is sent as it is;
   each tool's advice note goes on its first over-limit result of a reply
   only (`OverLimitNotes`); a batch whose reply text would still exceed
   `maxBatchReplyTextBytes` (58,000) is saved whole (`fileWholeBatch`).

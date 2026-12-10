@@ -45,6 +45,7 @@ import {
     type InjectedReadPageResult,
     readPageInjected
 } from './injected-read-page';
+import { type InlineReadPage, type ReadPageNode, fitInlineReadPage } from './inline-fit';
 
 /** Single-frame `executeScript` result entry. */
 interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
@@ -113,25 +114,10 @@ interface ReadPageParams {
     refId?:    string
 }
 
-interface ReadPageNode {
-    refId:      string
-    tagName:    string
-    role:       string
-    name:       string
-    value?:     string
-    attributes: Record<string, string>
-    children:   ReadPageNode[]
-}
-
-interface ReadPageResult {
-    root:         ReadPageNode | null
-    truncated:    boolean
-    chars:        number
-    url:          string
-    title:        string
+interface ReadPageResult extends InlineReadPage {
     /**
      * Reserved side channel; see `src/shared/full-output.ts`. Only when the
-     * tree is truncated or the result is over the inline limit.
+     * result is truncated.
      */
     _fullOutput?: FullOutput
 }
@@ -271,78 +257,6 @@ function rewriteTree(
         out.value = node.value;
     }
     return out;
-}
-
-/**
- * Handler-side hard-trim backstop for `read_page` (M-03).
- *
- * The page-world walker uses a pre-serialization estimate to bail early when
- * the projected size would exceed `maxChars`, but the estimate is coarse —
- * collected attributes, long names, and per-child overhead can still push the
- * final serialized envelope past the budget. This pass re-measures the *actual*
- * JSON serialization size of the rewritten tree and, if it still exceeds
- * `maxChars`, walks the tree truncating sub-trees breadth-first until the
- * envelope fits.
- *
- * The strategy: drop trailing children of the deepest nodes first (chop the
- * tail of the tree) rather than removing the root or shallowing depth-1
- * elements. This preserves the "shape" of the read while bounding total
- * output. The trimmed envelope's `truncated` flag is forced true.
- *
- * The cap is intentionally a soft envelope bound — `JSON.stringify` is cheap
- * (~ tens of µs for 30 KB), and only invoked when the walker reports
- * `truncated:false` but we want to verify the budget anyway. For trees that
- * fit comfortably (the common case) the function returns the input unchanged.
- */
-function hardTrimToMaxChars(
-    root: ReadPageNode | null,
-    maxChars: number
-): { root: ReadPageNode | null, truncated: boolean, chars: number } {
-    if(root === null) {
-        return { root: null, truncated: false, chars: 2 /* "[]"/"null" */ };
-    }
-    const initial = JSON.stringify(root).length;
-    if(initial <= maxChars) {
-        return { root, truncated: false, chars: initial };
-    }
-    // Tree exceeds budget. Walk in BFS order collecting node references, then
-    // chop children from the deepest level upward until the serialized size
-    // fits. This preserves shallow context (the model's mental model of the
-    // page chrome) at the cost of deep detail.
-    interface Frame { node: ReadPageNode, depth: number }
-    const frames: Frame[] = [];
-    function collect(node: ReadPageNode, depth: number): void {
-        frames.push({ node, depth });
-        for(const c of node.children) {
-            collect(c, depth + 1);
-        }
-    }
-    collect(root, 0);
-    // Sort deepest-first; tie-break on insertion order via stable sort.
-    frames.sort((a, b) => b.depth - a.depth);
-    for(const f of frames) {
-        if(f.node.children.length === 0) {
-            continue;
-        }
-        f.node.children = [];
-        const size = JSON.stringify(root).length;
-        if(size <= maxChars) {
-            return { root, truncated: true, chars: size };
-        }
-    }
-    // Last-resort: even with all children removed, the root alone exceeds
-    // the budget. Replace it with a placeholder node so the caller still gets
-    // a parseable envelope (instead of returning a string > maxChars). The
-    // truncation flag makes the partial state explicit.
-    const stripped: ReadPageNode = {
-        refId:      root.refId,
-        tagName:    root.tagName,
-        role:       root.role,
-        name:       '',
-        attributes: {},
-        children:   [],
-    };
-    return { root: stripped, truncated: true, chars: JSON.stringify(stripped).length };
 }
 
 /**
@@ -508,46 +422,27 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
             );
         }
         const rewritten = rewriteTree(result.root, parsed.tabId, ctx.mcpUuid, deps.refMap);
-        // Handler-side hard-trim backstop (M-03). The page-world walker's
-        // pre-serialization estimate is coarse — collected attributes, long
-        // names, and per-child overhead can push the final envelope past the
-        // budget. Re-measure and chop trailing-deep sub-trees until the
-        // serialized size fits. The common case (tree fits) is one JSON.stringify
-        // and no mutation.
-        const maxChars = parsed.maxChars ?? DEFAULT_MAX_CHARS;
-        const trimmed = hardTrimToMaxChars(rewritten, maxChars);
-        const out: ReadPageResult = {
-            root:      trimmed.root,
-            truncated: result.truncated || trimmed.truncated,
-            chars:     trimmed.chars,
+        // Handler-side fit (M-03): the page-world walker's size estimate is
+        // coarse, and the app sends no tree at all for a result over the
+        // inline limit. Cut the tree to `max_chars` characters and to what
+        // keeps the whole result within the inline limit, by measured JSON.
+        // The common case (it fits) is returned unchanged.
+        const out: ReadPageResult = fitInlineReadPage({
+            root:      rewritten,
+            truncated: result.truncated,
             url:       result.url,
             title:     result.title,
-        };
-        const full = await fullTreeIfNeeded(deps, parsed.tabId, args, out);
+        }, parsed.maxChars ?? DEFAULT_MAX_CHARS);
+        if(!out.truncated) {
+            return out;
+        }
+        const full = await fullTreeWithinLimits(deps, parsed.tabId, args);
         return full === undefined ? out : { ...out, _fullOutput: full };
     };
 }
 
 /**
- * The ref-free full tree for `_fullOutput`, read when the inline tree was
- * cut, and whenever the inline result is over the inline limit: the app then
- * sends no tree, and the file it saves must be this ref-free tree, never the
- * ref-bearing inline one. `undefined` = attach nothing.
- */
-function fullTreeIfNeeded(
-    deps: DomHandlerDeps,
-    tabId: number,
-    args: InjectedReadPageArgs,
-    inline: ReadPageResult
-): Promise<FullOutput | undefined> {
-    if(!inline.truncated && !exceedsInlineLimit(inline)) {
-        return Promise.resolve(undefined);
-    }
-    return fullTreeWithinLimits(deps, tabId, args);
-}
-
-/**
- * Pass 2 for a truncated or over-limit `read_page`, bounded in size (`FULL_OUTPUT_MAX`
+ * Pass 2 for a truncated `read_page`, bounded in size (`FULL_OUTPUT_MAX`
  * characters of JSON) and time (the page-world deadline plus the handler
  * backstop). `undefined` = attach nothing.
  */
@@ -584,7 +479,7 @@ function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLim
 }
 
 /**
- * Full-output second pass for a truncated or over-limit `read_page`.
+ * Full-output second pass for a truncated `read_page`.
  *
  * Walks the same scope (same root, depth, filter) again in plain mode within
  * `FULL_OUTPUT_MAX` characters and the page-world time limit. Plain mode
@@ -594,8 +489,9 @@ function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLim
  *
  * Best-effort: any failure returns `undefined` and the caller returns the
  * first pass's result unchanged. So does an empty plain tree. The page may
- * change between the passes. (An over-limit result without this tree is
- * saved by the app from the inline tree with every `refId` removed.)
+ * change between the passes. (A result the app files without this tree, e.g.
+ * in a `browser_batch` whose reply budget is used up, is saved from the
+ * inline tree with every `refId` removed.)
  */
 async function readFullTree(
     deps: DomHandlerDeps,

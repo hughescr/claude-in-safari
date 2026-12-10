@@ -562,20 +562,43 @@ a top-level error (`[code] message` text and `_meta.data`, built by
 too) and to a `browser_batch` error or stop entry's `error.message` and
 `error.data`.
 
-**`read_page`.** The extension attaches `_fullOutput` when the inline tree
-was cut at `max_chars` (default 50,000, at most 5,000,000) and whenever the
-inline result's JSON is over the limit, so an over-limit result always has a
-ref-free tree to save. A cut tree whose result fits the limit stays inline
-with `truncated: true` and the four file fields, and its `fullOutputNote`
-(`ToolDispatcher.readPageCutNote`) says the complete, ref-free tree was saved
-and to act on an element there by calling `find` with its text, or
-`read_page` with `ref_id` set to a nearby element from the inline result. A
-result over the limit has no `root`: it keeps `truncated`, `chars`, and `url`
-and `title` each only when at most 256 bytes; its note says the saved tree
-has no element refs and to get refs by calling `find`, or `read_page` with
-`filter: "interactive"` or a `ref_id`, for a smaller part of the page. The
-upstream `max_chars` parameter is unchanged; a value whose tree would not fit
-the limit just produces a file.
+**`read_page`.** The extension fits its own inline result to the limit, so a
+`read_page` reply always carries a tree with element refs
+(`fitInlineReadPage` in `src/extension/dom/inline-fit.ts`). The inline tree is
+cut to whichever is smaller: `max_chars` characters of tree JSON (default
+50,000, at most 5,000,000; the upstream parameter is unchanged), or what keeps
+the whole result JSON within `READ_PAGE_INLINE_MAX_BYTES` = 50,000 − 1,000
+bytes. The 1,000-byte reserve (`FILE_FIELDS_RESERVE_BYTES`) covers the four
+file fields the app adds beside a cut tree: their keys and punctuation, an
+8-digit `fullOutputBytes`, `fullOutputTruncated`, a `fullOutputNote` of at
+most 231 bytes (`tests/contract/inline-limits-parity.test.ts` checks
+`ToolDispatcher.readPageCutNote` against it) and a `fullOutputPath` under any
+home directory whose account name fits one path component; the `,"step":N` a
+`browser_batch` adds is charged by the app. Nodes are kept breadth-first
+(every level before the next, each level in document order), stopping at the
+first node that does not fit, so every kept node has its `refId` and its
+ancestors. If even the root does not fit, the root is returned as a
+placeholder with no `name`, attributes, `value` or children, keeping its
+`refId` (its `tagName` and `role` cut to 256 bytes). `chars` is the length
+(JavaScript string length) of the returned tree's JSON. A result that fits
+both limits is returned unchanged; a cut result has `truncated: true`, and
+its `url` and `title` are each cut to 4,000 bytes of JSON string content,
+ending in `…`.
+
+Whenever the inline tree is cut (by `max_chars` or to fit the limit), the
+extension attaches `_fullOutput` with the complete, ref-free tree, and the
+cut result arrives with the four file fields. Its `fullOutputNote`
+(`ToolDispatcher.readPageCutNote`) says the complete tree was saved to
+`fullOutputPath`, that the saved tree has no element refs, and to act on an
+element by using its ref from this result, calling `find`, or calling
+`read_page` with `ref_id` or `filter: "interactive"`. A standalone
+`read_page` result is therefore never over the limit. In a `browser_batch`, a
+`read_page` step that fits the limit but not what is left of the batch budget
+can still be filed by the app like any other step: the complete tree when one
+was read, otherwise its own JSON with every `refId` removed. Its note is then
+the over-limit note, which says the saved tree has no element refs and to get
+refs by calling `find`, or `read_page` with `filter: "interactive"` or a
+`ref_id`, for a smaller part of the page.
 
 The saved tree is the same scope (same `ref_id` root, `depth` and `filter`)
 walked a second time without allocating refs: its nodes have `tagName`,
@@ -589,11 +612,11 @@ characters with a visible `…[cut: N more chars]` marker (a `data:` URI in
 `src` can otherwise run to megabytes), and it stops after 3 seconds on the
 page's clock, returning what it collected with `fullOutputTruncated: true`. If
 the second walk fails, has not finished after 5 seconds, or returns no tree,
-or its file cannot be written, a cut result that fits the limit is returned
-with no file fields (and no `saveError`: its tree is inline); a result over
-the limit is then saved as its own JSON with its refs removed (as is a
-`browser_batch` step that fits the limit but not what is left of it), or, if
-that file cannot be written either, gets `saveError` and no tree.
+or its file cannot be written, the cut result is returned with no file fields
+(and no `saveError`: its tree is inline). In a `browser_batch`, a step filed
+for lack of budget without a complete tree is saved as its own JSON with its
+refs removed, or, if that file cannot be written either, gets `saveError` and
+no tree.
 
 **`get_page_text`.** The page-world function returns the visible text cut at
 5,000,000 UTF-8 bytes on a code-point boundary. When the result's JSON would
@@ -762,8 +785,8 @@ page), written `0600` in a `0700` directory and excluded from backups
 **The side channel.** The extension carries the content to save to the app
 in one reserved result field, `_fullOutput: { content: string, ext: "json" | "txt",
 truncated: boolean }` (`FullOutput` in `src/shared/full-output.ts`):
-`read_page` attaches it when its tree was cut or its result is over the
-limit; `get_page_text` and `javascript_tool` only when over the limit, in
+`read_page` attaches it whenever its inline tree is cut, by `max_chars` or to
+fit the limit; `get_page_text` and `javascript_tool` only when over the limit, in
 place of their content. The Swift `ToolDispatcher` always removes
 `_fullOutput` before a result goes to the MCP client — at the top level of
 every tool result and inside every `browser_batch` step result — writes
@@ -812,7 +835,7 @@ so they are not mistaken for accidental:
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
 | `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `RefStaleError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts` and `src/extension/dom/ref-resolver.ts`. |
-| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists. The complete tree of a `read_page` cut at `max_chars` is written there too. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
+| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists. The complete tree of a `read_page` whose inline tree is cut (by `max_chars` or to fit the limit) is written there too. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
 | `computer` screenshot files over the inline image limit | A `screenshot` / `zoom` image that does not fit the reply's 5,000,000-byte inline image budget is written to `Caches/screenshots/` in the app's sandbox container even though the client did not pass `save_to_disk`, so pixels of the tab sit on disk outside the conversation. | Low | The image is what the tool already captured; it is saved instead of being sent, and the client gets the path. Same handling as `save_to_disk` files: `0600`, excluded from backups, named from the `imageId`, pruned at 24 h / 100 files (never while the call that wrote it is in flight). See [Result data: inline image limit](#result-data-inline-image-limit). |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
