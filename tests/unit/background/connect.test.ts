@@ -14,6 +14,7 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import { envelopesFrom } from '../../helpers/fragments';
+import { ownerChecked } from '../../helpers/owner-checked';
 import { defaultConnectNative, setupBridge } from '@/extension/background/connect';
 import type { PortLike } from '@/extension/bridge';
 
@@ -64,18 +65,19 @@ describe('defaultConnectNative', () => {
     });
 
     it('falls back to browser.runtime.connectNative when chrome is absent', () => {
-        const observedThis: unknown[] = [];
-        const runtime = {
-            connectNative(this: unknown, _applicationName: string): PortLike {
-                observedThis.push(this);
+        const observedArgs: string[] = [];
+        // Throws if called detached from `browser.runtime` (as Safari misbehaves).
+        const runtime = ownerChecked({}, {
+            connectNative(applicationName: string): PortLike {
+                observedArgs.push(applicationName);
                 return makeStubPort();
             },
-        };
+        });
         globalsTyped.browser = { runtime };
 
         defaultConnectNative('com.example.host');
 
-        expect(observedThis).toHaveLength(1);
+        expect(observedArgs).toEqual(['com.example.host']);
     });
 
     it('throws TypeError when no connectNative implementation is present', () => {

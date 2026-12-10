@@ -25,7 +25,8 @@ interface BrowserGlobalShape {
      * unchanged. Either way, `browser.runtime.connectNative` may not have the
      * correct `this` binding when retrieved as a standalone function, which can
      * cause the returned port to disconnect immediately (confirmed empirically
-     * in Safari 26 testing). Prefer the raw `chrome.*` path below.
+     * in Safari 26 testing). Prefer the raw `chrome.*` path below, and call
+     * either as a method of `runtime`.
      */
     browser?: {
         runtime?: {
@@ -33,10 +34,9 @@ interface BrowserGlobalShape {
         }
     }
     /**
-     * Raw Chrome-compatible extension API. Safari also exposes this. Using
-     * `chrome.runtime.connectNative.bind(chrome.runtime)` ensures the native
-     * function always runs with the correct `this` context, which the
-     * `browser.*` path does not guarantee when the method is detached.
+     * Raw Chrome-compatible extension API. Safari also exposes this. Calling
+     * `chrome.runtime.connectNative(...)` as a method keeps the correct `this`
+     * context, which any detached use of the method loses.
      */
     chrome?: {
         runtime?: {
@@ -74,9 +74,9 @@ const browserGlobals: BrowserGlobalShape = globalThis;
  * any messages can be exchanged. The same connection opened via
  * `chrome.runtime.connectNative(host)` (a direct method call that preserves
  * the correct `this = chrome.runtime`) worked correctly in the same test
- * (hello ack + subsequent dispatchMessage payloads received). We replicate that
- * by using `chrome.runtime.connectNative.bind(chrome.runtime)`, which is
- * call-equivalent to the raw `chrome.runtime.connectNative(host)` invocation.
+ * (hello ack + subsequent dispatchMessage payloads received). We therefore
+ * keep `chrome.runtime` and call `connectNative` as its method, never reading
+ * the method into a variable.
  *
  * Falls back to `browser.runtime.connectNative` when `chrome` is unavailable.
  *
@@ -84,16 +84,15 @@ const browserGlobals: BrowserGlobalShape = globalThis;
  * loudly with a typed error.
  */
 export const defaultConnectNative: ConnectNativeFn = (applicationName) => {
-    // Prefer the raw chrome.* path: bind ensures the correct `this` context.
-    const chromeFn = browserGlobals.chrome?.runtime?.connectNative;
-    if(typeof chromeFn === 'function') {
-        const bound = chromeFn.bind(browserGlobals.chrome?.runtime);
-        return bound(applicationName);
+    // Prefer the raw chrome.* path; always call the method on its owner.
+    const chromeRuntime = browserGlobals.chrome?.runtime;
+    if(typeof chromeRuntime?.connectNative === 'function') {
+        return chromeRuntime.connectNative(applicationName);
     }
     // Fallback: browser.runtime.connectNative (polyfill or native).
-    const browserFn = browserGlobals.browser?.runtime?.connectNative;
-    if(typeof browserFn === 'function') {
-        return browserFn(applicationName);
+    const browserRuntime = browserGlobals.browser?.runtime;
+    if(typeof browserRuntime?.connectNative === 'function') {
+        return browserRuntime.connectNative(applicationName);
     }
     // TypeError (not a domain error) is intentional: this path runs only
     // if the extension shipped without webextension-polyfill loaded,

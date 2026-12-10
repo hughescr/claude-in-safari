@@ -40,11 +40,12 @@
  *
  * Built by `tools/build-extension.ts` as a standalone IIFE → `regex-worker.js`
  * in the extension Resources. It is spawned by the **background page** via
- * `new Worker(runtime.getURL('regex-worker.js'))`. A worker the background page
- * loads from its own extension-origin URL is permitted by the default MV3
- * extension CSP (`worker-src 'self'` inherits from `script-src 'self'`), but
- * Safari still requires the file in `web_accessible_resources`: unlisted, the
- * worker fired `error` on every call (see `manifest.ts`).
+ * `new Worker(runtime.getURL('regex-worker.js'))`, with `getURL` called as a
+ * method of `runtime`: Safari's API methods lose their `this` when detached
+ * and a detached `getURL` returns a wrong URL (a 404, so the worker fires
+ * `error`). A worker the background page loads from its own extension-origin
+ * URL is permitted by the default MV3 extension CSP (`worker-src 'self'`
+ * inherits from `script-src 'self'`).
  *
  * This module is intentionally self-contained: it declares the narrow slice of
  * the worker global (`onmessage` / `postMessage`) it uses rather than pulling

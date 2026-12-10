@@ -15,6 +15,8 @@
  * `globalThis` to its prior state. Always `try { … } finally { env.restore(); }`.
  */
 
+import { ownerChecked } from './owner-checked';
+
 /**
  * Stand-in for `runtime.sendMessage`'s reply callback. Returns `undefined`
  * synchronously so the runtime treats the listener as fully handled.
@@ -97,11 +99,7 @@ export function makeFakeRuntime(): FakeRuntime {
     const sent: unknown[] = [];
     type ListenerFn = (msg: unknown, sender: unknown, sendResponse: (r?: unknown) => void) => boolean | void;
     const listeners = new Set<ListenerFn>();
-    return {
-        sendMessage: (msg) => {
-            sent.push(msg);
-            return Promise.resolve(undefined);
-        },
+    const runtime: Omit<FakeRuntime, 'getURL' | 'sendMessage'> = {
         _sent:     sent,
         onMessage: {
             addListener: (cb) => {
@@ -115,8 +113,15 @@ export function makeFakeRuntime(): FakeRuntime {
             },
             _size: () => listeners.size,
         },
-        getURL: path => `chrome-extension://test/${path}`,
     };
+    // Safari's API methods throw / misbehave when called detached from `runtime`.
+    return ownerChecked(runtime, {
+        sendMessage: (msg: unknown): Promise<undefined> => {
+            sent.push(msg);
+            return Promise.resolve(undefined);
+        },
+        getURL: (path: string): string => `chrome-extension://test/${path}`,
+    });
 }
 
 /**

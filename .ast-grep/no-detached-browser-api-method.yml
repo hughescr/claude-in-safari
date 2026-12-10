@@ -1,0 +1,39 @@
+id: no-detached-browser-api-method
+language: typescript
+severity: error
+files:
+  - src/**
+message: |
+  A `browser.*` / `chrome.*` API method is read without being called. On Safari
+  these methods lose their `this` when detached (stored in a variable, passed as
+  an argument, returned, put in an object or array) and then return a wrong
+  result or fail: a detached `runtime.getURL` gave a Worker a 404 URL,
+  `runtime.connectNative` and `tabs.query` broke the same way. Call it as a
+  method of its owner (`runtime.getURL(path)`), keep the owner (`const runtime =
+  host.runtime`) instead of the method, or bind it where it is read
+  (`tabs.update.bind(tabs)`). Destructuring a method out of an API object
+  (`const { getURL } = browser.runtime`) is the same bug.
+rule:
+  any:
+    - kind: member_expression
+      has:
+        field: property
+        regex: ^(getURL|getManifest|connectNative|sendMessage|sendNativeMessage|executeScript|captureVisibleTab|query|get|set|update|create|remove|clear|goBack|goForward|reload)$
+      all:
+        - has:
+            field: object
+            regex: (runtime|tabs|windows|storage|scripting|alarms|action|local|session)$
+        - any:
+            - inside: { kind: variable_declarator, field: value, stopBy: neighbor }
+            - inside: { kind: assignment_expression, field: right, stopBy: neighbor }
+            - inside: { kind: arguments, stopBy: neighbor }
+            - inside: { kind: pair, field: value, stopBy: neighbor }
+            - inside: { kind: array, stopBy: neighbor }
+            - inside: { kind: return_statement, stopBy: neighbor }
+            - inside: { kind: arrow_function, field: body, stopBy: neighbor }
+    - kind: variable_declarator
+      all:
+        - has: { field: name, kind: object_pattern }
+        - has:
+            field: value
+            regex: (browser|chrome|runtime|tabs|windows|scripting|alarms|action)$

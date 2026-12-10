@@ -279,9 +279,11 @@ export type WorkerFactory = () => WorkerLike | undefined;
  * is present, then construct a Worker over it. Returns `undefined` when either
  * `runtime.getURL` or the `Worker` constructor is unavailable (e.g. a test or a
  * page context) — the caller then rejects with {@link workerUnavailableError}.
- * Safari loads the script only because `regex-worker.js` is listed in the
- * manifest's `web_accessible_resources`; unlisted, construction succeeds but
- * the worker's `error` event fires ({@link workerErroredError}).
+ *
+ * `getURL` is called as a method of `runtime` and never read into a variable:
+ * Safari's WebExtension API methods lose their `this` when detached, and a
+ * detached `getURL` returns a wrong URL, so the Worker loads a 404 and its
+ * `error` event fires ({@link workerErroredError}).
  */
 function spawnRegexWorker(): WorkerLike | undefined {
     const root = globalThis as Record<string, unknown>;
@@ -290,11 +292,10 @@ function spawnRegexWorker(): WorkerLike | undefined {
         return undefined;
     }
     for(const key of ['browser', 'chrome'] as const) {
-        const host = root[key] as { runtime?: { getURL?: (path: string) => string } } | undefined;
-        const getURL = host?.runtime?.getURL;
-        if(typeof getURL === 'function') {
+        const runtime = (root[key] as { runtime?: { getURL?: (path: string) => string } } | undefined)?.runtime;
+        if(typeof runtime?.getURL === 'function') {
             try {
-                return new WorkerCtor(getURL('regex-worker.js'));
+                return new WorkerCtor(runtime.getURL('regex-worker.js'));
             } catch{
                 return undefined;
             }

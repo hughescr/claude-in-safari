@@ -161,11 +161,12 @@ function readInjectedBundle(): string | undefined {
 function readPageWorldUrl(): string | undefined {
     const root = globalThis as Record<string, unknown>;
     for(const key of ['browser', 'chrome'] as const) {
-        const host = root[key] as { runtime?: { getURL?: (path: string) => string } } | undefined;
-        const getURL = host?.runtime?.getURL;
-        if(typeof getURL === 'function') {
+        // Call `getURL` as a method of `runtime`, never detached: Safari's
+        // WebExtension API methods lose their `this` and return a wrong URL.
+        const runtime = (root[key] as { runtime?: { getURL?: (path: string) => string } } | undefined)?.runtime;
+        if(typeof runtime?.getURL === 'function') {
             try {
-                return getURL('page-world.js');
+                return runtime.getURL('page-world.js');
             } catch{
                 continue;
             }

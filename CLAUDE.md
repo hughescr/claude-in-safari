@@ -169,6 +169,13 @@ are hang guards only, not the event that makes a test pass.
   Prefer extracting small helpers (in injected functions too: see "Injected
   functions" below). Functions that genuinely cannot be split carry
   justified `eslint-disable` comments instead.
+- **Detached browser API methods** (`bun run check:ast-grep`, rule
+  `no-detached-browser-api-method`): Safari's `browser.*` / `chrome.*` methods
+  lose `this` when read into a variable, destructured, or passed as a callback
+  (a detached `runtime.getURL` returned a 404 URL for the regex Worker). Call
+  them as methods of their owner, or `.bind(owner)` where read. Test fakes of
+  such methods are built with `ownerChecked` (`tests/helpers/owner-checked.ts`),
+  which throws when called detached.
 - **Clones** (`bun run clones`, jscpd over `src/`): the `.jscpd.json`
   `threshold` is 0, so any clone fails the gate. Share the code instead:
   types and `executeScript` plumbing live in `src/shared/`

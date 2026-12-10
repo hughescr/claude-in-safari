@@ -8,6 +8,7 @@ import {
     it,
     jest
 } from 'bun:test';
+import { ownerChecked } from '../../helpers/owner-checked';
 import { InvalidParamsError, NotSupportedError } from '@/errors';
 import {
     type WorkerFactory,
@@ -406,5 +407,73 @@ describe('makeWorkerConsoleMatcher — worker unavailable (production hardening)
             expect(wire.code).toBe('not_supported');
             expect(wire.requires).toBe('regex_worker');
         }
+    });
+});
+
+describe('makeWorkerConsoleMatcher — default factory (real spawn path)', () => {
+    type Slot = 'Worker' | 'chrome' | 'browser';
+    const slots: Slot[] = ['Worker', 'chrome', 'browser'];
+    const root = globalThis as unknown as Record<Slot, unknown>;
+    const saved = new Map<Slot, unknown>();
+    const constructedUrls: string[] = [];
+
+    /** Stand-in for the `Worker` constructor: records its URL, replies "match all". */
+    class FakeWorkerCtor implements WorkerLike {
+        private readonly handlers: ((ev: { data?: unknown }) => void)[] = [];
+
+        public constructor(url: string) {
+            constructedUrls.push(url);
+        }
+
+        public postMessage(message: { id: number }): void {
+            for(const h of this.handlers) {
+                h({ data: { id: message.id, ok: true, indices: [0] } });
+            }
+        }
+
+        public terminate(): void { /* nothing to kill */ }
+
+        public addEventListener(type: 'message' | 'error', handler: (ev: { data?: unknown }) => void): void {
+            if(type === 'message') {
+                this.handlers.push(handler);
+            }
+        }
+    }
+
+    beforeEach(() => {
+        for(const slot of slots) {
+            saved.set(slot, root[slot]);
+            delete root[slot];
+        }
+        constructedUrls.length = 0;
+        root.Worker = FakeWorkerCtor;
+    });
+
+    afterEach(() => {
+        for(const slot of slots) {
+            const original = saved.get(slot);
+            if(original === undefined) {
+                delete root[slot];
+            } else {
+                root[slot] = original;
+            }
+        }
+    });
+
+    // Safari's API methods lose `this` when detached: a detached `getURL` gives a
+    // wrong URL (the worker loads a 404). `ownerChecked` makes the detached call throw.
+    for(const host of ['chrome', 'browser'] as const) {
+        it(`builds the Worker from ${host}.runtime.getURL called on runtime`, async () => {
+            root[host] = { runtime: ownerChecked({}, { getURL: (path: string) => `safari-web-extension://x/${path}` }) };
+
+            await expect(makeWorkerConsoleMatcher()('a', ['a'])).resolves.toEqual([0]);
+
+            expect(constructedUrls).toEqual(['safari-web-extension://x/regex-worker.js']);
+        });
+    }
+
+    it('rejects with NotSupportedError when no extension runtime is present', async () => {
+        await expect(makeWorkerConsoleMatcher()('a', ['a'])).rejects.toBeInstanceOf(NotSupportedError);
+        expect(constructedUrls).toEqual([]);
     });
 });

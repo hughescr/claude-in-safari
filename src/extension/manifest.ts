@@ -260,14 +260,12 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             //     (`new GIF({ workerScript: runtime.getURL('gif.worker.js') })`);
             //   - `regex-worker.js`, the off-thread `read_console_messages`
             //     `pattern` match (`drains/handlers.ts` `spawnRegexWorker`).
-            // Both must be listed even though only the extension's own
-            // background page loads them: on Safari the GIF worker (listed)
-            // ran while the regex worker, spawned the same way but unlisted,
-            // fired its `error` event on every call. Every resource the extension
-            // resolves with `runtime.getURL` must be listed (the build smoke
-            // test checks it). The scripts load from the extension's own
-            // origin, which the default MV3 extension CSP (`worker-src 'self'`)
-            // permits. Listed against `<all_urls>` to mirror `page-world.js`;
+            // Both are listed with every other resource the extension
+            // resolves with `runtime.getURL` (the build smoke test checks it),
+            // although only the extension's own background page loads them.
+            // The scripts load from the extension's own origin, which the
+            // default MV3 extension CSP (`worker-src 'self'`) permits.
+            // Listed against `<all_urls>` to mirror `page-world.js`;
             // both run only in the privileged background page, never in a
             // content script, and a page cannot start a Worker from another
             // origin, so exposing the URLs does not widen the page-world

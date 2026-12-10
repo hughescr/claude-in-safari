@@ -128,8 +128,7 @@ const CONTENT_ENTRY_REAL = path.resolve(SRC_EXT, 'content/index.ts');
  * (`regex-worker.js`) and spawned by the background page via
  * `new Worker(runtime.getURL('regex-worker.js'))`. It is NOT inlined into any
  * other bundle. Like `gif.worker.js` it is listed in the manifest's
- * `web_accessible_resources`, which Safari requires before it will load the
- * worker script, even from the extension's own background page.
+ * `web_accessible_resources` (every `runtime.getURL` resource is).
  */
 const REGEX_WORKER_ENTRY = path.resolve(SRC_EXT, 'shims/regex-worker/index.ts');
 
@@ -553,8 +552,8 @@ export async function runBuildExtension(): Promise<BuildSummary> {
     // `new Worker(runtime.getURL('regex-worker.js'))` from the background page.
     // It runs the read_console_messages regex match off-thread so a catastrophic
     // pattern can be terminated by the handler's watchdog. Standalone — not
-    // inlined into any other bundle; listed in web_accessible_resources, which
-    // Safari requires before it loads the worker script.
+    // inlined into any other bundle; listed in web_accessible_resources like
+    // every other `runtime.getURL` resource.
     const regexWorker = await bundleOne({
         entrypoint: REGEX_WORKER_ENTRY,
         outFile:    'regex-worker.js',
