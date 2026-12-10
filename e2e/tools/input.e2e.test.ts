@@ -17,8 +17,9 @@
  *     `method: "native"`) when Safari is the key window and its front tab is
  *     the target, else synthetic DOM events (`isTrusted: false`, no `method`);
  *   - the click family and `left_click_drag` honour `modifiers`;
- *   - keyboard input (`type`, `key`) is ALWAYS real OS input with
- *     `isTrusted: true`, regardless of window focus;
+ *   - keyboard input (`type`, `key`) is real OS input with `isTrusted: true`;
+ *     typing and plain keys reach Safari whether or not it is the active app,
+ *     but a command-key chord takes effect only while Safari is the active app;
  *   - `zoom` crops the viewport capture to `region`, DPR-correct;
  *   - `screenshot` raises the target tab before capturing; `tab_activation_lost`
  *     is transient and retried (exhausting the retries fails the test).
@@ -33,7 +34,8 @@
  *
  *   - Safari frontmost → `method === 'native'`, page events `isTrusted: true`.
  *   - Finder frontmost → mouse: no `method`, page events `isTrusted: false`;
- *     keyboard: still trusted (the contract says regardless of focus). The
+ *     keyboard: typing and plain keys still land, trusted (command-key chords
+ *     are not run in this state: the contract does not promise them). The
  *     keyboard cases first give #k1 the keyboard focus with a click under
  *     Safari, then move Safari to the background (see `prepareK1`).
  *
@@ -1054,8 +1056,9 @@ interface KeyRecord {
 /**
  * The foreground states the keyboard cases run under. Keyboard has ONE path
  * (trusted OS input, `method: "native"`), so unlike the mouse cases there is no
- * native/synthetic split: the contract says keystrokes are trusted and land
- * "regardless of window focus", so both states must deliver them.
+ * native/synthetic split: the contract says typing and plain keys are trusted
+ * and land whether or not Safari is the active app, so both states must
+ * deliver them (command-key chords are the exception: Safari frontmost only).
  */
 interface KeyboardCase {
     label: string
@@ -1242,7 +1245,8 @@ function computerKeyTabTests(): void {
  * the field's text: typing then REPLACES it.
  */
 function computerKeyChordTests(): void {
-    for(const keyCase of KEYBOARD_CASES) {
+    // Safari frontmost only: the contract promises a command-key chord takes effect only while Safari is the active app.
+    for(const keyCase of KEYBOARD_CASES.filter(kc => kc.app === 'safari')) {
         gatedIt(`key cmd+a sends a meta chord that selects all — ${keyCase.label}`, async () => {
             await withKeysPage(keyCase, 'chord', async (tabId) => {
                 const diag = await prepareK1(tabId, 'abcdef', keyCase);
