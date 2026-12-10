@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 718 tests across 36 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 721 tests across 36 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -371,11 +371,20 @@ sandboxed-TCC permission model are documented in
   down, 8 ms between moves, before the up) because WebKit reads the held
   buttons from the system (`+[NSEvent pressedMouseButtons]`) when it handles
   an event, not from the posted event. Every event `CGEventBridge` posts
-  (mouse and keyboard) is built by `makeMouseEvent` / `makeKeyEvent` with its
-  modifier flags set explicitly — never inherited from the `.hidSystemState` source,
-  whose modifier state a flagged HID-tap post changes — and a click or drag
-  with `modifiers` ends by releasing them (`withModifiersReleased`), or later
-  `type` / `key` events arrive as chords. Keyboard still uses `postToPid` (background
+  (mouse and keyboard) gets its modifier flags set explicitly (`stamp`, via
+  `makeMouseEvent` / `makeKeyEvent`) — never inherited from the
+  `.hidSystemState` source, whose modifier state every HID-tap post
+  OVERWRITES with its own flags until the next real hardware event — or later
+  `type` / `key` events arrive as chords. A click or drag with `modifiers`
+  then clears only what it added and the state still holds
+  (`releaseLeftoverModifiers`: re-read the state, post `flagsChanged` key-ups
+  whose flags are current minus those); never post a modifier that is not
+  currently set, never target the pre-action state, never try to restore the
+  user's keys (their next hardware event does). Every public input action
+  runs under the bridge's one `InputActionLock` (an async mutex: waiters
+  suspend; never an `NSLock` held across `await`), held for exactly that
+  action; the actions are `async` and pause through the injected async
+  `sleeper`. Keyboard still uses `postToPid` (background
   delivery to Safari's pid; HID tap would send to whichever app is
   frontmost). ANY predicate miss silently falls back to JS synthetic DOM
   events (`isTrusted: false`). The dispatcher MUST NEVER call

@@ -193,70 +193,54 @@ final class CGEventBridgeTests: XCTestCase {
     // post call when permission is denied.
     private let placeholderPid: pid_t = 99999
 
-    func testLeftClickThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.leftClick(at: .zero, targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
+    /// The error `body` throws, or nil when it returns.
+    private func thrownError(_ body: () async throws -> Void) async -> Error? {
+        do {
+            try await body()
+            return nil
+        } catch {
+            return error
         }
     }
 
-    func testTypeTextThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
+    /// A bridge for the permission tests: every recorder is installed, so even
+    /// a regression that skipped the permission check could post nothing real.
+    private func recordingBridge() -> CGEventBridge {
         let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.type(text: "hello", targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
+        bridge.mouseEventRecorderForTest = { _, _, _, _ in }
+        bridge.keyEventRecorderForTest = { _ in }
+        bridge.cursorWarpRecorderForTest = { _ in }
+        return bridge
+    }
+
+    func testEveryInputActionThrowsWhenAccessibilityDenied() async {
+        PermissionsHelper.accessibilityOverride = false
+        let bridge = recordingBridge()
+        let pid = placeholderPid
+        let actions: [(String, () async throws -> Void)] = [
+            ("leftClick", { try await bridge.leftClick(at: .zero, targetPid: pid) }),
+            ("rightClick", { try await bridge.rightClick(at: .zero, targetPid: pid) }),
+            ("doubleClick", { try await bridge.doubleClick(at: .zero, targetPid: pid) }),
+            ("tripleClick", { try await bridge.tripleClick(at: .zero, targetPid: pid) }),
+            ("mouseMove", { try await bridge.mouseMove(to: .zero, targetPid: pid) }),
+            ("scroll", { try await bridge.scroll(at: .zero, deltaY: 1, targetPid: pid) }),
+            ("mouseDrag", { try await bridge.mouseDrag(from: .zero, to: .zero, targetPid: pid) }),
+            ("type", { try await bridge.type(text: "hello", targetPid: pid) }),
+            ("pressKey", { try await bridge.pressKey(0x24, targetPid: pid) })
+        ]
+        for (name, action) in actions {
+            let error = await thrownError(action)
+            XCTAssertEqual(error as? BridgeError, .accessibilityDenied, name)
         }
     }
 
-    func testPressKeyThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.pressKey(0x24, targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
-        }
-    }
-
-    func testMouseDragThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.mouseDrag(from: .zero, to: .zero, targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
-        }
-    }
-
-    func testRightClickThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.rightClick(at: .zero, targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
-        }
-    }
-
-    func testDoubleClickThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.doubleClick(at: .zero, targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
-        }
-    }
-
-    func testTripleClickThrowsWhenAccessibilityDenied() {
-        PermissionsHelper.accessibilityOverride = false
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.tripleClick(at: .zero, targetPid: placeholderPid)) { error in
-            XCTAssertEqual(error as? BridgeError, .accessibilityDenied)
-        }
-    }
-
-    func testPressKeyRejectsZeroTimes() {
+    func testPressKeyRejectsZeroTimes() async {
         PermissionsHelper.accessibilityOverride = true
-        let bridge = CGEventBridge(sleeper: { _ in })
-        XCTAssertThrowsError(try bridge.pressKey(0x24, times: 0, targetPid: placeholderPid)) { error in
-            guard case .invalidInput = error as? BridgeError else {
-                XCTFail("expected invalidInput, got \(error)")
-                return
-            }
+        let bridge = recordingBridge()
+        let error = await thrownError { try await bridge.pressKey(0x24, times: 0, targetPid: placeholderPid) }
+        guard case .invalidInput? = error as? BridgeError else {
+            XCTFail("expected invalidInput, got \(String(describing: error))")
+            return
         }
     }
 
@@ -272,7 +256,7 @@ final class CGEventBridgeTests: XCTestCase {
     /// The drag emits mouseDown → N×mouseDragged → mouseUp, with the down at
     /// the start point, the up at the end point, and the dragged events
     /// strictly increasing from start toward end (the last landing on end).
-    func testMouseDrag_emitsDownDraggedUpSequence() throws {
+    func testMouseDrag_emitsDownDraggedUpSequence() async throws {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge(sleeper: { _ in })
         var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
@@ -281,7 +265,7 @@ final class CGEventBridgeTests: XCTestCase {
         }
         let start = CGPoint(x: 100, y: 100)
         let end = CGPoint(x: 300, y: 200)
-        try bridge.mouseDrag(from: start, to: end, modifiers: [], targetPid: placeholderPid)
+        try await bridge.mouseDrag(from: start, to: end, modifiers: [], targetPid: placeholderPid)
 
         let steps = CGEventBridge.dragInterpolationSteps
         // 1 down + N dragged + 1 up.
@@ -318,15 +302,15 @@ final class CGEventBridgeTests: XCTestCase {
     /// `makeMouseEvent`, which `mouseDrag`'s `mkEvent` calls): without it the
     /// recorded flags would not contain the requested mask and this test would
     /// fail.
-    func testMouseDrag_withModifiers_stillEmitsFullSequence() throws {
+    func testMouseDrag_withModifiers_stillEmitsFullSequence() async throws {
         PermissionsHelper.accessibilityOverride = true
-        let bridge = CGEventBridge(sleeper: { _ in })
+        let bridge = CGEventBridge(sleeper: { _ in }, modifierState: { [] })
         let modifiers: CGEventFlags = [.maskShift, .maskCommand]
         var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
         bridge.mouseEventRecorderForTest = { type, point, flags, _ in
             recorded.append((type, point, flags))
         }
-        try bridge.mouseDrag(
+        try await bridge.mouseDrag(
             from: CGPoint(x: 10, y: 10),
             to: CGPoint(x: 20, y: 20),
             modifiers: modifiers,
@@ -352,7 +336,7 @@ final class CGEventBridgeTests: XCTestCase {
 
     /// Degenerate drag (start == end): still emits a well-formed sequence so
     /// click-like degenerate drags don't crash or no-op the down/up.
-    func testMouseDrag_zeroLengthDrag_stillEmitsDownAndUp() throws {
+    func testMouseDrag_zeroLengthDrag_stillEmitsDownAndUp() async throws {
         PermissionsHelper.accessibilityOverride = true
         let bridge = CGEventBridge(sleeper: { _ in })
         var recorded: [(type: CGEventType, point: CGPoint, flags: CGEventFlags)] = []
@@ -360,7 +344,7 @@ final class CGEventBridgeTests: XCTestCase {
             recorded.append((type, point, flags))
         }
         let p = CGPoint(x: 50, y: 50)
-        try bridge.mouseDrag(from: p, to: p, modifiers: [], targetPid: placeholderPid)
+        try await bridge.mouseDrag(from: p, to: p, modifiers: [], targetPid: placeholderPid)
         XCTAssertEqual(recorded.first?.type, .leftMouseDown)
         XCTAssertEqual(recorded.last?.type, .leftMouseUp)
         XCTAssertEqual(recorded.count, CGEventBridge.dragInterpolationSteps + 2)
@@ -393,8 +377,8 @@ final class CGEventBridgeTests: XCTestCase {
     /// move events do not set one explicitly, so their default is not asserted).
     private func runTimeline(
         trackClickState: Bool = true,
-        _ action: (CGEventBridge) throws -> Void
-    ) rethrows -> (steps: [Step], restoredCursorLast: Bool) {
+        _ action: (CGEventBridge) async throws -> Void
+    ) async rethrows -> (steps: [Step], restoredCursorLast: Bool) {
         PermissionsHelper.accessibilityOverride = true
         var log: [Step] = []
         let bridge = CGEventBridge(sleeper: { log.append(.sleep($0)) })
@@ -404,7 +388,7 @@ final class CGEventBridgeTests: XCTestCase {
             log.append(.event(type, point, state))
         }
         bridge.cursorWarpRecorderForTest = { log.append(.warp($0)) }
-        try action(bridge)
+        try await action(bridge)
         // The cursor restore is the last thing performWithCursorRestore does:
         // `sleep(settle)` then (if a position was snapshotted) one warp.
         var restored = false
@@ -422,9 +406,18 @@ final class CGEventBridgeTests: XCTestCase {
                        file: file, line: line)
     }
 
-    func testLeftClick_holdsButtonBetweenDownAndUp_thenSettlesBeforeRestore() throws {
+    /// The pause lengths are the measured ones: 30 ms button hold, 8 ms
+    /// between drag moves, 10 ms cursor settle.
+    func testPauseLengthsAreUnchanged() {
+        XCTAssertEqual(CGEventBridge.buttonHoldInterval, 0.030)
+        XCTAssertEqual(CGEventBridge.dragStepInterval, 0.008)
+        XCTAssertEqual(CGEventBridge.cursorSettleInterval, 0.010)
+        XCTAssertEqual(CGEventBridge.dragInterpolationSteps, 8)
+    }
+
+    func testLeftClick_holdsButtonBetweenDownAndUp_thenSettlesBeforeRestore() async throws {
         let p = CGPoint(x: 40, y: 60)
-        let result = try runTimeline { try $0.leftClick(at: p, targetPid: placeholderPid) }
+        let result = try await runTimeline { try await $0.leftClick(at: p, targetPid: placeholderPid) }
         XCTAssertEqual(result.steps, [
             .warp(p),
             .event(.mouseMoved, p, 0),
@@ -435,9 +428,9 @@ final class CGEventBridgeTests: XCTestCase {
         ])
     }
 
-    func testRightClick_holdsButtonBetweenDownAndUp() throws {
+    func testRightClick_holdsButtonBetweenDownAndUp() async throws {
         let p = CGPoint(x: 5, y: 6)
-        let result = try runTimeline { try $0.rightClick(at: p, targetPid: placeholderPid) }
+        let result = try await runTimeline { try await $0.rightClick(at: p, targetPid: placeholderPid) }
         XCTAssertEqual(result.steps, [
             .warp(p),
             .event(.mouseMoved, p, 0),
@@ -448,9 +441,9 @@ final class CGEventBridgeTests: XCTestCase {
         ])
     }
 
-    func testDoubleClick_holdsEachClick_keepsClickStateSequence() throws {
+    func testDoubleClick_holdsEachClick_keepsClickStateSequence() async throws {
         let p = CGPoint(x: 7, y: 8)
-        let result = try runTimeline { try $0.doubleClick(at: p, targetPid: placeholderPid) }
+        let result = try await runTimeline { try await $0.doubleClick(at: p, targetPid: placeholderPid) }
         XCTAssertEqual(result.steps, [
             .warp(p),
             .event(.mouseMoved, p, 0),
@@ -466,9 +459,9 @@ final class CGEventBridgeTests: XCTestCase {
         XCTAssertLessThan(totalSleep(result.steps), 0.5, "must stay inside the default double-click interval")
     }
 
-    func testTripleClick_holdsEachClick_keepsClickStateSequence() throws {
+    func testTripleClick_holdsEachClick_keepsClickStateSequence() async throws {
         let p = CGPoint(x: 9, y: 10)
-        let result = try runTimeline { try $0.tripleClick(at: p, targetPid: placeholderPid) }
+        let result = try await runTimeline { try await $0.tripleClick(at: p, targetPid: placeholderPid) }
         let clickEvents = result.steps.compactMap { step -> (CGEventType, Int64)? in
             if case let .event(type, _, state) = step, type != .mouseMoved { return (type, state) }
             return nil
@@ -489,11 +482,11 @@ final class CGEventBridgeTests: XCTestCase {
         assertEndsWithSettle(result.steps)
     }
 
-    func testDrag_holdsAfterDown_pacesMoves_holdsBeforeUp() throws {
+    func testDrag_holdsAfterDown_pacesMoves_holdsBeforeUp() async throws {
         let start = CGPoint(x: 0, y: 0)
         let end = CGPoint(x: 80, y: 80)
-        let result = try runTimeline(trackClickState: false) {
-            try $0.mouseDrag(from: start, to: end, targetPid: placeholderPid)
+        let result = try await runTimeline(trackClickState: false) {
+            try await $0.mouseDrag(from: start, to: end, targetPid: placeholderPid)
         }
         let steps = CGEventBridge.dragInterpolationSteps
         var expected: [Step] = [.warp(start), .event(.leftMouseDown, start, 0), .sleep(Self.hold)]
@@ -511,14 +504,14 @@ final class CGEventBridgeTests: XCTestCase {
         XCTAssertLessThan(totalSleep(result.steps), 0.25, "a default drag must add well under 250 ms")
     }
 
-    func testCursorRestoreComesAfterFinalMouseUp() throws {
+    func testCursorRestoreComesAfterFinalMouseUp() async throws {
         let p = CGPoint(x: 1, y: 2)
         PermissionsHelper.accessibilityOverride = true
         var log: [Step] = []
         let bridge = CGEventBridge(sleeper: { log.append(.sleep($0)) })
         bridge.mouseEventRecorderForTest = { type, point, _, state in log.append(.event(type, point, state)) }
         bridge.cursorWarpRecorderForTest = { log.append(.warp($0)) }
-        try bridge.leftClick(at: p, targetPid: placeholderPid)
+        try await bridge.leftClick(at: p, targetPid: placeholderPid)
         guard let upIndex = log.lastIndex(of: .event(.leftMouseUp, p, 1)) else {
             XCTFail("no mouseUp recorded")
             return

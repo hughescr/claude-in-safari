@@ -35,15 +35,18 @@ protocol InputEventBridge: AnyObject {
     // `ToolDispatcher.dispatchComputerNatively` and project task #126).
     // Also serve as a test seam to assert these methods are NOT called
     // when the key-window predicate is false.
-    func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
-    func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
-    func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
-    func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
-    func mouseMove(to point: CGPoint, targetPid: pid_t) throws
-    func scroll(at point: CGPoint, deltaX: Int, deltaY: Int, targetPid: pid_t) throws
-    func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) throws
-    func type(text: String, targetPid: pid_t) throws
-    func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) throws
+    //
+    // The input actions are `async`: `CGEventBridge` runs each one under
+    // its input lock (waiters suspend) and pauses by suspending.
+    func leftClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) async throws
+    func rightClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) async throws
+    func doubleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) async throws
+    func tripleClick(at point: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) async throws
+    func mouseMove(to point: CGPoint, targetPid: pid_t) async throws
+    func scroll(at point: CGPoint, deltaX: Int, deltaY: Int, targetPid: pid_t) async throws
+    func mouseDrag(from start: CGPoint, to end: CGPoint, modifiers: CGEventFlags, targetPid: pid_t) async throws
+    func type(text: String, targetPid: pid_t) async throws
+    func pressKey(_ keyCode: CGKeyCode, modifiers: CGEventFlags, times: Int, targetPid: pid_t) async throws
     func keyCode(forName name: String) throws -> CGKeyCode
     /// Like ``keyCode(forName:)`` but returns an `(keyCode, implicitFlags)`
     /// tuple so shifted punctuation (`?`, `:`, `/`, …) can decompose into a
@@ -2006,7 +2009,7 @@ final class ToolDispatcher: @unchecked Sendable {
             )
             try await focusTargetWindow(action: action, tabId: obj["tabId"])
             try await verifyActiveTab(action: action, tabId: obj["tabId"], phase: .pre)
-            try bridge.type(text: text, targetPid: pid)
+            try await bridge.type(text: text, targetPid: pid)
             try await verifyActiveTab(
                 action: action,
                 tabId: obj["tabId"],
@@ -2045,7 +2048,7 @@ final class ToolDispatcher: @unchecked Sendable {
                 for token in tokens {
                     switch token {
                     case .press(let keyCode, let modifiers):
-                        try bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
+                        try await bridge.pressKey(keyCode, modifiers: modifiers, times: 1, targetPid: pid)
                         emittedEvents += 1
                     case .typeChars(let chars):
                         // Bare-single-char fall-through (M-01 part 2): the
@@ -2053,7 +2056,7 @@ final class ToolDispatcher: @unchecked Sendable {
                         // modifiers, so we synthesise it as a Unicode `type`
                         // burst. Equivalent ergonomically to
                         // `computer.type text: chars`.
-                        try bridge.type(text: chars, targetPid: pid)
+                        try await bridge.type(text: chars, targetPid: pid)
                         emittedEvents += chars.count
                     }
                 }
@@ -2183,15 +2186,15 @@ final class ToolDispatcher: @unchecked Sendable {
             var scrollDeltaForResult: (x: Int, y: Int)?
             switch action {
             case "left_click":
-                try bridge.leftClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
+                try await bridge.leftClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "right_click":
-                try bridge.rightClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
+                try await bridge.rightClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "double_click":
-                try bridge.doubleClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
+                try await bridge.doubleClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "triple_click":
-                try bridge.tripleClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
+                try await bridge.tripleClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
             case "hover":
-                try bridge.mouseMove(to: screenCoordinate, targetPid: pid)
+                try await bridge.mouseMove(to: screenCoordinate, targetPid: pid)
             case "scroll":
                 // Bug-2 fix: the MCP contract uses scroll_direction (up|down|left|right)
                 // and scroll_amount (default 3), not deltaX/deltaY. Translate to pixel
@@ -2241,7 +2244,7 @@ final class ToolDispatcher: @unchecked Sendable {
                     mouseLogger.debug("\(action, privacy: .public): gate6 miss — unknown scroll_direction '\(dir, privacy: .public)'; JS fallback")
                     return nil
                 }
-                try bridge.scroll(at: screenCoordinate, deltaX: deltaX, deltaY: deltaY, targetPid: pid)
+                try await bridge.scroll(at: screenCoordinate, deltaX: deltaX, deltaY: deltaY, targetPid: pid)
                 // Report the DOM-convention deltas (NOT the CGEvent-inverted
                 // values the bridge posts), matching the JS path's
                 // `{scrolledX, scrolledY}`.
@@ -2366,7 +2369,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // synthetic-event fallback) — NOT `text`, which is keyboard
             // text/keys and not a drag-modifier source.
             let modifiers = try parseModifiers(obj["modifiers"])
-            try bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
+            try await bridge.mouseDrag(from: screenStart, to: screenEnd, modifiers: modifiers, targetPid: pid)
             mouseLogger.info("\(action, privacy: .public): fast-path drag from=(\(screenStart.x, format: .fixed(precision: 1)), \(screenStart.y, format: .fixed(precision: 1))) to=(\(screenEnd.x, format: .fixed(precision: 1)), \(screenEnd.y, format: .fixed(precision: 1))) pid=\(pid)")
             // Match the JS synthetic drag result shape (`{clicked:true,
             // coordinate:[endX,endY]}`) so the result is identical regardless

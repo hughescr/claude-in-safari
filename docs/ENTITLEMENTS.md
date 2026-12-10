@@ -558,8 +558,8 @@ real automated-click behavior. `CGWarpMouseCursorPosition` requires only
 Accessibility permission (already held for the fast-path); no extra
 entitlement is needed. If event construction throws after the warp, the
 cursor is restored immediately (no settle) before the error propagates. A
-click or drag with `modifiers` then releases each modifier it added (see
-"Keyboard caveats" below for why).
+click or drag with `modifiers` then clears each modifier it added that the
+system state still holds (see "Keyboard caveats" below for why).
 
 **Residual risks (accepted best-effort):**
 - Chrome or a sheet may steal first-responder between the predicate check and
@@ -649,21 +649,38 @@ don't mistake them for failures:
 
 - **Every posted event carries exactly the modifiers its call asked for.**
   Events are built from a `.hidSystemState` `CGEventSource`, and a new event
-  starts with that source's current modifier state; posting a mouse event with
-  modifier flags at the HID tap changes that state, and it stays changed until
-  a real modifier key changes it. Before this was handled, a native click with
-  `modifiers: "shift+alt+cmd"` made every later `type` and plain `key` event
-  arrive as a shift+alt+cmd chord (no text inserted, `Tab` / `Backspace`
-  ignored) until a modifier key was pressed. `CGEventBridge` now sets the
+  starts with that source's current modifier state. Measured on macOS 27.2: an
+  event posted at the HID tap OVERWRITES that state
+  (`CGEventSource.flagsState` and `keyState` alike) with the event's own
+  modifier flags — a cmd-click while the user held right Shift left the state
+  at cmd only — and the state stays so across later connector events until
+  the next real hardware event (any mouse move or key press), which restores
+  exactly what the user holds; the user's own typing is not affected.
+  `postToPid` posts do not change the state. So `CGEventBridge` sets the
   modifier flags of every event it builds explicitly, keeping the other bits
-  CoreGraphics gives the event (none for `type`, plain keys,
-  moves, scrolls and unmodified clicks; the chord's for `key "cmd+a"`; the
-  `modifiers` for a modified click or drag), and a modified click or drag ends,
-  even when it fails part-way, by posting a `flagsChanged` key-up at the HID
-  tap for each modifier it added, the last one carrying the modifiers the user
-  held before the action. Keyboard events go through `postToPid`, which does
-  not change that state. Any modifier still held after an action that was not
-  held before it is logged as an error (`CGEventBridge` category).
+  CoreGraphics gives the event: none for `type`, plain keys, moves, scrolls
+  and unmodified clicks; the chord's own on both events of `key "cmd+a"`; the
+  `modifiers` on every event of a modified click or drag. A modified click or
+  drag then ends — after its final mouseUp, the cursor settle and the cursor
+  restore, and also when it fails part-way — by reading the state again and,
+  for each modifier the action added (asked for and not set before it) that
+  is still set, posting a `flagsChanged` key-up at the HID tap whose flags are
+  the current ones minus what it clears (with those keys' left/right device
+  bits). It never posts a modifier that is not currently set and never tries
+  to restore the user's keys; their next hardware event does that. A chord
+  needs no release: nothing on the keyboard path is posted at the HID tap.
+  Because a plain mouse action posts explicit empty flags at the HID tap, a
+  modifier the user is holding drops out of the state until their next
+  hardware event puts it back.
+
+- **One input action at a time.** All `CGEventBridge` input actions (each
+  click variant, drag, hover, scroll, key press and `type`) run under one
+  lock per bridge, held for exactly that action — its cursor restore and
+  modifier release included — and released before it returns, so two MCP
+  sessions sharing the worker's bridge never interleave their events, and a
+  `browser_batch` holds it per step, never across steps. Waiting suspends
+  (no thread is blocked), the pauses inside an action suspend too, and a
+  call cancelled while waiting stops waiting without taking the lock.
 
 - **Pre-delivery tab-verify guard.** Before posting keystrokes the dispatcher
   runs a verify hop to confirm the target tab is still the resolvable front tab.
