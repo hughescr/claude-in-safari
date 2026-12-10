@@ -214,11 +214,29 @@ async function firePageFetches(tabId: number, urls: readonly string[]): Promise<
     expect(await readBackString(tabId, `(${calls}, "fired")`)).toBe('fired');
 }
 
-/** Poll the network drain until it holds an entry whose URL contains each of `tags`. */
+/**
+ * True iff `url`'s `tag` query parameter is exactly `tag`. Exact, not a
+ * substring: `E2E_SUB_A` must not match the apex request tagged `E2E_SUB_APEX`.
+ */
+function hasTag(url: string, tag: string): boolean {
+    try {
+        return new URL(url).searchParams.get('tag') === tag;
+    } catch{
+        return false;
+    }
+}
+
+/** True iff any of `urls` is tagged exactly `tag` ({@link hasTag}). */
+function anyTagged(urls: readonly string[], tag: string): boolean {
+    return urls.some(url => hasTag(url, tag));
+}
+
+/** Poll the network drain until it holds an entry tagged (exactly) each of `tags`. */
 function pollUntilRequestsWith(tabId: number, tags: readonly string[]): Promise<NetworkEntry[]> {
     return pollFor(async () => {
         const requests = await drainNetwork(tabId);
-        return tags.every(tag => requests.some(r => r.url.includes(tag))) ? requests : undefined;
+        const urls = requests.map(r => r.url);
+        return tags.every(tag => anyTagged(urls, tag)) ? requests : undefined;
     });
 }
 
@@ -443,11 +461,12 @@ gatedDescribe('drains: read_network_requests', () => {
 
             const kept = await drainNetwork(tabId, { excludeHosts: ['*.E2E-SUB.localhost'] });
             const urls = kept.map(r => r.url);
-            expect(urls.some(url => url.includes('E2E_SUB_A'))).toBe(false);
-            expect(urls.some(url => url.includes('E2E_SUB_BC'))).toBe(false);
-            expect(urls.some(url => url.includes('E2E_SUB_APEX'))).toBe(true);
-            expect(urls.some(url => url.includes('E2E_FETCH'))).toBe(true);
-            expect(urls.some(url => url.includes('E2E_XHR'))).toBe(true);
+            const keptTags = ['E2E_SUB_A', 'E2E_SUB_BC', 'E2E_SUB_APEX', 'E2E_FETCH', 'E2E_XHR']
+                .map(tag => [tag, anyTagged(urls, tag)]);
+            expect({ keptTags, urls }).toEqual({
+                keptTags: [['E2E_SUB_A', false], ['E2E_SUB_BC', false], ['E2E_SUB_APEX', true], ['E2E_FETCH', true], ['E2E_XHR', true]],
+                urls,
+            });
         });
     });
 

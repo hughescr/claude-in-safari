@@ -127,18 +127,30 @@ const exampleComUnreachable = await exampleComUnreachableReason();
 async function driveExampleCom(): Promise<void> {
     await withTab(async (tabId) => {
         const client = getClient();
-        expectOk(await client.callTool('navigate', { url: EXAMPLE_URL, tabId }));
+        // Kept for the failure message: a timeout must say whether Safari ever
+        // loaded the page (navigate's `waitedForLoad`, the tab's url/title).
+        const navigated = expectOk(await client.callTool('navigate', { url: EXAMPLE_URL, tabId }));
 
         // navigate returns after the load (or its 10 s wait) → poll the
         // page text for a load that outlasted the wait.
-        const pageText = await pollUntil(
-            async () => {
-                const res = await client.callTool('get_page_text', { tabId });
-                const text = (expectOk(res) as { text?: unknown }).text;
-                return typeof text === 'string' && text.includes('Example Domain') ? text : '';
-            },
-            { timeoutMs: 30_000, intervalMs: 500 }
-        );
+        let lastRead: unknown;
+        let pageText: string;
+        try {
+            pageText = await pollUntil(
+                async () => {
+                    const read = expectOk(await client.callTool('get_page_text', { tabId })) as { text?: unknown, url?: unknown, title?: unknown };
+                    lastRead = { url: read.url, title: read.title, text: typeof read.text === 'string' ? read.text.slice(0, 300) : read.text };
+                    return typeof read.text === 'string' && read.text.includes('Example Domain') ? read.text : '';
+                },
+                { timeoutMs: 30_000, intervalMs: 500 }
+            );
+        } catch (err) {
+            throw new Error(
+                `${err instanceof Error ? err.message : String(err)}; the test process reached ${EXAMPLE_URL}, but Safari's tab never showed it. `
+                + `navigate returned ${JSON.stringify(navigated)}; the last get_page_text read ${JSON.stringify(lastRead)}`,
+                { cause: err }
+            );
+        }
         expect(pageText).toContain('Example Domain');
         expect(pageText).toContain('Learn more');
     });

@@ -337,9 +337,9 @@ const FOREGROUND_POLL_INTERVAL_MS = 150;
  * Throws with `osascript` stderr (or a timeout note) on any non-zero exit so
  * the caller can attach remediation context.
  */
-function runOsascript(script: string, timeoutMs: number): string {
+function runOsascript(script: string, timeoutMs: number, language: 'AppleScript' | 'JavaScript' = 'AppleScript'): string {
     const proc = Bun.spawnSync({
-        cmd:     ['/usr/bin/osascript', '-e', script],
+        cmd:     ['/usr/bin/osascript', '-l', language, '-e', script],
         stdout:  'pipe',
         stderr:  'pipe',
         timeout: timeoutMs,
@@ -391,18 +391,107 @@ function currentFrontmostApp(): string | undefined {
 }
 
 /**
- * Bring `app` frontmost and POLL until macOS confirms it is the frontmost
- * process, then return. FAIL-FAST with a clear, actionable error if it does
- * not become frontmost within {@link FOREGROUND_TIMEOUT_MS} — NEVER hang.
+ * JXA: the owner name of the topmost on-screen layer-0 window, desktop
+ * elements excluded (`kCGWindowListOptionOnScreenOnly |
+ * kCGWindowListExcludeDesktopElements` = 17). This is exactly the window the
+ * product's mouse predicate inspects (`SafariUIQueries.isSafariFrontmost`:
+ * "Safari owns the topmost layer-0 window"), which is NOT the same as the
+ * frontmost process: an app that is frontmost but has no window on screen
+ * (or whose window is not ordered in yet) leaves Safari's window on top.
+ * Plain CoreGraphics, no Apple Events.
+ */
+const TOP_WINDOW_OWNER_JXA = [
+    'ObjC.import("CoreGraphics"); (function () {',
+    'var list = ObjC.castRefToObject($.CGWindowListCopyWindowInfo(17, 0));',
+    'for (var i = 0; i < list.count; i++) {',
+    'var w = ObjC.deepUnwrap(list.objectAtIndex(i));',
+    'if (w.kCGWindowLayer === 0) { return String(w.kCGWindowOwnerName); }',
+    '}',
+    'return ""; })()',
+].join(' ');
+
+/**
+ * The owner process name of the topmost on-screen layer-0 window (see
+ * {@link TOP_WINDOW_OWNER_JXA}), `''` when there is none, or `undefined` if the
+ * probe failed.
+ */
+function topWindowOwner(): string | undefined {
+    try {
+        return runOsascript(TOP_WINDOW_OWNER_JXA, 2000, 'JavaScript');
+    } catch{
+        return undefined;
+    }
+}
+
+/**
+ * What the harness saw of the foreground: the frontmost process (System
+ * Events) and the owner of the topmost on-screen window (the product's
+ * mouse-path input). `undefined` means that probe failed.
+ */
+export interface ForegroundState {
+    frontmost:      string | undefined
+    topWindowOwner: string | undefined
+}
+
+/** Read the current {@link ForegroundState}. */
+export function foregroundState(): ForegroundState {
+    return { frontmost: currentFrontmostApp(), topWindowOwner: topWindowOwner() };
+}
+
+/** One-line rendering of a {@link ForegroundState} for failure messages. */
+export function describeForeground(state: ForegroundState): string {
+    return `frontmost process "${state.frontmost ?? '(probe failed)'}", topmost window owned by "${state.topWindowOwner ?? '(probe failed)'}"`;
+}
+
+/**
+ * True when `state` is the foreground `app` means for the product:
+ *   - `safari`: Safari is the frontmost process AND owns the topmost window
+ *     (the native mouse predicate's precondition);
+ *   - `finder`: Finder is the frontmost process AND Safari does NOT own the
+ *     topmost window (so the native mouse predicate must miss). Finder being
+ *     frontmost is not enough on its own: until a Finder window is ordered in
+ *     above Safari's, Safari's window is still on top.
+ */
+function foregroundMatches(app: ForegroundApp, state: ForegroundState): boolean {
+    if(state.frontmost !== APP_PROCESS_NAME[app] || state.topWindowOwner === undefined) {
+        return false;
+    }
+    const safariOnTop = state.topWindowOwner === APP_PROCESS_NAME.safari;
+    return app === 'safari' ? safariOnTop : !safariOnTop;
+}
+
+/** The error for a foreground `app` that could not be established; `seen` is the last read. */
+function foregroundSwitchError(app: ForegroundApp, seen: ForegroundState): Error {
+    const need = app === 'safari'
+        ? 'Safari frontmost with its window on top'
+        : 'Finder frontmost with a non-Safari window above Safari\'s';
+    const finderNote = app === 'finder' && seen.frontmost === APP_PROCESS_NAME.finder
+        ? 'Finder is frontmost but shows no window above Safari\'s; open a Finder window and re-run. '
+        : '';
+    return new Error(
+        `foreground switch failed: could not establish ${need} within `
+        + `${String(FOREGROUND_TIMEOUT_MS)}ms — last seen ${describeForeground(seen)}. ${finderNote}`
+        + 'If a probe failed: is Automation permission granted to the terminal? '
+        + '(System Settings → Privacy & Security → Automation → '
+        + 'your terminal → System Events.)'
+    );
+}
+
+/**
+ * Bring `app` frontmost and POLL until the foreground is what `app` means for
+ * the product ({@link foregroundMatches}) on two consecutive reads, then
+ * return what was seen. FAIL-FAST with a clear, actionable error if that does
+ * not happen within {@link FOREGROUND_TIMEOUT_MS} — NEVER hang, and never let
+ * a failed switch surface later as a wrong-path assertion.
  *
  * Activation uses `open -a` (a Launch-Services request, which does NOT itself
  * trigger an Apple-Events Automation prompt the way `tell <app> to activate`
- * can); frontmost detection uses `System Events` (the already-granted channel).
+ * can); frontmost detection uses `System Events` (the already-granted channel)
+ * and the window order uses CoreGraphics (no permission needed).
  *
- * @throws if the app cannot be brought frontmost in time — typically because
- *   the terminal lacks the Automation permission to read the frontmost process.
+ * @throws if the foreground cannot be established in time.
  */
-export function activateAppFront(app: ForegroundApp): void {
+export function activateAppFront(app: ForegroundApp): ForegroundState {
     const want = APP_PROCESS_NAME[app];
     // Activate via Launch Services (no extra Automation prompt).
     const open = Bun.spawnSync({
@@ -418,23 +507,17 @@ export function activateAppFront(app: ForegroundApp): void {
     }
 
     const deadline = Date.now() + FOREGROUND_TIMEOUT_MS;
-    let lastSeen: string | undefined;
+    // Two consecutive matching reads: a single read can catch the transition
+    // (process switched, window not yet ordered in) and pass by chance.
+    let consecutive = 0;
     while(true) {
-        lastSeen = currentFrontmostApp();
-        if(lastSeen === want) {
-            return;
+        const seen = foregroundState();
+        consecutive = foregroundMatches(app, seen) ? consecutive + 1 : 0;
+        if(consecutive >= 2) {
+            return seen;
         }
         if(Date.now() >= deadline) {
-            const seenNote = lastSeen === undefined
-                ? 'the frontmost-process probe never returned'
-                : `frontmost was "${lastSeen}"`;
-            throw new Error(
-                `could not bring ${want} frontmost within `
-                + `${String(FOREGROUND_TIMEOUT_MS)}ms — ${seenNote}. `
-                + 'Is Automation permission granted to the terminal? '
-                + '(System Settings → Privacy & Security → Automation → '
-                + 'your terminal → System Events.)'
-            );
+            throw foregroundSwitchError(app, seen);
         }
         // Blocking sleep is acceptable here: the foreground transition MUST
         // complete before the test issues its tool call, and the whole loop is

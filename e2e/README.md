@@ -124,7 +124,13 @@ hermetic:
   foreground themselves (Safari, then Finder) and prove delivery, and which
   path delivered it, via a **page side-effect** read-back (the event logs and
   counters the fixtures record, including `isTrusted`), never the tool return
-  value alone.
+  value alone. A foreground switch counts only once the frontmost process AND
+  the owner of the topmost on-screen window (what the product's mouse
+  predicate reads) agree on two reads in a row; otherwise the test fails as a
+  "foreground switch failed", never as a wrong-path assertion. Keyboard cases
+  click the field with Safari frontmost first (a script `focus()` sets
+  `document.activeElement` but need not give the page the OS keyboard focus), then switch, and on failure print
+  the page's focus state and key log.
 - A transient `tab_activation_lost` (multi-window contention) is **retried**
   a bounded number of times; still failing after the retries fails the test.
 - Per-tab console/network buffers **bleed** across navigations and cases; each

@@ -27,11 +27,15 @@
  *
  * Which mouse path fires depends on which app is frontmost, so every mouse
  * and keyboard case runs under BOTH foreground states via the harness's
- * `withForeground(...)`:
+ * `activateAppFront(...)`, which verifies the switch (frontmost process AND
+ * the owner of the topmost window, the product's predicate input) and fails
+ * the test as a foreground-switch failure when it cannot be established:
  *
  *   - Safari frontmost → `method === 'native'`, page events `isTrusted: true`.
  *   - Finder frontmost → mouse: no `method`, page events `isTrusted: false`;
- *     keyboard: still trusted (the contract says regardless of focus).
+ *     keyboard: still trusted (the contract says regardless of focus). The
+ *     keyboard cases first give #k1 the keyboard focus with a click under
+ *     Safari, then move Safari to the background (see `prepareK1`).
  *
  * Fixtures: `e2e/harness/fixture-server.ts` (`/click` records mouse events with
  * coordinates and modifier flags; `/modkeys` records key events; `/swatch`
@@ -49,12 +53,15 @@ import {
     readBackString
 } from '../harness/assertions';
 import {
+    activateAppFront,
+    describeForeground,
     type ForegroundApp,
+    type ForegroundState,
+    foregroundState,
     gatedDescribe,
     gatedIt,
     getBaseUrl,
     getClient,
-    withForeground,
     withTab
 } from '../harness/context';
 import type { ToolResult } from '../harness/mcp-client';
@@ -117,24 +124,37 @@ const PATH_CASES: readonly PathCase[] = [
     { label: 'Finder frontmost (synthetic)', app: 'finder', expectNative: false },
 ];
 
+/** The foreground the harness verified before the last {@link computerUnder} call. */
+let lastForeground: ForegroundState | undefined;
+
 /**
  * Assert the mouse-path discriminator matches the foreground state: Safari
  * frontmost (with the test tab in the front window) MUST take the trusted path
  * (`method === 'native'`); Finder frontmost MUST fall through to the
- * synthetic path, which sets no `method`.
+ * synthetic path, which sets no `method`. The message carries the foreground
+ * the harness verified just before the call.
  */
 function expectPathMethod(data: unknown, expectNative: boolean): void {
     const method = (data as { method?: unknown }).method;
+    const seen = lastForeground === undefined ? 'not recorded' : describeForeground(lastForeground);
+    const why = `path discriminator; the harness verified, just before the call: ${seen}; result ${JSON.stringify(data)}`;
     if(expectNative) {
-        expect(method).toBe('native');
+        expect(method, why).toBe('native');
     } else {
-        expect(method).toBeUndefined();
+        expect(method, why).toBeUndefined();
     }
 }
 
-/** Run one `computer` call with `pathCase.app` frontmost; return its ok payload. */
+/**
+ * Run one `computer` call with `pathCase.app` frontmost; return its ok payload.
+ * `activateAppFront` fails the test as a foreground-switch failure when the
+ * foreground cannot be established, so a wrong path seen afterwards is the
+ * product's (or a change of foreground between the check and the call, which
+ * {@link expectPathMethod}'s message shows the verified state for).
+ */
 async function computerUnder(pathCase: PathCase, args: Record<string, unknown>): Promise<unknown> {
-    const res = await withForeground(pathCase.app, () => getClient().callTool('computer', args));
+    lastForeground = activateAppFront(pathCase.app);
+    const res = await getClient().callTool('computer', args);
     return expectOk(res);
 }
 
@@ -1031,30 +1051,137 @@ interface KeyRecord {
     metaKey:   boolean
 }
 
-/** The /modkeys fixture's key log, in arrival order. */
-function readKeyLog(tabId: number): Promise<KeyRecord[]> {
-    return readBackJson<KeyRecord[]>(tabId, 'window.__e2eKeys');
+/**
+ * The foreground states the keyboard cases run under. Keyboard has ONE path
+ * (trusted OS input, `method: "native"`), so unlike the mouse cases there is no
+ * native/synthetic split: the contract says keystrokes are trusted and land
+ * "regardless of window focus", so both states must deliver them.
+ */
+interface KeyboardCase {
+    label: string
+    app:   ForegroundApp
+}
+
+const KEYBOARD_CASES: readonly KeyboardCase[] = [
+    { label: 'Safari frontmost', app: 'safari' },
+    { label: 'Safari in the background (Finder frontmost)', app: 'finder' },
+];
+
+/** What the /modkeys page says about keyboard focus, its fields and its key log. */
+interface KeyPageState {
+    /** `document.activeElement`'s id (its tag name when it has none). */
+    activeElement: string
+    /** `document.hasFocus()`: false while the page does not have the OS keyboard focus. */
+    hasFocus:      boolean
+    visibility:    string
+    k1:            string
+    k2:            string
+    /** #k1's [selectionStart, selectionEnd]. */
+    selection:     [number | null, number | null]
+    keys:          KeyRecord[]
+}
+
+const KEY_PAGE_STATE_EXPR = [
+    '({',
+    'activeElement: document.activeElement ? (document.activeElement.id || document.activeElement.tagName) : "",',
+    'hasFocus: document.hasFocus(),',
+    'visibility: document.visibilityState,',
+    'k1: document.getElementById("k1").value,',
+    'k2: document.getElementById("k2").value,',
+    'selection: [document.getElementById("k1").selectionStart, document.getElementById("k1").selectionEnd],',
+    'keys: window.__e2eKeys',
+    '})',
+].join(' ');
+
+function readKeyPageState(tabId: number): Promise<KeyPageState> {
+    return readBackJson<KeyPageState>(tabId, KEY_PAGE_STATE_EXPR);
 }
 
 /**
- * Give #k1 the value `value` with the caret at its end and focus it; assert
- * the page reports #k1 focused.
+ * What a keyboard case saw before its key call, for its failure message: the
+ * page right after a script `focus()` alone, the page after the real click on
+ * #k1, the foreground just before the call, and the tool's result.
  */
-async function focusK1(tabId: number, value: string): Promise<void> {
-    const focused = await readBackString(
-        tabId,
-        `var el = document.getElementById("k1"); el.value = ${JSON.stringify(value)}; el.focus(); `
-        + 'el.setSelectionRange(el.value.length, el.value.length); document.activeElement.id'
-    );
-    expect(focused).toBe('k1');
+type KeyDiagnostics = Record<string, unknown>;
+
+/**
+ * Put the OS keyboard focus in #k1, holding `value` with the caret at its
+ * end, then bring `keyCase.app` frontmost.
+ *
+ * A script `focus()` sets `document.activeElement` but need not move the OS
+ * keyboard focus into the page (for example when Safari's own UI, such as a
+ * new tab's address field, holds it): the page can report #k1 focused while
+ * keystrokes go elsewhere. So, as a caller would, the field is CLICKED with
+ * Safari frontmost (the trusted native click, which makes the page the
+ * window's keyboard target), and the page must then report
+ * `document.hasFocus()` and #k1 active, a precondition this asserts with the
+ * states in the message. Only then does the background case bring Finder
+ * frontmost: Safari keeps its focused field while in the background.
+ *
+ * The page state after the script `focus()` alone is recorded (and printed) so
+ * a run shows whether it would have given the page the keyboard focus.
+ */
+async function prepareK1(tabId: number, value: string, keyCase: KeyboardCase): Promise<KeyDiagnostics> {
+    await readBackString(tabId, `(document.getElementById("k1").value = ${JSON.stringify(value)}, document.getElementById("k1").focus(), "ok")`);
+    const afterScriptFocus = await readKeyPageState(tabId);
+    // eslint-disable-next-line no-console -- e2e diagnosis breadcrumb: does a script focus() alone give the page the keyboard?
+    console.error(`  ↳ keyboard precondition: after a script focus() of #k1 the page has hasFocus=${String(afterScriptFocus.hasFocus)}, active=${afterScriptFocus.activeElement}`);
+
+    activateAppFront('safari');
+    const ref = await refByElementId(tabId, 'k1');
+    const click = expectOk(await getClient().callTool('computer', { action: 'left_click', ref, tabId })) as { method?: unknown };
+    await readBackString(tabId, '(document.getElementById("k1").setSelectionRange(document.getElementById("k1").value.length, document.getElementById("k1").value.length), "ok")');
+    const afterClick = await readKeyPageState(tabId);
+    const diag: KeyDiagnostics = { afterScriptFocus, click, afterClick };
+    expect(
+        { clickMethod: click.method, activeElement: afterClick.activeElement, hasFocus: afterClick.hasFocus, k1: afterClick.k1, keys: afterClick.keys },
+        `precondition: a native click on #k1 with Safari frontmost gives #k1 the keyboard focus; ${JSON.stringify(diag)}`
+    ).toEqual({ clickMethod: 'native', activeElement: 'k1', hasFocus: true, k1: value, keys: [] });
+
+    activateAppFront(keyCase.app);
+    diag.foregroundBeforeCall = describeForeground(foregroundState());
+    return diag;
 }
 
-/** Poll until #k1's value is `want`. */
-async function expectK1Value(tabId: number, want: string): Promise<void> {
-    await pollUntil(
-        async () => (await readBackString(tabId, 'document.getElementById("k1").value')) === want,
-        EFFECT_POLL
-    );
+/**
+ * Poll until `effect` holds for the page state; return that state. On a
+ * timeout, fail with everything needed to tell where the keys went: the
+ * diagnostics so far, the page state now (an empty key log means no key event
+ * reached the page at all) and the foreground now.
+ */
+async function awaitKeyEffect(
+    tabId: number,
+    what: string,
+    effect: (state: KeyPageState) => boolean,
+    diag: KeyDiagnostics
+): Promise<KeyPageState> {
+    let last: KeyPageState | undefined;
+    try {
+        await pollUntil(async () => {
+            last = await readKeyPageState(tabId);
+            return effect(last);
+        }, EFFECT_POLL);
+    } catch (err) {
+        const keysNote = last?.keys.length === 0
+            ? 'NO key event reached the page (the keystrokes went elsewhere or were dropped). '
+            : '';
+        const details = JSON.stringify({ ...diag, pageAfter: last, foregroundAfter: describeForeground(foregroundState()) });
+        throw new Error(
+            `${what} did not happen (${err instanceof Error ? err.message : String(err)}). ${keysNote}${details}`,
+            { cause: err }
+        );
+    }
+    if(last === undefined) {
+        throw new Error('awaitKeyEffect: the poll succeeded without reading the page');
+    }
+    return last;
+}
+
+/** Run one keyboard `computer` call (the foreground is already set); return its ok payload, recorded in `diag`. */
+async function keyCall(diag: KeyDiagnostics, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const res = await getClient().callTool('computer', args);
+    diag[`result:${String(args.action)}:${String(args.text)}`] = res.isError ? { error: res.errorCode, text: res.text } : res.data;
+    return expectOk(res) as Record<string, unknown>;
 }
 
 /** Every recorded key event is trusted (real OS input, per the contract). */
@@ -1068,29 +1195,27 @@ function keydownKeys(log: readonly KeyRecord[]): string[] {
     return log.filter(rec => rec.type === 'keydown').map(rec => rec.key);
 }
 
-/** Open /modkeys under one foreground state and run `body` in it. */
-async function withKeysPage(pathCase: PathCase, kind: string, body: (tabId: number) => Promise<void>): Promise<void> {
+/** Open /modkeys for one keyboard case and run `body` in it. */
+async function withKeysPage(keyCase: KeyboardCase, kind: string, body: (tabId: number) => Promise<void>): Promise<void> {
     await withTab(async (tabId) => {
         await waitForTitle(tabId, 'E2E Mod Keys');
         await body(tabId);
-    }, `${getBaseUrl()}/modkeys?case=${kind}-${pathCase.app}`);
+    }, `${getBaseUrl()}/modkeys?case=${kind}-${keyCase.app}`);
 }
 
 /** type → the text lands in the focused field, one trusted keydown/keypress per character. */
 function computerTypeTests(): void {
-    for(const pathCase of PATH_CASES) {
-        gatedIt(`type enters text into the focused field as trusted keystrokes — ${pathCase.label}`, async () => {
-            await withKeysPage(pathCase, 'type', async (tabId) => {
-                await focusK1(tabId, '');
-                const data = await computerUnder(pathCase, { action: 'type', text: 'hello', tabId }) as { typed?: unknown, method?: unknown };
-                expect(data.typed).toBe(true);
-                expect(data.method).toBe('native');
-                await expectK1Value(tabId, 'hello');
-                const log = await readKeyLog(tabId);
-                expectAllTrusted(log);
-                expect(keydownKeys(log)).toEqual(['h', 'e', 'l', 'l', 'o']);
-                expect(log.filter(rec => rec.type === 'keypress').map(rec => rec.key)).toEqual(['h', 'e', 'l', 'l', 'o']);
-                expect(log.filter(rec => rec.target !== 'k1')).toEqual([]);
+    for(const keyCase of KEYBOARD_CASES) {
+        gatedIt(`type enters text into the focused field as trusted keystrokes — ${keyCase.label}`, async () => {
+            await withKeysPage(keyCase, 'type', async (tabId) => {
+                const diag = await prepareK1(tabId, '', keyCase);
+                const data = await keyCall(diag, { action: 'type', text: 'hello', tabId });
+                expect({ typed: data.typed, method: data.method }).toEqual({ typed: true, method: 'native' });
+                const page = await awaitKeyEffect(tabId, '#k1 reading "hello"', state => state.k1 === 'hello', diag);
+                expectAllTrusted(page.keys);
+                expect(keydownKeys(page.keys)).toEqual(['h', 'e', 'l', 'l', 'o']);
+                expect(page.keys.filter(rec => rec.type === 'keypress').map(rec => rec.key)).toEqual(['h', 'e', 'l', 'l', 'o']);
+                expect(page.keys.filter(rec => rec.target !== 'k1')).toEqual([]);
             });
         });
     }
@@ -1098,20 +1223,15 @@ function computerTypeTests(): void {
 
 /** key "Tab" → a trusted Tab keydown in #k1 and focus moves to #k2. */
 function computerKeyTabTests(): void {
-    for(const pathCase of PATH_CASES) {
-        gatedIt(`key Tab moves focus to the next field — ${pathCase.label}`, async () => {
-            await withKeysPage(pathCase, 'tab', async (tabId) => {
-                await focusK1(tabId, '');
-                const data = await computerUnder(pathCase, { action: 'key', text: 'Tab', tabId }) as { pressed?: unknown, repeat?: unknown };
-                expect(data.pressed).toBe('Tab');
-                expect(data.repeat).toBe(1);
-                await pollUntil(
-                    async () => (await readBackString(tabId, 'document.activeElement.id')) === 'k2',
-                    EFFECT_POLL
-                );
-                const log = await readKeyLog(tabId);
-                expectAllTrusted(log);
-                expect(log.filter(rec => rec.type === 'keydown').map(rec => [rec.key, rec.target])).toEqual([['Tab', 'k1']]);
+    for(const keyCase of KEYBOARD_CASES) {
+        gatedIt(`key Tab moves focus to the next field — ${keyCase.label}`, async () => {
+            await withKeysPage(keyCase, 'tab', async (tabId) => {
+                const diag = await prepareK1(tabId, '', keyCase);
+                const data = await keyCall(diag, { action: 'key', text: 'Tab', tabId });
+                expect({ pressed: data.pressed, repeat: data.repeat }).toEqual({ pressed: 'Tab', repeat: 1 });
+                const page = await awaitKeyEffect(tabId, 'focus moving to #k2', state => state.activeElement === 'k2', diag);
+                expectAllTrusted(page.keys);
+                expect(page.keys.filter(rec => rec.type === 'keydown').map(rec => [rec.key, rec.target])).toEqual([['Tab', 'k1']]);
             });
         });
     }
@@ -1122,25 +1242,26 @@ function computerKeyTabTests(): void {
  * the field's text: typing then REPLACES it.
  */
 function computerKeyChordTests(): void {
-    for(const pathCase of PATH_CASES) {
-        gatedIt(`key cmd+a sends a meta chord that selects all — ${pathCase.label}`, async () => {
-            await withKeysPage(pathCase, 'chord', async (tabId) => {
-                await focusK1(tabId, 'abcdef');
-                const data = await computerUnder(pathCase, { action: 'key', text: 'cmd+a', tabId }) as { pressed?: unknown };
+    for(const keyCase of KEYBOARD_CASES) {
+        gatedIt(`key cmd+a sends a meta chord that selects all — ${keyCase.label}`, async () => {
+            await withKeysPage(keyCase, 'chord', async (tabId) => {
+                const diag = await prepareK1(tabId, 'abcdef', keyCase);
+                const data = await keyCall(diag, { action: 'key', text: 'cmd+a', tabId });
                 expect(data.pressed).toBe('cmd+a');
-                await pollUntil(
-                    async () => (await readBackNumber(tabId, 'document.getElementById("k1").selectionEnd - document.getElementById("k1").selectionStart')) === 6,
-                    EFFECT_POLL
+                const page = await awaitKeyEffect(
+                    tabId,
+                    'all 6 characters of #k1 selected',
+                    state => state.selection[0] === 0 && state.selection[1] === 6,
+                    diag
                 );
-                const log = await readKeyLog(tabId);
-                expectAllTrusted(log);
-                const chord = log.filter(rec => rec.type === 'keydown' && rec.key.toLowerCase() === 'a');
+                expectAllTrusted(page.keys);
+                const chord = page.keys.filter(rec => rec.type === 'keydown' && rec.key.toLowerCase() === 'a');
                 expect(chord.map(rec => ({ metaKey: rec.metaKey, ctrlKey: rec.ctrlKey, altKey: rec.altKey, shiftKey: rec.shiftKey }))).toEqual([
                     { metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
                 ]);
 
-                expectOk(await withForeground(pathCase.app, () => getClient().callTool('computer', { action: 'type', text: 'Z', tabId })));
-                await expectK1Value(tabId, 'Z');
+                await keyCall(diag, { action: 'type', text: 'Z', tabId });
+                await awaitKeyEffect(tabId, 'the selection replaced by "Z"', state => state.k1 === 'Z', diag);
             });
         });
     }
@@ -1148,17 +1269,15 @@ function computerKeyChordTests(): void {
 
 /** key with `repeat: 3` → the key is pressed three times (three Backspaces delete three characters). */
 function computerKeyRepeatTests(): void {
-    for(const pathCase of PATH_CASES) {
-        gatedIt(`key with repeat presses the key that many times — ${pathCase.label}`, async () => {
-            await withKeysPage(pathCase, 'repeat', async (tabId) => {
-                await focusK1(tabId, 'abcdef');
-                const data = await computerUnder(pathCase, { action: 'key', text: 'Backspace', repeat: 3, tabId }) as { pressed?: unknown, repeat?: unknown };
-                expect(data.pressed).toBe('Backspace');
-                expect(data.repeat).toBe(3);
-                await expectK1Value(tabId, 'abc');
-                const log = await readKeyLog(tabId);
-                expectAllTrusted(log);
-                expect(keydownKeys(log)).toEqual(['Backspace', 'Backspace', 'Backspace']);
+    for(const keyCase of KEYBOARD_CASES) {
+        gatedIt(`key with repeat presses the key that many times — ${keyCase.label}`, async () => {
+            await withKeysPage(keyCase, 'repeat', async (tabId) => {
+                const diag = await prepareK1(tabId, 'abcdef', keyCase);
+                const data = await keyCall(diag, { action: 'key', text: 'Backspace', repeat: 3, tabId });
+                expect({ pressed: data.pressed, repeat: data.repeat }).toEqual({ pressed: 'Backspace', repeat: 3 });
+                const page = await awaitKeyEffect(tabId, '#k1 reading "abc"', state => state.k1 === 'abc', diag);
+                expectAllTrusted(page.keys);
+                expect(keydownKeys(page.keys)).toEqual(['Backspace', 'Backspace', 'Backspace']);
             });
         });
     }
