@@ -140,7 +140,9 @@ async function driveExampleCom(): Promise<void> {
                 async () => {
                     const read = expectOk(await client.callTool('get_page_text', { tabId })) as { text?: unknown, url?: unknown, title?: unknown };
                     lastRead = { url: read.url, title: read.title, text: typeof read.text === 'string' ? read.text.slice(0, 300) : read.text };
-                    return typeof read.text === 'string' && read.text.includes('Example Domain') ? read.text : '';
+                    // Title is exact: example.com's body has no "Example Domain" heading, only the <title> does.
+                    const onExample = typeof read.url === 'string' && read.url.startsWith(EXAMPLE_URL);
+                    return read.title === 'Example Domain' && onExample && typeof read.text === 'string' ? read.text : '';
                 },
                 { timeoutMs: 30_000, intervalMs: 500 }
             );
@@ -151,7 +153,7 @@ async function driveExampleCom(): Promise<void> {
                 { cause: err }
             );
         }
-        expect(pageText).toContain('Example Domain');
+        expect(pageText).toContain('This domain is for use in documentation examples');
         expect(pageText).toContain('Learn more');
     });
 }
@@ -634,11 +636,14 @@ gatedDescribe('browser_batch + real-network', () => {
     });
 
     /**
-     * REAL-NETWORK: navigate to https://example.com, poll until the page text
-     * shows "Example Domain", then assert the SAME `get_page_text` body also
-     * carries the stable "Learn more" link text (the current example.com
-     * renders `<a href="https://iana.org/domains/example">Learn more</a>`). We
-     * read content via `get_page_text` (`document.body.innerText`) rather than
+     * REAL-NETWORK: navigate to https://example.com, poll `get_page_text` until
+     * its title is exactly "Example Domain" and its url starts with
+     * https://example.com (example.com's body has no "Example Domain" heading;
+     * only the <title> carries it). Then assert the SAME `get_page_text` body
+     * also carries the opening of the documentation notice ("This domain is for
+     * use in documentation examples") and the stable "Learn more" link text (the
+     * current example.com renders `<a href="https://iana.org/domains/example">Learn more</a>`).
+     * We read content via `get_page_text` (`document.body.innerText`) rather than
      * `find`, whose literal scorer is not the subject here.
      *
      * The fixture server cannot stand in for this case: its purpose is a page
