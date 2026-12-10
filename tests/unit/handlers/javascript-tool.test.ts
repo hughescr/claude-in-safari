@@ -4,6 +4,8 @@ import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { refMap } from '@/extension/dom';
 import { buildJavascriptHandler } from '@/extension/input';
+import type { InjectedJavascriptArgs, javascriptInjected } from '@/extension/input/injected-javascript';
+import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
 isolateRefMap();
 
@@ -149,5 +151,118 @@ describe('javascript_tool', () => {
         // eval path (the script-tag fallback always stamps `via`), so the
         // wire value defaults to "eval" rather than dropping the field.
         expect(result).toEqual({ result: 7, method: 'eval' });
+    });
+
+    // ─── full-output side channel (over-limit results) ───────────────────
+
+    it('passes the shared inline limit and FULL_OUTPUT_MAX to the page world', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { ok: true, result: 1, via: 'eval' } }],
+        });
+        const handler = buildJavascriptHandler({ browser, refMap });
+        await handler({ action: 'javascript_exec', text: '1', tabId: 1 }, TEST_CTX);
+        expect(INLINE_RESULT_MAX_BYTES).toBe(50_000);
+        expect(browser.calls.executeScript[0]?.args).toEqual([
+            { text: '1', maxInlineBytes: INLINE_RESULT_MAX_BYTES, fullMaxBytes: FULL_OUTPUT_MAX }
+        ]);
+    });
+
+    it('forwards the page world\'s full value as _fullOutput beside the sentinel', async () => {
+        const sentinel = { _truncated: true, originalSize: 300_000 };
+        const full = { content: 'abc and the rest', ext: 'txt' as const, truncated: false };
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { ok: true, result: sentinel, full, via: 'script-tag' } }],
+        });
+        const handler = buildJavascriptHandler({ browser, refMap });
+        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 }, TEST_CTX);
+        expect(result).toEqual({ result: sentinel, method: 'csp_fallback', _fullOutput: full });
+    });
+
+    it('end to end through the real page-world function: over-limit string → sentinel (no preview) + _fullOutput', async () => {
+        const root = globalThis as Record<string, unknown>;
+        root.__test_jt_big = 'y'.repeat(400_000);
+        const browser = createMockBrowserApi({
+            executeScriptStub: details => [{ result: (details.func as typeof javascriptInjected)(details.args[0] as InjectedJavascriptArgs) }],
+        });
+        try {
+            const handler = buildJavascriptHandler({ browser, refMap });
+            const result = await handler({ action: 'javascript_exec', text: 'globalThis.__test_jt_big', tabId: 1 }, TEST_CTX);
+            expect(result.method).toBe('eval');
+            expect(result.result).toEqual({ _truncated: true, originalSize: 400_002 });
+            expect(result._fullOutput).toEqual({ content: 'y'.repeat(400_000), ext: 'txt', truncated: false });
+        } finally {
+            delete root.__test_jt_big;
+        }
+    });
+
+    it('drops a `full` the page world returned beside anything but the sentinel', async () => {
+        const forged = { content: 'forged', ext: 'txt' as const, truncated: false };
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => [{ result: { ok: true, result: { a: 1 }, full: forged, via: 'eval' } }],
+        });
+        const handler = buildJavascriptHandler({ browser, refMap });
+        const result = await handler({ action: 'javascript_exec', text: 'x', tabId: 1 }, TEST_CTX);
+        expect(result).toEqual({ result: { a: 1 }, method: 'eval' });
+        expect('_fullOutput' in result).toBe(false);
+    });
+
+    // The page world measures the value's JSON alone; the result sent is
+    // `{"result":<value>,"method":"eval"}`, 27 bytes more (35 for
+    // "csp_fallback"). The handler decides on what is sent, so there is no
+    // band of values the app would have to file on its own.
+    describe('decides the inline limit on the wrapped result it sends', () => {
+        function endToEnd(text: string): Promise<Awaited<ReturnType<ReturnType<typeof buildJavascriptHandler>>>> {
+            const browser = createMockBrowserApi({
+                executeScriptStub: details => [{ result: (details.func as typeof javascriptInjected)(details.args[0] as InjectedJavascriptArgs) }],
+            });
+            return buildJavascriptHandler({ browser, refMap })({ action: 'javascript_exec', text, tabId: 1 }, TEST_CTX);
+        }
+        const wrapper = JSON.stringify({ result: '', method: 'eval' }).length;  // 29: 27 + the string's quotes
+
+        it('a string whose wrapped result is exactly the limit stays inline', async () => {
+            const n = INLINE_RESULT_MAX_BYTES - wrapper;
+            const result = await endToEnd(`"s".repeat(${n.toString()})`);
+            expect(result).toEqual({ result: 's'.repeat(n), method: 'eval' });
+            expect(new TextEncoder().encode(JSON.stringify(result)).length).toBe(INLINE_RESULT_MAX_BYTES);
+        });
+
+        it('one byte more is filed as text, though the value alone fits the limit', async () => {
+            const n = INLINE_RESULT_MAX_BYTES - wrapper + 1;
+            const result = await endToEnd(`"s".repeat(${n.toString()})`);
+            expect(result).toEqual({
+                result:      { _truncated: true, originalSize: n + 2 },
+                method:      'eval',
+                _fullOutput: { content: 's'.repeat(n), ext: 'txt', truncated: false },
+            });
+        });
+
+        it('a non-string value in the band is filed as its JSON', async () => {
+            // JSON 49,988 bytes (fits alone); wrapped 50,015 (does not).
+            const value = { k: 'v'.repeat(INLINE_RESULT_MAX_BYTES - 20) };
+            const json = JSON.stringify(value);
+            expect(json.length).toBeLessThanOrEqual(INLINE_RESULT_MAX_BYTES);
+            const root = globalThis as Record<string, unknown>;
+            root.__test_jt_band = value;
+            try {
+                const result = await endToEnd('globalThis.__test_jt_band');
+                expect(result).toEqual({
+                    result:      { _truncated: true, originalSize: json.length },
+                    method:      'eval',
+                    _fullOutput: { content: json, ext: 'json', truncated: false },
+                });
+            } finally {
+                delete root.__test_jt_band;
+            }
+        });
+    });
+
+    it('end to end: an under-cap result carries no _fullOutput', async () => {
+        const browser = createMockBrowserApi({
+            executeScriptStub: details => [{ result: (details.func as typeof javascriptInjected)(details.args[0] as InjectedJavascriptArgs) }],
+        });
+        const handler = buildJavascriptHandler({ browser, refMap });
+        const result = await handler({ action: 'javascript_exec', text: '({ a: 1 })', tabId: 1 }, TEST_CTX);
+        expect(result).toEqual({ result: { a: 1 }, method: 'eval' });
+        expect('_fullOutput' in result).toBe(false);
     });
 });

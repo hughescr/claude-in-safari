@@ -227,17 +227,30 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: url.path))
     }
 
-    func testDispatcherCallAfterSessionEnded_returnsTruncatedResultWithoutFileFields() throws {
+    func testDispatcherCallAfterSessionEnded_writesNothing() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
         let session = freshSession()
+        // A cut read_page keeps its inline tree and simply gets no file.
         let d = try dispatcher(returning: .object([
-            "text": .string("abc"), "truncated": .bool(true),
-            "_fullOutput": fullOutput("everything", ext: "txt")
+            "root": .null, "truncated": .bool(true),
+            "_fullOutput": fullOutput("{}", ext: "json")
         ]), readsDir: readsDir, mcpUuid: session)
         SavedOutputStore(policy: .pageReads, directoryOverride: readsDir).deleteFiles(forSession: session)
 
-        let result = try awaitCall(d, name: "get_page_text", params: ["tabId": .int(1)])
-        XCTAssertEqual(result, .object(["text": .string("abc"), "truncated": .bool(true)]))
+        let result = try awaitCall(d, name: "read_page", params: ["tabId": .int(1)])
+        XCTAssertEqual(result, .object(["root": .null, "truncated": .bool(true)]))
+
+        // An over-limit get_page_text has no inline text: it reports the failure.
+        let text = try dispatcher(returning: .object([
+            "url": .string("https://x/"), "truncated": .bool(true),
+            "_fullOutput": fullOutput("everything", ext: "txt")
+        ]), readsDir: readsDir, mcpUuid: session)
+        guard case let .object(obj) = try awaitCall(text, name: "get_page_text", params: ["tabId": .int(1)]) else {
+            return XCTFail("expected an object")
+        }
+        XCTAssertEqual(obj["saveError"], .string("get_page_text: could not save the result: session \(session) has ended; not saving"))
+        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: "get_page_text")))
+        XCTAssertNil(obj["fullOutputPath"])
         XCTAssertFalse(fm.fileExists(atPath: readsDir.path))
     }
 
@@ -256,18 +269,44 @@ final class SavedOutputStoreTests: XCTestCase {
                        "strictly-older files go; the boundary file and other extensions stay")
     }
 
-    func testPrune_countKeepsFiftyIncludingTheNewFile() throws {
+    func testPrune_countKeepsFiftyOfTheSessionIncludingTheNewFile() throws {
         let (s, dir) = store(.pageReads)
         for i in 0 ..< 50 {
-            try plant("f\(i).json", in: dir, modified: baseTime.addingTimeInterval(Double(i) - 100))
+            try plant("S1-f\(i).json", in: dir, modified: baseTime.addingTimeInterval(Double(i) - 100))
         }
         let url = try s.save(Data("n".utf8), stem: "read_page-1", ext: "json", session: "S1")
 
         let left = try names(in: dir)
         XCTAssertEqual(left.count, 50)
         XCTAssertTrue(left.contains(url.lastPathComponent))
-        XCTAssertFalse(left.contains("f0.json"), "the oldest goes first")
-        XCTAssertTrue(left.contains("f1.json"))
+        XCTAssertFalse(left.contains("S1-f0.json"), "the oldest goes first")
+        XCTAssertTrue(left.contains("S1-f1.json"))
+    }
+
+    func testPrune_countCapIsPerSession_byteCapIsAcrossSessions() throws {
+        let (s, dir) = store(.pageReads)
+        // Another session's 60 files, newer than this session's 49: none is
+        // pushed out by this session's saves, and they do not count here.
+        for i in 0 ..< 49 {
+            try plant("S1-mine\(i).json", in: dir, modified: baseTime.addingTimeInterval(Double(i) - 200))
+        }
+        for i in 0 ..< 60 {
+            try plant("S2-theirs\(i).json", in: dir, modified: baseTime.addingTimeInterval(Double(i) - 100))
+        }
+        let first = try s.save(Data("n".utf8), stem: "read_page-1", ext: "json", session: "S1")
+        XCTAssertEqual(try names(in: dir).count, 110, "50 of S1 (the cap, not exceeded) + 60 of S2")
+        let second = try s.save(Data("n".utf8), stem: "read_page-2", ext: "json", session: "S1")
+        var left = try names(in: dir)
+        XCTAssertEqual(left.filter { $0.hasPrefix("S1-") }.count, 50)
+        XCTAssertEqual(left.filter { $0.hasPrefix("S2-") }.count, 60, "the other session's files untouched")
+        XCTAssertFalse(left.contains("S1-mine0.json"), "only this session's oldest goes")
+        XCTAssertTrue(left.isSuperset(of: [first.lastPathComponent, second.lastPathComponent]))
+
+        // The byte cap still counts every session's files, oldest first.
+        try plant("S2-big.json", in: dir, modified: baseTime.addingTimeInterval(-500), bytes: 100_000_000)
+        _ = try s.save(Data("n".utf8), stem: "read_page-3", ext: "json", session: "S1")
+        left = try names(in: dir)
+        XCTAssertFalse(left.contains("S2-big.json"), "another session's file goes by total size")
     }
 
     func testPrune_byteCapRemovesOldestUntilUnderOneHundredMegabytes() throws {
@@ -534,14 +573,15 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), tree)
         XCTAssertEqual(obj["fullOutputBytes"], .int(Int64(tree.utf8.count)))
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(true))
-        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.fullOutputNotes["read_page"]!))
+        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.readPageCutNote))
         XCTAssertEqual(obj["truncated"], .bool(true))
         XCTAssertEqual(obj["title"], .string("X"))
     }
 
     func testGetPageText_fullOutputSavedAsTxt() throws {
+        // The extension's over-limit shape: no inline text, the text in `_fullOutput`.
         let d = try dispatcher(returning: .object([
-            "text": .string("abc"), "url": .string(""), "title": .string(""), "truncated": .bool(true),
+            "url": .string(""), "title": .string(""), "truncated": .bool(true),
             "_fullOutput": fullOutput("abc and the rest — ünïcode", ext: "txt")
         ]))
         let result = try awaitCall(d, name: "get_page_text", params: ["tabId": .int(1)])
@@ -552,35 +592,146 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "abc and the rest — ünïcode")
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
         XCTAssertEqual(obj["fullOutputNote"], .string(
-            "The complete page text was saved to fullOutputPath. To act on something you find there, "
-                + "call `find` with its text, or `read_page` to get element refs."))
+            "The result exceeded the inline size limit and was saved to fullOutputPath. To act on something you "
+                + "find there, call `find` with its text, or `read_page` to get element refs."))
         XCTAssertNil(obj["_fullOutput"])
+        XCTAssertNil(obj["text"])
     }
 
-    func testFullOutputWriteFailure_returnsTruncatedResultWithoutFileFields() throws {
+    func testJavascriptTool_fullOutputIsStrippedSavedAndDescribed() throws {
+        let sentinel: JSONValue = .object(["_truncated": .bool(true), "originalSize": .int(300_002)])
+        let d = try dispatcher(returning: .object([
+            "result": sentinel, "method": .string("eval"),
+            "_fullOutput": fullOutput("<html> and the rest — ünïcode", ext: "txt", truncated: true)
+        ]))
+        let result = try awaitCall(d, name: "javascript_tool",
+                                   params: ["action": .string("javascript_exec"), "text": .string("x"), "tabId": .int(1)])
+        guard case let .object(obj) = result, case let .string(path)? = obj["fullOutputPath"] else {
+            return XCTFail("expected fullOutputPath, got \(result)")
+        }
+        XCTAssertNil(obj["_fullOutput"])
+        XCTAssertEqual(URL(fileURLWithPath: path).lastPathComponent, "MCPUUID00001-javascript_tool-1700000000000.txt")
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "<html> and the rest — ünïcode")
+        XCTAssertEqual(obj["fullOutputBytes"], .int(Int64("<html> and the rest — ünïcode".utf8.count)))
+        XCTAssertEqual(obj["fullOutputTruncated"], .bool(true))
+        XCTAssertEqual(obj["fullOutputNote"], .string(
+            "The result exceeded the inline size limit and was saved to fullOutputPath. Read that file for the "
+                + "value, or re-run with an expression that returns only the part you need."))
+        XCTAssertEqual(obj["result"], sentinel, "only the sentinel, no part of the value")
+        XCTAssertEqual(obj["method"], .string("eval"))
+    }
+
+    func testJavascriptTool_jsonFullOutputSavedAsJson() throws {
+        let json = #"{"rows":[1,2,3]}"#
+        let d = try dispatcher(returning: .object([
+            "result": .object(["_truncated": .bool(true), "originalSize": .int(300_000)]),
+            "method": .string("csp_fallback"),
+            "_fullOutput": fullOutput(json, ext: "json")
+        ]))
+        let result = try awaitCall(d, name: "javascript_tool",
+                                   params: ["action": .string("javascript_exec"), "text": .string("x"), "tabId": .int(1)])
+        guard case let .object(obj) = result, case let .string(path)? = obj["fullOutputPath"] else {
+            return XCTFail("expected fullOutputPath")
+        }
+        XCTAssertTrue(path.hasSuffix("MCPUUID00001-javascript_tool-1700000000000.json"))
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), json)
+        XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
+    }
+
+    func testFullOutputWriteFailure_cutReadPageKeepsItsTreeAndOthersReportSaveError() throws {
         let blocker = tmpDir.appendingPathComponent("blocked")
         try Data().write(to: blocker)
-        let d = try dispatcher(returning: .object([
-            "text": .string("abc"), "truncated": .bool(true),
-            "_fullOutput": fullOutput("everything", ext: "txt")
+        let tree: JSONValue = .object(["refId": .string("ref_1"), "tagName": .string("BODY"), "children": .array([])])
+        let read = try dispatcher(returning: .object([
+            "root": tree, "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
         ]), readsDir: blocker)
+        XCTAssertEqual(try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]),
+                       .object(["root": tree, "truncated": .bool(true)]))
 
-        let result = try awaitCall(d, name: "get_page_text", params: ["tabId": .int(1)])
-        XCTAssertEqual(result, .object(["text": .string("abc"), "truncated": .bool(true)]))
+        for tool in ["get_page_text", "javascript_tool"] {
+            let d = try dispatcher(returning: .object([
+                "truncated": .bool(true), "_fullOutput": fullOutput("everything", ext: "txt")
+            ]), readsDir: blocker)
+            guard case let .object(obj) = try awaitCall(d, name: tool, params: ["tabId": .int(1)]) else {
+                return XCTFail("\(tool): expected an object")
+            }
+            guard case let .string(message)? = obj["saveError"] else { return XCTFail("\(tool): no saveError") }
+            XCTAssertTrue(message.hasPrefix("\(tool): could not save the result: could not create page-reads directory"), message)
+            XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: tool)))
+            XCTAssertNil(obj["fullOutputPath"])
+            XCTAssertEqual(obj["truncated"], .bool(true))
+        }
     }
 
     func testMalformedOrUnexpectedFullOutputIsAlwaysStripped() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
+        // On a tool that never carries one, or on read_page (whose content is
+        // inline anyway): dropped silently.
         for (tool, side) in [
-            ("get_page_text", JSONValue.string("not an object")),
-            ("get_page_text", fullOutput("x", ext: "sh")),
-            ("find", fullOutput("x", ext: "txt"))
+            ("find", fullOutput("x", ext: "txt")),
+            ("read_page", JSONValue.string("not an object")),
+            ("read_page", fullOutput("x", ext: "sh"))
         ] {
             let d = try dispatcher(returning: .object(["ok": .bool(true), "_fullOutput": side]), readsDir: readsDir)
             let result = try awaitCall(d, name: tool, params: ["tabId": .int(1), "query": .string("q")])
             XCTAssertEqual(result, .object(["ok": .bool(true)]), "\(tool): \(side)")
         }
+        // On a tool whose content is only in the side channel: the loss is
+        // reported, never an empty-looking success.
+        for (tool, side) in [
+            ("get_page_text", JSONValue.string("not an object")),
+            ("get_page_text", fullOutput("x", ext: "sh")),
+            ("javascript_tool", .object(["content": .int(1), "ext": .string("txt")])),
+            ("javascript_tool", .object(["ext": .string("json")]))
+        ] {
+            let d = try dispatcher(returning: .object(["truncated": .bool(true), "_fullOutput": side]), readsDir: readsDir)
+            let result = try awaitCall(d, name: tool, params: ["tabId": .int(1)])
+            XCTAssertEqual(result, .object([
+                "truncated": .bool(true),
+                "saveError": .string("\(tool): could not save the result: the extension sent a malformed _fullOutput field"),
+                "fullOutputNote": .string(ToolDispatcher.overLimitUnsavedNote(for: tool))
+            ]), "\(tool): \(side)")
+        }
         XCTAssertFalse(fm.fileExists(atPath: readsDir.path), "nothing may be written for these")
+    }
+
+    func testOversizedFullOutputIsCutByTheApp() throws {
+        // A forged side channel larger than FULL_OUTPUT_MAX is cut at a
+        // code-point boundary: UTF-8 bytes for text, and a cut JSON text is
+        // saved as .txt (no longer JSON).
+        let d = try dispatcher(returning: .object([
+            "result": .object(["_truncated": .bool(true), "originalSize": .int(1)]), "method": .string("eval"),
+            "_fullOutput": fullOutput("ab€€", ext: "json")
+        ]))
+        d.fullOutputLimit = 4  // "ab" + 2 of the 3 bytes of "€": cut back to "ab"
+        guard case let .object(obj) = try awaitCall(d, name: "javascript_tool", params: ["tabId": .int(1)]),
+              case let .string(path)? = obj["fullOutputPath"] else { return XCTFail("expected a file") }
+        XCTAssertTrue(path.hasSuffix(".txt"), path)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "ab")
+        XCTAssertEqual(obj["fullOutputBytes"], .int(2))
+        XCTAssertEqual(obj["fullOutputTruncated"], .bool(true))
+
+        // read_page is bounded in UTF-16 code units (JS string length), as
+        // the extension bounds it: a surrogate pair is never split.
+        let read = try dispatcher(returning: .object([
+            "truncated": .bool(true), "_fullOutput": fullOutput("a😀😀", ext: "json")
+        ]), readsDir: tmpDir.appendingPathComponent("reads2"))
+        read.fullOutputLimit = 4  // "a" + one pair (3 units), the next pair would make 5
+        guard case let .object(robj) = try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]),
+              case let .string(rpath)? = robj["fullOutputPath"] else { return XCTFail("expected a file") }
+        XCTAssertEqual(try String(contentsOfFile: rpath, encoding: .utf8), "a😀")
+        XCTAssertEqual(robj["fullOutputTruncated"], .bool(true))
+
+        // Content within the cap is saved whole, its ext kept.
+        let whole = try dispatcher(returning: .object([
+            "truncated": .bool(true), "_fullOutput": fullOutput("a😀😀", ext: "json")
+        ]), readsDir: tmpDir.appendingPathComponent("reads3"))
+        whole.fullOutputLimit = 5
+        guard case let .object(wobj) = try awaitCall(whole, name: "read_page", params: ["tabId": .int(1)]),
+              case let .string(wpath)? = wobj["fullOutputPath"] else { return XCTFail("expected a file") }
+        XCTAssertTrue(wpath.hasSuffix(".json"), wpath)
+        XCTAssertEqual(wobj["fullOutputTruncated"], .bool(false))
+        XCTAssertEqual(ToolDispatcher.fullOutputMax, 5_000_000)
     }
 
     func testSmallResultIsUntouched() throws {
@@ -600,16 +751,21 @@ final class SavedOutputStoreTests: XCTestCase {
                 .object(["ok": .bool(true), "name": .string("get_page_text"), "result": .object([
                     "truncated": .bool(true), "_fullOutput": fullOutput(String(repeating: "z", count: 1000), ext: "txt")
                 ])]),
+                .object(["ok": .bool(true), "name": .string("javascript_tool"), "result": .object([
+                    "result": .object(["_truncated": .bool(true), "originalSize": .int(2002)]),
+                    "method": .string("eval"),
+                    "_fullOutput": fullOutput(String(repeating: "q", count: 2000), ext: "txt")
+                ])]),
                 .object(["ok": .bool(false), "name": .string("find"), "error": .object(["code": .string("x")])])
             ])
         ]), readsDir: readsDir)
 
         let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
-        guard case let .object(batch) = result, case let .array(items)? = batch["results"], items.count == 4 else {
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"], items.count == 5 else {
             return XCTFail("unexpected batch shape \(result)")
         }
         XCTAssertEqual(items[0], .object(["ok": .bool(true), "name": .string("navigate"), "result": .object(["tabId": .int(1)])]))
-        for index in [1, 2] {
+        for index in [1, 2, 3] {
             guard case let .object(item) = items[index], case let .object(inner)? = item["result"],
                   case let .string(path)? = inner["fullOutputPath"] else {
                 return XCTFail("item \(index) missing fullOutputPath")
@@ -618,10 +774,16 @@ final class SavedOutputStoreTests: XCTestCase {
             XCTAssertTrue(fm.fileExists(atPath: path))
             XCTAssertNotNil(inner["fullOutputNote"])
         }
-        XCTAssertEqual(try names(in: readsDir).count, 2)
+        let jsStep = try XCTUnwrap(stepResult(result, 3))
+        XCTAssertEqual(jsStep["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "javascript_tool")))
+        guard case let .string(jsPath)? = jsStep["fullOutputPath"] else { return XCTFail("javascript_tool step: no file") }
+        XCTAssertTrue(jsPath.hasSuffix("-javascript_tool-1700000000000.txt"))
+        XCTAssertEqual(try String(contentsOfFile: jsPath, encoding: .utf8), String(repeating: "q", count: 2000))
+        XCTAssertEqual(try names(in: readsDir).count, 3)
         // Nothing multi-kilobyte left anywhere in the batch result.
         let encoded = try JSONEncoder().encode(result)
         XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("zzzzzzzzzz"))
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("qqqqqqqqqq"))
     }
 
     // MARK: - browser_batch: screenshots and page reads, end to end to MCP content blocks
@@ -790,6 +952,799 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(blocks, [.object(["type": .string("text"), "text": .string(jsonText(result))])])
     }
 
+    // MARK: - Inline image budget (one reply carries at most `inlineImageLimit` image bytes inline)
+
+    /// A PNG-typed result image of exactly `bytes` decoded bytes.
+    private func image(_ bytes: Int) -> (base64: String, data: Data) {
+        let data = Data((0 ..< bytes).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+        return (data.base64EncodedString(), data)
+    }
+
+    private func shot(_ imageId: String, _ base64: String, action: String = "screenshot",
+                      saveRequested: Bool = false) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "action": .string(action), "tabId": .int(1), "imageId": .string(imageId),
+            "format": .string("png"), "dataUrl": .string("data:image/png;base64,\(base64)")
+        ]
+        if saveRequested { obj["saveToDiskRequested"] = .bool(true) }
+        return .object(obj)
+    }
+
+    private func shotParams(saveToDisk: Bool = false, action: String = "screenshot") -> [String: JSONValue] {
+        var params: [String: JSONValue] = ["action": .string(action), "tabId": .int(1)]
+        if action == "zoom" { params["region"] = .array([.int(0), .int(0), .int(10), .int(10)]) }
+        if saveToDisk { params["save_to_disk"] = .bool(true) }
+        return params
+    }
+
+    private func blockTypes(_ blocks: [JSONValue]) -> [String] {
+        blocks.map { block in
+            guard case let .object(b) = block, case let .string(type)? = b["type"] else { return "?" }
+            return type
+        }
+    }
+
+    /// No data URL and no long base64 run in any text block of the reply.
+    private func assertNoImageDataInText(_ blocks: [JSONValue], file: StaticString = #filePath, line: UInt = #line) throws {
+        let base64Run = try NSRegularExpression(pattern: "[A-Za-z0-9+/=]{200,}")
+        for case let .object(b) in blocks {
+            guard case let .string(text)? = b["text"] else { continue }
+            XCTAssertFalse(text.contains("data:image"), text, file: file, line: line)
+            XCTAssertFalse(text.contains("dataUrl"), text, file: file, line: line)
+            XCTAssertNil(base64Run.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), text,
+                         file: file, line: line)
+        }
+    }
+
+    func testInlineImageBudget_productionLimitIsFiveMillionDecodedBytes() throws {
+        XCTAssertEqual(ToolDispatcher.maxInlineImageBytes, 5_000_000)
+        XCTAssertEqual(try dispatcher(returning: .null).inlineImageLimit, 5_000_000)
+    }
+
+    func testInlineImage_decodedSizeAndParsingMatchTheLifter() {
+        for count in [1, 2, 3, 4, 299, 300, 301] {
+            let b64 = image(count).base64
+            XCTAssertEqual(InlineImage(result: shot("i", b64))?.decodedByteCount, count, "padded, \(count) bytes")
+            let unpadded = b64.replacingOccurrences(of: "=", with: "")
+            XCTAssertEqual(InlineImage(result: shot("i", unpadded))?.decodedByteCount, count, "unpadded, \(count) bytes")
+        }
+        let svg = InlineImage(result: .object(["dataUrl": .string("data:image/svg+xml;base64,PHN2Zz4=")]))
+        XCTAssertEqual(svg?.mimeType, "image/svg+xml")
+        XCTAssertEqual(svg.map { String($0.base64) }, "PHN2Zz4=")
+        for notAnImage in ["data:image/;base64,AAAA", "data:image/png;base64,", "data:image/png;utf8,AAAA",
+                           "data:image/p g;base64,AAAA", "data:application/pdf;base64,JVBERi0", "AAAA"] {
+            XCTAssertNil(InlineImage(result: .object(["dataUrl": .string(notAnImage)])), notAnImage)
+        }
+        XCTAssertNil(InlineImage(result: .object(["dataUrl": .int(1)])))
+        XCTAssertNil(InlineImage(result: .string("data:image/png;base64,AAAA")))
+    }
+
+    func testOverBudgetImageWithoutSaveToDisk_isSavedAndNotSentInline() throws {
+        let img = image(3000)
+        let d = try dispatcher(returning: shot("img_big", img.base64))
+        d.inlineImageLimit = 2999
+        let result = try awaitCall(d, name: "computer", params: shotParams())
+
+        guard case let .object(obj) = result else { return XCTFail("expected an object, got \(result)") }
+        let path = tmpDir.appendingPathComponent("screenshots/img_big.png").path
+        XCTAssertEqual(obj["path"], .string(path))
+        XCTAssertEqual(obj["imageNote"], .string("Image exceeded the inline size limit and was saved to path."))
+        XCTAssertNil(obj["dataUrl"])
+        XCTAssertNil(obj["saveError"])
+        XCTAssertEqual(obj["imageId"], .string("img_big"), "the rest of the result is kept")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), img.data)
+
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonText)
+        XCTAssertEqual(blockTypes(blocks), ["text"])
+        try assertNoImageDataInText(blocks)
+        XCTAssertFalse(jsonText(.array(blocks)).contains(String(img.base64.prefix(64))), "no base64 anywhere in the reply")
+    }
+
+    func testUnderBudgetImage_isUnchangedWithAndWithoutSaveToDisk() throws {
+        let img = image(3000)
+        let raw = shot("img_fits", img.base64)
+        let d = try dispatcher(returning: raw)
+        d.inlineImageLimit = 3000  // exactly equal fits
+
+        XCTAssertEqual(try awaitCall(d, name: "computer", params: shotParams()), raw)
+        XCTAssertFalse(fm.fileExists(atPath: tmpDir.appendingPathComponent("screenshots").path), "nothing saved")
+
+        let saved = try dispatcher(returning: shot("img_fits", img.base64, saveRequested: true))
+        saved.inlineImageLimit = 3000
+        let result = try awaitCall(saved, name: "computer", params: shotParams(saveToDisk: true))
+        guard case let .object(obj) = result else { return XCTFail("expected an object") }
+        XCTAssertEqual(obj["dataUrl"], .string("data:image/png;base64,\(img.base64)"))
+        XCTAssertEqual(obj["path"], .string(tmpDir.appendingPathComponent("screenshots/img_fits.png").path))
+        XCTAssertNil(obj["imageNote"])
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonText)
+        XCTAssertEqual(blockTypes(blocks), ["text", "image"])
+        guard case let .object(imageBlock) = blocks[1] else { return XCTFail() }
+        XCTAssertEqual(imageBlock["data"], .string(img.base64))
+    }
+
+    func testBatch_imagesInlineInStepOrderUntilTheBudgetIsUsedThenGoToDisk() throws {
+        // Budget 1000: A(400) and B(500) fit (900 used); C(200) does not and
+        // goes to disk (its save_to_disk saves it once); D(100) still fits
+        // exactly (1000 used); E(1) does not.
+        let sizes = [("img_a", 400), ("img_b", 500), ("img_c", 200), ("img_d", 100), ("img_e", 1)]
+        let images = sizes.map { image($0.1) }
+        let raw: JSONValue = .object(["results": .array([
+            step("computer", shot("img_a", images[0].base64)),
+            step("computer", shot("img_b", images[1].base64, action: "zoom")),
+            step("navigate", .object(["tabId": .int(1)])),
+            step("computer", shot("img_c", images[2].base64, saveRequested: true)),
+            step("computer", shot("img_d", images[3].base64)),
+            step("computer", shot("img_e", images[4].base64))
+        ])])
+        let actions: JSONValue = .array([
+            action("computer", shotParams()),
+            action("computer", shotParams(action: "zoom")),
+            action("navigate", ["url": .string("https://x/"), "tabId": .int(1)]),
+            action("computer", shotParams(saveToDisk: true)),
+            action("computer", shotParams()),
+            action("computer", shotParams())
+        ])
+        let d = try dispatcher(returning: raw)
+        d.inlineImageLimit = 1000
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
+        let shotsDir = tmpDir.appendingPathComponent("screenshots")
+
+        for (stepIndex, imageIndex) in [(0, 0), (1, 1), (4, 3)] {
+            let inner = try XCTUnwrap(stepResult(result, stepIndex))
+            XCTAssertEqual(inner["dataUrl"], .string("data:image/png;base64,\(images[imageIndex].base64)"), "step \(stepIndex)")
+            XCTAssertNil(inner["imageNote"])
+            XCTAssertNil(inner["path"])
+        }
+        for (stepIndex, imageIndex) in [(3, 2), (5, 4)] {
+            let inner = try XCTUnwrap(stepResult(result, stepIndex))
+            let file = shotsDir.appendingPathComponent("\(sizes[imageIndex].0).png")
+            XCTAssertNil(inner["dataUrl"], "step \(stepIndex)")
+            XCTAssertEqual(inner["path"], .string(file.path))
+            XCTAssertEqual(inner["imageNote"], .string(ToolDispatcher.imageNoteSaved))
+            XCTAssertEqual(try Data(contentsOf: file), images[imageIndex].data)
+        }
+        XCTAssertEqual(try names(in: shotsDir), ["img_c.png", "img_e.png"], "saved once each, nothing else")
+
+        let blocks = MCPServer.buildContentBlocks(toolName: "browser_batch", result: result, jsonString: jsonText)
+        XCTAssertEqual(blockTypes(blocks), ["text", "image", "text", "image", "text", "text", "text", "image", "text"])
+        var stepIndexes: [Int64] = []
+        var imageData: [JSONValue] = []
+        for case let .object(b) in blocks {
+            if case let .string(text)? = b["text"] {
+                let decoded = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
+                if case let .object(obj) = decoded, case let .int(i)? = obj["step"] { stepIndexes.append(i) }
+            } else if let data = b["data"] {
+                imageData.append(data)
+            }
+        }
+        XCTAssertEqual(stepIndexes, [0, 1, 2, 3, 4, 5])
+        XCTAssertEqual(imageData, [0, 1, 3].map { JSONValue.string(images[$0].base64) })
+        try assertNoImageDataInText(blocks)
+    }
+
+    func testOverBudgetImageSaveFailure_reportsSaveErrorAndNoteAndNeverSendsItInline() throws {
+        let img = image(300)
+        let blocker = tmpDir.appendingPathComponent("shots-blocked")
+        try Data().write(to: blocker)
+
+        // Top level: no throw — the result carries the failure.
+        let d = try dispatcher(returning: shot("img_big", img.base64, saveRequested: true))
+        d.screenshotStore.directoryOverride = blocker
+        d.inlineImageLimit = 299
+        let result = try awaitCall(d, name: "computer", params: shotParams(saveToDisk: true))
+        guard case let .object(obj) = result else { return XCTFail("expected an object") }
+        guard case let .string(message)? = obj["saveError"] else { return XCTFail("no saveError in \(result)") }
+        XCTAssertTrue(message.hasPrefix("computer.screenshot: could not create screenshots directory"), message)
+        XCTAssertEqual(obj["imageNote"], .string(ToolDispatcher.imageNoteUnsaved))
+        XCTAssertTrue(ToolDispatcher.imageNoteUnsaved.hasPrefix("Image exceeded the inline size limit and could not be saved"))
+        XCTAssertNil(obj["path"])
+        XCTAssertNil(obj["dataUrl"])
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonText)
+        XCTAssertEqual(blockTypes(blocks), ["text"])
+        try assertNoImageDataInText(blocks)
+
+        // In a batch the step carries the same fields.
+        let batch = try dispatcher(returning: .object(["results": .array([step("computer", shot("img_big", img.base64))])]))
+        batch.screenshotStore.directoryOverride = blocker
+        batch.inlineImageLimit = 0
+        let batchResult = try awaitCall(batch, name: "browser_batch",
+                                        params: ["actions": .array([action("computer", shotParams())])])
+        let inner = try XCTUnwrap(stepResult(batchResult, 0))
+        XCTAssertNotNil(inner["saveError"])
+        XCTAssertEqual(inner["imageNote"], .string(ToolDispatcher.imageNoteUnsaved))
+        XCTAssertNil(inner["dataUrl"])
+        XCTAssertEqual(blockTypes(MCPServer.buildContentBlocks(toolName: "browser_batch", result: batchResult,
+                                                               jsonString: jsonText)), ["text"])
+    }
+
+    func testOverBudgetNonPngImage_isNotSavedAndNotSentInline() throws {
+        // Any image the lifter would lift is budgeted, whatever the tool; the
+        // screenshot store takes PNG only.
+        let d = try dispatcher(returning: .object(["dataUrl": .string("data:image/gif;base64,R0lGODlhAQABAAAAACw=")]))
+        d.inlineImageLimit = 1
+        let result = try awaitCall(d, name: "find", params: ["tabId": .int(1), "query": .string("q")])
+        guard case let .object(obj) = result else { return XCTFail("expected an object") }
+        XCTAssertEqual(obj["saveError"], .string(
+            "computer.screenshot: dataUrl has unexpected format (expected data:image/png;base64, prefix)"))
+        XCTAssertEqual(obj["imageNote"], .string(ToolDispatcher.imageNoteUnsaved))
+        XCTAssertNil(obj["dataUrl"])
+        XCTAssertFalse(fm.fileExists(atPath: tmpDir.appendingPathComponent("screenshots").path))
+    }
+
+    func testOverBudgetImageWhoseFileVanishes_reportsSaveErrorInsteadOfThrowing() throws {
+        let d = try dispatcher(returning: shot("img_gone", image(10).base64))
+        d.inlineImageLimit = 9
+        d.screenshotStore.pruneOverrideForTest = { _, written in try? FileManager.default.removeItem(at: written) }
+        let result = try awaitCall(d, name: "computer", params: shotParams())
+        guard case let .object(obj) = result else { return XCTFail("expected an object") }
+        let shotPath = tmpDir.appendingPathComponent("screenshots/img_gone.png").path
+        XCTAssertEqual(obj["saveError"], .string(
+            "computer.screenshot: the saved file was removed before the call returned: \(shotPath)"))
+        XCTAssertEqual(obj["imageNote"], .string(ToolDispatcher.imageNoteUnsaved))
+        XCTAssertNil(obj["path"])
+        XCTAssertNil(obj["dataUrl"])
+    }
+
+    func testBatch_filesSavedForTheBudgetSurvivePruningWithinTheCall() throws {
+        // More over-budget images than the 100-file screenshot cap, beside
+        // older files of other calls: every file of this call is kept until it
+        // returns, so every returned path names an existing file.
+        let shotsDir = tmpDir.appendingPathComponent("screenshots")
+        let now = Date()
+        for i in 0 ..< 20 {
+            try plant("other_\(i).png", in: shotsDir, modified: now.addingTimeInterval(-60))
+        }
+        let images = (0 ..< 105).map { image(3 + $0 % 5) }
+        let raw: JSONValue = .object(["results": .array(images.enumerated().map { i, img in
+            step("computer", shot("img_\(i)", img.base64))
+        })])
+        let d = try dispatcher(returning: raw)
+        d.inlineImageLimit = 0
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+
+        var paths: Set<String> = []
+        for (i, img) in images.enumerated() {
+            let inner = try XCTUnwrap(stepResult(result, i))
+            guard case let .string(path)? = inner["path"] else { return XCTFail("step \(i): no path in \(inner)") }
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), img.data, "step \(i)")
+            XCTAssertEqual(inner["imageNote"], .string(ToolDispatcher.imageNoteSaved))
+            paths.insert(URL(fileURLWithPath: path).lastPathComponent)
+        }
+        XCTAssertEqual(paths.count, 105)
+        XCTAssertEqual(try names(in: shotsDir), paths, "every file of the call kept; the other calls' pruned")
+    }
+
+    // MARK: - Inline text budget (one reply carries at most `inlineTextLimit` bytes of result text)
+
+    /// The reply's text exactly as `MCPServer` encodes it.
+    private func replyText(_ value: JSONValue) -> String {
+        String(decoding: MCPServer.jsonData(value), as: UTF8.self)
+    }
+
+    /// UTF-8 bytes of every text block of a reply.
+    private func textBytes(_ blocks: [JSONValue]) -> Int {
+        blocks.reduce(0) { sum, block in
+            guard case let .object(b) = block, case let .string(text)? = b["text"] else { return sum }
+            return sum + text.utf8.count
+        }
+    }
+
+    /// A `read_network_requests` result whose bulk is one response body.
+    private func networkResult(_ bodyBytes: Int, marker: String = "BODY") -> JSONValue {
+        .object([
+            "requests": .array([.object([
+                "url": .string("https://x/api"), "status": .int(200),
+                "responseBody": .string(marker + String(repeating: "B", count: bodyBytes))
+            ])]),
+            "total": .int(1), "tabId": .int(1)
+        ])
+    }
+
+    /// A `read_page` tree with element refs on every node.
+    private func refTree(_ buttons: Int) -> JSONValue {
+        .object([
+            "refId": .string("ref_1"), "tagName": .string("BODY"), "role": .string("body"), "name": .string(""),
+            "attributes": .object([:]),
+            "children": .array((0 ..< buttons).map { i in
+                .object(["refId": .string("ref_\(i + 2)"), "tagName": .string("BUTTON"), "role": .string("button"),
+                         "name": .string("b\(i)"), "attributes": .object(["class": .string("btn")]),
+                         "children": .array([])])
+            })
+        ])
+    }
+
+    func testInlineTextBudget_productionLimitIsFiftyThousandBytes() throws {
+        XCTAssertEqual(ToolDispatcher.maxInlineTextBytes, 50_000)
+        XCTAssertEqual(try dispatcher(returning: .null).inlineTextLimit, 50_000)
+    }
+
+    func testResultExactlyAtTheLimitIsUnchanged_oneByteOverIsFiledWithPathAndNoteOnly() throws {
+        let raw = networkResult(2000)
+        let size = ToolDispatcher.replyTextBytes(of: raw)
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+
+        let atLimit = try dispatcher(returning: raw, readsDir: readsDir)
+        atLimit.inlineTextLimit = size
+        let kept = try awaitCall(atLimit, name: "read_network_requests", params: ["tabId": .int(1)])
+        XCTAssertEqual(kept, raw)
+        let keptBlocks = MCPServer.buildContentBlocks(toolName: "read_network_requests", result: kept, jsonString: replyText)
+        XCTAssertEqual(textBytes(keptBlocks), size, "the budget counts exactly the reply's text")
+        XCTAssertFalse(fm.fileExists(atPath: readsDir.path), "nothing saved")
+
+        let over = try dispatcher(returning: raw, readsDir: readsDir)
+        over.inlineTextLimit = size - 1
+        let result = try awaitCall(over, name: "read_network_requests", params: ["tabId": .int(1)])
+        guard case let .object(obj) = result, case let .string(path)? = obj["fullOutputPath"] else {
+            return XCTFail("expected fullOutputPath, got \(result)")
+        }
+        XCTAssertEqual(Set(obj.keys), ["total", "tabId", "fullOutputPath", "fullOutputBytes", "fullOutputTruncated",
+                                       "fullOutputNote"])
+        XCTAssertEqual(obj["fullOutputNote"], .string("The result exceeded the inline size limit and was saved to fullOutputPath."))
+        XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
+        XCTAssertEqual(URL(fileURLWithPath: path).lastPathComponent, "MCPUUID00001-read_network_requests-1700000000000.json")
+        let saved = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertEqual(obj["fullOutputBytes"], .int(Int64(saved.count)))
+        XCTAssertEqual(saved.count, size, "the file is the result's JSON: the bytes the reply would have carried")
+        XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: saved), raw)
+
+        let blocks = MCPServer.buildContentBlocks(toolName: "read_network_requests", result: result, jsonString: replyText)
+        XCTAssertEqual(blockTypes(blocks), ["text"])
+        XCTAssertFalse(replyText(.array(blocks)).contains("BODY"), "no part of the content in the reply")
+        XCTAssertLessThan(textBytes(blocks), size)
+    }
+
+    func testReadPageOverTheLimit_sendsNoTreeAndItsFileHasNoRefs() throws {
+        let plain = #"{"tagName":"BODY","role":"body","name":"","attributes":{},"children":[]}"#
+        var fields: [String: JSONValue] = [
+            "root": refTree(40), "truncated": .bool(false), "chars": .int(4000),
+            "url": .string("https://x/"), "title": .string("X")
+        ]
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let d = try dispatcher(returning: .object(fields.merging(["_fullOutput": fullOutput(plain, ext: "json")]) { $1 }),
+                               readsDir: readsDir)
+        d.inlineTextLimit = 1000
+        let result = try awaitCall(d, name: "read_page", params: ["tabId": .int(1)])
+        guard case let .object(obj) = result, case let .string(path)? = obj["fullOutputPath"] else {
+            return XCTFail("expected fullOutputPath, got \(result)")
+        }
+        XCTAssertNil(obj["root"], "no tree inline")
+        XCTAssertEqual(obj["url"], .string("https://x/"))
+        XCTAssertEqual(obj["title"], .string("X"))
+        XCTAssertEqual(obj["chars"], .int(4000))
+        XCTAssertEqual(obj["truncated"], .bool(false))
+        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "read_page")))
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), plain, "the ref-free tree from the extension")
+        XCTAssertEqual(try names(in: readsDir).count, 1, "no second file")
+        let blocks = MCPServer.buildContentBlocks(toolName: "read_page", result: result, jsonString: replyText)
+        let reply = replyText(.array(blocks))
+        XCTAssertNil(reply.range(of: #"ref_[0-9]"#, options: .regularExpression), "no element ref in the reply")
+        XCTAssertFalse(reply.contains("BUTTON"), "no tree in the reply")
+
+        // Without the extension's complete tree (its second read failed, or a
+        // batch's leftover share was too small): the result's own JSON is
+        // saved, with every refId removed.
+        fields["truncated"] = .bool(true)
+        let fallbackDir = tmpDir.appendingPathComponent("fallback")
+        let fallback = try dispatcher(returning: .object(fields), readsDir: fallbackDir)
+        fallback.inlineTextLimit = 1000
+        guard case let .object(fobj) = try awaitCall(fallback, name: "read_page", params: ["tabId": .int(1)]),
+              case let .string(fpath)? = fobj["fullOutputPath"] else { return XCTFail("fallback: no file") }
+        XCTAssertNil(fobj["root"])
+        XCTAssertEqual(fobj["truncated"], .bool(true))
+        let savedText = try String(contentsOfFile: fpath, encoding: .utf8)
+        XCTAssertFalse(savedText.contains("refId"), savedText)
+        XCTAssertNil(savedText.range(of: #"ref_[0-9]"#, options: .regularExpression), savedText)
+        guard case let .object(saved) = try JSONDecoder().decode(JSONValue.self, from: Data(savedText.utf8)),
+              case let .object(root)? = saved["root"], case let .array(children)? = root["children"] else {
+            return XCTFail("saved fallback is not the result's JSON")
+        }
+        XCTAssertEqual(children.count, 40, "the whole inline tree is kept, only its refs removed")
+        XCTAssertEqual(saved["url"], .string("https://x/"))
+    }
+
+    func testGetPageTextAndJavascriptToolOverTheLimitWithoutSideChannel_areSavedAsJson() throws {
+        let text = String(repeating: "T", count: 2000)
+        let page = try dispatcher(returning: .object([
+            "text": .string(text), "url": .string("https://x/"), "title": .string("X"), "truncated": .bool(false)
+        ]))
+        page.inlineTextLimit = 500
+        guard case let .object(pobj) = try awaitCall(page, name: "get_page_text", params: ["tabId": .int(1)]),
+              case let .string(ppath)? = pobj["fullOutputPath"] else { return XCTFail("get_page_text: no file") }
+        XCTAssertNil(pobj["text"])
+        XCTAssertEqual(pobj["title"], .string("X"))
+        XCTAssertEqual(pobj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "get_page_text")))
+        XCTAssertTrue(ppath.hasSuffix(".json"))
+        XCTAssertTrue(try String(contentsOfFile: ppath, encoding: .utf8).contains(text))
+
+        let script = try dispatcher(returning: .object([
+            "result": .object(["rows": .array((0 ..< 200).map { .int($0) })]), "method": .string("eval")
+        ]))
+        script.inlineTextLimit = 300
+        guard case let .object(sobj) = try awaitCall(script, name: "javascript_tool", params: ["tabId": .int(1)]) else {
+            return XCTFail("javascript_tool: expected an object")
+        }
+        XCTAssertEqual(Set(sobj.keys), ["method", "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote"])
+        XCTAssertEqual(sobj["fullOutputNote"], .string(
+            "The result exceeded the inline size limit and was saved to fullOutputPath. Read that file for the "
+                + "value, or re-run with an expression that returns only the part you need."))
+    }
+
+    func testOverLimitResultSaveFailure_reportsSaveErrorAndNeverSendsTheContent() throws {
+        let blocker = tmpDir.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let d = try dispatcher(returning: networkResult(2000), readsDir: blocker)
+        d.inlineTextLimit = 500
+        let result = try awaitCall(d, name: "read_network_requests", params: ["tabId": .int(1)])
+        guard case let .object(obj) = result, case let .string(message)? = obj["saveError"] else {
+            return XCTFail("expected saveError, got \(result)")
+        }
+        XCTAssertTrue(message.hasPrefix("read_network_requests: could not save the result: could not create page-reads directory"),
+                      message)
+        XCTAssertEqual(Set(obj.keys), ["total", "tabId", "saveError", "fullOutputNote"])
+        XCTAssertEqual(obj["fullOutputNote"], .string(
+            "The result exceeded the inline size limit and could not be saved (see saveError), so it is not in this "
+                + "reply. Request less at once."))
+        let blocks = MCPServer.buildContentBlocks(toolName: "read_network_requests", result: result, jsonString: replyText)
+        XCTAssertFalse(replyText(.array(blocks)).contains("BODY"))
+
+        // A read_page over the limit whose complete tree could not be saved:
+        // no tree inline, and no second (ref-bearing) file is tried.
+        let read = try dispatcher(returning: .object([
+            "root": refTree(40), "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
+        ]), readsDir: blocker)
+        read.inlineTextLimit = 500
+        guard case let .object(robj) = try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]) else {
+            return XCTFail("read_page: expected an object")
+        }
+        XCTAssertEqual(Set(robj.keys), ["truncated", "saveError", "fullOutputNote"])
+        XCTAssertEqual(robj["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: "read_page")))
+    }
+
+    func testFiledResultKeepsOnlyShortTopLevelScalarsAndTheDispatchersFields() throws {
+        let edge = String(repeating: "e", count: ToolDispatcher.retainedStringMaxBytes)
+        let longPath = "/" + String(repeating: "p", count: 400)
+        let raw: JSONValue = .object([
+            "int": .int(7), "double": .double(1.5), "bool": .bool(true), "null": .null,
+            "short": .string("hi"), "edge": .string(edge),
+            "long": .string(edge + "x"),
+            "multiByte": .string(String(repeating: "é", count: 129)),  // 258 UTF-8 bytes
+            "array": .array([.int(1)]), "object": .object(["a": .int(1)]), "_reserved": .string("x"),
+            "path": .string(longPath),
+            "bulk": .string(String(repeating: "B", count: 3000))
+        ])
+        let d = try dispatcher(returning: raw)
+        d.inlineTextLimit = 1000
+        guard case let .object(obj) = try awaitCall(d, name: "find", params: ["tabId": .int(1), "query": .string("q")]) else {
+            return XCTFail("expected an object")
+        }
+        XCTAssertEqual(Set(obj.keys), ["int", "double", "bool", "null", "short", "edge", "path",
+                                       "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote"])
+        XCTAssertEqual(obj["int"], .int(7))
+        XCTAssertEqual(obj["double"], .double(1.5))
+        XCTAssertEqual(obj["null"], .null)
+        XCTAssertEqual(obj["edge"], .string(edge))
+        XCTAssertEqual(obj["path"], .string(longPath), "the dispatcher's own fields are kept whatever their size")
+    }
+
+    func testBatch_textBudgetRunsInStepOrderAndImagesAreBudgetedSeparately() throws {
+        let img = image(3000)
+        let pageText = String(repeating: "T", count: 1200)
+        let errorEntry: JSONValue = .object(["ok": .bool(false), "name": .string("find"),
+                                             "error": .object(["code": .string("x"), "message": .string("m")])])
+        let raw: JSONValue = .object([
+            "results": .array([
+                step("navigate", .object(["tabId": .int(1)])),
+                step("computer", shot("img_a", img.base64)),
+                step("read_network_requests", networkResult(3000)),
+                step("find", .object(["matches": .array([]), "total": .int(0), "returned": .int(0)])),
+                step("get_page_text", .object(["text": .string(pageText), "url": .string("https://x/"),
+                                               "title": .string("X"), "truncated": .bool(false)])),
+                errorEntry
+            ]),
+            "stoppedAt": .int(5)
+        ])
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
+        d.inlineTextLimit = 1500
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+
+        // Inline: 0, 1 (image too: it is not counted in the text budget), and
+        // 3, a small step after a filed one. Filed: 2 (over the limit alone)
+        // and 4 (fits the limit alone, but not what is left). The error entry
+        // is sent as it is.
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"], items.count == 6,
+              case let .object(rawBatch) = raw, case let .array(rawItems)? = rawBatch["results"] else {
+            return XCTFail("unexpected batch shape \(result)")
+        }
+        for index in [0, 1, 3, 5] { XCTAssertEqual(items[index], rawItems[index], "step \(index) unchanged") }
+        XCTAssertLessThan(ToolDispatcher.replyTextBytes(of: .object(["text": .string(pageText)])), 1500,
+                          "step 4 alone would fit the limit")
+        for (index, tool) in [(2, "read_network_requests"), (4, "get_page_text")] {
+            let inner = try XCTUnwrap(stepResult(result, index))
+            guard case let .string(path)? = inner["fullOutputPath"] else { return XCTFail("step \(index): no file") }
+            XCTAssertTrue(fm.fileExists(atPath: path))
+            XCTAssertEqual(inner["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: tool)))
+        }
+        XCTAssertNil(try XCTUnwrap(stepResult(result, 4))["text"])
+        XCTAssertEqual(try names(in: readsDir).count, 2)
+
+        let blocks = MCPServer.buildContentBlocks(toolName: "browser_batch", result: result, jsonString: replyText)
+        XCTAssertEqual(blockTypes(blocks), ["text", "text", "image", "text", "text", "text", "text", "text"])
+        guard case let .object(imageBlock) = blocks[2] else { return XCTFail("no image block") }
+        XCTAssertEqual(imageBlock["data"], .string(img.base64))
+        var stepIndexes: [Int64] = []
+        for case let .object(b) in blocks {
+            guard case let .string(text)? = b["text"],
+                  case let .object(obj) = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)),
+                  case let .int(i)? = obj["step"] else { continue }
+            stepIndexes.append(i)
+        }
+        XCTAssertEqual(stepIndexes, [0, 1, 2, 3, 4, 5], "order kept, image right after its step")
+        XCTAssertLessThanOrEqual(textBytes(blocks), 1500, "the reply's text stays within the limit")
+        XCTAssertFalse(replyText(.array(blocks)).contains("BODY"))
+        XCTAssertFalse(replyText(.array(blocks)).contains("TTTTTTTTTT"))
+    }
+
+    func testBatch_withoutImagesStaysWithinTheLimitAsOneTextBlock() throws {
+        let raw: JSONValue = .object(["results": .array([
+            step("find", .object(["matches": .array([]), "total": .int(0), "returned": .int(0)])),
+            step("read_network_requests", networkResult(3000)),
+            step("navigate", .object(["tabId": .int(1)]))
+        ])])
+        let d = try dispatcher(returning: raw)
+        d.inlineTextLimit = 800
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        XCTAssertNotNil(try XCTUnwrap(stepResult(result, 1))["fullOutputPath"])
+        XCTAssertEqual(try XCTUnwrap(stepResult(result, 2)), ["tabId": .int(1)])
+        let blocks = MCPServer.buildContentBlocks(toolName: "browser_batch", result: result, jsonString: replyText)
+        XCTAssertEqual(blockTypes(blocks), ["text"])
+        XCTAssertLessThanOrEqual(textBytes(blocks), 800)
+    }
+
+    func testBatch_manyFiledStepsKeepAllTheirFilesPastTheCountCap() throws {
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        for i in 0 ..< 10 {
+            try plant("OTHER-read_page-\(i).json", in: readsDir, modified: Date(timeIntervalSince1970: 1_700_000_000 - 60))
+        }
+        let raw: JSONValue = .object(["results": .array((0 ..< 55).map { i in
+            step("read_network_requests", networkResult(1000, marker: "M\(i)-"))
+        })])
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
+        d.inlineTextLimit = 0
+        d.batchCeilingMargin = 1_000_000  // this test is about the count cap, not the batch ceiling
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+
+        var paths: Set<String> = []
+        for i in 0 ..< 55 {
+            let inner = try XCTUnwrap(stepResult(result, i))
+            guard case let .string(path)? = inner["fullOutputPath"] else { return XCTFail("step \(i): no file") }
+            XCTAssertTrue(try String(contentsOfFile: path, encoding: .utf8).contains("M\(i)-"), "step \(i)")
+            paths.insert(URL(fileURLWithPath: path).lastPathComponent)
+        }
+        XCTAssertEqual(paths.count, 55)
+        let others = Set((0 ..< 10).map { "OTHER-read_page-\($0).json" })
+        XCTAssertEqual(try names(in: readsDir), paths.union(others),
+                       "every file of the call kept; the other session's are not this session's to count")
+    }
+
+    // MARK: - Batch: tiny steps, one note per tool, the reply ceiling (M1)
+
+    func testBatch_aStepNoLargerThanItsStandInIsSentAsItIsAndNothingIsSaved() throws {
+        let tiny = step("navigate", .object(["tabId": .int(1)]))
+        let raw: JSONValue = .object(["results": .array([
+            step("read_network_requests", networkResult(2000, marker: "FIRST")),
+            tiny,
+            step("read_network_requests", networkResult(2000, marker: "THIRD"))
+        ])])
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
+        d.inlineTextLimit = 300
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+
+        // Step 0 used the whole budget; step 1 does not fit what is left, but
+        // filing it would send more than it, so it is sent as it is.
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"] else {
+            return XCTFail("unexpected batch shape \(result)")
+        }
+        XCTAssertEqual(items[1], tiny)
+        for index in [0, 2] { XCTAssertNotNil(try XCTUnwrap(stepResult(result, index))["fullOutputPath"]) }
+        XCTAssertEqual(try names(in: readsDir).count, 2, "no file for the tiny step")
+    }
+
+    func testBatch_eachToolsAdviceGoesOnItsFirstOverLimitStepOnly() throws {
+        let sentinel: JSONValue = .object(["_truncated": .bool(true), "originalSize": .int(60_000)])
+        let raw: JSONValue = .object(["results": .array([
+            step("javascript_tool", .object(["result": sentinel, "method": .string("eval"),
+                                             "_fullOutput": fullOutput("first", ext: "txt")])),
+            step("read_page", .object(["root": refTree(30), "truncated": .bool(false)])),
+            step("javascript_tool", .object(["result": sentinel, "method": .string("eval"),
+                                             "_fullOutput": fullOutput("second", ext: "txt")])),
+            step("read_page", .object(["root": refTree(30), "truncated": .bool(false)]))
+        ])])
+        let d = try dispatcher(returning: raw)
+        d.inlineTextLimit = 1000
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        let notes = try (0 ..< 4).map { try XCTUnwrap(stepResult(result, $0))["fullOutputNote"] }
+        XCTAssertEqual(notes, [
+            .string(ToolDispatcher.overLimitSavedNote(for: "javascript_tool")),
+            .string(ToolDispatcher.overLimitSavedNote(for: "read_page")),
+            .string(ToolDispatcher.overLimitSaved),
+            .string(ToolDispatcher.overLimitSaved)
+        ])
+
+        // A top-level call always gets its tool's advice.
+        let single = try dispatcher(returning: .object(["root": refTree(30), "truncated": .bool(false)]))
+        single.inlineTextLimit = 1000
+        guard case let .object(obj) = try awaitCall(single, name: "read_page", params: ["tabId": .int(1)]) else {
+            return XCTFail("expected an object")
+        }
+        XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "read_page")))
+    }
+
+    func testBatch_overTheReplyCeilingIsSavedWholeAndItsImagesStillFollow() throws {
+        let img = image(300)
+        let errorEntry: JSONValue = .object(["ok": .bool(false), "name": .string("find"),
+                                             "error": .object(["code": .string("x"), "message": .string("m")])])
+        let raw: JSONValue = .object([
+            "results": .array([
+                step("read_page", .object(["root": refTree(1), "truncated": .bool(false)])),
+                step("computer", shot("img_a", img.base64))
+            ] + (0 ..< 6).map { i in step("read_network_requests", networkResult(1000, marker: "N\(i)-")) } + [errorEntry]),
+            "stoppedAt": .int(8)
+        ])
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let d = try dispatcher(returning: raw, readsDir: readsDir)
+        d.inlineTextLimit = 0
+        d.batchCeilingMargin = 1500
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+
+        guard case let .object(standIn) = result, case let .string(path)? = standIn["fullOutputPath"] else {
+            return XCTFail("expected the whole batch filed, got \(result)")
+        }
+        XCTAssertEqual(Set(standIn.keys), ["stoppedAt", "steps", "inlineImages", "fullOutputPath", "fullOutputBytes",
+                                           "fullOutputTruncated", "fullOutputNote", MCPServer.filedBatchImagesField])
+        XCTAssertEqual(standIn["stoppedAt"], .int(8))
+        XCTAssertEqual(standIn["steps"], .int(9))
+        XCTAssertEqual(standIn["inlineImages"], .int(1))
+        XCTAssertEqual(standIn["fullOutputNote"], .string(ToolDispatcher.batchSavedNote))
+        XCTAssertTrue(URL(fileURLWithPath: path).lastPathComponent.hasPrefix("MCPUUID00001-browser_batch-"))
+
+        // The file: every entry as it would have been sent, no image data, no refs.
+        let savedText = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertEqual(standIn["fullOutputBytes"], .int(Int64(savedText.utf8.count)))
+        XCTAssertFalse(savedText.contains("data:image"))
+        XCTAssertNil(savedText.range(of: #"ref_[0-9]"#, options: .regularExpression), "no element refs")
+        guard case let .object(saved) = try JSONDecoder().decode(JSONValue.self, from: Data(savedText.utf8)),
+              case let .array(entries)? = saved["results"], entries.count == 9 else {
+            return XCTFail("saved batch has the wrong shape: \(savedText)")
+        }
+        XCTAssertEqual(saved["stoppedAt"], .int(8))
+        guard case let .object(shotEntry) = entries[1], case let .object(shotResult)? = shotEntry["result"] else {
+            return XCTFail("no screenshot entry")
+        }
+        XCTAssertEqual(shotEntry["inlineImage"], .bool(true))
+        XCTAssertEqual(shotResult["imageId"], .string("img_a"))
+        XCTAssertEqual(entries[8], errorEntry)
+        // Files saved for single steps stay valid; their paths are in the batch file.
+        for index in 2 ..< 8 {
+            guard case let .object(entry) = entries[index], case let .object(inner)? = entry["result"],
+                  case let .string(stepPath)? = inner["fullOutputPath"] else { return XCTFail("entry \(index): no file") }
+            XCTAssertTrue(try String(contentsOfFile: stepPath, encoding: .utf8).contains("N\(index - 2)-"))
+        }
+        XCTAssertEqual(try names(in: readsDir).count, 7, "six step files and the batch file")
+
+        // The reply: one text block, then the image that fit its budget.
+        let blocks = MCPServer.buildContentBlocks(toolName: "browser_batch", result: result, jsonString: replyText)
+        XCTAssertEqual(blockTypes(blocks), ["text", "image"])
+        guard case let .object(imageBlock) = blocks[1] else { return XCTFail("no image block") }
+        XCTAssertEqual(imageBlock["data"], .string(img.base64))
+        try assertNoImageDataInText(blocks)
+        XCTAssertFalse(replyText(.array(blocks)).contains(MCPServer.filedBatchImagesField))
+        let text = textBytes(blocks)
+        XCTAssertEqual(text, MCPServer.replyTextBytes(toolName: "browser_batch", result: result))
+        XCTAssertLessThanOrEqual(text, 600 + ToolDispatcher.batchSavedNote.utf8.count + path.utf8.count,
+                                 "the stand-in is a few hundred bytes plus its note and path")
+    }
+
+    func testBatch_underTheReplyCeilingIsSentAsItIs_andAFailedWholeBatchSaveIsReported() throws {
+        let raw: JSONValue = .object(["results": .array((0 ..< 4).map { i in
+            step("read_network_requests", networkResult(1000, marker: "N\(i)-"))
+        })])
+        let d = try dispatcher(returning: raw)
+        d.inlineTextLimit = 0
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        XCTAssertLessThanOrEqual(MCPServer.replyTextBytes(toolName: "browser_batch", result: result), d.batchReplyCeiling)
+        XCTAssertNotNil(stepResult(result, 3), "under the ceiling: the batch itself, steps filed one by one")
+        XCTAssertEqual(ToolDispatcher.maxBatchReplyTextBytes, 58_000)
+        XCTAssertEqual(d.batchReplyCeiling - d.inlineTextLimit, ToolDispatcher.batchCeilingMarginBytes)
+
+        // Over the ceiling with nowhere to save: saveError, nothing inline.
+        let blocker = tmpDir.appendingPathComponent("blocked")
+        try Data().write(to: blocker)
+        let failing = try dispatcher(returning: raw, readsDir: blocker)
+        failing.inlineTextLimit = 0
+        failing.batchCeilingMargin = 0
+        guard case let .object(standIn) = try awaitCall(failing, name: "browser_batch", params: ["actions": .array([])]),
+              case let .string(message)? = standIn["saveError"] else { return XCTFail("expected saveError") }
+        XCTAssertTrue(message.hasPrefix("browser_batch: could not save the result: could not create page-reads directory"),
+                      message)
+        XCTAssertEqual(Set(standIn.keys), ["steps", "inlineImages", "saveError", "fullOutputNote"])
+        XCTAssertEqual(standIn["fullOutputNote"], .string(ToolDispatcher.batchUnsavedNote))
+    }
+
+    // MARK: - Error size bound (L4)
+
+    func testBoundedErrorText_cutsAtACodePointWithAVisibleMarker() {
+        let limit = ToolDispatcher.maxErrorTextBytes
+        let fits = String(repeating: "a", count: limit)
+        XCTAssertEqual(ToolDispatcher.boundedErrorText(fits), fits)
+        // 'a' then 3-byte '€'s: the cut never splits a character.
+        let long = "a" + String(repeating: "€", count: limit)
+        let bounded = ToolDispatcher.boundedErrorText(long)
+        let kept = "a" + String(repeating: "€", count: (limit - 1) / 3)
+        XCTAssertEqual(bounded, kept + "…[cut: \(long.utf8.count - kept.utf8.count) more bytes]")
+        XCTAssertLessThanOrEqual(bounded.utf8.count, limit + 40)
+
+        let smallData: JSONValue = .object(["k": .string("v")])
+        XCTAssertEqual(ToolDispatcher.boundedErrorData(smallData), smallData)
+        let bigData: JSONValue = .object(["k": .string(String(repeating: "x", count: limit * 2))])
+        guard case let .string(cut) = ToolDispatcher.boundedErrorData(bigData) else { return XCTFail("expected a string") }
+        XCTAssertTrue(cut.hasPrefix(#"{"k":"xxx"#), cut)
+        XCTAssertTrue(cut.hasSuffix(" more bytes]"), cut)
+        XCTAssertLessThanOrEqual(cut.utf8.count, limit + 40)
+    }
+
+    func testTopLevelToolErrorIsBounded() {
+        let limit = ToolDispatcher.maxErrorTextBytes
+        let err = ToolDispatcher.DispatchError.toolError(
+            .internalError, String(repeating: "m", count: limit * 3), "native_bridge",
+            .object(["blob": .string(String(repeating: "d", count: limit * 3))])
+        )
+        guard case let .object(result) = MCPServer.toolErrorResult(err),
+              case let .array(content)? = result["content"], case let .object(block)? = content.first,
+              case let .string(text)? = block["text"], case let .object(meta)? = result["_meta"],
+              case let .string(data)? = meta["data"] else { return XCTFail("unexpected error result shape") }
+        XCTAssertTrue(text.hasPrefix("[internal_error] mmm"), text)
+        XCTAssertTrue(text.hasSuffix(" more bytes]"), text)
+        XCTAssertLessThanOrEqual(text.utf8.count, limit + 60)
+        XCTAssertLessThanOrEqual(data.utf8.count, limit + 40)
+        XCTAssertEqual(meta["requires"], .string("native_bridge"))
+        XCTAssertEqual(result["isError"], .bool(true))
+
+        // Small errors are unchanged.
+        let small = MCPServer.toolErrorResult(.toolError(.invalidParams, "bad", nil, .object(["a": .int(1)])))
+        XCTAssertEqual(small, .object([
+            "content": .array([.object(["type": .string("text"), "text": .string("[invalid_params] bad")])]),
+            "isError": .bool(true),
+            "_meta": .object(["code": .string("invalid_params"), "data": .object(["a": .int(1)])])
+        ]))
+    }
+
+    func testBatchErrorEntryIsBounded() throws {
+        let limit = ToolDispatcher.maxErrorTextBytes
+        let raw: JSONValue = .object([
+            "results": .array([
+                step("navigate", .object(["tabId": .int(1)])),
+                .object(["ok": .bool(false), "name": .string("find"), "error": .object([
+                    "code": .string("internal_error"), "message": .string(String(repeating: "m", count: limit * 3)),
+                    "data": .object(["blob": .string(String(repeating: "d", count: limit * 3))])
+                ])])
+            ]),
+            "stoppedAt": .int(1)
+        ])
+        let d = try dispatcher(returning: raw)
+        let result = try awaitCall(d, name: "browser_batch", params: ["actions": .array([])])
+        guard case let .object(batch) = result, case let .array(items)? = batch["results"],
+              case let .object(entry) = items[1], case let .object(error)? = entry["error"],
+              case let .string(message)? = error["message"], case let .string(data)? = error["data"] else {
+            return XCTFail("unexpected batch shape \(result)")
+        }
+        XCTAssertEqual(error["code"], .string("internal_error"))
+        XCTAssertTrue(message.hasSuffix(" more bytes]"))
+        XCTAssertLessThanOrEqual(message.utf8.count, limit + 40)
+        XCTAssertLessThanOrEqual(data.utf8.count, limit + 40)
+    }
+
     // MARK: - Atomic appearance (S4)
 
     func testSave_writeFailureLeavesNeitherTempNorFinalFile() throws {
@@ -932,7 +1887,15 @@ final class SavedOutputStoreTests: XCTestCase {
             paths.insert(URL(fileURLWithPath: path).lastPathComponent)
         }
         XCTAssertEqual(paths.count, 55)
-        XCTAssertEqual(try names(in: readsDir), paths, "every file of the call kept; the other session's pruned")
+        let others = Set((0 ..< 10).map { "OTHER-read_page-\($0).json" })
+        XCTAssertEqual(try names(in: readsDir), paths.union(others),
+                       "every file of the call kept; the other session's are not this session's to count")
+        // The tool's advice goes on its first over-limit step only.
+        XCTAssertEqual(try XCTUnwrap(stepResult(result, 0))["fullOutputNote"],
+                       .string(ToolDispatcher.overLimitSavedNote(for: "get_page_text")))
+        for i in 1 ..< 55 {
+            XCTAssertEqual(try XCTUnwrap(stepResult(result, i))["fullOutputNote"], .string(ToolDispatcher.overLimitSaved))
+        }
     }
 
     func testBatch_vanishedFilesLoseTheirFields() throws {
@@ -961,9 +1924,12 @@ final class SavedOutputStoreTests: XCTestCase {
 
         let result = try awaitCall(d, name: "browser_batch", params: ["actions": actions])
 
+        // Its content is only in the file, so the step reports the loss.
         let first = try XCTUnwrap(stepResult(result, 0))
-        for field in ToolDispatcher.fullOutputFileFields { XCTAssertNil(first[field], field) }
-        XCTAssertEqual(first["text"], .string("a"))
+        for field in ["fullOutputPath", "fullOutputBytes", "fullOutputTruncated"] { XCTAssertNil(first[field], field) }
+        XCTAssertEqual(first["saveError"], .string(
+            "get_page_text: the saved file was removed before the call returned: \(readSaves[0].path)"))
+        XCTAssertEqual(first["fullOutputNote"], .string(ToolDispatcher.overLimitUnsavedNote(for: "get_page_text")))
         let second = try XCTUnwrap(stepResult(result, 1))
         XCTAssertEqual(second["fullOutputPath"], .string(readSaves[1].path))
         let shot = try XCTUnwrap(stepResult(result, 2))
@@ -986,12 +1952,13 @@ final class SavedOutputStoreTests: XCTestCase {
             XCTAssertTrue(message.hasPrefix("computer.screenshot: the saved file was removed before the call returned: "), message)
         }
 
+        // A cut read_page whose file vanished keeps its inline tree, as if no file had been written.
         let read = try dispatcher(returning: .object([
-            "text": .string("abc"), "truncated": .bool(true), "_fullOutput": fullOutput("everything", ext: "txt")
+            "root": .null, "truncated": .bool(true), "_fullOutput": fullOutput("{}", ext: "json")
         ]))
         read.pageReadStore.pruneOverrideForTest = { _, written in try? FileManager.default.removeItem(at: written) }
-        XCTAssertEqual(try awaitCall(read, name: "get_page_text", params: ["tabId": .int(1)]),
-                       .object(["text": .string("abc"), "truncated": .bool(true)]))
+        XCTAssertEqual(try awaitCall(read, name: "read_page", params: ["tabId": .int(1)]),
+                       .object(["root": .null, "truncated": .bool(true)]))
     }
 
     // MARK: - browser_batch shapes (S7)

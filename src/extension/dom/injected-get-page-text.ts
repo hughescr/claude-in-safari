@@ -31,7 +31,7 @@
  * pages. `innerText` does materialize one string for the whole body, but
  * browsers cap rendered text far below pathological DOM size (offscreen and
  * hidden content is skipped), and the budget at the handler boundary
- * (`GET_PAGE_TEXT_MAX` = 100 000 bytes) further bounds what we ship back.
+ * (`FULL_OUTPUT_MAX` = 5 000 000 bytes) further bounds what we ship back.
  * Net peak memory is comparable; the privacy / correctness win is decisive.
  *
  * **UTF-8 truncation.** Re-uses the page-world copy of `findCleanCutPoint`
@@ -51,12 +51,8 @@
  */
 
 export interface InjectedGetPageTextArgs {
-    maxChars:      number
-    /**
-     * UTF-8 byte cap for the full text returned alongside a truncated result
-     * (the full-output side channel). Absent → no full text is returned.
-     */
-    fullMaxBytes?: number
+    /** UTF-8 byte budget for `text` (the legacy name says chars). */
+    maxChars: number
 }
 
 export interface InjectedGetPageTextResult {
@@ -64,12 +60,6 @@ export interface InjectedGetPageTextResult {
     url:       string
     title:     string
     truncated: boolean
-    /**
-     * Present only when `truncated` is true and `args.fullMaxBytes` was set:
-     * the text cut at `fullMaxBytes` instead of `maxChars`. `truncated` here
-     * says whether even that cap was hit.
-     */
-    full?:     { text: string, truncated: boolean }
 }
 
 /**
@@ -241,19 +231,10 @@ export function getPageTextInjected(args: InjectedGetPageTextArgs): InjectedGetP
     const cut = utf8CleanCut(encoded, maxBytes);
     const truncated = encoded.subarray(0, cut);
     const text = decoder.decode(truncated);
-    const out: InjectedGetPageTextResult = {
+    return {
         text,
         url:       doc.URL,
         title:     doc.title,
         truncated: true,
     };
-    // Full-output side channel: the same text with the larger cap. The cut
-    // reuses the clean-cut helper so the full text never ends mid-codepoint.
-    if(args.fullMaxBytes !== undefined) {
-        const fullMax = Math.max(0, Math.floor(args.fullMaxBytes));
-        out.full = encoded.length <= fullMax
-            ? { text: raw, truncated: false }
-            : { text: decoder.decode(encoded.subarray(0, utf8CleanCut(encoded, fullMax))), truncated: true };
-    }
-    return out;
 }

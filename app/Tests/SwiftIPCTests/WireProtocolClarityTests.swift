@@ -91,10 +91,11 @@ final class WireProtocolClarityTests: XCTestCase {
         XCTAssertTrue(resolved.contains("NotSupportedError"))
     }
 
-    /// Tools without a registered addendum must round-trip the upstream
-    /// description verbatim. Picking `tabs_create` because it's a stable
-    /// always-present tool that we have no Safari-specific note for.
-    func testToolWithoutAddendumPassesThrough() throws {
+    /// Tools without a registered addendum keep the upstream description
+    /// verbatim and get a Safari note holding only the shared inline-limit
+    /// sentence. Picking `tabs_create` because it's a stable always-present
+    /// tool that we have no other Safari-specific note for.
+    func testToolWithoutAddendumGetsOnlyTheSharedInlineLimitNote() throws {
         let registry = try ToolRegistry(bundle: .main)
         XCTAssertNil(ToolRegistry.safariDescriptionAddenda["tabs_create"])
         guard let original = registry.getTool(name: "tabs_create")?.description else {
@@ -105,8 +106,26 @@ final class WireProtocolClarityTests: XCTestCase {
             XCTFail("tabs_create not resolved")
             return
         }
-        XCTAssertEqual(resolved, original,
-                       "tools with no addendum must pass through unchanged")
+        XCTAssertEqual(resolved, original + "\n\n**Safari note**: " + ToolRegistry.inlineLimitNote)
+    }
+
+    /// Every tool's served description states the inline text limit, once,
+    /// at the end of its Safari note (one code path, not per-tool copies).
+    func testEveryToolStatesTheInlineLimitOnce() throws {
+        let registry = try ToolRegistry(bundle: .main)
+        XCTAssertEqual(registry.tools.count, 20)
+        XCTAssertTrue(ToolRegistry.inlineLimitNote.contains("\(ToolDispatcher.maxInlineTextBytes) bytes"))
+        XCTAssertTrue(ToolRegistry.inlineLimitNote.contains("fullOutputPath"))
+        XCTAssertTrue(ToolRegistry.inlineLimitNote.contains("saveError"))
+        for tool in registry.tools {
+            let resolved = try XCTUnwrap(registry.displayDescription(for: tool.name))
+            XCTAssertTrue(resolved.hasSuffix(ToolRegistry.inlineLimitNote), tool.name)
+            XCTAssertEqual(resolved.components(separatedBy: ToolRegistry.inlineLimitNote).count, 2, tool.name)
+            XCTAssertEqual(resolved.components(separatedBy: "**Safari note**").count, 2, tool.name)
+            XCTAssertFalse(resolved.contains("preview"), "\(tool.name): no tool returns a preview any more")
+            XCTAssertFalse(resolved.contains("262,144"), tool.name)
+            XCTAssertFalse(resolved.contains("100,000 bytes"), tool.name)
+        }
     }
 
     /// `displayDescription(for:)` returns nil for unknown tools so the
@@ -118,11 +137,11 @@ final class WireProtocolClarityTests: XCTestCase {
     }
 
     /// `applyAddendum` is a pure function — same inputs always produce
-    /// the same output, and a tool not in the map round-trips its base.
+    /// the same output, and a tool not in the map gets only the shared note.
     func testApplyAddendumIsPure() {
         let base = "An imaginary tool description."
         let unknown = ToolRegistry.applyAddendum(name: "imaginary_tool", base: base)
-        XCTAssertEqual(unknown, base)
+        XCTAssertEqual(unknown, base + "\n\n**Safari note**: " + ToolRegistry.inlineLimitNote)
 
         let mapped = ToolRegistry.applyAddendum(name: "tabs_context", base: base)
         XCTAssertTrue(mapped.hasPrefix(base))

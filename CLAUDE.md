@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 633 tests across 34 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 663 tests across 34 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -354,13 +354,43 @@ sandboxed-TCC permission model are documented in
   is the ONE file-saving path (directory, collision-safe naming, 0600/0700,
   backup exclusion, pruning, session deletion, startup sweep), parameterised
   by `SavedOutputPolicy` (`.screenshots`, `.pageReads`). Never write a second
-  copy. Page reads reach it through the reserved `_fullOutput` result field
-  (`src/extension/dom/full-output.ts`), which `ToolDispatcher` always strips;
-  see `docs/PROTOCOL.md` "Result data: full output of truncated reads".
+  copy. Every reply carries at most `ToolDispatcher.maxInlineTextBytes`
+  (50,000) bytes of result text (mirrored by `INLINE_RESULT_MAX_BYTES` in
+  `src/shared/full-output.ts`), for all tools, native results included: a
+  result (or `browser_batch` step, against a running budget in step order)
+  over what is left is filed by `ToolDispatcher.fitText` — saved via the
+  `.pageReads` policy (`Caches/page-reads/`; the name predates this, kept for
+  installed copies) and replaced by its short top-level scalars
+  (`retainedFields`) plus `fullOutputPath` / `fullOutputBytes` /
+  `fullOutputTruncated` / `fullOutputNote`, never a preview. The file is the
+  reserved `_fullOutput` result field when the extension attached one
+  (`FullOutput` / `FULL_OUTPUT_MAX`; `read_page`'s ref-free tree,
+  `get_page_text`'s text, `javascript_tool`'s value; `ToolDispatcher`
+  always strips it, re-caps it at `fullOutputMax`, and a tool may carry one
+  only if it is in `ToolDispatcher.fullOutputTools`), else the result's own
+  JSON (`read_page` with every `refId` removed: a saved `read_page` file
+  never has refs). A result no larger than its stand-in is sent as it is;
+  each tool's advice note goes on its first over-limit result of a reply
+  only (`OverLimitNotes`); a batch whose reply text would still exceed
+  `maxBatchReplyTextBytes` (58,000) is saved whole (`fileWholeBatch`).
+  Tool error text is bounded in one place (`boundedErrorText` /
+  `boundedErrorData`). The `.pageReads` count cap is per session, the byte
+  cap global. Reply text is measured with `MCPServer.jsonData`, the one reply
+  encoder (`MCPServer.replyTextBytes` for a whole reply). See
+  `docs/PROTOCOL.md` "Result data: inline result limit".
   `ToolDispatcher.postProcess` / `postProcessStep` is the ONE result
   post-processing path (top-level calls and every `browser_batch` step), and
   `MCPServer.buildContentBlocks` the ONE `dataUrl` → image-block lifter (it
-  also lays out batch steps); never add a parallel copy for batches.
+  also lays out batch steps; `InlineImage` is the one parser of an image
+  `dataUrl`); never add a parallel copy for batches. The per-reply inline
+  image budget (`ToolDispatcher.maxInlineImageBytes`, 5,000,000 decoded
+  bytes over the whole reply, steps in order, separate from the text budget)
+  is applied in `postProcessStep`: an image over what is left is saved via
+  `saveScreenshotToDisk` (with or without `save_to_disk`) and loses its
+  `dataUrl`, gaining `path` + `imageNote`, so the lifter only ever sees
+  images that fit. See `docs/PROTOCOL.md` "Result data: inline image limit".
+  Every tool's served description ends with the one shared
+  `ToolRegistry.inlineLimitNote`, appended by `applyAddendum`.
 - **Shim / SMAppService worker (TCC attribution)** — the launch
   discriminator is `App.swift main()`; the shim is `MCPShim.swift`; the
   demand-launched multiplex worker + per-session quartet + idle-exit is

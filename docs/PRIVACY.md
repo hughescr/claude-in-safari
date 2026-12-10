@@ -112,10 +112,10 @@ below.
   registration (`~/.claude.json` / `claude_desktop_config.json`), the
   security-scoped bookmark used to re-open that config without
   re-prompting (`UserDefaults`), screenshot files written by `computer {
-  action: "screenshot", save_to_disk: true }` (only when the client
-  explicitly requests it), and the complete output of a `read_page` or
-  `get_page_text` call that was too long to return in full (see Data
-  retention below).
+  action: "screenshot", save_to_disk: true }` (when the client explicitly
+  requests it, or when a screenshot is too large to send back in the
+  reply), and any tool result too large to send back in the reply (see
+  Data retention below).
 - **Does not transmit to any third-party server.** All network egress is
   whatever Claude itself does with the response; the connector has no
   network calls of its own to non-Anthropic infrastructure.
@@ -137,9 +137,16 @@ below.
   the app's sandbox-container Caches directory and deleted automatically
   (see Data retention below): if the client explicitly passes
   `save_to_disk: true` to `computer { action: "screenshot" }`, the PNG is
-  saved; and when `read_page` or `get_page_text` output is longer than the
-  tool returns inline, the complete page tree or page text of that tab is
-  saved so the client can read the rest.
+  saved, and a screenshot (or zoom) too large to send back in the reply —
+  over 5,000,000 bytes of images in one reply — is saved there instead of
+  being sent, even without `save_to_disk`; and any tool result over
+  50,000 bytes of text in one reply — a page's tree or text, a script's
+  value, network requests with their headers and bodies, console output,
+  or anything else a tool returned — is saved there instead of being
+  sent, so the client can read it from the file. So is the complete page
+  tree of a `read_page` the client asked to cut short with `max_chars`,
+  and the whole reply of a batch of tool calls whose text would be over
+  58,000 bytes.
 - **No transmission to any server other than via Claude.** The connector
   is a local IPC bridge — Safari ↔ macOS app ↔ Claude (over stdio). The
   human-talking-to-Claude end of that chain is governed by the user's
@@ -187,11 +194,11 @@ The user retains direct, immediate control at every level:
 | Per-tab console buffer | Bounded ring in background-page memory, mirrored to the extension's Safari `storage.local` (capped at about 4 MB across all buffers, oldest dropped first); cleared on tab close. |
 | Per-tab network buffer | Same, except the `storage.local` mirror omits request and response bodies (they stay in memory only). |
 | Recording frames (`gif_creator`) | In-memory only; bounded by `MAX_FRAMES` and `MAX_RECORDING_MS`; cleared on stop / tab close. |
-| Tool call inputs / outputs | Not buffered; pass through to Claude immediately. |
+| Tool call inputs / outputs | Not buffered; pass through to Claude immediately (except the saved files below). |
 | Bookmark to user's Claude config | Persisted in `UserDefaults` for the .app bundle. Cleared by the Settings "Reset" button. |
 | MCP server registration | Persisted in the user's `~/.claude.json` or `claude_desktop_config.json`. The user controls this file. |
-| Screenshot files (`save_to_disk: true`) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`) only when the client explicitly requests it. Excluded from Time Machine / iCloud backups. Auto-pruned: files older than 24 hours are removed after each write, and the directory is capped at 100 files (oldest deleted first; a single request, such as one batch, can go over the cap). A save cut off by a crash or forced quit can leave a hidden partial file; it is removed when the app's background helper next starts, or by any later save once it is more than 24 hours old. No manual purge UI is provided; the OS may also evict this directory at any time as it is standard Caches storage. |
-| Full page reads (truncated `read_page` / `get_page_text`) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`) when a page's accessibility tree or text is longer than the tool returns inline: the complete tree or text of that tab, up to 5,000,000 bytes of text, or 5,000,000 characters of tree data, per file. File names contain only a random session id, the tool name and a timestamp, never the page's address or title. Readable only by your user account, and excluded from Time Machine / iCloud backups. Deleted when the Claude session that read the page ends; a read still finishing when its session ends saves nothing. Files older than 1 hour are also removed whenever another full page read is saved, and when the app's background helper starts it removes every file saved before it started, except files of sessions it is serving (which clears files left behind by a crash, including the hidden partial file of a save that a crash or forced quit cut off). The directory is capped at 50 files and 100 MB (oldest deleted first), so a later read, by the same or another Claude session, can remove an older file before its session ends. A single request (such as one batch of reads) can go over the cap; its files are kept until it returns. The OS may also evict this directory at any time. |
+| Screenshot files (`save_to_disk: true`, or too large to send back) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`) when the client explicitly requests it, and also, without a request, when a screenshot or zoom does not fit in the reply: one reply carries at most 5,000,000 bytes of images, and an image over that is saved and its file path returned instead. Readable only by your user account. Excluded from Time Machine / iCloud backups. Auto-pruned: files older than 24 hours are removed after each write, and the directory is capped at 100 files (oldest deleted first; a single request, such as one batch, can go over the cap). A save cut off by a crash or forced quit can leave a hidden partial file; it is removed when the app's background helper next starts, or by any later save once it is more than 24 hours old. No manual purge UI is provided; the OS may also evict this directory at any time as it is standard Caches storage. |
+| Results too large to send back (any tool), and full page trees of a `read_page` cut short by `max_chars` | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`) whenever a tool's result is over 50,000 bytes of text in one reply, instead of being sent: the complete tree or text of a page (up to 5,000,000 bytes of text, or 5,000,000 characters of tree data, per file), the value a `javascript_tool` script returned, as the connector serialises it (up to 5,000,000 bytes), and for every other tool the whole result as it would have been sent — including network requests with their headers and bodies (`read_network_requests`), console output (`read_console_messages`), and tab titles and addresses (`tabs_context`). The complete tree of a `read_page` cut short by `max_chars` is saved there too, and so is the whole reply of a batch of tool calls (`browser_batch`) whose text would be over 58,000 bytes, without its images. File names contain only a random session id, the tool name and a timestamp, never the page's address or title. Readable only by your user account, and excluded from Time Machine / iCloud backups. Deleted when the Claude session that made the call ends; a call still finishing when its session ends saves nothing. Files older than 1 hour are also removed whenever another result is saved, and when the app's background helper starts it removes every file saved before it started, except files of sessions it is serving (which clears files left behind by a crash, including the hidden partial file of a save that a crash or forced quit cut off). Each Claude session keeps at most 50 files there and the directory at most 100 MB (oldest deleted first), so a later saved result can remove an older file before its session ends: by the same session once it has more than 50, or by any session when the total passes 100 MB. A single request (such as one batch) can go over the cap; its files are kept until it returns. The OS may also evict this directory at any time. |
 
 Nothing else lands on disk.
 
@@ -203,8 +210,8 @@ Nothing else lands on disk.
 - **The user's Claude Code or Claude Desktop client** (via stdio MCP).
 - **The local filesystem** for the user-selected config file and the
   bookmark store, both governed by the macOS sandbox and security-scoped
-  bookmark grant, and for the saved screenshots and full page reads in
-  the app's own Caches directory (see Data retention).
+  bookmark grant, and for the saved screenshots and results too large to
+  send back in the app's own Caches directory (see Data retention).
 
 Anthropic's Claude API receives whatever the model is shown — that
 relationship is governed by Anthropic's own privacy policy

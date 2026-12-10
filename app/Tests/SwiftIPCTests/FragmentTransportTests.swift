@@ -310,6 +310,10 @@ final class FragmentTransportTests: XCTestCase {
         let mailboxURL = tempURL(".sock")
         let mailbox = IPCMailbox(socketURL: mailboxURL, timeoutScheduler: timeouts.schedule)
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry, mcpUuid: uuid)
+        // This test is about transport, so it lifts the reply's inline image
+        // budget (`ToolDispatcher.maxInlineImageBytes`; covered in
+        // `SavedOutputStoreTests`) to keep the worker→shim hop over 16 MiB.
+        dispatcher.inlineImageLimit = Int.max
         let requested = XCTestExpectation(description: "tool_request dispatched")
         let captured = LockedBox<[[String: Any]]>([])
         dispatcher.dispatchMessageOverride = { userInfo, completion in

@@ -386,7 +386,14 @@ final class MCPServer {
             // the text it belongs to (see `buildContentBlocks` for the exact
             // shapes). The MCP client (and the model) then sees the actual
             // image rather than a giant opaque base64 text blob. Results
-            // without such a `dataUrl` pass through unchanged.
+            // without such a `dataUrl` pass through unchanged. The dispatcher
+            // has already applied the reply's inline budgets: an image over
+            // `ToolDispatcher.maxInlineImageBytes` was saved to disk and its
+            // `dataUrl` removed, and a result (or batch step) whose text is
+            // over `ToolDispatcher.maxInlineTextBytes` was saved to a file
+            // and replaced by its path and a note (a batch whose reply text
+            // would still exceed `ToolDispatcher.maxBatchReplyTextBytes` was
+            // saved whole).
             let contentBlocks = Self.buildContentBlocks(toolName: name,
                                                         result: result,
                                                         jsonString: { self.jsonString(from: $0) })
@@ -396,37 +403,41 @@ final class MCPServer {
             ])
             sendResult(id: req.id, result: mcpResult)
         } catch let err as ToolDispatcher.DispatchError {
-            // Surface tool errors as `isError: true` content so MCP clients
-            // can display them. The wire-level error code goes into `data`
-            // alongside the optional error data payload.
-            let code = err.code.rawValue
-            // `_meta` carries the machine-readable error metadata. `requires`
-            // (the capability token — e.g. native_bridge, accessibility_grant)
-            // is a TOP-LEVEL sibling of `code`/`data`, not nested inside
-            // `data`, matching the canonical `{code, message, requires?, data?}`
-            // wire envelope and the TS `SafariConnectorError.toJSON()` lift.
-            // Omitted when nil so error responses stay compact.
-            var meta: [String: JSONValue] = [
-                "code": .string(code),
-                "data": err.data ?? .null
-            ]
-            if let requires = err.requires {
-                meta["requires"] = .string(requires)
-            }
-            let mcpResult: JSONValue = .object([
-                "content": .array([
-                    .object([
-                        "type": .string("text"),
-                        "text": .string("[\(code)] \(err.message)")
-                    ])
-                ]),
-                "isError": .bool(true),
-                "_meta": .object(meta)
-            ])
-            sendResult(id: req.id, result: mcpResult)
+            sendResult(id: req.id, result: Self.toolErrorResult(err))
         } catch {
-            sendError(id: req.id, code: -32603, message: "Internal error: \(error)")
+            sendError(id: req.id, code: -32603,
+                      message: "Internal error: \(ToolDispatcher.boundedErrorText(String(describing: error)))")
         }
+    }
+
+    /// The MCP result of a failed tool call: `isError: true` content so MCP
+    /// clients can display it. `_meta` carries the machine-readable error
+    /// metadata. `requires` (the capability token — e.g. native_bridge,
+    /// accessibility_grant) is a TOP-LEVEL sibling of `code`/`data`, not
+    /// nested inside `data`, matching the canonical
+    /// `{code, message, requires?, data?}` wire envelope and the TS
+    /// `SafariConnectorError.toJSON()` lift; omitted when nil so error
+    /// responses stay compact. The message and `data` are bounded by
+    /// `ToolDispatcher.boundedErrorText` / `boundedErrorData`.
+    static func toolErrorResult(_ err: ToolDispatcher.DispatchError) -> JSONValue {
+        let code = err.code.rawValue
+        var meta: [String: JSONValue] = [
+            "code": .string(code),
+            "data": err.data.map(ToolDispatcher.boundedErrorData) ?? .null
+        ]
+        if let requires = err.requires {
+            meta["requires"] = .string(requires)
+        }
+        return .object([
+            "content": .array([
+                .object([
+                    "type": .string("text"),
+                    "text": .string("[\(code)] \(ToolDispatcher.boundedErrorText(err.message))")
+                ])
+            ]),
+            "isError": .bool(true),
+            "_meta": .object(meta)
+        ])
     }
 
     // MARK: - Argument sanitization
@@ -464,19 +475,6 @@ final class MCPServer {
 
     // MARK: - Image-content detection
 
-    /// Pattern: `data:image/<mediaType>;base64,<data>`
-    /// We capture the media type sub-type (e.g. "png", "gif", "jpeg") and the
-    /// raw base64 payload so we can build an MCP image content block. Only
-    /// `data:image/*` prefixes are recognised; `data:application/...` and
-    /// other non-image data URIs fall through to the plain-text path.
-    private static let dataUrlPattern: NSRegularExpression = {
-        // swiftlint:disable:next force_try
-        try! NSRegularExpression(
-            pattern: #"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$"#,
-            options: [.dotMatchesLineSeparators]
-        )
-    }()
-
     /// Build the MCP content block array for a successful tool result.
     ///
     /// One result object (a top-level call, or one `browser_batch` step):
@@ -493,56 +491,101 @@ final class MCPServer {
     /// one; then, if the batch has fields besides `results` (`stoppedAt`), one
     /// last text block with exactly those fields. A batch with no images is a
     /// single text block like any other result.
+    ///
+    /// A `browser_batch` saved whole (`ToolDispatcher.fileWholeBatch`) is its
+    /// stand-in without `filedBatchImagesField` as one text block, followed
+    /// by one image block per entry of that field, in step order.
+    ///
+    /// `includeImageData: false` leaves every image block's `data` empty,
+    /// for measuring the text without copying image data
+    /// (`replyTextBytes`).
     static func buildContentBlocks(
         toolName: String,
         result: JSONValue,
-        jsonString: (JSONValue) -> String
+        jsonString: (JSONValue) -> String,
+        includeImageData: Bool = true
     ) -> [JSONValue] {
-        if toolName == "browser_batch",
-           let blocks = batchContentBlocks(result: result, jsonString: jsonString) {
-            return blocks
+        if toolName == "browser_batch" {
+            if let blocks = filedBatchContentBlocks(result: result, jsonString: jsonString,
+                                                    includeImageData: includeImageData) {
+                return blocks
+            }
+            if let blocks = batchContentBlocks(result: result, jsonString: jsonString,
+                                               includeImageData: includeImageData) {
+                return blocks
+            }
         }
-        guard let lifted = liftImage(from: result) else {
+        guard let lifted = liftImage(from: result, includeData: includeImageData) else {
             return [textBlock(jsonString(result))]
         }
         return [textBlock(jsonString(lifted.meta)), lifted.image]
     }
+
+    /// The UTF-8 bytes of every text block `buildContentBlocks` makes for
+    /// `result`: exactly the reply text the client gets. Image data is never
+    /// copied.
+    static func replyTextBytes(toolName: String, result: JSONValue) -> Int {
+        let blocks = buildContentBlocks(toolName: toolName, result: result,
+                                        jsonString: { String(decoding: jsonData($0), as: UTF8.self) },
+                                        includeImageData: false)
+        return blocks.reduce(0) { sum, block in
+            guard case .object(let fields) = block, case .string(let text)? = fields["text"] else { return sum }
+            return sum + text.utf8.count
+        }
+    }
+
+    /// Reserved field of a `browser_batch` stand-in
+    /// (`ToolDispatcher.fileWholeBatch`): the images still sent inline, as
+    /// `{"dataUrl": …}` objects in step order. Never sent as text.
+    static let filedBatchImagesField = "_inlineImages"
 
     private static func textBlock(_ text: String) -> JSONValue {
         .object(["type": .string("text"), "text": .string(text)])
     }
 
     /// The one image lifter: split an object result's top-level
-    /// `data:image/<type>;base64,<data>` `dataUrl` into the object without it
-    /// and an MCP image block. `nil` when there is no such `dataUrl` (absent,
-    /// not a string, malformed, or not an image).
-    private static func liftImage(from result: JSONValue) -> (meta: JSONValue, image: JSONValue)? {
-        guard case .object(let fields) = result,
-              case .string(let dataUrl) = fields["dataUrl"] else {
+    /// `data:image/<type>;base64,<data>` `dataUrl` (`InlineImage`) into the
+    /// object without it and an MCP image block. `nil` when there is no such
+    /// `dataUrl` (absent, not a string, malformed, or not an image).
+    ///
+    /// Every image that reaches here is within the reply's inline budget:
+    /// `ToolDispatcher.postProcess` has already moved any over-budget image
+    /// to disk and removed its `dataUrl`.
+    private static func liftImage(from result: JSONValue,
+                                  includeData: Bool) -> (meta: JSONValue, image: JSONValue)? {
+        guard let inline = InlineImage(result: result), case .object(var fields) = result else {
             return nil
         }
-        let range = NSRange(dataUrl.startIndex..., in: dataUrl)
-        guard let match = dataUrlPattern.firstMatch(in: dataUrl, options: [], range: range),
-              match.numberOfRanges == 3,
-              let typeRange = Range(match.range(at: 1), in: dataUrl),
-              let dataRange = Range(match.range(at: 2), in: dataUrl) else {
-            return nil
-        }
-        var metaFields = fields
-        metaFields.removeValue(forKey: "dataUrl")
+        fields.removeValue(forKey: "dataUrl")
         let image: JSONValue = .object([
             "type": .string("image"),
-            "data": .string(String(dataUrl[dataRange])),
-            "mimeType": .string("image/" + dataUrl[typeRange])
+            "data": .string(includeData ? String(inline.base64) : ""),
+            "mimeType": .string(inline.mimeType)
         ])
-        return (.object(metaFields), image)
+        return (.object(fields), image)
+    }
+
+    /// Blocks of a `browser_batch` saved whole (see `buildContentBlocks`),
+    /// or `nil` when the result carries no `filedBatchImagesField`.
+    private static func filedBatchContentBlocks(
+        result: JSONValue,
+        jsonString: (JSONValue) -> String,
+        includeImageData: Bool
+    ) -> [JSONValue]? {
+        guard case .object(var standIn) = result,
+              case .array(let images)? = standIn.removeValue(forKey: filedBatchImagesField) else {
+            return nil
+        }
+        return [textBlock(jsonString(.object(standIn)))]
+            + images.compactMap { liftImage(from: $0, includeData: includeImageData)?.image }
     }
 
     /// `browser_batch` blocks (see `buildContentBlocks`), or `nil` when the
     /// result is not batch-shaped or no step carries an image.
     private static func batchContentBlocks(
         result: JSONValue,
-        jsonString: (JSONValue) -> String
+        jsonString: (JSONValue) -> String,
+        includeImageData: Bool
     ) -> [JSONValue]? {
         guard case .object(var batch) = result, case .array(let items)? = batch["results"] else {
             return nil
@@ -550,7 +593,7 @@ final class MCPServer {
         let steps: [(entry: JSONValue, image: JSONValue?)] = items.map { item in
             guard case .object(var entry) = item,
                   let stepResult = entry["result"],
-                  let lifted = liftImage(from: stepResult) else { return (item, nil) }
+                  let lifted = liftImage(from: stepResult, includeData: includeImageData) else { return (item, nil) }
             entry["result"] = lifted.meta
             return (.object(entry), lifted.image)
         }
@@ -701,13 +744,79 @@ final class MCPServer {
     }
 
     private func jsonString(from value: JSONValue) -> String {
+        String(decoding: Self.jsonData(value), as: UTF8.self)
+    }
+
+    /// The JSON text of `value` exactly as a reply's text block carries it
+    /// (`JSONEncoder`, slashes unescaped; `null` if it cannot be encoded).
+    /// The one encoder of reply text: `ToolDispatcher` measures the inline
+    /// text budget with it, so what it counts is byte for byte what is sent.
+    static func jsonData(_ value: JSONValue) -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
-        do {
-            let data = try encoder.encode(value)
-            return String(data: data, encoding: .utf8) ?? "null"
-        } catch {
-            return "null"
+        return (try? encoder.encode(value)) ?? Data("null".utf8)
+    }
+}
+
+/// A result object's top-level `dataUrl` of the form
+/// `data:image/<type>;base64,<data>` (`<type>` one or more of
+/// `[A-Za-z0-9.+-]`, `<data>` non-empty): exactly the images
+/// `MCPServer.buildContentBlocks` lifts into MCP image blocks. The one parser
+/// of that field — `ToolDispatcher` uses it to budget exactly the images
+/// that would be lifted. Other data URIs (`data:application/…`, a malformed
+/// prefix) are not images and stay in the text.
+///
+/// Parses only the short prefix; the payload is a slice, never copied or
+/// scanned (screenshots can be tens of megabytes).
+struct InlineImage {
+    /// `image/<type>`.
+    let mimeType: String
+    /// The base64 payload: the image block's `data`.
+    let base64: Substring
+
+    init?(result: JSONValue) {
+        guard case .object(let fields) = result, case .string(let dataUrl)? = fields["dataUrl"] else {
+            return nil
+        }
+        let utf8 = dataUrl.utf8
+        let prefix = "data:image/".utf8
+        let marker = ";base64,".utf8
+        guard utf8.starts(with: prefix) else { return nil }
+        let typeStart = utf8.index(utf8.startIndex, offsetBy: prefix.count)
+        var typeEnd = typeStart
+        while typeEnd != utf8.endIndex, Self.isMediaSubtypeByte(utf8[typeEnd]) {
+            typeEnd = utf8.index(after: typeEnd)
+        }
+        guard typeEnd != typeStart, utf8[typeEnd...].starts(with: marker) else { return nil }
+        let dataStart = utf8.index(typeEnd, offsetBy: marker.count)
+        guard dataStart != utf8.endIndex else { return nil }
+        mimeType = "image/" + String(dataUrl[typeStart ..< typeEnd])
+        base64 = dataUrl[dataStart...]
+    }
+
+    /// The decoded image size in bytes, from the base64 length and its
+    /// trailing `=` padding (exact for valid base64; nothing is decoded).
+    var decodedByteCount: Int {
+        let utf8 = base64.utf8
+        var end = utf8.endIndex
+        var padding = 0
+        while padding < 2, end != utf8.startIndex {
+            let previous = utf8.index(before: end)
+            guard utf8[previous] == UInt8(ascii: "=") else { break }
+            padding += 1
+            end = previous
+        }
+        return (utf8.count - padding) * 3 / 4
+    }
+
+    private static func isMediaSubtypeByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "a") ... UInt8(ascii: "z"), UInt8(ascii: "A") ... UInt8(ascii: "Z"),
+             UInt8(ascii: "0") ... UInt8(ascii: "9"),
+             UInt8(ascii: "."), UInt8(ascii: "+"), UInt8(ascii: "-"):
+            return true
+        default:
+            return false
         }
     }
 }

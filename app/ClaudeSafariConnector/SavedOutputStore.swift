@@ -11,12 +11,15 @@ struct SavedOutputPolicy: Equatable {
     /// Files older than this (by modification date) are pruned. Also the age
     /// past which a leftover hidden temp file is removed.
     let maxAge: TimeInterval
-    /// At most this many files are kept, the just-written one included.
-    /// Files written earlier in the same tool call are never pruned, so one
-    /// call can exceed this.
+    /// At most this many files are kept, the just-written one included:
+    /// per session for a session-scoped kind (a save counts, and prunes,
+    /// only its own session's files, so one session's many saves never push
+    /// out another's), across the directory otherwise. Files of tool calls
+    /// still in flight are never pruned, so one call can exceed this.
     let maxCount: Int
-    /// Optional cap on the total size of this kind's files, the just-written
-    /// one included. Like `maxCount`, one call can exceed it.
+    /// Optional cap on the total size of this kind's files across the
+    /// directory (every session's), the just-written one included. Like
+    /// `maxCount`, one call can exceed it.
     let maxTotalBytes: Int64?
     /// Only files with these (lower-case) extensions are counted and pruned.
     let fileExtensions: Set<String>
@@ -29,7 +32,9 @@ struct SavedOutputPolicy: Equatable {
     /// sweep removes the ones left by sessions of earlier processes.
     let sessionScoped: Bool
 
-    /// `computer` screenshot / zoom with `save_to_disk: true`.
+    /// `computer` screenshot / zoom with `save_to_disk: true`, and any image
+    /// over the reply's inline image budget
+    /// (`ToolDispatcher.maxInlineImageBytes`).
     static let screenshots = SavedOutputPolicy(
         subdirectory: "screenshots",
         maxAge: 24 * 60 * 60,
@@ -41,7 +46,12 @@ struct SavedOutputPolicy: Equatable {
         sessionScoped: false
     )
 
-    /// Full output of a truncated `read_page` / `get_page_text`.
+    /// Any tool result over the reply's inline text limit
+    /// (`ToolDispatcher.maxInlineTextBytes`), the full tree of a cut
+    /// `read_page`, and a `browser_batch` reply saved whole. 50 files per
+    /// session, 100 MB across all sessions, 1 hour. The name (and the
+    /// `page-reads` directory) date from when it held page reads only; they
+    /// are kept so installed copies and their docs stay valid.
     static let pageReads = SavedOutputPolicy(
         subdirectory: "page-reads",
         maxAge: 60 * 60,
@@ -60,8 +70,8 @@ struct SavedOutputPolicy: Equatable {
     static let allKinds: [SavedOutputPolicy] = [.screenshots, .pageReads]
 }
 
-/// The one file-saving path for agent-requested output (screenshots and
-/// full page reads).
+/// The one file-saving path for output saved for the agent (screenshots and
+/// every result too large to send inline).
 ///
 /// `save` creates the subdirectory, opens it `O_DIRECTORY|O_NOFOLLOW` (a
 /// symlink in its place is refused before anything is written) and tightens
@@ -250,7 +260,8 @@ final class SavedOutputStore: @unchecked Sendable {
         if let override = pruneOverrideForTest {
             override(dir, finalURL)
         } else {
-            prune(in: dir, protecting: Set(Self.protectedKeys.keys).union([key]))
+            prune(in: dir, protecting: Set(Self.protectedKeys.keys).union([key]),
+                  countingSession: policy.sessionScoped ? session : nil)
         }
         return finalURL
     }
@@ -455,8 +466,10 @@ final class SavedOutputStore: @unchecked Sendable {
     /// Prune after a write: stale temp files, then age, count and total
     /// bytes. Files in `protected` (the just-written one, and every file of a
     /// tool call still being post-processed) are never removed but count
-    /// against the caps.
-    private func prune(in dir: URL, protecting protected: Set<String>) {
+    /// against the caps. With `countingSession`, the count cap counts and
+    /// removes only that session's files (`<session>-…`); age and bytes
+    /// still apply to the whole directory.
+    private func prune(in dir: URL, protecting protected: Set<String>, countingSession session: String?) {
         removeTempFiles(in: dir, modifiedBefore: now.addingTimeInterval(-policy.maxAge))
         guard let entries = listEntries(in: dir) else {
             logger.warning("prune could not list directory \(dir.path, privacy: .public)")
@@ -466,13 +479,20 @@ final class SavedOutputStore: @unchecked Sendable {
         let candidates = entries.filter { !protected.contains(Self.key(for: $0.url)) }
         var remaining = remove(candidates, modifiedBefore: now.addingTimeInterval(-policy.maxAge), reason: "old").remaining
 
-        // Count cap, leaving room for the protected files.
-        let countLimit = max(0, policy.maxCount - kept.count)
-        if remaining.count > countLimit {
-            for entry in remaining.prefix(remaining.count - countLimit) {
+        // Count cap, leaving room for the protected files it counts.
+        let counted: (Entry) -> Bool = { entry in
+            guard let session else { return true }
+            return entry.url.lastPathComponent.hasPrefix("\(session)-")
+        }
+        let countable = remaining.filter(counted)
+        let countLimit = max(0, policy.maxCount - kept.filter(counted).count)
+        if countable.count > countLimit {
+            let excess = countable.prefix(countable.count - countLimit)
+            for entry in excess {
                 remove(entry, reason: "excess")
             }
-            remaining = Array(remaining.suffix(countLimit))
+            let removed = Set(excess.map(\.url))
+            remaining = remaining.filter { !removed.contains($0.url) }
         }
 
         // Byte cap, counting the protected files. A file that could not be

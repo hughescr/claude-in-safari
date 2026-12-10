@@ -3,6 +3,7 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { type FullOutputPassLimits, buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
+import { INLINE_RESULT_MAX_BYTES } from '@/shared';
 
 isolateRefMap();
 
@@ -53,6 +54,34 @@ describe('read_page', () => {
         expect(result.root?.tagName).toBe('body');
         expect(result.url).toBe('https://example.com/');
         expect(result.title).toBe('Example');
+    });
+
+    it('pins the inline node key set: refId is the only ref-bearing field', async () => {
+        // The app saves a ref-free copy of an over-limit inline tree by
+        // removing `refId` from every node (`ToolDispatcher.withoutElementRefs`
+        // in app/ClaudeSafariConnector/ToolDispatcher.swift). A new node field
+        // that carries a ref would leak it into that file: this test fails
+        // first, so update withoutElementRefs (and this list) together.
+        resetRefMapForTesting();
+        const injected = makeFakeInjectedResult() as [{ result: { root: Record<string, unknown> } }];
+        const injectedRoot = injected[0].result.root;
+        injectedRoot.value = 'v';
+        injectedRoot.labelledBy = 'inj_1';
+        const browser = createMockBrowserApi({ executeScriptStub: () => injected });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        const keySets = new Set<string>();
+        function collect(node: unknown): void {
+            const fields = node as Record<string, unknown> & { children: unknown[] };
+            keySets.add(Object.keys(fields).toSorted((a, b) => a.localeCompare(b)).join(','));
+            for(const child of fields.children) {
+                collect(child);
+            }
+        }
+        collect(result.root);
+        expect([...keySets].toSorted((a, b) => a.localeCompare(b))).toEqual([
+            'attributes,children,name,refId,role,tagName',
+            'attributes,children,name,refId,role,tagName,value',
+        ]);
     });
 
     it('records refs in the per-tab ref-map under the caller MCP scope', async () => {
@@ -677,6 +706,37 @@ describe('read_page — full-output second pass', () => {
         resetRefMapForTesting();
         const browser = createMockBrowserApi({ executeScriptStub: () => frame(tree(3, true), false) });
         const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(browser.calls.executeScript).toHaveLength(1);
+        expect(Object.keys(result)).not.toContain('_fullOutput');
+    });
+
+    it('runs pass 2 when the untruncated inline result is over the inline limit, so the file is ref-free', async () => {
+        resetRefMapForTesting();
+        // An untruncated tree (max_chars large enough) whose result JSON is
+        // over INLINE_RESULT_MAX_BYTES: the app will not send it inline, and
+        // must save a ref-free tree instead of this ref-bearing one.
+        let calls = 0;
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => {
+                calls += 1;
+                return calls === 1 ? frame(tree(1500, true), false) : frame(tree(1500, false), false);
+            },
+        });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 1_000_000 }, TEST_CTX);
+        const { _fullOutput: full, ...inline } = result;
+        expect(inline.truncated).toBe(false);
+        expect(new TextEncoder().encode(JSON.stringify(inline)).length).toBeGreaterThan(INLINE_RESULT_MAX_BYTES);
+        expect(browser.calls.executeScript).toHaveLength(2);
+        expect(full?.ext).toBe('json');
+        expect(full?.content).not.toContain('refId');
+        expect((JSON.parse(full?.content ?? 'null') as Node).children).toHaveLength(1500);
+    });
+
+    it('does not run pass 2 for an untruncated result at or under the inline limit', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: () => frame(tree(10, true), false) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 1_000_000 }, TEST_CTX);
+        expect(new TextEncoder().encode(JSON.stringify(result)).length).toBeLessThanOrEqual(INLINE_RESULT_MAX_BYTES);
         expect(browser.calls.executeScript).toHaveLength(1);
         expect(Object.keys(result)).not.toContain('_fullOutput');
     });

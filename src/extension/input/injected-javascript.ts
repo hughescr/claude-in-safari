@@ -62,14 +62,34 @@
  * but **not** to the extension's `chrome.runtime`.
  */
 
+import type { FullOutput } from '../../shared';
+
 export interface InjectedJavascriptArgs {
-    text: string
+    text:           string
+    /**
+     * The inline limit, in UTF-8 bytes of the value's JSON
+     * (`INLINE_RESULT_MAX_BYTES`, passed in because the page world cannot
+     * import). A value over it is not returned inline.
+     */
+    maxInlineBytes: number
+    /**
+     * Cap, in UTF-8 bytes, on the full value returned in `full` when the
+     * value is over `maxInlineBytes` (the full-output side channel).
+     * Absent → no full value is returned.
+     */
+    fullMaxBytes?:  number
 }
 
 export interface InjectedJavascriptResult {
     ok:      boolean
     result?: unknown
     error?:  { name: string, message: string }
+    /**
+     * Present only when the value is over `args.maxInlineBytes` and
+     * `args.fullMaxBytes` is set: the value (a string result as itself,
+     * anything else as its JSON text) cut at `args.fullMaxBytes`.
+     */
+    full?:   FullOutput
     /**
      * H-04: which path produced this result. `eval` when the primary
      * `(0, eval)(text)` path succeeded (or failed with a non-CSP error);
@@ -86,22 +106,6 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
     // All helpers and constants must live inside this function body so they
     // are included verbatim when `executeScript` serializes the function via
     // `.toString()` for evaluation in the page's main world.
-
-    /**
-     * Maximum serialized-result size, in UTF-8 bytes (review pass #12 fix #3).
-     *
-     * Without this cap, a buggy or hostile-page eval can return a multi-MB
-     * structure that flows through `executeScript` → IPC → JSON-RPC unbounded.
-     * 256 KB is generous for any reasonable inspection use (DOM nodes, query
-     * results, JSON state) yet small enough to bound peak SW memory and IPC
-     * payload size when the model executes a query like
-     * `JSON.stringify(window)` or accidentally returns a huge graph.
-     *
-     * When the serialized payload exceeds the cap we replace the result with a
-     * sentinel `{ _truncated: true, originalSize: N }`. The model gets a clear
-     * signal that its query was too broad and can refine.
-     */
-    const MAX_RESULT_BYTES = 256 * 1024;
 
     const SERIALIZE_MAX_DEPTH = 6;
     const SERIALIZE_MAX_KEYS = 50;
@@ -337,16 +341,65 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
     }
 
     /**
-     * Cap a serialized JS eval result at MAX_RESULT_BYTES UTF-8 bytes. Returns
-     * the original value when under the cap; otherwise a truncation sentinel
-     * with the would-have-been size for debugging.
+     * The longest leading part of `s` whose UTF-8 encoding fits `maxBytes`.
+     * `TextEncoder.encodeInto` writes whole code points only (never half a
+     * surrogate pair or a partial multi-byte sequence) and reports how many
+     * UTF-16 code units it consumed, so `s.slice(0, read)` is a clean cut.
+     */
+    // eslint-disable-next-line unicorn/consistent-function-scoping -- must remain inside for page-world .toString() serialization; moving to module scope makes it unreachable in the page world
+    function utf8Prefix(s: string, maxBytes: number): { text: string, cut: boolean } {
+        const limit = Math.max(0, Math.floor(maxBytes));
+        // A UTF-16 code unit never takes more than 3 UTF-8 bytes, so the
+        // buffer never needs to be larger than `3 * s.length`.
+        const buffer = new Uint8Array(Math.min(limit, s.length * 3));
+        const { read } = new TextEncoder().encodeInto(s, buffer);
+        return read >= s.length ? { text: s, cut: false } : { text: s.slice(0, read), cut: true };
+    }
+
+    /**
+     * `full` is ALWAYS an own property (`undefined` when there is none), so
+     * reading it never consults the prototype chain: a hostile page can set
+     * `Object.prototype.full`, and an inherited `full` must never be taken
+     * for a side channel.
+     */
+    interface CappedResult {
+        result: unknown
+        full:   FullOutput | undefined
+    }
+
+    /**
+     * `args[name]` when it is an own number property, else `undefined`: a
+     * page-polluted prototype never supplies a limit.
+     */
+    function ownNumberArg(name: 'maxInlineBytes' | 'fullMaxBytes'): number | undefined {
+        const descriptor = Object.getOwnPropertyDescriptor(args, name);
+        const value: unknown = descriptor?.value;
+        return typeof value === 'number' ? value : undefined;
+    }
+
+    /**
+     * Cap a serialized JS eval result at `args.maxInlineBytes` UTF-8 bytes of
+     * its JSON text (the inline result limit, review pass #12 fix #3: without
+     * a cap a buggy or hostile-page eval could send a multi-MB structure to
+     * the conversation). Under the cap (inclusive) the value passes through
+     * unchanged; the handler then re-checks the result it will actually send
+     * (`{ result, method }`), which is a few bytes larger. Over it, `result`
+     * becomes `{ _truncated: true, originalSize }` — no part of the value
+     * stays inline — and, when `args.fullMaxBytes` is set, `full` carries the
+     * value cut at `args.fullMaxBytes`, which the handler forwards as the
+     * `_fullOutput` side channel (the app saves it to a file):
+     *
+     *   - a string result is kept as itself (`ext: 'txt'`) — the text the
+     *     agent asked for, not a JSON-escaped copy of it;
+     *   - anything else is its JSON text: `ext: 'json'` when it fits whole
+     *     (valid JSON of the value), `ext: 'txt'` when cut (no longer JSON).
      *
      * Hostile-page note: `JSON.stringify` itself can throw on values
      * `serializeValue` doesn't already collapse (e.g. a hostile `toJSON`
      * thrower we missed). Wrap in try/catch so a stringify failure surfaces as
      * a typed sentinel rather than discarding the legitimate eval result.
      */
-    function capResult(value: unknown): unknown {
+    function capResult(value: unknown): CappedResult {
         // `JSON.stringify` is typed as `string` but at runtime returns `undefined`
         // for top-level `undefined` / functions / symbols. Use `typeof` so the
         // guard is honest about that runtime possibility without tripping
@@ -356,19 +409,41 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
         try {
             serialized = JSON.stringify(value);
         } catch{
-            return { _truncated: true, reason: 'stringify-failed' };
+            return { result: { _truncated: true, reason: 'stringify-failed' }, full: undefined };
         }
 
         if(typeof serialized !== 'string') {
             // Top-level `undefined` / function / symbol — already
             // structured-clone safe via `serializeValue`, byte-cost zero.
-            return value;
+            return { result: value, full: undefined };
         }
         const bytes = new TextEncoder().encode(serialized).length;
-        if(bytes <= MAX_RESULT_BYTES) {
-            return value;
+        const maxInlineBytes = ownNumberArg('maxInlineBytes') ?? 0;
+        if(bytes <= maxInlineBytes) {
+            return { result: value, full: undefined };
         }
-        return { _truncated: true, originalSize: bytes };
+        const sentinel = { _truncated: true, originalSize: bytes };
+        const fullMaxBytes = ownNumberArg('fullMaxBytes');
+        if(fullMaxBytes === undefined) {
+            return { result: sentinel, full: undefined };
+        }
+        const isText = typeof value === 'string';
+        const content = isText ? value : serialized;
+        const full = utf8Prefix(content, fullMaxBytes);
+        return {
+            result: sentinel,
+            full:   { content: full.text, ext: isText || full.cut ? 'txt' : 'json', truncated: full.cut },
+        };
+    }
+
+    /** The `ok: true` result for a value the user's code produced. */
+    function okResult(value: unknown, via: 'eval' | 'script-tag'): InjectedJavascriptResult {
+        const capped = capResult(serializeValue(value));
+        const out: InjectedJavascriptResult = { ok: true, result: capped.result, via };
+        if(capped.full !== undefined) {
+            out.full = capped.full;
+        }
+        return out;
     }
 
     // ─── H-04: CSP detection ────────────────────────────────────────────────
@@ -614,11 +689,11 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                 }
                 const detail = rawDetail as ScriptTagEventDetail;
                 if(detail.ok === true) {
-                    safeResolve({
-                        ok:     true,
-                        result: capResult(serializeValue(detail.result)),
-                        via:    'script-tag',
-                    });
+                    // The event is dispatched and handled in the page's main
+                    // world, so `detail.result` is the value itself (no
+                    // structured clone, no size limit on this hop); it is
+                    // capped here exactly like the eval path's value.
+                    safeResolve(okResult(detail.result, 'script-tag'));
                     return;
                 }
                 const err = detail.error;
@@ -712,7 +787,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
         // returns the last completion value, which matches.
         // eslint-disable-next-line no-eval -- the entire purpose of javascript_tool is to evaluate user code in the page
         const value: unknown = (0, eval)(args.text);
-        return { ok: true, result: capResult(serializeValue(value)), via: 'eval' };
+        return okResult(value, 'eval');
     } catch (err) {
         // H-04: if the eval failed because the page's CSP forbids unsafe-eval,
         // fall through to the script-tag fallback. Any other error (the user's

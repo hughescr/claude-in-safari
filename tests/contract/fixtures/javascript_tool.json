@@ -27,6 +27,40 @@
       }
     },
     {
+      "name": "over-limit-with-full-output",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000073",
+        "kind": "tool_request",
+        "tool": "javascript_tool",
+        "params": {
+          "action": "javascript_exec",
+          "text": "document.documentElement.outerHTML",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000073",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "result": {
+            "_truncated": true,
+            "originalSize": 300002
+          },
+          "method": "eval",
+          "_fullOutput": {
+            "content": "<html><head></head><body>all of it</body></html>",
+            "ext": "txt",
+            "truncated": false
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
       "name": "page-error",
       "request": {
         "v": 2,

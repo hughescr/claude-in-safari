@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import {
-    FULL_OUTPUT_MAX,
     type PlainReadPageNode,
     serializeTreeWithinBudget
 } from '@/extension/dom/full-output';
+import { FULL_OUTPUT_MAX } from '@/shared';
 
 describe('FULL_OUTPUT_MAX', () => {
     it('is 5,000,000', () => {

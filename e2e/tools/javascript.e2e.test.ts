@@ -188,4 +188,47 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             expect(err.message).toBe('boom');
         }, url);
     });
+
+    gatedIt('returns no part of the value and saves it to a file when the result is over the inline limit', async () => {
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
+
+            // The Safari addendum: a value whose JSON is over the 50,000-byte
+            // inline result limit comes back as `{ _truncated, originalSize }`
+            // with no preview, and the value is saved to a file of up to
+            // 5,000,000 bytes. A 22,000,000-char string crosses the real
+            // executeScript → native-messaging path and hits the file cap.
+            // `_fullOutput` must never reach the client.
+            const data = await evalOk(tabId, '"x".repeat(22000000)') as JavascriptOkData & Record<string, unknown>;
+            expect(data.method).toBe('eval');
+            expect(data.result).toEqual({ _truncated: true, originalSize: 22_000_002 });
+            expect(data).not.toHaveProperty('_fullOutput');
+            expect(String(data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-javascript_tool-\d+(-\d+)?\.txt$/);
+            expect(data.fullOutputBytes).toBe(5_000_000);
+            expect(data.fullOutputTruncated).toBe(true);
+            expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit and was saved to fullOutputPath');
+        }, url);
+    });
+
+    gatedIt('keeps a result of exactly the inline limit inline and files one a byte larger', async () => {
+        const url = `${getBaseUrl()}/basic`;
+        await withTab(async (tabId) => {
+            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
+
+            // The limit is on the whole result sent,
+            // `{"result":"xx…","method":"eval"}`: n characters cost n + 29
+            // bytes. So 49,971 characters is exactly 50,000 bytes (inline)
+            // and 49,972 is 50,001 (filed as text, though the value's own
+            // JSON, 49,974 bytes, fits).
+            const atLimit = await evalOk(tabId, '"x".repeat(49971)') as JavascriptOkData & Record<string, unknown>;
+            expect(atLimit.result).toBe('x'.repeat(49_971));
+            expect(atLimit).not.toHaveProperty('fullOutputPath');
+            const over = await evalOk(tabId, '"x".repeat(49972)') as JavascriptOkData & Record<string, unknown>;
+            expect(over.result).toEqual({ _truncated: true, originalSize: 49_974 });
+            expect(String(over.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-javascript_tool-\d+(-\d+)?\.txt$/);
+            expect(over.fullOutputBytes).toBe(49_972);
+            expect(over.fullOutputTruncated).toBe(false);
+        }, url);
+    });
 });

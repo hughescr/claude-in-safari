@@ -1,42 +1,8 @@
 /**
- * Full-output side channel for `read_page` and `get_page_text`.
- *
- * When a read's inline result is truncated, the handler also attaches the
- * complete output (up to {@link FULL_OUTPUT_MAX}) in the reserved
- * `_fullOutput` field. The Swift dispatcher always strips that field before
- * the result reaches the MCP client, writes the content to a file in the
- * app's sandbox Caches directory, and adds `fullOutputPath` /
- * `fullOutputBytes` / `fullOutputTruncated` / `fullOutputNote` instead. See
- * `docs/PROTOCOL.md` "Result data: full output of truncated reads".
- *
- * ## Size cap
- *
- * One plain constant, {@link FULL_OUTPUT_MAX} (5,000,000), whatever else is in
- * the response and however many reads share a `browser_batch`:
- *
- * - `get_page_text`: the saved text is at most that many UTF-8 bytes, cut at a
- *   code-point boundary (the page-world function does the cut; see
- *   `fullMaxBytes` in `injected-get-page-text.ts`).
- * - `read_page`: the saved JSON is at most that many characters (JS string
- *   length) and is still valid JSON ({@link serializeTreeWithinBudget}).
- *
- * Content longer than the cap is cut and flagged `truncated`.
+ * `read_page`'s part of the full-output side channel: the plain (ref-less)
+ * tree and its size-bounded JSON serialisation. The side channel itself
+ * (`FULL_OUTPUT_MAX`, `FullOutput`) lives in `src/shared/full-output.ts`.
  */
-
-/**
- * Hard cap shared by `read_page.max_chars` (upper bound) and the full-output
- * side channel (UTF-8 bytes of `get_page_text` text; characters of
- * `read_page` JSON).
- */
-export const FULL_OUTPUT_MAX = 5_000_000;
-
-/** Reserved result field carrying the full output to the Swift side. */
-export interface FullOutput {
-    content:   string
-    ext:       'json' | 'txt'
-    /** True when the content itself had to be cut to fit {@link FULL_OUTPUT_MAX}. */
-    truncated: boolean
-}
 
 /** Node shape of the plain (ref-less) `read_page` full-output tree. */
 export interface PlainReadPageNode {

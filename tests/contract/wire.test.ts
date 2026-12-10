@@ -1023,4 +1023,90 @@ describe('wire-protocol contract', () => {
         );
         expect(err.error.data).toEqual({ tabId: 7, url: 'safari-web-extension://internal' });
     });
+
+    /**
+     * `javascript_tool` whose value is over the inline limit: the result is the
+     * `{ _truncated, originalSize }` sentinel (no preview) plus the reserved
+     * `_fullOutput` side channel, and both round-trip through the wire
+     * envelope unchanged. Pins the shape of the "over-limit-with-full-output"
+     * example of `tests/contract/fixtures/javascript_tool.json`.
+     */
+    it('javascript_tool over-limit result round-trips its sentinel and _fullOutput', async () => {
+        const preview = { _truncated: true, originalSize: 300_002 };
+        const full = { content: '<html><head></head><body>all of it</body></html>', ext: 'txt', truncated: false };
+        const overCapBrowser = makeContractBrowser({
+            executeScriptByFnName: { javascriptInjected: { ok: true, result: preview, full, via: 'eval' } },
+        });
+        const { registry: baseRegistry } = buildContractRegistry();
+        const registry: ToolRegistry = {
+            ...baseRegistry,
+            javascript_tool: buildJavascriptHandler({ browser: overCapBrowser, refMap }),
+        };
+        const id = 'req-javascript_tool-over-cap';
+        const rawRequest: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id,
+            kind:    'tool_request',
+            mcpUuid: CONTRACT_MCP_UUID,
+            tool:    'javascript_tool',
+            params:  { action: 'javascript_exec', text: 'document.documentElement.outerHTML', tabId: 1 },
+        };
+        const reqEnv = parseEnvelope(structuredClone(rawRequest));
+        expect(reqEnv.kind).toBe('tool_request');
+
+        const responses: ToolResponse[] = [];
+        await dispatch(reqEnv, (r) => {
+            responses.push(r);
+        }, { registry });
+
+        expect(responses).toHaveLength(1);
+        const [resp] = responses as [ToolResponse];
+        const reparsed = parseEnvelope(structuredClone(resp));
+        expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+        const ok = reparsed as ToolResponseOk;
+        expect(ok.result).toEqual({ result: preview, method: 'eval', _fullOutput: full });
+    });
+
+    /**
+     * `get_page_text` whose result is over the inline limit: no inline
+     * `text`, the whole text in `_fullOutput`, round-tripping through the
+     * wire envelope unchanged. Pins the shape of the
+     * "over-limit-with-full-output" example of
+     * `tests/contract/fixtures/get_page_text.json`.
+     */
+    it('get_page_text over-limit result round-trips with no inline text and its _fullOutput', async () => {
+        const text = 'Example body text, all of it. '.repeat(2000);
+        const pageBrowser = makeContractBrowser({
+            executeScriptByFnName: {
+                getPageTextInjected: { text, url: 'https://example.com', title: 'Example', truncated: false },
+            },
+        });
+        const { registry: baseRegistry } = buildContractRegistry();
+        const registry: ToolRegistry = {
+            ...baseRegistry,
+            get_page_text: buildGetPageTextHandler({ browser: pageBrowser, refMap }),
+        };
+        const rawRequest: ToolRequest = {
+            v:       PROTOCOL_VERSION,
+            id:      'req-get_page_text-over-limit',
+            kind:    'tool_request',
+            mcpUuid: CONTRACT_MCP_UUID,
+            tool:    'get_page_text',
+            params:  { tabId: 1 },
+        };
+        const responses: ToolResponse[] = [];
+        await dispatch(parseEnvelope(structuredClone(rawRequest)), (r) => {
+            responses.push(r);
+        }, { registry });
+
+        expect(responses).toHaveLength(1);
+        const reparsed = parseEnvelope(structuredClone(responses[0]));
+        expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+        expect((reparsed as ToolResponseOk).result).toEqual({
+            url:         'https://example.com',
+            title:       'Example',
+            truncated:   true,
+            _fullOutput: { content: text, ext: 'txt', truncated: false },
+        });
+    });
 });

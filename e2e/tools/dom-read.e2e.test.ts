@@ -13,9 +13,12 @@
  * before asserting:
  *   - read_page result: { root, truncated, chars, url, title }, plus
  *       fullOutputPath / fullOutputBytes / fullOutputTruncated / fullOutputNote
- *       when truncated and the full tree was saved.
+ *       when truncated and the full tree was saved. Over the 50,000-byte
+ *       inline result limit there is no `root`: only the short fields and the
+ *       file fields.
  *       root node: { refId, tagName, role, name, attributes, children, value? }.
- *   - get_page_text result: { text, url, title, truncated }.
+ *   - get_page_text result: { text, url, title, truncated }; over the inline
+ *       result limit { url, title, truncated: true } plus the file fields.
  *   - find result: { matches, total, returned }.
  *       match: { refId, tagName, text, role, attributes }.
  *
@@ -374,16 +377,18 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
      * response. The saved file is checked on disk (stat of the absolute path
      * the result names, in the app's sandbox Caches).
      */
-    gatedIt('get_page_text on a ~5 MB page saves the whole text to a multi-MB file', async () => {
+    gatedIt('get_page_text on a ~5 MB page sends no text and saves the whole text to a multi-MB file', async () => {
         const url = `${getBaseUrl()}/bigpage`;
         await withTab(async (tabId) => {
             await navigateAndAwait(tabId, url, 'BIGPAGE_MARKER');
 
             const res = await getClient().callTool('get_page_text', { tabId });
-            const data = expectOk(res) as GetPageTextData & Record<string, unknown>;
+            const data = expectOk(res) as Partial<GetPageTextData> & Record<string, unknown>;
 
             expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('text');
             expect(data).not.toHaveProperty('_fullOutput');
+            expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit');
             expect(String(data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-get_page_text-\d+(-\d+)?\.txt$/);
             const bytes = Number(data.fullOutputBytes);
             expect(bytes).toBeGreaterThan(3_000_000);
@@ -393,16 +398,20 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
-    gatedIt('read_page on a ~5 MB page saves a multi-MB ref-free tree file', async () => {
+    gatedIt('read_page on a ~5 MB page sends no tree and saves a multi-MB ref-free tree file', async () => {
         const url = `${getBaseUrl()}/bigpage`;
         await withTab(async (tabId) => {
             await navigateAndAwait(tabId, url, 'BIGPAGE_MARKER');
 
             const res = await getClient().callTool('read_page', { tabId });
-            const data = expectOk(res) as ReadPageData & Record<string, unknown>;
+            const data = expectOk(res) as Partial<ReadPageData> & Record<string, unknown>;
 
+            // The default max_chars (50,000) tree plus its fields is over the
+            // 50,000-byte inline result limit, so no tree is sent.
             expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('root');
             expect(data).not.toHaveProperty('_fullOutput');
+            expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit');
             const path = String(data.fullOutputPath);
             expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
             const bytes = Number(data.fullOutputBytes);

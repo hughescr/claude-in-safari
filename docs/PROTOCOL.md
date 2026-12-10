@@ -375,7 +375,10 @@ text content block — so the tool result text carries:
 ```
 
 The `dataUrl` is still present in the JS result (it arrives in the MCP image
-content block), so the model receives both the file path and the inline image.
+content block), so the model receives both the file path and the inline image
+— unless the image is over the reply's inline limit (see
+[Result data: inline image limit](#result-data-inline-image-limit)), in which
+case the saved file is the only copy and the result says so in `imageNote`.
 
 **Retention policy:** the write goes through `SavedOutputStore`
 ([`app/ClaudeSafariConnector/SavedOutputStore.swift`](../app/ClaudeSafariConnector/SavedOutputStore.swift))
@@ -406,7 +409,10 @@ stands in its place, nothing is written and the save fails.
 
 **Error policy:** if `save_to_disk: true` is requested but the screenshot cannot
 be saved, the call throws `internal_error` — the schema promises a path and the
-caller must know persistence failed. The message starts with
+caller must know persistence failed. (An image over the inline limit is the
+exception: its save failure is reported in the result as `saveError` plus
+`imageNote`, never thrown; see
+[Result data: inline image limit](#result-data-inline-image-limit).) The message starts with
 `computer.screenshot: ` and then says why:
 
 - `could not create screenshots directory at <path>: <reason>`;
@@ -431,62 +437,315 @@ Pruning errors are best-effort only and do not affect the call result.
 gets `path`. A failed save does not fail the step — the extension has already
 run it and the rest of the batch — so the step's result instead gets
 `saveError` (the message a top-level call would have thrown), keeps its image,
-and has no `path`. Every step's image reaches the client as an image block;
-see [MCP content blocks for a batch with images](#mcp-content-blocks-for-a-batch-with-images).
+and has no `path`. Each step's image that fits the reply's inline limit
+reaches the client as an image block; see
+[MCP content blocks for a batch with images](#mcp-content-blocks-for-a-batch-with-images)
+and [Result data: inline image limit](#result-data-inline-image-limit).
 
-## Result data: full output of truncated reads
+## Result data: inline image limit
 
-`read_page` and `get_page_text` cap their inline output: `read_page` at
-`max_chars` (default 50,000, at most 5,000,000), `get_page_text` at 100,000
-UTF-8 bytes. A capped result carries `truncated: true` — it is not an error.
-When that happens the complete output is also written to a file and the
-result gains four fields:
+An MCP reply cannot be split, and a client closes the connection on a reply
+that is too large (a screenshot of an incompressible page can be tens of
+megabytes). So one reply carries at most
+`ToolDispatcher.maxInlineImageBytes` = **5,000,000 decoded image bytes**
+inline, summed over the whole reply: a top-level call, or every step of a
+`browser_batch`. The budget covers every result that
+`MCPServer.buildContentBlocks` would lift into an image block — a top-level
+`dataUrl` of the form `data:image/<type>;base64,<data>` (`InlineImage`, the one
+parser of that field). Today that is the `computer` `screenshot` and `zoom`
+results; no other tool returns one. Sizes are the decoded byte counts computed
+from the base64 length.
+
+The rule, applied by `ToolDispatcher.postProcess` to the results in step order:
+
+- An image whose size is at most what is left of the budget (5,000,000 minus
+  the bytes of the images already sent inline in this reply; an image that
+  exactly fills it fits) is sent inline, unchanged, and uses up its size.
+  `path` is present only if `save_to_disk` was requested.
+- Any other image — including one larger than the whole budget by itself —
+  is saved to `screenshots/` by the same save as `save_to_disk` (same naming,
+  retention and protection; see above), **whether or not `save_to_disk` was
+  requested**, and its `dataUrl` is removed, so no image block is sent and no
+  image data appears in any text block. Its result gets `path` (the saved
+  file) and `imageNote: "Image exceeded the inline size limit and was saved to
+  path."`. It uses none of the budget, so a later, smaller image in the same
+  batch is still sent inline if it fits what is left.
+- If that save fails (or the file is removed before the call returns), the
+  result gets `saveError` (the same messages as above) and an `imageNote`
+  saying the image exceeded the inline size limit and could not be saved. The
+  image is never sent inline as a fallback, and the call does not fail.
+
+Only PNG images can be saved (the `screenshots/` policy keeps `.png` files
+only); an over-limit image of another type gets `saveError` (`dataUrl has
+unexpected format …`). Files saved this way belong to the call's
+`SavedOutputStore.CallScope` like every other file of the call, so no prune
+removes them before the call returns and a returned `path` always names an
+existing file.
+
+The budget lives in the dispatcher's post-processing, not in
+`buildContentBlocks`, because moving an image needs the save, which needs the
+call's scope; `buildContentBlocks` then lifts whatever `dataUrl` is left,
+unchanged. `upload_image` is unaffected: an `imageId`'s bytes are kept in the
+extension background page when the screenshot is captured, not taken from
+the reply, so an image that was not sent inline can still be uploaded by its
+`imageId`.
+
+## Result data: inline result limit
+
+MCP clients refuse a tool reply of more than about 25,000 tokens, so every
+reply carries at most `ToolDispatcher.maxInlineTextBytes` = **50,000 bytes of
+result text**: the UTF-8 bytes of the result's JSON exactly as `MCPServer`
+encodes it into the reply's text block(s) (`MCPServer.jsonData`, the one reply
+encoder), without an image `dataUrl` that the lifter moves into an image block
+(images have their own budget; see
+[Result data: inline image limit](#result-data-inline-image-limit)). The limit
+applies to all 20 tools, to single calls and `browser_batch` steps alike, and
+to native-bridge results too: every successful result goes through
+`ToolDispatcher.postProcess`. Tool errors are bounded separately (see
+**Errors** below). `INLINE_RESULT_MAX_BYTES` in `src/shared/full-output.ts`
+mirrors the constant for the extension, which uses it only to decide when to
+attach the side channel below; `tests/contract/inline-limits-parity.test.ts`
+fails if the two (or the two copies of `FULL_OUTPUT_MAX`) differ.
+
+A result at or under the limit is sent byte for byte unchanged. A result over
+it is not sent, not even in part: it is saved to a file, and the reply
+carries in its place only the **retained fields** of the result plus the
+fields below. The one exception: before filing, the dispatcher costs that
+stand-in with a worst-case `fullOutputPath` (the store's directory and the
+longest name a save can get) and no file; a result that costs no more than
+its stand-in is sent unchanged, since filing it would save nothing, and no
+file is written. In practice that is only a small `browser_batch` step that
+does not fit what is left of the budget (a result over the whole limit on
+its own would need hundreds of short top-level fields).
 
 | Field                 | Type    | Meaning |
 |-----------------------|---------|---------|
-| `fullOutputPath`      | string  | Absolute path of the file. `read_page`: JSON of the tree (`.json`); `get_page_text`: the text (`.txt`). |
+| `fullOutputPath`      | string  | Absolute path of the file. |
 | `fullOutputBytes`     | number  | Size of the file in bytes. |
-| `fullOutputTruncated` | boolean | `true` when even the file hit its cap (5,000,000, see [Size cap](#result-data-full-output-of-truncated-reads) below). |
-| `fullOutputNote`      | string  | A short instruction for the agent on how to act on what it finds in the file. |
+| `fullOutputTruncated` | boolean | `true` when the saved content itself was cut at 5,000,000 (see [Size cap](#result-data-inline-result-limit) below). |
+| `fullOutputNote`      | string  | `The result exceeded the inline size limit and was saved to fullOutputPath.`, followed for `read_page`, `get_page_text` and `javascript_tool` by advice on acting on the file (see the per-tool notes below). In a `browser_batch` only the first over-limit result of each tool carries that advice; later ones of the same tool get the short sentence alone (`ToolDispatcher.OverLimitNotes`). |
 
-The fields appear together, only when the file was actually written and still
-exists when the call returns. If the write fails, or the file is gone by then
-(its session ended, or something outside the connector removed it), the result
-is the truncated inline result without them.
+The retained fields are every top-level field of the result whose value is
+`null`, a boolean, a number, or a string of at most 256 UTF-8 bytes
+(`ToolDispatcher.retainedStringMaxBytes`), except reserved `_` fields; plus,
+whatever their size, the dispatcher's own fields (`path`, `imageNote`,
+`saveError`, `fullOutput*`) and an image `dataUrl` the image budget already
+admitted. Arrays, objects and longer strings are dropped: `url`, `title`,
+`tabId`, `truncated`, `chars`, `method` or `total` survive; `root`, `text`,
+`requests` or `messages` do not. A result that is not an object keeps nothing.
 
-**No refs in the `read_page` file.** The saved tree is the same scope (same
-`ref_id` root, `depth` and `filter`) walked a second time without allocating
-refs: its nodes have `tagName`, `role`, `name`, `value?`, `attributes` and
-`children`, but no `refId`. The second walk allocates no refs and leaves both
-the background ref-map and the page-world registry untouched, so the inline
-result's refs stay valid. To act on an element found in the file, call `find`
-with its text, or `read_page` with `ref_id` set to a nearby element from the
-inline result. Because it is a second read, the file can differ slightly from
-the inline tree if the page changed in between. The second walk bounds
-itself: its size estimate counts attributes and `value`, each attribute value
-is cut to 2,000 characters with a visible `…[cut: N more chars]` marker (a
-`data:` URI in `src` can otherwise run to megabytes), and it stops after 3
-seconds on the page's clock, returning what it collected with
-`fullOutputTruncated: true`. If the second walk fails, has not finished after
-5 seconds, or returns no tree, the call still succeeds with the inline result
-and no file fields.
+**What is saved.** If the result carried the `_fullOutput` side channel
+(below) — `read_page`'s ref-free tree, `get_page_text`'s text,
+`javascript_tool`'s value — that is the file, saved once; nothing else of the
+result is saved. Otherwise the result's own JSON (as it would have been sent,
+without its inline image) is saved as `.json`, and for `read_page` with
+`refId` removed from every tree node first (`ToolDispatcher.withoutElementRefs`),
+so a saved `read_page` file never carries element refs.
 
-**Where and how long:** `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`,
-named `<mcpUuid>-read_page-<unix-ms>.json` or `<mcpUuid>-get_page_text-<unix-ms>.txt`
-(never anything derived from the page), written `0600` in a `0700` directory
-and excluded from backups (`SavedOutputPolicy.pageReads`). Files are deleted:
+**Save failure.** If the file cannot be written, the result gets its retained
+fields, `saveError` (`<tool>: could not save the result: <reason>`) and a
+`fullOutputNote` saying the result exceeded the inline size limit and could
+not be saved, so it is not in this reply, with advice on requesting less
+(only on the first such result of each tool in a batch). The content is never
+sent inline as a fallback, and the call does not fail. A file removed before
+the call returns (its session ended, or something outside the connector
+removed it) is reported the same way, with `saveError` `<tool>: the saved
+file was removed before the call returned: <path>`.
+
+**Errors.** A tool error carries no result to file, so its size is bounded
+instead, in one place (`ToolDispatcher.boundedErrorText` /
+`boundedErrorData`, `maxErrorTextBytes` = 4,000): the message, and `data`
+as JSON, are each cut at a code-point boundary to 4,000 UTF-8 bytes and end
+with `…[cut: N more bytes]`; cut `data` becomes that string. This applies to
+a top-level error (`[code] message` text and `_meta.data`, built by
+`MCPServer.toolErrorResult`; the JSON-RPC `-32603` internal-error message
+too) and to a `browser_batch` error or stop entry's `error.message` and
+`error.data`.
+
+**`read_page`.** The extension attaches `_fullOutput` when the inline tree
+was cut at `max_chars` (default 50,000, at most 5,000,000) and whenever the
+inline result's JSON is over the limit, so an over-limit result always has a
+ref-free tree to save. A cut tree whose result fits the limit stays inline
+with `truncated: true` and the four file fields, and its `fullOutputNote`
+(`ToolDispatcher.readPageCutNote`) says the complete, ref-free tree was saved
+and to act on an element there by calling `find` with its text, or
+`read_page` with `ref_id` set to a nearby element from the inline result. A
+result over the limit has no `root`: it keeps `truncated`, `chars`, and `url`
+and `title` each only when at most 256 bytes; its note says the saved tree
+has no element refs and to get refs by calling `find`, or `read_page` with
+`filter: "interactive"` or a `ref_id`, for a smaller part of the page. The
+upstream `max_chars` parameter is unchanged; a value whose tree would not fit
+the limit just produces a file.
+
+The saved tree is the same scope (same `ref_id` root, `depth` and `filter`)
+walked a second time without allocating refs: its nodes have `tagName`,
+`role`, `name`, `value?`, `attributes` and `children`, but no `refId`. The
+second walk allocates no refs and leaves both the background ref-map and the
+page-world registry untouched, so the inline result's refs stay valid.
+Because it is a second read, the file can differ slightly from the inline
+tree if the page changed in between. The second walk bounds itself: its size
+estimate counts attributes and `value`, each attribute value is cut to 2,000
+characters with a visible `…[cut: N more chars]` marker (a `data:` URI in
+`src` can otherwise run to megabytes), and it stops after 3 seconds on the
+page's clock, returning what it collected with `fullOutputTruncated: true`. If
+the second walk fails, has not finished after 5 seconds, or returns no tree,
+or its file cannot be written, a cut result that fits the limit is returned
+with no file fields (and no `saveError`: its tree is inline); a result over
+the limit is then saved as its own JSON with its refs removed (as is a
+`browser_batch` step that fits the limit but not what is left of it), or, if
+that file cannot be written either, gets `saveError` and no tree.
+
+**`get_page_text`.** The page-world function returns the visible text cut at
+5,000,000 UTF-8 bytes on a code-point boundary. When the result's JSON would
+be over the limit the extension sends no `text`: the result is
+`{ url, title, truncated: true }` with the text in `_fullOutput`, saved as
+`.txt`; `url` and `title` are kept whatever their length, since that result
+fits the limit. Its note says to act on something found there by calling
+`find` with its text, or `read_page` to get element refs. In a
+`browser_batch`, such a step that does not fit what is left of the budget
+keeps `url` and `title` only when each is at most 256 bytes, and a step whose
+whole result (text included) fits the limit but not what is left is saved as
+that result's JSON (`.json`, the text in its `text` field), like any other
+tool's.
+
+**`javascript_tool`.** The value is first serialised in the page world
+(`serializeValue`): arrays and objects are cut to their first 50 items or
+keys, values nested deeper than 6 levels become `"[Truncated]"`, cycles
+`"[Circular]"`, functions `"[Function: name]"`, bigints `"<n>n"`; dates,
+regexps and errors become strings or `{name, message}`. That serialised value
+is what is returned inline and what any file holds. The limit applies to the
+result actually sent, `{"result":<value>,"method":<method>}` (27 bytes more
+than the value's JSON for `eval`, 35 for `csp_fallback`): the page world
+returns a value whose own JSON is at most the limit (a cheap transfer guard),
+and the handler then checks the wrapped result with `exceedsInlineLimit` and,
+if it is over, turns it into the over-limit shape itself, so the app never
+has to file a `javascript_tool` result on its own. A result at most the limit
+is returned inline unchanged. Over it, both execution paths
+(`method: "eval"` and `method: "csp_fallback"`) return no part of the value:
+
+```json
+{ "result": { "_truncated": true, "originalSize": 22000002 }, "method": "eval" }
+```
+
+plus the four file fields. `originalSize` is the size in bytes of the value's
+JSON. The file holds the serialised value: a string result as plain text
+(`.txt`) rather than a JSON-escaped copy, any other value as its JSON
+(`.json`) — or as `.txt` when the 5,000,000-byte cap cuts it, because a cut
+JSON text is no longer JSON. Its note says to read the file for the value, or
+re-run with an expression that returns only the part needed. In a
+`browser_batch`, a step whose result fits the limit but not what is left of
+the budget is saved as its result's JSON instead (`.json`,
+`{"result":…,"method":…}`). The value crosses no size-limited hop on the way
+to the file: the `csp_fallback` path's `CustomEvent` is dispatched and handled
+in the page's main world (no structured clone), and both paths return the
+file content (at most 5,000,000 bytes) as the `executeScript` return value. A
+value whose JSON cannot be produced at all (`JSON.stringify` throws) still
+returns `{ _truncated: true, reason: "stringify-failed" }` with no file.
+
+The page world builds its result from own properties only (`full` is always
+an own property of its internal result, and its limits are read with
+`Object.getOwnPropertyDescriptor`), so a page that sets
+`Object.prototype.full` or `Object.prototype.fullMaxBytes` cannot inject a
+side channel; and the handler forwards `full` as `_fullOutput` only beside
+the `_truncated` sentinel, never beside an inline value.
+
+**Every other tool** (`read_network_requests` with bodies,
+`read_console_messages`, `find`, `tabs_context`, …): the result's JSON is the
+file.
+
+**`browser_batch`: one budget per reply, in step order.** The batch's own
+fields are charged first: the JSON of the batch result with `results` emptied
+(for example `{"results":[],"stoppedAt":3}`). Then each entry, in order,
+costs its JSON (`{"ok":true,"name":…,"result":…}`, the result without its
+inline image) plus the bytes of `,"step":<index>` (8 + the index's digits). An
+entry with a `result` that costs at most what is left is sent unchanged and
+uses that much. Otherwise (`ToolDispatcher.fitText`):
+
+- the entry its filed stand-in would make is costed first, with a worst-case
+  `fullOutputPath` and nothing saved;
+- if the entry costs no more than that stand-in, it is sent unchanged and no
+  file is written (filing it would save nothing);
+- otherwise its result is filed exactly as above.
+
+Either way what is sent is charged without admission (so a later, smaller
+step can still be sent inline): per step, the smaller of the entry and its
+worst-case stand-in, except a stand-in whose `saveError` is longer than the
+path it replaces. Entries without a `result` (error and stop entries, bounded
+as in **Errors** above) are always sent as they are and charged.
+
+**The batch reply ceiling.** The budget can be overrun only by text that must
+be sent whatever its size (the charges above made after it ran out, the error
+or stop entry, the batch's own fields), and that overrun grows with the
+number of steps. So after every step is processed and every file confirmed,
+the dispatcher measures the reply text the batch would make, exactly
+(`MCPServer.replyTextBytes`: the text blocks of `buildContentBlocks`'s own
+layout, image data not copied). Over `ToolDispatcher.maxBatchReplyTextBytes`
+= the limit + `batchCeilingMarginBytes` = **58,000 bytes**, the whole batch is
+saved to one file (`ToolDispatcher.fileWholeBatch`): the batch JSON
+(`{"results":[…],"stoppedAt":…}`) with every entry as it would have been
+sent — filed steps as their stand-ins, so the paths of the files already
+saved for single steps are in it and those files stay valid — step results
+without image data, `read_page` step results without element refs, and
+`"inlineImage": true` on each entry whose image is still sent. It is saved as
+`<mcpUuid>-browser_batch-<unix-ms>.json` through the same store and call scope.
+The reply's text is then one block holding only the batch's own fields
+(`stoppedAt` when the batch stopped), `steps` (the number of entries),
+`inlineImages` (how many images follow), the four file fields and
+`fullOutputNote` (`ToolDispatcher.batchSavedNote`: the batch reply exceeded
+the inline size limit and was saved; files saved for single steps remain
+valid and their paths are in it; the images after the text are those of the
+entries marked `inlineImage: true`, in step order). If that file cannot be
+written, the text holds `saveError` and `batchUnsavedNote` instead of the file
+fields. The images the image budget admitted are still sent, as image blocks
+right after that text block, in step order (they are already within their
+own 5,000,000-byte budget; dropping them would lose them, since they were
+not saved).
+
+**Exact accounting and worst case.** With one or more images the batch is
+laid out one text block per step (see
+[MCP content blocks for a batch with images](#mcp-content-blocks-for-a-batch-with-images)):
+each block is exactly the charged entry cost, and the trailing block of batch
+fields is 13 bytes (`"results":[],`) smaller than the charged batch fields
+(and absent when the batch has no other fields).
+Without images it is one block: the charged batch fields, the entries, and one
+comma between entries, each comma under-running its charged
+`,"step":<index>` (at least 9 bytes). So the reply's text never exceeds what
+was charged, plus a `saveError` and note substituted when a saved file
+vanishes before the call returns — and the ceiling check measures the actual
+text, those included. Worst case, therefore:
+
+- a single (non-batch) call: the limit (50,000 bytes), or the stand-in of a
+  result over it (its retained fields, a path and a note);
+- a `browser_batch`: **58,000 bytes** of text. A batch saved whole sends far
+  less: its stand-in is 126 bytes of JSON syntax and key names (113 without
+  `stoppedAt`) + the 359-byte note + the path + the digits of
+  `fullOutputBytes`, `inlineImages`, `steps` and `stoppedAt` — under 1,600
+  bytes even for a `PATH_MAX` path; with `saveError` it holds the 156-byte
+  unsaved note and the error message (which names at most a couple of paths)
+  instead of the note and file fields.
+
+**Where and how long:** `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`
+(the directory kept the name it had when it held page reads only), named
+`<mcpUuid>-<tool>-<unix-ms>.json` or `.txt` (a step without a tool name is
+`result`; a taken name gets a `-N` suffix; never anything derived from the
+page), written `0600` in a `0700` directory and excluded from backups
+(`SavedOutputPolicy.pageReads`). Files are deleted:
 
 1. when the MCP session that wrote them ends (worker session teardown, or exit
    of the `--mcp-stdio` process). The store records the session as ended under
    the same lock its writes take, so a tool call still in flight then saves
    nothing (its result has no file fields);
-2. by pruning on every write, by any session in the process: older than 1
-   hour, beyond 50 files, or beyond 100 MB in total, oldest first. Pruning
-   never deletes a file of a tool call that has not returned yet (the file
-   just written, earlier files of the same call — a `browser_batch` is one
-   call — and files of other calls in flight); those count against the caps,
-   so one call can exceed them. Once a call has returned, a later read, by
-   this or another session, can remove its file before the session ends. The
+2. by pruning on every write, oldest first: older than 1 hour (any
+   session's), beyond 50 files of the writing session (the count cap counts
+   and removes only that session's own files, so one session's many saves —
+   a 55-step batch, a busy agent — never push out another session's unread
+   files), or beyond 100 MB in total across all sessions. Pruning never
+   deletes a file of a tool call that has not returned yet (the file just
+   written, earlier files of the same call — a `browser_batch` is one call —
+   and files of other calls in flight); those count against the caps, so one
+   call can exceed them. Once a call has returned, a later save of the same
+   session can remove its file by count, and any session's by age or total
+   size, before the session ends. The
    files are written like screenshots (hidden temp file, then an exclusive
    rename; see above), and pruning also removes leftover hidden temp files
    older than 1 hour;
@@ -500,29 +759,45 @@ and excluded from backups (`SavedOutputPolicy.pageReads`). Files are deleted:
    worker's start, which holds the full text of a save that a crash or kill
    cut off between write and rename.
 
-**The side channel.** The extension carries the full content to the app in
-one reserved result field, `_fullOutput: { content: string, ext: "json" | "txt",
-truncated: boolean }`, attached only when the inline result is truncated. The
-Swift `ToolDispatcher` always removes `_fullOutput` before a result goes to
-the MCP client — at the top level of every tool result and inside every
-`browser_batch` step result — writes `content` through `SavedOutputStore`, and
-adds the four fields above. A `_fullOutput` that is malformed or arrives on
-another tool is removed and nothing is written. The wire envelope is
-unchanged; results are opaque to it.
+**The side channel.** The extension carries the content to save to the app
+in one reserved result field, `_fullOutput: { content: string, ext: "json" | "txt",
+truncated: boolean }` (`FullOutput` in `src/shared/full-output.ts`):
+`read_page` attaches it when its tree was cut or its result is over the
+limit; `get_page_text` and `javascript_tool` only when over the limit, in
+place of their content. The Swift `ToolDispatcher` always removes
+`_fullOutput` before a result goes to the MCP client — at the top level of
+every tool result and inside every `browser_batch` step result — writes
+`content` through `SavedOutputStore`, and adds the four fields above. A
+`_fullOutput` on a tool other than those three is removed and nothing is
+written. A malformed one (not an object, `content` not a string, `ext` not
+`json` / `txt`) is removed and nothing is written; on `read_page` (whose tree
+is inline) silently, but on `get_page_text` and `javascript_tool`, whose
+content is only in the side channel, the result gets `saveError`
+(`<tool>: could not save the result: the extension sent a malformed
+_fullOutput field`) and the could-not-be-saved note, never an
+empty-looking success. The wire envelope is unchanged; results are opaque
+to it.
 
 **Size cap.** One plain constant, `FULL_OUTPUT_MAX` = 5,000,000
-(`src/extension/dom/full-output.ts`), whatever else is in the response and
-however many reads a `browser_batch` holds — every truncated read gets its
-own file:
+(`src/shared/full-output.ts`), whatever else is in the response and
+however many results a `browser_batch` holds — every filed result gets its
+own file. The extension applies it, and the app re-applies it to every
+`_fullOutput` it saves (`ToolDispatcher.fullOutputMax`, in the same units:
+UTF-16 code units for `read_page`, UTF-8 bytes otherwise; cut at a code-point
+boundary, a cut JSON content saved as `.txt`, `fullOutputTruncated: true`), so
+a forged side channel cannot make the app write more:
 
-- `get_page_text`: the file holds at most 5,000,000 bytes of UTF-8, cut at a
-  code-point boundary (never inside a multi-byte sequence or a surrogate pair).
+- `get_page_text` and `javascript_tool`: the file holds at most 5,000,000
+  bytes of UTF-8, cut at a code-point boundary (never inside a multi-byte
+  sequence or a surrogate pair).
 - `read_page`: the file holds at most 5,000,000 characters (JavaScript string
   length) of JSON. A longer tree is cut in document order and the open brackets
   are closed, so the file is always valid JSON.
+- A result saved as its own JSON is saved whole (it already arrived whole
+  from the extension; `fullOutputTruncated: false`).
 
 Content longer than the cap is cut and reported with `fullOutputTruncated:
-true`. The file is attached only when it holds more than the inline result.
+true`.
 
 ## Known information leaks
 
@@ -537,7 +812,8 @@ so they are not mistaken for accidental:
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
 | `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `RefStaleError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts` and `src/extension/dom/ref-resolver.ts`. |
-| `read_page` / `get_page_text` full-output files | When a read is truncated, the complete tree or page text of that tab (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON) is written to `Caches/page-reads/` in the app's sandbox container, so it sits on disk outside the conversation. | Low | The content is what the tool already reads; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files / 100 MB; any session's read can prune another's older file, but never one of a call that has not returned), or by the worker's startup sweep. See [Result data: full output of truncated reads](#result-data-full-output-of-truncated-reads). |
+| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists. The complete tree of a `read_page` cut at `max_chars` is written there too. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
+| `computer` screenshot files over the inline image limit | A `screenshot` / `zoom` image that does not fit the reply's 5,000,000-byte inline image budget is written to `Caches/screenshots/` in the app's sandbox container even though the client did not pass `save_to_disk`, so pixels of the tab sit on disk outside the conversation. | Low | The image is what the tool already captured; it is saved instead of being sent, and the client gets the path. Same handling as `save_to_disk` files: `0600`, excluded from backups, named from the `imageId`, pruned at 24 h / 100 files (never while the call that wrote it is in flight). See [Result data: inline image limit](#result-data-inline-image-limit). |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
 If a future surface adds a higher-severity leak (e.g. cross-origin DOM
@@ -557,7 +833,7 @@ graceful failures or partial results rather than wire-level errors.
 
 | Limitation                                          | Affected tools                                          | Behavior |
 |-----------------------------------------------------|---------------------------------------------------------|----------|
-| **Very large responses cost one native round-trip per 512 KiB** | Any tool with a multi-MB result (`browser_batch` with screenshots or page reads, big `read_page` / `get_page_text`, `computer` screenshots) | No message size limit applies (see [Fragment layer](#fragment-layer)), but the extension sends a response's fragments one at a time, each acked by the appex before the next, so a 20 MiB response is ~40 sequential `port.postMessage` → appex → mailbox round-trips. If one fragment cannot be delivered the call fails at once with an `internal_error` naming the cause, rather than at the 30 s request timeout; if the native port dropped, that error response goes out right after the extension reconnects. Responses over the 256 MiB safety ceiling are refused the same way, and an MCP result over it (worker → shim) fails only that request with a JSON-RPC error. A large *request* (a long `javascript_tool` text, `upload_image`) sent while Safari is cold-launching has not been verified on device; see [Sending](#sending). |
+| **Very large responses cost one native round-trip per 512 KiB** | Any tool with a multi-MB result (`browser_batch` with screenshots or page reads, big `read_page` / `get_page_text` / `javascript_tool`, `computer` screenshots) | No message size limit applies (see [Fragment layer](#fragment-layer)), but the extension sends a response's fragments one at a time, each acked by the appex before the next, so a 20 MiB response is ~40 sequential `port.postMessage` → appex → mailbox round-trips. If one fragment cannot be delivered the call fails at once with an `internal_error` naming the cause, rather than at the 30 s request timeout; if the native port dropped, that error response goes out right after the extension reconnects. Responses over the 256 MiB safety ceiling are refused the same way, and an MCP result over it (worker → shim) fails only that request with a JSON-RPC error. The MCP reply to the client carries at most 5,000,000 decoded bytes of images and 50,000 bytes of result text inline; larger images and results are saved to disk and returned as a path and a note (see [Result data: inline image limit](#result-data-inline-image-limit) and [Result data: inline result limit](#result-data-inline-result-limit)), so transport of a multi-MB result from the extension still costs these round-trips even when it does not go into the reply. A large *request* (a long `javascript_tool` text, `upload_image`) sent while Safari is cold-launching has not been verified on device; see [Sending](#sending). |
 | **SPA `history.pushState` does not fire `tabs.onUpdated`** | `read_page`, `find`, `computer` (any `ref`-based action) | The background ref-map clears on top-frame URL changes via `tabs.onUpdated`'s `changeInfo.url`. Single-page applications that route via `history.pushState` / `replaceState` do **not** fire that event, so refs allocated against the pre-pushState DOM remain in the map. They will fail at use-time with `code: "ref_stale"` if the element is gone (graceful degradation), but the model may need to re-call `read_page` / `find` after a SPA route change. There is no `webNavigation` permission in the manifest by design. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors) for the full taxonomy. |
 | **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
 | **`read_network_requests` buffer persists across navigation; `limit` returns newest** | `read_network_requests` | **Safari divergence from Chrome connector.** The per-tab network capture buffer is **not** cleared on navigation, including cross-domain navigation. Entries from before a navigate remain readable until the caller passes `clear: true` or the tab closes. The Chrome connector auto-clears on cross-domain navigation; this connector intentionally does not, since agents typically benefit from seeing pre-navigation requests alongside post-navigation ones. `limit: N` returns the **N most recent** requests (the tail of the FIFO buffer — equivalent to `slice(-N)`), not the N oldest. To get the oldest N entries, drain without a limit and slice client-side. |
@@ -1040,7 +1316,11 @@ for pre-IPC validation must be aware those keywords pass through unchecked.
   upstream tool description (separated by a blank line). Used when
   Safari behavior diverges from the description's wording (e.g.
   `tabs_context` returns all profile tabs, `switch_browser` is
-  unsupported single-instance).
+  unsupported single-instance). `ToolRegistry.applyAddendum` ends every
+  tool's Safari note — with or without an addendum — with the one shared
+  `ToolRegistry.inlineLimitNote`, which states the 50,000-byte inline
+  result limit and the fields of a filed result (see
+  [Result data: inline result limit](#result-data-inline-result-limit)).
 
 - **`safariSchemaOverlays`** — per-tool `inputSchema` deltas applied
   via the `SchemaOverlay` / `PropertyOverlay` value types. The
@@ -1109,19 +1389,39 @@ in the array is one of:
 ```
 
 Each successful step's `result` is post-processed exactly like the same tool
-called on its own: truncated page reads get their `fullOutput*` file fields,
-and screenshots / zooms with `save_to_disk: true` are saved and get `path` (or
+called on its own: a `_fullOutput` is saved and gets its `fullOutput*` file
+fields, and screenshots / zooms with `save_to_disk: true` are saved and get `path` (or
 `saveError`; see [Result data: `computer` screenshot with `save_to_disk`](#result-data-computer-screenshot-with-save_to_disk)).
+The steps share the reply's one inline image budget and one inline text
+budget, each in step order: an image over what is left is saved and gets
+`path` + `imageNote` instead of being sent (see
+[Result data: inline image limit](#result-data-inline-image-limit)), and a
+step whose entry is over what is left of the 50,000 bytes of text is saved
+and replaced by its retained fields, file fields and note, unless it is no
+larger than that replacement (see
+[Result data: inline result limit](#result-data-inline-result-limit)). Only
+the first over-limit step of each tool carries that tool's advice in its
+`fullOutputNote`. An error or stop entry's `message` and `data` are bounded
+to 4,000 bytes each. A batch whose reply text would still exceed 58,000 bytes
+is saved whole and replaced by one stand-in (see "The batch reply ceiling"
+there).
 `results[i]` belongs to `actions[i]`, including a stop entry (an `invalid_url`
 navigate stop sits at the navigate's index). A step without a `name` still has
-`_fullOutput` removed; a result that is not an object passes through unchanged.
+`_fullOutput` removed (and if filed, its file is named `…-result-…`); a result
+that is not an object passes through unchanged unless it does not fit the text
+budget, when it is filed like any other.
 
 The whole batch is one call for saved files: every step is saved first, and no
-prune removes any of the batch's files until it returns, even past the
-50-file / 100 MB cap for page reads. Then every saved file is checked: a step
-whose file no longer exists loses its `fullOutput*` fields, or for a screenshot
-its `path`, which becomes `saveError` (`computer.screenshot: the saved file was
-removed before the call returned: <path>`). A returned path always named an
+prune removes any of the batch's files until it returns, even past the caps
+of the `page-reads/` folder (50 files per session, 100 MB in all) or the
+100-file cap of the `screenshots/` folder. Then every saved file is checked: a step whose file no
+longer exists loses its file fields — a `read_page` whose cut tree is still
+inline simply has none, any other filed result gets `saveError` (`<tool>: the
+saved file was removed before the call returned: <path>`) and the
+could-not-be-saved `fullOutputNote` — or for a screenshot its `path`, which
+becomes `saveError` (`computer.screenshot: the saved file was removed before
+the call returned: <path>`; an image saved for being over the inline limit
+also gets the could-not-be-saved `imageNote`). A returned path always named an
 existing file when the batch returned.
 
 ### MCP content blocks for a batch with images
@@ -1129,7 +1429,9 @@ existing file when the batch returned.
 A batch in which no step's result has an image `dataUrl` is returned like any
 other tool result: one text block holding the whole result as JSON. When at
 least one step's result has a top-level `dataUrl` of the form
-`data:image/<type>;base64,<data>` (a `computer` screenshot or zoom), the
+`data:image/<type>;base64,<data>` (a `computer` screenshot or zoom that fit
+the reply's [inline image limit](#result-data-inline-image-limit); an image
+over it has already lost its `dataUrl` and gained `path` + `imageNote`), the
 content is instead, in step order:
 
 1. for each entry of `results`, one text block whose JSON is that entry plus
@@ -1144,6 +1446,13 @@ So an image always belongs to the step in the text block just before it, and
 no base64 image data is left in any text block. This is the same lifter that
 turns a top-level `dataUrl` into a text block plus an image block
 (`MCPServer.buildContentBlocks`).
+
+A batch saved whole for exceeding the reply ceiling is instead one text block
+(its stand-in) followed by one image block per image the image budget
+admitted, in step order: those of the entries marked `"inlineImage": true` in
+the saved file. The dispatcher hands those images to the lifter in the
+reserved stand-in field `_inlineImages` (`MCPServer.filedBatchImagesField`),
+which the lifter removes; it never appears in a text block.
 
 ### `waitedForLoad` flag
 

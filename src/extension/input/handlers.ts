@@ -18,7 +18,14 @@ import {
     RefUnknownError,
     TabNotFoundError
 } from '../../errors';
-import { type RefMap, validateRefId } from '../../shared';
+import {
+    FULL_OUTPUT_MAX,
+    type FullOutput,
+    INLINE_RESULT_MAX_BYTES,
+    type RefMap,
+    exceedsInlineLimit,
+    validateRefId
+} from '../../shared';
 import { isObject } from '../../utils';
 import {
     type InjectedFormInputArgs,
@@ -149,8 +156,8 @@ interface JavascriptToolParams {
 }
 
 interface JavascriptToolResult {
-    result?: unknown
-    error?:  { name: string, message: string }
+    result?:      unknown
+    error?:       { name: string, message: string }
     /**
      * Which page-world path produced this result, surfaced to the wire so the
      * model can distinguish them. The Safari-effective `javascript_tool`
@@ -162,7 +169,14 @@ interface JavascriptToolResult {
      * `via` discriminator (`'eval'` / `'script-tag'`) onto these wire values
      * instead of consuming it silently.
      */
-    method:  'eval' | 'csp_fallback'
+    method:       'eval' | 'csp_fallback'
+    /**
+     * Reserved side channel (see `src/shared/full-output.ts`): the value
+     * (as serialised for the reply) when `result` is the over-limit sentinel
+     * `{ _truncated: true, originalSize }`, and only then. Never reaches the
+     * MCP client — the app saves it and adds `fullOutputPath` & co.
+     */
+    _fullOutput?: FullOutput
 }
 
 /**
@@ -224,7 +238,7 @@ function parseJavascriptParams(raw: unknown): JavascriptToolParams {
 export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<JavascriptToolResult> {
     return async (rawParams: unknown, _ctx: { mcpUuid: string }): Promise<JavascriptToolResult> => {
         const { text, tabId } = parseJavascriptParams(rawParams);
-        const args: InjectedJavascriptArgs = { text };
+        const args: InjectedJavascriptArgs = { text, maxInlineBytes: INLINE_RESULT_MAX_BYTES, fullMaxBytes: FULL_OUTPUT_MAX };
         // H-04: `javascriptInjected` returns `InjectedJavascriptResult` synchronously
         // on the primary `(0, eval)(text)` path and `Promise<InjectedJavascriptResult>`
         // on the CSP-fallback path. `chrome.scripting.executeScript` awaits Promise
@@ -244,10 +258,45 @@ export function buildJavascriptHandler(deps: InputHandlerDeps): (params: unknown
         }
         const result = unwrapFrame(frames, 'javascript_tool', tabId);
         const method = viaToMethod(result.via);
-        if(result.ok) {
-            return { result: result.result, method };
+        if(!result.ok) {
+            return { error: result.error, method };
         }
-        return { error: result.error, method };
+        const out: JavascriptToolResult = { result: result.result, method };
+        if(isOverLimitSentinel(result.result)) {
+            // The page-world function already cut `full.content` at
+            // FULL_OUTPUT_MAX UTF-8 bytes on a code-point boundary. `full`
+            // is forwarded ONLY beside the sentinel: anywhere else it is not
+            // ours (a hostile page can forge it) and is dropped.
+            if(result.full !== undefined) {
+                out._fullOutput = result.full;
+            }
+            return out;
+        }
+        // The page world measured the value alone; what is sent is the
+        // wrapped result, a few bytes larger. Decide on that, so a value in
+        // the gap goes to a file like any other over-limit value.
+        return exceedsInlineLimit(out) ? overLimitResult(result.result, method) : out;
+    };
+}
+
+/** True when `value` is the page world's over-limit sentinel `{ _truncated: true, … }`. */
+function isOverLimitSentinel(value: unknown): boolean {
+    return isObject(value) && value._truncated === true;
+}
+
+/**
+ * The over-limit result for a value the page world returned inline (its JSON
+ * fits the inline limit on its own, so it is never cut): the sentinel and the
+ * value as the `_fullOutput` side channel, in the page world's format — a
+ * string as itself (`txt`), anything else as its JSON (`json`).
+ */
+function overLimitResult(value: unknown, method: JavascriptToolResult['method']): JavascriptToolResult {
+    const json = JSON.stringify(value);
+    const isText = typeof value === 'string';
+    return {
+        result:      { _truncated: true, originalSize: new TextEncoder().encode(json).length },
+        method,
+        _fullOutput: { content: isText ? value : json, ext: isText ? 'txt' : 'json', truncated: false },
     };
 }
 

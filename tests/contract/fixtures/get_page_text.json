@@ -28,7 +28,7 @@
       }
     },
     {
-      "name": "truncated-with-full-output",
+      "name": "over-limit-with-full-output",
       "request": {
         "v": 2,
         "id": "00000000-0000-4000-8000-000000000051",
@@ -45,7 +45,6 @@
         "kind": "tool_response",
         "ok": true,
         "result": {
-          "text": "Example body",
           "url": "https://example.com",
           "title": "Example",
           "truncated": true,

@@ -19,13 +19,16 @@
  */
 
 import { InvalidParamsError, InvariantViolationError, RefStaleError, RefUnknownError, TabNotFoundError } from '../../errors';
-import { type RefMap, type ToolHandlerContext, validateRefId } from '../../shared';
-import { isObject } from '../../utils';
 import {
     FULL_OUTPUT_MAX,
     type FullOutput,
-    serializeTreeWithinBudget
-} from './full-output';
+    exceedsInlineLimit,
+    type RefMap,
+    type ToolHandlerContext,
+    validateRefId
+} from '../../shared';
+import { isObject } from '../../utils';
+import { serializeTreeWithinBudget } from './full-output';
 import {
     type InjectedFindArgs,
     type InjectedFindResult,
@@ -126,14 +129,16 @@ interface ReadPageResult {
     chars:        number
     url:          string
     title:        string
-    /** Reserved side channel; see `./full-output.ts`. Only when truncated. */
+    /**
+     * Reserved side channel; see `src/shared/full-output.ts`. Only when the
+     * tree is truncated or the result is over the inline limit.
+     */
     _fullOutput?: FullOutput
 }
 
 const DEFAULT_DEPTH = 15;
 const DEFAULT_MAX_CHARS = 50_000;
 const FIND_LIMIT = 20;
-const GET_PAGE_TEXT_MAX = 100_000;
 /**
  * Upper bound on the recursion depth `read_page` will inject into the page.
  *
@@ -518,18 +523,31 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
             url:       result.url,
             title:     result.title,
         };
-        if(out.truncated) {
-            const full = await fullTreeWithinLimits(deps, parsed.tabId, args);
-            if(full !== undefined) {
-                out._fullOutput = full;
-            }
-        }
-        return out;
+        const full = await fullTreeIfNeeded(deps, parsed.tabId, args, out);
+        return full === undefined ? out : { ...out, _fullOutput: full };
     };
 }
 
 /**
- * Pass 2 for a truncated `read_page`, bounded in size (`FULL_OUTPUT_MAX`
+ * The ref-free full tree for `_fullOutput`, read when the inline tree was
+ * cut, and whenever the inline result is over the inline limit: the app then
+ * sends no tree, and the file it saves must be this ref-free tree, never the
+ * ref-bearing inline one. `undefined` = attach nothing.
+ */
+function fullTreeIfNeeded(
+    deps: DomHandlerDeps,
+    tabId: number,
+    args: InjectedReadPageArgs,
+    inline: ReadPageResult
+): Promise<FullOutput | undefined> {
+    if(!inline.truncated && !exceedsInlineLimit(inline)) {
+        return Promise.resolve(undefined);
+    }
+    return fullTreeWithinLimits(deps, tabId, args);
+}
+
+/**
+ * Pass 2 for a truncated or over-limit `read_page`, bounded in size (`FULL_OUTPUT_MAX`
  * characters of JSON) and time (the page-world deadline plus the handler
  * backstop). `undefined` = attach nothing.
  */
@@ -566,7 +584,7 @@ function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLim
 }
 
 /**
- * Full-output second pass for a truncated `read_page`.
+ * Full-output second pass for a truncated or over-limit `read_page`.
  *
  * Walks the same scope (same root, depth, filter) again in plain mode within
  * `FULL_OUTPUT_MAX` characters and the page-world time limit. Plain mode
@@ -576,7 +594,8 @@ function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLim
  *
  * Best-effort: any failure returns `undefined` and the caller returns the
  * first pass's result unchanged. So does an empty plain tree. The page may
- * change between the passes.
+ * change between the passes. (An over-limit result without this tree is
+ * saved by the app from the inline tree with every `refId` removed.)
  */
 async function readFullTree(
     deps: DomHandlerDeps,
@@ -612,12 +631,17 @@ async function readFullTree(
 
 interface GetPageTextParams { tabId: number }
 
+/**
+ * A `get_page_text` result. Over the inline result limit it has no `text`:
+ * the text travels in `_fullOutput` only (the app saves it to a file and
+ * would not send it inline anyway), and `truncated` is `true`.
+ */
 interface GetPageTextResult {
-    text:         string
+    text?:        string
     url:          string
     title:        string
     truncated:    boolean
-    /** Reserved side channel; see `./full-output.ts`. Only when truncated. */
+    /** Reserved side channel; see `src/shared/full-output.ts`. Only over the inline limit. */
     _fullOutput?: FullOutput
 }
 
@@ -635,7 +659,7 @@ function parseGetPageTextParams(raw: unknown): GetPageTextParams {
 export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: unknown) => Promise<GetPageTextResult> {
     return async (rawParams: unknown, _ctx: unknown): Promise<GetPageTextResult> => {
         const { tabId } = parseGetPageTextParams(rawParams);
-        const args: InjectedGetPageTextArgs = { maxChars: GET_PAGE_TEXT_MAX, fullMaxBytes: FULL_OUTPUT_MAX };
+        const args: InjectedGetPageTextArgs = { maxChars: FULL_OUTPUT_MAX };
         let frames: ExecuteScriptFrameResult<InjectedGetPageTextResult>[];
         try {
             frames = await callExecuteScript(deps, tabId, getPageTextInjected, [args]);
@@ -645,15 +669,19 @@ export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown,
             }
             throw err;
         }
-        const { full, ...result } = unwrapFrame(frames, 'get_page_text', tabId);
-        const out: GetPageTextResult = result;
-        // The page-world function already cut `full.text` at FULL_OUTPUT_MAX
-        // UTF-8 bytes on a code-point boundary. Attach only when the file
-        // would hold more than the inline text.
-        if(result.truncated && full !== undefined && full.text.length > result.text.length) {
-            out._fullOutput = { content: full.text, ext: 'txt', truncated: full.truncated };
+        const result = unwrapFrame(frames, 'get_page_text', tabId);
+        if(!exceedsInlineLimit(result)) {
+            return result;
         }
-        return out;
+        // The page-world function already cut the text at FULL_OUTPUT_MAX
+        // UTF-8 bytes on a code-point boundary (`truncated` says whether it
+        // did). Over the inline limit the text goes only to the file.
+        return {
+            url:         result.url,
+            title:       result.title,
+            truncated:   true,
+            _fullOutput: { content: result.text, ext: 'txt', truncated: result.truncated },
+        };
     };
 }
 

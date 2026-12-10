@@ -338,22 +338,15 @@ describe('browser_batch — navigate wait', () => {
     });
 });
 
-describe('browser_batch — full outputs of several truncated reads', () => {
+describe('browser_batch — full outputs of several over-limit reads', () => {
     /** A real `get_page_text` handler over a page of `chars` ASCII characters per tab. */
     function pageTextHandler(charsByTab: Record<string, number>): (params: unknown, ctx: ToolHandlerContext) => Promise<unknown> {
         const browser = createMockBrowserApi({
             executeScriptStub: (details: { target: { tabId: number } }) => {
                 const full = 'x'.repeat(charsByTab[details.target.tabId.toString()] ?? 0);
-                const truncated = full.length > 100_000;
-                // The page-world function caps `full` at 5,000,000 bytes (ASCII here).
+                // The page-world function cuts the text at 5,000,000 bytes (ASCII here).
                 return [{
-                    result: {
-                        text:  full.slice(0, 100_000),
-                        url:   '',
-                        title: '',
-                        truncated,
-                        ...(truncated ? { full: { text: full.slice(0, 5_000_000), truncated: full.length > 5_000_000 } } : {}),
-                    },
+                    result: { text: full.slice(0, 5_000_000), url: '', title: '', truncated: full.length > 5_000_000 },
                 }];
             },
         });
@@ -365,7 +358,7 @@ describe('browser_batch — full outputs of several truncated reads', () => {
         return ((entry as { result?: Record<string, unknown> }).result?._fullOutput) as Side | undefined;
     }
 
-    it('gives every truncated read its full file, however many reads the batch has', async () => {
+    it('gives every over-limit read its full file, however many reads the batch has', async () => {
         const lookup = makeLookup({ get_page_text: pageTextHandler({ '1': 6_000_000, '2': 6_000_000, '3': 6_000_000, '4': 6_000_000 }) });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [1, 2, 3, 4].map(tabId => ({ name: 'get_page_text', input: { tabId } })),
@@ -381,7 +374,7 @@ describe('browser_batch — full outputs of several truncated reads', () => {
         }
     });
 
-    it('leaves a read that was not truncated without a file, and does not disturb the others', async () => {
+    it('leaves a read under the inline limit without a file, and does not disturb the others', async () => {
         const lookup = makeLookup({ get_page_text: pageTextHandler({ '1': 10, '2': 6_000_000 }) });
         const result = await buildBrowserBatchHandler(lookup)({
             actions: [{ name: 'get_page_text', input: { tabId: 1 } }, { name: 'get_page_text', input: { tabId: 2 } }],

@@ -12,6 +12,10 @@
  */
 import { describe, expect, it } from 'bun:test';
 import { type InjectedJavascriptResult, javascriptInjected } from '@/extension/input/injected-javascript';
+import { INLINE_RESULT_MAX_BYTES } from '@/shared';
+
+/** The production inline limit, as the handler passes it. */
+const CAP = INLINE_RESULT_MAX_BYTES;
 
 /**
  * H-04 changed `javascriptInjected` to return `InjectedJavascriptResult |
@@ -46,7 +50,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const root = globalThis as Record<string, unknown>;
         root.__test_throwing_getter = obj;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_getter' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_getter', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             const serialized = result.result as Record<string, unknown>;
             expect(serialized.ok).toBe(1);
@@ -87,7 +91,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_hostile_proxy = hostile;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_hostile_proxy' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_hostile_proxy', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             // Either the [Throwing getter] placeholder (Object.keys threw)
             // or the [Serialization failed] top-level marker — both are
@@ -114,7 +118,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_throwing_fn_name = fn;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_fn_name' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_fn_name', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             // Fall back to the anonymous tag; the entry survived.
             expect(result.result).toBe('[Function: anonymous]');
@@ -134,7 +138,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_throwing_err = e;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_err' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_throwing_err', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             const serialized = result.result as { name: string, message: string };
             expect(serialized.name).toBe('Error');
@@ -148,7 +152,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const root = globalThis as Record<string, unknown>;
         root.__test_plain = { a: 1, b: 'two', c: [1, 2, 3], d: { nested: true } };
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_plain' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_plain', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             expect(result.result).toEqual({ a: 1, b: 'two', c: [1, 2, 3], d: { nested: true } });
         } finally {
@@ -166,7 +170,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         });
         root.__test_ownkeys_throw = hostile;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_ownkeys_throw' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_ownkeys_throw', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             expect(result.result).toBe('[Throwing getter]');
         } finally {
@@ -178,27 +182,45 @@ describe('javascriptInjected serializeValue defensive guards', () => {
     //
     // Without this cap a buggy or hostile-page eval can return a multi-MB
     // structure that flows through `executeScript` → IPC → JSON-RPC
-    // unbounded. We replace results larger than 256 KB with a sentinel
-    // `{ _truncated: true, originalSize: N }` so the model gets a clear
-    // signal to refine its query.
+    // unbounded. A result whose JSON is larger than the inline limit
+    // (`maxInlineBytes`, the shared INLINE_RESULT_MAX_BYTES) becomes
+    // `{ _truncated: true, originalSize: N }` with no part of the value
+    // inline; the full value travels separately in `full` (see the
+    // full-output tests below).
 
-    it('replaces a >256 KB serialized result with a truncation sentinel (fix #3)', () => {
+    it('replaces an over-limit serialized result with the sentinel and no preview (fix #3)', () => {
         const root = globalThis as Record<string, unknown>;
         // The inner serializer (serializeValue) caps arrays/objects at
-        // depth/breadth, but does NOT truncate primitive strings. A 300 KB
+        // depth/breadth, but does NOT truncate primitive strings. A long
         // string survives the inner walk and reaches `capResult`, which
         // is what the cap exists to protect against.
-        const huge = 'x'.repeat(300 * 1024);
+        const huge = 'x'.repeat(CAP);
         root.__test_huge_result = huge;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_huge_result' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_huge_result', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
-            const r = result.result as { _truncated?: boolean, originalSize?: number };
-            expect(r._truncated).toBe(true);
-            expect(typeof r.originalSize).toBe('number');
-            expect((r.originalSize ?? 0) > 256 * 1024).toBe(true);
+            // JSON of the string: the characters plus two quotes.
+            expect(result.result).toEqual({ _truncated: true, originalSize: CAP + 2 });
+            // No fullMaxBytes → no full value.
+            expect(result.full).toBeUndefined();
         } finally {
             delete root.__test_huge_result;
+        }
+    });
+
+    it('keeps a result of exactly the limit of JSON inline (cap is inclusive); one byte more is not', () => {
+        const root = globalThis as Record<string, unknown>;
+        root.__test_at_cap = 'x'.repeat(CAP - 2);
+        try {
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_at_cap', maxInlineBytes: CAP, fullMaxBytes: 5_000_000 }));
+            expect(result.result).toBe(root.__test_at_cap);
+            expect(result.full).toBeUndefined();
+            root.__test_at_cap = 'x'.repeat(CAP - 1);
+            const over = expectSync(javascriptInjected({ text: 'globalThis.__test_at_cap', maxInlineBytes: CAP, fullMaxBytes: 5_000_000 }));
+            expect(over.result).toEqual({ _truncated: true, originalSize: CAP + 1 });
+            expect(over.full).toEqual({ content: 'x'.repeat(CAP - 1), ext: 'txt', truncated: false });
+        } finally {
+            delete root.__test_at_cap;
         }
     });
 
@@ -206,7 +228,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
         const root = globalThis as Record<string, unknown>;
         root.__test_small_result = { a: 1, b: 'two' };
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_small_result' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_small_result', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             // Verbatim — no truncation sentinel.
             expect(result.result).toEqual({ a: 1, b: 'two' });
@@ -219,7 +241,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
     //
     // `capResult` returns two distinct sentinels:
     //   1. `{ _truncated: true, originalSize: N }` — value serialized fine
-    //      but exceeded the 256 KB cap (covered by the fix #3 tests above).
+    //      but exceeded the inline limit (covered by the fix #3 tests above).
     //   2. `{ _truncated: true, reason: 'stringify-failed' }` — `JSON.stringify`
     //      itself threw. This branch exists as a defense-in-depth: even
     //      though `serializeValue` flattens primitives and converts
@@ -250,7 +272,7 @@ describe('javascriptInjected serializeValue defensive guards', () => {
             throw new TypeError('Converting circular structure to JSON');
         }) as typeof JSON.stringify;
         try {
-            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_stringify_target' }));
+            const result = expectSync(javascriptInjected({ text: 'globalThis.__test_stringify_target', maxInlineBytes: CAP }));
             expect(result.ok).toBe(true);
             // The other sentinel shape would carry `originalSize`; this one
             // carries `reason: 'stringify-failed'`.
@@ -259,6 +281,85 @@ describe('javascriptInjected serializeValue defensive guards', () => {
             JSON.stringify = originalStringify;
             delete root.__test_stringify_target;
         }
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Full-output side channel: an over-limit result returns only the
+// `{ _truncated, originalSize }` sentinel inline and the full value (cut at
+// `fullMaxBytes` UTF-8 bytes) in `full`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('javascriptInjected full-output side channel (eval path)', () => {
+    function evalGlobal(value: unknown, fullMaxBytes?: number): InjectedJavascriptResult {
+        const root = globalThis as Record<string, unknown>;
+        root.__test_full_value = value;
+        try {
+            const args = fullMaxBytes === undefined
+                ? { text: 'globalThis.__test_full_value', maxInlineBytes: CAP }
+                : { text: 'globalThis.__test_full_value', maxInlineBytes: CAP, fullMaxBytes };
+            return expectSync(javascriptInjected(args));
+        } finally {
+            delete root.__test_full_value;
+        }
+    }
+
+    it('saves a string result as its own text (txt), whole when under fullMaxBytes', () => {
+        const value = 'a'.repeat(400_000);
+        const result = evalGlobal(value, 5_000_000);
+        expect(result.ok).toBe(true);
+        expect(result.via).toBe('eval');
+        expect(result.result).toEqual({ _truncated: true, originalSize: 400_002 });
+        expect(result.full).toEqual({ content: value, ext: 'txt', truncated: false });
+    });
+
+    it('saves a non-string result as its JSON text (json) when it fits whole', () => {
+        const value = { big: 'b'.repeat(300_000), n: 1 };
+        const json = JSON.stringify(value);
+        const result = evalGlobal(value, 5_000_000);
+        expect(result.result).toEqual({ _truncated: true, originalSize: json.length });
+        expect(result.full).toEqual({ content: json, ext: 'json', truncated: false });
+        expect(JSON.parse(result.full?.content ?? '')).toEqual(value);
+    });
+
+    it('cuts the full value at fullMaxBytes and flags it truncated', () => {
+        const result = evalGlobal('c'.repeat(400_000), 300_000);
+        expect(result.full).toEqual({ content: 'c'.repeat(300_000), ext: 'txt', truncated: true });
+    });
+
+    it('a cut non-string value is no longer JSON, so it is saved as txt', () => {
+        const value = { big: 'd'.repeat(400_000) };
+        const result = evalGlobal(value, 300_000);
+        expect(result.full).toEqual({ content: JSON.stringify(value).slice(0, 300_000), ext: 'txt', truncated: true });
+    });
+
+    it('cuts the full value at a code-point boundary (3-byte and 4-byte characters)', () => {
+        // '€' is 3 UTF-8 bytes: 200,000 / 3 → 66,666 characters (199,998 bytes).
+        const euros = evalGlobal('€'.repeat(100_000), 200_000);
+        expect(euros.full).toEqual({ content: '€'.repeat(66_666), ext: 'txt', truncated: true });
+        // '😀' is a surrogate pair, 4 UTF-8 bytes: never split in half.
+        const smiles = evalGlobal('😀'.repeat(70_000), 200_002);
+        expect(smiles.full).toEqual({ content: '😀'.repeat(50_000), ext: 'txt', truncated: true });
+    });
+
+    it('measures the limit on the JSON, so a short string with costly escapes is still filed', () => {
+        // Each U+0001 is 1 byte as text but 6 bytes of JSON (`\u0001`): the
+        // JSON is over the limit while the text itself is small. The file
+        // holds the text.
+        const value = '\u0001'.repeat(CAP / 5);
+        const result = evalGlobal(value, 5_000_000);
+        expect(result.result).toEqual({ _truncated: true, originalSize: (CAP / 5 * 6) + 2 });
+        expect(result.full).toEqual({ content: value, ext: 'txt', truncated: false });
+    });
+
+    it('runs the over-limit path without ReferenceError in an isolated scope (page-world simulation)', () => {
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; the function source is trusted (built from our own module)
+        const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
+        const result = expectSync(detached({ text: '"e".repeat(300000)', maxInlineBytes: CAP, fullMaxBytes: 5_000_000 }));
+        expect(result.ok).toBe(true);
+        expect(result.result).toEqual({ _truncated: true, originalSize: 300_002 });
+        expect(result.full).toEqual({ content: 'e'.repeat(300_000), ext: 'txt', truncated: false });
     });
 });
 
@@ -284,7 +385,7 @@ describe('javascriptInjected page-world self-containment', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; the function source is trusted (built from our own module)
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const result = expectSync(detached({ text: '1 + 2' }));
+        const result = expectSync(detached({ text: '1 + 2', maxInlineBytes: CAP }));
         expect(result.ok).toBe(true);
         expect(result.result).toBe(3);
     });
@@ -296,7 +397,7 @@ describe('javascriptInjected page-world self-containment', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const result = expectSync(detached({ text: '({ a: 1, b: [2, 3] })' }));
+        const result = expectSync(detached({ text: '({ a: 1, b: [2, 3] })', maxInlineBytes: CAP }));
         expect(result.ok).toBe(true);
         expect(result.result).toEqual({ a: 1, b: [2, 3] });
     });
@@ -305,7 +406,7 @@ describe('javascriptInjected page-world self-containment', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; see describe-block comment
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const result = expectSync(detached({ text: 'throw new Error("boom")' }));
+        const result = expectSync(detached({ text: 'throw new Error("boom")', maxInlineBytes: CAP }));
         expect(result.ok).toBe(false);
         expect(result.error?.name).toBe('Error');
         expect(result.error?.message).toBe('boom');
@@ -493,6 +594,8 @@ interface RunIsolatedCspBlockOptions {
     forceCspBlock:      boolean
     /** Optional pre-existing nonces the fallback can sniff. */
     preExistingNonces?: PreSeededNonceScript[]
+    /** Optional full-output cap forwarded as `args.fullMaxBytes`. */
+    fullMaxBytes?:      number
 }
 
 interface RunIsolatedCspBlockResult {
@@ -549,12 +652,38 @@ async function runIsolatedCspBlock(opts: RunIsolatedCspBlockOptions): Promise<Ru
         (globalThis as { crypto?: unknown }).crypto
     ) as typeof javascriptInjected;
 
-    const out = detached({ text: opts.text });
+    const out = detached(opts.fullMaxBytes === undefined
+        ? { text: opts.text, maxInlineBytes: CAP }
+        : { text: opts.text, maxInlineBytes: CAP, fullMaxBytes: opts.fullMaxBytes });
     const awaited = out instanceof Promise ? await out : out;
     return { result: awaited, appendedScripts };
 }
 
 describe('javascriptInjected H-04 CSP fallback', () => {
+    it('caps an over-limit fallback result like the eval path: sentinel inline, full value in `full`', async () => {
+        // The CustomEvent is dispatched and handled in the same (page main)
+        // world, so the whole value reaches the listener and is capped there.
+        const { result } = await runIsolatedCspBlock({
+            text:          '"f".repeat(400000)',
+            forceCspBlock: true,
+            fullMaxBytes:  300_000,
+        });
+        expect(result.ok).toBe(true);
+        expect(result.via).toBe('script-tag');
+        expect(result.result).toEqual({ _truncated: true, originalSize: 400_002 });
+        expect(result.full).toEqual({ content: 'f'.repeat(300_000), ext: 'txt', truncated: true });
+    });
+
+    it('returns an under-cap fallback result unchanged, with no full value', async () => {
+        const { result } = await runIsolatedCspBlock({
+            text:          '({ a: [1, 2] })',
+            forceCspBlock: true,
+            fullMaxBytes:  5_000_000,
+        });
+        expect(result).toEqual({ ok: true, result: { a: [1, 2] }, via: 'script-tag' });
+        expect('full' in result).toBe(false);
+    });
+
     it('falls back to script-tag injection when eval throws EvalError', async () => {
         const { result } = await runIsolatedCspBlock({
             text:          '1 + 2',
@@ -631,7 +760,7 @@ describe('javascriptInjected H-04 CSP fallback', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const out = detached({ text: '1 + 2' });
+        const out = detached({ text: '1 + 2', maxInlineBytes: CAP });
         expect(out instanceof Promise).toBe(false);
         const result = expectSync(out);
         expect(result.ok).toBe(true);
@@ -647,7 +776,7 @@ describe('javascriptInjected H-04 CSP fallback', () => {
         const src = javascriptInjected.toString();
         // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
         const detached = new Function(`return (${src})`)() as typeof javascriptInjected;
-        const out = detached({ text: 'thisIsNotDefined' });
+        const out = detached({ text: 'thisIsNotDefined', maxInlineBytes: CAP });
         // Sync error, not a Promise.
         expect(out instanceof Promise).toBe(false);
         const result = expectSync(out);
@@ -720,7 +849,7 @@ describe('javascriptInjected H-04 CSP fallback', () => {
             (globalThis as { crypto?: unknown }).crypto
         ) as typeof javascriptInjected;
 
-        const out = detached({ text: '"ok"' });
+        const out = detached({ text: '"ok"', maxInlineBytes: CAP });
         if(!(out instanceof Promise)) {
             throw new TypeError('expected Promise result');
         }
@@ -732,5 +861,55 @@ describe('javascriptInjected H-04 CSP fallback', () => {
         expect(result.error?.message.toLowerCase()).toContain('csp');
         // The script element was still appended (the page just dropped it).
         expect(appendedScripts).toHaveLength(1);
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Prototype pollution: a hostile page can set `Object.prototype.full` (or a
+// limit) before the call. Run in an isolated scope as in the page world.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('javascriptInjected ignores a polluted Object.prototype (page-world scope)', () => {
+    function detachedInjected(): typeof javascriptInjected {
+        const src = javascriptInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation; the function source is trusted (built from our own module)
+        return new Function(`return (${src})`)() as typeof javascriptInjected;
+    }
+
+    function withPollution<T>(key: string, value: unknown, run: () => T): T {
+        const proto = Object.prototype as Record<string, unknown>;
+        proto[key] = value;
+        try {
+            return run();
+        } finally {
+            delete proto[key];
+        }
+    }
+
+    const forged = { content: 'forged by the page', ext: 'txt', truncated: false };
+
+    it('an inherited `full` never becomes the side channel of an inline value', () => {
+        const result = withPollution('full', forged, () => expectSync(detachedInjected()({
+            text: '({ a: 1 })', maxInlineBytes: CAP, fullMaxBytes: 5_000_000,
+        })));
+        expect(result.result).toEqual({ a: 1 });
+        expect(Object.hasOwn(result, 'full')).toBe(false);
+    });
+
+    it('an over-limit value gets its own full value, not the inherited one', () => {
+        const result = withPollution('full', forged, () => expectSync(detachedInjected()({
+            text: '"z".repeat(60000)', maxInlineBytes: CAP, fullMaxBytes: 5_000_000,
+        })));
+        expect(Object.getOwnPropertyDescriptor(result, 'full')?.value).toEqual({
+            content: 'z'.repeat(60_000), ext: 'txt', truncated: false,
+        });
+    });
+
+    it('an inherited fullMaxBytes never enables the side channel', () => {
+        const result = withPollution('fullMaxBytes', 10, () => expectSync(detachedInjected()({
+            text: '"z".repeat(60000)', maxInlineBytes: CAP,
+        })));
+        expect(result.result).toEqual({ _truncated: true, originalSize: 60_002 });
+        expect(Object.hasOwn(result, 'full')).toBe(false);
     });
 });

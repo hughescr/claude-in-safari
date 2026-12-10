@@ -258,9 +258,15 @@ gatedDescribe('browser_batch + real-network', () => {
                 const path = String(read.result.fullOutputPath);
                 const bytes = Number(read.result.fullOutputBytes);
                 expect(read.result).not.toHaveProperty('_fullOutput');
+                // Over the 50,000-byte inline result limit: no text, no tree.
+                expect(read.result).not.toHaveProperty('text');
+                expect(read.result).not.toHaveProperty('root');
                 expect(bytes).toBeGreaterThan(1_000_000);
                 expect(statSync(path).size).toBe(bytes);
             }
+            const encoder = new TextEncoder();
+            const replyText = blocks.filter(b => b.type === 'text').reduce((sum, b) => sum + encoder.encode(b.text ?? '').length, 0);
+            expect(replyText).toBeLessThanOrEqual(50_000);
 
             const shot = steps[2]?.result ?? {};
             expect(shot).not.toHaveProperty('dataUrl');
@@ -276,9 +282,9 @@ gatedDescribe('browser_batch + real-network', () => {
      * ONE batch whose response is far larger than 16 MiB: four `get_page_text`
      * files (3 × ~4.5 MB from /bigpage + one cut at the cap from /hugepage),
      * two `read_page` files, and three saved screenshots. However large the
-     * response, every truncated read keeps its own full file and every
-     * screenshot is saved. The published caps (docs/PROTOCOL.md
-     * "Result data: full output of truncated reads"):
+     * response, every over-limit read keeps its own full file (and sends no
+     * text or tree) and every screenshot is saved. The published caps
+     * (docs/PROTOCOL.md "Result data: inline result limit"):
      *   - `get_page_text` file: at most 5,000,000 bytes of UTF-8
      *     (`fullOutputTruncated: true` only when the page text is longer);
      *   - `read_page` file: at most 5,000,000 characters of JSON, no refs
@@ -352,6 +358,7 @@ gatedDescribe('browser_batch + real-network', () => {
                 const path = String(result.fullOutputPath);
                 const bytes = Number(result.fullOutputBytes);
                 expect(result).not.toHaveProperty('_fullOutput');
+                expect(result).not.toHaveProperty('text');
                 expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-get_page_text-\d+(-\d+)?\.txt$/);
                 expect(statSync(path).size).toBe(bytes);
                 expect(bytes).toBeLessThanOrEqual(5_000_000);
@@ -374,6 +381,7 @@ gatedDescribe('browser_batch + real-network', () => {
                 const path = String(result.fullOutputPath);
                 const bytes = Number(result.fullOutputBytes);
                 expect(result).not.toHaveProperty('_fullOutput');
+                expect(result).not.toHaveProperty('root');
                 expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
                 expect(statSync(path).size).toBe(bytes);
                 expect(bytes).toBeGreaterThan(1_000_000);

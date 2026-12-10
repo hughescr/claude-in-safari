@@ -39,6 +39,8 @@ export type { JSONSchema, ToolName } from './protocol';
 export type { RefEntry, RefMap } from './ref-map';
 export { REF_ID_PATTERN, validateRefId } from './ref-map';
 export type { ToolHandlerContext } from './handler-context';
+export { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES, exceedsInlineLimit } from './full-output';
+export type { FullOutput } from './full-output';
 export {
     FRAGMENT_MAX_DATA_BYTES,
     FRAGMENT_MAX_ID_LENGTH,

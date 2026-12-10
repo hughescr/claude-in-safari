@@ -280,15 +280,14 @@ final class ToolDispatcher: @unchecked Sendable {
         // events, and `browser.windows.update` doesn't reliably resize the
         // actual window). Route those through the appropriate native
         // bridge before falling through to the IPC mailbox.
+        // Every result, native or from the extension, goes through the one
+        // post-processing path, so the reply's inline limits hold for all
+        // tools.
         if let nativeResult = try await tryNativeDispatch(name: name, params: params) {
-            return nativeResult
+            return try postProcess(toolName: name, params: params, result: nativeResult)
         }
 
         let result = try await dispatchViaSafari(name: name, params: params)
-
-        // NOTE: post-processing is only reached via dispatchViaSafari (JS
-        // path). If `screenshot` or a page read is ever added to
-        // tryNativeDispatch, it must go through `postProcess` there too.
         return try postProcess(toolName: name, params: params, result: result)
     }
 
@@ -297,25 +296,565 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Post-process a tool result from the extension. A `browser_batch`
     /// result has each step's result post-processed by the SAME
     /// `postProcessStep` as a top-level call, with that step's own `input` as
-    /// its params. A top-level screenshot save failure throws; inside a batch
-    /// the step has already succeeded in the extension, so the failure is
-    /// reported on that step instead (`saveError`) and the image is kept.
+    /// its params. A top-level `save_to_disk` save failure throws; inside a
+    /// batch the step has already succeeded in the extension, so the failure
+    /// is reported on that step instead (`saveError`) and the image is kept.
+    /// An image over the inline budget has no inline copy to keep, so its
+    /// save failure is always reported on its result, never thrown.
     ///
     /// The whole call (every step of a batch) shares one
     /// `SavedOutputStore.CallScope`: no prune removes a file this call wrote
     /// until it returns. After all saves, `confirmSavedFiles` drops the file
     /// fields of any file that has vanished anyway (session end, external
     /// deletion), so a returned path always existed when the call returned.
+    ///
+    /// The whole call also shares one `InlineImageBudget`: the reply carries
+    /// at most `inlineImageLimit` decoded image bytes inline, and an image
+    /// over what is left goes to disk instead (`moveImageToDisk`). The budget
+    /// lives here, not in `MCPServer.buildContentBlocks`, because moving an
+    /// image needs the save (`screenshotStore` + this call's `CallScope`);
+    /// the lifter then lifts whatever `dataUrl` is left, unchanged.
+    ///
+    /// And one `InlineTextBudget`: the reply's text blocks carry at most
+    /// `inlineTextLimit` bytes of result JSON, and a result (or batch step)
+    /// over what is left is saved to a file and replaced by its path and a
+    /// note (`fitText`). Images are not counted in it. A batch reply whose
+    /// text would still exceed `batchReplyCeiling` is saved whole
+    /// (`fileWholeBatch`).
     private func postProcess(toolName: String, params: JSONValue, result: JSONValue) throws -> JSONValue {
         let scope = SavedOutputStore.CallScope()
         defer { scope.end() }
-        if toolName == "browser_batch" {
-            return postProcessBatch(params: params, result: result, scope: scope)
+        var images = InlineImageBudget(limit: inlineImageLimit)
+        var text = InlineTextBudget(limit: inlineTextLimit)
+        if toolName == "browser_batch",
+           let batch = postProcessBatch(params: params, result: result, scope: scope, images: &images, text: &text) {
+            return batch
         }
-        let (saved, saveError) = postProcessStep(toolName: toolName, params: params, result: result, scope: scope)
-        let (processed, goneError) = confirmSavedFiles(saved, scope: scope)
-        if let error = saveError ?? goneError { throw error }
+        let step = postProcessStep(toolName: toolName, params: params, result: result, scope: scope,
+                                   images: &images, text: &text)
+        let fitted = fitText(toolName: toolName, step: step, scope: scope, budget: &text) {
+            Self.replyTextBytes(of: $0)
+        }
+        let (processed, goneError) = confirmSavedFiles(fitted, toolName: toolName, scope: scope)
+        if let error = step.saveError ?? goneError { throw error }
         return processed
+    }
+
+    // MARK: - Inline text budget
+
+    /// The most UTF-8 bytes of result JSON one reply carries in its text
+    /// blocks, summed over the whole reply (every step of a
+    /// `browser_batch`). MCP clients refuse a tool reply of more than about
+    /// 25,000 tokens, so anything bigger is saved to a file and the reply
+    /// carries only its path and a note. Images are budgeted separately
+    /// (`maxInlineImageBytes`). Mirrored by `INLINE_RESULT_MAX_BYTES` in
+    /// `src/shared/full-output.ts`; the two must stay equal.
+    static let maxInlineTextBytes = 50_000
+
+    /// The inline text limit this dispatcher applies. Test seam: tests set a
+    /// small value instead of building 50 KB results.
+    var inlineTextLimit = ToolDispatcher.maxInlineTextBytes
+
+    /// The running inline text budget of one reply, counted in step order.
+    /// A result is admitted iff its text cost is at most what is left, so a
+    /// result exactly filling the rest fits. Text that must be sent whatever
+    /// its size (a filed result's replacement, a result no larger than that
+    /// replacement, a batch error entry, the batch's own fields) is charged
+    /// without admission, so a later result is admitted only into what is
+    /// really left.
+    struct InlineTextBudget {
+        let limit: Int
+        private(set) var used = 0
+        /// Which tools' over-limit guidance the reply already carries.
+        var notes = OverLimitNotes()
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        mutating func admit(_ bytes: Int) -> Bool {
+            guard bytes <= limit - used else { return false }
+            used += bytes
+            return true
+        }
+
+        mutating func charge(_ bytes: Int) {
+            used += bytes
+        }
+    }
+
+    /// What one result costs in the reply's text: the UTF-8 bytes of its
+    /// JSON without the image `dataUrl` the lifter moves into an image block
+    /// (`MCPServer.buildContentBlocks`).
+    static func replyTextBytes(of result: JSONValue) -> Int {
+        MCPServer.jsonData(textPart(of: result)).count
+    }
+
+    /// `result` without a liftable image `dataUrl` (`InlineImage`): the part
+    /// that goes into a text block.
+    static func textPart(of result: JSONValue) -> JSONValue {
+        guard InlineImage(result: result) != nil, case var .object(fields) = result else { return result }
+        fields.removeValue(forKey: "dataUrl")
+        return .object(fields)
+    }
+
+    /// The bytes `"step": <index>` adds to a batch step's text block
+    /// (`,"step":<index>`). Charged for every step, whether or not the batch
+    /// is laid out one text block per step, as an upper bound on the comma
+    /// that separates entries in the single-block layout.
+    static func stepMarkerBytes(_ index: Int) -> Int {
+        ",\"step\":".utf8.count + String(index).utf8.count
+    }
+
+    /// Longest string a filed result keeps from the original (UTF-8 bytes).
+    static let retainedStringMaxBytes = 256
+
+    /// Fields the dispatcher itself adds to a result; a filed result keeps
+    /// them whatever their size.
+    static let dispatcherFields: Set<String> = [
+        "path", "imageNote", "saveError",
+        "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote"
+    ]
+
+    /// `fullOutputNote` of a result over the inline limit that was saved,
+    /// before any tool-specific guidance (`overLimitSavedNote(for:)`).
+    static let overLimitSaved = "The result exceeded the inline size limit and was saved to fullOutputPath."
+
+    /// `fullOutputNote` of a result over the inline limit that could not be
+    /// saved (the reason is in `saveError`), before the tool-specific advice.
+    static let overLimitUnsaved = "The result exceeded the inline size limit and could not be saved (see saveError), "
+        + "so it is not in this reply."
+
+    /// Tool-specific guidance after `overLimitSaved`.
+    static let overLimitSavedGuidance: [String: String] = [
+        "read_page": "The saved tree has no element refs: to get refs, call `find`, or `read_page` with "
+            + "`filter: \"interactive\"` or a `ref_id`, for a smaller part of the page.",
+        "get_page_text": "To act on something you find there, call `find` with its text, or `read_page` to get element refs.",
+        "javascript_tool": "Read that file for the value, or re-run with an expression that returns only the part you need."
+    ]
+
+    /// Tool-specific advice after `overLimitUnsaved`; other tools get
+    /// `overLimitUnsavedDefault`.
+    static let overLimitUnsavedGuidance: [String: String] = [
+        "read_page": "To read a smaller part of the page, call `find`, or `read_page` with "
+            + "`filter: \"interactive\"` or a `ref_id`.",
+        "get_page_text": "To read part of the page, call `find` with its text, or `read_page` with a `ref_id`.",
+        "javascript_tool": "Re-run with an expression that returns only the part you need."
+    ]
+
+    static let overLimitUnsavedDefault = "Request less at once."
+
+    static func overLimitSavedNote(for toolName: String) -> String {
+        guard let guidance = overLimitSavedGuidance[toolName] else { return overLimitSaved }
+        return overLimitSaved + " " + guidance
+    }
+
+    static func overLimitUnsavedNote(for toolName: String) -> String {
+        overLimitUnsaved + " " + (overLimitUnsavedGuidance[toolName] ?? overLimitUnsavedDefault)
+    }
+
+    /// The `fullOutputNote`s of one reply's over-limit results. Each tool's
+    /// guidance (`overLimitSavedNote(for:)` / `overLimitUnsavedNote(for:)`)
+    /// goes on its FIRST over-limit result in the reply only; later ones of
+    /// the same tool (in a `browser_batch`) get the short generic note
+    /// (`overLimitSaved` / `overLimitUnsaved`). A top-level call has one
+    /// result, so it always gets the guidance.
+    struct OverLimitNotes {
+        private var guided = Set<String>()
+
+        mutating func saved(for toolName: String) -> String {
+            defer { guided.insert(toolName) }
+            return guided.contains(toolName) ? ToolDispatcher.overLimitSaved : ToolDispatcher.overLimitSavedNote(for: toolName)
+        }
+
+        mutating func unsaved(for toolName: String) -> String {
+            defer { guided.insert(toolName) }
+            return guided.contains(toolName) ? ToolDispatcher.overLimitUnsaved : ToolDispatcher.overLimitUnsavedNote(for: toolName)
+        }
+    }
+
+    /// The could-not-be-saved note that replaces `savedNote` when a saved
+    /// file vanished: the short one for the short one, the batch one for the
+    /// batch one, else the tool's guided one.
+    static func unsavedNote(replacing savedNote: JSONValue?, toolName: String) -> String {
+        if savedNote == .string(overLimitSaved) { return overLimitUnsaved }
+        if savedNote == .string(batchSavedNote) { return batchUnsavedNote }
+        return overLimitUnsavedNote(for: toolName)
+    }
+
+    /// Admit `step`'s result into the reply's text `budget`, measured by
+    /// `cost` (a top-level result alone, or a batch step's whole entry), or
+    /// file it (`fileOversizedResult`). A result at or under what is left is
+    /// returned unchanged and uses that much.
+    ///
+    /// Otherwise its stand-in is costed first, without saving anything: the
+    /// replacement filing would send, with a worst-case path
+    /// (`Filing.estimate`). A result that costs no more than that stand-in is
+    /// still sent unchanged and no file is written, since filing it would
+    /// save nothing; a larger one is filed. Either way what is sent is
+    /// charged without admission, so a later result is admitted only into
+    /// what is really left. The charge is the smaller of the result and its
+    /// worst-case stand-in, except when the save fails and its `saveError`
+    /// is longer than the path it replaces.
+    private func fitText(toolName: String, step: StepOutcome, scope: SavedOutputStore.CallScope,
+                         budget: inout InlineTextBudget, cost: (JSONValue) -> Int) -> JSONValue {
+        let bytes = cost(step.result)
+        if budget.admit(bytes) { return step.result }
+        var probe = budget.notes
+        let estimate = fileOversizedResult(toolName: toolName, step: step, filing: .estimate, notes: &probe)
+        if bytes <= cost(estimate) {
+            budget.charge(bytes)
+            return step.result
+        }
+        let filed = fileOversizedResult(toolName: toolName, step: step, filing: .save(scope), notes: &budget.notes)
+        budget.charge(cost(filed))
+        let used = budget.used, limit = budget.limit
+        logger.info("\(toolName, privacy: .public): result of \(bytes) text bytes over the inline budget (\(used) of \(limit) used); filed")
+        return filed
+    }
+
+    /// How `fileOversizedResult` treats a result that has no file yet.
+    private enum Filing {
+        /// Save nothing; put worst-case file fields in the stand-in.
+        case estimate
+        /// Save the result's own JSON in this call's scope.
+        case save(SavedOutputStore.CallScope)
+    }
+
+    /// The replacement for a result over the inline text budget: only its
+    /// cheap identifying scalars (`retainedFields`), the file fields and a
+    /// note. The file is the result's `_fullOutput` when it had one (already
+    /// saved by `persistFullOutput`; never a second file), otherwise the
+    /// result's own JSON (without its inline image, and for `read_page`
+    /// without element refs), saved as `.json` through `pageReadStore`. A
+    /// failed save gives `saveError` and the could-not-be-saved note: the
+    /// content is never sent inline instead. A `get_page_text` /
+    /// `javascript_tool` result whose content came in `_fullOutput` already
+    /// carries its file fields (or `saveError`) and note from
+    /// `persistFullOutput`.
+    private func fileOversizedResult(toolName: String, step: StepOutcome, filing: Filing,
+                                     notes: inout OverLimitNotes) -> JSONValue {
+        var filed = Self.retainedFields(of: step.result)
+        let notedAlready = Self.sideChannelOnlyTools.contains(toolName)
+        switch step.fullOutput {
+        case .saved:
+            if !notedAlready { filed["fullOutputNote"] = .string(notes.saved(for: toolName)) }
+        case .failed(let message):
+            if !notedAlready {
+                filed["saveError"] = .string(message)
+                filed["fullOutputNote"] = .string(notes.unsaved(for: toolName))
+            }
+        case .none:
+            let label = toolName.isEmpty ? "result" : toolName
+            switch filing {
+            case .estimate:
+                filed["fullOutputPath"] = .string(worstCaseSavePath(label: label))
+                filed["fullOutputBytes"] = .int(Int64.max)
+                filed["fullOutputTruncated"] = .bool(false)
+                filed["fullOutputNote"] = .string(notes.saved(for: toolName))
+            case .save(let scope):
+                filed.merge(saveOwnJSON(toolName: toolName, label: label, result: step.result, scope: scope,
+                                        notes: &notes)) { $1 }
+            }
+        }
+        return .object(filed)
+    }
+
+    /// Save `result`'s own JSON (`fileOversizedResult`): the file fields and
+    /// note, or `saveError` and the could-not-be-saved note.
+    private func saveOwnJSON(toolName: String, label: String, result: JSONValue, scope: SavedOutputStore.CallScope,
+                             notes: inout OverLimitNotes) -> [String: JSONValue] {
+        var content = Self.textPart(of: result)
+        if toolName == "read_page" { content = Self.withoutElementRefs(content) }
+        let data = MCPServer.jsonData(content)
+        do {
+            let url = try pageReadStore.save(data, stem: "\(label)-\(pageReadStore.nowMilliseconds)", ext: "json",
+                                             session: mcpUuid, scope: scope)
+            return [
+                "fullOutputPath": .string(url.path),
+                "fullOutputBytes": .int(Int64(data.count)),
+                "fullOutputTruncated": .bool(false),
+                "fullOutputNote": .string(notes.saved(for: toolName))
+            ]
+        } catch {
+            let message = Self.fullOutputSaveError(toolName: label, error)
+            logger.error("\(message, privacy: .public)")
+            return ["saveError": .string(message), "fullOutputNote": .string(notes.unsaved(for: toolName))]
+        }
+    }
+
+    /// The longest `fullOutputPath` a save named after `label` can return:
+    /// the store's directory and `<mcpUuid>-<label>-<stamp>-999.json` with
+    /// the largest 64-bit stamp (a taken name bumps the stamp; `-999` covers
+    /// the collision suffix of a stem without one). A directory that cannot
+    /// be resolved counts as `PATH_MAX` bytes.
+    private func worstCaseSavePath(label: String) -> String {
+        let dir = (try? pageReadStore.directoryURL().path) ?? String(repeating: "d", count: Int(PATH_MAX))
+        return "\(dir)/\(mcpUuid)-\(label)-\(Int64.max)-999.json"
+    }
+
+    /// The fields a filed result keeps: every top-level field of the
+    /// original whose value is `null`, a boolean, a number, or a string of
+    /// at most `retainedStringMaxBytes` UTF-8 bytes, except reserved `_`
+    /// fields; plus, whatever their size, the dispatcher's own fields
+    /// (`dispatcherFields`) and an image `dataUrl` the image budget already
+    /// admitted (images are budgeted separately). Arrays, objects and longer
+    /// strings are dropped. A result that is not an object keeps nothing.
+    static func retainedFields(of result: JSONValue) -> [String: JSONValue] {
+        guard case let .object(fields) = result else { return [:] }
+        let hasInlineImage = InlineImage(result: result) != nil
+        var kept: [String: JSONValue] = [:]
+        for (key, value) in fields where dispatcherFields.contains(key) || (key == "dataUrl" && hasInlineImage)
+            || (!key.hasPrefix("_") && isCheapScalar(value)) {
+            kept[key] = value
+        }
+        return kept
+    }
+
+    private static func isCheapScalar(_ value: JSONValue) -> Bool {
+        switch value {
+        case .null, .bool, .int, .double: return true
+        case .string(let text): return text.utf8.count <= retainedStringMaxBytes
+        case .array, .object: return false
+        }
+    }
+
+    /// A `read_page` result with `refId` removed from every node of its
+    /// `root` tree (each node and, recursively, its `children`), so a saved
+    /// tree never carries element refs.
+    static func withoutElementRefs(_ result: JSONValue) -> JSONValue {
+        guard case var .object(fields) = result, let root = fields["root"] else { return result }
+        fields["root"] = withoutNodeRefs(root)
+        return .object(fields)
+    }
+
+    private static func withoutNodeRefs(_ node: JSONValue) -> JSONValue {
+        guard case var .object(fields) = node else { return node }
+        fields.removeValue(forKey: "refId")
+        if case let .array(children)? = fields["children"] {
+            fields["children"] = .array(children.map(withoutNodeRefs))
+        }
+        return .object(fields)
+    }
+
+    /// A full-output save failure as the `saveError` text.
+    private static func fullOutputSaveError(toolName: String, _ error: Error) -> String {
+        let reason = (error as? SavedOutputStore.SaveError)?.message ?? String(describing: error)
+        return "\(toolName): could not save the result: \(reason)"
+    }
+
+    // MARK: - Batch reply ceiling
+
+    /// How far a `browser_batch` reply's text may run past the inline limit
+    /// before the whole batch is saved to one file (`fileWholeBatch`). The
+    /// running budget can be overrun only by text that must be sent whatever
+    /// its size (filed steps' stand-ins, a tiny step sent because filing it
+    /// would save nothing, the error or stop entry, the batch's own fields);
+    /// this bounds that overrun however many steps the batch has.
+    static let batchCeilingMarginBytes = 8_000
+
+    /// The most text bytes a `browser_batch` reply carries:
+    /// `maxInlineTextBytes` + `batchCeilingMarginBytes` (58,000).
+    static let maxBatchReplyTextBytes = maxInlineTextBytes + batchCeilingMarginBytes
+
+    /// The ceiling margin this dispatcher applies. Test seam, like
+    /// `inlineTextLimit`.
+    var batchCeilingMargin = ToolDispatcher.batchCeilingMarginBytes
+
+    /// The batch reply text ceiling this dispatcher applies.
+    var batchReplyCeiling: Int { inlineTextLimit + batchCeilingMargin }
+
+    /// `fullOutputNote` of a batch saved whole.
+    static let batchSavedNote = "The batch reply exceeded the inline size limit and was saved to fullOutputPath as JSON: "
+        + "every step's entry as it would have been sent, without image data or element refs. Files saved for "
+        + "single steps remain valid; their paths are in that file. The `inlineImages` images after this text are "
+        + "those of the entries marked `inlineImage: true` there, in step order."
+
+    /// `fullOutputNote` of a batch that could not be saved whole.
+    static let batchUnsavedNote = "The batch reply exceeded the inline size limit and could not be saved (see "
+        + "saveError), so its steps' results are not in this reply. Run fewer steps at once."
+
+    /// Entry field marking, in a batch saved whole, the steps whose images
+    /// follow the stand-in's text block.
+    static let inlineImageEntryField = "inlineImage"
+
+    /// A post-processed batch whose reply text would exceed
+    /// `batchReplyCeiling`, saved whole: the batch JSON (every entry as it
+    /// would have been sent, step results without image data, `read_page`
+    /// results without element refs, entries whose image is still sent
+    /// marked `inlineImage: true`) saved as `.json` through `pageReadStore`
+    /// in this call's scope. Returns the stand-in: the batch's own fields
+    /// (`stoppedAt`), `steps`, `inlineImages`, the file fields and
+    /// `batchSavedNote`, or `saveError` and `batchUnsavedNote`. Images the
+    /// image budget admitted are still sent, in step order, after the
+    /// stand-in's text block: they travel in `MCPServer.filedBatchImagesField`,
+    /// which `MCPServer.buildContentBlocks` lifts and removes.
+    private func fileWholeBatch(_ batch: [String: JSONValue], items: [JSONValue],
+                                scope: SavedOutputStore.CallScope) -> JSONValue {
+        var saved = batch
+        var images: [JSONValue] = []
+        saved["results"] = .array(items.map { item in
+            guard case var .object(entry) = item, let stepResult = entry["result"] else { return item }
+            if InlineImage(result: stepResult) != nil, case let .object(fields) = stepResult, let dataUrl = fields["dataUrl"] {
+                images.append(.object(["dataUrl": dataUrl]))
+                entry[Self.inlineImageEntryField] = .bool(true)
+            }
+            var content = Self.textPart(of: stepResult)
+            if entry["name"] == .string("read_page") { content = Self.withoutElementRefs(content) }
+            entry["result"] = content
+            return .object(entry)
+        })
+        var standIn = batch
+        standIn.removeValue(forKey: "results")
+        standIn["steps"] = .int(Int64(items.count))
+        standIn["inlineImages"] = .int(Int64(images.count))
+        let data = MCPServer.jsonData(.object(saved))
+        do {
+            let url = try pageReadStore.save(data, stem: "browser_batch-\(pageReadStore.nowMilliseconds)", ext: "json",
+                                             session: mcpUuid, scope: scope)
+            standIn["fullOutputPath"] = .string(url.path)
+            standIn["fullOutputBytes"] = .int(Int64(data.count))
+            standIn["fullOutputTruncated"] = .bool(false)
+            standIn["fullOutputNote"] = .string(Self.batchSavedNote)
+        } catch {
+            let message = Self.fullOutputSaveError(toolName: "browser_batch", error)
+            logger.error("\(message, privacy: .public)")
+            standIn["saveError"] = .string(message)
+            standIn["fullOutputNote"] = .string(Self.batchUnsavedNote)
+        }
+        var (checked, _) = confirmSavedFiles(.object(standIn), toolName: "browser_batch", scope: scope)
+        if !images.isEmpty, case var .object(fields) = checked {
+            fields[MCPServer.filedBatchImagesField] = .array(images)
+            checked = .object(fields)
+        }
+        return checked
+    }
+
+    // MARK: - Error size bound
+
+    /// The most UTF-8 bytes of a tool error's message, and of its `data` as
+    /// JSON, that a reply carries (top-level errors and a `browser_batch`
+    /// error or stop entry). Longer text is cut at a code-point boundary and
+    /// ends with `…[cut: N more bytes]`.
+    static let maxErrorTextBytes = 4_000
+
+    /// `text` within `maxErrorTextBytes`, with a visible cut marker when cut.
+    /// The one bound for error text (`boundedErrorData` uses it too).
+    static func boundedErrorText(_ text: String) -> String {
+        let (kept, cut) = prefix(text, maxUnits: maxErrorTextBytes, utf16: false)
+        guard cut else { return text }
+        return kept + "…[cut: \(text.utf8.count - kept.utf8.count) more bytes]"
+    }
+
+    /// Error `data` whose JSON is at most `maxErrorTextBytes`, unchanged;
+    /// larger data becomes a string: its JSON text cut by `boundedErrorText`.
+    static func boundedErrorData(_ data: JSONValue) -> JSONValue {
+        let json = String(decoding: MCPServer.jsonData(data), as: UTF8.self)
+        guard json.utf8.count > maxErrorTextBytes else { return data }
+        return .string(boundedErrorText(json))
+    }
+
+    /// A `browser_batch` error or stop entry with its `error.message` and
+    /// `error.data` bounded; anything else unchanged.
+    static func boundedErrorEntry(_ item: JSONValue) -> JSONValue {
+        guard case var .object(entry) = item, case var .object(error)? = entry["error"] else { return item }
+        if case let .string(message)? = error["message"] { error["message"] = .string(boundedErrorText(message)) }
+        if let data = error["data"] { error["data"] = boundedErrorData(data) }
+        entry["error"] = .object(error)
+        return .object(entry)
+    }
+
+    /// The longest leading part of `text` of at most `maxUnits` UTF-16 code
+    /// units (`utf16: true`) or UTF-8 bytes, cut at a code-point boundary
+    /// (never inside a surrogate pair or a multi-byte sequence), and whether
+    /// it cut.
+    static func prefix(_ text: String, maxUnits: Int, utf16: Bool) -> (String, Bool) {
+        if utf16 {
+            guard text.utf16.count > maxUnits else { return (text, false) }
+            return (prefix(text, view: text.utf16, maxUnits: maxUnits), true)
+        }
+        guard text.utf8.count > maxUnits else { return (text, false) }
+        return (prefix(text, view: text.utf8, maxUnits: maxUnits), true)
+    }
+
+    private static func prefix<View: BidirectionalCollection>(_ text: String, view: View, maxUnits: Int) -> String
+        where View.Index == String.Index {
+        var end = view.index(view.startIndex, offsetBy: max(0, maxUnits))
+        while end.samePosition(in: text.unicodeScalars) == nil {
+            end = view.index(before: end)
+        }
+        return String(text.unicodeScalars[..<end])
+    }
+
+    // MARK: - Inline image budget
+
+    /// The most decoded image bytes one reply carries inline as MCP image
+    /// blocks, summed over the whole reply (every step of a `browser_batch`).
+    /// MCP replies cannot be split, and a client closes the connection on a
+    /// reply that is too large.
+    static let maxInlineImageBytes = 5_000_000
+
+    /// The inline image limit this dispatcher applies. Test seam: tests set a
+    /// small value instead of building multi-megabyte images.
+    var inlineImageLimit = ToolDispatcher.maxInlineImageBytes
+
+    /// `imageNote` on a result whose image was over the inline budget and was
+    /// saved to `path` instead.
+    static let imageNoteSaved = "Image exceeded the inline size limit and was saved to path."
+
+    /// `imageNote` on a result whose image was over the inline budget and
+    /// could not be saved (the reason is in `saveError`).
+    static let imageNoteUnsaved = "Image exceeded the inline size limit and could not be saved (see saveError), "
+        + "so it is not in this reply. Take a smaller screenshot (zoom into a region) to see it."
+
+    /// The running inline image budget of one reply, counted in step order.
+    /// An image is admitted iff its decoded size is at most what is left
+    /// (`limit` minus the bytes already admitted), so an image exactly
+    /// filling the rest fits; only admitted images use up the budget, so a
+    /// later smaller image can still fit after one that did not.
+    struct InlineImageBudget {
+        let limit: Int
+        private(set) var inlined = 0
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        mutating func admit(_ bytes: Int) -> Bool {
+            guard bytes <= limit - inlined else { return false }
+            inlined += bytes
+            return true
+        }
+    }
+
+    /// An image over the reply's remaining inline budget: save it to
+    /// `screenshotStore` whether or not `save_to_disk` was asked (the same
+    /// save as `save_to_disk`, so the same `path` naming, policy and
+    /// `CallScope` protection), and remove its `dataUrl` so no image block
+    /// is sent for it. Adds `path` + `imageNote`; if the save fails, adds
+    /// `saveError` + `imageNote` instead. Never throws: the image is never
+    /// sent inline as a fallback, so the result fields are the only report.
+    private func moveImageToDisk(_ result: JSONValue, bytes: Int, budget: InlineImageBudget,
+                                 scope: SavedOutputStore.CallScope) -> JSONValue {
+        guard case var .object(obj) = result else { return result }
+        do {
+            if case let .object(saved) = try saveScreenshotToDisk(result: result, scope: scope) { obj = saved }
+            obj["imageNote"] = .string(Self.imageNoteSaved)
+            logger.info("image of \(bytes) bytes over the inline budget (\(budget.inlined) of \(budget.limit) used); saved to disk")
+        } catch {
+            let saveError = Self.screenshotSaveError(error)
+            logger.error("image of \(bytes) bytes over the inline budget not saved: \(saveError.message, privacy: .public)")
+            obj["saveError"] = .string(saveError.message)
+            obj["imageNote"] = .string(Self.imageNoteUnsaved)
+        }
+        obj.removeValue(forKey: "dataUrl")
+        return .object(obj)
+    }
+
+    /// A screenshot save failure as the `DispatchError` a call reports.
+    private static func screenshotSaveError(_ error: Error) -> DispatchError {
+        if let err = error as? DispatchError { return err }
+        return .internalError("computer.screenshot: \(error.localizedDescription)")
     }
 
     /// The `fullOutput*` fields `persistFullOutput` adds together.
@@ -323,10 +862,17 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Check, after all of a call's saves, that the files named by one
     /// result's `fullOutputPath` / `path` (only ones `scope` wrote) still
-    /// exist. A vanished page-read file loses all `fullOutput*` fields, as if
-    /// it had never been written. A vanished screenshot loses `path` and is
-    /// reported as a failed save (the returned error).
-    private func confirmSavedFiles(_ result: JSONValue, scope: SavedOutputStore.CallScope) -> (JSONValue, DispatchError?) {
+    /// exist. A vanished full-output file of a `read_page` whose cut tree is
+    /// still inline (`readPageCutNote`) loses all `fullOutput*` fields, as if
+    /// it had never been written; any other vanished full-output file (its
+    /// content is not in the reply) gets `saveError` and the
+    /// could-not-be-saved note instead of its file fields. A vanished
+    /// screenshot loses `path` and is reported as a failed save: the
+    /// returned error, or, for an image moved to disk for being over the
+    /// inline budget (it has `imageNote` and no inline copy), `saveError`
+    /// and the unsaved `imageNote` on the result.
+    private func confirmSavedFiles(_ result: JSONValue, toolName: String,
+                                   scope: SavedOutputStore.CallScope) -> (JSONValue, DispatchError?) {
         guard case var .object(obj) = result else { return (result, nil) }
         let isGone: (JSONValue?) -> String? = { value in
             guard case let .string(path)? = value, scope.wrote(path),
@@ -335,12 +881,24 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         if let path = isGone(obj["fullOutputPath"]) {
             logger.warning("saved full output vanished before the call returned: \(path, privacy: .public)")
+            let note = obj["fullOutputNote"]
             for field in Self.fullOutputFileFields { obj.removeValue(forKey: field) }
+            if note != .string(Self.readPageCutNote) {
+                obj["saveError"] = .string("\(toolName): the saved file was removed before the call returned: \(path)")
+                obj["fullOutputNote"] = .string(Self.unsavedNote(replacing: note, toolName: toolName))
+            }
         }
         var error: DispatchError?
         if let path = isGone(obj["path"]) {
             obj.removeValue(forKey: "path")
-            error = .internalError("computer.screenshot: the saved file was removed before the call returned: \(path)")
+            let gone = DispatchError.internalError("computer.screenshot: the saved file was removed before the call returned: \(path)")
+            if obj["imageNote"] != nil {
+                logger.error("\(gone.message, privacy: .public)")
+                obj["saveError"] = .string(gone.message)
+                obj["imageNote"] = .string(Self.imageNoteUnsaved)
+            } else {
+                error = gone
+            }
         }
         return (.object(obj), error)
     }
@@ -348,23 +906,57 @@ final class ToolDispatcher: @unchecked Sendable {
     /// The per-result post-processing shared by top-level calls and batch
     /// steps:
     ///   1. Full-output side channel: ALWAYS strip `_fullOutput` so the
-    ///      complete page content never reaches the MCP client inline; save
+    ///      complete page content or script result never reaches the MCP
+    ///      client inline; save
     ///      it and add the file fields (`persistFullOutput`).
-    ///   2. `computer` screenshot / zoom with `save_to_disk: true`: write the
-    ///      PNG and add `path` (`postProcessScreenshot`).
-    /// Returns the processed result and, when the screenshot save failed, the
-    /// error (the result then has no `path`).
+    ///   2. Inline image budget: a result with an image `dataUrl` (one
+    ///      `MCPServer.buildContentBlocks` would lift, `InlineImage`) that does
+    ///      not fit what is left of `budget` is saved and loses its
+    ///      `dataUrl` (`moveImageToDisk`), whatever the tool and whether or
+    ///      not `save_to_disk` was asked.
+    ///   3. Otherwise, `computer` screenshot / zoom with `save_to_disk: true`:
+    ///      write the PNG and add `path` (`postProcessScreenshot`).
+    /// Returns the processed result, what became of its `_fullOutput`, and,
+    /// when a `save_to_disk` save of an image kept inline failed, the error
+    /// (the result then has no `path`). The caller then fits the result into
+    /// the reply's text budget (`fitText`).
     private func postProcessStep(toolName: String, params: JSONValue, result: JSONValue,
-                                 scope: SavedOutputStore.CallScope) -> (JSONValue, DispatchError?) {
-        let stripped = persistFullOutput(toolName: toolName, result: result, scope: scope)
-        guard toolName == "computer" else { return (stripped, nil) }
-        do {
-            return (try postProcessScreenshot(result: stripped, params: params, scope: scope), nil)
-        } catch let err as DispatchError {
-            return (stripped, err)
-        } catch {
-            return (stripped, .internalError("computer.screenshot: \(error.localizedDescription)"))
+                                 scope: SavedOutputStore.CallScope,
+                                 images: inout InlineImageBudget, text: inout InlineTextBudget) -> StepOutcome {
+        let (stripped, fullOutput) = persistFullOutput(toolName: toolName, result: result, scope: scope,
+                                                       notes: &text.notes)
+        if let image = InlineImage(result: stripped) {
+            let bytes = image.decodedByteCount
+            if !images.admit(bytes) {
+                return StepOutcome(result: moveImageToDisk(stripped, bytes: bytes, budget: images, scope: scope),
+                                   saveError: nil, fullOutput: fullOutput)
+            }
         }
+        guard toolName == "computer" else { return StepOutcome(result: stripped, saveError: nil, fullOutput: fullOutput) }
+        do {
+            return StepOutcome(result: try postProcessScreenshot(result: stripped, params: params, scope: scope),
+                               saveError: nil, fullOutput: fullOutput)
+        } catch {
+            return StepOutcome(result: stripped, saveError: Self.screenshotSaveError(error), fullOutput: fullOutput)
+        }
+    }
+
+    /// One result after `postProcessStep`.
+    private struct StepOutcome {
+        let result: JSONValue
+        /// A failed `save_to_disk` save of an image kept inline.
+        let saveError: DispatchError?
+        let fullOutput: FullOutputSave
+    }
+
+    /// What `persistFullOutput` did with a result's `_fullOutput`.
+    private enum FullOutputSave {
+        /// The result had no usable `_fullOutput`.
+        case none
+        /// Saved: the result has the `fullOutput*` fields.
+        case saved
+        /// Not saved; the `saveError` text.
+        case failed(String)
     }
 
     /// One `browser_batch` entry after its saves: the entry (its `result`
@@ -377,44 +969,93 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// Post-process every successful step of a `browser_batch` result
     /// (`results[i]` ran `actions[i]`; a stop entry, such as navigate's
-    /// `invalid_url`, sits at the index of the action that stopped). All
-    /// steps are saved first, then every saved file is confirmed. A step
-    /// whose screenshot could not be saved (or vanished) gets `saveError`
-    /// (the message a top-level call would have thrown) on its result and
-    /// keeps its image.
-    private func postProcessBatch(params: JSONValue, result: JSONValue, scope: SavedOutputStore.CallScope) -> JSONValue {
+    /// `invalid_url`, sits at the index of the action that stopped), or
+    /// `nil` when the result is not batch-shaped (it is then processed as
+    /// one result). All steps are saved first, then every saved file is
+    /// confirmed. A step whose `save_to_disk` screenshot could not be saved
+    /// (or vanished) gets `saveError` (the message a top-level call would
+    /// have thrown) on its result and keeps its image.
+    ///
+    /// Steps are processed in order against the reply's one inline image
+    /// budget and one inline text budget. The batch's own fields
+    /// (`{"results":[],…}`) are charged to the text budget first; then each
+    /// entry costs its JSON (result without its inline image) plus
+    /// `stepMarkerBytes`. An entry with a result that does not fit what is
+    /// left is filed, or sent anyway when filing would save nothing
+    /// (`fitText`); an entry without one (an error or stop entry, its
+    /// message and data bounded by `boundedErrorEntry`) is never filed and is
+    /// charged as is. Each tool's over-limit guidance goes on its first
+    /// over-limit step only (`OverLimitNotes`).
+    ///
+    /// Last, the reply text the batch would make (`MCPServer.replyTextBytes`,
+    /// the same layout `buildContentBlocks` sends) is measured; over
+    /// `batchReplyCeiling` the whole batch is saved to one file instead
+    /// (`fileWholeBatch`).
+    private func postProcessBatch(params: JSONValue, result: JSONValue, scope: SavedOutputStore.CallScope,
+                                  images: inout InlineImageBudget, text: inout InlineTextBudget) -> JSONValue? {
         guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
-            return result
+            return nil
         }
         var actions: [JSONValue] = []
         if case let .object(paramsObj) = params, case let .array(list)? = paramsObj["actions"] {
             actions = list
         }
-        let steps = items.enumerated().map { index, item in
-            saveBatchStep(item, action: index < actions.count ? actions[index] : nil, scope: scope)
+        var shell = batch
+        shell["results"] = .array([])
+        text.charge(MCPServer.jsonData(.object(shell)).count)
+        var steps: [BatchStep] = []
+        steps.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            steps.append(saveBatchStep(item, index: index, action: index < actions.count ? actions[index] : nil,
+                                       scope: scope, images: &images, text: &text))
         }
-        batch["results"] = .array(steps.enumerated().map { index, step in
+        let confirmed = steps.enumerated().map { index, step in
             confirmBatchStep(step, index: index, scope: scope)
-        })
-        return .object(batch)
+        }
+        batch["results"] = .array(confirmed)
+        let replyBytes = MCPServer.replyTextBytes(toolName: "browser_batch", result: .object(batch))
+        guard replyBytes > batchReplyCeiling else { return .object(batch) }
+        let ceiling = batchReplyCeiling
+        logger.info("browser_batch: reply of \(replyBytes) text bytes over the \(ceiling)-byte ceiling; saving the whole batch")
+        return fileWholeBatch(batch, items: confirmed, scope: scope)
     }
 
     /// Pass 1 of a batch: post-process one step's result with its action's
-    /// `input` as params. A step without a string `name` is processed as an
-    /// unknown tool (so `_fullOutput` is still stripped). Entries without a
-    /// `result` pass through.
-    private func saveBatchStep(_ item: JSONValue, action: JSONValue?, scope: SavedOutputStore.CallScope) -> BatchStep {
-        guard case var .object(entry) = item,
-              let stepResult = entry["result"] else { return BatchStep(item: item, processed: false, saveError: nil) }
+    /// `input` as params, then fit it into the text budget. A step without a
+    /// string `name` is processed as an unknown tool (so `_fullOutput` is
+    /// still stripped). Entries without a `result` pass through with their
+    /// error bounded (`boundedErrorEntry`), charged to the text budget as
+    /// they are.
+    private func saveBatchStep(_ item: JSONValue, index: Int, action: JSONValue?, scope: SavedOutputStore.CallScope,
+                               images: inout InlineImageBudget, text: inout InlineTextBudget) -> BatchStep {
+        let marker = Self.stepMarkerBytes(index)
+        guard case var .object(entry) = item, let stepResult = entry["result"] else {
+            let bounded = Self.boundedErrorEntry(item)
+            text.charge(MCPServer.jsonData(bounded).count + marker)
+            return BatchStep(item: bounded, processed: false, saveError: nil)
+        }
         var stepName = ""
         if case let .string(name)? = entry["name"] { stepName = name }
         var stepParams: JSONValue = .object([:])
         if case let .object(actionObj)? = action, let input = actionObj["input"] {
             stepParams = input
         }
-        let (processed, saveError) = postProcessStep(toolName: stepName, params: stepParams, result: stepResult, scope: scope)
-        entry["result"] = processed
-        return BatchStep(item: .object(entry), processed: true, saveError: saveError)
+        var outcome = postProcessStep(toolName: stepName, params: stepParams, result: stepResult,
+                                      scope: scope, images: &images, text: &text)
+        // The `saveError` a failed save_to_disk adds (`confirmBatchStep`) is
+        // put in now, so the text budget counts it.
+        if let saveError = outcome.saveError, case var .object(obj) = outcome.result {
+            obj["saveError"] = .string(saveError.message)
+            outcome = StepOutcome(result: .object(obj), saveError: saveError, fullOutput: outcome.fullOutput)
+        }
+        let shell = entry
+        let fitted = fitText(toolName: stepName, step: outcome, scope: scope, budget: &text) { candidate in
+            var costed = shell
+            costed["result"] = Self.textPart(of: candidate)
+            return MCPServer.jsonData(.object(costed)).count + marker
+        }
+        entry["result"] = fitted
+        return BatchStep(item: .object(entry), processed: true, saveError: outcome.saveError)
     }
 
     /// Pass 2 of a batch: confirm one post-processed step's files and attach
@@ -423,7 +1064,9 @@ final class ToolDispatcher: @unchecked Sendable {
         guard step.processed, case var .object(entry) = step.item, let stepResult = entry["result"] else {
             return step.item
         }
-        let (checked, goneError) = confirmSavedFiles(stepResult, scope: scope)
+        var stepName = ""
+        if case let .string(name)? = entry["name"] { stepName = name }
+        let (checked, goneError) = confirmSavedFiles(stepResult, toolName: stepName, scope: scope)
         var confirmed = checked
         if let saveError = step.saveError ?? goneError {
             logger.error("browser_batch step \(index): \(saveError.message, privacy: .public)")
@@ -436,61 +1079,99 @@ final class ToolDispatcher: @unchecked Sendable {
         return .object(entry)
     }
 
-    // MARK: - Full output of truncated page reads
+    // MARK: - Full output side channel (`_fullOutput`)
 
     /// Reserved result field the extension uses to carry the complete output
-    /// of a truncated `read_page` / `get_page_text` (see
-    /// `src/extension/dom/full-output.ts`). Never forwarded to the MCP client.
+    /// of a `read_page` (cut, or over the inline limit), or of a
+    /// `get_page_text` / `javascript_tool` result over the inline limit (see
+    /// `src/shared/full-output.ts`). Never forwarded to the MCP client.
     static let fullOutputField = "_fullOutput"
 
-    /// The note injected beside `fullOutputPath`, per tool. The only place
-    /// this text lives.
-    static let fullOutputNotes: [String: String] = [
-        "read_page": "The complete accessibility tree was saved to fullOutputPath. The saved tree has no element refs. "
-            + "To act on an element you find there, call `find` with its text, or `read_page` with `ref_id` "
-            + "set to a nearby element from this result.",
-        "get_page_text": "The complete page text was saved to fullOutputPath. To act on something you find there, "
-            + "call `find` with its text, or `read_page` to get element refs."
-    ]
+    /// `fullOutputNote` of a `read_page` whose cut tree is still inline
+    /// beside the saved complete tree (its result fits the inline limit).
+    static let readPageCutNote = "The complete accessibility tree was saved to fullOutputPath. "
+        + "The saved tree has no element refs. To act on an element you find there, call `find` with its text, "
+        + "or `read_page` with `ref_id` set to a nearby element from this result."
 
-    /// Where full page reads are saved (`Caches/page-reads/`, session-scoped).
-    /// Tests point `directoryOverride` / `nowOverride` at fixtures.
+    /// The tools whose results may carry `_fullOutput`. `read_page` attaches
+    /// it when its tree was cut (keeping the cut tree inline) or its result
+    /// is over the inline limit; the others (`sideChannelOnlyTools`) only
+    /// when over the limit, in place of their content.
+    static let fullOutputTools: Set<String> = ["read_page", "get_page_text", "javascript_tool"]
+
+    /// The tools whose `_fullOutput` replaces their content: when it cannot
+    /// be saved (or is malformed) their result reports it with `saveError`
+    /// and the could-not-be-saved note, since the content is nowhere else.
+    static let sideChannelOnlyTools: Set<String> = ["get_page_text", "javascript_tool"]
+
+    /// The most a `_fullOutput`'s content may hold: `read_page` JSON in
+    /// UTF-16 code units (JS string length), other content in UTF-8 bytes.
+    /// Mirrors `FULL_OUTPUT_MAX` in `src/shared/full-output.ts`, which the
+    /// extension already applies; the app re-applies it so a forged side
+    /// channel cannot make it write more.
+    static let fullOutputMax = 5_000_000
+
+    /// The full-output cap this dispatcher applies. Test seam.
+    var fullOutputLimit = ToolDispatcher.fullOutputMax
+
+    /// Where full outputs and every other result over the inline limit are
+    /// saved (`Caches/page-reads/`, session-scoped; the directory keeps the
+    /// name it had when it held page reads only). Tests point
+    /// `directoryOverride` / `nowOverride` at fixtures.
     let pageReadStore = SavedOutputStore(policy: .pageReads)
 
     /// Remove `_fullOutput` from one tool result. When it is well-formed and
-    /// the tool is a page read, write its content via `pageReadStore` and add
-    /// `fullOutputPath`, `fullOutputBytes`, `fullOutputTruncated` and
-    /// `fullOutputNote`. A failed write (including a refusal because this
-    /// session has already ended) is logged without the content and the
-    /// result is returned without file fields (its inline part is still
-    /// correct).
-    private func persistFullOutput(toolName: String, result: JSONValue, scope: SavedOutputStore.CallScope) -> JSONValue {
+    /// the tool is in `fullOutputTools`, cut its content to `fullOutputLimit`
+    /// (`prefix`; a cut JSON content is saved as `.txt`, being no longer
+    /// JSON, and flagged `fullOutputTruncated`), write it via
+    /// `pageReadStore` and add `fullOutputPath`, `fullOutputBytes`,
+    /// `fullOutputTruncated` and `fullOutputNote` (`readPageCutNote` for
+    /// `read_page`, the over-limit note otherwise). A failed write (including
+    /// a refusal because this session has already ended) is logged without
+    /// the content. A `read_page` result then keeps its inline tree and gets
+    /// no file fields; a `get_page_text` / `javascript_tool` result, whose
+    /// content is only in the side channel, gets `saveError` and the
+    /// could-not-be-saved note, as it does when its `_fullOutput` is
+    /// malformed. A `_fullOutput` on any other tool is dropped.
+    private func persistFullOutput(toolName: String, result: JSONValue, scope: SavedOutputStore.CallScope,
+                                   notes: inout OverLimitNotes) -> (JSONValue, FullOutputSave) {
         guard case var .object(obj) = result,
               let side = obj.removeValue(forKey: Self.fullOutputField) else {
-            return result
+            return (result, .none)
         }
-        guard let note = Self.fullOutputNotes[toolName],
+        let sideChannelOnly = Self.sideChannelOnlyTools.contains(toolName)
+        guard Self.fullOutputTools.contains(toolName),
               case let .object(fields) = side,
-              case let .string(content)? = fields["content"],
-              case let .string(ext)? = fields["ext"],
-              ext == "json" || ext == "txt" else {
+              case let .string(rawContent)? = fields["content"],
+              case let .string(rawExt)? = fields["ext"],
+              rawExt == "json" || rawExt == "txt" else {
             logger.warning("\(toolName, privacy: .public): dropped a malformed or unexpected \(Self.fullOutputField, privacy: .public) field")
-            return .object(obj)
+            guard sideChannelOnly else { return (.object(obj), .none) }
+            let message = "\(toolName): could not save the result: the extension sent a malformed \(Self.fullOutputField) field"
+            obj["saveError"] = .string(message)
+            obj["fullOutputNote"] = .string(notes.unsaved(for: toolName))
+            return (.object(obj), .failed(message))
         }
+        let (content, cut) = Self.prefix(rawContent, maxUnits: fullOutputLimit, utf16: toolName == "read_page")
+        let ext = cut ? "txt" : rawExt
         let data = Data(content.utf8)
         let stem = "\(toolName)-\(pageReadStore.nowMilliseconds)"
         do {
             let url = try pageReadStore.save(data, stem: stem, ext: ext, session: mcpUuid, scope: scope)
             obj["fullOutputPath"] = .string(url.path)
             obj["fullOutputBytes"] = .int(Int64(data.count))
-            obj["fullOutputTruncated"] = .bool(fields["truncated"] == .bool(true))
-            obj["fullOutputNote"] = .string(note)
-        } catch let err as SavedOutputStore.SaveError {
-            logger.error("\(toolName, privacy: .public): could not save full output: \(err.message, privacy: .public)")
+            obj["fullOutputTruncated"] = .bool(cut || fields["truncated"] == .bool(true))
+            obj["fullOutputNote"] = .string(sideChannelOnly ? notes.saved(for: toolName) : Self.readPageCutNote)
+            return (.object(obj), .saved)
         } catch {
-            logger.error("\(toolName, privacy: .public): could not save full output: \(String(describing: error), privacy: .public)")
+            let message = Self.fullOutputSaveError(toolName: toolName, error)
+            logger.error("\(message, privacy: .public)")
+            if sideChannelOnly {
+                obj["saveError"] = .string(message)
+                obj["fullOutputNote"] = .string(notes.unsaved(for: toolName))
+            }
+            return (.object(obj), .failed(message))
         }
-        return .object(obj)
     }
 
     /// Post-process a `computer` tool result. When the params requested
@@ -511,6 +1192,10 @@ final class ToolDispatcher: @unchecked Sendable {
     /// image content block and stringifies the rest (including `path`) into
     /// the text content block — so `path` surfaces in the tool result text
     /// exactly as the schema promises.
+    ///
+    /// The same store and save (`saveScreenshotToDisk`) also take any image
+    /// over the reply's inline budget (`moveImageToDisk`), with or without
+    /// `save_to_disk`.
     ///
     /// Tests point `screenshotStore.directoryOverride` / `nowOverride` /
     /// `pruneOverrideForTest` at fixtures.
@@ -538,7 +1223,10 @@ final class ToolDispatcher: @unchecked Sendable {
     }
 
     /// Write the screenshot's `dataUrl` PNG bytes to the Caches/screenshots/
-    /// directory and return an updated result object with a `path` field added.
+    /// directory and return an updated result object with a `path` field
+    /// added. The one image save: `save_to_disk` and the inline budget both
+    /// use it. Only PNG is accepted (the `.screenshots` policy prunes `.png`
+    /// files only).
     private func saveScreenshotToDisk(result: JSONValue, scope: SavedOutputStore.CallScope) throws -> JSONValue {
         guard case var .object(resultObj) = result else {
             throw DispatchError.internalError(

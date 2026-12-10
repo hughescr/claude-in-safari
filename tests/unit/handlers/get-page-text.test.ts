@@ -4,6 +4,7 @@ import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildGetPageTextHandler, refMap } from '@/extension/dom';
 import { getPageTextInjected } from '@/extension/dom/injected-get-page-text';
+import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
 isolateRefMap();
 
@@ -21,7 +22,7 @@ describe('get_page_text', () => {
         expect(result).toEqual({ text: 'hello', url: 'https://x.com', title: 'X', truncated: false });
     });
 
-    it('passes maxChars to the injected function', async () => {
+    it('asks the page for the text up to the 5,000,000-byte cap (FULL_OUTPUT_MAX)', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{
                 result: { text: '', url: '', title: '', truncated: false },
@@ -29,8 +30,7 @@ describe('get_page_text', () => {
         });
         const handler = buildGetPageTextHandler({ browser, refMap });
         await handler({ tabId: 1 }, TEST_CTX);
-        const args = browser.calls.executeScript[0]?.args[0] as { maxChars: number } | undefined;
-        expect(args?.maxChars).toBe(100_000);
+        expect(browser.calls.executeScript[0]?.args).toEqual([{ maxChars: FULL_OUTPUT_MAX }]);
     });
 
     it('throws TabNotFoundError when tab does not exist', async () => {
@@ -58,48 +58,45 @@ describe('get_page_text', () => {
         expect(result.truncated).toBe(true);
     });
 
-    it('asks the page for the full text up to the 5,000,000-byte cap', async () => {
+    /** The page text whose whole result JSON is exactly `bytes` UTF-8 bytes. */
+    function textForResultBytes(bytes: number): string {
+        const shell = JSON.stringify({ text: '', url: 'https://x.com', title: 'X', truncated: false });
+        return 'a'.repeat(bytes - shell.length);
+    }
+
+    it('keeps a result of exactly the inline limit inline, with no side channel', async () => {
+        const text = textForResultBytes(INLINE_RESULT_MAX_BYTES);
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{ result: { text: '', url: '', title: '', truncated: false } }],
+            executeScriptStub: () => [{ result: { text, url: 'https://x.com', title: 'X', truncated: false } }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        await handler({ tabId: 1 }, TEST_CTX);
-        const args = browser.calls.executeScript[0]?.args[0] as { fullMaxBytes: number } | undefined;
-        expect(args?.fullMaxBytes).toBe(5_000_000);
+        const result = await buildGetPageTextHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(result).toEqual({ text, url: 'https://x.com', title: 'X', truncated: false });
     });
 
-    it('attaches _fullOutput only when truncated, and never leaks the page-world `full` key', async () => {
+    it('one byte over the inline limit: no inline text, the whole text in _fullOutput', async () => {
+        const text = textForResultBytes(INLINE_RESULT_MAX_BYTES + 1);
         const browser = createMockBrowserApi({
-            executeScriptStub: () => [{
-                result: {
-                    text:      'big',
-                    url:       'https://x.com',
-                    title:     'X',
-                    truncated: true,
-                    full:      { text: 'big text, all of it', truncated: false },
-                },
-            }],
+            executeScriptStub: () => [{ result: { text, url: 'https://x.com', title: 'X', truncated: false } }],
         });
-        const handler = buildGetPageTextHandler({ browser, refMap });
-        const result = await handler({ tabId: 1 }, TEST_CTX);
+        const result = await buildGetPageTextHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
         expect(result).toEqual({
-            text:        'big',
             url:         'https://x.com',
             title:       'X',
             truncated:   true,
-            _fullOutput: { content: 'big text, all of it', ext: 'txt', truncated: false },
+            _fullOutput: { content: text, ext: 'txt', truncated: false },
         });
     });
 
-    it('marks the full output truncated when the page hit the full cap', async () => {
+    it('marks the full output truncated when the page hit the 5,000,000-byte cap', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{
-                result: { text: 'a', url: '', title: '', truncated: true, full: { text: 'abc', truncated: true } },
+                result: { text: 'a'.repeat(INLINE_RESULT_MAX_BYTES), url: '', title: '', truncated: true },
             }],
         });
         const handler = buildGetPageTextHandler({ browser, refMap });
         const result = await handler({ tabId: 1 }, TEST_CTX);
         expect(result._fullOutput?.truncated).toBe(true);
+        expect(result.text).toBeUndefined();
     });
 
     it('leaves a small page as one plain result with no side channel', async () => {
@@ -176,7 +173,7 @@ describe('get_page_text', () => {
             const text = 'x'.repeat(200_000);
             const result = await readPage(text);
             expect(result.truncated).toBe(true);
-            expect(result.text).toHaveLength(100_000);
+            expect(result.text).toBeUndefined();
             expect(result._fullOutput?.content).toBe(text);
             expect(result._fullOutput?.truncated).toBe(false);
         });
