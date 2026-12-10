@@ -212,13 +212,16 @@ function isPrivilegedUrl(url: string): boolean {
  * unknown) is swallowed — only a positively-identified privileged URL trips the
  * error; everything else falls through to the normal drain path.
  *
- * This is ONLY called once the caller has confirmed the tab's raw console buffer
+ * `tool` names the calling tool in the error (`read_console_messages` and
+ * `read_network_requests` share this gate).
+ *
+ * This is ONLY called once the caller has confirmed the tab's raw buffer
  * is empty: a privileged URL is the *explanation* for an empty buffer, not a
  * reason to hide already-captured logs. A tab that logged on a normal page and
  * then navigated to e.g. `about:blank` still has its buffered entries returned —
  * `permission_denied` applies only when there is genuinely nothing to return.
  */
-async function assertNotPrivileged(tabId: number, lookup: TabUrlLookup): Promise<void> {
+async function assertNotPrivileged(tool: string, tabId: number, lookup: TabUrlLookup): Promise<void> {
     let url: string | undefined;
     try {
         url = await lookup(tabId);
@@ -229,7 +232,7 @@ async function assertNotPrivileged(tabId: number, lookup: TabUrlLookup): Promise
     }
     if(url !== undefined && isPrivilegedUrl(url)) {
         throw new PermissionDeniedError(
-            `read_console_messages: tab ${tabId.toString()} is on a privileged URL where content scripts cannot attach`,
+            `${tool}: tab ${tabId.toString()} is on a privileged URL where content scripts cannot attach`,
             { tabId, url }
         );
     }
@@ -651,7 +654,7 @@ export function buildReadConsoleMessagesHandler(
         // even a filter that yields zero matches is a normal "no matching logs"
         // result, NOT permission_denied.
         if(all.length === 0) {
-            await assertNotPrivileged(parsed.tabId, tabUrlLookup);
+            await assertNotPrivileged('read_console_messages', parsed.tabId, tabUrlLookup);
         }
         let filtered: DrainConsoleEntry[] = all;
         if(parsed.onlyErrors === true) {
@@ -941,11 +944,19 @@ function projectByDetails(entry: DrainNetworkEntry, details: ReadNetworkDetails)
 }
 
 export function buildReadNetworkRequestsHandler(
-    source: DrainSource
+    source: DrainSource,
+    tabUrlLookup: TabUrlLookup = noTabUrlLookup
 ): (params: unknown) => Promise<ReadNetworkResult> {
     return async (rawParams: unknown): Promise<ReadNetworkResult> => {
         const parsed = parseReadNetworkParams(rawParams);
         const all = source.drainNetwork(parsed.tabId, {});
+        // Same privileged-URL gate as `read_console_messages`, for the same
+        // reason (the network shim is page-world, so it cannot attach there
+        // either) and under the same rule: only when the RAW buffer is empty,
+        // so already-captured entries are never hidden.
+        if(all.length === 0) {
+            await assertNotPrivileged('read_network_requests', parsed.tabId, tabUrlLookup);
+        }
         let filtered = all;
         if(parsed.urlPattern !== undefined) {
             const needle = parsed.urlPattern;

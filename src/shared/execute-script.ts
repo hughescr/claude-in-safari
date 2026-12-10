@@ -4,11 +4,14 @@
  * call wrapper, and the frame unwrapping (with error rehydration).
  *
  * `callExecuteScript` is the one place a `func` is handed to `executeScript`
- * on behalf of other modules. `tools/injected-call-sites.ts` recognises it by
- * module and name and checks the `func` argument of every call to it, so it
- * must stay an exported top-level function declaration, called only directly.
+ * on behalf of other modules, and the one place a rejected `executeScript` is
+ * mapped to `TabNotFoundError`. `tools/injected-call-sites.ts` recognises it
+ * by module and name and checks the `func` argument of every call to it, so
+ * it must stay an exported top-level function declaration, called only
+ * directly.
  */
-import { InvariantViolationError, TabNotFoundError } from '../errors';
+import { InvariantViolationError } from '../errors';
+import { type TabsGetApi, requireTab } from './tab-probe';
 
 /** Single-frame `executeScript` result entry. */
 export interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
@@ -17,10 +20,12 @@ export interface ExecuteScriptFrameResult<T> { result?: T, error?: unknown }
 type ExecuteScriptWorld = 'MAIN' | 'ISOLATED';
 
 /**
- * Slice of `browser.scripting` the page-world tools depend on. Generic over
- * the result type so callers don't have to widen.
+ * Slice of `browser.scripting` the page-world tools depend on (plus
+ * `browser.tabs.get`, the existence probe a rejected call is mapped through).
+ * Generic over the result type so callers don't have to widen.
  */
 export interface ExecuteScriptBrowserApi {
+    tabs:      TabsGetApi<object>
     scripting: {
         executeScript: <T, A extends unknown[]>(
             details: {
@@ -77,8 +82,10 @@ function rehydrateError(raw: unknown): Error | undefined {
 
 /**
  * The first frame's result. An empty frame list, a missing result, or an error
- * that cannot be rehydrated is an `InvariantViolationError` for `tool`; a
- * "no tab with id" error is a `TabNotFoundError`; any other error is rethrown.
+ * that cannot be rehydrated is an `InvariantViolationError` for `tool`; any
+ * other error is rethrown. An error in a frame is the injected function's,
+ * thrown in the page: never a missing tab (a rejected call is
+ * {@link callExecuteScript}'s).
  */
 export function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: string, tabId: number): T {
     if(frames.length === 0) {
@@ -91,9 +98,6 @@ export function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: stri
     if(first.error !== undefined) {
         const err = rehydrateError(first.error);
         if(err !== undefined) {
-            if(/no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-            }
             throw err;
         }
         throw new InvariantViolationError(tool, 'executeScript reported a non-Error error', { error: first.error });
@@ -105,23 +109,34 @@ export function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: stri
 }
 
 /**
- * Thin wrapper around `browser.scripting.executeScript`. `world` is chosen by
+ * Wrapper around `browser.scripting.executeScript`. `world` is chosen by
  * the caller: DOM walking and ref lookups run in `'ISOLATED'` (the extension
  * content-script world — full access to the shared DOM, invisible to page-world
  * JS, and where the ref registry lives), `javascript_tool` runs the user's code
  * in `'MAIN'` (the page's globals are the whole point).
+ *
+ * A rejection is mapped here, once, for every caller: the shared existence
+ * probe ({@link requireTab}) decides whether the tab is gone. Gone is a
+ * `TabNotFoundError` naming `tool`; otherwise the original error is rethrown
+ * unchanged. The rejection's message is never read (it is engine-specific).
  */
-export function callExecuteScript<T, A extends unknown[]>(
+export async function callExecuteScript<T, A extends unknown[]>(
     deps: { browser: ExecuteScriptBrowserApi },
     tabId: number,
     func: (...args: A) => T,
     args: A,
-    world: ExecuteScriptWorld
+    world: ExecuteScriptWorld,
+    tool: string
 ): Promise<ExecuteScriptFrameResult<T>[]> {
-    return deps.browser.scripting.executeScript<T, A>({
-        target: { tabId },
-        func,
-        args,
-        world,
-    });
+    try {
+        return await deps.browser.scripting.executeScript<T, A>({
+            target: { tabId },
+            func,
+            args,
+            world,
+        });
+    } catch (err) {
+        await requireTab(deps.browser.tabs, tool, tabId);
+        throw err;
+    }
 }

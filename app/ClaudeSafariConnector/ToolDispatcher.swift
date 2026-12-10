@@ -2056,7 +2056,11 @@ final class ToolDispatcher: @unchecked Sendable {
     ///   1. `inputBridge != nil`
     ///   2. `PermissionsHelper.isAccessibilityGranted()` as plain Bool
     ///   3. `SafariUIQueries.isSafariFrontmost()` (NSWorkspace, no AE)
-    ///   4. `resolveOnly(...)` → non-nil `screenCoordinate` AND `windowMatchURL`
+    ///   4. `resolveOnly(...)` → non-nil `screenCoordinate` AND `windowMatchURL`,
+    ///      and `visible` not reported `false` (a ref that resolves to a
+    ///      zero-area element — `display: none`, collapsed, off-screen — is a
+    ///      predicate miss, so the JS path serves it and reports `visible:false`
+    ///      rather than a trusted event landing on whatever is at that point)
     ///   5. `isTargetWindowKey(matchingTabURL:)` (one AE round-trip)
     ///   6. `requireSafariPid()` + CGEventBridge method
     private func dispatchMouseNatively(action: String, obj: [String: JSONValue]) async throws -> JSONValue? {
@@ -2109,6 +2113,13 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         guard let windowMatchURL = resolved.windowMatchURL else {
             mouseLogger.debug("\(action, privacy: .public): gate4 miss — no windowMatchURL in resolve result; JS fallback")
+            return nil
+        }
+        // A ref-bearing resolve reports `visible`; `false` is a zero-area
+        // element, whose centre is not a place to post a trusted event.
+        // Absent (coordinate-based resolve) is not a miss.
+        if resolved.visible == false {
+            mouseLogger.debug("\(action, privacy: .public): gate4 miss — resolved element not visible; JS fallback")
             return nil
         }
         // Gate 5: confirm the front Safari window's tab URL matches
@@ -2670,11 +2681,15 @@ final class ToolDispatcher: @unchecked Sendable {
     /// - `windowMatchURL`: Active for both keyboard and mouse paths.
     ///   Keyboard: AppleEvent window-reorder match key (`setSafariWindowFront`).
     ///   Mouse: key-window predicate URL match (`isTargetWindowKey`).
+    /// - `visible`: Present for ref-bearing resolves: `false` when the element
+    ///   has a zero-area bounding rect. The mouse fast-path treats `false` as a
+    ///   predicate miss (JS fallback). Absent for coordinate-based resolves.
     struct ResolveOnlyResult {
         let screenCoordinate: CGPoint?
         let screenEndCoordinate: CGPoint?
         let viewportCoordinate: CGPoint?
         let windowMatchURL: String?
+        let visible: Bool?
     }
 
     /// Ask the JS-side `computer` handler to translate viewport coords
@@ -2776,11 +2791,17 @@ final class ToolDispatcher: @unchecked Sendable {
             windowMatchURL = v
         }
 
+        var visible: Bool?
+        if case let .bool(v)? = resp["visible"] {
+            visible = v
+        }
+
         return ResolveOnlyResult(
             screenCoordinate: screenCoord,
             screenEndCoordinate: screenEnd,
             viewportCoordinate: viewportCoord,
-            windowMatchURL: windowMatchURL
+            windowMatchURL: windowMatchURL,
+            visible: visible
         )
     }
 

@@ -50,7 +50,7 @@ function makeBrowser(opts: MakeBrowserOpts = {}): FakeBrowser {
             get(tabId) {
                 const tab = tabs.find(t => t.id === tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(new Error(`Extension does not have access to tab ${tabId.toString()}`));
                 }
                 return Promise.resolve({ windowId: tab.windowId });
             },
@@ -668,7 +668,7 @@ describe('gif_creator', () => {
         if(rejectTabsGet === undefined) {
             throw new Error('precondition: tabs.get rejecter not captured');
         }
-        rejectTabsGet(new Error('No tab with id: 1'));
+        rejectTabsGet(new Error('Extension does not have access to tab 1'));
         const [r1, r2] = await Promise.all([call1, call2]);
         expect(r1.ok).toBe(false);
         expect(r2.ok).toBe(false);

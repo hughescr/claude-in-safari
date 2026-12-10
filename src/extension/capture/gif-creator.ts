@@ -84,9 +84,9 @@ import {
     InternalError,
     InvalidParamsError,
     InvalidStateError,
-    NotSupportedError,
-    TabNotFoundError
+    NotSupportedError
 } from '../../errors';
+import { requireTab } from '../../shared';
 import { isObject } from '../../utils';
 import type { CaptureBrowserApi } from './screenshot';
 
@@ -818,7 +818,7 @@ async function startRecordingInner(
     // the lookup cost per frame.
     let windowId: number | undefined;
     try {
-        const tab = await browser.tabs.get(params.tabId);
+        const tab = await requireTab(browser.tabs, 'gif_creator', params.tabId);
         windowId = tab.windowId;
     } catch (err) {
         // Release the slot we claimed pre-await before propagating, but only
@@ -826,9 +826,6 @@ async function startRecordingInner(
         // it down — leave their teardown intact).
         if(!isStateSuperseded(params.tabId, state, session)) {
             state.recording = false;
-        }
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`gif_creator: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
         }
         throw err;
     }

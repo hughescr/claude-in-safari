@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import {
     ErrorCode,
@@ -34,8 +35,10 @@ interface InjectedResult { applied: boolean, reason?: string, counter: number }
 interface MakeBrowserOpts {
     /** Result the injected function returns (default applied:true, counter 1). */
     injectedResult?: InjectedResult
-    /** Throw from executeScript (e.g. "No tab with id: 1"). */
+    /** Throw from executeScript (e.g. a Safari-worded missing-tab message). */
     throwMessage?:   string
+    /** Whether `tabs.get` finds the tab (default true). */
+    tabExists?:      boolean
     /** Record of the calls made, for assertions. */
     calls?:          ExecuteScriptDetails[]
 }
@@ -43,6 +46,14 @@ interface MakeBrowserOpts {
 function makeBrowser(opts: MakeBrowserOpts = {}): UploadImageBrowserApi {
     const injectedResult = opts.injectedResult ?? { applied: true, counter: 1 };
     return {
+        tabs: {
+            get: (tabId: number) => {
+                if(opts.tabExists === false) {
+                    return Promise.reject(missingTabError(tabId));
+                }
+                return Promise.resolve({ id: tabId });
+            },
+        },
         scripting: {
             // eslint-disable-next-line @typescript-eslint/no-explicit-any -- test stub mirrors the generic executeScript surface
             executeScript: ((details: ExecuteScriptDetails): Promise<any> => {
@@ -205,8 +216,29 @@ describe('upload_image (ref arm)', () => {
         expect(refHwm.get()).toBe(6);
     });
 
-    it('throws TabNotFoundError when the tab does not exist', async () => {
-        const handler = build({ throwMessage: 'No tab with id: 5' });
+    it('throws TabNotFoundError when the tab does not exist, whatever the rejection says (Safari-worded)', async () => {
+        const message = missingTabError(5).message;
+        expect(message).not.toMatch(/no tab with id/i);
+        const handler = build({ throwMessage: message, tabExists: false });
         await expect(handler({ imageId: 'img_1', ref: 'ref_1', tabId: 5 })).rejects.toBeInstanceOf(TabNotFoundError);
+    });
+
+    it('rethrows the original executeScript rejection when the tab still exists', async () => {
+        const handler = build({ throwMessage: 'No tab with id: 5' });
+        const err = await handler({ imageId: 'img_1', ref: 'ref_1', tabId: 5 }).catch((e: unknown) => e);
+        expect(err).not.toBeInstanceOf(TabNotFoundError);
+        expect((err as Error).message).toBe('No tab with id: 5');
+    });
+
+    it('rehydrates a plain-object page error through the shared unwrapFrame', async () => {
+        const browser: UploadImageBrowserApi = {
+            tabs:      { get: (tabId: number) => Promise.resolve({ id: tabId }) },
+            scripting: { executeScript: () => Promise.resolve([{ error: { message: 'page threw', name: 'TypeError' } }]) },
+        };
+        const handler = buildUploadImageHandler({ browser, refHwm, resolveImageBytes: RESOLVE_OK });
+        const err = await handler({ imageId: 'img_1', ref: 'ref_1', tabId: 1 }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toBe('page threw');
+        expect((err as Error).name).toBe('TypeError');
     });
 });

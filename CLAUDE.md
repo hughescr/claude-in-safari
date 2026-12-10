@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 670 tests across 34 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 672 tests across 34 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -335,7 +335,9 @@ sandboxed-TCC permission model are documented in
   runs on a background queue and a timeout throws `appleScriptFailed`,
   which the dispatcher `try?`s into a predicate miss so a wedged AE
   round-trip falls through to the JS synthetic fallback instead of
-  freezing the mouse path). On a match, mouse events are delivered via
+  freezing the mouse path); the resolve hop must also not report the
+  target `visible:false` (a zero-area element is a predicate miss, served
+  by the JS path). On a match, mouse events are delivered via
   the HID event tap (`event.post(tap: .cghidEventTap)`, `isTrusted: true`)
   to the frontmost Safari window. The HID tap is required because
   `CGEvent.postToPid` does not reliably deliver mouse events into WebKit's
@@ -393,6 +395,15 @@ sandboxed-TCC permission model are documented in
   The buffer flusher uses a 1.5 s debounce window plus immediate-commit
   triggers on disconnect, tab-close, and `runtime.onSuspend`. See
   `docs/PROTOCOL.md` Limitations for the known unload-loss surface.
+- **Missing tab (`tab_not_found`)** — one probe, `requireTab`
+  (`src/shared/tab-probe.ts`): any `tabs.get` rejection, or an `undefined` /
+  `null` result, is `TabNotFoundError`. Never read a rejection's message
+  (Chrome's "No tab with id" is not what Safari says); never write a
+  per-file copy. A rejected `executeScript` is mapped in the one shared
+  `callExecuteScript` (which takes the tool name last): the probe says
+  whether the tab is gone, else the original error is rethrown unchanged.
+  Test mocks reject Safari-style (`missingTabError` in
+  `tests/helpers/mock-browser.ts`) so a message match cannot pass.
 - **Element refs** — an element's `ref_N` is its permanent number in the
   page's ISOLATED-world registry (`globalThis.__csc_ref_registry__v3`),
   shared by every tool and MCP session; numbers are unique across all tabs

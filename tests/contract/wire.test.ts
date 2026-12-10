@@ -19,7 +19,7 @@
  */
 
 import { beforeEach, describe, expect, it } from 'bun:test';
-import { makeListenerSet, type MockListenerSet, type MockTabChangeInfo, normalLoadEvents } from '../helpers/mock-browser';
+import { makeListenerSet, missingTabError, type MockListenerSet, type MockTabChangeInfo, normalLoadEvents } from '../helpers/mock-browser';
 import { isolateRefState } from '../helpers/ref-hwm';
 import { ErrorCode, InvalidStateError } from '@/errors';
 import {
@@ -169,14 +169,14 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
             get(tabId) {
                 const tab = findTab(tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 return Promise.resolve({ id: tab.id, windowId: tab.windowId });
             },
             update(tabId, props) {
                 const tab = findTab(tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 tab.url = props.url;
                 reportLoad(tabId, props.url);
@@ -184,14 +184,14 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
             },
             goForward(tabId) {
                 if(findTab(tabId) === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 reportLoad(tabId, undefined);
                 return Promise.resolve();
             },
             goBack(tabId) {
                 if(findTab(tabId) === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 reportLoad(tabId, undefined);
                 return Promise.resolve();
@@ -216,7 +216,7 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
             remove(tabId) {
                 const idx = tabsList.findIndex(t => t.id === tabId);
                 if(idx === -1) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 tabsList = [...tabsList.slice(0, idx), ...tabsList.slice(idx + 1)];
                 return Promise.resolve();
@@ -251,7 +251,7 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
                 world?: 'MAIN' | 'ISOLATED'
             }): Promise<ScriptingFrameResult<T>[]> {
                 if(findTab(details.target.tabId) === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${details.target.tabId.toString()}`));
+                    return Promise.reject(missingTabError(details.target.tabId));
                 }
                 const fnName = details.func.name;
                 const stub = opts.executeScriptByFnName?.[fnName];

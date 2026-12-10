@@ -15,9 +15,9 @@
  *     or below the mark, `ref_unknown` above it, and no registry is created.
  */
 import { describe, expect, it } from 'bun:test';
-import { createMockBrowserApi, type ExecuteScriptDetailsLike } from '../../helpers/mock-browser';
+import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
-import { ErrorCode, InternalError, RefStaleError, RefUnknownError } from '@/errors';
+import { ErrorCode, InternalError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler } from '@/extension/capture';
 import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
 import { findInjected } from '@/extension/dom/injected-find';
@@ -34,10 +34,11 @@ const FIND_RESERVE = 20;
 
 type Reply = (details: ExecuteScriptDetailsLike) => unknown;
 
-/** A browser whose n-th `executeScript` call is answered by `replies[n]`. */
+/** A browser (one open tab, id 1) whose n-th `executeScript` call is answered by `replies[n]`. */
 function scripted(replies: Reply[]): { browser: ReturnType<typeof createMockBrowserApi>, calls: ExecuteScriptDetailsLike[] } {
     let n = 0;
     const browser = createMockBrowserApi({
+        tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
         executeScriptStub: (details) => {
             const reply = replies[n];
             n += 1;
@@ -128,8 +129,8 @@ describe('install-on-miss for allocating tools', () => {
 
     it('a failed first call still raises the mark by the reserve, tab-not-found included', async () => {
         refHwm.observe(5);
-        const { browser } = scripted([reject('No tab with id: 9')]);
-        await failureOf(buildFindHandler({ browser, refHwm })({ query: 'go', tabId: 9 }));
+        const { browser } = scripted([reject(missingTabError(9).message)]);
+        expect(await failureOf(buildFindHandler({ browser, refHwm })({ query: 'go', tabId: 9 }))).toBeInstanceOf(TabNotFoundError);
         expect(refHwm.get()).toBe(5 + FIND_RESERVE);
     });
 });

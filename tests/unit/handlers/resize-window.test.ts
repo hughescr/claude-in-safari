@@ -60,7 +60,7 @@ describe('resize_window', () => {
             tabs: {
                 get: async (tabId: number) => {
                     if(tabId !== 42) {
-                        throw new Error('No tab with id: 42');
+                        throw new Error('Extension does not have access to this frame');
                     }
                     return { windowId: 99 };
                 },

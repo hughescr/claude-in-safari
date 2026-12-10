@@ -40,6 +40,7 @@ export type { RefHwm, RefLookup, RefRegistry, RefRegistryHost, RefRegistryMissin
 export { REF_ID_PATTERN, isNothingNumbered, nothingNumbered, refMissError, refNumber, validateRefId } from './refs';
 export { callExecuteScript, unwrapFrame } from './execute-script';
 export type { ExecuteScriptBrowserApi, ExecuteScriptFrameResult } from './execute-script';
+export { requireTab } from './tab-probe';
 export type { NetworkEntry } from './network-entry';
 export { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES, exceedsInlineLimit } from './full-output';
 export type { FullOutput } from './full-output';

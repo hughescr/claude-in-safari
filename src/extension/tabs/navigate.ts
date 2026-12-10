@@ -18,7 +18,8 @@
  * closed mid-load, returns with `waitedForLoad: false`.
  */
 
-import { InvalidParamsError, InvalidUrlError, TabNotFoundError } from '../../errors';
+import { InvalidParamsError, InvalidUrlError } from '../../errors';
+import { requireTab } from '../../shared';
 import { isObject } from '../../utils';
 import { armTabLoadWait, type TabLoadEventsApi } from './wait-for-complete';
 
@@ -57,7 +58,7 @@ export type InvalidUrlReason = typeof InvalidUrlReason[keyof typeof InvalidUrlRe
  * Slice of `browser.tabs` the navigate handler depends on.
  *
  * `get` is used as a positive existence probe before the mutating call —
- * see {@link assertTabExists}. It mirrors the `resize_window` handler's
+ * see `requireTab`. It mirrors the `resize_window` handler's
  * tab → window lookup pattern.
  */
 export interface NavigateBrowserApi {
@@ -305,38 +306,6 @@ function parseParams(params: unknown): NavigateParams {
 }
 
 /**
- * Positive existence probe. Calls `browser.tabs.get(tabId)` BEFORE any
- * mutating navigation API and throws {@link TabNotFoundError} (→ wire
- * `tab_not_found`) if the tab is gone.
- *
- * This replaces the previous message-matching approach (`/no tab with id/i`
- * against the rejection of the mutating call). That regex is a Chrome-ism:
- * Safari rejects an unknown tabId with a DIFFERENT message (e.g. "Extension
- * does not have access to this frame"), which failed the regex and surfaced
- * as the non-recoverable `internal_error`. A positive existence check is
- * browser-message-agnostic, so the recoverable `tab_not_found` path the tool
- * description promises fires on both engines.
- *
- * A `get` that resolves to `undefined`/no-id (some polyfills resolve rather
- * than reject for an absent tab) is treated as "not found" too. A TOCTOU
- * window — the tab closing between this probe and the subsequent mutating
- * call — is accepted: worst case the mutate rejects untyped, which is the
- * same best-effort surface every other handler carries.
- */
-async function assertTabExists(browser: NavigateBrowserApi, tabId: number): Promise<{ url?: string }> {
-    let tab: { id?: number, url?: string } | null | undefined;
-    try {
-        tab = await browser.tabs.get(tabId);
-    } catch{
-        throw new TabNotFoundError(`navigate: tab ${tabId.toString()} not found`, { tabId });
-    }
-    if(tab === undefined || tab === null) {
-        throw new TabNotFoundError(`navigate: tab ${tabId.toString()} not found`, { tabId });
-    }
-    return tab;
-}
-
-/**
  * True when navigating from `current` to `target` stays in the same document:
  * a fragment navigation (HTML "navigate to a fragment": the target has a
  * fragment and equals the current URL apart from fragments). No new document
@@ -391,7 +360,7 @@ export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unkn
     return async (rawParams: unknown): Promise<NavigateResult> => {
         const { url, tabId } = parseParams(rawParams);
         if(url === 'forward' || url === 'back') {
-            await assertTabExists(browser, tabId);
+            await requireTab(browser.tabs, 'navigate', tabId);
             const result = { tabId, url };
             const go = url === 'forward'
                 ? () => browser.tabs.goForward(tabId)
@@ -405,7 +374,7 @@ export function buildNavigateHandler(browser: NavigateBrowserApi): (params: unkn
         // A bogus URL passed straight to Safari sat in "navigation queued"
         // until the 30 s mailbox timeout fired.
         const validated = validateNavigationUrl(resolved);
-        const tab = await assertTabExists(browser, tabId);
+        const tab = await requireTab(browser.tabs, 'navigate', tabId);
         const result = { tabId, url: validated };
         if(isSameDocumentNavigation(validated, tab.url)) {
             await browser.tabs.update(tabId, { url: validated });

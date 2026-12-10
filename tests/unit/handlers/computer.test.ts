@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import { ErrorCode, InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from '@/extension/capture';
@@ -50,7 +51,7 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
             get(tabId) {
                 const tab = tabs.find(t => t.id === tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 return Promise.resolve({ windowId: tab.windowId, url: tab.url });
             },
@@ -987,6 +988,52 @@ describe('computer', () => {
             // The binding fix: `this` inside `update` must be the `tabs` object.
             // Before the fix, `this` would be `undefined` (strict mode) or `global`.
             expect(tabsUpdateCalls[0]?.thisIsCorrect).toBe(true);
+        });
+    });
+
+    describe('missing tab, Safari-worded rejections (the shared existence probe, never a message match)', () => {
+        const openTab = (): { id: number, windowId: number, url: string }[] => [{ id: 42, windowId: 200, url: 'https://x.test/' }];
+
+        it('an executeScript rejection for a missing tab is TabNotFoundError naming computer.<action>', async () => {
+            const browser = makeBrowser({
+                tabs:              [],
+                executeScriptStub: (call) => {
+                    throw missingTabError(call.tabId);
+                },
+            });
+            const err = await buildComputerHandler({ browser, refHwm })({ action: 'hover', tabId: 7, coordinate: [1, 1] }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(TabNotFoundError);
+            expect((err as TabNotFoundError).message).toBe('computer.hover: tab 7 not found');
+        });
+
+        it('an executeScript rejection for a tab that still exists is rethrown unchanged', async () => {
+            const rejection = new Error('Extension context invalidated');
+            const browser = makeBrowser({
+                tabs:              openTab(),
+                executeScriptStub: () => {
+                    throw rejection;
+                },
+            });
+            const err = await buildComputerHandler({ browser, refHwm })({ action: 'hover', tabId: 42, coordinate: [1, 1] }).catch((e: unknown) => e);
+            expect(err).toBe(rejection);
+        });
+
+        it('_resolveOnly: a tabs.update rejection for a vanished tab is TabNotFoundError', async () => {
+            const tabs = openTab();
+            const browser = makeBrowser({ tabs, executeScriptStub: () => ({ found: true, x: 5, y: 10, visible: true, counter: 1 }) });
+            (browser.tabs as Record<string, unknown>).update = (tabId: number) => {
+                tabs.length = 0;
+                return Promise.reject(missingTabError(tabId));
+            };
+            const err = await buildComputerHandler({ browser, refHwm })({ action: 'left_click', tabId: 42, ref: 'ref_1', _resolveOnly: true }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(TabNotFoundError);
+        });
+
+        it('_resolveOnly: a tabs.update rejection for a tab that still exists is non-fatal', async () => {
+            const browser = makeBrowser({ tabs: openTab(), executeScriptStub: () => ({ found: true, x: 5, y: 10, visible: true, counter: 1 }) });
+            (browser.tabs as Record<string, unknown>).update = () => Promise.reject(new Error('Safari is not focused'));
+            const result = await buildComputerHandler({ browser, refHwm })({ action: 'left_click', tabId: 42, ref: 'ref_1', _resolveOnly: true });
+            expect(result.action).toBe('left_click');
         });
     });
 });

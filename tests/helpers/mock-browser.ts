@@ -84,6 +84,17 @@ export interface MockBrowser {
 }
 
 /**
+ * The rejection a call for a tab that does not exist produces in these mocks.
+ * Safari-style on purpose: Safari words it differently from Chrome's "No tab
+ * with id: N", so nothing may rely on matching that text. Tests assert
+ * `tab_not_found` through the shared existence probe, never through this
+ * message.
+ */
+export function missingTabError(tabId: number): Error {
+    return new Error(`Extension does not have access to tab ${tabId.toString()}`);
+}
+
+/**
  * Tab record used by the mock `browser.tabs.*` API. Mirrors the upstream
  * `Tabs.Tab` shape loosely enough for handler tests.
  */
@@ -227,7 +238,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                 calls.update.push({ tabId, props });
                 const tab = findTab(tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 tab.url = props.url;
                 reportLoad(tabId, props.url);
@@ -236,7 +247,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
             goForward(tabId) {
                 calls.goForward.push(tabId);
                 if(findTab(tabId) === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 reportLoad(tabId, undefined);
                 return Promise.resolve();
@@ -244,7 +255,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
             goBack(tabId) {
                 calls.goBack.push(tabId);
                 if(findTab(tabId) === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 reportLoad(tabId, undefined);
                 return Promise.resolve();
@@ -255,7 +266,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                 calls.get.push(tabId);
                 const tab = findTab(tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 return Promise.resolve(tab);
             },
@@ -281,7 +292,7 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                 calls.remove.push(tabId);
                 const idx = tabsList.findIndex(t => t.id === tabId);
                 if(idx === -1) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 tabsList.splice(idx, 1);
                 return Promise.resolve();

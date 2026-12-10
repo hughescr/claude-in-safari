@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { createMockBrowserApi, type ExecuteScriptDetailsLike } from '../../helpers/mock-browser';
+import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
 import { ErrorCode, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
@@ -117,12 +117,22 @@ describe('read_page: params and what is sent to the page', () => {
         expect(buildReadPageHandler({ browser, refHwm }).length).toBe(1);
     });
 
-    it('propagates TabNotFoundError when injection rejects with no-tab error', async () => {
+    it('is TabNotFoundError when injection rejects for a missing tab (Safari-worded rejection)', async () => {
         const browser = createMockBrowserApi({
-            executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
+            executeScriptStub: () => Promise.reject(missingTabError(99)),
         });
         const handler = buildReadPageHandler({ browser, refHwm });
         await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
+    });
+
+    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+        const rejection = new Error('Extension context invalidated');
+        const browser = createMockBrowserApi({
+            tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
+            executeScriptStub: () => Promise.reject(rejection),
+        });
+        const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1 }).catch((e: unknown) => e);
+        expect(err).toBe(rejection);
     });
 
     it('throws InvalidParamsError for missing or non-integer tabId', async () => {

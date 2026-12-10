@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'bun:test';
-import { InvalidParamsError } from '@/errors';
+import { InvalidParamsError, PermissionDeniedError } from '@/errors';
 import {
     type DrainNetworkEntry,
     type DrainSource,
+    type TabUrlLookup,
     buildReadNetworkRequestsHandler
 } from '@/extension/drains';
 
@@ -459,6 +460,47 @@ describe('read_network_requests', () => {
             const handler = buildReadNetworkRequestsHandler(store.source);
             const result = await handler({ tabId: 11, excludeHosts: ['*'] });
             expect(result.requests).toEqual([]);
+        });
+    });
+
+    // Same privileged-URL gate as read_console_messages: the network shim is
+    // page-world, so it cannot attach to these pages either.
+    describe('privileged URL', () => {
+        const lookupReturning = (url: string | undefined): TabUrlLookup => () => Promise.resolve(url);
+
+        it('throws PermissionDeniedError (naming read_network_requests) when the raw buffer is empty AND the URL is privileged', async () => {
+            const handler = buildReadNetworkRequestsHandler(makeStore().source, lookupReturning('safari-web-extension://internal'));
+            const err = await handler({ tabId: 7 }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(PermissionDeniedError);
+            expect((err as PermissionDeniedError).message).toBe(
+                'read_network_requests: tab 7 is on a privileged URL where content scripts cannot attach'
+            );
+            expect((err as PermissionDeniedError).data).toEqual({ tabId: 7, url: 'safari-web-extension://internal' });
+        });
+
+        it('returns buffered entries from a tab that has since moved to a privileged URL', async () => {
+            const store = makeStore({ '7': [req('https://a.com/')] });
+            const result = await buildReadNetworkRequestsHandler(store.source, lookupReturning('about:blank'))({ tabId: 7 });
+            expect(result.requests).toHaveLength(1);
+        });
+
+        it('a filter that empties a non-empty raw buffer is a normal result, not permission_denied', async () => {
+            const store = makeStore({ '7': [req('https://a.com/')] });
+            const handler = buildReadNetworkRequestsHandler(store.source, lookupReturning('about:blank'));
+            const result = await handler({ tabId: 7, urlPattern: 'nope' });
+            expect(result.requests).toEqual([]);
+        });
+
+        it('an empty buffer on an ordinary page, an unknown URL, or a failing lookup is an empty result', async () => {
+            const store = makeStore();
+            for(const lookup of [
+                lookupReturning('https://example.com/'),
+                lookupReturning(undefined),
+                (): Promise<string | undefined> => Promise.reject(new Error('Extension does not have access to tab 7')),
+            ]) {
+                const result = await buildReadNetworkRequestsHandler(store.source, lookup)({ tabId: 7 });
+                expect(result.requests).toEqual([]);
+            }
         });
     });
 });

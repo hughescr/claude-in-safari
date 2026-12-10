@@ -20,10 +20,9 @@
  * `globalThis.__csc_ref_registry__v3` is invisible to hostile pages.
  */
 
-import { InternalError, InvalidParamsError, TabNotFoundError } from '../../errors';
+import { InternalError, InvalidParamsError } from '../../errors';
 import {
     type ExecuteScriptBrowserApi,
-    type ExecuteScriptFrameResult,
     FULL_OUTPUT_MAX,
     type FullOutput,
     callExecuteScript,
@@ -230,7 +229,7 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
 }
 
 /**
- * {@link callExecuteScript} in ISOLATED, mapping "no tab with id" to `TabNotFoundError`.
+ * `func` in the tab's ISOLATED world: its single frame's result.
  *
  * DOM walking (`find`, `read_page`, `get_page_text`) runs in ISOLATED (the
  * extension content-script world) because it has full access to the shared DOM
@@ -239,24 +238,6 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
  * override) and post-tamper attacks on the registry that would be possible if
  * it lived in MAIN.
  */
-async function executeOrTabNotFound<T, A extends unknown[]>(
-    deps: Pick<DomHandlerDeps, 'browser'>,
-    tool: string,
-    tabId: number,
-    func: (...args: A) => T,
-    args: A
-): Promise<ExecuteScriptFrameResult<T>[]> {
-    try {
-        return await callExecuteScript(deps, tabId, func, args, 'ISOLATED');
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`${tool}: tab ${tabId.toString()} not found`, { tabId });
-        }
-        throw err;
-    }
-}
-
-/** `func` in the tab's ISOLATED world: its single frame's result. */
 async function runInjected<T, A extends unknown[]>(
     deps: Pick<DomHandlerDeps, 'browser'>,
     tool: string,
@@ -264,7 +245,7 @@ async function runInjected<T, A extends unknown[]>(
     func: (...args: A) => T,
     args: A
 ): Promise<T> {
-    return unwrapFrame(await executeOrTabNotFound(deps, tool, tabId, func, args), tool, tabId);
+    return unwrapFrame(await callExecuteScript(deps, tabId, func, args, 'ISOLATED', tool), tool, tabId);
 }
 
 function isRegistryMissing(result: object): result is RefRegistryMissing {

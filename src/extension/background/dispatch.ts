@@ -194,13 +194,14 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         javascript_tool:       buildJavascriptHandler({ browser: deps.browser }),
         form_input:            buildFormInputHandler({ browser: deps.browser, refHwm: deps.refHwm }),
         resize_window:         buildResizeWindowHandler(deps.browser),
-        // Capture / drain-backed handlers. `read_console_messages` gets a live
-        // tab-URL lookup so it can report `permission_denied` for tabs parked on
-        // a privileged URL (where the content script — hence the capture shim —
-        // can't attach, so no console entries are ever buffered). The matcher
-        // arg is left `undefined` to keep the worker-backed default.
+        // Capture / drain-backed handlers. `read_console_messages` and
+        // `read_network_requests` get a live tab-URL lookup so they can report
+        // `permission_denied` for tabs parked on a privileged URL (where the
+        // content script — hence the capture shims — can't attach, so no
+        // entries are ever buffered). The matcher arg is left `undefined` to
+        // keep the worker-backed default.
         read_console_messages: buildReadConsoleMessagesHandler(deps.drainSource, undefined, makeTabUrlLookup(deps.browser)),
-        read_network_requests: buildReadNetworkRequestsHandler(deps.drainSource),
+        read_network_requests: buildReadNetworkRequestsHandler(deps.drainSource, makeTabUrlLookup(deps.browser)),
         gif_creator:           buildGifCreatorHandler({
             browser:   deps.browser,
             downloads: makeDownloadsApi(deps.browser),

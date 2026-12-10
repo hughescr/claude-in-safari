@@ -20,11 +20,12 @@
  */
 
 import { InvalidParamsError, TabNotFoundError } from '../../errors';
+import { requireTab } from '../../shared';
 import { isObject } from '../../utils';
 
 export interface ResizeBrowserApi {
     tabs: {
-        get: (tabId: number) => Promise<{ windowId?: number }>
+        get: (tabId: number) => Promise<{ windowId?: number } | null | undefined>
     }
     windows: {
         update: (windowId: number, props: { width: number, height: number }) => Promise<{ id?: number, width?: number, height?: number }>
@@ -63,15 +64,7 @@ function parseParams(raw: unknown): ResizeWindowParams {
 export function buildResizeWindowHandler(browser: ResizeBrowserApi): (params: unknown) => Promise<ResizeWindowResult> {
     return async (rawParams: unknown): Promise<ResizeWindowResult> => {
         const { width, height, tabId } = parseParams(rawParams);
-        let tab: { windowId?: number };
-        try {
-            tab = await browser.tabs.get(tabId);
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`resize_window: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
+        const tab = await requireTab(browser.tabs, 'resize_window', tabId);
         const windowId = tab.windowId;
         if(typeof windowId !== 'number') {
             throw new TabNotFoundError(`resize_window: tab ${tabId.toString()} has no windowId`, { tabId });

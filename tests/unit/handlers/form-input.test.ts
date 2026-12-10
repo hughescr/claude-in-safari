@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { createMockBrowserApi, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import { ErrorCode, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { refHwm } from '@/extension/dom';
@@ -248,10 +248,20 @@ describe('form_input', () => {
 
     it('throws TabNotFoundError when the tab does not exist', async () => {
         const browser = createMockBrowserApi({
-            executeScriptStub: () => Promise.reject(new Error('No tab with id: 99')),
+            executeScriptStub: () => Promise.reject(missingTabError(99)),
         });
         const handler = buildFormInputHandler({ browser, refHwm });
         await expect(handler({ ref: 'ref_1', value: 'x', tabId: 99 }))
             .rejects.toBeInstanceOf(TabNotFoundError);
+    });
+
+    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+        const rejection = new Error('Extension context invalidated');
+        const browser = createMockBrowserApi({
+            tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
+            executeScriptStub: () => Promise.reject(rejection),
+        });
+        const err = await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_1', value: 'x', tabId: 1 }).catch((e: unknown) => e);
+        expect(err).toBe(rejection);
     });
 });

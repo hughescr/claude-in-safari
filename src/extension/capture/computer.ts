@@ -78,15 +78,17 @@
 import {
     InvalidParamsError,
     InvariantViolationError,
-    NotSupportedError,
-    TabNotFoundError
+    NotSupportedError
 } from '../../errors';
 import {
     type ExecuteScriptBrowserApi,
     type ExecuteScriptFrameResult,
     type RefHwm,
+    callExecuteScript,
     refMissError,
     refNumber,
+    requireTab,
+    unwrapFrame as unwrapSharedFrame,
     validateRefId
 } from '../../shared';
 import { isObject } from '../../utils';
@@ -373,28 +375,9 @@ interface ComputerHandlerDeps {
     cropImage?:  (dataUrl: string, region: readonly [number, number, number, number]) => Promise<{ dataUrl: string }>
 }
 
+/** The shared {@link unwrapSharedFrame}, naming the tool `computer.<action>`. */
 function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], action: string, tabId: number): T {
-    if(frames.length === 0) {
-        throw new InvariantViolationError(`computer.${action}`, 'executeScript returned no frame results', { tabId });
-    }
-    const first = frames[0];
-    if(first === undefined) {
-        throw new InvariantViolationError(`computer.${action}`, 'first frame result undefined', { tabId });
-    }
-    if(first.error !== undefined) {
-        const err = first.error;
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`computer.${action}: tab ${tabId.toString()} not found`, { tabId });
-        }
-        if(err instanceof Error) {
-            throw err;
-        }
-        throw new InvariantViolationError(`computer.${action}`, 'executeScript reported a non-Error error', { error: err });
-    }
-    if(first.result === undefined) {
-        throw new InvariantViolationError(`computer.${action}`, 'executeScript returned no result', { tabId });
-    }
-    return first.result;
+    return unwrapSharedFrame(frames, `computer.${action}`, tabId);
 }
 
 /**
@@ -406,10 +389,11 @@ function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], action: string, t
  * content-script global — MAIN has no visibility into it, and the page
  * cannot read or tamper with it.
  *
- * A "no tab with id" rejection becomes a `TabNotFoundError` for
- * `computer.<action>`; any other rejection is rethrown as it is.
+ * The shared {@link callExecuteScript}, naming the tool `computer.<action>`:
+ * a rejection for a tab that is gone is a `TabNotFoundError`, any other is
+ * rethrown as it is.
  */
-async function callExecuteScript<T, A extends unknown[]>(
+function executeInTab<T, A extends unknown[]>(
     deps: ComputerHandlerDeps,
     action: string,
     tabId: number,
@@ -417,19 +401,7 @@ async function callExecuteScript<T, A extends unknown[]>(
     args: A,
     world: 'MAIN' | 'ISOLATED' = 'MAIN'
 ): Promise<ExecuteScriptFrameResult<T>[]> {
-    try {
-        return await deps.browser.scripting.executeScript<T, A>({
-            target: { tabId },
-            func,
-            args,
-            world,
-        });
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`computer.${action}: tab ${tabId.toString()} not found`, { tabId });
-        }
-        throw err;
-    }
+    return callExecuteScript(deps, tabId, func, args, world, `computer.${action}`);
 }
 
 interface ComputerResult {
@@ -666,7 +638,7 @@ async function doScroll(
     if(params.modifiers !== undefined) {
         args.modifiers = params.modifiers;
     }
-    const frames = await callExecuteScript(deps, 'scroll', params.tabId, scrollInjected, [args]);
+    const frames = await executeInTab(deps, 'scroll', params.tabId, scrollInjected, [args]);
     const result = unwrapFrame(frames, 'scroll', params.tabId);
     return {
         action:    'scroll',
@@ -685,7 +657,7 @@ async function doScrollTo(
     }
     const args: InjectedScrollToArgs = { ref: refNumber(params.ref) };
     // ISOLATED world: the ref registry lives there.
-    const frames = await callExecuteScript(deps, 'scroll_to', params.tabId, scrollToInjected, [args], 'ISOLATED');
+    const frames = await executeInTab(deps, 'scroll_to', params.tabId, scrollToInjected, [args], 'ISOLATED');
     const result = unwrapFrame(frames, 'scroll_to', params.tabId);
     deps.refHwm.observe(result.counter);
     if(!result.scrolled) {
@@ -725,7 +697,7 @@ async function doHover(
     // Ref path runs in ISOLATED (registry lookup); coordinate path
     // runs in MAIN (uses `elementFromPoint`, doesn't touch registry).
     const world: 'MAIN' | 'ISOLATED' = usingRef ? 'ISOLATED' : 'MAIN';
-    const frames = await callExecuteScript(deps, 'hover', params.tabId, hoverInjected, [args], world);
+    const frames = await executeInTab(deps, 'hover', params.tabId, hoverInjected, [args], world);
     const result = unwrapFrame(frames, 'hover', params.tabId);
     if(result.counter !== undefined) {
         deps.refHwm.observe(result.counter);
@@ -762,7 +734,7 @@ async function doType(
         throw new InvalidParamsError('computer.type: text is required');
     }
     const args: InjectedTypeArgs = { text: params.text };
-    const frames = await callExecuteScript(deps, 'type', params.tabId, typeInjected, [args]);
+    const frames = await executeInTab(deps, 'type', params.tabId, typeInjected, [args]);
     const result = unwrapFrame(frames, 'type', params.tabId);
     if(!result.typed) {
         throw new NotSupportedError(
@@ -834,7 +806,7 @@ async function doCoordinateClick(
         y:         params.coordinate[1],
         modifiers: params.modifiers,
     };
-    const frames = await callExecuteScript(deps, action, params.tabId, coordinateClickInjected, [args]);
+    const frames = await executeInTab(deps, action, params.tabId, coordinateClickInjected, [args]);
     const result = unwrapFrame(frames, action, params.tabId);
     const out: ComputerResult = {
         action,
@@ -866,7 +838,7 @@ async function doRefClick(
     // ISOLATED: clickInjected resolves the ref via the registry; the
     // synthetic event dispatch reaches all listeners regardless of
     // world because both worlds share the same live DOM.
-    const frames = await callExecuteScript(deps, action, params.tabId, clickInjected, [args], 'ISOLATED');
+    const frames = await executeInTab(deps, action, params.tabId, clickInjected, [args], 'ISOLATED');
     const result = unwrapFrame(frames, action, params.tabId);
     deps.refHwm.observe(result.counter);
     if(!result.clicked) {
@@ -954,8 +926,8 @@ async function doClick(
  * — `coordinate` is the primary, `start_coordinate` is the secondary
  * — and the handler returns `screenCoordinate` + `screenEndCoordinate`.
  *
- * `chrome.tabs.update`'s "no tab" error becomes `TabNotFoundError`;
- * other activation failures are non-fatal — Swift can still reach
+ * A `chrome.tabs.update` failure for a tab that is gone becomes
+ * `TabNotFoundError`; other activation failures are non-fatal — Swift can still reach
  * Safari via `postToPid` even without per-tab window focus.
  */
 // eslint-disable-next-line complexity, sonarjs/cognitive-complexity -- mouse fast-path predicate; CLAUDE.md forbids restructuring control flow on this path (no foreground-raising/activation may be added); extracting helpers would require passing sensitive params through additional call sites
@@ -978,15 +950,11 @@ async function doResolveOnly(
             if(tabsUpdate !== undefined) {
                 await tabsUpdate(params.tabId, { active: true });
             }
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(
-                    `computer.${params.action}: tab ${params.tabId.toString()} not found`,
-                    { tabId: params.tabId }
-                );
-            }
-            // Other failures are non-fatal — Swift can still post events
+        } catch{
+            // A vanished tab is a TabNotFoundError (the shared probe);
+            // other failures are non-fatal — Swift can still post events
             // to Safari's PID; only per-tab window focus is weaker.
+            await requireTab(deps.browser.tabs, `computer.${params.action}`, params.tabId);
         }
     }
 
@@ -1108,28 +1076,6 @@ async function doResolveOnly(
  * the full rationale (the short version: Web Extension window ids
  * and Safari AppleScript window ids are different numbers).
  */
-/**
- * `get(tabId)` (a bound `tabs.get`), as a positive existence probe: any
- * rejection (Chrome "no tab with id", Safari "Extension does not have access
- * to this frame", etc.) or an absent tab (some polyfills resolve to
- * `undefined` / `null`) means the tab is gone, a `TabNotFoundError`.
- */
-async function getExistingTab<T extends object>(
-    get: (tabId: number) => Promise<T | null | undefined>,
-    tabId: number
-): Promise<T> {
-    let tab: T | null | undefined;
-    try {
-        tab = await get(tabId);
-    } catch{
-        tab = undefined;
-    }
-    if(tab === undefined || tab === null) {
-        throw new TabNotFoundError(`computer: tab ${tabId.toString()} not found`, { tabId });
-    }
-    return tab;
-}
-
 async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promise<string | undefined> {
     interface TabsGetLike {
         get?: (tabId: number) => Promise<{ url?: string } | null | undefined>
@@ -1139,7 +1085,7 @@ async function tryLookupTabURL(tabId: number, deps: ComputerHandlerDeps): Promis
     if(tabs === undefined || typeof tabs.get !== 'function') {
         return undefined;
     }
-    const tab = await getExistingTab(tabs.get.bind(tabs), tabId);
+    const tab = await requireTab({ get: tabs.get.bind(tabs) }, 'computer', tabId);
     // Tab exists — best-effort URL lookup; about:blank / mid-load tabs
     // have no readable URL yet, return undefined rather than throwing.
     if(typeof tab.url === 'string' && tab.url.length > 0) {
@@ -1218,7 +1164,7 @@ async function lookupActiveTabInRequestedWindow(
         return {};
     }
     let windowId: number | undefined;
-    const tab = await getExistingTab(tabs.get.bind(tabs), tabId);
+    const tab = await requireTab({ get: tabs.get.bind(tabs) }, 'computer', tabId);
     if(typeof tab.windowId === 'number') {
         windowId = tab.windowId;
     }
@@ -1241,7 +1187,7 @@ async function injectRefCoordinate(
     // ISOLATED: refCoordinateInjected looks the ref up in the registry,
     // which only exists in the extension's ISOLATED world.
     // window.screenX/Y are equally readable from ISOLATED.
-    const frames = await callExecuteScript(deps, params.action, params.tabId, refCoordinateInjected, [{ ref: refNumber(ref) }], 'ISOLATED');
+    const frames = await executeInTab(deps, params.action, params.tabId, refCoordinateInjected, [{ ref: refNumber(ref) }], 'ISOLATED');
     const result = unwrapFrame(frames, params.action, params.tabId);
     if(result.counter !== undefined) {
         deps.refHwm.observe(result.counter);
@@ -1273,7 +1219,7 @@ async function injectWindowScreenOrigin(
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<{ screenX?: number, screenY?: number }> {
-    const frames = await callExecuteScript(deps, params.action, params.tabId, windowScreenOriginInjected, []);
+    const frames = await executeInTab(deps, params.action, params.tabId, windowScreenOriginInjected, []);
     const result = unwrapFrame(frames, params.action, params.tabId);
     return { screenX: result.screenX, screenY: result.screenY };
 }
@@ -1293,7 +1239,7 @@ async function readDevicePixelRatio(
     deps: ComputerHandlerDeps
 ): Promise<number> {
     try {
-        const frames = await callExecuteScript(deps, params.action, params.tabId, devicePixelRatioInjected, []);
+        const frames = await executeInTab(deps, params.action, params.tabId, devicePixelRatioInjected, []);
         const first = frames[0];
         const dpr = first?.result?.dpr;
         if(typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0) {
@@ -1518,7 +1464,7 @@ async function doDrag(
         endY:      params.coordinate[1],
         modifiers: params.modifiers,
     };
-    const frames = await callExecuteScript(deps, 'left_click_drag', params.tabId, dragInjected, [args]);
+    const frames = await executeInTab(deps, 'left_click_drag', params.tabId, dragInjected, [args]);
     const result = unwrapFrame(frames, 'left_click_drag', params.tabId);
     return {
         action:     'left_click_drag',

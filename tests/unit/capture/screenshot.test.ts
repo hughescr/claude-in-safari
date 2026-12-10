@@ -10,6 +10,7 @@
  */
 
 import { afterEach, describe, expect, it } from 'bun:test';
+import { missingTabError } from '../../helpers/mock-browser';
 import { TabActivationLostError, TabNotFoundError } from '@/errors';
 import {
     captureTabScreenshot,
@@ -40,8 +41,10 @@ interface FakeBrowser {
 
 interface FakeBrowserOpts {
     tabs?:                 { id: number, windowId: number }[]
-    /** Make tabs.update throw "no tab with id" to simulate a race. */
+    /** Make tabs.update reject because the tab vanished (Safari-style message), so `tabs.get` no longer finds it. */
     updateRejectNoTab?:    boolean
+    /** Make tabs.update reject for a reason other than a vanished tab. */
+    updateRejects?:        boolean
     /** Make windows.update throw to simulate sandbox failure. */
     windowsUpdateThrows?:  boolean
     /**
@@ -81,7 +84,7 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
                 calls.get.push(tabId);
                 const tab = tabs.find(t => t.id === tabId);
                 if(tab === undefined) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    return Promise.reject(missingTabError(tabId));
                 }
                 return Promise.resolve({ windowId: tab.windowId });
             },
@@ -95,7 +98,12 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
             update(tabId, props) {
                 calls.update.push({ tabId, props });
                 if(opts.updateRejectNoTab === true) {
-                    return Promise.reject(new Error(`No tab with id: ${tabId.toString()}`));
+                    // The tab vanished: `tabs.get` no longer finds it.
+                    tabs.splice(0);
+                    return Promise.reject(missingTabError(tabId));
+                }
+                if(opts.updateRejects === true) {
+                    return Promise.reject(new Error('Safari is not focused'));
                 }
                 return Promise.resolve(undefined);
             },
@@ -178,6 +186,21 @@ describe('captureTabScreenshot — H-01 pre-capture activation', () => {
         const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }], updateRejectNoTab: true });
         await expect(captureTabScreenshot(browser, 1))
             .rejects.toBeInstanceOf(TabNotFoundError);
+    });
+
+    it('a tabs.update rejection for a tab that still exists is non-fatal: the capture goes ahead', async () => {
+        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }], updateRejects: true });
+        const result = await captureTabScreenshot(browser, 1, { sleep: makeFakeSleep().sleep });
+        expect(result.dataUrl).toBe('data:image/png;base64,AAA');
+        // Probed once up front, once more after the failed update.
+        expect(browser.calls.get).toEqual([1, 1]);
+    });
+
+    it('throws TabNotFoundError for a missing tab whose rejection is Safari-worded (not Chrome\'s "no tab with id")', async () => {
+        const browser = makeBrowser({ tabs: [] });
+        const err = await captureTabScreenshot(browser, 7).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(TabNotFoundError);
+        expect(missingTabError(7).message).not.toMatch(/no tab with id/i);
     });
 
     it('proceeds with capture even when windows.update fails (best-effort)', async () => {

@@ -24,16 +24,11 @@
  * then `ref_stale` / `ref_unknown` by the global high-water mark).
  */
 
-import {
-    InvalidParamsError,
-    NotSupportedError,
-    TabNotFoundError
-} from '../../errors';
-import { type ExecuteScriptBrowserApi, type ExecuteScriptFrameResult, type RefHwm, refMissError, refNumber, validateRefId } from '../../shared';
+import { InvalidParamsError, NotSupportedError } from '../../errors';
+import { type ExecuteScriptBrowserApi, type RefHwm, callExecuteScript, refMissError, refNumber, unwrapFrame, validateRefId } from '../../shared';
 import { isObject } from '../../utils';
 import {
     type InjectedUploadImageArgs,
-    type InjectedUploadImageResult,
     uploadImageInjected
 } from './injected-upload-image';
 
@@ -150,43 +145,6 @@ function parseParams(raw: unknown): UploadImageParams {
     return out;
 }
 
-/**
- * Render a non-Error page-world throw into a string Error message without
- * tripping `no-base-to-string` (a plain object would stringify to
- * `[object Object]`). Strings pass through; everything else is JSON-encoded.
- */
-function stringifyError(err: unknown): string {
-    if(typeof err === 'string') {
-        return err;
-    }
-    try {
-        return JSON.stringify(err);
-    } catch{
-        return 'upload_image: non-serializable page-world error';
-    }
-}
-
-function unwrapFrame(
-    frames: ExecuteScriptFrameResult<InjectedUploadImageResult>[],
-    tabId: number
-): InjectedUploadImageResult {
-    const first = frames[0];
-    if(first === undefined) {
-        throw new TabNotFoundError(`upload_image: tab ${tabId.toString()} returned no frame result`, { tabId });
-    }
-    if(first.error !== undefined) {
-        const err = first.error;
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`upload_image: tab ${tabId.toString()} not found`, { tabId });
-        }
-        throw err instanceof Error ? err : new Error(stringifyError(err));
-    }
-    if(first.result === undefined) {
-        throw new TabNotFoundError(`upload_image: tab ${tabId.toString()} returned no result`, { tabId });
-    }
-    return first.result;
-}
-
 export function buildUploadImageHandler(
     deps: UploadImageDeps
 ): (params: unknown) => Promise<UploadImageResult> {
@@ -223,21 +181,8 @@ export function buildUploadImageHandler(
         // Honor the upstream-documented `filename` param; default `image.png`.
         const filename = params.filename ?? DEFAULT_UPLOAD_FILENAME;
         const args: InjectedUploadImageArgs = { ref: refNumber(ref), dataUrl, filename };
-        let frames: ExecuteScriptFrameResult<InjectedUploadImageResult>[];
-        try {
-            frames = await deps.browser.scripting.executeScript<InjectedUploadImageResult, [InjectedUploadImageArgs]>({
-                target: { tabId: params.tabId },
-                func:   uploadImageInjected,
-                args:   [args],
-                world:  'ISOLATED',
-            });
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`upload_image: tab ${params.tabId.toString()} not found`, { tabId: params.tabId });
-            }
-            throw err;
-        }
-        const result = unwrapFrame(frames, params.tabId);
+        const frames = await callExecuteScript(deps, params.tabId, uploadImageInjected, [args], 'ISOLATED', 'upload_image');
+        const result = unwrapFrame(frames, 'upload_image', params.tabId);
         deps.refHwm.observe(result.counter);
         // A ref that did not resolve is ref_stale or ref_unknown, as in form_input.
         if(!result.applied && (result.reason === 'element-not-found' || result.reason === 'disconnected')) {

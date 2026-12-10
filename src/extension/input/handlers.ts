@@ -11,10 +11,7 @@
  * dispatches `input`/`change` events.
  */
 
-import {
-    InvalidParamsError,
-    TabNotFoundError
-} from '../../errors';
+import { InvalidParamsError } from '../../errors';
 import {
     type ExecuteScriptBrowserApi,
     type ExecuteScriptFrameResult,
@@ -32,7 +29,6 @@ import {
 import { isObject } from '../../utils';
 import {
     type InjectedFormInputArgs,
-    type InjectedFormInputResult,
     MAX_FORM_INPUT_ARRAY_LENGTH,
     formInputInjected
 } from './injected-form-input';
@@ -154,17 +150,8 @@ export function buildJavascriptHandler(deps: Pick<InputHandlerDeps, 'browser'>):
         // returns automatically, so by the time `frames` resolves the frame
         // `result` is always the awaited `InjectedJavascriptResult`. Annotate
         // explicitly so downstream `result.ok` / `result.result` narrow correctly.
-        let frames: ExecuteScriptFrameResult<InjectedJavascriptResult>[];
-        try {
-            // boundary cast: javascriptInjected returns InjectedJavascriptResult | Promise<…>; executeScript awaits the Promise variant before returning, so the awaited frame result is always InjectedJavascriptResult. The TS-inferred Awaited<…> of the union widens to the union itself, losing the narrowing — re-narrow at the boundary.
-            const inferred = await callExecuteScript(deps, tabId, javascriptInjected, [args], 'MAIN');
-            frames = inferred as ExecuteScriptFrameResult<InjectedJavascriptResult>[];
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`javascript_tool: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
+        // boundary cast: javascriptInjected returns InjectedJavascriptResult | Promise<…>; executeScript awaits the Promise variant before returning, so the awaited frame result is always InjectedJavascriptResult. The TS-inferred Awaited<…> of the union widens to the union itself, losing the narrowing — re-narrow at the boundary.
+        const frames = await callExecuteScript(deps, tabId, javascriptInjected, [args], 'MAIN', 'javascript_tool') as ExecuteScriptFrameResult<InjectedJavascriptResult>[];
         const result = unwrapFrame(frames, 'javascript_tool', tabId);
         const method = viaToMethod(result.via);
         if(!result.ok) {
@@ -300,17 +287,9 @@ export function buildFormInputHandler(deps: InputHandlerDeps): (params: unknown)
     return async (rawParams: unknown): Promise<FormInputResult> => {
         const { ref, value, tabId } = parseFormInputParams(rawParams);
         const args: InjectedFormInputArgs = { ref: refNumber(ref), value };
-        let frames: ExecuteScriptFrameResult<InjectedFormInputResult>[];
-        try {
-            // ISOLATED world: the ref registry lives on the extension
-            // content-script world's `globalThis`; MAIN cannot see it.
-            frames = await callExecuteScript(deps, tabId, formInputInjected, [args], 'ISOLATED');
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`form_input: tab ${tabId.toString()} not found`, { tabId });
-            }
-            throw err;
-        }
+        // ISOLATED world: the ref registry lives on the extension
+        // content-script world's `globalThis`; MAIN cannot see it.
+        const frames = await callExecuteScript(deps, tabId, formInputInjected, [args], 'ISOLATED', 'form_input');
         const result = unwrapFrame(frames, 'form_input', tabId);
         deps.refHwm.observe(result.counter);
         if(!result.applied && (result.reason === 'element-not-found' || result.reason === 'disconnected')) {

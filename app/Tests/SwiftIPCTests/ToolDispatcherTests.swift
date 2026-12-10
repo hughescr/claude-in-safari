@@ -1687,6 +1687,72 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertGreaterThan(jsCallCount, 0)
     }
 
+    /// Every other gate is satisfied, but the resolve hop reports the ref's
+    /// element as zero-area (`visible:false`) → predicate miss → JS fallback
+    /// (which reports `visible:false` to the caller). No trusted event is posted.
+    func testMouseFastPath_resolveReportsNotVisible_fallsBackToJS() async throws {
+        SafariUIQueries.safariFrontmostOverride = true
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        window.frontTabURL = "https://fast.test/"
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var resolveHops = 0
+        var fullDispatches = 0
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] {
+                resolveHops += 1
+                return .object([
+                    "ok":               .bool(true),
+                    "screenCoordinate": .array([.double(100), .double(200)]),
+                    "windowMatchURL":   .string("https://fast.test/"),
+                    "visible":          .bool(false)
+                ])
+            }
+            fullDispatches += 1
+            return .object(["ok": .bool(true), "clicked": .bool(true), "visible": .bool(false)])
+        }
+        let result = try await dispatcher.call(name: "computer", params: params([
+            "action": .string("left_click"),
+            "ref":    .string("ref_1"),
+            "tabId":  .int(1)
+        ]))
+        XCTAssertTrue(bridge.clicks.isEmpty, "visible:false → JS fallback, no native dispatch")
+        XCTAssertEqual(resolveHops, 1)
+        XCTAssertEqual(fullDispatches, 1, "the JS path serves the call")
+        guard case let .object(obj) = result else {
+            XCTFail("result must be an object"); return
+        }
+        XCTAssertNil(obj["method"], "the JS fallback result is not method:native")
+        XCTAssertEqual(obj["visible"], .bool(false), "the JS result reports visible:false to the caller")
+    }
+
+    /// `visible:true` (and no `visible` at all, as coordinate resolves send)
+    /// stay on the native fast-path.
+    func testMouseFastPath_resolveReportsVisible_staysNative() async throws {
+        for visible in [JSONValue.bool(true), nil] {
+            SafariUIQueries.safariFrontmostOverride = true
+            let bridge = FakeInputBridge()
+            let window = FakeWindowBridge()
+            window.frontTabURL = "https://fast.test/"
+            let dispatcher = try makeDispatcher(input: bridge, window: window)
+            dispatcher.dispatchViaSafariOverride = { _, _ in
+                var resp: [String: JSONValue] = [
+                    "ok":               .bool(true),
+                    "screenCoordinate": .array([.double(100), .double(200)]),
+                    "windowMatchURL":   .string("https://fast.test/")
+                ]
+                if let visible { resp["visible"] = visible }
+                return .object(resp)
+            }
+            _ = try await dispatcher.call(name: "computer", params: params([
+                "action": .string("left_click"),
+                "ref":    .string("ref_1"),
+                "tabId":  .int(1)
+            ]))
+            XCTAssertEqual(bridge.clicks.count, 1, "visible=\(String(describing: visible)) must stay native")
+        }
+    }
+
     /// left_click_drag falls back to JS when the key-window predicate misses
     /// (here: Safari not frontmost via setUp's default). The native
     /// CGEventBridge.mouseDrag must NOT be called on a predicate miss.

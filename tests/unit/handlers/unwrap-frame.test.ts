@@ -51,18 +51,18 @@ describe('unwrapFrame error rehydration — input handlers (form_input)', () => 
         expect((thrown as Error).name).toBe('ReferenceError');
     });
 
-    it('plain-object error matching "no tab with id" is rehydrated and rethrown as TabNotFoundError', async () => {
-        // The TabNotFoundError branch does a regex test on err.message.
-        // Pre-fix: a plain { message: 'No tab with id: 1' } plain object
-        // failed instanceof Error → InvariantViolationError instead of
-        // TabNotFoundError.
+    it('an error thrown in the page is the page\'s, even when its text is Chrome\'s missing-tab message', async () => {
+        // A frame error is the injected function's throw, never a missing
+        // tab (that is a rejected executeScript, mapped by the existence
+        // probe): it is rehydrated and rethrown, not matched on its text.
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'No tab with id: 99', name: 'Error' } }],
         });
         const handler = buildFormInputHandler({ browser, refHwm });
 
-        await expect(handler({ ref: 'ref_1', value: 'x', tabId: 99 }))
-            .rejects.toBeInstanceOf(TabNotFoundError);
+        const thrown = await handler({ ref: 'ref_1', value: 'x', tabId: 99 }).catch((e: unknown) => e);
+        expect(thrown).not.toBeInstanceOf(TabNotFoundError);
+        expect((thrown as Error).message).toBe('No tab with id: 99');
     });
 
     it('plain-object error with only message (no name) is rethrown as an Error with the message', async () => {
@@ -157,14 +157,15 @@ describe('unwrapFrame error rehydration — dom handlers (find)', () => {
         expect((thrown as Error).name).toBe('ReferenceError');
     });
 
-    it('plain-object "no tab with id" error is rehydrated as TabNotFoundError', async () => {
+    it('an error thrown in the page is rethrown as it is, not read as a missing tab', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'No tab with id: 5', name: 'Error' } }],
         });
         const handler = buildFindHandler({ browser, refHwm });
 
-        await expect(handler({ query: 'test', tabId: 5 }))
-            .rejects.toBeInstanceOf(TabNotFoundError);
+        const thrown = await handler({ query: 'test', tabId: 5 }).catch((e: unknown) => e);
+        expect(thrown).not.toBeInstanceOf(TabNotFoundError);
+        expect((thrown as Error).message).toBe('No tab with id: 5');
     });
 
     it('non-Error-shaped primitive falls through to InvariantViolationError', async () => {
@@ -205,12 +206,13 @@ describe('unwrapFrame error rehydration — dom handlers (read_page)', () => {
         expect((thrown as Error).name).toBe('RangeError');
     });
 
-    it('plain-object "no tab with id" error is rehydrated as TabNotFoundError', async () => {
+    it('an error thrown in the page is rethrown as it is, not read as a missing tab', async () => {
         const browser = createMockBrowserApi({
             executeScriptStub: () => [{ error: { message: 'No tab with id: 5', name: 'Error' } }],
         });
-        await expect(buildReadPageHandler({ browser, refHwm })({ tabId: 5 }))
-            .rejects.toBeInstanceOf(TabNotFoundError);
+        const thrown = await buildReadPageHandler({ browser, refHwm })({ tabId: 5 }).catch((e: unknown) => e);
+        expect(thrown).not.toBeInstanceOf(TabNotFoundError);
+        expect((thrown as Error).message).toBe('No tab with id: 5');
     });
 
     it('an errored frame raises the high-water mark by read_page\'s reserve, its walk\'s ref cap', async () => {

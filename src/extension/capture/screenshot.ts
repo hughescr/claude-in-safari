@@ -32,7 +32,8 @@
  * minted it.
  */
 
-import { TabActivationLostError, TabNotFoundError } from '../../errors';
+import { TabActivationLostError } from '../../errors';
+import { requireTab } from '../../shared';
 
 /**
  * Slice of `browser.tabs` the screenshot primitive uses. Mirrors the
@@ -52,7 +53,7 @@ export interface CaptureBrowserApi {
             windowId: number | undefined,
             options: { format?: 'png' | 'jpeg', quality?: number }
         ) => Promise<string>
-        get: (tabId: number) => Promise<{ windowId?: number }>
+        get: (tabId: number) => Promise<{ windowId?: number } | null | undefined>
     }
 }
 
@@ -210,7 +211,7 @@ async function tryActivateVerifyCapture(
     windowId:      number | undefined,
     lastActiveTabIdOut: { value?: number }
 ): Promise<ScreenshotResult | null> {
-    await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
+    await tryActivate(browser, tabsUpdate, windowsUpdate, tabId, windowId);
     const verified = await verifyActive(tabsQuery, windowId, tabId);
     lastActiveTabIdOut.value = verified.activeTabId;
     if(!verified.matches) {
@@ -313,16 +314,7 @@ export async function captureTabScreenshot(
     tabId: number,
     options: CaptureOptions = {}
 ): Promise<ScreenshotResult> {
-    let windowId: number | undefined;
-    try {
-        const tab = await browser.tabs.get(tabId);
-        windowId = tab.windowId;
-    } catch (err) {
-        if(err instanceof Error && /no tab with id/i.test(err.message)) {
-            throw new TabNotFoundError(`screenshot: tab ${tabId.toString()} not found`, { tabId });
-        }
-        throw err;
-    }
+    const { windowId } = await requireTab(browser.tabs, 'screenshot', tabId);
 
     const tabsUpdate = findTabsUpdateForActivate(browser);
     const windowsUpdate = findWindowsUpdate(browser);
@@ -332,7 +324,7 @@ export async function captureTabScreenshot(
     // isn't available, this is the only chance we get; perform it once and
     // fall through to capture — that's the original H-01 behaviour.
     if(tabsQuery === undefined) {
-        await tryActivate(tabsUpdate, windowsUpdate, tabId, windowId);
+        await tryActivate(browser, tabsUpdate, windowsUpdate, tabId, windowId);
         const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
         return {
             imageId: mintRetainedImage(dataUrl),
@@ -388,11 +380,13 @@ function defaultSleep(ms: number): Promise<void> {
 /**
  * One round of best-effort activation. Failures here don't short-circuit the
  * verify-and-retry loop — they're observable through the next verify (which
- * either sees the right tab active or doesn't). A `no tab with id` error on
- * `tabs.update` is the one exception: it means the tab vanished between the
- * `tabs.get` probe and this call, so we surface a clean `TabNotFoundError`.
+ * either sees the right tab active or doesn't). A `tabs.update` rejection is
+ * the one exception when the tab is gone — it vanished between the first
+ * `tabs.get` probe and this call, found by probing again — and we surface a
+ * clean `TabNotFoundError`.
  */
 async function tryActivate(
+    browser: CaptureBrowserApi,
     tabsUpdate: TabsUpdateFn | undefined,
     windowsUpdate: WindowsUpdateFn | undefined,
     tabId: number,
@@ -401,13 +395,11 @@ async function tryActivate(
     if(tabsUpdate !== undefined) {
         try {
             await tabsUpdate(tabId, { active: true });
-        } catch (err) {
-            if(err instanceof Error && /no tab with id/i.test(err.message)) {
-                throw new TabNotFoundError(`screenshot: tab ${tabId.toString()} not found`, { tabId });
-            }
-            // Other failures (Safari not focused, sandbox quirks) are
-            // non-fatal — let the verify step decide whether the
-            // activation propagated.
+        } catch{
+            // A vanished tab is a TabNotFoundError; any other failure
+            // (Safari not focused, sandbox quirks) is non-fatal — let the
+            // verify step decide whether the activation propagated.
+            await requireTab(browser.tabs, 'screenshot', tabId);
         }
     }
     if(windowId !== undefined && windowsUpdate !== undefined) {
