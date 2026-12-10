@@ -543,11 +543,16 @@ when it passes, dispatches via the HID event tap (`isTrusted: true`):
 
 **Cursor warp and restore:** The trusted mouse fast-path calls
 `CGWarpMouseCursorPosition` to move the hardware cursor to the target
-coordinate before posting events via the HID tap. After all events have been
-posted the fast-path waits 10 ms (so WebKit can dequeue and hit-test the
+coordinate before posting events via the HID tap. The button is held down
+between events (30 ms after each mouseDown before its mouseUp, and between the
+clicks of a double/triple click; for a drag, 30 ms after the mouseDown, 8 ms
+between the interpolated moves and 30 ms before the mouseUp), because WebKit
+asks the system which buttons are pressed when it handles an event. After the
+final mouseUp the fast-path waits 10 ms (so WebKit can dequeue and hit-test the
 click against the warped position) and then restores the cursor to the
 position it held before the action. The net visible effect is a brief pointer
-jump to the target followed by a return to the original position ~10 ms later.
+jump to the target followed by a return to the original position: ~40 ms after
+the mouseDown for a single click, ~126 ms for a default drag.
 This only occurs when Safari is already the key/frontmost window, matching
 real automated-click behavior. `CGWarpMouseCursorPosition` requires only
 Accessibility permission (already held for the fast-path); no extra

@@ -64,34 +64,68 @@ public final class CGEventBridge: InputEventBridge {
     /// (well above 1, well below "spammy") so the event burst stays bounded.
     static let dragInterpolationSteps = 8
 
-    /// Test seam (drag-only today): when non-nil, the `mouseDrag` path hands
-    /// each mouse event it would post via `event.post(tap: .cghidEventTap)` to
-    /// this recorder (and does NOT post it) AND suppresses the real
-    /// `CGWarpMouseCursorPosition` warp, so unit tests can assert the exact
-    /// event sequence a drag produces without moving the developer's physical
-    /// cursor or requiring an Accessibility grant on the test runner. Only the
-    /// `mouseDrag` posts/warps route through the seam — the click/scroll/move
-    /// methods post and warp directly and are NOT recorded. Production callers
-    /// leave it nil (events post and the cursor warps normally). Records
-    /// `(type, location, flags)` per event so tests can assert that requested
-    /// modifier masks are applied to the synthesized events.
-    public var mouseEventRecorderForTest: ((CGEventType, CGPoint, CGEventFlags) -> Void)?
+    /// How long the mouse button stays physically "held" after a `mouseDown`
+    /// is posted before the matching `mouseUp` (and, for a drag, before the
+    /// first and after the last `mouseDragged`). WebKit does not read
+    /// `buttons` from the event it receives: when it HANDLES the event it asks
+    /// the system which buttons are currently pressed
+    /// (`+[NSEvent pressedMouseButtons]`). Posting the release immediately
+    /// means that, by the time Safari processes the press, nothing is held and
+    /// the page sees `buttons: 0` on mousedown. Holding for this long lets
+    /// Safari process each event while the button is still down. EMPIRICAL
+    /// value (page-side handling was measured at ~1-3 ms after the post;
+    /// 30 ms leaves a wide margin for a loaded main thread) — not derived
+    /// from any API contract. Also used as the pause between the clicks of a
+    /// double/triple click (so each `mouseUp` is processed with nothing held)
+    /// — two clicks cost ~90 ms, three ~150 ms, well inside the system
+    /// double-click interval (default 0.5 s).
+    static let buttonHoldInterval: TimeInterval = 0.030
 
-    private let cursorSettle: (TimeInterval) -> Void
+    /// Pause between the intermediate `mouseDragged` events of `mouseDrag`, so
+    /// each move is processed while the button is still down. With
+    /// `dragInterpolationSteps` = 8 a drag costs 30 + 7 x 8 + 30 = 116 ms plus
+    /// the 10 ms cursor settle. EMPIRICAL value.
+    static let dragStepInterval: TimeInterval = 0.008
+
+    /// Pause after the last event of an action, before the cursor is restored,
+    /// so WebKit dequeues the final event at the warped position.
+    static let cursorSettleInterval: TimeInterval = 0.010
+
+    /// Test seam: when non-nil, every mouse event the bridge would post via
+    /// `event.post(tap: .cghidEventTap)` (click family, move, drag, scroll)
+    /// goes to this recorder instead (and is NOT posted), AND the real
+    /// `CGWarpMouseCursorPosition` warp is suppressed, so unit tests can assert
+    /// the exact event sequence without moving the developer's physical cursor
+    /// or requiring an Accessibility grant on the test runner. Production
+    /// callers leave it nil (events post and the cursor warps normally).
+    /// Records `(type, location, flags, clickState)` per event so tests can
+    /// assert that requested modifier masks and the double/triple-click
+    /// state sequence are applied to the synthesized events.
+    public var mouseEventRecorderForTest: ((CGEventType, CGPoint, CGEventFlags, Int64) -> Void)?
+
+    /// Test seam: when non-nil, each cursor warp (including the final restore)
+    /// is reported here with its target point. Warps are never performed while
+    /// either recorder is installed.
+    public var cursorWarpRecorderForTest: ((CGPoint) -> Void)?
+
+    /// The ONE injected sleeper: every deliberate pause (button hold, drag
+    /// pacing, post-action cursor settle) goes through it, so tests advance
+    /// time explicitly instead of waiting on the wall clock.
+    private let sleeper: (TimeInterval) -> Void
 
     public init(
         source: CGEventSource? = CGEventSource(stateID: .hidSystemState),
-        cursorSettle: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+        sleeper: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     ) {
         self.source = source
-        self.cursorSettle = cursorSettle
+        self.sleeper = sleeper
     }
 
     /// Post `event` of type `type` at `location` via the HID tap, OR hand it
     /// to the test recorder when one is installed (and skip the real post).
     private func postOrRecordMouseEvent(_ event: CGEvent, type: CGEventType, at location: CGPoint) {
         if let recorder = mouseEventRecorderForTest {
-            recorder(type, location, event.flags)
+            recorder(type, location, event.flags, event.getIntegerValueField(.mouseEventClickState))
             return
         }
         event.post(tap: .cghidEventTap)
@@ -103,6 +137,10 @@ public final class CGEventBridge: InputEventBridge {
     /// physical cursor. Production callers (recorder nil) warp normally — the
     /// warp is still required for WebKit hit-testing (see `clickInternal`).
     private func warpOrSkipCursor(to point: CGPoint) {
+        if let warpRecorder = cursorWarpRecorderForTest {
+            warpRecorder(point)
+            return
+        }
         if mouseEventRecorderForTest != nil { return }
         CGWarpMouseCursorPosition(point)
     }
@@ -188,18 +226,35 @@ public final class CGEventBridge: InputEventBridge {
             // gates on the page see a genuine drag gesture, then a final
             // mouseDragged + mouseUp at the endpoint. The hardware cursor is
             // warped to each interpolated point before its event is posted.
-            try postOrRecordMouseEvent(mkEvent(.leftMouseDown, start), type: .leftMouseDown, at: start)
+            //
+            // Every event is built BEFORE the first one is posted, so a
+            // construction failure can never leave the button held down.
+            //
+            // The button is held between events (see `buttonHoldInterval`):
+            // down, hold, moves paced by `dragStepInterval`, hold, up — so
+            // Safari processes each event while the button is still pressed.
             let steps = max(1, Self.dragInterpolationSteps)
+            let down = try mkEvent(.leftMouseDown, start)
+            var moves: [(event: CGEvent, point: CGPoint)] = []
             for step in 1...steps {
                 let t = Double(step) / Double(steps)
                 let point = CGPoint(
                     x: start.x + (end.x - start.x) * t,
                     y: start.y + (end.y - start.y) * t
                 )
-                warpOrSkipCursor(to: point)
-                try postOrRecordMouseEvent(mkEvent(.leftMouseDragged, point), type: .leftMouseDragged, at: point)
+                moves.append((try mkEvent(.leftMouseDragged, point), point))
             }
-            try postOrRecordMouseEvent(mkEvent(.leftMouseUp, end), type: .leftMouseUp, at: end)
+            let up = try mkEvent(.leftMouseUp, end)
+
+            postOrRecordMouseEvent(down, type: .leftMouseDown, at: start)
+            sleeper(Self.buttonHoldInterval)
+            for (index, move) in moves.enumerated() {
+                if index > 0 { sleeper(Self.dragStepInterval) }
+                warpOrSkipCursor(to: move.point)
+                postOrRecordMouseEvent(move.event, type: .leftMouseDragged, at: move.point)
+            }
+            sleeper(Self.buttonHoldInterval)
+            postOrRecordMouseEvent(up, type: .leftMouseUp, at: end)
         }
     }
 
@@ -243,7 +298,7 @@ public final class CGEventBridge: InputEventBridge {
             }
             // Scroll wheel events are delivered via the HID tap so they
             // reach the frontmost (gated) Safari window.
-            event.post(tap: .cghidEventTap)
+            postOrRecordMouseEvent(event, type: .scrollWheel, at: point)
         }
     }
 
@@ -360,6 +415,7 @@ public final class CGEventBridge: InputEventBridge {
     /// restores the cursor to the snapshot.
     ///
     /// On the **success path**: waits 10 ms after all events have been posted
+    /// (the final mouseUp included — the button holds happen inside `body`)
     /// before restoring, so WebKit has time to dequeue and hit-test the click
     /// against the warped position before the cursor moves back. Without the
     /// settle the restore warp races the click delivery and the click may land
@@ -401,9 +457,11 @@ public final class CGEventBridge: InputEventBridge {
             }
             throw error
         }
-        // Success path: settle 10 ms so WebKit dequeues the click at the
-        // warped target position before the cursor returns to its origin.
-        cursorSettle(0.010)
+        // Success path: settle 10 ms so WebKit dequeues the final event at the
+        // warped target position before the cursor returns to its origin. The
+        // body has already posted its last mouseUp (after the button hold), so
+        // the restore never precedes any event of the action.
+        sleeper(Self.cursorSettleInterval)
         if let original {
             warpOrSkipCursor(to: original)
         }
@@ -438,7 +496,7 @@ public final class CGEventBridge: InputEventBridge {
             // original position before this warp and restores it ~10 ms after all
             // events have been posted (so WebKit sees the warp position during
             // hit-testing before the cursor jumps back).
-            CGWarpMouseCursorPosition(point)
+            warpOrSkipCursor(to: point)
 
             let downType: CGEventType = button == .right ? .rightMouseDown : .leftMouseDown
             let upType: CGEventType = button == .right ? .rightMouseUp : .leftMouseUp
@@ -457,9 +515,12 @@ public final class CGEventBridge: InputEventBridge {
                 mouseCursorPosition: point,
                 mouseButton: button
             ) {
-                moveEvent.post(tap: .cghidEventTap)
+                postOrRecordMouseEvent(moveEvent, type: .mouseMoved, at: point)
             }
 
+            // Build every click's events BEFORE posting any, so a construction
+            // failure can never leave the button held down.
+            var clicks: [(down: CGEvent, up: CGEvent)] = []
             for clickIndex in 1...clickCount {
                 guard
                     let down = CGEvent(
@@ -486,8 +547,20 @@ public final class CGEventBridge: InputEventBridge {
                     down.flags = modifiers
                     up.flags = modifiers
                 }
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
+                clicks.append((down, up))
+            }
+
+            // down, hold, up — per click. WebKit asks the system which buttons
+            // are pressed when it HANDLES an event (see `buttonHoldInterval`),
+            // so the button must stay down until Safari has processed the
+            // press. Between the clicks of a double/triple click the same pause
+            // lets the previous mouseUp be processed with nothing held; the
+            // click-state sequence (1, 2, 3) is unchanged.
+            for (index, click) in clicks.enumerated() {
+                if index > 0 { sleeper(Self.buttonHoldInterval) }
+                postOrRecordMouseEvent(click.down, type: downType, at: point)
+                sleeper(Self.buttonHoldInterval)
+                postOrRecordMouseEvent(click.up, type: upType, at: point)
             }
         }
     }
@@ -499,7 +572,7 @@ public final class CGEventBridge: InputEventBridge {
     /// `scroll` (which manages its own single save/settle/restore around the
     /// entire move+wheel action so the cursor is only snapshotted once).
     private func mouseMoveCore(to point: CGPoint) {
-        CGWarpMouseCursorPosition(point)
+        warpOrSkipCursor(to: point)
         logger.debug(
             "mouseMove: point=(\(point.x, format: .fixed(precision: 1)), \(point.y, format: .fixed(precision: 1)))"
         )
@@ -514,7 +587,7 @@ public final class CGEventBridge: InputEventBridge {
             logger.debug("mouseMove: failed to construct mouseMoved event; skipping post")
             return
         }
-        event.post(tap: .cghidEventTap)
+        postOrRecordMouseEvent(event, type: .mouseMoved, at: point)
     }
 
     private func postUnicode(utf16: [UInt16], keyDown: Bool, targetPid: pid_t) throws {

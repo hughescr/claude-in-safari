@@ -134,7 +134,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 702 tests across 35 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 708 tests across 35 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -150,7 +150,7 @@ suites run separately via `cd app && xcodebuild test …`.
 
 Swift tests must not wait for wall-clock deadlines. Inject schedulers/sleepers
 (`IPCMailbox.TimeoutScheduler`, `WorkerSessionManager.IdleScheduler`,
-`ToolDispatcher.retrySleep`, `CGEventBridge.cursorSettle`, or the socket
+`ToolDispatcher.retrySleep`, `CGEventBridge.sleeper`, or the socket
 accept poll seam) and advance them explicitly. Use mailbox DEBUG state
 observers for waiter-registration / I/O barriers; a queue drain alone cannot
 prove an unstarted child Task has registered. Expectation/semaphore timeouts
@@ -342,8 +342,13 @@ sandboxed-TCC permission model are documented in
   to the frontmost Safari window. The HID tap is required because
   `CGEvent.postToPid` does not reliably deliver mouse events into WebKit's
   hit-testing path. The cursor is warped to the target coordinate
-  (`CGWarpMouseCursorPosition`) before posting, then restored ~10 ms later
-  (a brief pointer jump). Keyboard still uses `postToPid` (background
+  (`CGWarpMouseCursorPosition`) before posting, then restored 10 ms after the
+  final mouseUp (a brief pointer jump). The button is held between events
+  (`CGEventBridge.buttonHoldInterval`, 30 ms after each mouseDown before its
+  mouseUp and between the clicks of a double/triple click; drag: after the
+  down, 8 ms between moves, before the up) because WebKit reads the held
+  buttons from the system (`+[NSEvent pressedMouseButtons]`) when it handles
+  an event, not from the posted event. Keyboard still uses `postToPid` (background
   delivery to Safari's pid; HID tap would send to whichever app is
   frontmost). ANY predicate miss silently falls back to JS synthetic DOM
   events (`isTrusted: false`). The dispatcher MUST NEVER call

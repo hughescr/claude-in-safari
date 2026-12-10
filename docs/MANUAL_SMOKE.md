@@ -390,7 +390,8 @@ app, front Safari window), click/hover/scroll are dispatched via the HID
 event tap (`event.post(tap: .cghidEventTap)`, `isTrusted: true`) rather than
 synthetic DOM events. Sites that gate on `isTrusted` (anti-bot, native menus)
 respect these events. The cursor is warped to the target coordinate before
-posting and restored ~10 ms later.
+posting and restored 10 ms after the final mouseUp (the button is held ~30 ms
+between a mouseDown and its mouseUp, so a single click takes ~40 ms in all).
 
 ### Verifying the fast-path fires
 
