@@ -26,6 +26,37 @@
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }
+    },
+    {
+      "name": "truncated-with-full-output",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000051",
+        "kind": "tool_request",
+        "tool": "get_page_text",
+        "params": {
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000051",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "text": "Example body",
+          "url": "https://example.com",
+          "title": "Example",
+          "truncated": true,
+          "_fullOutput": {
+            "content": "Example body text, all of it",
+            "ext": "txt",
+            "truncated": false
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
     }
   ]
 }

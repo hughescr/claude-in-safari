@@ -16,7 +16,10 @@
  *      elements return `error: 'element-not-found'`.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { readPageInjected } from '@/extension/dom/injected-read-page';
+import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
+import { type InjectedReadPageNode, readPageInjected } from '@/extension/dom/injected-read-page';
+import { probeRefInjected } from '@/extension/dom/ref-resolver';
 
 /**
  * Registry key used by the page-world WeakMap registry.
@@ -96,6 +99,13 @@ class FakeElement {
     public setAttribute(name: string, value: string): void {
         this.setAttributeCalls.push([name, value]);
         this.attrs.set(name, value);
+    }
+
+    /** Used by `probeRefInjected` once a ref resolves. */
+    public scrollIntoView(): void { /* no layout in the fake DOM */ }
+
+    public getBoundingClientRect(): { left: number, top: number, width: number, height: number } {
+        return { left: 0, top: 0, width: 10, height: 10 };
     }
 
     public get textContent(): string {
@@ -430,7 +440,7 @@ describe('readPageInjected — DOM mutation discipline', () => {
         expect(childNode?.refId).toMatch(/^inj_\d+$/);
         expect(childNode?.selector).toMatch(/^inj_\d+$/);
         // Must NOT look like a CSS selector.
-        expect(childNode?.refId.startsWith('[data-claude-ref=')).toBe(false);
+        expect(childNode?.refId?.startsWith('[data-claude-ref=')).toBe(false);
     });
 });
 
@@ -566,13 +576,13 @@ describe('readPageInjected — M-04 interactive filter expansion', () => {
      * Used to assert that a specific div / span actually got walked under
      * `filter:'interactive'`.
      */
-    function collectRefIds(node: { refId: string, children: { refId: string, children: unknown[] }[] } | null): string[] {
+    function collectRefIds(node: InjectedReadPageNode | null): string[] {
         if(node === null) {
             return [];
         }
-        const out = [node.refId];
+        const out = [node.refId ?? ''];
         for(const c of node.children) {
-            out.push(...collectRefIds(c as { refId: string, children: { refId: string, children: unknown[] }[] }));
+            out.push(...collectRefIds(c));
         }
         return out;
     }
@@ -1155,5 +1165,228 @@ describe('readPageInjected — tagName casing contract', () => {
         expect(node).toBeDefined();
         expect(node?.tagName).toBe('BUTTON');
         expect(node?.role).toBe('button');
+    });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Plain mode (full-output second pass)
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface RegistryView {
+    idToRef:    Map<string, { generation: number }>
+    counter:    number
+    generation: number
+}
+
+function registryView(): RegistryView {
+    return (globalThis as Record<string, unknown>)[REGISTRY_KEY] as RegistryView;
+}
+
+/** A body with `n` buttons, each with a long label, to overflow small budgets. */
+function bigBody(n: number): FakeElement {
+    const body = new FakeElement('body');
+    body.children = Array.from({ length: n }, (_, i) => new FakeElement('button', { textContent: `Button number ${i.toString()} `.repeat(4) }));
+    return body;
+}
+
+function hasRefKeys(node: InjectedReadPageNode): boolean {
+    return 'refId' in node || 'selector' in node || node.children.some(c => hasRefKeys(c));
+}
+
+function countNodes(node: { children: unknown[] } | null): number {
+    if(node === null) {
+        return 0;
+    }
+    return 1 + node.children.reduce<number>((n, c) => n + countNodes(c as { children: unknown[] }), 0);
+}
+
+describe('readPageInjected — plain mode', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('emits no refId/selector keys and leaves the registry untouched', () => {
+        restore = installDocument(makeDoc(bigBody(5)));
+        readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined });
+        const before = registryView();
+        const snapshot = { counter: before.counter, generation: before.generation, size: before.idToRef.size };
+
+        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: undefined, plain: true });
+
+        expect(result.root).not.toBeNull();
+        expect(hasRefKeys(result.root!)).toBe(false);
+        expect(result.root?.children).toHaveLength(5);
+        const after = registryView();
+        expect({ counter: after.counter, generation: after.generation, size: after.idToRef.size }).toEqual(snapshot);
+    });
+
+    it('does not delete a stale root entry (registry is read-only)', () => {
+        const child = new FakeElement('button', { textContent: 'gone' });
+        const body = new FakeElement('body');
+        body.children = [child];
+        restore = installDocument(makeDoc(body));
+        const key = seedRegistry(child);
+        child.isConnected = false;
+
+        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 10_000, rootRefKey: key, plain: true });
+
+        expect(result.error).toBe('element-not-found');
+        expect(registryView().idToRef.has(key)).toBe(true);
+    });
+
+    it('walks past the inline budget when given the larger budget', () => {
+        restore = installDocument(makeDoc(bigBody(50)));
+        const inline = readPageInjected({ depth: 5, filter: 'all', maxChars: 1000, rootRefKey: undefined });
+        const full = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true });
+
+        expect(inline.truncated).toBe(true);
+        expect(full.truncated).toBe(false);
+        expect(countNodes(full.root)).toBe(51);
+        expect(countNodes(full.root)).toBeGreaterThan(countNodes(inline.root));
+    });
+
+    /**
+     * Replace the page-world clock with one that advances 1 ms per read, so
+     * the deadline is hit after a known number of nodes with no real waiting.
+     */
+    function installTickingClock(): () => void {
+        const perf = globalThis.performance as { now: () => number };
+        const original = perf.now;
+        let t = 1000;
+        perf.now = () => {
+            t += 1;
+            return t;
+        };
+        return () => {
+            perf.now = original;
+        };
+    }
+
+    it('stops at the deadline and returns what it collected, marked truncated', () => {
+        const restoreDoc = installDocument(makeDoc(bigBody(50)));
+        const restoreClock = installTickingClock();
+        restore = () => {
+            restoreClock();
+            restoreDoc();
+        };
+        // One clock read at the start, then one per node: ~10 nodes fit in 10 ms.
+        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true, plainDeadlineMs: 10 });
+
+        expect(result.truncated).toBe(true);
+        expect(result.root).not.toBeNull();
+        expect(countNodes(result.root)).toBeGreaterThan(1);
+        expect(countNodes(result.root)).toBeLessThan(51);
+    });
+
+    it('returns no tree when the deadline has already passed at the root', () => {
+        restore = installDocument(makeDoc(bigBody(5)));
+        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true, plainDeadlineMs: 0 });
+        expect(result.truncated).toBe(true);
+        expect(result.root).toBeNull();
+    });
+
+    it('never applies the deadline to the normal (pass 1) walk', () => {
+        const restoreDoc = installDocument(makeDoc(bigBody(50)));
+        const restoreClock = installTickingClock();
+        restore = () => {
+            restoreClock();
+            restoreDoc();
+        };
+        const result = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plainDeadlineMs: 0 });
+        expect(result.truncated).toBe(false);
+        expect(countNodes(result.root)).toBe(51);
+    });
+
+    it('cuts long attribute values (data: URIs) to 2,000 chars with a visible marker', () => {
+        const dataUri = `data:image/png;base64,${'A'.repeat(10_000)}`;
+        const body = new FakeElement('body');
+        body.children = [new FakeElement('img', { attrs: { src: dataUri, alt: 'pic' } })];
+        restore = installDocument(makeDoc(body));
+
+        const plain = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined, plain: true });
+        const src = plain.root?.children[0]?.attributes.src ?? '';
+        expect(src).toBe(`${dataUri.slice(0, 2000)}…[cut: ${(dataUri.length - 2000).toString()} more chars]`);
+        expect(plain.root?.children[0]?.attributes.alt).toBe('pic');
+
+        // Pass 1 is unchanged: attributes come through whole.
+        const normal = readPageInjected({ depth: 5, filter: 'all', maxChars: 5_000_000, rootRefKey: undefined });
+        expect(normal.root?.children[0]?.attributes.src).toBe(dataUri);
+    });
+
+    it('counts attributes in its size estimate (pass 1 does not)', () => {
+        const body = new FakeElement('body');
+        body.children = Array.from({ length: 50 }, () => new FakeElement('a', { attrs: { href: `https://x.test/${'p'.repeat(1500)}` } }));
+        restore = installDocument(makeDoc(body));
+
+        const plain = readPageInjected({ depth: 5, filter: 'all', maxChars: 20_000, rootRefKey: undefined, plain: true });
+        const normal = readPageInjected({ depth: 5, filter: 'all', maxChars: 20_000, rootRefKey: undefined });
+
+        // 50 × ~1.5 KB of href is far past 20,000 chars; only the plain walk sees it.
+        expect(plain.truncated).toBe(true);
+        expect(plain.chars).toBeGreaterThan(normal.chars);
+        expect(countNodes(plain.root)).toBeLessThan(51);
+        expect(normal.truncated).toBe(false);
+        expect(countNodes(normal.root)).toBe(51);
+    });
+});
+
+describe('read_page handler — inline refs survive the full-output pass (end to end)', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+        resetRefMapForTesting();
+    });
+
+    it('acts on an inline ref after a truncated read', async () => {
+        resetRefMapForTesting();
+        // body > 60 × (div > button): nested so the inline hard-trim keeps
+        // the divs (and their refs) while chopping the deeper buttons.
+        const body = new FakeElement('body');
+        body.children = Array.from({ length: 60 }, (_, i) => {
+            const div = new FakeElement('div');
+            div.children = [new FakeElement('button', { textContent: `Button ${i.toString()}` })];
+            return div;
+        });
+        restore = installDocument(makeDoc(body));
+        // Run the injected functions for real against the fake DOM.
+        const browser = createMockBrowserApi({
+            executeScriptStub: details => [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }],
+        });
+        const handler = buildReadPageHandler({ browser, refMap });
+
+        // Big enough for <body> plus some of the divs, far too small for all 60.
+        const result = await handler({ tabId: 7, max_chars: 4000 }, { mcpUuid: 'MCP' });
+
+        expect(result.truncated).toBe(true);
+        expect(browser.calls.executeScript).toHaveLength(2);
+        expect(result._fullOutput?.ext).toBe('json');
+        const fullTree = JSON.parse(result._fullOutput?.content ?? 'null') as { children: unknown[] };
+        expect(countNodes(fullTree)).toBe(121);
+        expect(result._fullOutput?.content).not.toContain('refId');
+        expect(result._fullOutput?.content).not.toContain('inj_');
+
+        // Every inline ref still resolves in the background ref-map AND its
+        // registry key still probes as current in the page world.
+        const inlineRefs: string[] = [];
+        const collect = (n: { refId: string, children: unknown[] } | null): void => {
+            if(n !== null) {
+                inlineRefs.push(n.refId);
+                for(const c of n.children) {
+                    collect(c as { refId: string, children: unknown[] });
+                }
+            }
+        };
+        collect(result.root);
+        expect(inlineRefs.length).toBeGreaterThan(1);
+        for(const ref of inlineRefs) {
+            const entry = refMap.resolve(7, 'MCP', ref);
+            expect(entry).toBeDefined();
+            expect(probeRefInjected({ refKey: entry!.selector }).found).toBe(true);
+        }
     });
 });

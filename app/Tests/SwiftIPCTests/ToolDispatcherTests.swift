@@ -2582,7 +2582,7 @@ final class ToolDispatcherTests: XCTestCase {
     }
 
     /// Build a dispatcher wired to a temp directory as the screenshots dir
-    /// (via `screenshotsDirOverride`). Injects a screenshot result via
+    /// (via `screenshotStore.directoryOverride`). Injects a screenshot result via
     /// `dispatchViaSafariOverride`.
     private func makeScreenshotDispatcher(
         screenshotsDir: URL,
@@ -2601,8 +2601,8 @@ final class ToolDispatcherTests: XCTestCase {
         dispatcher.dispatchViaSafariOverride = { _, _ in fakeResult }
         // Point save-to-disk directly at the screenshots dir so tests
         // can inspect exactly what was written without resolving Caches.
-        dispatcher.screenshotsDirOverride = screenshotsDir
-        dispatcher.screenshotNowOverride = nowOverride
+        dispatcher.screenshotStore.directoryOverride = screenshotsDir
+        dispatcher.screenshotStore.nowOverride = nowOverride
         return dispatcher
     }
 
@@ -3047,19 +3047,19 @@ final class ToolDispatcherTests: XCTestCase {
 
     // MARK: pruning — count cap
 
-    /// Writing more than `screenshotMaxCount` files must leave only the
-    /// most recent `screenshotMaxCount` files (plus the just-written one).
+    /// Writing past `SavedOutputPolicy.screenshots.maxCount` files must leave
+    /// only the most recent `maxCount` files (the just-written one included).
     func testScreenshotPrune_countCap_keepsOnlyMostRecent() async throws {
         try await withTempDir { tmpDir in
             let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
             try FileManager.default.createDirectory(
                 at: screenshotsDir, withIntermediateDirectories: true)
 
-            // Pre-populate with screenshotMaxCount existing PNGs, spaced 1s apart
+            // Pre-populate with maxCount existing PNGs, spaced 1s apart
             // in creation time so the ordering is unambiguous.
             let fm = FileManager.default
             let baseTime = Date(timeIntervalSinceReferenceDate: 1_000_000)
-            for i in 0 ..< ToolDispatcher.screenshotMaxCount {
+            for i in 0 ..< SavedOutputPolicy.screenshots.maxCount {
                 let url = screenshotsDir.appendingPathComponent("pre_\(i).png")
                 try Self.stubPngBase64.data(using: .utf8)!.write(to: url)
                 // Backdate modification time so old files sort before the fresh write.
@@ -3073,7 +3073,7 @@ final class ToolDispatcherTests: XCTestCase {
                 fakeResult: self.fakeScreenshotResult(imageId: "img_new"),
                 // "now" is well after the pre-populated files but within TTL
                 nowOverride: baseTime.addingTimeInterval(
-                    Double(ToolDispatcher.screenshotMaxCount) + 60
+                    Double(SavedOutputPolicy.screenshots.maxCount) + 60
                 )
             )
             _ = try await dispatcher.call(
@@ -3085,15 +3085,15 @@ final class ToolDispatcherTests: XCTestCase {
                 ])
             )
 
-            // Total file count must be ≤ screenshotMaxCount.
+            // Total file count must be ≤ maxCount.
             let remaining = try fm.contentsOfDirectory(
                 at: screenshotsDir,
                 includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ).filter { $0.pathExtension.lowercased() == "png" }
             XCTAssertLessThanOrEqual(
-                remaining.count, ToolDispatcher.screenshotMaxCount,
-                "count after prune must be ≤ screenshotMaxCount, got \(remaining.count)"
+                remaining.count, SavedOutputPolicy.screenshots.maxCount,
+                "count after prune must be ≤ maxCount, got \(remaining.count)"
             )
 
             // The just-written file must still be present.
@@ -3112,7 +3112,7 @@ final class ToolDispatcherTests: XCTestCase {
 
     // MARK: pruning — age cap
 
-    /// Files older than `screenshotMaxAgeSecs` must be removed; a freshly
+    /// Files older than `SavedOutputPolicy.screenshots.maxAge` must be removed; a freshly
     /// written file (and any file within the TTL) must be kept.
     func testScreenshotPrune_ageCap_removesOldFilesKeepsFresh() async throws {
         try await withTempDir { tmpDir in
@@ -3123,7 +3123,7 @@ final class ToolDispatcherTests: XCTestCase {
             let fm = FileManager.default
             // "now" from the pruner's perspective.
             let fakeNow = Date(timeIntervalSinceReferenceDate: 5_000_000)
-            let ttl = ToolDispatcher.screenshotMaxAgeSecs
+            let ttl = SavedOutputPolicy.screenshots.maxAge
 
             // Pre-populate an old file (just past the TTL boundary).
             let oldFile = screenshotsDir.appendingPathComponent("old.png")
@@ -3185,7 +3185,7 @@ final class ToolDispatcherTests: XCTestCase {
             // Fill count to the limit so the next write triggers count-cap pruning.
             let fm = FileManager.default
             let baseTime = Date(timeIntervalSinceReferenceDate: 2_000_000)
-            for i in 0 ..< ToolDispatcher.screenshotMaxCount {
+            for i in 0 ..< SavedOutputPolicy.screenshots.maxCount {
                 let url = screenshotsDir.appendingPathComponent("fill_\(i).png")
                 try Self.stubPngBase64.data(using: .utf8)!.write(to: url)
                 try fm.setAttributes(
@@ -3199,7 +3199,7 @@ final class ToolDispatcherTests: XCTestCase {
                 screenshotsDir: screenshotsDir,
                 fakeResult: self.fakeScreenshotResult(imageId: "img_must_survive"),
                 nowOverride: baseTime.addingTimeInterval(
-                    Double(ToolDispatcher.screenshotMaxCount) + 1
+                    Double(SavedOutputPolicy.screenshots.maxCount) + 1
                 )
             )
             let result = try await dispatcher.call(
@@ -3233,7 +3233,7 @@ final class ToolDispatcherTests: XCTestCase {
     /// This is the correct way to exercise the non-fatal prune path: filesystem
     /// tricks (chmod, chflags, non-empty dirs) are all bypassed by macOS when
     /// the calling process is the file owner, making them unreliable in XCTest.
-    /// The `pruneOverrideForTest` seam on `ToolDispatcher` lets us inject a
+    /// The `pruneOverrideForTest` seam on `screenshotStore` lets us inject a
     /// genuine prune failure deterministically.
     func testScreenshotPrune_errorDoesNotFailSave() async throws {
         try await withTempDir { tmpDir in
@@ -3246,7 +3246,7 @@ final class ToolDispatcherTests: XCTestCase {
 
             // Inject a prune override that records it was invoked and throws.
             var pruneWasCalled = false
-            dispatcher.pruneOverrideForTest = { _, _ in
+            dispatcher.screenshotStore.pruneOverrideForTest = { _, _ in
                 pruneWasCalled = true
                 // Simulate a prune error (e.g. permission denied on a deletion).
                 // The error is intentionally swallowed by saveScreenshotToDisk;
@@ -3489,7 +3489,7 @@ final class ToolDispatcherTests: XCTestCase {
     }
 
     /// When imageId is absent (or empty), the fallback filename must use the
-    /// `screenshotNowOverride` seam — not wall-clock `Date()` — for determinism.
+    /// `screenshotStore.nowOverride` seam — not wall-clock `Date()` — for determinism.
     func testScreenshot_absentImageId_usesFallbackWithNowSeam() async throws {
         try await withTempDir { tmpDir in
             let screenshotsDir = tmpDir.appendingPathComponent("screenshots", isDirectory: true)
@@ -3543,7 +3543,7 @@ final class ToolDispatcherTests: XCTestCase {
 
             let fm = FileManager.default
             let fakeNow = Date(timeIntervalSinceReferenceDate: 7_000_000)
-            let ttl = ToolDispatcher.screenshotMaxAgeSecs
+            let ttl = SavedOutputPolicy.screenshots.maxAge
 
             // Plant a file at exactly the cutoff boundary: date == now - ttl.
             let boundaryFile = screenshotsDir.appendingPathComponent("boundary.png")

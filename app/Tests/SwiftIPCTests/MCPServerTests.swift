@@ -154,7 +154,7 @@ final class MCPServerTests: XCTestCase {
             "format":  .string("png"),
             "dataUrl": .string("data:image/png;base64,AAAA")
         ])
-        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonStr)
         XCTAssertEqual(blocks.count, 2,
                        "should produce exactly 2 content blocks for an image result")
 
@@ -190,7 +190,7 @@ final class MCPServerTests: XCTestCase {
             "url":   .string("https://example.com"),
             "title": .string("Example")
         ])
-        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonStr)
         XCTAssertEqual(blocks.count, 1)
         guard case .object(let textBlock) = blocks[0] else {
             return XCTFail("block[0] must be an object")
@@ -209,7 +209,7 @@ final class MCPServerTests: XCTestCase {
             "action":  .string("gif"),
             "dataUrl": .string("data:image/gif;base64,R0lGOD")
         ])
-        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonStr)
         XCTAssertEqual(blocks.count, 2)
         guard case .object(let imgBlock) = blocks[1] else {
             return XCTFail("block[1] must be an object")
@@ -225,7 +225,7 @@ final class MCPServerTests: XCTestCase {
         let result: JSONValue = .object([
             "dataUrl": .string("not-a-data-url")
         ])
-        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonStr)
         XCTAssertEqual(blocks.count, 1,
                        "malformed dataUrl must fall back to single text block")
         if case .object(let b) = blocks[0] {
@@ -242,7 +242,7 @@ final class MCPServerTests: XCTestCase {
             "file":    .string("report"),
             "dataUrl": .string("data:application/pdf;base64,JVBERi0")
         ])
-        let blocks = MCPServer.buildContentBlocks(result: result, jsonString: jsonStr)
+        let blocks = MCPServer.buildContentBlocks(toolName: "computer", result: result, jsonString: jsonStr)
         XCTAssertEqual(blocks.count, 1,
                        "non-image data URI must not produce an image content block")
         if case .object(let b) = blocks[0] {

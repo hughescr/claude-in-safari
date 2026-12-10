@@ -378,16 +378,16 @@ final class MCPServer {
             // We pass the raw JSON through as the text payload. Clients that
             // know the schema (which is what `tools/list` returns) parse it.
             //
-            // Special case: when the result object contains a top-level `dataUrl`
-            // field whose value starts with `data:image/<mediaType>;base64,`, we
-            // split the response into two content blocks:
-            //   1. A text block with the metadata (everything except `dataUrl`).
-            //   2. An image block with `data` = raw base64 and `mimeType` =
-            //      the media type from the prefix.
-            // This allows the MCP client (and the model) to see the actual image
-            // rather than a giant opaque base64 text blob. Non-image results
-            // (or results without a `dataUrl` field) pass through unchanged.
-            let contentBlocks = Self.buildContentBlocks(result: result,
+            // Special case: when the result object (or a `browser_batch`
+            // step's result) contains a top-level `dataUrl` field whose value
+            // starts with `data:image/<mediaType>;base64,`, the image moves
+            // out of the JSON text into an MCP image block placed right after
+            // the text it belongs to (see `buildContentBlocks` for the exact
+            // shapes). The MCP client (and the model) then sees the actual
+            // image rather than a giant opaque base64 text blob. Results
+            // without such a `dataUrl` pass through unchanged.
+            let contentBlocks = Self.buildContentBlocks(toolName: name,
+                                                        result: result,
                                                         jsonString: { self.jsonString(from: $0) })
             let mcpResult: JSONValue = .object([
                 "content": .array(contentBlocks),
@@ -478,43 +478,98 @@ final class MCPServer {
 
     /// Build the MCP content block array for a successful tool result.
     ///
-    /// - If `result` is an object with a top-level `dataUrl` field whose value
-    ///   matches `data:image/<type>;base64,<data>`, returns two blocks:
+    /// One result object (a top-level call, or one `browser_batch` step):
+    /// - If it has a top-level `dataUrl` field whose value matches
+    ///   `data:image/<type>;base64,<data>`, two blocks:
     ///   1. `{ type: "text", text: <metadata JSON (dataUrl omitted)> }`
     ///   2. `{ type: "image", data: <raw base64>, mimeType: "image/<type>" }`
-    /// - Otherwise returns a single `{ type: "text", text: <full JSON> }` block.
+    /// - Otherwise a single `{ type: "text", text: <full JSON> }` block.
+    ///
+    /// `browser_batch` (`toolName`), when at least one step's result carries
+    /// such a `dataUrl`: one text block per step, in step order, holding that
+    /// step's entry plus `"step": <index>` with `dataUrl` removed from its
+    /// result, each directly followed by that step's image block if it has
+    /// one; then, if the batch has fields besides `results` (`stoppedAt`), one
+    /// last text block with exactly those fields. A batch with no images is a
+    /// single text block like any other result.
     static func buildContentBlocks(
+        toolName: String,
         result: JSONValue,
         jsonString: (JSONValue) -> String
     ) -> [JSONValue] {
-        // Only object results can carry a `dataUrl` field.
+        if toolName == "browser_batch",
+           let blocks = batchContentBlocks(result: result, jsonString: jsonString) {
+            return blocks
+        }
+        guard let lifted = liftImage(from: result) else {
+            return [textBlock(jsonString(result))]
+        }
+        return [textBlock(jsonString(lifted.meta)), lifted.image]
+    }
+
+    private static func textBlock(_ text: String) -> JSONValue {
+        .object(["type": .string("text"), "text": .string(text)])
+    }
+
+    /// The one image lifter: split an object result's top-level
+    /// `data:image/<type>;base64,<data>` `dataUrl` into the object without it
+    /// and an MCP image block. `nil` when there is no such `dataUrl` (absent,
+    /// not a string, malformed, or not an image).
+    private static func liftImage(from result: JSONValue) -> (meta: JSONValue, image: JSONValue)? {
         guard case .object(let fields) = result,
               case .string(let dataUrl) = fields["dataUrl"] else {
-            return [.object(["type": .string("text"), "text": .string(jsonString(result))])]
+            return nil
         }
-
-        // Check the data URI prefix.
         let range = NSRange(dataUrl.startIndex..., in: dataUrl)
         guard let match = dataUrlPattern.firstMatch(in: dataUrl, options: [], range: range),
               match.numberOfRanges == 3,
               let typeRange = Range(match.range(at: 1), in: dataUrl),
               let dataRange = Range(match.range(at: 2), in: dataUrl) else {
-            // Malformed or non-image data URI — fall through to single text block.
-            return [.object(["type": .string("text"), "text": .string(jsonString(result))])]
+            return nil
         }
-
-        let mediaType = "image/" + dataUrl[typeRange]
-        let rawBase64  = String(dataUrl[dataRange])
-
-        // Build the metadata object: every field except `dataUrl`.
         var metaFields = fields
         metaFields.removeValue(forKey: "dataUrl")
-        let metaText = jsonString(.object(metaFields))
+        let image: JSONValue = .object([
+            "type": .string("image"),
+            "data": .string(String(dataUrl[dataRange])),
+            "mimeType": .string("image/" + dataUrl[typeRange])
+        ])
+        return (.object(metaFields), image)
+    }
 
-        return [
-            .object(["type": .string("text"),  "text": .string(metaText)]),
-            .object(["type": .string("image"), "data": .string(rawBase64), "mimeType": .string(mediaType)])
-        ]
+    /// `browser_batch` blocks (see `buildContentBlocks`), or `nil` when the
+    /// result is not batch-shaped or no step carries an image.
+    private static func batchContentBlocks(
+        result: JSONValue,
+        jsonString: (JSONValue) -> String
+    ) -> [JSONValue]? {
+        guard case .object(var batch) = result, case .array(let items)? = batch["results"] else {
+            return nil
+        }
+        let steps: [(entry: JSONValue, image: JSONValue?)] = items.map { item in
+            guard case .object(var entry) = item,
+                  let stepResult = entry["result"],
+                  let lifted = liftImage(from: stepResult) else { return (item, nil) }
+            entry["result"] = lifted.meta
+            return (.object(entry), lifted.image)
+        }
+        guard steps.contains(where: { $0.image != nil }) else { return nil }
+
+        var blocks: [JSONValue] = []
+        for (index, step) in steps.enumerated() {
+            var text = step.entry
+            if case .object(var entry) = step.entry {
+                entry["step"] = .int(Int64(index))
+                text = .object(entry)
+            }
+            blocks.append(textBlock(jsonString(text)))
+            if let image = step.image { blocks.append(image) }
+        }
+        batch.removeValue(forKey: "results")
+        if !batch.isEmpty {
+            blocks.append(textBlock(jsonString(.object(batch))))
+        }
+        return blocks
     }
 
     // MARK: - Output helpers

@@ -92,18 +92,17 @@ final class WireProtocolClarityTests: XCTestCase {
     }
 
     /// Tools without a registered addendum must round-trip the upstream
-    /// description verbatim. Picking `browser_batch` because it's a stable
+    /// description verbatim. Picking `tabs_create` because it's a stable
     /// always-present tool that we have no Safari-specific note for.
-    /// (`navigate` previously filled this role but gained an L-AA
-    /// bare-host-redirect addendum in the 2026-05-21 pass-2 docs work.)
     func testToolWithoutAddendumPassesThrough() throws {
         let registry = try ToolRegistry(bundle: .main)
-        guard let original = registry.getTool(name: "browser_batch")?.description else {
-            XCTFail("browser_batch definition missing")
+        XCTAssertNil(ToolRegistry.safariDescriptionAddenda["tabs_create"])
+        guard let original = registry.getTool(name: "tabs_create")?.description else {
+            XCTFail("tabs_create definition missing")
             return
         }
-        guard let resolved = registry.displayDescription(for: "browser_batch") else {
-            XCTFail("browser_batch not resolved")
+        guard let resolved = registry.displayDescription(for: "tabs_create") else {
+            XCTFail("tabs_create not resolved")
             return
         }
         XCTAssertEqual(resolved, original,

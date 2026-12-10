@@ -22,6 +22,7 @@
  *     (`#bresult` mirror), never by the batch return value.
  */
 
+import { statSync } from 'node:fs';
 import { expect } from 'bun:test';
 import {
     expectOk,
@@ -205,6 +206,74 @@ gatedDescribe('browser_batch + real-network', () => {
                 POLL
             );
             expect(mirrored).toContain(typed);
+        });
+    });
+
+    /**
+     * Two multi-MB page reads plus a `save_to_disk` screenshot in ONE batch on
+     * /bigpage (~4.5 MB of text). The whole response is one appex → worker
+     * frame, so the reads share it. Asserts the published batch contract:
+     * every read gets its saved file, the screenshot is saved with a `path`,
+     * and its image comes back as an image block right after its step's text
+     * block — no base64 left in any text block. Content shape: see
+     * docs/PROTOCOL.md "MCP content blocks for a batch with images".
+     */
+    gatedIt('batches two large reads and a saved screenshot: files on disk, image as an image block', async () => {
+        const url = `${getBaseUrl()}/bigpage`;
+        await withTab(async (tabId) => {
+            const client = getClient();
+            expectOk(await client.callTool('navigate', { url, tabId }));
+            await pollUntil(
+                () => readBackString(tabId, "document.querySelectorAll('p').length >= 50000 ? 'ready' : ''"),
+                POLL
+            );
+
+            const res = await client.callTool('browser_batch', {
+                actions: [
+                    { name: 'get_page_text', input: { tabId } },
+                    { name: 'read_page', input: { tabId } },
+                    { name: 'computer', input: { action: 'screenshot', tabId, save_to_disk: true } },
+                ],
+            });
+            expectOk(res);
+
+            const blocks = res.raw as { type: string, text?: string, data?: string, mimeType?: string }[];
+            expect(blocks.map(b => b.type)).toEqual(['text', 'text', 'text', 'image']);
+            for(const block of blocks.filter(b => b.type === 'text')) {
+                expect(block.text).not.toContain('data:image');
+                expect(block.text ?? '').not.toMatch(/[\d+/=a-z]{200,}/i);
+            }
+            const steps = blocks.slice(0, 3).map(b => JSON.parse(b.text ?? 'null') as {
+                step:   number
+                ok:     boolean
+                name:   string
+                result: Record<string, unknown>
+            });
+            expect(steps.map(s => [s.step, s.name, s.ok])).toEqual([
+                [0, 'get_page_text', true],
+                [1, 'read_page', true],
+                [2, 'computer', true],
+            ]);
+
+            let totalSaved = 0;
+            for(const read of steps.slice(0, 2)) {
+                const path = String(read.result.fullOutputPath);
+                const bytes = Number(read.result.fullOutputBytes);
+                expect(read.result).not.toHaveProperty('_fullOutput');
+                expect(bytes).toBeGreaterThan(1_000_000);
+                expect(statSync(path).size).toBe(bytes);
+                totalSaved += bytes;
+            }
+            // Both files plus everything else came through one 16 MiB frame.
+            expect(totalSaved).toBeLessThan(16 * 1024 * 1024);
+
+            const shot = steps[2]?.result ?? {};
+            expect(shot).not.toHaveProperty('dataUrl');
+            expect(shot).not.toHaveProperty('saveError');
+            expect(String(shot.path)).toMatch(/\/Caches\/screenshots\/[^/]+\.png$/);
+            expect(statSync(String(shot.path)).size).toBeGreaterThan(1000);
+            expect(blocks[3]?.mimeType).toBe('image/png');
+            expect((blocks[3]?.data ?? '').length).toBeGreaterThan(1000);
         });
     });
 

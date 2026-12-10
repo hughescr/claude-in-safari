@@ -2,7 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefMap } from '../../helpers/ref-map';
 import { InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
-import { buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
+import { type FullOutputPassLimits, buildReadPageHandler, refMap, resetRefMapForTesting } from '@/extension/dom';
+import { jsonWireWeight, wireWeight } from '@/shared';
 
 isolateRefMap();
 
@@ -502,7 +503,7 @@ describe('read_page', () => {
         });
         const handler = buildReadPageHandler({ browser, refMap });
         // Right at the cap — passes through verbatim. The comparison is
-        // `> MAX_READ_PAGE_CHARS`, so 5_000_000 is allowed.
+        // `> FULL_OUTPUT_MAX`, so 5_000_000 is allowed.
         await handler({ tabId: 1, max_chars: 5_000_000 }, TEST_CTX);
         const call = browser.calls.executeScript[0];
         const args = call?.args[0] as { maxChars: number };
@@ -632,5 +633,237 @@ describe('read_page — M-03 handler-side hard-trim', () => {
         // Small tree → no trim, no truncation flag.
         expect(result.truncated).toBe(false);
         expect(result.root).not.toBeNull();
+    });
+});
+
+describe('read_page — full-output second pass', () => {
+    interface Node { refId?: string, selector?: string, tagName: string, role: string, name: string, attributes: Record<string, string>, children: Node[] }
+
+    function leaf(i: number, withIds: boolean): Node {
+        return {
+            ...(withIds ? { refId: `inj_${i.toString()}`, selector: `inj_${i.toString()}` } : {}),
+            tagName:    'BUTTON',
+            role:       'button',
+            name:       `b${i.toString()}`,
+            attributes: {},
+            children:   [],
+        };
+    }
+
+    function tree(n: number, withIds: boolean): Node {
+        return {
+            ...(withIds ? { refId: 'inj_root', selector: 'inj_root' } : {}),
+            tagName:    'BODY',
+            role:       'body',
+            name:       '',
+            attributes: {},
+            children:   Array.from({ length: n }, (_, i) => leaf(i, withIds)),
+        };
+    }
+
+    function frame(root: Node | null, truncated: boolean, extra: Record<string, unknown> = {}): unknown {
+        return [{ result: { root, truncated, chars: 0, url: 'https://x.com/', title: 'X', ...extra } }];
+    }
+
+    /** Stub: first call = pass 1 (walker-truncated), second = pass 2 (plain). */
+    function twoPassStub(second: () => unknown): (details: { args: unknown[] }) => unknown {
+        let calls = 0;
+        return () => {
+            calls += 1;
+            return calls === 1 ? frame(tree(3, true), true) : second();
+        };
+    }
+
+    it('does not run a second pass or attach _fullOutput when nothing was truncated', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: () => frame(tree(3, true), false) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(browser.calls.executeScript).toHaveLength(1);
+        expect(Object.keys(result)).not.toContain('_fullOutput');
+    });
+
+    it('runs pass 2 over the same scope in plain mode with the full budget', async () => {
+        resetRefMapForTesting();
+        const entry = refMap.allocate(1, MCP_A, 'inj_42');
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), false)) });
+        const result = await buildReadPageHandler({ browser, refMap })(
+            { tabId: 1, depth: 7, filter: 'interactive', max_chars: 900, ref_id: entry.refId },
+            TEST_CTX
+        );
+        expect(browser.calls.executeScript).toHaveLength(2);
+        expect(browser.calls.executeScript[1]?.args[0]).toEqual({
+            depth:           7,
+            filter:          'interactive',
+            maxChars:        5_000_000,
+            rootRefKey:      'inj_42',
+            plain:           true,
+            plainDeadlineMs: 3000,
+        });
+        expect(result._fullOutput?.ext).toBe('json');
+        expect(result._fullOutput?.truncated).toBe(false);
+        const parsed = JSON.parse(result._fullOutput?.content ?? 'null') as Node;
+        expect(parsed.children).toHaveLength(50);
+        expect(parsed.children[49]?.name).toBe('b49');
+    });
+
+    it('keeps the inline result identical to a read with no second pass', async () => {
+        resetRefMapForTesting();
+        const withPass2 = await buildReadPageHandler({
+            browser: createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), false)) }),
+            refMap,
+        })({ tabId: 1 }, TEST_CTX);
+        resetRefMapForTesting();
+        const pass2Fails = await buildReadPageHandler({
+            browser: createMockBrowserApi({ executeScriptStub: twoPassStub(() => Promise.reject(new Error('boom'))) }),
+            refMap,
+        })({ tabId: 1 }, TEST_CTX);
+        const { _fullOutput: _ignored, ...inline } = withPass2;
+        expect(inline).toEqual(pass2Fails);
+    });
+
+    it('never bumps the ref-map generation or allocates refs in pass 2', async () => {
+        resetRefMapForTesting();
+        let bumps = 0;
+        const counting = {
+            ...refMap,
+            allocate:       refMap.allocate.bind(refMap),
+            allocateBatch:  refMap.allocateBatch.bind(refMap),
+            resolve:        refMap.resolve.bind(refMap),
+            clearTab:       refMap.clearTab.bind(refMap),
+            clearScope:     refMap.clearScope.bind(refMap),
+            size:           refMap.size.bind(refMap),
+            bumpGeneration: (tabId: number, mcp: string): number => {
+                bumps += 1;
+                return refMap.bumpGeneration(tabId, mcp);
+            },
+        };
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), false)) });
+        const result = await buildReadPageHandler({ browser, refMap: counting })({ tabId: 1 }, TEST_CTX);
+        expect(result._fullOutput).toBeDefined();
+        expect(bumps).toBe(1);
+        // Only pass 1's four nodes hold refs; all still resolve.
+        expect(refMap.size(1, MCP_A)).toBe(4);
+        expect(refMap.resolve(1, MCP_A, result.root?.refId ?? '')).toBeDefined();
+    });
+
+    it('returns pass 1 unchanged when pass 2 throws', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => Promise.reject(new Error('No tab with id: 1'))) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(result.truncated).toBe(true);
+        expect(result.root?.children).toHaveLength(3);
+        expect(result._fullOutput).toBeUndefined();
+    });
+
+    it('returns pass 1 unchanged when pass 2 reports the root element gone', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({
+            executeScriptStub: twoPassStub(() => frame(null, false, { error: 'element-not-found' })),
+        });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(result.truncated).toBe(true);
+        expect(result._fullOutput).toBeUndefined();
+    });
+
+    it('marks the full output truncated when pass 2 also hit its cap', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(50, false), true)) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(result._fullOutput?.truncated).toBe(true);
+    });
+
+    it('runs pass 2 when only the handler-side hard trim truncated the tree', async () => {
+        resetRefMapForTesting();
+        let calls = 0;
+        const browser = createMockBrowserApi({
+            executeScriptStub: () => {
+                calls += 1;
+                // Walker says "fits", but the tree is far over max_chars.
+                return calls === 1 ? frame(tree(50, true), false) : frame(tree(50, false), false);
+            },
+        });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1, max_chars: 300 }, TEST_CTX);
+        expect(result.truncated).toBe(true);
+        expect(browser.calls.executeScript).toHaveLength(2);
+        expect(result._fullOutput).toBeDefined();
+    });
+
+    /** Manual backstop scheduler: resolves `scheduled` with the timer's callback. */
+    function manualLimits(): { limits: FullOutputPassLimits, scheduled: Promise<{ fire: () => void, ms: number }>, cancelled: () => boolean } {
+        let cancelled = false;
+        const { promise: scheduled, resolve: onScheduled } = Promise.withResolvers<{ fire: () => void, ms: number }>();
+        const limits: FullOutputPassLimits = {
+            walkDeadlineMs: 1234,
+            backstopMs:     5000,
+            schedule:       (cb, ms) => {
+                onScheduled({ fire: cb, ms });
+                return () => {
+                    cancelled = true;
+                };
+            },
+        };
+        return { limits, scheduled, cancelled: () => cancelled };
+    }
+
+    it('passes the injected page-world deadline to pass 2', async () => {
+        resetRefMapForTesting();
+        const { limits } = manualLimits();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(5, false), false)) });
+        await buildReadPageHandler({ browser, refMap, fullOutputLimits: limits })({ tabId: 1 }, TEST_CTX);
+        expect((browser.calls.executeScript[1]?.args[0] as { plainDeadlineMs?: number }).plainDeadlineMs).toBe(1234);
+    });
+
+    it('returns pass 1 with no full output when pass 2 outlives the backstop', async () => {
+        resetRefMapForTesting();
+        const { limits, scheduled } = manualLimits();
+        const browser = createMockBrowserApi({
+            executeScriptStub: twoPassStub(() => new Promise(() => { /* pass 2 never settles */ })),
+        });
+        const pending = buildReadPageHandler({ browser, refMap, fullOutputLimits: limits })({ tabId: 1 }, TEST_CTX);
+        const timer = await scheduled;
+        expect(timer.ms).toBe(5000);
+        timer.fire();
+        const result = await pending;
+        expect(result.truncated).toBe(true);
+        expect(result.root?.children).toHaveLength(3);
+        expect(result._fullOutput).toBeUndefined();
+    });
+
+    it('cancels the backstop when pass 2 finishes first', async () => {
+        resetRefMapForTesting();
+        const { limits, cancelled } = manualLimits();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(5, false), false)) });
+        const result = await buildReadPageHandler({ browser, refMap, fullOutputLimits: limits })({ tabId: 1 }, TEST_CTX);
+        expect(result._fullOutput).toBeDefined();
+        expect(cancelled()).toBe(true);
+    });
+
+    it('attaches nothing when the plain walk returns no tree (deadline before the root)', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(null, true)) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, TEST_CTX);
+        expect(result.truncated).toBe(true);
+        expect(result._fullOutput).toBeUndefined();
+    });
+
+    it('cuts the file to a batch frame share and flags it truncated', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(500, false), false)) });
+        const share = 8000;
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, { ...TEST_CTX, fullOutputFrameShare: share });
+        const { _fullOutput: full, ...inline } = result;
+        expect(full?.truncated).toBe(true);
+        expect(wireWeight(full?.content ?? '')).toBeLessThanOrEqual(share - jsonWireWeight(inline));
+        const parsed = JSON.parse(full?.content ?? 'null') as Node;
+        expect(parsed.children.length).toBeGreaterThan(3);
+        expect(parsed.children.length).toBeLessThan(500);
+    });
+
+    it('skips pass 2 entirely when the frame share holds no more than the inline result', async () => {
+        resetRefMapForTesting();
+        const browser = createMockBrowserApi({ executeScriptStub: twoPassStub(() => frame(tree(500, false), false)) });
+        const result = await buildReadPageHandler({ browser, refMap })({ tabId: 1 }, { ...TEST_CTX, fullOutputFrameShare: 100 });
+        expect(browser.calls.executeScript).toHaveLength(1);
+        expect(result._fullOutput).toBeUndefined();
     });
 });

@@ -114,7 +114,7 @@ public entry-point per module; deeper paths are private.
 3. **Swift fixture validator** (`bun run validate:swift-fixtures`) — a
    CLI Swift script that decodes/re-encodes the same fixtures via the
    Swift `Envelope` Codable. This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 501 tests across 26 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 542 tests across 27 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -329,6 +329,19 @@ sandboxed-TCC permission model are documented in
   Use `app/test/smoke-mcp.sh` (drives the hermetic `--mcp-stdio` direct
   path over `StdioTransport`) to exercise the server end-to-end without a
   worker/launchd.
+- **Files saved for the agent** — `app/ClaudeSafariConnector/SavedOutputStore.swift`
+  is the ONE file-saving path (directory, collision-safe naming, 0600/0700,
+  backup exclusion, pruning, session deletion, startup sweep), parameterised
+  by `SavedOutputPolicy` (`.screenshots`, `.pageReads`). Never write a second
+  copy. Page reads reach it through the reserved `_fullOutput` result field
+  (`src/extension/dom/full-output.ts`), which `ToolDispatcher` always strips;
+  see `docs/PROTOCOL.md` "Result data: full output of truncated reads".
+  `ToolDispatcher.postProcess` / `postProcessStep` is the ONE result
+  post-processing path (top-level calls and every `browser_batch` step), and
+  `MCPServer.buildContentBlocks` the ONE `dataUrl` → image-block lifter (it
+  also lays out batch steps); never add a parallel copy for batches. Frame
+  budgeting (worst-case wire bytes, batch frame shares) lives in
+  `src/shared/wire-budget.ts`.
 - **Shim / SMAppService worker (TCC attribution)** — the launch
   discriminator is `App.swift main()`; the shim is `MCPShim.swift`; the
   demand-launched multiplex worker + per-session quartet + idle-exit is

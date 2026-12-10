@@ -267,19 +267,141 @@ final class ToolDispatcher: @unchecked Sendable {
             return nativeResult
         }
 
-        var result = try await dispatchViaSafari(name: name, params: params)
+        let result = try await dispatchViaSafari(name: name, params: params)
 
-        // NOTE: postProcessScreenshot is only reached via dispatchViaSafari (JS path).
-        // If `screenshot` is ever added to tryNativeDispatch, save_to_disk must be
-        // handled there too — it will not reach this post-processing block.
+        // NOTE: post-processing is only reached via dispatchViaSafari (JS
+        // path). If `screenshot` or a page read is ever added to
+        // tryNativeDispatch, it must go through `postProcess` there too.
+        return try postProcess(toolName: name, params: params, result: result)
+    }
 
-        // Post-process: if this was a screenshot call with save_to_disk:true,
-        // write the PNG to the Caches directory and inject a `path` field.
-        if name == "computer" {
-            result = try postProcessScreenshot(result: result, params: params)
+    // MARK: - Result post-processing (one path, top level and batch steps)
+
+    /// Post-process a tool result from the extension. A `browser_batch`
+    /// result has each step's result post-processed by the SAME
+    /// `postProcessStep` as a top-level call, with that step's own `input` as
+    /// its params. A top-level screenshot save failure throws; inside a batch
+    /// the step has already succeeded in the extension, so the failure is
+    /// reported on that step instead (`saveError`) and the image is kept.
+    private func postProcess(toolName: String, params: JSONValue, result: JSONValue) throws -> JSONValue {
+        if toolName == "browser_batch" {
+            return postProcessBatch(params: params, result: result)
         }
+        let (processed, saveError) = postProcessStep(toolName: toolName, params: params, result: result)
+        if let saveError { throw saveError }
+        return processed
+    }
 
-        return result
+    /// The per-result post-processing shared by top-level calls and batch
+    /// steps:
+    ///   1. Full-output side channel: ALWAYS strip `_fullOutput` so the
+    ///      complete page content never reaches the MCP client inline; save
+    ///      it and add the file fields (`persistFullOutput`).
+    ///   2. `computer` screenshot / zoom with `save_to_disk: true`: write the
+    ///      PNG and add `path` (`postProcessScreenshot`).
+    /// Returns the processed result and, when the screenshot save failed, the
+    /// error (the result then has no `path`).
+    private func postProcessStep(toolName: String, params: JSONValue, result: JSONValue) -> (JSONValue, DispatchError?) {
+        let stripped = persistFullOutput(toolName: toolName, result: result)
+        guard toolName == "computer" else { return (stripped, nil) }
+        do {
+            return (try postProcessScreenshot(result: stripped, params: params), nil)
+        } catch let err as DispatchError {
+            return (stripped, err)
+        } catch {
+            return (stripped, .internalError("computer.screenshot: \(error.localizedDescription)"))
+        }
+    }
+
+    /// Post-process every successful step of a `browser_batch` result
+    /// (`results[i]` ran `actions[i]`). A step whose screenshot could not be
+    /// saved gets `saveError` (the message a top-level call would have thrown)
+    /// on its result and keeps its image.
+    private func postProcessBatch(params: JSONValue, result: JSONValue) -> JSONValue {
+        guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
+            return result
+        }
+        var actions: [JSONValue] = []
+        if case let .object(paramsObj) = params, case let .array(list)? = paramsObj["actions"] {
+            actions = list
+        }
+        batch["results"] = .array(items.enumerated().map { index, item in
+            guard case var .object(entry) = item,
+                  case let .string(stepName)? = entry["name"],
+                  let stepResult = entry["result"] else { return item }
+            var stepParams: JSONValue = .object([:])
+            if index < actions.count, case let .object(action) = actions[index], let input = action["input"] {
+                stepParams = input
+            }
+            var (processed, saveError) = postProcessStep(toolName: stepName, params: stepParams, result: stepResult)
+            if let saveError {
+                logger.error("browser_batch step \(index): \(saveError.message, privacy: .public)")
+                if case var .object(obj) = processed {
+                    obj["saveError"] = .string(saveError.message)
+                    processed = .object(obj)
+                }
+            }
+            entry["result"] = processed
+            return .object(entry)
+        })
+        return .object(batch)
+    }
+
+    // MARK: - Full output of truncated page reads
+
+    /// Reserved result field the extension uses to carry the complete output
+    /// of a truncated `read_page` / `get_page_text` (see
+    /// `src/extension/dom/full-output.ts`). Never forwarded to the MCP client.
+    static let fullOutputField = "_fullOutput"
+
+    /// The note injected beside `fullOutputPath`, per tool. The only place
+    /// this text lives.
+    static let fullOutputNotes: [String: String] = [
+        "read_page": "The complete accessibility tree was saved to fullOutputPath. The saved tree has no element refs. "
+            + "To act on an element you find there, call `find` with its text, or `read_page` with `ref_id` "
+            + "set to a nearby element from this result.",
+        "get_page_text": "The complete page text was saved to fullOutputPath. To act on something you find there, "
+            + "call `find` with its text, or `read_page` to get element refs."
+    ]
+
+    /// Where full page reads are saved (`Caches/page-reads/`, session-scoped).
+    /// Tests point `directoryOverride` / `nowOverride` at fixtures.
+    let pageReadStore = SavedOutputStore(policy: .pageReads)
+
+    /// Remove `_fullOutput` from one tool result. When it is well-formed and
+    /// the tool is a page read, write its content via `pageReadStore` and add
+    /// `fullOutputPath`, `fullOutputBytes`, `fullOutputTruncated` and
+    /// `fullOutputNote`. A failed write (including a refusal because this
+    /// session has already ended) is logged without the content and the
+    /// result is returned without file fields (its inline part is still
+    /// correct).
+    private func persistFullOutput(toolName: String, result: JSONValue) -> JSONValue {
+        guard case var .object(obj) = result,
+              let side = obj.removeValue(forKey: Self.fullOutputField) else {
+            return result
+        }
+        guard let note = Self.fullOutputNotes[toolName],
+              case let .object(fields) = side,
+              case let .string(content)? = fields["content"],
+              case let .string(ext)? = fields["ext"],
+              ext == "json" || ext == "txt" else {
+            logger.warning("\(toolName, privacy: .public): dropped a malformed or unexpected \(Self.fullOutputField, privacy: .public) field")
+            return .object(obj)
+        }
+        let data = Data(content.utf8)
+        let stem = "\(toolName)-\(pageReadStore.nowMilliseconds)"
+        do {
+            let url = try pageReadStore.save(data, stem: stem, ext: ext, session: mcpUuid)
+            obj["fullOutputPath"] = .string(url.path)
+            obj["fullOutputBytes"] = .int(Int64(data.count))
+            obj["fullOutputTruncated"] = .bool(fields["truncated"] == .bool(true))
+            obj["fullOutputNote"] = .string(note)
+        } catch let err as SavedOutputStore.SaveError {
+            logger.error("\(toolName, privacy: .public): could not save full output: \(err.message, privacy: .public)")
+        } catch {
+            logger.error("\(toolName, privacy: .public): could not save full output: \(String(describing: error), privacy: .public)")
+        }
+        return .object(obj)
     }
 
     /// Post-process a `computer` tool result. When the params requested
@@ -290,56 +412,20 @@ final class ToolDispatcher: @unchecked Sendable {
     /// directory, and inject a `path` field into the result object. `zoom`
     /// is treated identically to `screenshot` for the on-disk save.
     ///
-    /// **Location:** `FileManager.url(for:.cachesDirectory, in:.userDomainMask)`
-    ///   + `screenshots/`. The binary is always App-Sandboxed (Mac App Store
-    ///   requirement), so this resolves to the per-app sandbox container:
-    ///   `~/Library/Containers/<bundle-id>/Data/Library/Caches/screenshots/`.
-    ///   The sandbox container provides full per-app isolation; no additional
-    ///   namespacing subdir is added.
-    ///
-    /// **Retention:** after each successful write, `pruneScreenshots` removes
-    /// any file older than `screenshotMaxAgeSecs` and, if more than
-    /// `screenshotMaxCount` files remain, the oldest excess files. Pruning
-    /// errors are logged and ignored — they never fail the screenshot call.
-    ///
-    /// **Backup exclusion:** the written file has
-    ///   `URLResourceValues.isExcludedFromBackup = true` applied so screenshots
-    ///   do not bloat Time Machine / iCloud backups.
+    /// **Location, retention, backup exclusion, collision handling:** all via
+    /// `screenshotStore` (`SavedOutputPolicy.screenshots`): the sandbox
+    /// container's `Caches/screenshots/`, 24 h / 100 files, written 0600 in a
+    /// 0700 directory and excluded from backups. Pruning errors are logged and
+    /// ignored — they never fail the screenshot call.
     ///
     /// `MCPServer.buildContentBlocks` strips `dataUrl` into a separate MCP
     /// image content block and stringifies the rest (including `path`) into
     /// the text content block — so `path` surfaces in the tool result text
     /// exactly as the schema promises.
     ///
-    /// The `screenshotsDirOverride` lets unit tests inject a specific
-    /// directory URL in place of the real Caches lookup. When nil (the
-    /// default), the production path calls
-    /// `FileManager.default.url(for:.cachesDirectory, in:.userDomainMask)`.
-    var screenshotsDirOverride: URL? = nil
-
-    /// Maximum number of screenshots kept in the `screenshots/` directory.
-    /// Oldest files beyond this count are removed after each write.
-    static let screenshotMaxCount = 100
-
-    /// Maximum age (seconds) for retained screenshots. Files older than this
-    /// are removed after each write regardless of total count.
-    static let screenshotMaxAgeSecs: TimeInterval = 24 * 60 * 60  // 24 h
-
-    /// Test seam for the "current time" used during pruning. Nil means use
-    /// `Date()`. Tests inject a fixed date to exercise age-based pruning
-    /// without wall-clock dependence.
-    var screenshotNowOverride: Date? = nil
-
-    /// Test seam that, when non-nil, REPLACES the real `pruneScreenshots`
-    /// call. Lets tests simulate a prune failure without filesystem surgery.
-    /// Production callers leave this nil.
-    var pruneOverrideForTest: ((URL, URL) -> Void)? = nil
-
-    /// Serializes the save-then-prune critical section so concurrent screenshot
-    /// calls in the same process don't interleave directory enumeration and deletion.
-    /// Insurance against documented multi-agent contention; not a correctness fix
-    /// for the common single-caller case.
-    private let screenshotLock = NSLock()
+    /// Tests point `screenshotStore.directoryOverride` / `nowOverride` /
+    /// `pruneOverrideForTest` at fixtures.
+    let screenshotStore = SavedOutputStore(policy: .screenshots)
 
     private func postProcessScreenshot(result: JSONValue, params: JSONValue) throws -> JSONValue {
         // Only act on screenshot/zoom + save_to_disk: true. Both actions
@@ -397,231 +483,35 @@ final class ToolDispatcher: @unchecked Sendable {
             )
         }
 
-        screenshotLock.lock()
-        defer { screenshotLock.unlock() }
-
-        // Resolve the screenshots directory. The override is used by unit tests;
-        // production resolves the system Caches directory and appends screenshots/.
-        let screenshotsDir: URL
-        if let override = screenshotsDirOverride {
-            screenshotsDir = override
-        } else {
-            let cachesURL = try FileManager.default.url(
-                for: .cachesDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
-            screenshotsDir = cachesURL.appendingPathComponent("screenshots", isDirectory: true)
-        }
-
-        // Create the screenshots/ subdirectory if it doesn't already exist.
-        do {
-            try FileManager.default.createDirectory(
-                at: screenshotsDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: 0o700)]
-            )
-        } catch {
-            throw DispatchError.internalError(
-                "computer.screenshot: could not create screenshots directory at \(screenshotsDir.path): \(error.localizedDescription)"
-            )
-        }
-
-        // Choose the filename: prefer imageId from the result (e.g. "img_xxx.png"),
-        // fall back to a timestamp-based name. imageId is sanitised before use as
-        // a path component: only [A-Za-z0-9._-] accepted, ".." and any path
-        // separator or null byte rejected. Use the fallback on validation failure.
-        let filename: String
-        let fallbackFilename: String = {
-            let ts = Int((screenshotNowOverride ?? Date()).timeIntervalSince1970 * 1000)
-            return "screenshot_\(ts).png"
-        }()
+        // Choose the filename stem: prefer imageId from the result (e.g.
+        // "img_xxx.png"), fall back to a timestamp-based name. imageId is
+        // sanitised before use as a path component: only [A-Za-z0-9._-]
+        // accepted, ".." and any path separator or null byte rejected. Use the
+        // fallback on validation failure. The store adds ".png" and resolves
+        // collisions (`-1`, `-2`, …) without following symlinks.
+        let fallbackStem = "screenshot_\(screenshotStore.nowMilliseconds)"
+        let stem: String
         if case let .string(rawId)? = resultObj["imageId"], !rawId.isEmpty {
-            let safeId: String?
-            // Strip exactly one trailing ".png" if present, then re-add it after
-            // validation so we don't double-extend.
+            // Strip exactly one trailing ".png" if present so we don't double-extend.
             let stripped = rawId.hasSuffix(".png") ? String(rawId.dropLast(4)) : rawId
             let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-            if stripped == ".." || stripped.contains("/") || stripped.contains("\0")
-                || stripped.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-                safeId = nil
-            } else {
-                safeId = stripped
-            }
-            filename = safeId.map { "\($0).png" } ?? fallbackFilename
+            let unsafe = stripped == ".." || stripped.contains("/") || stripped.contains("\0")
+                || stripped.unicodeScalars.contains(where: { !allowed.contains($0) })
+            stem = unsafe ? fallbackStem : stripped
         } else {
-            filename = fallbackFilename
+            stem = fallbackStem
         }
 
-        // Resolve a non-colliding filename using lstat (no symlink follow).
-        // lstat returns 0 for any existing entry — regular file, directory, or
-        // symlink (including dangling). Using lstat rather than
-        // FileManager.fileExists means a pre-planted symlink at the target name
-        // is detected as "occupied" and we route to a suffixed name rather than
-        // writing through it, closing the residual symlink-write vector beyond
-        // the standardizedFileURL containment check.
-        let resolvedDir = screenshotsDir.standardizedFileURL.path
         let finalURL: URL
         do {
-            let maxAttempts = 1000
-            var stem: String   // filename without ".png"
-            var candidate: URL = screenshotsDir.appendingPathComponent(filename)
-            // Initial containment assert (defence-in-depth).
-            guard candidate.standardizedFileURL.path.hasPrefix(resolvedDir + "/") else {
-                throw DispatchError.internalError(
-                    "computer.screenshot: resolved file path escapes screenshots directory"
-                )
-            }
-            // Extract stem by stripping exactly one trailing ".png".
-            let base = filename.hasSuffix(".png") ? String(filename.dropLast(4)) : filename
-            stem = base
-            var attempt = 0
-            while pathExistsNoFollow(candidate.path) {
-                attempt += 1
-                if attempt >= maxAttempts {
-                    throw DispatchError.internalError(
-                        "computer.screenshot: could not find a free filename after \(maxAttempts) attempts"
-                    )
-                }
-                // Increment the trailing `-N` counter, or append `-1`.
-                if let range = stem.range(
-                    of: #"-(\d+)$"#,
-                    options: .regularExpression
-                ) {
-                    let numStr = String(stem[range].dropFirst())  // drop the leading "-"
-                    let next = (Int(numStr) ?? 0) + 1
-                    stem = stem.replacingCharacters(in: range, with: "-\(next)")
-                } else {
-                    stem += "-1"
-                }
-                candidate = screenshotsDir.appendingPathComponent("\(stem).png")
-                // Re-assert containment on every candidate (defence-in-depth).
-                guard candidate.standardizedFileURL.path.hasPrefix(resolvedDir + "/") else {
-                    throw DispatchError.internalError(
-                        "computer.screenshot: candidate file path escapes screenshots directory"
-                    )
-                }
-            }
-            finalURL = candidate
-        }
-
-        do {
-            try pngData.write(to: finalURL, options: .atomic)
-        } catch {
-            throw DispatchError.internalError(
-                "computer.screenshot: failed to write PNG to \(finalURL.path): \(error.localizedDescription)"
-            )
-        }
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: NSNumber(value: 0o600)],
-            ofItemAtPath: finalURL.path
-        )
-
-        // Exclude from backups (Time Machine / iCloud) — screenshots are
-        // ephemeral and can be large; they should not bloat backup storage.
-        var resValues = URLResourceValues()
-        resValues.isExcludedFromBackup = true
-        var mutableURL = finalURL
-        try? mutableURL.setResourceValues(resValues)
-
-        logger.info(
-            "computer.screenshot: saved \(pngData.count) bytes to \(finalURL.path, privacy: .public)"
-        )
-
-        // Prune stale / excess screenshots after the fresh file is safely on
-        // disk. Pruning is best-effort: errors are logged and ignored so a
-        // cleanup glitch never fails the screenshot call itself.
-        // Test seam: allow tests to replace the real prune with a synthetic failure.
-        if let override = pruneOverrideForTest {
-            override(screenshotsDir, finalURL)
-        } else {
-            pruneScreenshots(in: screenshotsDir, justWritten: finalURL)
+            finalURL = try screenshotStore.save(pngData, stem: stem, ext: "png")
+        } catch let err as SavedOutputStore.SaveError {
+            throw DispatchError.internalError("computer.screenshot: \(err.message)")
         }
 
         // Inject the path field into the result object and return.
         resultObj["path"] = .string(finalURL.path)
         return .object(resultObj)
-    }
-
-    /// Remove screenshots older than `screenshotMaxAgeSecs` and, if more than
-    /// `screenshotMaxCount` files remain after that, the oldest excess files.
-    /// The `justWritten` file is never touched — it is skipped if it appears in
-    /// the directory listing (e.g. when the imageId collides with a prior run).
-    /// Any individual deletion error is logged and skipped; the overall prune
-    /// is best-effort and must never propagate to callers.
-    /// Returns true if anything exists at `path` WITHOUT following symlinks —
-    /// i.e. true for regular files, directories, AND symlinks (including dangling
-    /// ones). `FileManager.fileExists(atPath:)` follows symlinks and returns false
-    /// for dangling links; this lstat-based helper does not.
-    private func pathExistsNoFollow(_ path: String) -> Bool {
-        var st = stat()
-        return lstat(path, &st) == 0
-    }
-
-    private func pruneScreenshots(in dir: URL, justWritten: URL) {
-        let fm = FileManager.default
-        let resourceKeys: Set<URLResourceKey> = [.contentModificationDateKey]
-        guard let entries = try? fm.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: Array(resourceKeys),
-            options: [.skipsHiddenFiles]
-        ) else {
-            logger.warning("computer.screenshot: pruneScreenshots could not list directory \(dir.path, privacy: .public)")
-            return
-        }
-
-        let justWrittenPath = justWritten.standardizedFileURL.path
-        let now = screenshotNowOverride ?? Date()
-        let cutoff = now.addingTimeInterval(-Self.screenshotMaxAgeSecs)
-
-        // Pair each .png file with its modification date for sorting and age checks.
-        // nil date = modificationDate unavailable; skip age-prune; treat as recent for count-prune.
-        struct Entry {
-            let url: URL
-            let date: Date?   // nil = modificationDate unavailable; skip age-prune; treat as recent for count-prune
-        }
-        var candidates: [Entry] = []
-        for url in entries where url.pathExtension.lowercased() == "png" {
-            // Never delete the file we just wrote.
-            if url.standardizedFileURL.path == justWrittenPath { continue }
-            let dateVal = (try? url.resourceValues(forKeys: resourceKeys))?.contentModificationDate
-            candidates.append(Entry(url: url, date: dateVal))
-        }
-
-        // Sort oldest-first so we can apply both caps in a single pass.
-        // Files with nil date sort as most recent (end of list = last to be count-pruned).
-        candidates.sort { ($0.date ?? now) < ($1.date ?? now) }
-
-        // Age cap: remove anything older than the cutoff (skip files with no date).
-        var remaining: [Entry] = []
-        for entry in candidates {
-            if entry.date != nil && entry.date! < cutoff {
-                do {
-                    try fm.removeItem(at: entry.url)
-                    logger.info("computer.screenshot: pruned old screenshot \(entry.url.lastPathComponent, privacy: .public)")
-                } catch {
-                    logger.warning("computer.screenshot: could not prune \(entry.url.lastPathComponent, privacy: .public): \(String(describing: error), privacy: .public)")
-                }
-            } else {
-                remaining.append(entry)
-            }
-        }
-
-        // Count cap: if still over the limit, drop the oldest excess.
-        // Subtract 1 to account for the justWritten file not in `remaining`.
-        let limit = max(0, Self.screenshotMaxCount - 1)
-        if remaining.count > limit {
-            let excess = remaining.prefix(remaining.count - limit)
-            for entry in excess {
-                do {
-                    try fm.removeItem(at: entry.url)
-                    logger.info("computer.screenshot: pruned excess screenshot \(entry.url.lastPathComponent, privacy: .public)")
-                } catch {
-                    logger.warning("computer.screenshot: could not prune excess \(entry.url.lastPathComponent, privacy: .public): \(String(describing: error), privacy: .public)")
-                }
-            }
-        }
     }
 
     /// Send a tool_request to the Safari extension's background JS and

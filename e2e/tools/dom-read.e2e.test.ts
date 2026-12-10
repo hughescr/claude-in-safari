@@ -11,7 +11,9 @@
  * Field-shape facts confirmed against `src/extension/dom/handlers.ts` +
  * `injected-read-page.ts` + `injected-find.ts` and the tool-schema snapshot
  * before asserting:
- *   - read_page result: { root, truncated, chars, url, title }.
+ *   - read_page result: { root, truncated, chars, url, title }, plus
+ *       fullOutputPath / fullOutputBytes / fullOutputTruncated / fullOutputNote
+ *       when truncated and the full tree was saved.
  *       root node: { refId, tagName, role, name, attributes, children, value? }.
  *   - get_page_text result: { text, url, title, truncated }.
  *   - find result: { matches, total, returned }.
@@ -31,9 +33,11 @@
  * downstream.
  *
  * Imports are restricted to the two frozen harness modules (`context`,
- * `assertions`) per the suite contract.
+ * `assertions`) per the suite contract, plus `node:fs` to check saved
+ * full-output files on disk.
  */
 
+import { readFileSync, statSync } from 'node:fs';
 import { expect } from 'bun:test';
 import { expectOk, expectToolError, pollUntil } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
@@ -329,6 +333,87 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
             for(const child of root.children) {
                 expect(child.children.length).toBe(0);
             }
+        }, url);
+    });
+
+    gatedIt('read_page over max_chars returns truncated inline + a saved full tree, inline refs stay live', async () => {
+        // The Safari addendum: output over the limit is NOT an error — a
+        // trimmed tree with `truncated: true`, plus fullOutputPath /
+        // fullOutputBytes / fullOutputTruncated / fullOutputNote for the
+        // complete tree saved to a file. The reserved `_fullOutput` side
+        // channel must never reach the client. The second (file) walk must
+        // not invalidate the inline refs, so an inline ref is used afterwards.
+        // /manyrefs (25 buttons) is far over 1500 chars; <body>'s projected
+        // size (~1340) still fits, so the inline root is present.
+        const url = `${getBaseUrl()}/manyrefs`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'MANYREFS_MARKER');
+
+            const res = await getClient().callTool('read_page', { tabId, max_chars: 1500 });
+            const data = expectOk(res) as ReadPageData & Record<string, unknown>;
+
+            expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('_fullOutput');
+            expect(typeof data.fullOutputPath).toBe('string');
+            expect(String(data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
+            expect(typeof data.fullOutputBytes).toBe('number');
+            expect(data.fullOutputTruncated).toBe(false);
+            expect(String(data.fullOutputNote)).toContain('no element refs');
+
+            const rootRef = data.root?.refId;
+            expect(rootRef).toMatch(/^ref_\d+$/);
+            const scroll = await getClient().callTool('computer', { action: 'scroll_to', ref: rootRef, tabId });
+            expectOk(scroll);
+        }, url);
+    });
+
+    /**
+     * Multi-MB full outputs over the REAL native-messaging path. /bigpage has
+     * ~4.5 MB of visible text (50,000 paragraphs), so the full output crosses
+     * Safari native messaging and the appex → worker frame as a multi-MB
+     * response. The saved file is checked on disk (stat of the absolute path
+     * the result names, in the app's sandbox Caches).
+     */
+    gatedIt('get_page_text on a ~5 MB page saves the whole text to a multi-MB file', async () => {
+        const url = `${getBaseUrl()}/bigpage`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'BIGPAGE_MARKER');
+
+            const res = await getClient().callTool('get_page_text', { tabId });
+            const data = expectOk(res) as GetPageTextData & Record<string, unknown>;
+
+            expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('_fullOutput');
+            expect(String(data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-get_page_text-\d+(-\d+)?\.txt$/);
+            const bytes = Number(data.fullOutputBytes);
+            expect(bytes).toBeGreaterThan(3_000_000);
+            expect(bytes).toBeLessThanOrEqual(5_000_000);
+            expect(data.fullOutputTruncated).toBe(false);
+            expect(statSync(String(data.fullOutputPath)).size).toBe(bytes);
+        }, url);
+    });
+
+    gatedIt('read_page on a ~5 MB page saves a multi-MB ref-free tree file', async () => {
+        const url = `${getBaseUrl()}/bigpage`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'BIGPAGE_MARKER');
+
+            const res = await getClient().callTool('read_page', { tabId });
+            const data = expectOk(res) as ReadPageData & Record<string, unknown>;
+
+            expect(data.truncated).toBe(true);
+            expect(data).not.toHaveProperty('_fullOutput');
+            const path = String(data.fullOutputPath);
+            expect(path).toMatch(/\/Caches\/page-reads\/[^/]+-read_page-\d+(-\d+)?\.json$/);
+            const bytes = Number(data.fullOutputBytes);
+            expect(bytes).toBeGreaterThan(1_000_000);
+            expect(bytes).toBeLessThanOrEqual(5_000_000);
+            expect(statSync(path).size).toBe(bytes);
+            const saved = readFileSync(path, 'utf8');
+            const tree = JSON.parse(saved) as { tagName: string, children: unknown[] };
+            expect(tree.tagName).toBe('BODY');
+            expect(tree.children.length).toBeGreaterThan(1000);
+            expect(saved).not.toContain('"refId"');
         }, url);
     });
 

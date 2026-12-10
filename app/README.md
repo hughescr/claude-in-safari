@@ -605,6 +605,7 @@ app/
 │   ├── com.rungie.claude-in-safari.worker.plist  # SMAppService LaunchAgent (→ Contents/Library/LaunchAgents/)
 │   ├── ToolRegistry.swift               # Snapshot loader (P9)
 │   ├── ToolDispatcher.swift             # Routes calls to the extension (P9)
+│   ├── SavedOutputStore.swift           # The one file-saving path: screenshots/ + page-reads/ in Caches
 │   ├── IPCMailbox.swift                 # Unix-socket server (P9)
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding (P12)
 │   ├── McpInstanceId.swift              # Per-process MCP instance identity

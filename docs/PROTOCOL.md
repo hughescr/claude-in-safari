@@ -330,7 +330,9 @@ the Swift `ToolDispatcher` post-processes the JS result after it returns from
 the Safari extension:
 
 1. The `dataUrl` (`data:image/png;base64,...`) is decoded to raw PNG bytes.
-2. The bytes are written atomically to a `screenshots/` subdirectory inside the
+2. The bytes are written to a newly created file (exclusive create, mode
+   `0600` from the start, never through a symlink; removed again if the write
+   fails) in a `screenshots/` subdirectory inside the
    app's sandbox-container Caches directory. The binary is always App-Sandboxed
    (Mac App Store requirement), so the path is:
    `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`.
@@ -359,24 +361,119 @@ text content block — so the tool result text carries:
 The `dataUrl` is still present in the JS result (it arrives in the MCP image
 content block), so the model receives both the file path and the inline image.
 
-**Retention policy:** after each successful write, `ToolDispatcher` prunes the
-`screenshots/` directory in two passes (errors in either pass are logged and
-ignored — they never fail the overall `save_to_disk` call):
+**Retention policy:** the write goes through `SavedOutputStore`
+([`app/ClaudeSafariConnector/SavedOutputStore.swift`](../app/ClaudeSafariConnector/SavedOutputStore.swift))
+under `SavedOutputPolicy.screenshots`. After each successful write it prunes the
+`screenshots/` directory's `.png` files in two passes (errors in either pass are
+logged and ignored — they never fail the overall `save_to_disk` call):
 
 - **Age cap:** files whose filesystem modification date is older than 24 hours
-  (`screenshotMaxAgeSecs = 86400`) are deleted. Files whose modification date
-  is unavailable are excluded from the age pass but still subject to the count cap.
-- **Count cap:** if more than 100 files remain after the age pass
-  (`screenshotMaxCount = 100`), the oldest files by modification date are deleted
-  until at most 99 remain (leaving room for the just-written file).
+  are deleted. Files whose modification date is unavailable are excluded from
+  the age pass but still subject to the count cap.
+- **Count cap:** if more than 100 files remain after the age pass, the oldest
+  files by modification date are deleted until at most 99 remain (leaving room
+  for the just-written file).
 
 The just-written file is never deleted by pruning, regardless of the count.
+Files are written `0600` in a `0700` directory; a name that is already taken
+(including by a symlink, which is never followed) gets a `-1`, `-2`, … suffix.
 
 **Error policy:** if `save_to_disk: true` is requested but the write fails for
 any reason (e.g. disk full, permissions error), the call throws
 `internal_error` — the schema promises a path and the caller must know
 persistence failed. Pruning errors are best-effort only and do not affect the
 call result.
+
+**Inside `browser_batch`:** a `computer` screenshot or zoom step with
+`save_to_disk: true` goes through the same post-processing as a top-level call
+(the step's own `input` is its params): the PNG is saved and the step's result
+gets `path`. A failed save does not fail the step — the extension has already
+run it and the rest of the batch — so the step's result instead gets
+`saveError` (the message a top-level call would have thrown), keeps its image,
+and has no `path`. Every step's image reaches the client as an image block;
+see [MCP content blocks for a batch with images](#mcp-content-blocks-for-a-batch-with-images).
+
+## Result data: full output of truncated reads
+
+`read_page` and `get_page_text` cap their inline output: `read_page` at
+`max_chars` (default 50,000, at most 5,000,000), `get_page_text` at 100,000
+UTF-8 bytes. A capped result carries `truncated: true` — it is not an error.
+When that happens the complete output is also written to a file and the
+result gains four fields:
+
+| Field                 | Type    | Meaning |
+|-----------------------|---------|---------|
+| `fullOutputPath`      | string  | Absolute path of the file. `read_page`: JSON of the tree (`.json`); `get_page_text`: the text (`.txt`). |
+| `fullOutputBytes`     | number  | Size of the file in bytes. |
+| `fullOutputTruncated` | boolean | `true` when even the file hit its cap (about 5 MB, see below). |
+| `fullOutputNote`      | string  | A short instruction for the agent on how to act on what it finds in the file. |
+
+The fields appear together, only when the file was actually written. If the
+write fails, the result is the truncated inline result without them.
+
+**No refs in the `read_page` file.** The saved tree is the same scope (same
+`ref_id` root, `depth` and `filter`) walked a second time without allocating
+refs: its nodes have `tagName`, `role`, `name`, `value?`, `attributes` and
+`children`, but no `refId`. The second walk allocates no refs and leaves both
+the background ref-map and the page-world registry untouched, so the inline
+result's refs stay valid. To act on an element found in the file, call `find`
+with its text, or `read_page` with `ref_id` set to a nearby element from the
+inline result. Because it is a second read, the file can differ slightly from
+the inline tree if the page changed in between. The second walk bounds
+itself: its size estimate counts attributes and `value`, each attribute value
+is cut to 2,000 characters with a visible `…[cut: N more chars]` marker (a
+`data:` URI in `src` can otherwise run to megabytes), and it stops after 3
+seconds on the page's clock, returning what it collected with
+`fullOutputTruncated: true`. If the second walk fails, has not finished after
+5 seconds, returns no tree, or there is no frame room left for it, the call
+still succeeds with the inline result and no file fields.
+
+**Where and how long:** `~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`,
+named `<mcpUuid>-read_page-<unix-ms>.json` or `<mcpUuid>-get_page_text-<unix-ms>.txt`
+(never anything derived from the page), written `0600` in a `0700` directory
+and excluded from backups (`SavedOutputPolicy.pageReads`). Files are deleted:
+
+1. when the MCP session that wrote them ends (worker session teardown, or exit
+   of the `--mcp-stdio` process). The store records the session as ended under
+   the same lock its writes take, so a tool call still in flight then saves
+   nothing (its result has no file fields);
+2. by pruning on every write: older than 1 hour, beyond 50 files, or beyond
+   100 MB in total, oldest first, never the file just written;
+3. by a sweep when the worker starts, which deletes every file modified before
+   that worker's start time: those belong to sessions of earlier processes
+   (crashed, killed, or exited on a stdout fault), never to a session of this
+   worker.
+
+**The side channel.** The extension carries the full content to the app in
+one reserved result field, `_fullOutput: { content: string, ext: "json" | "txt",
+truncated: boolean }`, attached only when the inline result is truncated. The
+Swift `ToolDispatcher` always removes `_fullOutput` before a result goes to
+the MCP client — at the top level of every tool result and inside every
+`browser_batch` step result — writes `content` through `SavedOutputStore`, and
+adds the four fields above. A `_fullOutput` that is malformed or arrives on
+another tool is removed and nothing is written. The wire envelope is
+unchanged; results are opaque to it.
+
+**Size cap.** The response frame between the extension and the app is
+limited to 16 MiB (`MailboxFraming.maxFrameBytes`), and JSON escaping can
+grow one UTF-16 code unit to six bytes (`\u0001`). The extension therefore
+budgets in worst-case encoded bytes per code unit (`\b`, `\t`, `\n`, `\f`,
+`\r`, `"`, `\` and `/` 2; other control characters, DEL, U+2028/U+2029 and
+surrogates 6; other ASCII 1; up to U+07FF 2; the rest 3). A read's inline
+result plus its full content must fit its frame share: on its own, 16 MiB −
+512 KiB headroom; inside `browser_batch`, an equal split of the room the batch
+has left between this and the later reads (see
+[Frame sharing between batched reads](#frame-sharing-between-batched-reads)).
+The full content gets what the share leaves after the inline result, at most
+5,000,000 such bytes, and is cut (`fullOutputTruncated: true`) when longer; it
+is not attached at all when the share leaves no room beyond the inline result.
+`browser_batch` then re-checks the whole response and drops full content,
+last attached first, if other steps pushed it over, so `_fullOutput` never
+takes a response over the frame. `src/shared/wire-budget.ts`,
+`src/extension/dom/full-output.ts` and `src/extension/batch/handlers.ts`
+implement this; `SavedOutputStoreTests` checks that Swift's `JSONEncoder`
+stays within those weights and that a worst-case inline + full output still
+frames under 16 MiB.
 
 ## Known information leaks
 
@@ -391,6 +488,7 @@ so they are not mistaken for accidental:
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
 | `read_page` / `find` WeakMap registry | The connector maintains a `__csc_ref_registry__v1` WeakMap on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; both pre-plant attacks (page writing `globalThis.__csc_ref_registry__v1` before our `??=` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. DOM walking is unaffected — both worlds share the live DOM tree. **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. | None | Registry is cleared on top-frame URL navigation (new document = fresh ISOLATED `globalThis`). SPA `history.pushState` / `replaceState` does NOT fire `tabs.onUpdated.changeInfo.url`, so the background ref-map persists past a SPA route change; refs from before `pushState` that point to elements still in the live DOM continue to resolve correctly, while refs to detached elements surface as `RefStaleError` at use time (see [Limitations](#limitations) below). See `src/shared/ref-map.ts` and `src/extension/dom/ref-resolver.ts`. |
+| `read_page` / `get_page_text` full-output files | When a read is truncated, the complete tree or page text of that tab (up to about 5 MB) is written to `Caches/page-reads/` in the app's sandbox container, so it sits on disk outside the conversation. | Low | The content is what the tool already reads; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files / 100 MB), or by the worker's startup sweep. See [Result data: full output of truncated reads](#result-data-full-output-of-truncated-reads). |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping (documented in the plan); the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation today: the user closes sensitive tabs before invoking the connector. A future per-domain consent flow could narrow this surface. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
 
 If a future surface adds a higher-severity leak (e.g. cross-origin DOM
@@ -694,6 +792,45 @@ in the array is one of:
 // Failed step (batch halts here)
 { ok: false, name: string, error: { code: string, message: string, data?: unknown } }
 ```
+
+Each successful step's `result` is post-processed exactly like the same tool
+called on its own: truncated page reads get their `fullOutput*` file fields,
+and screenshots / zooms with `save_to_disk: true` are saved and get `path` (or
+`saveError`; see [Result data: `computer` screenshot with `save_to_disk`](#result-data-computer-screenshot-with-save_to_disk)).
+
+### MCP content blocks for a batch with images
+
+A batch in which no step's result has an image `dataUrl` is returned like any
+other tool result: one text block holding the whole result as JSON. When at
+least one step's result has a top-level `dataUrl` of the form
+`data:image/<type>;base64,<data>` (a `computer` screenshot or zoom), the
+content is instead, in step order:
+
+1. for each entry of `results`, one text block whose JSON is that entry plus
+   `"step": <0-based index>`, with `dataUrl` removed from its `result`;
+2. directly after that text block, when the step had an image, one image block
+   `{ "type": "image", "data": "<base64>", "mimeType": "image/<type>" }`;
+3. last, only when the batch has fields besides `results` (today only
+   `stoppedAt`), one text block holding exactly those fields, e.g.
+   `{"stoppedAt":3}`.
+
+So an image always belongs to the step in the text block just before it, and
+no base64 image data is left in any text block. This is the same lifter that
+turns a top-level `dataUrl` into a text block plus an image block
+(`MCPServer.buildContentBlocks`).
+
+### Frame sharing between batched reads
+
+The whole batch response travels from the extension to the app as one frame
+(16 MiB). Each `read_page` / `get_page_text` step gets an equal share of the
+frame room not yet used — split between it and the read steps still to run,
+so room an earlier read leaves unused passes to later ones — and its inline
+result plus saved file must fit that share. A batched read can therefore get a
+smaller file than the same read on its own, flagged `fullOutputTruncated:
+true`. If later steps (such as screenshots, whose size is not known in
+advance) still push the response over, the batch drops saved-file content from
+read steps, last one first, until it fits; those steps simply have no
+`fullOutput*` fields. Their inline results are never touched.
 
 ### `waitedForLoad` flag
 

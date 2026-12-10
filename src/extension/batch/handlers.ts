@@ -21,9 +21,26 @@
  * The error payload uses the same shape as `ToolResponseErr.error` so callers
  * see a consistent envelope whether the failure came from inside the batch or
  * from a top-level dispatch.
+ *
+ * Frame budget: the whole batch response travels as ONE extension → app
+ * frame (16 MiB). `read_page` / `get_page_text` steps may attach their full
+ * output (`_fullOutput`, up to ~5 MB each), so the batch shares the frame
+ * between them: each such step gets `ctx.fullOutputFrameShare` = the frame
+ * room still free ÷ the number of those steps not yet run (this one
+ * included); room a step leaves unused rolls forward to later ones. Before
+ * returning, {@link fitFullOutputsToFrame} drops `_fullOutput` fields, last
+ * attached first, if later steps (e.g. screenshots) pushed the response over.
  */
 
 import { ErrorCode, InvalidParamsError, SafariConnectorError, UnknownToolError } from '../../errors';
+import {
+    FRAME_HEADROOM_BYTES,
+    FRAME_MAX_BYTES,
+    FULL_OUTPUT_FIELD,
+    type ToolHandlerContext,
+    jsonWireWeight,
+    wireWeight
+} from '../../shared';
 import { isObject } from '../../utils';
 
 /**
@@ -54,7 +71,22 @@ export type NavWaitFn = (tabId: number, options?: { timeoutMs?: number }) => Pro
  * The handler signature carries the per-request context so that nested calls
  * inside a batch propagate `mcpUuid` correctly.
  */
-export type BatchHandlerLookup = (toolName: string) => ((params: unknown, ctx: { mcpUuid: string }) => Promise<unknown>) | undefined;
+export type BatchHandlerLookup = (toolName: string) => ((params: unknown, ctx: ToolHandlerContext) => Promise<unknown>) | undefined;
+
+/** Steps that may attach a full output and so get a frame share. */
+const FULL_OUTPUT_TOOLS: ReadonlySet<string> = new Set(['read_page', 'get_page_text']);
+
+/** Worst-case bytes the batch response may use (frame minus headroom). */
+const FRAME_BUDGET = FRAME_MAX_BYTES - FRAME_HEADROOM_BYTES;
+
+/**
+ * Taken off each read step's share for what its handler does not measure:
+ * the step wrapper (`{"ok":true,"name":…,"result":…}`), the `_fullOutput`
+ * wrapper keys, the separating comma, and the batch wrapper. Without it the
+ * last read would overshoot by those few bytes and lose its file in
+ * {@link fitFullOutputsToFrame}.
+ */
+const STEP_WRAPPER_SLACK = 256;
 
 interface BatchAction {
     name:  string
@@ -234,14 +266,51 @@ function shapeError(name: string, err: unknown): BatchErr {
     };
 }
 
-export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: NavWaitFn): (params: unknown, ctx: { mcpUuid: string }) => Promise<BatchResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<BatchResult> => {
+/**
+ * The context for one step: unchanged, plus `fullOutputFrameShare` for a step
+ * that may attach a full output. `usedWeight` is the worst-case weight of the
+ * results collected so far; `readersLeft` counts full-output steps not yet
+ * run, this one included.
+ */
+function stepContext(ctx: ToolHandlerContext, name: string, usedWeight: number, readersLeft: number): ToolHandlerContext {
+    if(!FULL_OUTPUT_TOOLS.has(name)) {
+        return ctx;
+    }
+    const share = Math.floor((FRAME_BUDGET - usedWeight) / Math.max(1, readersLeft)) - STEP_WRAPPER_SLACK;
+    return { ...ctx, fullOutputFrameShare: share };
+}
+
+/**
+ * Final frame guarantee: while the assembled response's worst-case weight is
+ * over the frame budget, remove `_fullOutput` from steps, last attached first.
+ * A step that loses it simply has no file fields. Mutates `out`.
+ */
+function fitFullOutputsToFrame(out: BatchResult): void {
+    let total = jsonWireWeight(out);
+    for(let i = out.results.length - 1; i >= 0 && total > FRAME_BUDGET; i--) {
+        const entry = out.results[i];
+        if(entry?.ok !== true || !isObject(entry.result) || !(FULL_OUTPUT_FIELD in entry.result)) {
+            continue;
+        }
+        const { [FULL_OUTPUT_FIELD]: dropped, ...rest } = entry.result;
+        // `"_fullOutput":` + value; the comma is not subtracted, so `total`
+        // never drops below the true weight.
+        total -= wireWeight(FULL_OUTPUT_FIELD) + 3 + jsonWireWeight(dropped);
+        entry.result = rest;
+    }
+}
+
+export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: NavWaitFn): (params: unknown, ctx: ToolHandlerContext) => Promise<BatchResult> {
+    return async (rawParams: unknown, ctx: ToolHandlerContext): Promise<BatchResult> => {
         const { actions } = parseParams(rawParams);
         const results: (BatchOk | BatchErr)[] = [];
         // M-02: track the 0-indexed position where execution halted (set when
         // any code path below breaks the loop early). Left `undefined` when
         // every action completes successfully.
         let stoppedAt: number | undefined;
+        // Frame sharing between full-output steps (see the file comment).
+        let usedWeight = 0;
+        let readersLeft = actions.filter(a => FULL_OUTPUT_TOOLS.has(a.name)).length;
         for(const [index, action] of actions.entries()) {
             const handler = lookup(action.name);
             if(handler === undefined) {
@@ -258,9 +327,13 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
                     { tool: action.name, actionIndex: index }
                 );
             }
+            const actionCtx = stepContext(ctx, action.name, usedWeight, readersLeft);
+            if(FULL_OUTPUT_TOOLS.has(action.name)) {
+                readersLeft -= 1;
+            }
             try {
                 // eslint-disable-next-line no-await-in-loop -- intentional: actions execute sequentially per the schema description; parallelizing would violate the documented contract.
-                const result = await handler(action.input, ctx);
+                const result = await handler(action.input, actionCtx);
                 const entry: BatchOk = { ok: true, name: action.name, result };
 
                 // After a navigate step, wait for the tab to finish loading so
@@ -280,6 +353,8 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
                 }
 
                 results.push(entry);
+                // Weight plus its separating comma.
+                usedWeight += jsonWireWeight(entry) + 1;
             } catch (err) {
                 results.push(shapeError(action.name, err));
                 stoppedAt = index;
@@ -290,6 +365,7 @@ export function buildBrowserBatchHandler(lookup: BatchHandlerLookup, navWait?: N
         if(stoppedAt !== undefined) {
             out.stoppedAt = stoppedAt;
         }
+        fitFullOutputsToFrame(out);
         return out;
     };
 }

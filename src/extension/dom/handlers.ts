@@ -19,8 +19,14 @@
  */
 
 import { InvalidParamsError, InvariantViolationError, RefStaleError, RefUnknownError, TabNotFoundError } from '../../errors';
-import { type RefMap, validateRefId } from '../../shared';
+import { type RefMap, type ToolHandlerContext, trimStringToWireBudget, validateRefId } from '../../shared';
 import { isObject } from '../../utils';
+import {
+    FULL_OUTPUT_MAX,
+    type FullOutput,
+    fullOutputBudget,
+    serializeTreeWithinBudget
+} from './full-output';
 import {
     type InjectedFindArgs,
     type InjectedFindResult,
@@ -58,9 +64,41 @@ export interface DomBrowserApi {
     }
 }
 
+/**
+ * Limits on `read_page`'s full-output second pass (the plain walk). The
+ * handler fills in production defaults; tests inject their own.
+ */
+export interface FullOutputPassLimits {
+    /**
+     * Page-world time budget for the plain walk, in ms. When it passes, the
+     * walk stops and returns what it has, marked truncated.
+     */
+    walkDeadlineMs: number
+    /**
+     * Handler-side backstop, in ms: if pass 2 has not settled by then, the
+     * handler returns pass 1's result with no full output.
+     */
+    backstopMs:     number
+    /** Run `cb` after `ms`; returns a cancel function. */
+    schedule:       (cb: () => void, ms: number) => () => void
+}
+
+const DEFAULT_FULL_OUTPUT_PASS_LIMITS: FullOutputPassLimits = {
+    walkDeadlineMs: 3000,
+    backstopMs:     5000,
+    schedule:       (cb, ms) => {
+        const handle = setTimeout(cb, ms);
+        return () => {
+            clearTimeout(handle);
+        };
+    },
+};
+
 interface DomHandlerDeps {
-    browser: DomBrowserApi
-    refMap:  RefMap
+    browser:           DomBrowserApi
+    refMap:            RefMap
+    /** Test seam; production leaves this unset. */
+    fullOutputLimits?: FullOutputPassLimits
 }
 
 // ─────────────────── read_page ───────────────────
@@ -84,11 +122,13 @@ interface ReadPageNode {
 }
 
 interface ReadPageResult {
-    root:      ReadPageNode | null
-    truncated: boolean
-    chars:     number
-    url:       string
-    title:     string
+    root:         ReadPageNode | null
+    truncated:    boolean
+    chars:        number
+    url:          string
+    title:        string
+    /** Reserved side channel; see `./full-output.ts`. Only when truncated. */
+    _fullOutput?: FullOutput
 }
 
 const DEFAULT_DEPTH = 15;
@@ -116,30 +156,20 @@ const GET_PAGE_TEXT_MAX = 100_000;
 const MAX_DEPTH = 100;
 
 /**
- * Upper bound on `read_page.max_chars` (review pass #14 fix #4).
+ * Validate the max_chars field and throw on malformed or out-of-range values.
  *
- * The injected walker accumulates serialized JSON of every visited node
- * up to `max_chars`, then bails. Without an upper bound, a buggy or
- * hostile call with `max_chars: 100_000_000` would let the page-world
- * helper walk far past any reasonable budget — peak memory in the
- * service worker side scales with the result tree size.
- *
- * 5_000_000 chars is generous: a typical page-text snapshot fits in
- * ~50 KB, and even a heavily-instrumented SPA's full ARIA tree
- * comfortably fits in 1 MB. Pages whose interactive structure is
- * larger than 5 MB of JSON should use `find` (targeted) or chunked
- * `read_page(ref_id)` calls instead of one huge top-level walk.
+ * The upper bound (review pass #14 fix #4) is `FULL_OUTPUT_MAX`
+ * (5_000_000), shared with the full-output side channel. The injected walker
+ * accumulates serialized JSON of every visited node up to `max_chars`, then
+ * bails; without an upper bound, a buggy call with `max_chars: 100_000_000`
+ * would let the page-world helper walk far past any reasonable budget — peak
+ * memory in the background page scales with the result tree size.
  *
  * Unlike `MAX_DEPTH` (silent clamp), this bound rejects with
- * `InvalidParamsError`. The cap exists primarily to catch
- * *programmatic* bugs (an off-by-three-zeros typo turning 5000 into
- * 5_000_000); a hard rejection makes the bug obvious immediately
- * rather than silently truncating to 5 MB and producing a confusing
- * partial tree. The model retries with a sane budget.
+ * `InvalidParamsError`. The cap exists primarily to catch *programmatic* bugs
+ * (an off-by-three-zeros typo); a hard rejection makes the bug obvious
+ * immediately. The model retries with a sane budget.
  */
-const MAX_READ_PAGE_CHARS = 5_000_000;
-
-/** Validate the max_chars field and throw on malformed or out-of-range values. */
 function validateMaxChars(maxChars: unknown): void {
     if(maxChars === undefined) {
         return;
@@ -153,10 +183,10 @@ function validateMaxChars(maxChars: unknown): void {
     // or buggy generator. Hard rejection makes the bug obvious; silent
     // clamp would produce a confusing partial tree at 5 MB without an
     // error to investigate.
-    if(maxChars > MAX_READ_PAGE_CHARS) {
+    if(maxChars > FULL_OUTPUT_MAX) {
         throw new InvalidParamsError(
-            `read_page: max_chars exceeds ${MAX_READ_PAGE_CHARS.toString()} (got ${maxChars.toString()})`,
-            { received: maxChars, limit: MAX_READ_PAGE_CHARS }
+            `read_page: max_chars exceeds ${FULL_OUTPUT_MAX.toString()} (got ${maxChars.toString()})`,
+            { received: maxChars, limit: FULL_OUTPUT_MAX }
         );
     }
 }
@@ -219,6 +249,10 @@ function rewriteTree(
 ): ReadPageNode | null {
     if(node === null) {
         return null;
+    }
+    if(node.selector === undefined) {
+        // Only plain-mode walks omit selectors, and their trees never come here.
+        throw new InvariantViolationError('read_page', 'walker node has no registry key', { tabId });
     }
     const entry = refs.allocate(tabId, mcpUuid, node.selector);
     const out: ReadPageNode = {
@@ -403,8 +437,8 @@ function callExecuteScript<T, A extends unknown[]>(
     });
 }
 
-export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<ReadPageResult> {
-    return async (rawParams: unknown, ctx: { mcpUuid: string }): Promise<ReadPageResult> => {
+export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ctx: ToolHandlerContext) => Promise<ReadPageResult> {
+    return async (rawParams: unknown, ctx: ToolHandlerContext): Promise<ReadPageResult> => {
         const parsed = parseReadPageParams(rawParams);
         // The wire-level `ref_<digits>` namespace and the page-world WeakMap
         // registry key namespace (`inj_<N>`) are intentionally disjoint — a
@@ -478,14 +512,109 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
         // and no mutation.
         const maxChars = parsed.maxChars ?? DEFAULT_MAX_CHARS;
         const trimmed = hardTrimToMaxChars(rewritten, maxChars);
-        return {
+        const out: ReadPageResult = {
             root:      trimmed.root,
             truncated: result.truncated || trimmed.truncated,
             chars:     trimmed.chars,
             url:       result.url,
             title:     result.title,
         };
+        if(out.truncated) {
+            const full = await fullTreeWithinLimits(deps, parsed.tabId, args, out, ctx);
+            if(full !== undefined) {
+                out._fullOutput = full;
+            }
+        }
+        return out;
     };
+}
+
+/**
+ * Pass 2 for a truncated `read_page`, bounded in size (the frame share left
+ * after `inlineResult`) and time (the page-world deadline plus the handler
+ * backstop). `undefined` = attach nothing.
+ */
+function fullTreeWithinLimits(
+    deps: DomHandlerDeps,
+    tabId: number,
+    firstPassArgs: InjectedReadPageArgs,
+    inlineResult: ReadPageResult,
+    ctx: ToolHandlerContext
+): Promise<FullOutput | undefined> {
+    const limits = deps.fullOutputLimits ?? DEFAULT_FULL_OUTPUT_PASS_LIMITS;
+    const budget = fullOutputBudget(inlineResult, ctx.fullOutputFrameShare);
+    if(budget <= 0) {
+        // No room beyond what the inline result already uses: skip pass 2.
+        return Promise.resolve(undefined);
+    }
+    return withBackstop(readFullTree(deps, tabId, firstPassArgs, budget, limits), limits);
+}
+
+/**
+ * Settle with `work`'s value, or with `undefined` if it has not settled after
+ * `limits.backstopMs` (or rejects). The abandoned `work` is left to finish on
+ * its own; its result is ignored.
+ */
+function withBackstop<T>(work: Promise<T | undefined>, limits: FullOutputPassLimits): Promise<T | undefined> {
+    return new Promise((resolve) => {
+        const cancel = limits.schedule(() => {
+            resolve(undefined);
+        }, limits.backstopMs);
+        work
+            .then((value) => {
+                cancel();
+                resolve(value);
+                return undefined;
+            })
+            .catch(() => {
+                cancel();
+                resolve(undefined);
+            });
+    });
+}
+
+/**
+ * Full-output second pass for a truncated `read_page`.
+ *
+ * Walks the same scope (same root, depth, filter) again in plain mode within
+ * `budget` worst-case wire bytes and the page-world time limit. Plain mode
+ * registers no elements and bumps no generation, and this pass never touches
+ * the background ref-map, so the first pass's inline refs stay valid. The tree
+ * is serialised without refs and never goes through `rewriteTree`.
+ *
+ * Best-effort: any failure returns `undefined` and the caller returns the
+ * first pass's result unchanged. So does an empty plain tree or a budget too
+ * small for even the root node. The page may change between the passes.
+ */
+async function readFullTree(
+    deps: DomHandlerDeps,
+    tabId: number,
+    firstPassArgs: InjectedReadPageArgs,
+    budget: number,
+    limits: FullOutputPassLimits
+): Promise<FullOutput | undefined> {
+    const args: InjectedReadPageArgs = {
+        ...firstPassArgs,
+        maxChars:        FULL_OUTPUT_MAX,
+        plain:           true,
+        plainDeadlineMs: limits.walkDeadlineMs,
+    };
+    try {
+        const frames = await callExecuteScript(deps, tabId, readPageInjected, [args]);
+        const full = unwrapFrame(frames, 'read_page', tabId);
+        if(full.error !== undefined) {
+            return undefined;
+        }
+        const serialised = serializeTreeWithinBudget(full.root, budget);
+        if(serialised.json === 'null') {
+            // No tree (the time limit hit before the root) or not even the
+            // root node fits the budget: nothing worth a file.
+            return undefined;
+        }
+        return { content: serialised.json, ext: 'json', truncated: full.truncated || serialised.truncated };
+    } catch{
+        return undefined;
+    }
 }
 
 // ─────────────────── get_page_text ───────────────────
@@ -493,10 +622,12 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown, ct
 interface GetPageTextParams { tabId: number }
 
 interface GetPageTextResult {
-    text:      string
-    url:       string
-    title:     string
-    truncated: boolean
+    text:         string
+    url:          string
+    title:        string
+    truncated:    boolean
+    /** Reserved side channel; see `./full-output.ts`. Only when truncated. */
+    _fullOutput?: FullOutput
 }
 
 function parseGetPageTextParams(raw: unknown): GetPageTextParams {
@@ -510,10 +641,10 @@ function parseGetPageTextParams(raw: unknown): GetPageTextParams {
     return { tabId };
 }
 
-export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: { mcpUuid: string }) => Promise<GetPageTextResult> {
-    return async (rawParams: unknown, _ctx: { mcpUuid: string }): Promise<GetPageTextResult> => {
+export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown, ctx: ToolHandlerContext) => Promise<GetPageTextResult> {
+    return async (rawParams: unknown, ctx: ToolHandlerContext): Promise<GetPageTextResult> => {
         const { tabId } = parseGetPageTextParams(rawParams);
-        const args: InjectedGetPageTextArgs = { maxChars: GET_PAGE_TEXT_MAX };
+        const args: InjectedGetPageTextArgs = { maxChars: GET_PAGE_TEXT_MAX, fullMaxBytes: FULL_OUTPUT_MAX };
         let frames: ExecuteScriptFrameResult<InjectedGetPageTextResult>[];
         try {
             frames = await callExecuteScript(deps, tabId, getPageTextInjected, [args]);
@@ -523,7 +654,19 @@ export function buildGetPageTextHandler(deps: DomHandlerDeps): (params: unknown,
             }
             throw err;
         }
-        return unwrapFrame(frames, 'get_page_text', tabId);
+        const { full, ...result } = unwrapFrame(frames, 'get_page_text', tabId);
+        const out: GetPageTextResult = result;
+        if(result.truncated && full !== undefined) {
+            // The page-world cap is in UTF-8 bytes; the side channel's budget
+            // is in worst-case wire bytes, so trim again to that budget.
+            const budget = fullOutputBudget(result, ctx.fullOutputFrameShare);
+            const trimmed = trimStringToWireBudget(full.text, Math.max(0, budget));
+            // Attach only when the file would hold more than the inline text.
+            if(trimmed.text.length > result.text.length) {
+                out._fullOutput = { content: trimmed.text, ext: 'txt', truncated: full.truncated || trimmed.truncated };
+            }
+        }
+        return out;
     };
 }
 

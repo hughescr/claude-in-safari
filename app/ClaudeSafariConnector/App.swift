@@ -306,6 +306,11 @@ struct ClaudeSafariConnectorApp {
             // These must run regardless of whether a window is open.
             mailbox.stop()
             MCPServerCleanup.cleanupNow()
+            // This session's saved page reads: marks the session ended (a
+            // tool call still in flight can no longer save) and deletes its
+            // files. A crash or stdout-fault exit skips this; the next
+            // worker's startup sweep, or age pruning, removes them later.
+            WorkerSessionManager.deleteSessionScopedFiles(mcpUuid)
 
             // ── EOF teardown — Step 2: decide window fate on main thread ─────
             DispatchQueue.main.async {
@@ -403,6 +408,11 @@ struct ClaudeSafariConnectorApp {
     /// connects here, and `WorkerService` handles the SMAppService registration
     /// that launchd uses to demand-spawn this mode.
     private static func runWorkerMode() {
+        // Captured once, before any session can be accepted: the startup
+        // sweep deletes session-scoped saved files modified before this, which
+        // no session of this worker can own.
+        let workerStartedAt = Date()
+
         // .accessory FIRST (mirrors the spike worker + runMCPServerMode): keep
         // the agent headless but able to host system-mediated TCC dialogs.
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -607,6 +617,13 @@ struct ClaudeSafariConnectorApp {
                         filter: workerStartupSweepFilter,
                         runEntry: sweepControl.runEntry
                     )
+                    // Saved page reads left by sessions of earlier processes
+                    // (crash, SIGKILL, stdout-fault exit): everything modified
+                    // before this worker started. Sessions are already being
+                    // served by now, but every one of their files is newer.
+                    _ = sweepControl.runEntry {
+                        SavedOutputStore.sweepSessionScopedKinds(workerStartedAt: workerStartedAt)
+                    }
                 }
             )
         } catch {

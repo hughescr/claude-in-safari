@@ -6,7 +6,7 @@
  * shared `RefMap` type).
  */
 
-export type { DomBrowserApi } from './handlers';
+export type { DomBrowserApi, FullOutputPassLimits } from './handlers';
 export {
     buildFindHandler,
     buildGetPageTextHandler,

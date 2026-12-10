@@ -38,9 +38,9 @@
 
 /** Args passed to the injected function. */
 export interface InjectedReadPageArgs {
-    depth:      number
-    filter:     'interactive' | 'all'
-    maxChars:   number
+    depth:            number
+    filter:           'interactive' | 'all'
+    maxChars:         number
     /**
      * Optional registry key (`inj_<N>`) pointing at the element the walk
      * should be re-rooted at. The handler in `dom/handlers.ts` resolves the
@@ -53,17 +53,37 @@ export interface InjectedReadPageArgs {
      * The handler guarantees the value is an `inj_<N>` key produced by this
      * function or by `find`'s counterpart — never user-controlled input.
      */
-    rootRefKey: string | undefined
+    rootRefKey:       string | undefined
+    /**
+     * Plain mode, used only for the full-output second pass after a truncated
+     * read. The walk registers no elements, emits no `refId` / `selector`
+     * keys, and leaves the registry untouched (no generation bump, no
+     * stale-entry deletion), so the first pass's refs still resolve.
+     *
+     * Plain mode also bounds itself: its size estimate counts attributes and
+     * `value`, every attribute value is cut to 2,000 characters (with a
+     * visible marker), and the walk stops at `plainDeadlineMs`.
+     */
+    plain?:           boolean
+    /**
+     * Plain mode only: time budget in ms, measured on the page-world clock
+     * (`performance.now()`) from the start of the call. When it passes, the
+     * walk stops and returns what it has collected, marked truncated.
+     */
+    plainDeadlineMs?: number
 }
 
-/** Output node shape produced inside the page. */
+/**
+ * Output node shape produced inside the page. `refId` and `selector` are
+ * absent only in plain mode (`args.plain`).
+ */
 export interface InjectedReadPageNode {
-    refId:      string
+    refId?:     string
     tagName:    string
     role:       string
     name:       string
     value?:     string
-    selector:   string
+    selector?:  string
     attributes: Record<string, string>
     children:   InjectedReadPageNode[]
 }
@@ -206,7 +226,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             // Drop the stale entry from the id→ref map so the WeakMap can
             // release the element and free memory. args.rootRefKey is always
             // defined here (we're in the else branch of the undefined check).
-            registry.idToRef.delete(args.rootRefKey);
+            // Plain mode never mutates the registry.
+            if(args.plain !== true) {
+                registry.idToRef.delete(args.rootRefKey);
+            }
             return {
                 root:      null,
                 truncated: false,
@@ -223,9 +246,12 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     // allocations. New entries minted by `registerElement` below capture the
     // bumped value; refs from prior passes retain their old generation and
     // become stale to downstream consumers (form_input, click, etc.) that
-    // resolve via `probeRefInjected`.
+    // resolve via `probeRefInjected`. Plain mode (full-output second pass)
+    // skips the bump so the first pass's refs stay current.
+    if(args.plain !== true) {
+        registry.generation += 1;
+    }
     // jscpd:ignore-start
-    registry.generation += 1;
 
     /**
      * Register `el` in the page-world WeakMap registry and return its `inj_<N>`
@@ -261,8 +287,27 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     }
     // jscpd:ignore-end
 
+    /**
+     * The `refId` / `selector` pair for a node: a fresh registry key in the
+     * normal walk, nothing at all in plain mode (no registration, no keys).
+     */
+    function idFields(el: Element): { refId?: string, selector?: string } {
+        if(args.plain === true) {
+            return {};
+        }
+        const refId = registerElement(el);
+        return { refId, selector: refId };
+    }
+
     const charsRef = { value: 0 };
     const truncatedRef = { value: false };
+    // Plain mode's time limit; the normal walk has none.
+    const plainDeadlineAt = args.plain === true && args.plainDeadlineMs !== undefined
+        ? globalThis.performance.now() + args.plainDeadlineMs
+        : Number.POSITIVE_INFINITY;
+    // Plain mode's cap on one attribute value (a `data:` URI in `src`/`href`
+    // can run to megabytes).
+    const PLAIN_ATTR_MAX = 2000;
 
     /**
      * Concatenate descendant text node values while skipping the contents of
@@ -396,7 +441,9 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         for(const key of interesting) {
             const v = el.getAttribute(key);
             if(v !== null && v !== '') {
-                out[key] = v;
+                out[key] = args.plain === true && v.length > PLAIN_ATTR_MAX
+                    ? `${v.slice(0, PLAIN_ATTR_MAX)}…[cut: ${(v.length - PLAIN_ATTR_MAX).toString()} more chars]`
+                    : v;
             }
         }
         return out;
@@ -409,14 +456,23 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         return undefined;
     }
 
-    // eslint-disable-next-line unicorn/consistent-function-scoping -- see above; keep nested for executeScript serialization.
     function approxSize(node: InjectedReadPageNode): number {
         // 32 bytes accounts for the JSON envelope overhead per node.
-        return node.tagName.length
+        const base = node.tagName.length
           + node.role.length
           + node.name.length
-          + node.selector.length
+          + (node.selector?.length ?? 0)
           + 32;
+        if(args.plain !== true) {
+            return base;
+        }
+        // Plain mode also counts attributes (6 = quotes, colon, comma) and
+        // value, so the full-output walk stops near its real size.
+        let extra = node.value?.length ?? 0;
+        for(const [key, v] of Object.entries(node.attributes)) {
+            extra += key.length + v.length + 6;
+        }
+        return base + extra;
     }
 
     /**
@@ -486,6 +542,11 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         if(skipTags.has(el.tagName)) {
             return null;
         }
+        // Plain mode's time limit: stop and keep what was collected.
+        if(args.plain === true && globalThis.performance.now() >= plainDeadlineAt) {
+            truncatedRef.value = true;
+            return null;
+        }
         // Pre-estimate: if even the most optimistic projection of this element
         // would push us past `maxChars`, mark truncated and bail before doing
         // any registry allocation or attribute collection (M-03). The walker
@@ -518,16 +579,14 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 return null;
             }
             // Otherwise, surface a thin wrapper so the tree stays connected.
-            const refId = registerElement(el);
             const node: InjectedReadPageNode = {
-                refId,
+                ...idFields(el),
                 // tagName is emitted verbatim (DOM `el.tagName` is already
                 // UPPER-case for HTML elements) so the wire shape matches the
                 // contract fixtures and a case-sensitive chrome-trained client.
                 tagName:    el.tagName,
                 role:       getRole(el),
                 name:       '',
-                selector:   refId,
                 attributes: {},
                 children,
             };
@@ -538,16 +597,14 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             return node;
         }
 
-        const refId = registerElement(el);
         const node: InjectedReadPageNode = {
-            refId,
+            ...idFields(el),
             // tagName is emitted verbatim (DOM `el.tagName` is already
             // UPPER-case for HTML elements) so the wire shape matches the
             // contract fixtures and a case-sensitive chrome-trained client.
             tagName:    el.tagName,
             role:       getRole(el),
             name:       getName(el),
-            selector:   refId,
             attributes: collectAttrs(el),
             children:   [],
         };

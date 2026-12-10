@@ -16,7 +16,7 @@
  * | `left_click` and friends | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic DOM PointerEvent/MouseEvent fallback |
  * | `left_click_drag` | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window (Swift `dispatchDragNatively` → `CGEventBridge.mouseDrag`); synthetic pointer/mouse down→move→up sequence fallback |
  * | `zoom`            | implemented (JS, primary) | captureVisibleTab + OffscreenCanvas crop to region |
- * | `save_to_disk` flag | Implemented (Swift post-processing) | JS echoes `saveToDiskRequested:true`; Swift `ToolDispatcher.saveScreenshotToDisk` writes a PNG to the sandbox-container Caches `screenshots/` dir and injects `path` into the result |
+ * | `save_to_disk` flag | Implemented (Swift post-processing) | JS echoes `saveToDiskRequested:true`; Swift `ToolDispatcher.saveScreenshotToDisk` writes a PNG via `SavedOutputStore` to the sandbox-container Caches `screenshots/` dir and injects `path` into the result |
  *
  * ## Routing
  *

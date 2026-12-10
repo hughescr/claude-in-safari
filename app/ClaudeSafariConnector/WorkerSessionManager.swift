@@ -87,9 +87,11 @@ private final class SessionHandle {
     /// A sentinel handle for the WorkerSessionManager idle-exit test seam. Holds
     /// UNBOUND mailbox/listener objects (constructed from a placeholder URL, never
     /// `start()`ed), so it occupies a `sessions[mcpUuid]` slot for the
-    /// insert/disarm + drop/arm transitions without binding any socket. The test
-    /// hooks remove it directly from the map (never calling `teardown()`), so the
-    /// unbound `stop()`s are never invoked.
+    /// insert/disarm + drop/arm transitions without binding any socket.
+    /// `testHookDropSession` removes it directly from the map without calling
+    /// `teardown()`; `testHookEndSession` goes through the production
+    /// `removeAndTeardown`, which calls `teardown()` — the unbound mailbox and
+    /// listener were never started, so their `stop()`s are no-ops.
     static func testSentinel(mcpUuid: String) -> SessionHandle {
         let placeholder = URL(fileURLWithPath: "/dev/null/csc-test-sentinel-\(mcpUuid).sock")
         return SessionHandle(
@@ -164,6 +166,20 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// Default (`nil`): idle-exit always fires when `sessions` is empty —
     /// preserves prior behavior for every existing test.
     private let mayIdleExit: (() -> Bool)?
+    /// Runs once a live session has been removed and torn down, with its
+    /// `mcpUuid`. Production default marks the session ended and deletes its
+    /// saved page reads (`SavedOutputStore.deleteFiles(forSession:)` for every
+    /// session-scoped kind); tests inject a recorder.
+    private let onSessionEnded: (String) -> Void
+
+    /// Production `onSessionEnded` (also called by the `--mcp-stdio` exit
+    /// path): for every session-scoped kind, mark the session ended — so a
+    /// tool call still in flight can no longer save — and delete its files.
+    static let deleteSessionScopedFiles: (String) -> Void = { mcpUuid in
+        for policy in SavedOutputPolicy.sessionScopedKinds {
+            SavedOutputStore(policy: policy).deleteFiles(forSession: mcpUuid)
+        }
+    }
 
     init(
         registry: ToolRegistry,
@@ -180,9 +196,11 @@ final class WorkerSessionManager: @unchecked Sendable {
             try $0.accept(timeoutSeconds: 1)
         },
         onAcceptFailure: @escaping () -> Void = { exit(EXIT_FAILURE) },
-        acceptRetrySleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
+        acceptRetrySleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        onSessionEnded: @escaping (String) -> Void = WorkerSessionManager.deleteSessionScopedFiles
     ) {
         self.acceptRetrySleep = acceptRetrySleep
+        self.onSessionEnded = onSessionEnded
         self.registry = registry
         self.inputBridge = inputBridge
         self.windowBridge = windowBridge
@@ -444,6 +462,8 @@ final class WorkerSessionManager: @unchecked Sendable {
     /// Remove a session from the map and tear down its resources. Idempotent.
     /// When this drains the LAST session, arm the idle-exit timer (plan §5) so
     /// the demand-launched worker exits cleanly and launchd reclaims it.
+    /// A session that was live also gets `onSessionEnded` (its saved page
+    /// reads are deleted), after its sockets are gone.
     private func removeAndTeardown(mcpUuid: String) {
         let handle: SessionHandle? = sessionsLock.withLock {
             let h = sessions[mcpUuid]
@@ -451,7 +471,9 @@ final class WorkerSessionManager: @unchecked Sendable {
             if sessions.isEmpty { armIdleExitLocked() }
             return h
         }
-        handle?.teardown()
+        guard let handle else { return }
+        handle.teardown()
+        onSessionEnded(mcpUuid)
     }
 
     /// Arm (or re-arm) the idle-exit timer. CALLER MUST HOLD `sessionsLock`.
@@ -563,7 +585,7 @@ final class WorkerSessionManager: @unchecked Sendable {
     // App-Group socket quartet in `handleAcceptConnection` / `removeAndTeardown`,
     // which a unit test cannot stand up (the worker resolves `<uuid>.sock` /
     // `<uuid>.mcp.sock` through the real App-Group container, not a tmp dir, and
-    // the test host has no App-Group entitlement). These two seams reproduce the
+    // the test host has no App-Group entitlement). These seams reproduce the
     // EXACT session-map transitions — a `mcpUuid` insert disarms any pending
     // timer; the matching drop re-arms it when the map empties — using a sentinel
     // handle, so idle-exit is deterministically testable against the production
@@ -591,6 +613,13 @@ final class WorkerSessionManager: @unchecked Sendable {
             sessions[mcpUuid] = nil
             if sessions.isEmpty { armIdleExitLocked() }
         }
+    }
+
+    /// End a session through the production `removeAndTeardown` path (the
+    /// sentinel's mailbox/listener were never started, so their `stop()`s are
+    /// no-ops), including `onSessionEnded`.
+    func testHookEndSession(mcpUuid: String) {
+        removeAndTeardown(mcpUuid: mcpUuid)
     }
     #endif
 }

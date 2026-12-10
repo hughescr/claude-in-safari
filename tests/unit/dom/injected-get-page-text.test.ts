@@ -394,3 +394,42 @@ describe('getPageTextInjected page-world self-containment', () => {
         }
     });
 });
+
+describe('getPageTextInjected — full-output side channel (fullMaxBytes)', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('returns no full text when the page fits the inline cap', () => {
+        restore = installDocument(makeDoc('short'));
+        const result = getPageTextInjected({ maxChars: 100, fullMaxBytes: 1000 });
+        expect(result.truncated).toBe(false);
+        expect(result.full).toBeUndefined();
+    });
+
+    it('returns no full text when fullMaxBytes is absent', () => {
+        restore = installDocument(makeDoc('x'.repeat(50)));
+        const result = getPageTextInjected({ maxChars: 10 });
+        expect(result.truncated).toBe(true);
+        expect(result.full).toBeUndefined();
+    });
+
+    it('returns the whole text when it fits fullMaxBytes', () => {
+        const text = 'abc🚀def'.repeat(10);
+        restore = installDocument(makeDoc(text));
+        const result = getPageTextInjected({ maxChars: 10, fullMaxBytes: 10_000 });
+        expect(result.truncated).toBe(true);
+        expect(result.full).toEqual({ text, truncated: false });
+    });
+
+    it('cuts the full text cleanly at fullMaxBytes and flags it', () => {
+        // 10 rockets = 40 bytes; a 13-byte cap keeps 3 whole rockets.
+        restore = installDocument(makeDoc('🚀'.repeat(10)));
+        const result = getPageTextInjected({ maxChars: 4, fullMaxBytes: 13 });
+        expect(result.text).toBe('🚀');
+        expect(result.full).toEqual({ text: '🚀🚀🚀', truncated: true });
+    });
+});

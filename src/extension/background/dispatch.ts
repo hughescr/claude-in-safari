@@ -36,6 +36,7 @@ import {
     PROTOCOL_VERSION,
     type RefMap,
     TOOL_NAMES,
+    type ToolHandlerContext,
     type ToolName,
     type ToolRequest,
     type ToolResponse,
@@ -89,17 +90,6 @@ import {
     type TabsBrowserApi,
     waitForTabComplete
 } from '../tabs';
-
-/**
- * Per-request context passed to every tool handler.
- *
- * `mcpUuid` identifies which MCP server instance sent this request. Required
- * as of Phase 2 (wire protocol v=2): the field is now mandatory on every
- * `tool_request` envelope and validated by the Zod schema before dispatch.
- */
-interface ToolHandlerContext {
-    mcpUuid: string
-}
 
 /** A tool handler resolves with the `result` field of `ToolResponseOk`. */
 export type ToolHandler = (params: unknown, ctx: ToolHandlerContext) => Promise<unknown>;

@@ -322,6 +322,25 @@ const MODKEYS_HTML = htmlDoc(
 </script>`
 );
 
+/**
+ * /bigpage — about 5 MB of visible text: 50,000 paragraphs of ~100 ASCII
+ * characters each. Big enough that a `read_page` / `get_page_text` full output
+ * is several MB, so the multi-MB response really crosses Safari native
+ * messaging and the extension → app frame. The stable on-page marker is the
+ * literal text "BIGPAGE_MARKER" in the heading (first in document order).
+ */
+const BIGPAGE_MARKER = 'BIGPAGE_MARKER';
+const BIGPAGE_PARAGRAPHS = 50_000;
+const BIGPAGE_HTML = htmlDoc(
+    'E2E Big Page',
+    '',
+    `<h1>${BIGPAGE_MARKER}</h1>
+${Array.from(
+    { length: BIGPAGE_PARAGRAPHS },
+    (_, i) => `<p>Paragraph ${i.toString().padStart(5, '0')}: the quick brown fox jumps over the lazy dog, again and again and again.</p>`
+).join('\n')}`
+);
+
 /** JSON body for `/echo`, echoing the `tag` query param. */
 function echoBody(tag: string): string {
     return JSON.stringify({ ok: true, tag });
@@ -333,43 +352,30 @@ function echoBody(tag: string): string {
  * Split out from the server so it is testable without binding a socket and so
  * the `/network` and `/echo` routes can read the request URL.
  */
+/** Routes whose body is a fixed HTML document. */
+const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
+    ['/basic', BASIC_HTML],
+    ['/basic2', BASIC2_HTML],
+    ['/form', FORM_HTML],
+    ['/console', CONSOLE_HTML],
+    ['/click', CLICK_HTML],
+    ['/scroll', SCROLL_HTML],
+    ['/batch', BATCH_HTML],
+    ['/refs', REFS_HTML],
+    ['/upload', UPLOAD_HTML],
+    ['/manyrefs', MANYREFS_HTML],
+    ['/modkeys', MODKEYS_HTML],
+    ['/bigpage', BIGPAGE_HTML],
+]);
+
 function routeResponse(url: URL, origin: string): Response | undefined {
+    const staticHtml = STATIC_HTML_ROUTES.get(url.pathname);
+    if(staticHtml !== undefined) {
+        return new Response(staticHtml, { headers: htmlHeaders() });
+    }
     switch(url.pathname) {
-        case '/basic': {
-            return new Response(BASIC_HTML, { headers: htmlHeaders() });
-        }
-        case '/basic2': {
-            return new Response(BASIC2_HTML, { headers: htmlHeaders() });
-        }
-        case '/form': {
-            return new Response(FORM_HTML, { headers: htmlHeaders() });
-        }
-        case '/console': {
-            return new Response(CONSOLE_HTML, { headers: htmlHeaders() });
-        }
         case '/network': {
             return new Response(networkHtml(origin), { headers: htmlHeaders() });
-        }
-        case '/click': {
-            return new Response(CLICK_HTML, { headers: htmlHeaders() });
-        }
-        case '/scroll': {
-            return new Response(SCROLL_HTML, { headers: htmlHeaders() });
-        }
-        case '/batch': {
-            return new Response(BATCH_HTML, { headers: htmlHeaders() });
-        }
-        case '/refs': {
-            return new Response(REFS_HTML, { headers: htmlHeaders() });
-        }
-        case '/upload': {
-            return new Response(UPLOAD_HTML, { headers: htmlHeaders() });
-        }
-        case '/manyrefs': {
-            return new Response(MANYREFS_HTML, { headers: htmlHeaders() });
-        }
-        case '/modkeys': {
-            return new Response(MODKEYS_HTML, { headers: htmlHeaders() });
         }
         case '/echo': {
             const tag = url.searchParams.get('tag') ?? '';

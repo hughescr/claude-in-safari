@@ -111,9 +111,11 @@ below.
 - **Persists nothing on disk** beyond the user-configured MCP server
   registration (`~/.claude.json` / `claude_desktop_config.json`), the
   security-scoped bookmark used to re-open that config without
-  re-prompting (`UserDefaults`), and — only when the client explicitly
-  requests it — screenshot files written by `computer { action:
-  "screenshot", save_to_disk: true }` (see Data retention below).
+  re-prompting (`UserDefaults`), screenshot files written by `computer {
+  action: "screenshot", save_to_disk: true }` (only when the client
+  explicitly requests it), and the complete output of a `read_page` or
+  `get_page_text` call that was too long to return in full (see Data
+  retention below).
 - **Does not transmit to any third-party server.** All network egress is
   whatever Claude itself does with the response; the connector has no
   network calls of its own to non-Anthropic infrastructure.
@@ -126,10 +128,13 @@ below.
   console buffers, network buffers, and screenshot frames live only in the
   extension background page's process memory. They are cleared when the
   tab closes, when the buffer's bounded capacity is exceeded, or when
-  Safari restarts the background page. Exception: if the client explicitly
-  passes `save_to_disk: true` to `computer { action: "screenshot" }`, the
-  PNG is written to the app's sandbox-container Caches directory and
-  auto-pruned (see Data retention below).
+  Safari restarts the background page. Two exceptions, both written to
+  the app's sandbox-container Caches directory and deleted automatically
+  (see Data retention below): if the client explicitly passes
+  `save_to_disk: true` to `computer { action: "screenshot" }`, the PNG is
+  saved; and when `read_page` or `get_page_text` output is longer than the
+  tool returns inline, the complete page tree or page text of that tab is
+  saved so the client can read the rest.
 - **No transmission to any server other than via Claude.** The connector
   is a local IPC bridge — Safari ↔ macOS app ↔ Claude (over stdio). The
   human-talking-to-Claude end of that chain is governed by the user's
@@ -181,6 +186,7 @@ The user retains direct, immediate control at every level:
 | Bookmark to user's Claude config | Persisted in `UserDefaults` for the .app bundle. Cleared by the Settings "Reset" button. |
 | MCP server registration | Persisted in the user's `~/.claude.json` or `claude_desktop_config.json`. The user controls this file. |
 | Screenshot files (`save_to_disk: true`) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/screenshots/`) only when the client explicitly requests it. Excluded from Time Machine / iCloud backups. Auto-pruned: files older than 24 hours are removed after each write, and the directory is capped at 100 files (oldest deleted first). No manual purge UI is provided; the OS may also evict this directory at any time as it is standard Caches storage. |
+| Full page reads (truncated `read_page` / `get_page_text`) | Written to the app sandbox-container Caches (`~/Library/Containers/com.rungie.claude-in-safari/Data/Library/Caches/page-reads/`) when a page's accessibility tree or text is longer than the tool returns inline: the complete tree or text of that tab, up to about 5 MB per file. File names contain only a random session id, the tool name and a timestamp, never the page's address or title. Readable only by your user account, and excluded from Time Machine / iCloud backups. Deleted when the Claude session that read the page ends; a read still finishing when its session ends saves nothing. Files older than 1 hour are also removed whenever another full page read is saved, and when the app's background helper starts it removes every file saved before it started (which clears files left behind by a crash). The directory is capped at 50 files and 100 MB (oldest deleted first). The OS may also evict this directory at any time. |
 
 Nothing else lands on disk.
 
@@ -192,7 +198,8 @@ Nothing else lands on disk.
 - **The user's Claude Code or Claude Desktop client** (via stdio MCP).
 - **The local filesystem** for the user-selected config file and the
   bookmark store, both governed by the macOS sandbox and security-scoped
-  bookmark grant.
+  bookmark grant, and for the saved screenshots and full page reads in
+  the app's own Caches directory (see Data retention).
 
 Anthropic's Claude API receives whatever the model is shown — that
 relationship is governed by Anthropic's own privacy policy
