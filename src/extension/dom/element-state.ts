@@ -49,6 +49,26 @@ interface ScrollState {
     clientHeight: number
 }
 
+/**
+ * The key order of a `scroll` object, as {@link scrollMetrics} builds it. The
+ * printers (`nodeFields`, `src/extension/dom/tree-lines.ts`) emit it in this
+ * order whatever order the keys arrive in.
+ */
+export const SCROLL_KEY_ORDER = ['x', 'y', 'scrollWidth', 'scrollHeight', 'clientWidth', 'clientHeight'] as const satisfies readonly (keyof ScrollState)[];
+
+/**
+ * The key order of a `state` object, as {@link elementState} builds it: form
+ * state, the ARIA states, reachability, then `scroll`. The printers emit it
+ * in this order whatever order the keys arrive in (Safari returns nested
+ * `executeScript` results with their keys in no fixed order).
+ */
+export const STATE_KEY_ORDER = [
+    'checked', 'indeterminate', 'disabled', 'readonly', 'required', 'selectedText', 'multiple',
+    'invalid', 'validationMessage', 'contenteditable',
+    ...ARIA_STATE_ATTRIBUTES,
+    'focused', 'open', 'inert', 'hidden', 'scroll',
+] as const satisfies readonly (keyof ElementState)[];
+
 /** `state` of a tree node; at least one key is present. */
 export interface ElementState extends Partial<Record<AriaStateAttribute, string>> {
     checked?:           boolean

@@ -5,21 +5,35 @@
  * level of depth followed by the node's JSON without `children`.
  */
 
+import { type ElementState, SCROLL_KEY_ORDER, STATE_KEY_ORDER } from './element-state';
 import type { InjectedReadPageNode } from './injected-read-page';
+import { ATTRIBUTE_KEYS, inKeyOrder } from './node-key-order';
+
+/** `state` with its keys, and those of its `scroll`, in canonical order. */
+function orderedState(state: ElementState): Record<string, unknown> {
+    const ordered = inKeyOrder(state, STATE_KEY_ORDER);
+    const { scroll } = state;
+    return scroll === undefined ? ordered : { ...ordered, scroll: inKeyOrder(scroll, SCROLL_KEY_ORDER) };
+}
 
 /**
  * A node's own fields, without `children`, in the tree's key order (`refId`,
- * `tagName`, `role`, `name`, `value`?, `attributes`, `state`?). The one
- * definition of that order: the size-bounded tree serialiser uses it too.
+ * `tagName`, `role`, `name`, `value`?, `attributes`, `state`?), and every
+ * nested object (`attributes`, `state`, `state.scroll`) in its canonical key
+ * order (`node-key-order.ts`; the documented order, unknown keys sorted after
+ * it), whatever order the keys arrived in. The one definition of that order:
+ * the size-bounded tree serialiser uses it too, so the inline tree, the saved
+ * file and the diff lines agree, and two walks of an unchanged page print the
+ * same text.
  */
 export function nodeFields(node: InjectedReadPageNode): Record<string, unknown> {
     const own: Record<string, unknown> = { refId: node.refId, tagName: node.tagName, role: node.role, name: node.name };
     if(node.value !== undefined) {
         own.value = node.value;
     }
-    own.attributes = node.attributes;
+    own.attributes = inKeyOrder(node.attributes, ATTRIBUTE_KEYS);
     if(node.state !== undefined) {
-        own.state = node.state;
+        own.state = orderedState(node.state);
     }
     return own;
 }

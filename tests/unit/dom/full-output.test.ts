@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'bun:test';
+import { scrambleKeys } from '../../helpers/scramble-keys';
 import { serializeTreeWithinBudget } from '@/extension/dom/full-output';
 import type { InjectedReadPageNode } from '@/extension/dom/injected-read-page';
+import { printTreeLines } from '@/extension/dom/tree-lines';
 import { FULL_OUTPUT_MAX } from '@/shared';
 
 describe('FULL_OUTPUT_MAX', () => {
@@ -55,6 +57,24 @@ describe('serializeTreeWithinBudget', () => {
         expect(out.truncated).toBe(false);
         expect(out.json).toBe(JSON.stringify(withState));
         expect(Object.keys(JSON.parse(out.json) as object)).toEqual(['refId', 'tagName', 'role', 'name', 'attributes', 'state', 'children']);
+    });
+
+    it('writes nested objects in canonical key order whatever order they arrive in, as the line printer does', () => {
+        const input: InjectedReadPageNode = {
+            refId:      'ref_1',
+            tagName:    'INPUT',
+            role:       'input',
+            name:       '',
+            attributes: { id: 'agree', type: 'checkbox' },
+            state:      { checked: true, 'aria-expanded': 'false', scroll: { x: 0, y: 0, scrollWidth: 2056, scrollHeight: 1238, clientWidth: 2056, clientHeight: 1238 } },
+            children:   [],
+        };
+        const expected = JSON.stringify(input);
+        for(let seed = 0; seed < 6; seed += 1) {
+            const scrambled = scrambleKeys(input, seed) as InjectedReadPageNode;
+            expect(serializeTreeWithinBudget(scrambled, 10_000).json).toBe(expected);
+            expect(printTreeLines(scrambled, 10_000).text).toBe(JSON.stringify({ ...input, children: undefined }));
+        }
     });
 
     it('counts state against the budget', () => {

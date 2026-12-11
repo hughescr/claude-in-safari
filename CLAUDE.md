@@ -153,7 +153,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 746 tests across 38 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 756 tests across 39 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -533,9 +533,19 @@ sandboxed-TCC permission model are documented in
   `SNAPSHOT_TURN_BUDGET_MS`), reads `loading` / `tabUrl` through the same
   probe inside the turn right after the walk, and prints it one node per line
   (`printTreeLines`, `src/extension/dom/tree-lines.ts`; `nodeFields` is the
-  one key order, shared with `serializeTreeWithinBudget`), with a SHA-256
+  one key order, shared with `serializeTreeWithinBudget`: the node's own keys
+  in fixed order and every nested object, `attributes` / `state` /
+  `state.scroll`, in a canonical order, because Safari returns nested
+  `executeScript` result keys in no fixed order — `ATTRIBUTE_KEYS` in
+  `node-key-order.ts`, which the walker's `collectAttrs` also iterates, and
+  `STATE_KEY_ORDER` / `SCROLL_KEY_ORDER` in `element-state.ts`; unknown keys
+  sorted after them), with a SHA-256
   `hash` (computed only in TS) and `documentId` (`performance.timeOrigin`).
-  `PageDiff.swift` is the one pure differ. `postProcess` fits the result
+  `PageDiff.swift` is the one pure differ, over `MyersDiff.swift` (Myers'
+  O((N+M)·D) shortest edit script on the interned lines; past
+  `MyersDiff.maxEditDistance` = 2,000 changed lines the trimmed middle is all
+  removed then all added; the cost follows D, never the page size, and a new
+  state key must be added to `STATE_KEY_ORDER`). `postProcess` fits the result
   first, then `attachPageDiff` fits every `pageDiff` form into what is left
   (for a batch before the reply ceiling check), else saves it as `.txt` via
   `.pageDiffs`. A snapshot failure is a `[diff skipped: …]` note, never a

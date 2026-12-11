@@ -40,6 +40,7 @@
 
 import type { RefRegistry, RefRegistryHost, RefRegistryMissing } from '../../shared';
 import { type ElementState, elementState, stateContext } from './element-state';
+import { ATTRIBUTE_KEYS } from './node-key-order';
 import { isNonContentTag } from './non-content-tags';
 
 /** Args passed to the injected function. */
@@ -423,8 +424,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
 
     function collectAttrs(el: Element): Record<string, string> {
         const out: Record<string, string> = {};
-        const interesting = ['id', 'name', 'type', 'href', 'src', 'placeholder', 'value', 'aria-label', 'role', 'alt', 'title'];
-        for(const key of interesting) {
+        for(const key of ATTRIBUTE_KEYS) {
             const v = el.getAttribute(key);
             if(v !== null && v !== '') {
                 out[key] = capText(v);

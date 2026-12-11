@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
+import { scrambleKeys } from '../../helpers/scramble-keys';
 import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
@@ -16,6 +17,7 @@ interface TreeNode {
     name:       string
     value?:     string
     attributes: Record<string, string>
+    state?:     object
     children:   TreeNode[]
 }
 
@@ -842,6 +844,36 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
             loading:    false,
             tabUrl:     'https://example.com/next',
         });
+    });
+
+    it('prints the same lines and hash when executeScript returns the same page with its keys in another order', async () => {
+        // Safari hands nested objects back in no fixed order, a different one each call.
+        const withNested = {
+            ...node(1, 'body', [
+                { ...node(2, 'agree', [], { type: 'checkbox', id: 'agree' }), state: { checked: true, scroll: { y: 0, x: 0, scrollHeight: 1238, clientWidth: 2056, clientHeight: 1238, scrollWidth: 2056 } } },
+            ], { id: 'b', name: 'n' }),
+            value: 'v',
+        } as TreeNode;
+        let call = 0;
+        const browser = createMockBrowserApi({
+            tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://example.com/next', title: 'T', active: true, status: 'complete' }],
+            executeScriptStub: () => {
+                call += 1;
+                return walked(scrambleKeys(withNested, call) as TreeNode, { documentId: DOCUMENT_ID });
+            },
+        });
+        const handler = buildReadPageHandler({ browser, refHwm });
+        const first = await handler({ tabId: 1, _snapshot: true });
+        const second = await handler({ tabId: 1, _snapshot: true });
+        const third = await handler({ tabId: 1, _snapshot: true, _since: first.hash });
+        expect(call).toBe(3);
+        expect(second.lines).toBe(first.lines);
+        expect(second.hash).toBe(first.hash);
+        expect(third.unchanged).toBe(true);
+        expect(first.lines?.split('\n')[1]).toBe(
+            '  {"refId":"ref_2","tagName":"DIV","role":"div","name":"agree","attributes":{"id":"agree","type":"checkbox"},'
+            + '"state":{"checked":true,"scroll":{"x":0,"y":0,"scrollWidth":2056,"scrollHeight":1238,"clientWidth":2056,"clientHeight":1238}}}'
+        );
     });
 
     it('reports a loading tab and its URL from the tab probe', async () => {

@@ -76,24 +76,70 @@ final class PageDiffTests: XCTestCase {
         XCTAssertEqual(compared.lines, 4_002)
     }
 
-    /// Up to 20,000 middle lines (both sides) are compared line by line;
-    /// above that, the middle is all removed then all added.
-    func testOverTheLineLimit_theMiddleIsAllRemovedThenAllAdded() {
-        let shared = (0..<9_998).map { "same \($0)" }
-        let before = ["A"] + shared + ["B"]
-        let atLimit = PageDiff.compare(before: before, after: ["C"] + shared + ["D"])
-        XCTAssertEqual(PageDiff.fullComparisonLineLimit, 20_000)
-        XCTAssertEqual(atLimit.removed, 2, "10,000 + 10,000 middle lines are compared line by line")
-        XCTAssertEqual(atLimit.added, 2)
+    /// The cost is bounded by how much differs, not by how big the page is:
+    /// a few scattered changes on a page of more than 20,000 lines (the size
+    /// that used to turn them into "everything changed") are an exact diff.
+    func testScatteredEditsOnALargePage_areAnExactSmallDiff() {
+        let shared = (0..<10_698).map { "same \($0)" }
+        let compared = PageDiff.compare(before: ["A"] + shared + ["B"], after: ["C"] + shared + ["D", "E"])
+        XCTAssertEqual(compared.removed, 2)
+        XCTAssertEqual(compared.added, 3)
+        XCTAssertEqual(compared.lines, 10_700 + 10_701)
+        XCTAssertEqual(compared.hunks, [
+            "- A", "+ C", "  same 0", "  same 1",
+            "---",
+            "  same 10696", "  same 10697", "- B", "+ D", "+ E",
+        ].joined(separator: "\n"))
+    }
 
-        let overLimit = PageDiff.compare(before: before, after: ["C"] + shared + ["D", "E"])
-        XCTAssertEqual(overLimit.removed, 10_000, "10,000 + 10,001 middle lines: all removed")
-        XCTAssertEqual(overLimit.added, 10_001, "then all added")
-        let lines = overLimit.hunks.split(separator: "\n")
-        XCTAssertEqual(lines.first, "- A")
-        XCTAssertEqual(lines[10_000], "+ C")
-        XCTAssertEqual(lines.last, "+ E")
-        XCTAssertFalse(lines.contains("  same 0"), "the fallback keeps no line in the middle")
+    /// Edits at the top, in the middle and at the bottom of a 100,000-line
+    /// page: nothing to trim, so the whole page is searched, and three
+    /// replacements are three removed and three added lines.
+    func testEditsAtTopMiddleAndBottomOfA100kLinePage() {
+        let before = (0..<100_000).map { "line \($0)" }
+        var after = before
+        after[0] = "top"
+        after[50_000] = "middle"
+        after[99_999] = "bottom"
+        let compared = PageDiff.compare(before: before, after: after)
+        XCTAssertEqual(compared.removed, 3)
+        XCTAssertEqual(compared.added, 3)
+        XCTAssertEqual(compared.lines, 200_000)
+        XCTAssertEqual(compared.hunks, [
+            "- line 0", "+ top", "  line 1", "  line 2",
+            "---",
+            "  line 49998", "  line 49999", "- line 50000", "+ middle", "  line 50001", "  line 50002",
+            "---",
+            "  line 99997", "  line 99998", "- line 99999", "+ bottom",
+        ].joined(separator: "\n"))
+    }
+
+    /// Past `MyersDiff.maxEditDistance` changed lines in the middle, the
+    /// middle is all removed then all added; at the cap it is still exact.
+    func testOverTheEditDistanceCap_theMiddleIsAllRemovedThenAllAdded() {
+        let before = (0..<20_000).map { "line \($0)" }
+        func replacing(every10th count: Int) -> [String] {
+            var after = before
+            for index in 1...count { after[index * 10] = "changed \(index)" }
+            return after
+        }
+        let cap = MyersDiff.maxEditDistance
+        XCTAssertEqual(cap, 2_000)
+        // Each replaced line is one removed and one added: distance 2 × count.
+        let atCap = PageDiff.compare(before: before, after: replacing(every10th: cap / 2))
+        XCTAssertEqual(atCap.removed, cap / 2)
+        XCTAssertEqual(atCap.added, cap / 2)
+
+        let overCap = PageDiff.compare(before: before, after: replacing(every10th: cap / 2 + 1))
+        // Lines 0...9 are the common prefix and everything after the last
+        // replaced line (index 10,010) the common suffix: the middle is
+        // lines 10...10,010 on each side.
+        let middle = (cap / 2 + 1) * 10 - 10 + 1
+        XCTAssertEqual(overCap.removed, middle)
+        XCTAssertEqual(overCap.added, middle)
+        let lines = overCap.hunks.split(separator: "\n")
+        XCTAssertEqual(lines.prefix(3).map(String.init), ["  line 8", "  line 9", "- line 10"])
+        XCTAssertFalse(lines.contains("  line 11"), "the fallback keeps no line in the middle")
     }
 
     /// Lines are compared whole: indentation is part of the line.

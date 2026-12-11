@@ -9,12 +9,6 @@ enum PageDiff {
     /// Unchanged lines shown before and after each change.
     static let contextLines = 2
 
-    /// The most lines (both sides together, after the common prefix and
-    /// suffix are trimmed) compared line by line. A larger middle is reported
-    /// as all of its old lines removed and all of its new lines added, which
-    /// bounds the cost of the comparison.
-    static let fullComparisonLineLimit = 20_000
-
     /// Separates two hunks in a diff.
     static let hunkSeparator = "---"
 
@@ -50,8 +44,9 @@ enum PageDiff {
 
     /// Compare `before` with `after` line by line. Lines are interned to
     /// integers, the common prefix and suffix are trimmed, and the middle is
-    /// compared with `difference(from:)` (all-removed then all-added when it
-    /// is over `fullComparisonLineLimit` lines). Hunks carry `contextLines`
+    /// compared with `MyersDiff` (a shortest edit script, however large the
+    /// page; all removed then all added only when the middle differs by more
+    /// than `MyersDiff.maxEditDistance` lines). Hunks carry `contextLines`
     /// unchanged lines on each side; hunks whose context overlaps or touches
     /// are merged.
     static func compare<Line: StringProtocol & Hashable>(before: [Line], after: [Line]) -> Comparison {
@@ -91,17 +86,13 @@ enum PageDiff {
         let newMiddle = prefix..<(new.count - suffix)
         var removed = [Bool](repeating: false, count: old.count)
         var added = [Bool](repeating: false, count: new.count)
-        if oldMiddle.count + newMiddle.count > fullComparisonLineLimit {
+        guard let changes = MyersDiff.changes(old: Array(old[oldMiddle]), new: Array(new[newMiddle])) else {
             for index in oldMiddle { removed[index] = true }
             for index in newMiddle { added[index] = true }
             return (removed, added)
         }
-        for change in Array(new[newMiddle]).difference(from: Array(old[oldMiddle])) {
-            switch change {
-            case .remove(let offset, _, _): removed[prefix + offset] = true
-            case .insert(let offset, _, _): added[prefix + offset] = true
-            }
-        }
+        for offset in changes.removed { removed[prefix + offset] = true }
+        for offset in changes.added { added[prefix + offset] = true }
         return (removed, added)
     }
 

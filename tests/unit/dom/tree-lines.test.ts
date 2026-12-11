@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test';
+import { scrambleKeys } from '../../helpers/scramble-keys';
+import { type ElementState, SCROLL_KEY_ORDER, STATE_KEY_ORDER } from '@/extension/dom/element-state';
 import type { InjectedReadPageNode } from '@/extension/dom/injected-read-page';
+import { ATTRIBUTE_KEYS } from '@/extension/dom/node-key-order';
 import { hashLines, nodeFields, printTreeLines } from '@/extension/dom/tree-lines';
 
 function leaf(n: number, extra: Partial<InjectedReadPageNode> = {}): InjectedReadPageNode {
@@ -70,6 +73,134 @@ describe('printTreeLines', () => {
     it('prints nothing for no tree, and nothing (truncated) when not even the root fits', () => {
         expect(printTreeLines(null, 100)).toEqual({ text: '', lineCount: 0, truncated: false });
         expect(printTreeLines(leaf(1), 10)).toEqual({ text: '', lineCount: 0, truncated: true });
+    });
+});
+
+describe('canonical key order of nested objects', () => {
+    /** Every key of `state`: a compile error here means `STATE_KEY_ORDER` may be missing one. */
+    const EVERY_STATE_KEY: Record<keyof ElementState, true> = {
+        checked:           true,
+        indeterminate:     true,
+        disabled:          true,
+        readonly:          true,
+        required:          true,
+        selectedText:      true,
+        multiple:          true,
+        invalid:           true,
+        validationMessage: true,
+        contenteditable:   true,
+        'aria-expanded':   true,
+        'aria-selected':   true,
+        'aria-checked':    true,
+        'aria-pressed':    true,
+        'aria-current':    true,
+        'aria-disabled':   true,
+        'aria-invalid':    true,
+        'aria-busy':       true,
+        'aria-haspopup':   true,
+        'aria-modal':      true,
+        focused:           true,
+        open:              true,
+        inert:             true,
+        hidden:            true,
+        scroll:            true,
+    };
+
+    const fullState: ElementState = {
+        checked:           true,
+        indeterminate:     true,
+        disabled:          true,
+        readonly:          true,
+        required:          true,
+        selectedText:      ['b', 'a'],
+        multiple:          true,
+        invalid:           true,
+        validationMessage: 'bad',
+        contenteditable:   true,
+        'aria-expanded':   'true',
+        'aria-selected':   'false',
+        'aria-checked':    'mixed',
+        'aria-pressed':    'true',
+        'aria-current':    'page',
+        'aria-disabled':   'false',
+        'aria-invalid':    'false',
+        'aria-busy':       'false',
+        'aria-haspopup':   'menu',
+        'aria-modal':      'true',
+        focused:           true,
+        open:              true,
+        inert:             true,
+        hidden:            true,
+        scroll:            { x: 1, y: 2, scrollWidth: 3, scrollHeight: 4, clientWidth: 5, clientHeight: 6 },
+    };
+
+    const fullAttributes = Object.fromEntries(ATTRIBUTE_KEYS.map(key => [key, `v-${key}`]));
+
+    function tree(): InjectedReadPageNode {
+        return leaf(1, {
+            tagName:    'INPUT',
+            role:       'input',
+            name:       'n',
+            value:      'v',
+            attributes: fullAttributes,
+            state:      fullState,
+            children:   [leaf(2, { attributes: { type: 'checkbox', id: 'agree' }, state: { scroll: { y: 0, x: 0, scrollWidth: 2056, scrollHeight: 1238, clientWidth: 2056, clientHeight: 1238 } } })],
+        });
+    }
+
+    it('lists every state key, once', () => {
+        const byName = (a: string, b: string): number => a.localeCompare(b);
+        const stateKeys: string[] = [...STATE_KEY_ORDER];
+        expect(stateKeys.toSorted(byName)).toEqual(Object.keys(EVERY_STATE_KEY).toSorted(byName));
+        expect(new Set(STATE_KEY_ORDER).size).toBe(STATE_KEY_ORDER.length);
+        const scrollKeys: string[] = [...SCROLL_KEY_ORDER];
+        expect(scrollKeys.toSorted(byName)).toEqual(['clientHeight', 'clientWidth', 'scrollHeight', 'scrollWidth', 'x', 'y']);
+    });
+
+    it('prints attributes, state and scroll in their documented order', () => {
+        const [first, second] = printTreeLines(tree(), 1_000_000).text.split('\n').map(line => JSON.parse(line) as Record<string, Record<string, unknown>>);
+        expect(Object.keys(first?.attributes ?? {})).toEqual([...ATTRIBUTE_KEYS]);
+        expect(Object.keys(first?.state ?? {})).toEqual([...STATE_KEY_ORDER]);
+        expect(Object.keys(first?.state?.scroll ?? {})).toEqual([...SCROLL_KEY_ORDER]);
+        expect(Object.keys(second?.attributes ?? {})).toEqual(['id', 'type']);
+        expect(Object.keys(second?.state?.scroll ?? {})).toEqual([...SCROLL_KEY_ORDER]);
+        expect(second?.attributes).toEqual({ id: 'agree', type: 'checkbox' });
+    });
+
+    it('prints the same text and the same hash whatever order the keys arrive in, at every level', async () => {
+        const reference = printTreeLines(tree(), 1_000_000);
+        const referenceHash = await hashLines(reference.text);
+        for(let seed = 0; seed < 12; seed += 1) {
+            const scrambled = scrambleKeys(tree(), seed) as InjectedReadPageNode;
+            // The scramble really did reorder: not just a copy.
+            expect(Object.keys(scrambled.attributes)).not.toEqual(Object.keys(tree().attributes));
+            const printed = printTreeLines(scrambled, 1_000_000);
+            expect(printed.text).toBe(reference.text);
+            expect(await hashLines(printed.text)).toBe(referenceHash);
+        }
+    });
+
+    it('is unaffected by the order of the node\'s own keys, and drops children', () => {
+        const scrambled = scrambleKeys(tree(), 3) as InjectedReadPageNode;
+        expect(Object.keys(scrambled)).not.toEqual(Object.keys(tree()));
+        expect(JSON.stringify(nodeFields(scrambled))).toBe(JSON.stringify(nodeFields(tree())));
+        expect(Object.keys(nodeFields(scrambled))).toEqual(['refId', 'tagName', 'role', 'name', 'value', 'attributes', 'state']);
+    });
+
+    it('puts keys it does not know after the known ones, sorted', () => {
+        const node = leaf(1, { attributes: { zeta: '1', title: 't', 'data-b': '2', id: 'i', 'data-a': '3' }, state: { zzz: 'x', checked: true, aaa: 'y' } as ElementState });
+        const line = printTreeLines(node, 100_000).text;
+        expect(line).toBe('{"refId":"ref_1","tagName":"DIV","role":"div","name":"","attributes":{"id":"i","title":"t","data-a":"3","data-b":"2","zeta":"1"},"state":{"checked":true,"aaa":"y","zzz":"x"}}');
+    });
+
+    it('keeps the order of an array value (selectedText) and leaves undefined keys out', () => {
+        const node = leaf(1, { state: { selectedText: ['b', 'a'], checked: undefined } });
+        expect(printTreeLines(node, 100_000).text).toContain('"state":{"selectedText":["b","a"]}');
+    });
+
+    it('keeps a __proto__ key as a key', () => {
+        const attributes = JSON.parse('{"__proto__":"p","id":"i"}') as Record<string, string>;
+        expect(printTreeLines(leaf(1, { attributes }), 100_000).text).toContain('"attributes":{"id":"i","__proto__":"p"}');
     });
 });
 
