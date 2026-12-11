@@ -68,8 +68,8 @@ export interface ToolResult {
      * MCP boundary promotes it out of `data`, mirroring the TS-side
      * `SafariConnectorError.toJSON()` lift), so it is read here directly rather
      * than from `errorData.requires`. Tokens: `native_bridge`,
-     * `platform_specific_capability`, `gif_encoder_bundle`,
-     * `accessibility_grant`, `apple_events_grant`.
+     * `gif_encoder_bundle`, `accessibility_grant`, `apple_events_grant`,
+     * `regex_worker`.
      */
     errorRequires?: string
     /** The image content block, when the handler result carried a `dataUrl`. */

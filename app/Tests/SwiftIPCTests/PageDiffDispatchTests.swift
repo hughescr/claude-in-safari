@@ -134,6 +134,8 @@ final class PageDiffDispatchTests: XCTestCase {
         dispatcher.dispatchViaSafariOverride = { name, params in try fake.handle(name, params) }
         dispatcher.pageReadStore.directoryOverride = tmpDir.appendingPathComponent("page-reads")
         dispatcher.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
+        dispatcher.pageDiffStore.directoryOverride = tmpDir.appendingPathComponent("page-diffs")
+        dispatcher.pageDiffStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
         return dispatcher
     }
 
@@ -434,14 +436,38 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(pageDiff(result), "[diff skipped: the action started loading a new page: https://page.test/next]")
     }
 
-    /// The tab's URL is not the document's: a navigation is under way even
-    /// though the tab does not report loading.
+    /// The tab's URL matched the document's before the action and does not
+    /// after it: a navigation is under way even though the tab does not
+    /// report loading.
     func testTabHeadingElsewhere_skipNote() async throws {
         var heading = Page(lines: checkbox)
         heading.tabUrl = "https://page.test/next"
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(heading)]])
         let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
         XCTAssertEqual(pageDiff(result), "[diff skipped: the action started loading a new page: https://page.test/next]")
+    }
+
+    /// The tab's URL and the document's already differed before the action
+    /// (Safari writes the two differently, say): the same kind of mismatch
+    /// after it is not a navigation, and the page is diffed, also when a
+    /// same-document route change moved both URLs.
+    func testTabUrlAlreadyDifferingBeforeTheAction_isDiffed() async throws {
+        var before = Page(lines: checkbox)
+        before.url = "https://page.test/a%20b"
+        before.tabUrl = "https://page.test/a b"
+        var after = Page(lines: checked)
+        after.url = before.url
+        after.tabUrl = before.tabUrl
+        let same = FakeExtension([7: [.page(before), .page(after)]])
+        let first = try await makeDispatcher(same).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(first), checkboxDiff)
+
+        var routed = after
+        routed.url = "https://page.test/c%20d"
+        routed.tabUrl = "https://page.test/c d"
+        let route = FakeExtension([7: [.page(before), .page(routed)]])
+        let second = try await makeDispatcher(route).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(second), checkboxDiff)
     }
 
     /// A tab that was already loading before the action, and still is, with
@@ -549,7 +575,8 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(saved, checkboxDiff)
         XCTAssertEqual(Int(bytes), saved.utf8.count)
         XCTAssertTrue(path.hasSuffix(".txt"))
-        XCTAssertTrue(path.hasPrefix(tmpDir.appendingPathComponent("page-reads").path))
+        XCTAssertTrue(path.hasPrefix(tmpDir.appendingPathComponent("page-diffs").path))
+        XCTAssertTrue(URL(fileURLWithPath: path).lastPathComponent.hasPrefix("MCPUUID00001-pageDiff-"))
         XCTAssertEqual(pageDiff(result), "[diff — 25% changed; \(PageDiff.grouped(Int(bytes))) bytes; saved to pageDiffPath, a temporary file]")
         XCTAssertEqual(field(result, "applied"), .bool(true))
     }

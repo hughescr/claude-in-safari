@@ -96,7 +96,7 @@ final class GifExportTests: XCTestCase {
         XCTAssertEqual(policy.filePermissions, 0o600)
         XCTAssertEqual(policy.directoryPermissions, 0o700)
         XCTAssertFalse(policy.sessionScoped)
-        XCTAssertEqual(SavedOutputPolicy.allKinds, [.screenshots, .pageReads, .recordings])
+        XCTAssertEqual(SavedOutputPolicy.allKinds, [.screenshots, .pageReads, .pageDiffs, .recordings])
         XCTAssertEqual(ToolDispatcher.gifExportMaxBytes, 50_000_000)
     }
 

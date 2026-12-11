@@ -8,7 +8,7 @@
 #   - Both respond to `ping` concurrently.
 #   - Neither socket collides with the other.
 #
-# Full end-to-end tool calls (tabs_context_mcp, read_page etc.) require a live
+# Full end-to-end tool calls (tabs_context, read_page etc.) require a live
 # Safari extension peer and must be run manually. See the "Manual smoke
 # procedure" section at the end of this script.
 #
@@ -150,7 +150,7 @@ echo ""
 echo "  3. Restart Claude Desktop. Both 'safari-A' and 'safari-B' servers should"
 echo "     connect. Check Console.app for both MCP instance UUIDs being logged."
 echo ""
-echo "  4. From each server independently, call tabs_context_mcp and read_page."
+echo "  4. From each server independently, call tabs_context and read_page."
 echo "     Verify both complete and that their responses carry distinct mcpUuid values."
 echo ""
 echo "  5. Check <App Group>/mailboxes/ — both <uuid>.sock files should exist while"

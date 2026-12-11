@@ -340,11 +340,11 @@ final class MCPServer {
         // The TS handlers re-validate via Zod, but rejecting obvious
         // garbage here gives the MCP client a clear, fast error.
         //
-        // We validate against the OVERLAID schema (the same schema served
-        // to clients via `tools/list`) so a Safari client honoring the
-        // documented schema isn't rejected here, and so the overlay-added
-        // `read_network_requests.details` enum is enforced (a bad value
-        // is rejected with -32602 before the IPC hop). Tying validation
+        // We validate against the schema served to clients via
+        // `tools/list` (the snapshot, as it is), so a client honoring it
+        // isn't rejected here, and so e.g. the `read_network_requests.details`
+        // enum is enforced (a bad value is rejected with -32602 before the
+        // IPC hop). Tying validation
         // to the same view the client sees keeps the two paths from
         // drifting. A `browser_batch` step's input gets the same check
         // (`ToolRegistry.argumentProblem`, the one implementation).

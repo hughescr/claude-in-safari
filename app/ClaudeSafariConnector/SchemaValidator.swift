@@ -36,7 +36,7 @@ import Foundation
 ///     constraint; see `evaluatePattern`.
 ///   - `oneOf`: array of subschemas; the instance must validate against
 ///     exactly one. Recurses through `validate`. Used by the snapshot's
-///     `form_input.value` overlay (string|number|boolean|string[]).
+///     `form_input.value` (string|number|boolean|string[]).
 ///
 /// Unsupported keywords (`anyOf`, `allOf`, `format`, `$ref`, etc.) are
 /// silently ignored. The TS Zod schemas validate the full shape on the
@@ -122,7 +122,7 @@ enum SchemaValidator {
 
         // oneOf ---------------------------------------------------------
         // The instance must validate against EXACTLY ONE subschema. Used by
-        // the snapshot's `form_input.value` overlay (string|number|boolean|
+        // the snapshot's `form_input.value` (string|number|boolean|
         // string[]). Each subschema is validated recursively via `validate`
         // (so nested `type`/`items`/bounds inside an arm are honored), with
         // the depth incremented to share the same stack-exhaustion guard.

@@ -17,7 +17,6 @@ import {
     buildReadPageHandler,
     type PersistedRefHwm,
     REF_HWM_CALL_BUDGET_MS,
-    REF_HWM_DEFAULT_LIMITS,
     REF_HWM_LOAD_WAIT_MS,
     REF_HWM_RUN_WAIT_MS,
     REF_HWM_TURN_MAX_MS,
@@ -862,13 +861,5 @@ describe('ref mark: a call\'s own time limits (the page-diff snapshot\'s)', () =
         expect(await second).toEqual({ counter: RESERVE + 1 });
         expect(ran()).toBe(true);
         expect(timer.waits).toContain(5000);
-    });
-
-    it('a call without limits of its own keeps the default 24 s budget', () => {
-        expect(REF_HWM_DEFAULT_LIMITS).toEqual({
-            budgetMs:  REF_HWM_CALL_BUDGET_MS,
-            runWaitMs: REF_HWM_RUN_WAIT_MS,
-            turnMaxMs: REF_HWM_TURN_MAX_MS,
-        });
     });
 });

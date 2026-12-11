@@ -81,10 +81,14 @@ extension ToolDispatcher {
         let title: String
         let documentId: JSONValue?
         let hash: String
-        /// The tab was loading when it was read (its `status`).
+        /// The tab was loading when it was read, right after the walk (its `status`).
         let loading: Bool
-        /// The tab's own URL (`tabs.get`); `""` when the extension cannot read it.
+        /// The tab's own URL (`tabs.get`, read right after the walk); `""`
+        /// when the extension cannot read it.
         let tabUrl: String
+
+        /// The tab reports a URL, and it is not the walked document's.
+        var tabUrlDiffers: Bool { !tabUrl.isEmpty && tabUrl != url }
 
         /// Parse the extension's snapshot result; nil when malformed.
         init?(_ result: JSONValue) {
@@ -257,15 +261,18 @@ extension ToolDispatcher {
 
     /// The skip note when the two snapshots are not of one page, or nil:
     /// the document was replaced (its id changed), or a navigation is under
-    /// way (the tab started loading during the action, or the tab's URL is
-    /// not the URL of the document read).
+    /// way: the tab started loading during the action, or the tab's URL
+    /// stopped matching the URL of the document read (it differs "after"
+    /// but did not "before"; a page whose tab URL and document URL already
+    /// differed before the action, e.g. because Safari writes the two
+    /// differently, is diffed as usual).
     private static func pageChangeNote(before: PageSnapshot, after: PageSnapshot) -> String? {
         guard after.documentId == before.documentId else {
             return PageDiff.skipped(
                 "the action loaded a new page: \(boundedNoteText(after.url)) — \(boundedNoteText(after.title))")
         }
         let startedLoading = after.loading && !before.loading
-        let headingElsewhere = !after.tabUrl.isEmpty && after.tabUrl != after.url
+        let headingElsewhere = after.tabUrlDiffers && !before.tabUrlDiffers
         guard startedLoading || headingElsewhere else { return nil }
         let target = after.tabUrl.isEmpty ? after.url : after.tabUrl
         return PageDiff.skipped("the action started loading a new page: \(boundedNoteText(target))")
@@ -338,7 +345,7 @@ extension ToolDispatcher {
     /// reply within `batchReplyCeiling`); else, when it is no larger than the
     /// fields a saved copy would add (with a worst-case path), sent anyway
     /// since saving it would save nothing; else saved as `.txt` through
-    /// `pageReadStore` in this call's scope, and `pageDiff` is its one-line
+    /// `pageDiffStore` in this call's scope, and `pageDiff` is its one-line
     /// summary with `pageDiffPath` and `pageDiffBytes`. A diff that cannot be
     /// saved becomes a skip note naming why. Whatever is sent is charged to
     /// `budget`.
@@ -353,15 +360,15 @@ extension ToolDispatcher {
         let fitsReply = toolName != Self.batchToolName
             || MCPServer.replyTextBytes(toolName: toolName, result: .object(candidate)) <= batchReplyCeiling
         let bytes = report.text.utf8.count
-        let standInCost = Self.fieldBytes(Self.savedDiffFields(report, path: worstCaseSavePath(label: "pageDiff"),
-                                                               bytes: bytes))
+        let standInCost = Self.fieldBytes(Self.savedDiffFields(
+            report, path: worstCaseSavePath(label: "pageDiff", store: pageDiffStore), bytes: bytes))
         if (fitsBudget && fitsReply) || inlineCost <= standInCost {
             budget.charge(inlineCost)
             return .object(candidate)
         }
         let added: [String: JSONValue]
         do {
-            let url = try pageReadStore.save(Data(report.text.utf8), stem: "pageDiff-\(pageReadStore.nowMilliseconds)",
+            let url = try pageDiffStore.save(Data(report.text.utf8), stem: "pageDiff-\(pageDiffStore.nowMilliseconds)",
                                              ext: "txt", session: mcpUuid, scope: scope)
             added = Self.savedDiffFields(report, path: url.path, bytes: bytes)
         } catch {

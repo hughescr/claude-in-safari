@@ -444,7 +444,9 @@ Use mcp__claude-in-safari__computer { "action": "left_click", "coordinate": [10,
 Expected: an `invalid_params` error, `computer.left_click: coordinate (10, -5)
 is outside the viewport (<w>×<h> CSS pixels); scroll the target into view or
 use its ref.`, with `data.viewport` set. Nothing is clicked, with Safari
-frontmost or not, and the mouse pointer does not move. A coordinate inside the
+frontmost or not, the mouse pointer does not move, and when `<id>` is a
+background tab of its window, that window's selected tab does not change. A
+coordinate inside the
 viewport still clicks. See `docs/PROTOCOL.md` "`computer` coordinates and the
 viewport guard".
 
@@ -695,6 +697,9 @@ Expected:
   (which one depends on how far the navigation got by the "after" read, e.g.
   `[diff skipped: the action started loading a new page: <url>]`); a
   following `read_page` shows the new page.
+- `javascript_tool` running `history.pushState({}, "", "?route=2")` (or
+  `location.hash = "x"`) and adding an element: `pageDiff` is a diff with the
+  element's `+ ` line, not a skip note.
 - `/usr/bin/log show --last 5m --info --predicate 'subsystem == "com.rungie.claude-in-safari" AND category == "PageDiff"'`
   shows one line per acting call with the `before`, `action`, `after` and
   `diff` times in ms.

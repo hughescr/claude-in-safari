@@ -154,7 +154,7 @@ export const REF_HWM_TURN_MAX_MS = REF_HWM_RUN_WAIT_MS + 2 * REF_HWM_WRITE_WAIT_
 export const REF_HWM_CALL_BUDGET_MS = 24_000;
 
 /** The time limits of an allocating call that passes none of its own. */
-export const REF_HWM_DEFAULT_LIMITS: RefHwmCallLimits = {
+const REF_HWM_DEFAULT_LIMITS: RefHwmCallLimits = {
     budgetMs:  REF_HWM_CALL_BUDGET_MS,
     runWaitMs: REF_HWM_RUN_WAIT_MS,
     turnMaxMs: REF_HWM_TURN_MAX_MS,

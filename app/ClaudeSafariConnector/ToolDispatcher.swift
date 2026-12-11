@@ -782,13 +782,14 @@ final class ToolDispatcher: @unchecked Sendable {
         }
     }
 
-    /// The longest `fullOutputPath` a save named after `label` can return:
-    /// the store's directory and `<mcpUuid>-<label>-<stamp>-999.json` with
-    /// the largest 64-bit stamp (a taken name bumps the stamp; `-999` covers
-    /// the collision suffix of a stem without one). A directory that cannot
-    /// be resolved counts as `PATH_MAX` bytes. A `.txt` name is as long.
-    func worstCaseSavePath(label: String) -> String {
-        let dir = (try? pageReadStore.directoryURL().path) ?? String(repeating: "d", count: Int(PATH_MAX))
+    /// The longest path a save named after `label` into `store` (by default
+    /// `pageReadStore`) can return: the store's directory and
+    /// `<mcpUuid>-<label>-<stamp>-999.json` with the largest 64-bit stamp (a
+    /// taken name bumps the stamp; `-999` covers the collision suffix of a
+    /// stem without one). A directory that cannot be resolved counts as
+    /// `PATH_MAX` bytes. A `.txt` name is as long.
+    func worstCaseSavePath(label: String, store: SavedOutputStore? = nil) -> String {
+        let dir = (try? (store ?? pageReadStore).directoryURL().path) ?? String(repeating: "d", count: Int(PATH_MAX))
         return "\(dir)/\(mcpUuid)-\(label)-\(Int64.max)-999.json"
     }
 
@@ -1389,6 +1390,12 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Tests point `screenshotStore.directoryOverride` / `nowOverride` /
     /// `pruneOverrideForTest` at fixtures.
     let screenshotStore = SavedOutputStore(policy: .screenshots)
+
+    /// Where a `pageDiff` over the reply's text limit is saved
+    /// (`Caches/page-diffs/`, `SavedOutputPolicy.pageDiffs`, session-scoped
+    /// and counted apart from `pageReadStore`; see `attachPageDiff`). Tests
+    /// point `directoryOverride` / `nowOverride` at fixtures.
+    let pageDiffStore = SavedOutputStore(policy: .pageDiffs)
 
     /// Where `gif_creator` exports are saved (`Caches/recordings/`,
     /// `SavedOutputPolicy.recordings`; see `persistGifExport`). Tests point

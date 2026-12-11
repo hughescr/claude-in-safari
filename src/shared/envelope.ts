@@ -62,8 +62,8 @@ export interface ToolResponseErr {
          * Promoted top-level token identifying *why* the tool is unavailable.
          * Mirrors the canonical envelope shape `{code, message, requires?, ...extras}`
          * documented in `docs/PROTOCOL.md`. Always one of the documented tokens
-         * (`native_bridge`, `platform_specific_capability`, `gif_encoder_bundle`,
-         * `accessibility_grant`, `apple_events_grant`).
+         * (`native_bridge`, `gif_encoder_bundle`, `accessibility_grant`,
+         * `apple_events_grant`, `regex_worker`).
          *
          * Historically callers read this from `error.data.requires`. The
          * dispatcher's `SafariConnectorError.toJSON()` now lifts any

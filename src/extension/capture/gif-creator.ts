@@ -1099,9 +1099,9 @@ async function exportRecording(
         durationMs,
         gifSize:    blob.size,
     };
-    // `download` defaults to true for export (per the schema: "Always set this
-    // to true for the 'export' action"). Only an explicit `false` skips
-    // delivery — useful for callers that just want the encoded size.
+    // `download` defaults to true for export; only an explicit `false` skips
+    // delivery (no `_gifData`, so the app saves no file) — useful for callers
+    // that just want the encoded size.
     if(params.download !== false) {
         if(blob.size > deps.maxGifBytes) {
             throw new InvalidStateError(

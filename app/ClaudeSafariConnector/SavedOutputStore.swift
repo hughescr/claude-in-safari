@@ -48,8 +48,7 @@ struct SavedOutputPolicy: Equatable {
 
     /// Any tool result over the reply's inline text limit
     /// (`ToolDispatcher.maxInlineTextBytes`), the full tree of a `read_page`
-    /// over `max_chars`, a `browser_batch` reply saved whole, and a `pageDiff`
-    /// over what is left of the reply's text limit. 50 files per
+    /// over `max_chars`, and a `browser_batch` reply saved whole. 50 files per
     /// session, 100 MB across all sessions, 1 hour. The name (and the
     /// `page-reads` directory) date from when it held page reads only; they
     /// are kept so installed copies and their docs stay valid.
@@ -59,6 +58,25 @@ struct SavedOutputPolicy: Equatable {
         maxCount: 50,
         maxTotalBytes: 100_000_000,
         fileExtensions: ["json", "txt"],
+        filePermissions: 0o600,
+        directoryPermissions: 0o700,
+        sessionScoped: true
+    )
+
+    /// A `pageDiff` over what is left of the reply's text limit
+    /// (`ToolDispatcher.attachPageDiff`), as `.txt`. Session-scoped like
+    /// `.pageReads` but counted apart from it, so the diffs of many acting
+    /// calls never push out a `read_page` / `get_page_text` file the model
+    /// still needs. A diff is read right after the call that made it, so the
+    /// caps are small: 20 files per session (the latest 20 acting calls that
+    /// overflowed), 50 MB across all sessions (each snapshot is at most
+    /// `fullOutputMax` characters, so one diff can be several MB), 1 hour.
+    static let pageDiffs = SavedOutputPolicy(
+        subdirectory: "page-diffs",
+        maxAge: 60 * 60,
+        maxCount: 20,
+        maxTotalBytes: 50_000_000,
+        fileExtensions: ["txt"],
         filePermissions: 0o600,
         directoryPermissions: 0o700,
         sessionScoped: true
@@ -80,10 +98,10 @@ struct SavedOutputPolicy: Equatable {
     )
 
     /// The kinds whose files are tied to an MCP session.
-    static let sessionScopedKinds: [SavedOutputPolicy] = [.pageReads]
+    static let sessionScopedKinds: [SavedOutputPolicy] = [.pageReads, .pageDiffs]
 
     /// Every kind (the worker's startup sweep visits each).
-    static let allKinds: [SavedOutputPolicy] = [.screenshots, .pageReads, .recordings]
+    static let allKinds: [SavedOutputPolicy] = [.screenshots, .pageReads, .pageDiffs, .recordings]
 }
 
 /// The one file-saving path for output saved for the agent (screenshots,

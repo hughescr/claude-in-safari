@@ -9,7 +9,10 @@ installed to `/Applications` by `app/scripts/build-and-install.sh`. The
 Extension (`.appex`) and the main binary doubles as the stdio MCP
 server. It exposes 15 of the `mcp__claude-in-chrome__*` tools under the
 `mcp__claude-in-safari__*` prefix: their names and parameter schemas match
-the Chrome connector's (so callers trained on it send the same calls); their
+the Chrome connector's wherever it has the same tool or parameter (so callers
+trained on it send the same calls), except that the three tab tools drop its
+`_mcp` suffix (`tabs_create`, `tabs_close`, `tabs_context`); the schema
+additions are listed in `docs/PROTOCOL.md` "Schema additions". Their
 descriptions are the project's own, minimal and budget-tested. The Chrome
 connector's `upload_image`, `file_upload`, `switch_browser`,
 `shortcuts_list` and `shortcuts_execute` are not served.
@@ -106,9 +109,10 @@ validates every call against the same schema); the TS side imports it in
 anywhere else.
 
 - **Names and schemas** (tool names, parameter names, types, enums, bounds,
-  `required`, nesting) match the Chrome connector's, plus two additions:
-  `read_network_requests.details` and the `string[]` arm of
-  `form_input.value`. `tests/schemas/tool-schemas.test.ts` pins them against
+  `required`, nesting) match the Chrome connector's, except that the tab
+  tools drop its `_mcp` suffix, plus three additions:
+  `read_network_requests.details`, `read_network_requests.excludeHosts` and
+  the `string[]` arm of `form_input.value`. `tests/schemas/tool-schemas.test.ts` pins them against
   the frozen `tests/fixtures/tool-structure.json`; change that fixture only
   on purpose.
 - **Descriptions** are the project's own: what a tool does, and what a
@@ -149,7 +153,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 745 tests across 38 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 746 tests across 38 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -522,17 +526,19 @@ sandboxed-TCC permission model are documented in
   cold-launch Safari (`wouldColdLaunchSafari`). A snapshot hop is `read_page`
   with the internal `_snapshot` / `_since` sentinels and an 8 s response
   timeout (`dispatchViaSafari(…, timeout:)`; a failed first send still goes
-  through the launch-and-retry path); the extension probes the tab
-  (`requireTab`: `loading` / `tabUrl`), walks the whole page as an allocation
-  with the short `SNAPSHOT_LIMITS` (`RefHwmCallLimits`, budget mirrored as
-  `SNAPSHOT_TURN_BUDGET_MS`) and prints it one node per line
+  through the launch-and-retry path); the extension probes the tab's
+  existence (`requireTab`, before the turn: a missing tab burns no ref
+  reserve), walks the whole page as an allocation with the short
+  `SNAPSHOT_LIMITS` (`RefHwmCallLimits`, budget mirrored as
+  `SNAPSHOT_TURN_BUDGET_MS`), reads `loading` / `tabUrl` through the same
+  probe inside the turn right after the walk, and prints it one node per line
   (`printTreeLines`, `src/extension/dom/tree-lines.ts`; `nodeFields` is the
   one key order, shared with `serializeTreeWithinBudget`), with a SHA-256
   `hash` (computed only in TS) and `documentId` (`performance.timeOrigin`).
   `PageDiff.swift` is the one pure differ. `postProcess` fits the result
   first, then `attachPageDiff` fits every `pageDiff` form into what is left
   (for a batch before the reply ceiling check), else saves it as `.txt` via
-  `.pageReads`. A snapshot failure is a `[diff skipped: …]` note, never a
+  `.pageDiffs`. A snapshot failure is a `[diff skipped: …]` note, never a
   failed call. Tests of other behaviour set `pageDiffEnabled = false` (their
   overrides answer every hop alike and assert exact hop lists). See
   `docs/PROTOCOL.md` "Result data: page diff".
@@ -545,7 +551,8 @@ sandboxed-TCC permission model are documented in
 - **Files saved for the agent** — `app/ClaudeSafariConnector/SavedOutputStore.swift`
   is the ONE file-saving path (directory, collision-safe naming, 0600/0700,
   backup exclusion, pruning, session deletion, startup sweep), parameterised
-  by `SavedOutputPolicy` (`.screenshots`, `.pageReads`, `.recordings`). Never
+  by `SavedOutputPolicy` (`.screenshots`, `.pageReads`, `.pageDiffs`,
+  `.recordings`). Never
   write a second copy. A `gif_creator` `export` GIF travels from the extension
   in the reserved `_gifData` result field (base64, at most
   `GIF_EXPORT_MAX_BYTES` = `ToolDispatcher.gifExportMaxBytes`, 50,000,000
@@ -579,7 +586,10 @@ sandboxed-TCC permission model are documented in
   `maxBatchReplyTextBytes` (58,000) is saved whole (`fileWholeBatch`).
   Tool error text is bounded in one place (`boundedErrorText` /
   `boundedErrorData`). The `.pageReads` count cap is per session, the byte
-  cap global. Reply text is measured with `MCPServer.jsonData`, the one reply
+  cap global. A `pageDiff` over what is left of the text budget is saved via
+  `.pageDiffs` (`Caches/page-diffs/`, `ToolDispatcher.pageDiffStore`;
+  session-scoped, 1 h / 20 files per session / 50 MB, counted apart from
+  `.pageReads` so diffs never push out a page read). Reply text is measured with `MCPServer.jsonData`, the one reply
   encoder (`MCPServer.replyTextBytes` for a whole reply). See
   `docs/PROTOCOL.md` "Result data: inline result limit".
   `browser_batch` runs in the app, never in the extension:

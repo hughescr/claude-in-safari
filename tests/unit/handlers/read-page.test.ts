@@ -852,6 +852,40 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         expect(snap.url).toBe(URL_OF_PAGE);
     });
 
+    it('reads the tab\'s status and URL right after the walk, inside its allocation turn', async () => {
+        // The page changes its URL (history.pushState) while it is walked:
+        // the tab state reported is the one after the walk, not before it.
+        const before = { id: 1, windowId: 1, index: 0, url: 'https://example.com/a', title: 'T', active: true, status: 'complete' as const };
+        const after = { ...before, url: 'https://example.com/b', status: 'loading' as const };
+        const browser = createMockBrowserApi({
+            tabs:              [before],
+            executeScriptStub: () => {
+                browser._setTabs([after]);
+                return walked(tree, { documentId: DOCUMENT_ID, url: 'https://example.com/b' });
+            },
+        });
+        const snap = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true });
+        expect(snap.tabUrl).toBe('https://example.com/b');
+        expect(snap.url).toBe('https://example.com/b');
+        expect(snap.loading).toBe(true);
+        // One existence probe before the turn, one read after the walk.
+        expect(browser.calls.get).toEqual([1, 1]);
+    });
+
+    it('is TabNotFoundError when the tab closes during the walk, with the walk\'s counter folded in and no reserve taken', async () => {
+        refHwm.observe(30);
+        const browser = createMockBrowserApi({
+            tabs:              [{ id: 1, windowId: 1, index: 0, url: URL_OF_PAGE, title: 'T', active: true, status: 'complete' }],
+            executeScriptStub: () => {
+                browser._setTabs([]);
+                return walked(tree, { documentId: DOCUMENT_ID, counter: 34 });
+            },
+        });
+        const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true }).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(TabNotFoundError);
+        expect(refHwm.get()).toBe(34);
+    });
+
     it('with _since equal to the new hash returns unchanged: true and no lines', async () => {
         const { handler } = snapshotReader(tree);
         const first = await handler({ tabId: 1, _snapshot: true });
@@ -885,11 +919,13 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         expect(snap).toMatchObject({ lines: '', lineCount: 0, truncated: false });
     });
 
-    it('is TabNotFoundError for a missing tab, found by the tab probe before anything is injected', async () => {
+    it('is TabNotFoundError for a missing tab, found by the tab probe before anything is injected, the ref reserve untouched', async () => {
+        refHwm.observe(30);
         const browser = createMockBrowserApi({ executeScriptStub: () => Promise.reject(missingTabError(99)) });
         const handler = buildReadPageHandler({ browser, refHwm });
         await expect(handler({ tabId: 99, _snapshot: true })).rejects.toBeInstanceOf(TabNotFoundError);
         expect(browser.calls.executeScript).toHaveLength(0);
+        expect(refHwm.get()).toBe(30);
     });
 
     it('refuses a non-boolean _snapshot or a non-string _since', async () => {

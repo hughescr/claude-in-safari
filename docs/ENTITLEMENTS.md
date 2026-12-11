@@ -73,7 +73,8 @@ any screenshot or zoom over the reply's inline image limit),
 every tool result over the reply's inline result limit are deliberately
 written to the per-app sandbox-container Caches directory
 (`~/Library/Containers/<bundle-id>/Data/Library/Caches/screenshots/`,
-`…/Caches/recordings/` and `…/Caches/page-reads/`, via `SavedOutputStore`),
+`…/Caches/recordings/`, `…/Caches/page-reads/` and `…/Caches/page-diffs/`,
+via `SavedOutputStore`),
 not to this App Group container.
 The sandbox container is the right surface: these files are single-process output
 (no cross-process sharing needed), OS-evictable, and the per-app isolation is

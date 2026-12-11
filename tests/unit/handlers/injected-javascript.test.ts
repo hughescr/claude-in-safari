@@ -49,6 +49,18 @@ describe('javascriptInjected marks every cut it makes', () => {
         });
     });
 
+    it('never overwrites a real "[Truncated]" key among the kept ones: the marker takes the first free "[Truncated N]"', () => {
+        const kept = '["[Truncated]", "mine"], ["[Truncated 2]", "also mine"]';
+        const text = `Object.fromEntries([${kept}, ...Array.from({ length: 78 }, (_, i) => ["k" + i, i])])`;
+        const result = expectSync(javascriptInjected({ text, maxInlineBytes: CAP }));
+        const out = result.result as Record<string, unknown>;
+        expect(out['[Truncated]']).toBe('mine');
+        expect(out['[Truncated 2]']).toBe('also mine');
+        expect(out['[Truncated 3]']).toBe('30 more keys');
+        expect(Object.keys(out)).toHaveLength(51);
+        expect(Object.keys(out).at(-1)).toBe('[Truncated 3]');
+    });
+
     it('adds no marker to an array or object of exactly 50 entries', () => {
         const array = expectSync(javascriptInjected({ text: 'Array.from({ length: 50 }, (_, i) => i)', maxInlineBytes: CAP }));
         expect(array.result).toEqual(Array.from({ length: 50 }, (_, i) => i));

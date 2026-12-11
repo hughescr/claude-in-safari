@@ -13,7 +13,7 @@
 # This script is the recovery tool. Run it any time:
 #   - Safari shows the extension twice
 #   - Safari shows an extension whose path doesn't match /Applications
-#   - tabs_context_mcp times out with a connection error
+#   - tabs_context times out with a connection error
 #   - dispatchMessage returns SFErrorNoExtensionFound (error 1) even though
 #     the extension is installed and enabled in Safari → Settings → Extensions
 #

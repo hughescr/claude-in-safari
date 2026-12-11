@@ -81,9 +81,17 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(reads.maxTotalBytes, 100_000_000)
         XCTAssertEqual(reads.fileExtensions, ["json", "txt"])
         XCTAssertTrue(reads.sessionScoped)
-        XCTAssertEqual(SavedOutputPolicy.sessionScopedKinds, [.pageReads])
 
-        for policy in [shots, reads] {
+        let diffs = SavedOutputPolicy.pageDiffs
+        XCTAssertEqual(diffs.subdirectory, "page-diffs")
+        XCTAssertEqual(diffs.maxAge, 60 * 60)
+        XCTAssertEqual(diffs.maxCount, 20)
+        XCTAssertEqual(diffs.maxTotalBytes, 50_000_000)
+        XCTAssertEqual(diffs.fileExtensions, ["txt"])
+        XCTAssertTrue(diffs.sessionScoped)
+        XCTAssertEqual(SavedOutputPolicy.sessionScopedKinds, [.pageReads, .pageDiffs])
+
+        for policy in [shots, reads, diffs] {
             XCTAssertEqual(policy.filePermissions, 0o600)
             XCTAssertEqual(policy.directoryPermissions, 0o700)
         }
@@ -418,14 +426,20 @@ final class SavedOutputStoreTests: XCTestCase {
         let session = freshSession()
         try plant("\(session)-read_page-1.json", in: readsDir, modified: baseTime)
         try plant("OTHER-read_page-2.json", in: readsDir, modified: baseTime)
+        let diffsDir = tmpDir.appendingPathComponent("page-diffs")
+        try plant("\(session)-pageDiff-1.txt", in: diffsDir, modified: baseTime)
+        try plant("OTHER-pageDiff-2.txt", in: diffsDir, modified: baseTime)
 
         let manager = try makeManager()
         manager.testHookInsertSession(mcpUuid: session)
         manager.testHookEndSession(mcpUuid: session)
 
         XCTAssertEqual(try names(in: readsDir), ["OTHER-read_page-2.json"])
+        XCTAssertEqual(try names(in: diffsDir), ["OTHER-pageDiff-2.txt"])
         XCTAssertThrowsError(try SavedOutputStore(policy: .pageReads)
             .save(Data("late".utf8), stem: "read_page-3", ext: "json", session: session))
+        XCTAssertThrowsError(try SavedOutputStore(policy: .pageDiffs)
+            .save(Data("late".utf8), stem: "pageDiff-3", ext: "txt", session: session))
     }
 
     /// S1: a session torn down before it ran (failed {ready} reply or relay
@@ -485,7 +499,7 @@ final class SavedOutputStoreTests: XCTestCase {
             asked.append(policy.subdirectory)
             return self.tmpDir.appendingPathComponent(policy.subdirectory)
         }
-        XCTAssertEqual(asked, ["screenshots", "page-reads", "recordings"])
+        XCTAssertEqual(asked, ["screenshots", "page-reads", "page-diffs", "recordings"])
         XCTAssertEqual(try names(in: readsDir), ["LIVE-read_page-2.txt"])
     }
 
@@ -557,6 +571,8 @@ final class SavedOutputStoreTests: XCTestCase {
         }
         d.pageReadStore.directoryOverride = readsDir ?? tmpDir.appendingPathComponent("page-reads")
         d.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
+        d.pageDiffStore.directoryOverride = tmpDir.appendingPathComponent("page-diffs")
+        d.pageDiffStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
         d.screenshotStore.directoryOverride = tmpDir.appendingPathComponent("screenshots")
         return d
     }
@@ -1591,16 +1607,20 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(textBytes(blocks), 800)
     }
 
-    /// Saved page diffs share the `.pageReads` store and its 50-files-per-
-    /// session count cap with every other saved result: once a session holds
-    /// 50, each diff saved by a later call pushes out that session's oldest
-    /// file, whatever kind it is (here a `read_page` tree). Diffs on, through
-    /// the main factory.
-    func testSavedPageDiffs_shareTheSessionCountCap_andPushOutTheOldestFile() throws {
+    /// Saved page diffs have their own store (`.pageDiffs`, `page-diffs/`)
+    /// and their own 20-files-per-session cap: however many diffs a session
+    /// saves, they never push out a `read_page` / `get_page_text` file, even
+    /// with the session's page reads at their 50-file cap; the oldest diff
+    /// goes instead. Diffs on, through the main factory.
+    func testSavedPageDiffs_haveTheirOwnStoreAndCap_andNeverPushOutPageReads() throws {
         let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let diffsDir = tmpDir.appendingPathComponent("page-diffs")
         let now = Date(timeIntervalSince1970: 1_700_000_000)
-        for i in 0 ..< 49 {
-            try plant("MCPUUID00001-read_page-\(i).json", in: readsDir, modified: now.addingTimeInterval(Double(i) - 100))
+        for i in 0 ..< 50 {
+            try plant("MCPUUID00001-read_page-\(i).json", in: readsDir, modified: now.addingTimeInterval(Double(i) - 200))
+        }
+        for i in 0 ..< 19 {
+            try plant("MCPUUID00001-pageDiff-\(i).txt", in: diffsDir, modified: now.addingTimeInterval(Double(i) - 100))
         }
         let d = try dispatcher(returning: .object(["applied": .bool(true)]), readsDir: readsDir, pageDiffs: true)
         d.inlineTextLimit = 100  // every diff is over what is left
@@ -1610,19 +1630,22 @@ final class SavedOutputStoreTests: XCTestCase {
         guard case let .object(firstFields) = first, case let .string(firstPath)? = firstFields["pageDiffPath"] else {
             return XCTFail("not saved: \(first)")
         }
-        XCTAssertEqual(try names(in: readsDir).count, 50, "49 trees + 1 diff: at the cap, nothing removed")
-        XCTAssertTrue(try names(in: readsDir).contains("MCPUUID00001-read_page-0.json"))
+        XCTAssertTrue(firstPath.hasPrefix(diffsDir.path), firstPath)
+        XCTAssertEqual(try names(in: diffsDir).count, 20, "19 diffs + 1: at the cap, nothing removed")
+        XCTAssertTrue(try names(in: diffsDir).contains("MCPUUID00001-pageDiff-0.txt"))
 
         let second = try awaitCall(d, name: "form_input", params: params)
         guard case let .object(secondFields) = second, case let .string(secondPath)? = secondFields["pageDiffPath"] else {
             return XCTFail("not saved: \(second)")
         }
-        let left = try names(in: readsDir)
-        XCTAssertEqual(left.count, 50)
-        XCTAssertFalse(left.contains("MCPUUID00001-read_page-0.json"), "the oldest file, a read_page tree, is pruned")
-        XCTAssertTrue(left.contains("MCPUUID00001-read_page-1.json"))
-        XCTAssertTrue(left.isSuperset(of: [URL(fileURLWithPath: firstPath).lastPathComponent,
-                                           URL(fileURLWithPath: secondPath).lastPathComponent]))
+        let diffs = try names(in: diffsDir)
+        XCTAssertEqual(diffs.count, 20)
+        XCTAssertFalse(diffs.contains("MCPUUID00001-pageDiff-0.txt"), "the oldest diff is pruned")
+        XCTAssertTrue(diffs.isSuperset(of: [URL(fileURLWithPath: firstPath).lastPathComponent,
+                                            URL(fileURLWithPath: secondPath).lastPathComponent]))
+        let reads = try names(in: readsDir)
+        XCTAssertEqual(reads.count, 50, "no page read is pushed out by a diff")
+        XCTAssertTrue(reads.contains("MCPUUID00001-read_page-0.json"))
     }
 
     func testBatch_manyFiledStepsKeepAllTheirFilesPastTheCountCap() throws {

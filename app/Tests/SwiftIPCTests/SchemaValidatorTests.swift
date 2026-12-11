@@ -439,7 +439,7 @@ final class SchemaValidatorTests: XCTestCase {
 
     // MARK: - oneOf (exactly-one-subschema)
     //
-    // Mirrors the snapshot's `form_input.value` overlay:
+    // Mirrors the snapshot's `form_input.value`:
     // oneOf: [string, number, boolean, string[]]. The instance must validate
     // against EXACTLY ONE subschema — zero matches OR more than one is invalid.
 

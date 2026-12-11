@@ -4,12 +4,15 @@
 
 ## What it is
 
-MCP Connector exposes 20 MCP tools that mirror Anthropic's
+MCP Connector exposes 15 MCP tools modelled on Anthropic's
 `mcp__claude-in-chrome__*` connector, but drives Safari instead of Chrome.
-The tools are registered under the prefix `mcp__claude-in-safari__*` and
-have **character-for-character identical** names, descriptions, and JSON
-schemas — so any model that already knows Claude in Chrome can drive this
-connector without prompt changes. Because it's a standard MCP stdio
+The tools are registered under the prefix `mcp__claude-in-safari__*`. Their
+names and parameter schemas match the Chrome connector's wherever the Chrome
+connector has the same tool or parameter (the three tab tools drop its `_mcp`
+suffix, and a few parameters are additions; see
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) "Tool schemas"), so a model that
+already knows Claude in Chrome sends the same calls. The descriptions are
+this project's own. Because it's a standard MCP stdio
 server, any MCP client — Claude Code, Claude Desktop, Codex, opencode,
 Cursor, and others — can drive it.
 
@@ -133,8 +136,11 @@ appear under the `mcp__claude-in-safari__*` prefix.
 
 ## Tools
 
-15 tools. Their names and parameters match the Claude in Chrome connector's;
-their descriptions are this project's own, kept short (see
+15 tools. Their names and parameters match the Claude in Chrome connector's,
+except that `tabs_create`, `tabs_close` and `tabs_context` drop its `_mcp`
+suffix and three parameter schemas are additions (`form_input` `value` as an
+array, `read_network_requests` `excludeHosts` and `details`); their
+descriptions are this project's own, kept short (see
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) "Tool schemas").
 
 | Tool | Category | Status | Notes |

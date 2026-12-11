@@ -1291,7 +1291,43 @@ function computerKeyRepeatTests(): void {
 gatedDescribe('computer param validation (e2e)', () => {
     computerMissingPositionalTest();
     computerBadRefTest();
+    computerOutsideViewportRefusedTest();
 });
+
+/**
+ * left_click at a coordinate above the viewport of a BACKGROUND tab →
+ * `invalid_params` naming the viewport, and the refused call changes nothing
+ * (`docs/PROTOCOL.md` "`computer` coordinates and the viewport guard"): the
+ * window's selected tab stays the one opened last, and the page saw no click.
+ * Under both foreground states, so the native path's resolve hop is covered.
+ */
+function computerOutsideViewportRefusedTest(): void {
+    for(const pathCase of PATH_CASES) {
+        gatedIt(`a left_click outside the viewport is refused and switches no tab — ${pathCase.label}`, async () => {
+            await withTab(
+                async backTab => withTab(async frontTab => expectOutsideViewportRefused(pathCase, backTab, frontTab), `${getBaseUrl()}/basic`),
+                `${getBaseUrl()}/click?case=outside-${pathCase.app}`
+            );
+        });
+    }
+}
+
+/** Under `pathCase`, a left_click above the viewport of `backTab` is refused and leaves `frontTab` selected. */
+async function expectOutsideViewportRefused(pathCase: PathCase, backTab: number, frontTab: number): Promise<void> {
+    await waitForTitle(backTab, 'E2E Click');
+    await waitForTitle(frontTab, 'E2E Basic Page');
+    lastForeground = activateAppFront(pathCase.app);
+    const res = await getClient().callTool('computer', { action: 'left_click', coordinate: [10, -5], tabId: backTab });
+    const data = expectToolError(res, 'invalid_params') as { coordinate?: unknown, viewport?: unknown };
+    expect(res.text).toContain('computer.left_click: coordinate (10, -5) is outside the viewport');
+    expect(data.coordinate).toEqual([10, -5]);
+    expect(data.viewport).toBeDefined();
+
+    const context = expectOk(await getClient().callTool('tabs_context', {})) as { tabs: { tabId: number, active: boolean }[] };
+    expect(context.tabs.find(t => t.tabId === backTab)?.active).toBe(false);
+    expect(context.tabs.find(t => t.tabId === frontTab)?.active).toBe(true);
+    expect(await readBackNumber(backTab, 'window.__e2eClicks')).toBe(0);
+}
 
 /**
  * left_click with neither ref nor coordinate → `invalid_params`. This is a

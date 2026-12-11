@@ -20,7 +20,7 @@
  * `globalThis.__csc_ref_registry__v3` is invisible to hostile pages.
  */
 
-import { InternalError, InvalidParamsError } from '../../errors';
+import { InternalError, InvalidParamsError, TabNotFoundError } from '../../errors';
 import {
     type ExecuteScriptBrowserApi,
     FULL_OUTPUT_MAX,
@@ -107,9 +107,9 @@ interface ReadPageSnapshot {
     documentId: number
     /** SHA-256 (hex) of `lines` (`hashLines`). */
     hash:       string
-    /** The tab's `status` was `loading` when it was probed, just before the walk. */
+    /** The tab's `status` was `loading` when it was read, right after the walk. */
     loading:    boolean
-    /** The tab's own URL from that probe (`''` when the tab reports none). */
+    /** The tab's own URL from that read (`''` when the tab reports none). */
     tabUrl:     string
 }
 
@@ -347,19 +347,26 @@ async function runAllocating<T extends object, A>(
 async function walkPage(
     deps: DomHandlerDeps,
     tabId: number,
-    walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>,
-    limits?: RefHwmCallLimits
+    walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>
 ): Promise<InjectedReadPageResult> {
-    return deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
-        const args: InjectedReadPageArgs = {
-            ...walk,
-            maxChars:   FULL_OUTPUT_MAX,
-            hwm,
-            deadlineMs: deps.walkDeadlineMs ?? DEFAULT_WALK_DEADLINE_MS,
-            maxRefs:    READ_PAGE_REF_RESERVE,
-        };
-        return runAllocating(deps, 'read_page', tabId, readPageInjected, args);
-    }, limits);
+    return deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, hwm => walkInTurn(deps, tabId, walk, hwm));
+}
+
+/** The walk of a `read_page` allocation turn given the mark `hwm`. */
+function walkInTurn(
+    deps: DomHandlerDeps,
+    tabId: number,
+    walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>,
+    hwm: number
+): Promise<InjectedReadPageResult> {
+    const args: InjectedReadPageArgs = {
+        ...walk,
+        maxChars:   FULL_OUTPUT_MAX,
+        hwm,
+        deadlineMs: deps.walkDeadlineMs ?? DEFAULT_WALK_DEADLINE_MS,
+        maxRefs:    READ_PAGE_REF_RESERVE,
+    };
+    return runAllocating(deps, 'read_page', tabId, readPageInjected, args);
 }
 
 /**
@@ -383,8 +390,29 @@ const SNAPSHOT_LIMITS: RefHwmCallLimits = {
     turnMaxMs: 5000,
 };
 
-/** The tab's `status` and `url` from the one tab probe (`requireTab`). */
-function tabLoadState(tab: object): { loading: boolean, tabUrl: string } {
+/** A tab's `status` and `url`, as a snapshot reports them. */
+interface TabLoadState {
+    loading: boolean
+    tabUrl:  string
+}
+
+/**
+ * The tab's `status` and `url`, read through the shared probe
+ * (`requireTab`), or the probe's `TabNotFoundError` as a value when the tab
+ * is gone. Returned rather than thrown so a walk that has finished still
+ * ends its allocation turn normally (its counter folded in, nothing
+ * reserved); the caller throws it once the turn is over.
+ */
+async function tabLoadState(deps: DomHandlerDeps, tabId: number): Promise<TabLoadState | TabNotFoundError> {
+    let tab: object;
+    try {
+        tab = await requireTab(deps.browser.tabs, 'read_page', tabId);
+    } catch (err) {
+        if(err instanceof TabNotFoundError) {
+            return err;
+        }
+        throw err;
+    }
     const { status, url } = tab as { status?: unknown, url?: unknown };
     return { loading: status === 'loading', tabUrl: typeof url === 'string' ? url : '' };
 }
@@ -392,13 +420,29 @@ function tabLoadState(tab: object): { loading: boolean, tabUrl: string } {
 /**
  * The app's page-diff snapshot hop: the whole page (`filter: 'all'`, the
  * deepest walk the handler allows, never re-rooted) printed one node per line,
- * with refs, and whether the tab was loading (and where) just before the walk.
+ * with refs, and the tab's `status` and `url` read right after the walk.
  * When `since` equals the new hash the page has not changed since that
  * snapshot, and `unchanged: true` is returned instead of the lines.
+ *
+ * The tab is read twice through the one shared probe (`requireTab`): before
+ * the allocation turn, only for its existence, so a tab that is already gone
+ * is `tab_not_found` without the turn raising the ref mark by `read_page`'s
+ * reserve (a walk that fails in the page does raise it: Safari's rejection
+ * does not prove the page numbered nothing); then inside the turn, right
+ * after the walk, for its `status` and `url`, so the URL reported is never
+ * older than the document walked. A tab that closes between the walk and
+ * the second read is `tab_not_found` too, after the turn has folded in the
+ * walk's counter.
  */
 async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string | undefined): Promise<ReadPageSnapshot> {
-    const tab = tabLoadState(await requireTab(deps.browser.tabs, 'read_page', tabId));
-    const walked = await walkPage(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined }, SNAPSHOT_LIMITS);
+    await requireTab(deps.browser.tabs, 'read_page', tabId);
+    const { walked, tab } = await deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
+        const result = await walkInTurn(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined }, hwm);
+        return { walked: result, tab: await tabLoadState(deps, tabId), counter: result.counter };
+    }, SNAPSHOT_LIMITS);
+    if(tab instanceof TabNotFoundError) {
+        throw tab;
+    }
     const printed = printTreeLines(walked.root, FULL_OUTPUT_MAX);
     const hash = await hashLines(printed.text);
     const common = {

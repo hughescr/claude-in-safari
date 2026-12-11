@@ -405,6 +405,45 @@ describe('computer', () => {
             expect(call.args).toEqual([{ points: [[10, -5]] }]);
         });
 
+        /** A browser with a `tabs.update` that records each activation, in order with the injections. */
+        function recordingActivations(stub: () => unknown): { browser: FakeBrowser, order: string[] } {
+            const order: string[] = [];
+            const browser = makeBrowser({
+                executeScriptStub: (call) => {
+                    order.push(call.fnName);
+                    return stub();
+                },
+            });
+            (browser.tabs as Record<string, unknown>).update = function(this: unknown, tabId: number, props: { active?: boolean }) {
+                order.push(`update ${tabId.toString()} active=${String(props.active)}`);
+                return Promise.resolve({});
+            };
+            return { browser, order };
+        }
+
+        it('is refused on the native path before the tab is activated: a refused call switches no tab', async () => {
+            const { browser, order } = recordingActivations(() => ({ found: true, outsideViewport: SIZE }));
+            const handler = buildComputerHandler({ browser, refHwm });
+            for(const params of [
+                { action: 'left_click', coordinate: [10, -5] },
+                { action: 'left_click_drag', start_coordinate: [5, -40], coordinate: [5, 5] },
+                { action: 'scroll', coordinate: [-1, 5], scroll_direction: 'down' },
+            ]) {
+                const err = await handler({ tabId: 1, ...params, _resolveOnly: true }).catch((e: unknown) => e);
+                expect(err).toBeInstanceOf(InvalidParamsError);
+            }
+            expect(order).toEqual(['windowScreenOriginInjected', 'windowScreenOriginInjected', 'windowScreenOriginInjected']);
+        });
+
+        it('checks the points before activating, then reads the screen origin after', async () => {
+            const { browser, order } = recordingActivations(() => ({ found: true, screenX: 100, screenY: 50 }));
+            const result = await buildComputerHandler({ browser, refHwm })({
+                action: 'left_click', tabId: 1, coordinate: [10, 20], _resolveOnly: true,
+            });
+            expect(order).toEqual(['windowScreenOriginInjected', 'update 1 active=true', 'windowScreenOriginInjected']);
+            expect(result.screenCoordinate).toEqual([110, 70]);
+        });
+
         it('sends a drag\'s both ends to the resolve hop\'s check', async () => {
             const browser = makeBrowser({ executeScriptStub: () => ({ found: true, screenX: 0, screenY: 0 }) });
             await buildComputerHandler({ browser, refHwm })({

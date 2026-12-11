@@ -127,6 +127,36 @@ gatedDescribe('pageDiff', () => {
         }, `${getBaseUrl()}/basic`);
     });
 
+    // A same-document URL change keeps the document, so the call is diffed
+    // as usual: the tab's URL and the document's agree again by the time the
+    // "after" read is taken, and the added element shows as a `+` line.
+    for(const [label, change, id] of [
+        ['history.pushState', 'history.pushState({}, "", "/basic?route=2");', 'diffPushState'],
+        ['a location.hash change', 'location.hash = "section2";', 'diffHash'],
+    ] as const) {
+        gatedIt(`${label} during the call is diffed normally, not reported as a new page`, async () => {
+            await withTab(async (tabId) => {
+                await waitForTitle(tabId, 'E2E Basic Page');
+                const data = expectOk(await getClient().callTool('javascript_tool', {
+                    action: 'javascript_exec',
+                    text:   [
+                        change,
+                        'const b = document.createElement("button");',
+                        `b.id = "${id}";`,
+                        'b.textContent = "Added after a route change";',
+                        'document.body.appendChild(b);',
+                        '"changed"',
+                    ].join(' '),
+                    tabId,
+                })) as DiffData;
+                expect(data.pageDiff).toMatch(/^\[diff — (?:<1|\d+)% changed\]\n/);
+                const added = changedLines(data.pageDiff ?? '').filter(l => l.sign === '+');
+                const button = added.find(l => (l.node.attributes as Record<string, unknown> | undefined)?.id === id);
+                expect(button?.node.tagName).toBe('BUTTON');
+            }, `${getBaseUrl()}/basic`);
+        });
+    }
+
     gatedIt('navigate has no pageDiff', async () => {
         await withTab(async (tabId) => {
             const data = expectOk(await getClient().callTool('navigate', { url: `${getBaseUrl()}/basic2`, tabId })) as DiffData;

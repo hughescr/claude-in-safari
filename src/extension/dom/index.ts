@@ -15,7 +15,6 @@ export {
 export type { PersistedRefHwm, RefHwmClock, RefHwmStorage, RefHwmStore, RefHwmTimer } from './ref-hwm';
 export {
     REF_HWM_CALL_BUDGET_MS,
-    REF_HWM_DEFAULT_LIMITS,
     REF_HWM_LOAD_WAIT_MS,
     REF_HWM_RUN_WAIT_MS,
     REF_HWM_TURN_MAX_MS,

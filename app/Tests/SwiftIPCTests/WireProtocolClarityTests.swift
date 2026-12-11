@@ -82,9 +82,9 @@ final class WireProtocolClarityTests: XCTestCase {
         }
     }
 
-    /// Arguments are checked against the served schema, including its two
+    /// Arguments are checked against the served schema, including its three
     /// additions over the Chrome connector's: `read_network_requests.details`
-    /// and the `string[]` arm of `form_input.value`.
+    /// and `.excludeHosts`, and the `string[]` arm of `form_input.value`.
     func testArgumentsAreCheckedAgainstTheServedSchema() throws {
         let registry = try ToolRegistry(bundle: .main)
         XCTAssertNil(registry.argumentProblem(name: "read_network_requests",
@@ -98,6 +98,12 @@ final class WireProtocolClarityTests: XCTestCase {
             name: "read_network_requests",
             arguments: .object(["tabId": .int(1), "details": .string("bogus")])))
         XCTAssertTrue(bogus.hasPrefix("Invalid params for tool 'read_network_requests': details:"), bogus)
+        XCTAssertNil(registry.argumentProblem(
+            name: "read_network_requests",
+            arguments: .object(["tabId": .int(1), "excludeHosts": .array([.string("*.ads.test")])])))
+        XCTAssertNotNil(registry.argumentProblem(
+            name: "read_network_requests",
+            arguments: .object(["tabId": .int(1), "excludeHosts": .array([.int(1)])])))
 
         XCTAssertNil(registry.argumentProblem(
             name: "form_input",

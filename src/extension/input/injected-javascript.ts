@@ -118,6 +118,22 @@ function convertFunction(v: unknown): string {
 }
 
 /**
+ * The key of a cut object's marker: `"[Truncated]"`, or, when the kept keys
+ * already include it (or the page added it to `Object.prototype`), the first
+ * free one of `"[Truncated 2]"`, `"[Truncated 3]"`, …, so the marker never
+ * overwrites a real key.
+ */
+function truncationKey(out: Record<string, unknown>): string {
+    let n = 1;
+    let key = '[Truncated]';
+    while(key in out) {
+        n += 1;
+        key = `[Truncated ${n.toString()}]`;
+    }
+    return key;
+}
+
+/**
  * The longest leading part of `s` whose UTF-8 encoding fits `maxBytes`.
  * `TextEncoder.encodeInto` writes whole code points only (never half a
  * surrogate pair or a partial multi-byte sequence) and reports how many
@@ -448,8 +464,8 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
 
         /**
          * An object's first {@link SERIALIZE_MAX_KEYS} own keys; when it has
-         * more, a last key `"[Truncated]"` says how many were left out, so a
-         * cut object never passes for a whole one.
+         * more, a last key ({@link truncationKey}) says how many were left
+         * out, so a cut object never passes for a whole one.
          */
         function walkObject(v: object, depth: number): unknown {
             let allKeys: string[];
@@ -470,7 +486,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                 out[key] = walk(propValue, depth + 1);
             }
             if(allKeys.length > SERIALIZE_MAX_KEYS) {
-                out['[Truncated]'] = `${(allKeys.length - SERIALIZE_MAX_KEYS).toString()} more keys`;
+                out[truncationKey(out)] = `${(allKeys.length - SERIALIZE_MAX_KEYS).toString()} more keys`;
             }
             return out;
         }

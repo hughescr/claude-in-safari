@@ -948,6 +948,9 @@ async function doClick(
  * per-tab screen-position.
  *
  * For each invocation the resolve hop:
+ *   0. For supplied coordinates, refuses any point outside the viewport
+ *      before anything else ({@link refuseOutsideViewportBeforeActivating}),
+ *      so a refused call does not switch tabs.
  *   1. Activates the target tab via `chrome.tabs.update({active: true})`
  *      so `window.screenX/Y` reflects the right tab. `active` does NOT
  *      bring Safari to the foreground (`focused: true` would — we
@@ -993,6 +996,7 @@ async function doResolveOnly(
     // this side-effect — otherwise the verify would re-activate the
     // requested tab and always "succeed" even when focus was stolen.
     if(params.skipActivate !== true) {
+        await refuseOutsideViewportBeforeActivating(params, deps);
         try {
             const tabsUpdate = findTabsUpdate(deps.browser);
             if(tabsUpdate !== undefined) {
@@ -1265,6 +1269,25 @@ async function injectRefCoordinate(
         screenX: result.screenX,
         screenY: result.screenY,
     };
+}
+
+/**
+ * Refuse a coordinate-based pointer resolve whose points lie outside the
+ * viewport BEFORE the resolve hop activates the tab, so a refused call
+ * changes nothing (not even which tab is selected). The check is the same
+ * injected function and `rejectOutsideViewport` the hop runs after the
+ * activation, against the tab's viewport as it is now: the size the JS
+ * fallback path checks too, since it never activates the tab. A ref-based
+ * resolve has no points of its own (they come from the element's box) and
+ * needs no pre-check. Costs one extra injection per coordinate-based native
+ * pointer call; the later one still reads the screen origin after the
+ * activation.
+ */
+async function refuseOutsideViewportBeforeActivating(params: ComputerParams, deps: ComputerHandlerDeps): Promise<void> {
+    if(typeof params.ref === 'string' || pointerPoints(params).length === 0) {
+        return;
+    }
+    await injectWindowScreenOrigin(params, deps);
 }
 
 /**

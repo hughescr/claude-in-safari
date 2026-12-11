@@ -579,9 +579,9 @@ app/
 │   ├── WorkerStartup.swift              # Worker startup: serve first, sweep stale sockets afterwards
 │   ├── WorkerXPCListener.swift          # MachServices wakeup seam (demand-launch)
 │   ├── com.rungie.claude-in-safari.worker.plist  # SMAppService LaunchAgent (→ Contents/Library/LaunchAgents/)
-│   ├── ToolRegistry.swift               # Snapshot loader; Safari description notes and schema overlays
+│   ├── ToolRegistry.swift               # Snapshot loader; serves it as it is; argument check (argumentProblem)
 │   ├── ToolDispatcher.swift             # Routes calls to native bridges or the extension; batch loop; result post-processing
-│   ├── SavedOutputStore.swift           # The one file-saving path: screenshots/ + page-reads/ + recordings/ in Caches
+│   ├── SavedOutputStore.swift           # The one file-saving path: screenshots/ + page-reads/ + page-diffs/ + recordings/ in Caches
 │   ├── GifExport.swift                  # gif_creator export: saves the extension's _gifData GIF (recordings/)
 │   ├── IPCMailbox.swift                 # Unix-socket server
 │   ├── FirstLaunch.swift                # ~/.claude.json onboarding
