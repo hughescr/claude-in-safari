@@ -148,6 +148,11 @@ hermetic:
   Otherwise it asserts unconditionally.
 - The `resize_window` test resizes the Safari window of its own tab and puts
   it back at its original size afterwards. The window keeps its position.
+- `page-diff.e2e.test.ts` asserts `pageDiff`, which reads the page 400 ms after
+  the action. Its link-click case expects the new page to have replaced the old
+  one within that time; the loopback fixture server is fast enough for that,
+  but a slow machine can see the old page instead (the test then fails rather
+  than passing on either outcome).
 
 ## Layout
 

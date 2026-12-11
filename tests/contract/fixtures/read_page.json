@@ -202,6 +202,67 @@
       }
     },
     {
+      "name": "snapshot",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000046",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 1,
+          "_snapshot": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000046",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "lines": "{\"refId\":\"ref_1\",\"tagName\":\"BODY\",\"role\":\"\",\"name\":\"\",\"attributes\":{}}",
+          "lineCount": 1,
+          "truncated": false,
+          "url": "https://example.com",
+          "title": "Example",
+          "documentId": 1700000000123.25,
+          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "snapshot-unchanged",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000047",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 1,
+          "_snapshot": true,
+          "_since": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000047",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "unchanged": true,
+          "lineCount": 1,
+          "truncated": false,
+          "url": "https://example.com",
+          "title": "Example",
+          "documentId": 1700000000123.25,
+          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
       "name": "invariant-violation",
       "request": {
         "v": 2,

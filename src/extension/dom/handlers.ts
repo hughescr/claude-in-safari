@@ -53,6 +53,7 @@ import {
     readPageInjected
 } from './injected-read-page';
 import { installRefRegistry } from './injected-ref-registry';
+import { hashLines, printTreeLines } from './tree-lines';
 
 /** Slice of `browser.scripting` we depend on. */
 export type DomBrowserApi = ExecuteScriptBrowserApi;
@@ -79,6 +80,31 @@ interface ReadPageParams {
     filter?:   'interactive' | 'all'
     maxChars?: number
     refId?:    string
+    /**
+     * Set by the app's page-diff snapshot hop (`_snapshot: true`, with
+     * `_since: <hash>` on the "after" hop); never by an MCP client, whose
+     * `_`-prefixed arguments the app strips (`MCPServer.sanitizeMCPArguments`).
+     */
+    snapshot?: { since?: string }
+}
+
+/**
+ * A page-diff snapshot (`_snapshot: true`): the whole page printed one node
+ * per line (`printTreeLines`), cut at `FULL_OUTPUT_MAX` characters on a line
+ * boundary. With `_since` equal to `hash`, `unchanged: true` replaces `lines`.
+ */
+interface ReadPageSnapshot {
+    lines?:     string
+    unchanged?: true
+    lineCount:  number
+    /** The walk or the printout stopped early. */
+    truncated:  boolean
+    url:        string
+    title:      string
+    /** The walked document's `performance.timeOrigin`. */
+    documentId: number
+    /** SHA-256 (hex) of `lines` (`hashLines`). */
+    hash:       string
 }
 
 /**
@@ -197,6 +223,21 @@ function validateReadPageFields(depth: unknown, filter: unknown, maxChars: unkno
     }
 }
 
+/** The app's snapshot sentinels (`_snapshot`, `_since`), validated. */
+function parseSnapshotFields(raw: Record<string, unknown>): ReadPageParams['snapshot'] {
+    const { _snapshot: snapshot, _since: since } = raw;
+    if(snapshot !== undefined && typeof snapshot !== 'boolean') {
+        throw new InvalidParamsError('read_page: _snapshot must be a boolean', { received: snapshot });
+    }
+    if(since !== undefined && typeof since !== 'string') {
+        throw new InvalidParamsError('read_page: _since must be a string', { received: since });
+    }
+    if(snapshot !== true) {
+        return undefined;
+    }
+    return since === undefined ? {} : { since };
+}
+
 function parseReadPageParams(raw: unknown): ReadPageParams {
     if(!isObject(raw)) {
         throw new InvalidParamsError('read_page: params must be an object');
@@ -206,7 +247,8 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
         throw new InvalidParamsError('read_page: tabId must be an integer', { received: tabId });
     }
     validateReadPageFields(depth, filter, maxChars, refId);
-    const out: ReadPageParams = { tabId };
+    const snapshot = parseSnapshotFields(raw);
+    const out: ReadPageParams = snapshot === undefined ? { tabId } : { tabId, snapshot };
     if(typeof depth === 'number') {
         // Clamp to MAX_DEPTH at the boundary. Documented as silent (not
         // rejected) so a buggy model that passes `depth: 1_000_000` doesn't
@@ -291,25 +333,73 @@ async function runAllocating<T extends object, A>(
     return second;
 }
 
-export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown) => Promise<ReadPageResult> {
-    return async (rawParams: unknown): Promise<ReadPageResult> => {
+/**
+ * One `read_page` walk, with refs, up to the full-output size. The walk can
+ * number elements, so it runs as an allocation: one at a time, and the new
+ * mark is persisted before the result goes back.
+ */
+async function walkPage(
+    deps: DomHandlerDeps,
+    tabId: number,
+    walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>
+): Promise<InjectedReadPageResult> {
+    return deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
+        const args: InjectedReadPageArgs = {
+            ...walk,
+            maxChars:   FULL_OUTPUT_MAX,
+            hwm,
+            deadlineMs: deps.walkDeadlineMs ?? DEFAULT_WALK_DEADLINE_MS,
+            maxRefs:    READ_PAGE_REF_RESERVE,
+        };
+        return runAllocating(deps, 'read_page', tabId, readPageInjected, args);
+    });
+}
+
+/**
+ * The app's page-diff snapshot hop: the whole page (`filter: 'all'`, the
+ * deepest walk the handler allows, never re-rooted) printed one node per line,
+ * with refs. When `since` equals the new hash the page has not changed since
+ * that snapshot, and `unchanged: true` is returned instead of the lines.
+ */
+async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string | undefined): Promise<ReadPageSnapshot> {
+    const walked = await walkPage(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined });
+    const printed = printTreeLines(walked.root, FULL_OUTPUT_MAX);
+    const hash = await hashLines(printed.text);
+    const common = {
+        lineCount:  printed.lineCount,
+        truncated:  walked.truncated || printed.truncated,
+        url:        walked.url,
+        title:      walked.title,
+        documentId: walked.documentId,
+        hash,
+    };
+    return since === hash ? { unchanged: true, ...common } : { lines: printed.text, ...common };
+}
+
+/**
+ * The `read_page` handler. Params carrying `_snapshot: true` (the app's
+ * page-diff hop) get a {@link ReadPageSnapshot}; any other params a
+ * {@link ReadPageResult}.
+ */
+export interface ReadPageHandler {
+    (params: { _snapshot: true } & Record<string, unknown>): Promise<ReadPageSnapshot>
+    (params: unknown): Promise<ReadPageResult>
+}
+
+export function buildReadPageHandler(deps: DomHandlerDeps): ReadPageHandler {
+    // boundary cast: one implementation serves both overloads of `ReadPageHandler`; which result it returns is decided by the `_snapshot` sentinel at run time, as the overloads state.
+    return (async (rawParams: unknown): Promise<ReadPageResult | ReadPageSnapshot> => {
         const parsed = parseReadPageParams(rawParams);
         const { tabId, refId } = parsed;
-        // One walk, with refs, up to the full-output size; whether the tree
-        // goes inline is decided afterwards from its measured JSON. The walk
-        // can number elements, so it runs as an allocation: one at a time,
-        // and the new mark is persisted before the result goes back.
-        const result = await deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
-            const args: InjectedReadPageArgs = {
-                depth:      parsed.depth ?? DEFAULT_DEPTH,
-                filter:     parsed.filter ?? 'all',
-                maxChars:   FULL_OUTPUT_MAX,
-                rootRef:    refId === undefined ? undefined : refNumber(refId),
-                hwm,
-                deadlineMs: deps.walkDeadlineMs ?? DEFAULT_WALK_DEADLINE_MS,
-                maxRefs:    READ_PAGE_REF_RESERVE,
-            };
-            return runAllocating(deps, 'read_page', tabId, readPageInjected, args);
+        if(parsed.snapshot !== undefined) {
+            return readSnapshot(deps, tabId, parsed.snapshot.since);
+        }
+        // Whether the tree goes inline is decided afterwards from its
+        // measured JSON.
+        const result = await walkPage(deps, tabId, {
+            depth:   parsed.depth ?? DEFAULT_DEPTH,
+            filter:  parsed.filter ?? 'all',
+            rootRef: refId === undefined ? undefined : refNumber(refId),
         });
         if(result.error !== undefined && refId !== undefined) {
             // The root ref did not resolve; the walk did not fall back to
@@ -317,7 +407,7 @@ export function buildReadPageHandler(deps: DomHandlerDeps): (params: unknown) =>
             throw refMissError('read_page', refId, tabId, deps.refHwm.get(), result.error);
         }
         return shapeReadPageResult(result, parsed.maxChars ?? DEFAULT_MAX_CHARS);
-    };
+    }) as ReadPageHandler;
 }
 
 /**

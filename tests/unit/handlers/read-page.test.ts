@@ -28,11 +28,12 @@ function node(n: number, name = '', children: TreeNode[] = [], attributes: Recor
 }
 
 interface WalkExtras {
-    truncated?: boolean
-    url?:       string
-    title?:     string
-    counter?:   number
-    error?:     'element-not-found' | 'disconnected'
+    truncated?:  boolean
+    url?:        string
+    title?:      string
+    counter?:    number
+    documentId?: number
+    error?:      'element-not-found' | 'disconnected'
 }
 
 /** What `readPageInjected` returns, as `executeScript` frames. */
@@ -772,5 +773,105 @@ describe('read_page with the real page function and find (shared registry, no se
         const fresh = await read({ tabId: 1 });
         expect(refsOf(fresh.root)).toEqual(['ref_5', 'ref_6', 'ref_7', 'ref_8']);
         expect(refHwm.get()).toBe(8);
+    });
+});
+
+// ───────────────────── page-diff snapshot hop (`_snapshot`) ─────────────────────
+
+describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
+    const DOCUMENT_ID = 1_700_000_000_123.25;
+    const tree = node(1, 'body', [node(2, 'a', [node(3, 'b\nc')]), node(4, 'd')]);
+    const expectedLines = [
+        '{"refId":"ref_1","tagName":"DIV","role":"div","name":"body","attributes":{}}',
+        '  {"refId":"ref_2","tagName":"DIV","role":"div","name":"a","attributes":{}}',
+        String.raw`    {"refId":"ref_3","tagName":"DIV","role":"div","name":"b\nc","attributes":{}}`,
+        '  {"refId":"ref_4","tagName":"DIV","role":"div","name":"d","attributes":{}}',
+    ].join('\n');
+
+    it('walks the whole page with filter all and the deepest depth, whatever else the params say', async () => {
+        const { handler, calls } = readerFor(tree, { documentId: DOCUMENT_ID });
+        await handler({ tabId: 1, _snapshot: true, depth: 2, filter: 'interactive', ref_id: 'ref_9', max_chars: 10 });
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.args[0]).toEqual({
+            depth:      100,
+            filter:     'all',
+            maxChars:   FULL_OUTPUT_MAX,
+            rootRef:    undefined,
+            hwm:        0,
+            deadlineMs: 3000,
+            maxRefs:    106_484,
+        });
+    });
+
+    it('allocates like read_page: the global mark goes in as hwm and the page counter is folded back', async () => {
+        refHwm.observe(30);
+        const { handler, calls } = readerFor(tree, { counter: 34, documentId: DOCUMENT_ID });
+        await handler({ tabId: 1, _snapshot: true });
+        expect((calls[0]?.args[0] as { hwm: number }).hwm).toBe(30);
+        expect(refHwm.get()).toBe(34);
+    });
+
+    it('returns exactly lines, lineCount, truncated, url, title, documentId and hash', async () => {
+        const { handler } = readerFor(tree, { documentId: DOCUMENT_ID });
+        const snap = await handler({ tabId: 1, _snapshot: true });
+        expect(sortedKeys(snap)).toEqual(['documentId', 'hash', 'lineCount', 'lines', 'title', 'truncated', 'url']);
+        expect(snap).toEqual({
+            lines:      expectedLines,
+            lineCount:  4,
+            truncated:  false,
+            url:        URL_OF_PAGE,
+            title:      'Example',
+            documentId: DOCUMENT_ID,
+            hash:       new Bun.CryptoHasher('sha256').update(expectedLines).digest('hex'),
+        });
+    });
+
+    it('with _since equal to the new hash returns unchanged: true and no lines', async () => {
+        const { handler } = readerFor(tree, { documentId: DOCUMENT_ID });
+        const first = await handler({ tabId: 1, _snapshot: true });
+        const again = await handler({ tabId: 1, _snapshot: true, _since: first.hash });
+        expect(again).toEqual({
+            unchanged:  true,
+            lineCount:  4,
+            truncated:  false,
+            url:        URL_OF_PAGE,
+            title:      'Example',
+            documentId: DOCUMENT_ID,
+            hash:       first.hash,
+        });
+        const changed = await handler({ tabId: 1, _snapshot: true, _since: 'not-the-hash' });
+        expect(changed.lines).toBe(expectedLines);
+        expect(changed.unchanged).toBeUndefined();
+    });
+
+    it('is truncated when the walk stopped early', async () => {
+        const { handler } = readerFor(tree, { truncated: true, documentId: DOCUMENT_ID });
+        const snap = await handler({ tabId: 1, _snapshot: true });
+        expect(snap.truncated).toBe(true);
+        expect(snap.lineCount).toBe(4);
+    });
+
+    it('prints no lines for a page with no tree', async () => {
+        const { handler } = readerFor(null, { documentId: DOCUMENT_ID });
+        const snap = await handler({ tabId: 1, _snapshot: true });
+        expect(snap).toMatchObject({ lines: '', lineCount: 0, truncated: false });
+    });
+
+    it('is TabNotFoundError for a missing tab', async () => {
+        const browser = createMockBrowserApi({ executeScriptStub: () => Promise.reject(missingTabError(99)) });
+        const handler = buildReadPageHandler({ browser, refHwm });
+        await expect(handler({ tabId: 99, _snapshot: true })).rejects.toBeInstanceOf(TabNotFoundError);
+    });
+
+    it('refuses a non-boolean _snapshot or a non-string _since', async () => {
+        const { handler } = readerFor(tree);
+        await expect(handler({ tabId: 1, _snapshot: 'yes' })).rejects.toBeInstanceOf(InvalidParamsError);
+        await expect(handler({ tabId: 1, _snapshot: true, _since: 5 })).rejects.toBeInstanceOf(InvalidParamsError);
+    });
+
+    it('_snapshot: false is an ordinary read_page', async () => {
+        const { handler } = readerFor(tree);
+        const result = await handler({ tabId: 1, _snapshot: false });
+        expect(result.root).toEqual(tree);
     });
 });

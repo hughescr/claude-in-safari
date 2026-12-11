@@ -160,10 +160,45 @@ final class ToolRegistry {
         + "ends, and can be removed sooner, oldest first: once about 1 hour old, when this session has saved more "
         + "than 50, or when all sessions' saved results pass 100 MB in total, so read them soon."
 
+    /// The tools whose served description carries `pageDiffNote`: those whose
+    /// calls can carry `pageDiff` (`ToolDispatcher.actingTabId`), and
+    /// `browser_batch`.
+    static let pageDiffNoteTools: Set<String> = ToolDispatcher.pageDiffTools.union(["computer", "browser_batch"])
+
+    /// The `pageDiff` result field, stated once for every tool that can carry
+    /// it. Appended by `applyAddendum`, before `inlineLimitNote`.
+    static let pageDiffNote: String = {
+        let actions = ToolDispatcher.pageDiffComputerActions.sorted().map { "`\($0)`" }.joined(separator: ", ")
+        let tools = ToolDispatcher.pageDiffTools.sorted().map { "`\($0)`" }.joined(separator: ", ")
+        return "A call that acts on a page (`computer` \(actions); \(tools); or a `browser_batch` with at least one "
+            + "such step) returns `pageDiff`: a line diff of its tab's page, read once just before the action and "
+            + "once \(ToolDispatcher.settleNanoseconds / 1_000_000) ms after it. The page is read as `read_page` reads "
+            + "it with `filter: \"all\"`, one element per line: two spaces per level of depth, then the node's JSON "
+            + "without `children`; the `refId`s on added and unchanged lines are valid refs. `pageDiff` is "
+            + "`[diff — N% changed]` (N = changed lines over the lines of both reads) followed by the changes: lines "
+            + "prefixed `- ` (removed), `+ ` (added) or two spaces (unchanged), two unchanged lines around each "
+            + "change, hunks separated by `---`; or `(no changes)`. When a read is cut (over 5,000,000 characters, or "
+            + "stopped by the 3-second walk limit), both reads are compared only up to line N, where it was cut (the "
+            + "earlier cut if both were), and the header (or `(no changes)`) adds "
+            + "`tree truncated — changes past line N not shown`. A `browser_batch` gets "
+            + "one diff, from before its "
+            + "first step to after its last (a batch that stops at a failing step included), with one `tab <id>:` "
+            + "section per tab when its steps act on several tabs; a tab that did not exist when the batch began is "
+            + "left out. `pageDiff` uses what is left of the reply-text limit below after the result itself: a diff "
+            + "that does not fit is saved to a plain-text (`.txt`) file, `pageDiff` is then "
+            + "`[diff — N% changed; B bytes; saved to pageDiffPath]`, and `pageDiffPath` (absolute path) and "
+            + "`pageDiffBytes` are added. There is no diff, and `pageDiff` is `[diff skipped: <reason>]`, when the "
+            + "action loaded a new page (the reason gives its URL and title), the tab was closed, the page could not "
+            + "be read before or after the action, or a diff over the limit could not be saved. A call that returns "
+            + "an error has no `pageDiff`. When the result itself is saved to a file, `pageDiff` and its file fields "
+            + "stay in the reply."
+    }()
+
     /// Resolved description used for `tools/list` responses. Returns the
     /// upstream description verbatim, followed (after a blank line) by the
-    /// tool's Safari note: its addendum, if one is registered, and the
-    /// shared `inlineLimitNote`.
+    /// tool's Safari note: its addendum, if one is registered, the shared
+    /// `pageDiffNote` for the tools in `pageDiffNoteTools`, and the shared
+    /// `inlineLimitNote`.
     ///
     /// Unknown tools return `nil` so the caller can choose whether to fall
     /// back to the wire `unknown_tool` error or skip the entry.
@@ -176,9 +211,10 @@ final class ToolRegistry {
     /// callers that already hold a `ToolDefinition`. Pure: same inputs
     /// always produce the same output.
     static func applyAddendum(name: String, base: String) -> String {
-        let note = safariDescriptionAddenda[name].map { $0 + " " + inlineLimitNote }
-            ?? "**Safari note**: " + inlineLimitNote
-        return base + "\n\n" + note
+        var parts = [safariDescriptionAddenda[name] ?? "**Safari note**:"]
+        if pageDiffNoteTools.contains(name) { parts.append(pageDiffNote) }
+        parts.append(inlineLimitNote)
+        return base + "\n\n" + parts.joined(separator: " ")
     }
 
     // MARK: - Safari-specific schema overlays

@@ -244,6 +244,9 @@ final class ToolDispatcherTests: XCTestCase {
             inputBridge: input,
             windowBridge: window
         )
+        // These tests are about the action's own hops; the page-diff
+        // snapshots are tested in `PageDiffDispatchTests`.
+        dispatcher.pageDiffEnabled = false
         // Default override: echo the dispatcher's supplied `coordinate`
         // back as `screenCoordinate` (viewport-origin = screen-origin)
         // and return a stub windowMatchURL. Drag tests get the `start`
@@ -1995,6 +1998,8 @@ final class ToolDispatcherTests: XCTestCase {
 
         let scopedFiles = [
             "ToolDispatcher.swift",
+            "PageDiffDispatch.swift",
+            "PageDiff.swift",
             "Bridges/SafariUIQueries.swift",
             "Bridges/AppleScriptBridge.swift",
             "Bridges/CGEventBridge.swift",
@@ -2496,6 +2501,7 @@ final class ToolDispatcherTests: XCTestCase {
             .appendingPathComponent("ClaudeSafariConnectorTests-\(UUID().uuidString).sock")
         let mailbox = IPCMailbox(socketURL: socketURL, timeoutScheduler: { _, _ in })
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry)
+        dispatcher.pageDiffEnabled = false
         let forwarded = LockedBox<[String]>([])
         dispatcher.dispatchViaSafariOverride = { name, _ in
             forwarded.mutate { $0.append(name) }
@@ -2641,6 +2647,7 @@ final class ToolDispatcherTests: XCTestCase {
             mailbox: mailbox,
             registry: registry
         )
+        dispatcher.pageDiffEnabled = false
         dispatcher.dispatchViaSafariOverride = { _, _ in fakeResult }
         // Point save-to-disk directly at the screenshots dir so tests
         // can inspect exactly what was written without resolving Caches.

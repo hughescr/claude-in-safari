@@ -1,0 +1,69 @@
+/**
+ * The line form of a `read_page` tree that the app diffs before and after an
+ * acting tool call (`pageDiff`; see `docs/PROTOCOL.md` "Result data: page
+ * diff"): one line per node, in document (pre-)order, each line two spaces per
+ * level of depth followed by the node's JSON without `children`.
+ */
+
+import type { InjectedReadPageNode } from './injected-read-page';
+
+/**
+ * A node's own fields, without `children`, in the tree's key order (`refId`,
+ * `tagName`, `role`, `name`, `value`?, `attributes`, `state`?). The one
+ * definition of that order: the size-bounded tree serialiser uses it too.
+ */
+export function nodeFields(node: InjectedReadPageNode): Record<string, unknown> {
+    const own: Record<string, unknown> = { refId: node.refId, tagName: node.tagName, role: node.role, name: node.name };
+    if(node.value !== undefined) {
+        own.value = node.value;
+    }
+    own.attributes = node.attributes;
+    if(node.state !== undefined) {
+        own.state = node.state;
+    }
+    return own;
+}
+
+/** A tree printed by {@link printTreeLines}. */
+export interface TreeLines {
+    /** The lines, joined by `\n` (no trailing newline); `''` for no tree. */
+    text:      string
+    lineCount: number
+    /** True when a node was left out to stay within the size limit. */
+    truncated: boolean
+}
+
+/**
+ * Print `root` one node per line: `'  '.repeat(depth)` then
+ * `JSON.stringify` of the node without `children`. `JSON.stringify` escapes
+ * every line break inside a value, so each node is exactly one line. The text
+ * holds at most `maxChars` characters (JS string length, the joining newlines
+ * included): it stops at the first node whose line does not fit, so it is
+ * always cut on a line boundary, and `truncated` says whether it was.
+ */
+export function printTreeLines(root: InjectedReadPageNode | null, maxChars: number): TreeLines {
+    const lines: string[] = [];
+    let used = 0;
+    let truncated = false;
+    function emit(node: InjectedReadPageNode, depth: number): boolean {
+        const line = '  '.repeat(depth) + JSON.stringify(nodeFields(node));
+        const cost = line.length + (lines.length === 0 ? 0 : 1);
+        if(used + cost > maxChars) {
+            truncated = true;
+            return false;
+        }
+        lines.push(line);
+        used += cost;
+        return node.children.every(child => emit(child, depth + 1));
+    }
+    if(root !== null) {
+        emit(root, 0);
+    }
+    return { text: lines.join('\n'), lineCount: lines.length, truncated };
+}
+
+/** Lower-case hex SHA-256 of `text`'s UTF-8 bytes: a snapshot's `hash`. */
+export async function hashLines(text: string): Promise<string> {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+    return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+}

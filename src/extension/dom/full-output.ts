@@ -5,20 +5,12 @@
  */
 
 import type { InjectedReadPageNode } from './injected-read-page';
+import { nodeFields } from './tree-lines';
 
 /** `{"refId":…,"children":[` — the node's JSON up to its first child. */
 function nodeHead(node: InjectedReadPageNode): string {
-    const own: Record<string, unknown> = { refId: node.refId, tagName: node.tagName, role: node.role, name: node.name };
-    if(node.value !== undefined) {
-        own.value = node.value;
-    }
-    own.attributes = node.attributes;
-    if(node.state !== undefined) {
-        own.state = node.state;
-    }
-    own.children = [];
     // Drop the trailing `]}` so children can be appended.
-    return JSON.stringify(own).slice(0, -2);
+    return JSON.stringify({ ...nodeFields(node), children: [] }).slice(0, -2);
 }
 
 /**

@@ -606,8 +606,9 @@ The retained fields are every top-level field of the result whose value is
 `null`, a boolean, a number, or a string of at most 256 UTF-8 bytes
 (`ToolDispatcher.retainedStringMaxBytes`), except reserved `_` fields; plus,
 whatever their size, the dispatcher's own fields (`path`, `imageNote`,
-`saveError`, `fullOutput*`) and an image `dataUrl` the image budget already
-admitted. Arrays, objects and longer strings are dropped: `url`, `title`,
+`saveError`, `fullOutput*`, `pageDiff*`) and an image `dataUrl` the image
+budget already admitted (`pageDiff` is added after the result is fitted; see
+[Result data: page diff](#result-data-page-diff)). Arrays, objects and longer strings are dropped: `url`, `title`,
 `tabId`, `truncated`, `chars`, `method` or `total` survive; `root`, `text`,
 `requests` or `messages` do not. A result that is not an object keeps nothing.
 
@@ -929,6 +930,103 @@ content from the extension is already within it and is never cut by the app:
 Content longer than the cap is cut and reported with `fullOutputTruncated:
 true`.
 
+## Result data: page diff
+
+After every call that acts on a page, the reply carries `pageDiff`: a line
+diff of the tab's page before vs after the action. The calls that act on a
+page (`ToolDispatcher.pageDiffComputerActions` / `pageDiffTools`):
+
+- `computer` with `left_click`, `right_click`, `double_click`,
+  `triple_click`, `left_click_drag`, `hover`, `scroll`, `scroll_to`, `type`,
+  `key` or `wait`;
+- `form_input`, `file_upload`, `upload_image`, `javascript_tool`,
+  `resize_window`;
+- `browser_batch` with at least one such step.
+
+Every other call (`computer` `screenshot` / `zoom`, `find`, `read_page`,
+`get_page_text`, `tabs_*`, the console and network reads, `navigate`,
+`gif_creator`, `shortcuts_*`, `switch_browser`) makes no snapshot hop and has
+no `pageDiff`.
+
+**Flow.** The app runs it (`ToolDispatcher.runWithPageDiff`,
+`app/ClaudeSafariConnector/PageDiffDispatch.swift`), around the single-tool
+path or the batch loop, so native CGEvent actions and extension actions are
+covered alike:
+
+1. "before" snapshot: one hop per tab;
+2. the action (or every step of the batch);
+3. a 400 ms settle wait (`settleNanoseconds`);
+4. "after" snapshot: one hop per tab whose "before" succeeded, with `_since`
+   set to the "before" hash;
+5. the diff (`PageDiff`, `app/ClaudeSafariConnector/PageDiff.swift`).
+
+That is two round trips per acting call, two per distinct `tabId` among a
+batch's acting steps, and none otherwise. A batch gets one diff, from before
+its first step to after its last (a batch that stops at a failing step
+included), with one `tab <id>:` section per tab when there are several; a
+tab whose "before" hop finds no such tab (one created inside the batch) is
+left out. Each phase is timed and logged on one line (os_log subsystem
+`com.rungie.claude-in-safari`, category `PageDiff`: `before`, `action`,
+`settle`, `after`, `diff` in ms, plus `changed` and `lines`).
+
+**The `_snapshot` hop.** `read_page` with the internal sentinels
+`_snapshot: true` and, on the "after" hop, `_since: <hash>`; the app sends
+only `tabId` with them, with an 8 s response timeout
+(`ToolDispatcher.snapshotTimeout`) instead of the 30 s request timeout. Like
+every `_`-prefixed argument they are stripped from client arguments and batch
+steps (`MCPServer.sanitizeMCPArguments`). The extension walks the whole page
+as an allocation like any `read_page` (`RefHwm.allocate`, the same reserve,
+so the lines carry valid refs), with `filter: "all"` and the deepest depth the
+handler allows (100), and returns:
+
+| Field        | Type    | Meaning |
+|--------------|---------|---------|
+| `lines`      | string  | The tree, one node per line (`printTreeLines`, `src/extension/dom/tree-lines.ts`): two spaces per level of depth, then `JSON.stringify` of the node without `children`, keys in the tree's order. Lines are joined by `\n`; `JSON.stringify` escapes every line break inside a value. At most `FULL_OUTPUT_MAX` (5,000,000) characters, cut on a line boundary. Absent when `unchanged`. |
+| `unchanged`  | `true`  | Only when `_since` equals the new `hash`: the page has not changed, and `lines` is not sent. |
+| `lineCount`  | number  | Lines in the printout. |
+| `truncated`  | boolean | The walk (size or 3 s time limit) or the printout stopped early. |
+| `url`, `title` | string | The document's. |
+| `documentId` | number  | The document's `performance.timeOrigin`: a navigation or reload makes a new one; a page restored by back/forward keeps its own. |
+| `hash`       | string  | Hex SHA-256 of `lines` (computed only in the extension). |
+
+**`pageDiff` values.**
+
+| Value | When |
+|-------|------|
+| `[diff — 25% changed]` then the hunks | The page changed. The percentage is `round(100 × (removed + added) / (before lines + after lines))`. Each hunk line is `- ` (removed), `+ ` (added) or two spaces (unchanged) followed by the snapshot line; two unchanged lines surround each change, hunks whose context meets are merged, and hunks are separated by `---` lines. |
+| `(no changes)` | Nothing changed. |
+| `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath]` | The diff did not fit the reply (see **Size**). |
+| `[diff skipped: <reason>]` | No diff: `the action loaded a new page: <url> — <title>` (the documents' ids differ; URL and title each cut to 256 bytes), `the tab was closed` (the "after" hop found no tab), `could not read the page before the action (<code>)` (then there is no "after" hop and no settle wait), `could not read the page after the action (<code>)`, or a diff over the limit that could not be saved. |
+
+When a snapshot is truncated, both are compared only up to line N, the
+earlier cut, and the header (or `(no changes)`) adds `; tree truncated —
+changes past line N not shown`. The comparison interns lines to integers,
+trims the common prefix and suffix, and compares the middle with Swift's
+`difference(from:)`; when the two middles together hold more than 20,000
+lines (`PageDiff.fullComparisonLineLimit`) the middle is reported as all
+removed then all added, which bounds the cost.
+
+**Failures.** The diff never turns a successful action into a failure. An
+action that throws returns its error unchanged, with no "after" hop and no
+diff; cancellation (including during the settle wait) propagates with no
+diff.
+
+**Size.** The result is fitted first ([Result data: inline result
+limit](#result-data-inline-result-limit)); `pageDiff` then goes into what is
+left of the same 50,000-byte text budget (`ToolDispatcher.attachPageDiff`),
+and for a batch only if the reply stays within the 58,000-byte batch ceiling.
+A diff that does not fit is saved as `.txt` through the `.pageReads` store
+(the same folder, caps and session scope as other saved results);
+`pageDiff` becomes the one-line summary and `pageDiffPath` (absolute path)
+and `pageDiffBytes` (UTF-8 bytes) are added. Skip notes and `(no changes)`
+are always sent. `pageDiff`, `pageDiffPath` and `pageDiffBytes` are
+dispatcher fields, kept when the result itself is filed, and a batch saved
+whole keeps them on its stand-in.
+
+The served descriptions of the acting tools and `browser_batch` state all of
+this in one shared sentence block (`ToolRegistry.pageDiffNote`, appended by
+`applyAddendum` before the inline-limit note).
+
 ## Known information leaks
 
 The connector's design balances information density to the model against
@@ -942,7 +1040,7 @@ so they are not mistaken for accidental:
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
 | `read_page` / `find` ref registry | The connector keeps its element refs in `__csc_ref_registry__v3` (a `WeakMap` element → number plus a `Map` number → `WeakRef`, with the methods that number and look up elements) on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; pre-plant attacks (page writing the global, or replacing its methods, before `installRefRegistry` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. The DOM is never modified (no attributes stamped). **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `upload_image`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. The background stores only ONE number for all tabs (the ref mark, the highest number ever issued), `csc:refhwm:v1` in `storage.local`, never element data. | None | A new document (top-frame navigation) has a fresh ISOLATED `globalThis` and so a fresh registry, which continues numbering above the ref mark: an old ref is `ref_stale`, never another element. Back/forward is the exception: when Safari restores a page from its back/forward cache, the old document returns with its registry, and its refs resolve again, to the same elements. An SPA route change (`history.pushState`) keeps the document, so refs to elements still in it keep working. See [`ref_id` namespace](#ref_id-namespace), `src/shared/refs.ts` and `src/extension/dom/ref-hwm.ts`. |
-| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists. The tree of a `read_page` that does not go inline (over `max_chars` or the limit) is written there too, with its element refs. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
+| Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists, and a `pageDiff` over what is left of the limit (lines of the page tree). The tree of a `read_page` that does not go inline (over `max_chars` or the limit) is written there too, with its element refs. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
 | `computer` screenshot files over the inline image limit | A `screenshot` / `zoom` image that does not fit the reply's 5,000,000-byte inline image budget is written to `Caches/screenshots/` in the app's sandbox container even though the client did not pass `save_to_disk`, so pixels of the tab sit on disk outside the conversation. | Low | The image is what the tool already captured; it is saved instead of being sent, and the client gets the path. Same handling as `save_to_disk` files: `0600`, excluded from backups, named from the `imageId`, pruned at 24 h / 100 files (never while the call that wrote it is in flight). See [Result data: inline image limit](#result-data-inline-image-limit). |
 | `gif_creator` export files | An `export` GIF (the recorded tab's visible pixels over the recording) is written to `Caches/recordings/` in the app's sandbox container and outlives the MCP session, so pixels of the tab sit on disk outside the conversation for up to 24 hours. | Low | Safari has no browser download channel, so the file is the export. Frames are only of the recorded tab while it is the active tab of its window. `0600`, excluded from backups, named from the caller's sanitized `filename`, pruned at 24 h / 20 files / 250 MB. See [Result data: `gif_creator` export](#result-data-gif_creator-export). |
 | `tabs_context` returns ALL open tabs | URLs and titles of every tab in the current Safari profile, including tabs unrelated to the model's session. | Medium | Intentional UX win over Chrome's tab-group scoping; the model gains visibility into the user's full browsing context rather than only connector-managed tabs. Mitigation: the user closes sensitive tabs before invoking the connector. Also surfaced in the README's tool-status table (`tabs_context` row) so callers know to expect cross-tab visibility. |
@@ -983,6 +1081,7 @@ graceful failures or partial results rather than wire-level errors.
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 | **`browser_batch` halts on first failure; `stoppedAt` reports where** | `browser_batch` | The batch executes actions sequentially and halts on the first failure, but the two failure kinds surface differently. A **runtime `ok: false` sub-action** breaks the batch at that entry: the failing entry IS recorded in the `results` array and the envelope carries `stoppedAt: number` (0-indexed position of the action where execution halted). By contrast, an **unknown sub-tool** fails the ENTIRE batch at the TOP LEVEL before any step runs (every name is checked first, so no step has acted): the reply is a tool error (`isError: true`, `_meta.code: "unknown_tool"`, `_meta.data: {tool, actionIndex}`) with NO `results` array and NO `stoppedAt` — the unknown tool is NOT recorded as a per-item `results` entry. For the runtime-failure case, `stoppedAt` is present **only when the batch did not run all actions to completion**, and when every action returns `ok: true` the field is absent. Use `stoppedAt` to recover and retry from the failing step without re-parsing the `results` tail for the boundary. |
 | **`computer.screenshot` throughput collapses under heavy multi-agent contention** | `computer` (action: `screenshot`) | **N-01 / 4-way contention (2026-05-21 pass-2).** `computer.screenshot` raises the target tab to the front of its window before capture (matching the upstream Chrome connector), then runs a verify-and-retry loop (50 ms × 3 backoff) to confirm the captured tab is still the intended one. Under heavy multi-agent contention — **≥3 agents driving the same Safari instance and all taking screenshots concurrently** — agents continually steal tab-front from each other, so the verify step keeps failing and throughput drops to ~0%: nearly every call returns a structured `tab_activation_lost` error rather than a screenshot. **This is by design** — returning `tab_activation_lost` is strictly better than serving a screenshot of whichever tab happened to be front when the capture fired (silent wrong-tab content). **Recommendation:** when multiple agents share a Safari instance, serialize screenshot calls (a shared lock / queue) so each capture completes its verify window before the next agent raises a different tab. Callers that see `tab_activation_lost` should retry with backoff; the error is transient under contention, not a hard failure. |
+| **`pageDiff` costs two hops and a settle wait; its edges are approximate** | `computer` acting actions, `form_input`, `file_upload`, `upload_image`, `javascript_tool`, `resize_window`, `browser_batch` with such a step | Every acting call takes a whole-page snapshot before and after the action (each one a full `read_page` walk, up to 3 s and 5,000,000 characters, plus up to the 8 s hop timeout) and waits 400 ms after it, so it is slower than the action alone; an action whose effect lands later than 400 ms (a slow fetch, an animation) shows only what had happened by then. A change that runs past 20,000 middle lines is shown as all removed then all added. With a truncated snapshot, lines near the cut can show as removed only because they moved past it. A navigation the action starts but that has not replaced the document within the 400 ms is not seen as a new page: the diff is of the old page (or the "after" read fails). `file_upload` always fails (`not_supported`), so its "before" hop is spent for nothing. See [Result data: page diff](#result-data-page-diff). |
 | **Extension-disabled mid-call: 30s timeout**        | All tools routed via `dispatchMessage`                  | If the user disables the Safari extension while a tool call is in flight, the host-side waiter in the MCP server does not detect the disconnect immediately. Instead, the call waits for the full 30-second `requestTimeout` before failing with a timeout error. The host (`.app` MCP-server) side leaves `pendingResponses` intact on disconnect (`IPCMailbox._closeClientLocked` in `app/ClaudeSafariConnector/IPCMailbox.swift`) because the appex opens one transient connection per fragment, so a disconnect is the normal end of every delivery, not a sign that the response is lost. In the rare case where the extension is truly gone (user disabled it), no reconnect happens and the waiter pins for the full timeout. **Mitigation:** if the user disables the extension and immediately notices tool calls hanging, they can quit and relaunch the MCP client (Claude Code / Claude Desktop) to abort the stuck call faster than the 30s timeout. |
 | **`read_console_messages` and `read_network_requests` return `permission_denied` on privileged URLs** | `read_console_messages`, `read_network_requests` | When the target tab is on a URL scheme where content scripts cannot attach — `safari-web-extension://`, `about:`, `safari-extension://`, `chrome://`, `edge://`, `devtools://`, `data:`, `blob:`, or `view-source:` — `read_console_messages` and `read_network_requests` return a `permission_denied` wire error instead of an empty drain, but ONLY when the tab's raw buffer for that tool is empty. The drain cannot attach to these frames at all, so there are no entries to return. (A tab that logged or made requests on a normal page and then navigated to a privileged URL still has its buffered entries returned — `permission_denied` applies only when there is genuinely nothing to return.) Callers should check for `permission_denied` and inform the user that the connector cannot observe console output or network requests on privileged browser pages. |
 
@@ -1677,6 +1776,13 @@ the first over-limit step of each tool carries that tool's advice in its
 to 4,000 bytes each. A batch whose reply text would still exceed 58,000 bytes
 is saved whole and replaced by one stand-in (see "The batch reply ceiling"
 there).
+A batch with at least one step that acts on a page also has a top-level
+`pageDiff` (with `pageDiffPath` / `pageDiffBytes` when it was saved): one
+diff for the whole batch, every tab its acting steps name read before the
+first step and after the last, fitted after the steps into what is left of
+the text budget (see [Result data: page diff](#result-data-page-diff)). In a
+batch laid out as one text block per step, it is in the last block, with
+`stoppedAt`.
 `results[i]` belongs to `actions[i]`, including a stop entry (an `invalid_url`
 navigate stop sits at the navigate's index). A result that is not an object
 passes through unchanged unless it does not fit the text budget, when it is
@@ -1911,7 +2017,7 @@ should follow them so callers see consistent shapes.
   `MCPServer.sanitizeMCPArguments` before the dispatcher sees it.
   The strip is recursive (descends into nested objects and arrays).
   Use this convention when adding a Swift-internal flag like
-  `_resolveOnly`: MCP clients cannot reach it, but dispatcher-internal
+  `_resolveOnly` or `_snapshot`: MCP clients cannot reach it, but dispatcher-internal
   re-entrant calls (e.g. `dispatchViaSafari` from inside
   `ToolDispatcher`) can. Do not invent public field names with this
   prefix.

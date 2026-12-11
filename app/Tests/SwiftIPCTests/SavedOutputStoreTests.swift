@@ -544,6 +544,7 @@ final class SavedOutputStoreTests: XCTestCase {
                             mcpUuid: String = "MCPUUID00001") throws -> ToolDispatcher {
         let mailbox = IPCMailbox(socketURL: tmpDir.appendingPathComponent("t.sock"), timeoutScheduler: { _, _ in })
         let d = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main), mcpUuid: mcpUuid)
+        d.pageDiffEnabled = false
         d.dispatchViaSafariOverride = stepAnswers(result) ?? { _, _ in result }
         d.pageReadStore.directoryOverride = readsDir ?? tmpDir.appendingPathComponent("page-reads")
         d.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)

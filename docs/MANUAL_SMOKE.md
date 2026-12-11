@@ -324,8 +324,9 @@ Returns the visible text of the current page.
 Use mcp__claude-in-safari__javascript_tool { "action": "javascript_exec", "text": "1 + 1", "tabId": <id> }
 ```
 
-Returns `{ "result": 2, "method": "eval" }`. This exercises the
-content-script eval path.
+Returns `{ "result": 2, "method": "eval", "pageDiff": "(no changes)" }`.
+This exercises the content-script eval path (and, through `pageDiff`, the
+`read_page` `_snapshot` hop before and after it; see §22).
 
 ## 11. `read_console_messages` after a `console.log` [OK / PARTIAL]
 
@@ -552,8 +553,14 @@ Expected:
   line and begins with `**Safari note**:`.
 - The other four tools (`form_input`, `read_console_messages`,
   `tabs_create`, `tabs_close`) get a `**Safari note**:` holding only the
-  shared inline-limit sentence (`ToolRegistry.inlineLimitNote`); every tool's
-  note ends with it.
+  shared sentences: the inline-limit sentence (`ToolRegistry.inlineLimitNote`),
+  which every tool's note ends with, and, for `form_input`, the `pageDiff`
+  sentences before it.
+- The tools whose calls can carry `pageDiff` (`computer`, `form_input`,
+  `file_upload`, `upload_image`, `javascript_tool`, `resize_window`) and
+  `browser_batch` have the shared `pageDiff` sentences
+  (`ToolRegistry.pageDiffNote`) just before the inline-limit sentence; no
+  other tool mentions `pageDiff`.
 
 If a tool is missing its addendum, `ToolRegistry.safariDescriptionAddenda`
 was not populated for that entry or `applyAddendum` is failing silently.
@@ -686,6 +693,30 @@ PASS on (a)–(e) clears this gate for release.
 > returns straight to `.enabled` with no new user prompt. That is the
 > mechanism the post-sleep self-heal (`WorkerService.healWedgedJob`) uses
 > to re-arm the absent launchd job. See `docs/TCC_RESPONSIBILITY.md` §6/§7.
+
+## 22. `pageDiff` after an acting call [OK]
+
+On a page with a checkbox (`read_page` for its `ref`):
+
+```text
+Use mcp__claude-in-safari__form_input { "ref": "<checkbox ref>", "value": true, "tabId": <id> }
+Use mcp__claude-in-safari__computer { "action": "wait", "duration": 1, "tabId": <id> }
+Use mcp__claude-in-safari__navigate { "url": "https://example.com", "tabId": <id> }
+```
+
+Expected:
+- `form_input`: `pageDiff` starts `[diff — N% changed]`, and the checkbox's
+  line appears as a `- ` line without `"state":{"checked":true}` followed by a
+  `+ ` line with it.
+- `wait`: `pageDiff` is `(no changes)` on a static page.
+- `navigate`: no `pageDiff` field.
+- Clicking a link with `computer` `left_click`: `pageDiff` is
+  `[diff skipped: the action loaded a new page: <url> — <title>]`.
+- `/usr/bin/log show --last 5m --info --predicate 'subsystem == "com.rungie.claude-in-safari" AND category == "PageDiff"'`
+  shows one line per acting call with the `before`, `action`, `settle`,
+  `after` and `diff` times in ms.
+
+The automated version is `e2e/tools/page-diff.e2e.test.ts`.
 
 ---
 

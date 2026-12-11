@@ -226,6 +226,16 @@ final class ToolDispatcher: @unchecked Sendable {
     /// this seam without advancing wall-clock time.
     var retrySleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
 
+    /// Whether acting calls carry `pageDiff` (`runWithPageDiff`). On in
+    /// production. Test seam: tests of other behaviour turn it off so their
+    /// `dispatchViaSafariOverride` sees only the hops they are about.
+    var pageDiffEnabled = true
+
+    /// The settle wait between an acting call's action and its "after"
+    /// snapshots (`settleNanoseconds`). Production sleeps; tests record the
+    /// duration and return at once. Cancellation during the wait throws.
+    var settleSleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+
     /// Timeout (seconds) for the between-attempt `waitForStartupHello` re-checks
     /// inside the retry loop in `launchSafariAndRetryDispatch`. Defaults to 0.5s
     /// (production). Tests fire the injected mailbox timeout scheduler.
@@ -289,17 +299,30 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Every result, native, from the extension or a whole batch, goes
     /// through the one post-processing path, so the reply's inline limits
     /// hold for all tools.
+    ///
+    /// A call that acts on a page (`actingTabId`), or a batch with at least
+    /// one such step, runs between page snapshots (`runWithPageDiff`) and
+    /// its reply carries `pageDiff`: one diff for the whole batch, from
+    /// before its first step to after its last.
     func call(name: String, params: JSONValue) async throws -> JSONValue {
         guard registry.getTool(name: name) != nil else {
             throw DispatchError.unknownTool("Unknown tool: \(name)")
         }
         if name == Self.batchToolName {
             let actions = try Self.parseBatchActions(params)
-            let result = try await runBatch(actions)
-            return try postProcess(toolName: name, params: Self.batchParams(actions), result: result)
+            // A batch naming an unknown tool fails before any step runs
+            // (`runBatch`), so it takes no snapshot.
+            let allKnown = actions.allSatisfy { registry.getTool(name: $0.name) != nil }
+            let (result, pageDiff) = try await runWithPageDiff(
+                tool: name, tabs: allKnown ? Self.actingTabIds(in: actions) : [], isBatch: true
+            ) { try await self.runBatch(actions) }
+            return try postProcess(toolName: name, params: Self.batchParams(actions), result: result, pageDiff: pageDiff)
         }
-        let result = try await dispatchTool(name: name, params: params)
-        return try postProcess(toolName: name, params: params, result: result)
+        let tabs = Self.actingTabId(tool: name, params: params).map { [$0] } ?? []
+        let (result, pageDiff) = try await runWithPageDiff(tool: name, tabs: tabs, isBatch: false) {
+            try await self.dispatchTool(name: name, params: params)
+        }
+        return try postProcess(toolName: name, params: params, result: result, pageDiff: pageDiff)
     }
 
     /// The single-tool path, for a top-level call and for every
@@ -463,14 +486,18 @@ final class ToolDispatcher: @unchecked Sendable {
     /// note (`fitText`). Images are not counted in it. A batch reply whose
     /// text would still exceed `batchReplyCeiling` is saved whole
     /// (`fileWholeBatch`).
-    private func postProcess(toolName: String, params: JSONValue, result: JSONValue) throws -> JSONValue {
+    ///
+    /// Last, the call's `pageDiff` goes into what is left of that text
+    /// budget (`attachPageDiff`): the result is always fitted first.
+    private func postProcess(toolName: String, params: JSONValue, result: JSONValue,
+                             pageDiff: PageDiffReport? = nil) throws -> JSONValue {
         let scope = SavedOutputStore.CallScope()
         defer { scope.end() }
         var images = InlineImageBudget(limit: inlineImageLimit)
         var text = InlineTextBudget(limit: inlineTextLimit)
         if toolName == "browser_batch",
            let batch = postProcessBatch(params: params, result: result, scope: scope, images: &images, text: &text) {
-            return batch
+            return attachPageDiff(pageDiff, to: batch, toolName: toolName, scope: scope, budget: &text)
         }
         let step = postProcessStep(toolName: toolName, params: params, result: result, scope: scope,
                                    images: &images, text: &text)
@@ -479,7 +506,7 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         let (processed, goneError) = confirmSavedFiles(fitted, toolName: toolName, scope: scope)
         if let error = step.saveError ?? goneError { throw error }
-        return processed
+        return attachPageDiff(pageDiff, to: processed, toolName: toolName, scope: scope, budget: &text)
     }
 
     // MARK: - Inline text budget
@@ -555,7 +582,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// them whatever their size.
     static let dispatcherFields: Set<String> = [
         "path", "imageNote", "saveError",
-        "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote"
+        "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote",
+        "pageDiff", "pageDiffPath", "pageDiffBytes"
     ]
 
     /// `fullOutputNote` of a result over the inline limit that was saved,
@@ -1449,7 +1477,11 @@ final class ToolDispatcher: @unchecked Sendable {
     /// through the override — including the mouse-click fall-through from
     /// `dispatchComputerNatively`. This makes the override a complete
     /// replacement for the real IPC path, not just the `resolveOnly` hop.
-    private func dispatchViaSafari(name: String, params: JSONValue) async throws -> JSONValue {
+    ///
+    /// `timeout` bounds the wait for the response (default `requestTimeout`,
+    /// 30 s); the page-diff snapshot hop passes `snapshotTimeout`.
+    func dispatchViaSafari(name: String, params: JSONValue, timeout: TimeInterval? = nil) async throws -> JSONValue {
+        let responseTimeout = timeout ?? requestTimeout
         // Test seam: the override replaces the entire IPC path.
         if let override = dispatchViaSafariOverride {
             return try await override(name, params)
@@ -1568,7 +1600,7 @@ final class ToolDispatcher: @unchecked Sendable {
         // cancellation when this scope throws) cleans it up.
         let (registration, registered) = AsyncStream<Never>.makeStream()
         async let response: ToolResponse = mailbox.awaitResponse(
-            id: id, timeout: requestTimeout, onRegistered: { registered.finish() }
+            id: id, timeout: responseTimeout, onRegistered: { registered.finish() }
         )
         for await _ in registration {}
 
@@ -1621,7 +1653,7 @@ final class ToolDispatcher: @unchecked Sendable {
             resp = try outcome.get()
         } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
             throw DispatchError.mailboxTimeout(
-                "Tool \(name) did not respond within \(Int(requestTimeout))s"
+                "Tool \(name) did not respond within \(Int(responseTimeout))s"
             )
         } catch is CancellationError {
             throw CancellationError()

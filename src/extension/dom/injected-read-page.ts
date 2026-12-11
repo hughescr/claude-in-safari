@@ -87,19 +87,25 @@ export interface InjectedReadPageNode {
 }
 
 export interface InjectedReadPageResult {
-    root:      InjectedReadPageNode | null
+    root:       InjectedReadPageNode | null
     /** The walk stopped early (size budget or deadline). */
-    truncated: boolean
-    url:       string
-    title:     string
+    truncated:  boolean
+    url:        string
+    title:      string
     /** The registry's counter after this call (highest number it has issued). */
-    counter:   number
+    counter:    number
+    /**
+     * Identifies the document walked: its `performance.timeOrigin`. A new
+     * document (a navigation or reload) has a new one; a document restored by
+     * back/forward keeps its own.
+     */
+    documentId: number
     /**
      * Set when `rootRef` did not resolve to a connected element. The function
      * then walks nothing: falling back to `document.body` would silently widen
      * the read from the requested subtree to the whole page.
      */
-    error?:    'element-not-found' | 'disconnected'
+    error?:     'element-not-found' | 'disconnected'
 }
 
 /**
@@ -167,12 +173,13 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         const hit = registry.elementForRef(args.rootRef);
         if('reason' in hit) {
             return {
-                root:      null,
-                truncated: false,
-                url:       doc.URL,
-                title:     doc.title,
-                counter:   registry.counter,
-                error:     hit.reason,
+                root:       null,
+                truncated:  false,
+                url:        doc.URL,
+                title:      doc.title,
+                counter:    registry.counter,
+                documentId: globalThis.performance.timeOrigin,
+                error:      hit.reason,
             };
         }
         seedRoot = hit.el;
@@ -613,10 +620,11 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
 
     const tree = walk(seedRoot, args.depth);
     return {
-        root:      tree,
-        truncated: truncatedRef.value,
-        url:       doc.URL,
-        title:     doc.title,
-        counter:   registry.counter,
+        root:       tree,
+        truncated:  truncatedRef.value,
+        url:        doc.URL,
+        title:      doc.title,
+        counter:    registry.counter,
+        documentId: globalThis.performance.timeOrigin,
     };
 }

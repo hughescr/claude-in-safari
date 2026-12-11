@@ -94,6 +94,7 @@ final class StartupHelloResendTests: XCTestCase {
         let peer = try FakeMailboxPeer(socketURL: url)
         await mailbox.waitForTestState { $0.connected }
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main), mcpUuid: uuid)
+        dispatcher.pageDiffEnabled = false   // one request per call: the sends under test
         let recorder = DispatchRecorder(results: results)
         dispatcher.isSafariRunning = { true }   // no cold-launch pre-check unless a test asks
         dispatcher.openApplicationOverride = { nil }

@@ -164,6 +164,7 @@ final class FragmentTransportTests: XCTestCase {
         let registry = try ToolRegistry(bundle: .main)
         let mailbox = IPCMailbox(socketURL: tempURL(".sock"), timeoutScheduler: timeouts.schedule)
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry, mcpUuid: uuid)
+        dispatcher.pageDiffEnabled = false   // only the request under test is sent
         let captured = LockedBox<[[String: Any]]>([])
         dispatcher.dispatchMessageOverride = { userInfo, completion in
             captured.mutate { $0.append(userInfo) }
@@ -305,6 +306,7 @@ final class FragmentTransportTests: XCTestCase {
         let mailboxURL = tempURL(".sock")
         let mailbox = IPCMailbox(socketURL: mailboxURL, timeoutScheduler: timeouts.schedule)
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: registry, mcpUuid: uuid)
+        dispatcher.pageDiffEnabled = false   // only the batch's own requests are sent
         // This test is about transport, so it lifts the reply's inline image
         // budget (`ToolDispatcher.maxInlineImageBytes`; covered in
         // `SavedOutputStoreTests`) to keep the worker→shim hop over 16 MiB.

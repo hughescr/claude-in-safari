@@ -1181,4 +1181,45 @@ describe('wire-protocol contract', () => {
             expect(ok.result).toEqual(example.responseOk.result);
         }
     });
+
+    /**
+     * The app's page-diff snapshot hop: `read_page` with `_snapshot: true`
+     * returns the page one node per line with its hash and document id, and
+     * with `_since` equal to that hash returns `unchanged: true` without the
+     * lines. Each result equals its example in
+     * `tests/contract/fixtures/read_page.json` ("snapshot",
+     * "snapshot-unchanged"), which the Swift fixture validator also decodes.
+     */
+    it('read_page snapshot hops round-trip as their fixture examples', async () => {
+        const fixture = JSON.parse(readFileSync(path.join(import.meta.dir, 'fixtures', 'read_page.json'), 'utf8')) as {
+            examples: { name: string, request: ToolRequest, responseOk?: ToolResponseOk }[]
+        };
+        const pageBrowser = makeContractBrowser({
+            executeScriptByFnName: {
+                readPageInjected: {
+                    root:       { refId: 'ref_1', tagName: 'BODY', role: '', name: '', attributes: {}, children: [] },
+                    truncated:  false,
+                    url:        'https://example.com',
+                    title:      'Example',
+                    counter:    PAGE_COUNTER,
+                    documentId: 1_700_000_000_123.25,
+                },
+            },
+        });
+        const { registry: baseRegistry } = buildContractRegistry();
+        const registry: ToolRegistry = { ...baseRegistry, read_page: buildReadPageHandler({ browser: pageBrowser, refHwm }) };
+        for(const name of ['snapshot', 'snapshot-unchanged']) {
+            const example = fixture.examples.find(e => e.name === name);
+            if(example?.responseOk === undefined) {
+                throw new Error(`fixture example ${name} missing`);
+            }
+            const responses: ToolResponse[] = [];
+            await dispatch(parseEnvelope(structuredClone(example.request)), (r) => {
+                responses.push(r);
+            }, { registry });
+            const reparsed = parseEnvelope(structuredClone(responses[0]));
+            expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+            expect((reparsed as ToolResponseOk).result).toEqual(example.responseOk.result);
+        }
+    });
 });

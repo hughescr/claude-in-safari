@@ -130,6 +130,30 @@ final class WireProtocolClarityTests: XCTestCase {
         }
     }
 
+    /// The tools whose calls can carry `pageDiff` (and `browser_batch`) state
+    /// it once, just before the inline-limit note; no other tool mentions it.
+    func testActingToolsStateThePageDiffOnce() throws {
+        let registry = try ToolRegistry(bundle: .main)
+        XCTAssertEqual(ToolRegistry.pageDiffNoteTools, [
+            "computer", "form_input", "file_upload", "upload_image", "javascript_tool", "resize_window", "browser_batch"
+        ])
+        for tool in registry.tools {
+            let resolved = try XCTUnwrap(registry.displayDescription(for: tool.name))
+            if ToolRegistry.pageDiffNoteTools.contains(tool.name) {
+                XCTAssertTrue(resolved.hasSuffix(ToolRegistry.pageDiffNote + " " + ToolRegistry.inlineLimitNote), tool.name)
+                XCTAssertEqual(resolved.components(separatedBy: ToolRegistry.pageDiffNote).count, 2, tool.name)
+            } else {
+                XCTAssertFalse(resolved.contains("pageDiff"), tool.name)
+            }
+        }
+        for action in ToolDispatcher.pageDiffComputerActions {
+            XCTAssertTrue(ToolRegistry.pageDiffNote.contains("`\(action)`"), action)
+        }
+        XCTAssertTrue(ToolRegistry.pageDiffNote.contains("400 ms"))
+        XCTAssertTrue(ToolRegistry.pageDiffNote.contains("[diff skipped: <reason>]"))
+        XCTAssertTrue(ToolRegistry.pageDiffNote.contains("pageDiffPath"))
+    }
+
     /// `find` and `read_page` state the permanent-ref contract; `read_page`
     /// says an over-limit tree is saved with valid refs.
     func testFindAndReadPageStateThePermanentRefContract() throws {
@@ -782,6 +806,7 @@ final class WireProtocolClarityTests: XCTestCase {
             inputBridge: input,
             windowBridge: window
         )
+        dispatcher.pageDiffEnabled = false
         // Default resolve-only response for type/key window-focus hop.
         // Mouse clicks (left_click, etc.) no longer use the native bridge;
         // they go to JS via dispatchViaSafari and don't hit DenyingInputBridge.
