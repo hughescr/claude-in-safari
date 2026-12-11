@@ -20,8 +20,11 @@
  *   - keyboard input (`type`, `key`) is real OS input with `isTrusted: true`;
  *     typing and plain keys reach Safari whether or not it is the active app,
  *     but a command-key chord takes effect only while Safari is the active app;
- *   - `zoom` crops the viewport capture to `region`, DPR-correct;
- *   - `screenshot` raises the target tab before capturing; `tab_activation_lost`
+ *   - `zoom` crops the viewport capture to `region` (CSS pixels), at the
+ *     capture's full resolution;
+ *   - `screenshot` is exactly the viewport's size in CSS pixels, so a position
+ *     read from it is a coordinate as it is; it raises the target tab before
+ *     capturing; `tab_activation_lost`
  *     is transient and retried (exhausting the retries fails the test).
  *
  * ## Dual-path parameterization
@@ -391,11 +394,21 @@ function decodeImageBlock(res: ToolResult): DecodedPng {
     return decodePng(Buffer.from(res.image.base64, 'base64'));
 }
 
-/** Assert `png` is `cssWidth` × `cssHeight` CSS pixels at `dpr` (within tolerance). */
-function expectImageSize(png: DecodedPng, cssWidth: number, cssHeight: number, dpr: number): void {
-    const want = { width: Math.round(cssWidth * dpr), height: Math.round(cssHeight * dpr) };
-    expect(Math.abs(png.width - want.width), `width ${png.width.toString()} vs ${want.width.toString()}`).toBeLessThanOrEqual(SIZE_TOLERANCE_PX);
-    expect(Math.abs(png.height - want.height), `height ${png.height.toString()} vs ${want.height.toString()}`).toBeLessThanOrEqual(SIZE_TOLERANCE_PX);
+/** Assert `png` is exactly `cssWidth` × `cssHeight` pixels: a screenshot has the viewport's size in CSS pixels. */
+function expectImageSize(png: DecodedPng, cssWidth: number, cssHeight: number): void {
+    expect({ width: png.width, height: png.height }).toEqual({ width: cssWidth, height: cssHeight });
+}
+
+/**
+ * Assert a zoom crop of a `cssWidth` × `cssHeight` region is at the capture's
+ * resolution: some whole-or-fractional scale between 1× and `dpr`× of the
+ * region, the same on both axes (within tolerance).
+ */
+function expectZoomSize(png: DecodedPng, cssWidth: number, cssHeight: number, dpr: number): void {
+    const scale = png.width / cssWidth;
+    expect(scale, `zoom scale ${scale.toString()} of a ${png.width.toString()}px-wide crop of ${cssWidth.toString()} CSS px`).toBeGreaterThanOrEqual(1 - SIZE_TOLERANCE_PX / cssWidth);
+    expect(scale).toBeLessThanOrEqual(dpr + SIZE_TOLERANCE_PX / cssWidth);
+    expect(Math.abs(png.height - cssHeight * scale), `height ${png.height.toString()} vs ${(cssHeight * scale).toString()}`).toBeLessThanOrEqual(SIZE_TOLERANCE_PX);
 }
 
 /** Assert every sampled pixel of `png` is the /swatch colour `want`. */
@@ -426,16 +439,17 @@ async function viewportOf(tabId: number): Promise<{ width: number, height: numbe
 gatedDescribe('computer screenshot / zoom (e2e)', () => {
     computerScreenshotTest();
     computerScreenshotSaveToDiskTest();
+    computerScreenshotCoordinatesTest();
     computerZoomTest();
 });
 
 /**
- * screenshot → a PNG of the viewport at devicePixelRatio, of the TARGET tab:
- * two tabs (red, then blue — the blue one, opened last, is the active one)
- * and a screenshot of each must show its own colour.
+ * screenshot → a PNG of the viewport, exactly its size in CSS pixels, of the
+ * TARGET tab: two tabs (red, then blue — the blue one, opened last, is the
+ * active one) and a screenshot of each must show its own colour.
  */
 function computerScreenshotTest(): void {
-    gatedIt('screenshot captures the target tab, at viewport × devicePixelRatio', async () => {
+    gatedIt('screenshot captures the target tab, at the viewport size in CSS pixels', async () => {
         await withTab(async (redTab) => {
             await waitForTitle(redTab, 'E2E Swatch');
             await withTab(async (blueTab) => {
@@ -443,7 +457,7 @@ function computerScreenshotTest(): void {
 
                 const red = decodeImageBlock(await captureOk({ action: 'screenshot', tabId: redTab }));
                 const view = await viewportOf(redTab);
-                expectImageSize(red, view.width, view.height, view.dpr);
+                expectImageSize(red, view.width, view.height);
                 expectSwatchColour(red, 'red');
 
                 const blue = decodeImageBlock(await captureOk({ action: 'screenshot', tabId: blueTab }));
@@ -474,31 +488,53 @@ function computerScreenshotSaveToDiskTest(): void {
 }
 
 /**
- * zoom → the crop of the requested viewport region, at devicePixelRatio:
- * over the fixture's blue block (viewport 200,100 → 300,200) every sampled
- * pixel is blue; over the red background it is red; both are smaller than a
- * full screenshot. A crop not scaled by the DPR would land elsewhere (red) and
- * have the wrong size.
+ * A position computed from the page (`getBoundingClientRect`, CSS pixels) is
+ * a valid coordinate: a screenshot of the page is exactly the viewport's size,
+ * and a click at the button's centre lands on the button.
+ */
+function computerScreenshotCoordinatesTest(): void {
+    gatedIt('a coordinate read from the page in CSS pixels clicks the element, and the screenshot is that coordinate space', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Click');
+            const view = await viewportOf(tabId);
+            expectImageSize(decodeImageBlock(await captureOk({ action: 'screenshot', tabId })), view.width, view.height);
+
+            const centre = await readBackJson<{ x: number, y: number }>(
+                tabId,
+                '(() => { const r = document.getElementById("clickme").getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()'
+            );
+            expectOk(await getClient().callTool('computer', { action: 'left_click', coordinate: [centre.x, centre.y], tabId }));
+            await pollUntil(
+                async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1,
+                EFFECT_POLL
+            );
+        }, `${getBaseUrl()}/click?case=coordinates`);
+    });
+}
+
+/**
+ * zoom → the crop of the requested viewport region, at the capture's full
+ * resolution (between 1× and devicePixelRatio× the region): over the
+ * fixture's blue block (viewport 200,100 → 300,200) every sampled pixel is
+ * blue; over the red background it is red. A crop whose region was not mapped
+ * by the capture's real scale would land elsewhere (red) or have the wrong
+ * size.
  */
 function computerZoomTest(): void {
-    gatedIt('zoom returns the DPR-correct crop of the requested region', async () => {
+    gatedIt('zoom returns the crop of the requested region at the capture resolution', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Swatch');
             const view = await viewportOf(tabId);
-            const full = decodeImageBlock(await captureOk({ action: 'screenshot', tabId }));
 
             const blockRes = await captureOk({ action: 'zoom', region: [200, 100, 300, 200], tabId });
             expect((expectOk(blockRes) as { region?: unknown }).region).toEqual([200, 100, 300, 200]);
             const block = decodeImageBlock(blockRes);
-            expectImageSize(block, 100, 100, view.dpr);
+            expectZoomSize(block, 100, 100, view.dpr);
             expectSwatchColour(block, 'blue');
 
             const background = decodeImageBlock(await captureOk({ action: 'zoom', region: [20, 20, 120, 70], tabId }));
-            expectImageSize(background, 100, 50, view.dpr);
+            expectZoomSize(background, 100, 50, view.dpr);
             expectSwatchColour(background, 'red');
-
-            expect(block.width).toBeLessThan(full.width);
-            expect(block.height).toBeLessThan(full.height);
         }, swatchUrl('ff0000', '0000ff'));
     });
 }

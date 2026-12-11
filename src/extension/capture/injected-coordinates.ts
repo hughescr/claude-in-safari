@@ -4,7 +4,7 @@
  *   - {@link refCoordinateInjected} (ISOLATED): a ref's center plus the
  *     viewport's screen origin;
  *   - {@link windowScreenOriginInjected} (MAIN): the viewport's screen origin;
- *   - {@link devicePixelRatioInjected} (MAIN): the device-pixel ratio.
+ *   - {@link viewportSizeInjected} (MAIN): the viewport's size in CSS pixels.
  *
  * The helpers they call are pasted into each function's body by the
  * inline-injected-helpers transform (`tools/inline-injected-helpers.ts`).
@@ -81,14 +81,14 @@ export interface RefCoordinateResult {
     outsideViewport?: ViewportSize
 }
 
-/** Page-world result from {@link devicePixelRatioInjected}. */
-export interface DevicePixelRatioResult {
+/** Page-world result from {@link viewportSizeInjected}. */
+export interface ViewportSizeResult {
     /**
-     * `window.devicePixelRatio` of the target tab. Omitted when the page
-     * world doesn't expose a usable numeric value — the caller then falls
-     * back to `dpr = 1` (no scaling, pre-fix behaviour).
+     * The target tab's viewport size in CSS pixels. Omitted when the page
+     * world doesn't expose a usable size — the caller then uses the capture
+     * as it is.
      */
-    dpr?: number
+    viewport?: ViewportSize
 }
 
 /**
@@ -140,24 +140,29 @@ export function windowScreenOriginInjected(args: { points: [number, number][] })
 }
 
 /**
- * Inject-into-page-world: read the target tab's `window.devicePixelRatio`.
+ * Inject-into-page-world: read the target tab's viewport size,
+ * `window.innerWidth` × `window.innerHeight` in CSS pixels.
  *
- * `captureVisibleTab` produces a DEVICE-pixel PNG, but `computer.zoom`'s
- * `region` is in CSS/viewport pixels. We read the page's DPR so the zoom
- * crop can be scaled into device-pixel space (see `scaleRegionByDpr` in
- * `computer.ts`).
+ * `captureVisibleTab` returns the capture at Safari's own resolution, which
+ * is not always the viewport's times `devicePixelRatio`; the size of the
+ * capture over this size is the scale `computer.screenshot` resamples by and
+ * `computer.zoom` maps its region by (see `screenshot-scale.ts`).
  *
- * Returns `{ dpr }` only when the value is a finite positive number; a
- * missing / zero / NaN reading is reported as `{}` so the caller can fall
- * back to `dpr = 1`. No registry access, so this runs in MAIN like the
- * other coordinate-space reads.
+ * Returns `{ viewport }` only when both are finite positive numbers; any
+ * other reading is reported as `{}` so the caller uses the capture as it is.
+ * No registry access, so this runs in MAIN like the other coordinate-space
+ * reads.
  */
-export function devicePixelRatioInjected(): DevicePixelRatioResult {
-    const dpr = globalThis.window.devicePixelRatio;
-    if(typeof dpr !== 'number' || !Number.isFinite(dpr) || dpr <= 0) {
+export function viewportSizeInjected(): ViewportSizeResult {
+    const width: unknown = globalThis.innerWidth;
+    const height: unknown = globalThis.innerHeight;
+    if(typeof width !== 'number' || typeof height !== 'number') {
         return {};
     }
-    return { dpr };
+    if(!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        return {};
+    }
+    return { viewport: { width, height } };
 }
 
 /**

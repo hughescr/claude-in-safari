@@ -6,7 +6,7 @@
  *
  * | Action            | v1 status   | Why |
  * |-------------------|-------------|-----|
- * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab` |
+ * | `screenshot`      | implemented (JS, primary) | `captureVisibleTab`, resampled to the viewport's size in CSS pixels (`screenshot-scale.ts`) |
  * | `wait`            | implemented (JS, primary) | `setTimeout`, capped at 10s — **not alarm-safe, see note below** |
  * | `scroll`          | implemented (dual-path) | trusted CGEvent fast-path when Safari is key window; synthetic WheelEvent + `scrollBy` fallback |
  * | `scroll_to`       | implemented (JS, primary) | ref registry lookup → `scrollIntoView` (JS-only, no fast-path) |
@@ -77,7 +77,6 @@
 
 import {
     InvalidParamsError,
-    InvariantViolationError,
     NotSupportedError
 } from '../../errors';
 import {
@@ -93,8 +92,8 @@ import {
 } from '../../shared';
 import { isObject } from '../../utils';
 import {
-    devicePixelRatioInjected,
     refCoordinateInjected,
+    viewportSizeInjected,
     windowScreenOriginInjected
 } from './injected-coordinates';
 import {
@@ -115,6 +114,17 @@ import {
     typeInjected
 } from './injected-scroll';
 import { type CaptureBrowserApi, captureTabScreenshot } from './screenshot';
+import {
+    type PixelSize,
+    canvasToPngDataUrl,
+    decodeDataUrl,
+    newCanvas,
+    pngDataUrlSize,
+    resizeToPng,
+    scaleRegion,
+    screenshotResizeTarget,
+    zoomScale
+} from './screenshot-scale';
 import { type ViewportSize, insideViewport } from './synthetic-events';
 
 /** Aggregate browser API surface used by computer. */
@@ -363,17 +373,23 @@ function parseTuple(value: unknown, length: 2 | 4, field: string): readonly numb
 }
 
 interface ComputerHandlerDeps {
-    browser:     ComputerBrowserApi
+    browser:      ComputerBrowserApi
     /** The global ref high-water mark (`refHwm` singleton in production). */
-    refHwm:      RefHwm
+    refHwm:       RefHwm
     /** Override `setTimeout` for `wait` action. Tests pass a deterministic stub. */
-    setTimeout?: (cb: () => void, ms: number) => unknown
+    setTimeout?:  (cb: () => void, ms: number) => unknown
     /**
      * Override the OffscreenCanvas crop for `zoom`. Tests pass a deterministic
      * stub. Production default uses `fetch` + `createImageBitmap` +
      * `OffscreenCanvas` (available in the Safari WebExtension background page).
      */
-    cropImage?:  (dataUrl: string, region: readonly [number, number, number, number]) => Promise<{ dataUrl: string }>
+    cropImage?:   (dataUrl: string, region: readonly [number, number, number, number]) => Promise<{ dataUrl: string }>
+    /**
+     * Override the resampling of a `screenshot` to the viewport's size. Tests
+     * pass a deterministic stub. Production default decodes the capture and
+     * redraws it on an `OffscreenCanvas` with high-quality smoothing.
+     */
+    resizeImage?: (dataUrl: string, width: number, height: number) => Promise<{ dataUrl: string }>
 }
 
 /** The shared {@link unwrapSharedFrame}, naming the tool `computer.<action>`. */
@@ -567,6 +583,7 @@ interface ComputerResult {
 export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknown) => Promise<ComputerResult> {
     const setTimeoutFn = deps.setTimeout ?? globalThis.setTimeout.bind(globalThis);
     const cropImageFn = deps.cropImage ?? defaultCropImage;
+    const resizeImageFn = deps.resizeImage ?? resizeToPng;
     return async (rawParams: unknown): Promise<ComputerResult> => {
         const parsed = parseParams(rawParams);
         // Dispatcher-internal "resolve only" short-circuit. The Swift
@@ -583,7 +600,7 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
         }
         switch(parsed.action) {
             case 'screenshot': {
-                return doScreenshot(parsed, deps.browser);
+                return doScreenshot(parsed, deps, resizeImageFn);
             }
             case 'wait': {
                 return doWait(parsed, setTimeoutFn);
@@ -623,17 +640,29 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
     };
 }
 
+/**
+ * `screenshot` action: the capture at the viewport's size in CSS pixels, the
+ * space every coordinate the tools take is in, so a position read off the image
+ * is a valid coordinate as it is. A capture already that size (or one whose
+ * size cannot be compared, or whose aspect is not the viewport's) is returned
+ * as captured; see {@link screenshotResizeTarget}.
+ */
 async function doScreenshot(
     params: ComputerParams,
-    browser: ComputerBrowserApi
+    deps: ComputerHandlerDeps,
+    resizeImageFn: (dataUrl: string, width: number, height: number) => Promise<{ dataUrl: string }>
 ): Promise<ComputerResult> {
-    const shot = await captureTabScreenshot(browser, params.tabId);
+    const shot = await captureTabScreenshot(deps.browser, params.tabId);
+    const viewport = await readViewportSize(params, deps);
+    const target = screenshotResizeTarget(pngDataUrlSize(shot.dataUrl), viewport);
+    const resized = target === undefined ? undefined : await resizeImageFn(shot.dataUrl, target.width, target.height);
+    const dataUrl = resized?.dataUrl ?? shot.dataUrl;
     const out: ComputerResult = {
         action:  'screenshot',
         tabId:   params.tabId,
         imageId: shot.imageId,
         format:  shot.format,
-        dataUrl: shot.dataUrl,
+        dataUrl,
     };
     if(params.saveToDisk === true) {
         // Disk persistence is handled by the Swift ToolDispatcher after
@@ -1307,61 +1336,26 @@ async function injectWindowScreenOrigin(
 }
 
 /**
- * Read the target tab's `window.devicePixelRatio` for the zoom crop.
+ * Read the target tab's viewport size (`innerWidth` × `innerHeight`, CSS
+ * pixels), the space every coordinate is in, to compare a capture against.
  *
- * Best-effort: ANY failure (no tab, page-world locked down, injection
- * error) resolves to `1` rather than throwing — a `dpr = 1` crop reproduces
- * the historical (pre-DPR-fix) behaviour, which is strictly better than
- * failing the whole `zoom` action. A genuinely-missing tab still surfaces
- * downstream because `captureTabScreenshot` runs first in `doZoom` and
- * raises `TabNotFoundError` before we get here.
+ * Best-effort: ANY failure (page-world locked down, injection error, a
+ * reading that is not a size) resolves to `undefined` rather than throwing,
+ * and the capture is then used as it is. A genuinely-missing tab still
+ * surfaces because `captureTabScreenshot` runs first and raises
+ * `TabNotFoundError` before this is called.
  */
-async function readDevicePixelRatio(
+async function readViewportSize(
     params: ComputerParams,
     deps: ComputerHandlerDeps
-): Promise<number> {
+): Promise<PixelSize | undefined> {
     try {
-        const frames = await executeInTab(deps, params.action, params.tabId, devicePixelRatioInjected, []);
-        const first = frames[0];
-        const dpr = first?.result?.dpr;
-        if(typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0) {
-            return dpr;
-        }
+        const frames = await executeInTab(deps, params.action, params.tabId, viewportSizeInjected, []);
+        return frames[0]?.result?.viewport;
     } catch{
-        // Best-effort — fall through to the dpr=1 default below.
+        // Best-effort — no viewport size means the capture is used as it is.
+        return undefined;
     }
-    return 1;
-}
-
-/**
- * Scale a viewport/CSS-pixel `region` rect by a device-pixel ratio so it can
- * be cropped against a DEVICE-pixel bitmap.
- *
- * `captureVisibleTab` returns a device-pixel PNG: on a 2× Retina display a
- * 1000×800 CSS viewport produces a 2000×1600 bitmap. The `computer.zoom`
- * `region` (`[x0, y0, x1, y1]`) is specified in CSS/viewport pixels — the same
- * space as the click `coordinate`. To crop the correct area at the correct
- * size we must multiply the region by the capture's device-pixel ratio BEFORE
- * handing it to {@link normalizeCropRect}, which clamps against bitmap pixels.
- *
- * Pure math, exported for direct unit-testing without a real bitmap/canvas.
- * The DPR is guarded by the caller (falsy / non-positive / failed read → 1),
- * so `dpr = 1` here is a faithful no-op reproducing the pre-fix behaviour.
- *
- * @param region - `[x0, y0, x1, y1]` in viewport/CSS pixels (may be inverted).
- * @param dpr    - Device-pixel ratio of the captured tab (e.g. 2 on Retina).
- * @returns The region in DEVICE pixels, same `[x0, y0, x1, y1]` tuple shape.
- */
-export function scaleRegionByDpr(
-    region: readonly [number, number, number, number],
-    dpr: number
-): [number, number, number, number] {
-    return [
-        region[0] * dpr,
-        region[1] * dpr,
-        region[2] * dpr,
-        region[3] * dpr,
-    ];
 }
 
 /**
@@ -1370,9 +1364,9 @@ export function scaleRegionByDpr(
  * Exported for direct unit-testing of the pure math — callers can pass
  * arbitrary `imgW`/`imgH` without needing real canvas APIs.
  *
- * @param region - `[x0, y0, x1, y1]` in DEVICE pixels (may be inverted). The
- *        `computer.zoom` caller scales CSS-pixel regions up by the capture's
- *        device-pixel ratio via {@link scaleRegionByDpr} before this call.
+ * @param region - `[x0, y0, x1, y1]` in CAPTURE pixels (may be inverted). The
+ *        `computer.zoom` caller scales CSS-pixel regions by the capture's
+ *        measured scale via {@link scaleRegion} before this call.
  * @param imgW   - Width of the source image in pixels.
  * @param imgH   - Height of the source image in pixels.
  * @returns Normalized, integer, clamped `{x, y, w, h}` crop rect.
@@ -1403,41 +1397,6 @@ export function normalizeCropRect(
     return { x: cLeft, y: cTop, w: cropW, h: cropH };
 }
 
-/* eslint-disable no-bitwise -- base64 encoding requires bit manipulation; RFC 4648 indices cannot be expressed cleanly without bitwise shifts and masks */
-/**
- * Convert a `Uint8Array` of bytes to a base64 string without relying on
- * `btoa`. RFC 4648 standard alphabet with `=` padding.
- *
- * Why hand-rolled instead of `btoa`: `btoa` only accepts a Latin-1 string and
- * throws an `InvalidCharacterError` on any code unit > 0xFF. The captured image
- * bytes here are an arbitrary-binary `Uint8Array` (from `Blob.arrayBuffer()`),
- * so the usual `btoa(String.fromCharCode(...bytes))` bridge is a footgun: it
- * happens to work for byte values ≤ 0xFF but is conceptually unsound for binary
- * data and brittle to refactors. Encoding the raw bytes directly is the correct,
- * binary-safe choice and avoids the throw entirely.
- *
- * Exported so the padding logic (the `i + 1 < len` / `i + 2 < len` branches,
- * exercised by inputs whose length is ≡ 0, 1, 2 mod 3) is directly
- * unit-testable against a known-good encoder without driving the
- * `OffscreenCanvas` path in {@link defaultCropImage}.
- */
-export function bytesToBase64(bytes: Uint8Array): string {
-    const CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    let result = '';
-    const len = bytes.length;
-    for(let i = 0; i < len; i += 3) {
-        const b0 = bytes[i] ?? 0;
-        const b1 = bytes[i + 1] ?? 0;
-        const b2 = bytes[i + 2] ?? 0;
-        result += CHARS[b0 >> 2] ?? '';
-        result += CHARS[((b0 & 3) << 4) | (b1 >> 4)] ?? '';
-        result += i + 1 < len ? (CHARS[((b1 & 0xF) << 2) | (b2 >> 6)] ?? '') : '=';
-        result += i + 2 < len ? (CHARS[b2 & 0x3F] ?? '') : '=';
-    }
-    return result;
-}
-/* eslint-enable no-bitwise -- end of base64 bit-manipulation block */
-
 /**
  * Default crop implementation using the real browser APIs available in the
  * Safari WebExtension background page. Fetches the `dataUrl`, decodes it
@@ -1445,10 +1404,10 @@ export function bytesToBase64(bytes: Uint8Array): string {
  * `createImageBitmap`, draws the crop rect onto an `OffscreenCanvas`, and
  * returns the result as a PNG `dataUrl`.
  *
- * `region` arrives here already in DEVICE pixels — `doZoom` scales the
- * caller's CSS/viewport region up by the tab's `devicePixelRatio` (via
- * {@link scaleRegionByDpr}) so it lines up with the device-pixel bitmap
- * `captureVisibleTab` produced. {@link normalizeCropRect} then clamps it.
+ * `region` arrives here already in CAPTURE pixels — `doZoom` scales the
+ * caller's CSS/viewport region by the capture's measured scale (via
+ * {@link scaleRegion}) so it lines up with the bitmap `captureVisibleTab`
+ * produced. {@link normalizeCropRect} then clamps it.
  *
  * Not used in tests — the `ComputerHandlerDeps.cropImage` seam replaces it.
  */
@@ -1456,28 +1415,15 @@ async function defaultCropImage(
     dataUrl: string,
     region: readonly [number, number, number, number]
 ): Promise<{ dataUrl: string }> {
-    const resp   = await fetch(dataUrl);
-    const blob   = await resp.blob();
-    const bitmap = await createImageBitmap(blob);
+    const bitmap = await decodeDataUrl(dataUrl);
     const { x: cropX, y: cropY, w: cropW, h: cropH } = normalizeCropRect(
         region,
         bitmap.width,
         bitmap.height
     );
-    const canvas = new OffscreenCanvas(cropW, cropH);
-    const ctx = canvas.getContext('2d');
-    if(ctx === null) {
-        throw new InvariantViolationError(
-            'computer.zoom',
-            'OffscreenCanvas 2d context unavailable',
-            {}
-        );
-    }
+    const { canvas, ctx } = newCanvas(cropW, cropH, 'computer.zoom');
     ctx.drawImage(bitmap, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
-    const outBlob = await canvas.convertToBlob({ type: 'image/png' });
-    const arrayBuf = await outBlob.arrayBuffer();
-    const b64 = bytesToBase64(new Uint8Array(arrayBuf));
-    return { dataUrl: `data:image/png;base64,${b64}` };
+    return { dataUrl: await canvasToPngDataUrl(canvas) };
 }
 
 /** `zoom` action — capture the viewport then crop to the requested region. */
@@ -1490,15 +1436,15 @@ async function doZoom(
         throw new InvalidParamsError('computer.zoom: region is required');
     }
     const shot = await captureTabScreenshot(deps.browser, params.tabId);
-    // `captureVisibleTab` returns a DEVICE-pixel PNG; `region` is in CSS/
-    // viewport pixels (same space as click `coordinate`). On a Retina
-    // display the two spaces differ by `devicePixelRatio`, so cropping the
-    // raw CSS region against the device-pixel bitmap would grab the wrong
-    // area at the wrong size. Read the tab's DPR (best-effort; falls back
-    // to 1) and scale the region into device-pixel space before cropping.
-    const dpr          = await readDevicePixelRatio(params, deps);
-    const deviceRegion = scaleRegionByDpr(params.region, dpr);
-    const cropped      = await cropImageFn(shot.dataUrl, deviceRegion);
+    // `region` is in CSS/viewport pixels (same space as click `coordinate`)
+    // but the capture is at Safari's resolution: viewport × devicePixelRatio
+    // on some displays and Safari versions, 1× on others. Measure the real
+    // scale (decoded capture size over the viewport size; 1 when either is
+    // unknown) and scale the region by it before cropping, so the crop
+    // grabs the right area at the capture's full resolution.
+    const scale         = zoomScale(pngDataUrlSize(shot.dataUrl), await readViewportSize(params, deps));
+    const captureRegion = scaleRegion(params.region, scale);
+    const cropped       = await cropImageFn(shot.dataUrl, captureRegion);
     const out: ComputerResult = {
         action:  'zoom',
         tabId:   params.tabId,
@@ -1506,7 +1452,7 @@ async function doZoom(
         format:  'png',
         dataUrl: cropped.dataUrl,
         // Echo the requested crop rect in the ORIGINAL CSS/viewport pixels
-        // (NOT the dpr-scaled device region) so the caller can correlate the
+        // (NOT the capture-scaled region) so the caller can correlate the
         // cropped image back to the viewport coordinates it asked for.
         region:  params.region,
     };

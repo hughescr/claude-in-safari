@@ -8,8 +8,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { isolateRefState, numberElement } from '../../helpers/ref-hwm';
 import {
-    devicePixelRatioInjected,
     refCoordinateInjected,
+    viewportSizeInjected,
     windowScreenOriginInjected
 } from '@/extension/capture/injected-coordinates';
 
@@ -76,12 +76,23 @@ describe('windowScreenOriginInjected', () => {
     });
 });
 
-describe('devicePixelRatioInjected', () => {
-    it('reports a finite positive ratio and nothing otherwise', () => {
-        root.window = { devicePixelRatio: 2 };
-        expect(detached(devicePixelRatioInjected)()).toEqual({ dpr: 2 });
-        root.window = { devicePixelRatio: 0 };
-        expect(detached(devicePixelRatioInjected)()).toEqual({});
+describe('viewportSizeInjected', () => {
+    it('reports innerWidth × innerHeight when both are finite positive numbers', () => {
+        root.innerWidth = 1023;
+        root.innerHeight = 700;
+        expect(detached(viewportSizeInjected)()).toEqual({ viewport: { width: 1023, height: 700 } });
+    });
+
+    it('reports nothing otherwise', () => {
+        root.innerWidth = 0;
+        root.innerHeight = 700;
+        expect(detached(viewportSizeInjected)()).toEqual({});
+        root.innerWidth = 1000;
+        root.innerHeight = Number.NaN;
+        expect(detached(viewportSizeInjected)()).toEqual({});
+        root.innerWidth = undefined;
+        root.innerHeight = 700;
+        expect(detached(viewportSizeInjected)()).toEqual({});
     });
 });
 

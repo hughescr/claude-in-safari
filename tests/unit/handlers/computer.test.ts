@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import { missingTabError } from '../../helpers/mock-browser';
+import { pngDataUrlOfSize } from '../../helpers/png-data-url';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
-import { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from '@/extension/capture';
+import { buildComputerHandler, bytesToBase64, normalizeCropRect } from '@/extension/capture';
+import { pngDataUrlSize } from '@/extension/capture/screenshot-scale';
 import { refHwm } from '@/extension/dom';
 
 isolateRefState();
@@ -91,6 +93,80 @@ describe('computer', () => {
         expect(result.format).toBe('png');
         expect(result.dataUrl).toBe('data:image/png;base64,AAA');
         expect(result.imageId).toMatch(/^img_/);
+    });
+
+    describe('screenshot size', () => {
+        /**
+         * Screenshot of a `viewport`-sized viewport captured at `capture`; the
+         * resample seam is a stub that returns a PNG header of the size asked
+         * for and records every request.
+         */
+        async function shotOf(
+            capture: { width: number, height: number },
+            viewport: { width: number, height: number } | undefined,
+            extra: Record<string, unknown> = {}
+        ): Promise<{ result: Awaited<ReturnType<ReturnType<typeof buildComputerHandler>>>, captured: string, resizes: { dataUrl: string, width: number, height: number }[] }> {
+            const captured = pngDataUrlOfSize(capture.width, capture.height, 'AAAA');
+            const resizes: { dataUrl: string, width: number, height: number }[] = [];
+            const browser = makeBrowser({
+                capturedDataUrl:   captured,
+                executeScriptStub: call => (call.fnName === 'viewportSizeInjected' && viewport !== undefined ? { viewport } : { ok: true }),
+            });
+            const resizeImage = async (dataUrl: string, width: number, height: number): Promise<{ dataUrl: string }> => {
+                resizes.push({ dataUrl, width, height });
+                return { dataUrl: pngDataUrlOfSize(width, height, 'BBBB') };
+            };
+            const handler = buildComputerHandler({ browser, refHwm, resizeImage });
+            return { result: await handler({ action: 'screenshot', tabId: 1, ...extra }), captured, resizes };
+        }
+
+        it('resamples a 2× capture to the viewport size', async () => {
+            const { result, captured, resizes } = await shotOf({ width: 2000, height: 1600 }, { width: 1000, height: 800 });
+            expect(resizes).toEqual([{ dataUrl: captured, width: 1000, height: 800 }]);
+            expect(pngDataUrlSize(result.dataUrl ?? '')).toEqual({ width: 1000, height: 800 });
+            expect(result.imageId).toMatch(/^img_/);
+            expect(result.format).toBe('png');
+        });
+
+        it('resamples a 3× capture to the viewport size', async () => {
+            const { result, resizes } = await shotOf({ width: 3000, height: 2400 }, { width: 1000, height: 800 });
+            expect(resizes).toHaveLength(1);
+            expect(pngDataUrlSize(result.dataUrl ?? '')).toEqual({ width: 1000, height: 800 });
+        });
+
+        it('resamples an odd-rounded capture (viewport 1023 wide, capture 2047) to the viewport size', async () => {
+            const { result } = await shotOf({ width: 2047, height: 1400 }, { width: 1023, height: 700 });
+            expect(pngDataUrlSize(result.dataUrl ?? '')).toEqual({ width: 1023, height: 700 });
+        });
+
+        it('passes a capture already at the viewport size through untouched', async () => {
+            const { result, captured, resizes } = await shotOf({ width: 1000, height: 800 }, { width: 1000, height: 800 });
+            expect(resizes).toEqual([]);
+            expect(result.dataUrl).toBe(captured);
+        });
+
+        it('passes a capture of a different aspect through untouched rather than distorting it', async () => {
+            const { result, captured, resizes } = await shotOf({ width: 2000, height: 1400 }, { width: 1000, height: 800 });
+            expect(resizes).toEqual([]);
+            expect(result.dataUrl).toBe(captured);
+        });
+
+        it('passes the capture through untouched when the viewport size cannot be read', async () => {
+            const { result, captured, resizes } = await shotOf({ width: 2000, height: 1600 }, undefined);
+            expect(resizes).toEqual([]);
+            expect(result.dataUrl).toBe(captured);
+        });
+
+        it('carries no size fields of its own: the image is the only statement of its size', async () => {
+            const { result } = await shotOf({ width: 2000, height: 1600 }, { width: 1000, height: 800 });
+            expect(new Set(Object.keys(result))).toEqual(new Set(['action', 'dataUrl', 'format', 'imageId', 'tabId']));
+        });
+
+        it('echoes save_to_disk next to the resampled image', async () => {
+            const { result } = await shotOf({ width: 2000, height: 1600 }, { width: 1000, height: 800 }, { save_to_disk: true });
+            expect(result.saveToDiskRequested).toBe(true);
+            expect(pngDataUrlSize(result.dataUrl ?? '')).toEqual({ width: 1000, height: 800 });
+        });
     });
 
     it('wait resolves after the requested duration (capped at 10s)', async () => {
@@ -781,19 +857,12 @@ describe('computer', () => {
             expect(result.saveToDiskRequested).toBe(true);
         });
 
-        it('scales the region by the tab devicePixelRatio before cropping (Retina bug fix)', async () => {
-            // The HIGH-severity zoom bug: captureVisibleTab returns a
-            // DEVICE-pixel PNG but `region` is in CSS/viewport pixels. On a 2×
-            // Retina display the crop must be scaled up by devicePixelRatio so
-            // it grabs the correct area at the correct size. The handler reads
-            // the tab's DPR via a page-world injection (devicePixelRatioInjected)
-            // and scales the region before handing it to the crop seam.
+        /** Zoom [10,20,110,220] of a `capture`-sized capture of a 1000×800 viewport; the region the crop seam got and the result. */
+        async function zoomOf(capture: { width: number, height: number }): Promise<{ cropRegion?: readonly [number, number, number, number], region?: readonly [number, number, number, number] }> {
             let cropRegion: readonly [number, number, number, number] | undefined;
             const browser = makeBrowser({
-                capturedDataUrl:   'data:image/png;base64,AAA',
-                // The only executeScript call on the zoom path is the DPR read;
-                // return a Retina ratio so the region gets doubled.
-                executeScriptStub: call => (call.fnName === 'devicePixelRatioInjected' ? { dpr: 2 } : { ok: true }),
+                capturedDataUrl:   pngDataUrlOfSize(capture.width, capture.height),
+                executeScriptStub: call => (call.fnName === 'viewportSizeInjected' ? { viewport: { width: 1000, height: 800 } } : { ok: true }),
             });
             const cropImage = async (_dataUrl: string, region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> => {
                 cropRegion = region;
@@ -801,21 +870,58 @@ describe('computer', () => {
             };
             const handler = buildComputerHandler({ browser, refHwm, cropImage });
             const result = await handler({ action: 'zoom', tabId: 1, region: [10, 20, 110, 220] });
-            // Crop seam receives the DEVICE-pixel region (each coord ×2).
+            return { cropRegion, region: result.region };
+        }
+
+        it('maps the region by the real 2× capture scale before cropping', async () => {
+            // `region` is in CSS/viewport pixels; the 2× capture of the 1000×800
+            // viewport is 2000×1600, so the crop seam gets each coordinate ×2…
+            const { cropRegion, region } = await zoomOf({ width: 2000, height: 1600 });
             expect(cropRegion).toEqual([20, 40, 220, 440]);
             // …but the wire response echoes the ORIGINAL CSS region so callers
             // can correlate the crop back to the viewport coords they asked for.
-            expect(result.region).toEqual([10, 20, 110, 220]);
+            expect(region).toEqual([10, 20, 110, 220]);
         });
 
-        it('falls back to dpr=1 (no scaling) when the DPR read returns no usable value', async () => {
-            // Guard: a page world that doesn't expose devicePixelRatio (or a
-            // failed injection) must NOT throw — it falls back to dpr=1, which
-            // reproduces the historical pre-fix behaviour (region passed
-            // through unscaled). Here the stub omits `dpr` entirely.
+        it('maps the region unscaled for a 1× capture, whatever the display ratio', async () => {
+            // Some Safari versions capture at 1× on a Retina display; the scale
+            // is measured from the capture, never assumed from devicePixelRatio.
+            const { cropRegion, region } = await zoomOf({ width: 1000, height: 800 });
+            expect(cropRegion).toEqual([10, 20, 110, 220]);
+            expect(region).toEqual([10, 20, 110, 220]);
+        });
+
+        it('maps the region by a 3× capture scale', async () => {
+            const { cropRegion } = await zoomOf({ width: 3000, height: 2400 });
+            expect(cropRegion).toEqual([30, 60, 330, 660]);
+        });
+
+        it('does not resample the zoom: the crop seam gets the capture as it is', async () => {
+            const capture = pngDataUrlOfSize(2000, 1600, 'AAAA');
+            let seen: string | undefined;
+            const browser = makeBrowser({
+                capturedDataUrl:   capture,
+                executeScriptStub: () => ({ viewport: { width: 1000, height: 800 } }),
+            });
+            const cropImage = async (dataUrl: string, _region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> => {
+                seen = dataUrl;
+                return { dataUrl: 'cropped' };
+            };
+            const resizeImage = async (_dataUrl: string, _width: number, _height: number): Promise<{ dataUrl: string }> => {
+                throw new Error('zoom must not resample');
+            };
+            const handler = buildComputerHandler({ browser, refHwm, cropImage, resizeImage });
+            await handler({ action: 'zoom', tabId: 1, region: [0, 0, 10, 10] });
+            expect(seen).toBe(capture);
+        });
+
+        it('maps the region unscaled when the viewport size cannot be read', async () => {
+            // Guard: a page world that hides its size (or a failed injection)
+            // must NOT throw — the region is passed through unscaled. Here the
+            // stub omits the viewport entirely.
             let cropRegion: readonly [number, number, number, number] | undefined;
             const browser = makeBrowser({
-                capturedDataUrl:   'data:image/png;base64,AAA',
+                capturedDataUrl:   pngDataUrlOfSize(2000, 1600),
                 executeScriptStub: () => ({ ok: true }),
             });
             const cropImage = async (_dataUrl: string, region: readonly [number, number, number, number]): Promise<{ dataUrl: string }> => {
@@ -824,7 +930,6 @@ describe('computer', () => {
             };
             const handler = buildComputerHandler({ browser, refHwm, cropImage });
             await handler({ action: 'zoom', tabId: 1, region: [5, 6, 105, 206] });
-            // dpr=1 fallback → region unchanged.
             expect(cropRegion).toEqual([5, 6, 105, 206]);
         });
 
@@ -870,31 +975,6 @@ describe('computer', () => {
         it('throws InvalidParamsError for a zero-area region', () => {
             expect(() => normalizeCropRect([50, 50, 50, 50], 1000, 800))
                 .toThrow(InvalidParamsError);
-        });
-    });
-
-    describe('scaleRegionByDpr', () => {
-        it('is a no-op at dpr=1 (pre-fix behaviour preserved)', () => {
-            expect(scaleRegionByDpr([10, 20, 110, 220], 1))
-                .toEqual([10, 20, 110, 220]);
-        });
-
-        it('doubles every coordinate at the 2× Retina ratio', () => {
-            // The exact bug: a CSS region must map to a device-pixel region
-            // on a 2× display. (10,20)-(110,220) CSS → (20,40)-(220,440) device.
-            expect(scaleRegionByDpr([10, 20, 110, 220], 2))
-                .toEqual([20, 40, 220, 440]);
-        });
-
-        it('handles a fractional ratio (e.g. 1.5× external display)', () => {
-            expect(scaleRegionByDpr([0, 0, 100, 200], 1.5))
-                .toEqual([0, 0, 150, 300]);
-        });
-
-        it('preserves an inverted region (normalizeCropRect sorts later)', () => {
-            // scaleRegionByDpr is pure multiply; it does not normalize order.
-            expect(scaleRegionByDpr([110, 220, 10, 20], 2))
-                .toEqual([220, 440, 20, 40]);
         });
     });
 

@@ -14,7 +14,8 @@
  */
 
 export type { ComputerBrowserApi } from './computer';
-export { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from './computer';
+export { buildComputerHandler, normalizeCropRect } from './computer';
+export { bytesToBase64 } from './screenshot-scale';
 
 export { captureTabScreenshot } from './screenshot';
 

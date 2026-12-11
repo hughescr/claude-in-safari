@@ -374,6 +374,23 @@ such a coordinate and posts no real mouse event; the call falls back to the
 JS path, which refuses it too. No click can land on Safari's toolbar or tab
 bar through a coordinate above the viewport.
 
+### Image size: `screenshot` and `zoom`
+
+A `screenshot` image is exactly the viewport's size in CSS pixels
+(`innerWidth` × `innerHeight` of the captured tab), whatever the display, so a
+position read off the image is a valid `coordinate` as it is. Safari's capture
+is not always at `devicePixelRatio` (some versions capture at 1×), so the
+extension compares the capture's pixel size (read from the PNG header) with the
+viewport's and resamples, with high-quality smoothing, only when they differ;
+a capture already at the viewport's size is returned as captured. A capture
+whose aspect differs from the viewport's by more than rounding (the window was
+resized during the call, or the capture is not of the viewport) is returned as
+captured too, never stretched, and so is a capture when the page hides its
+size. `zoom` returns its `region` at the capture's full resolution; the
+region's CSS pixels are mapped into capture pixels by the same measured scale.
+The result carries no width or height field: the image is the statement of its
+size. `save_to_disk` and the inline image budget apply to the image returned.
+
 ## `computer` `type` / `key`: `tab_mismatch`
 
 Keyboard actions are delivered natively to Safari, so the app checks that the
