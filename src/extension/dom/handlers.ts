@@ -29,9 +29,11 @@ import {
     exceedsInlineLimit,
     nothingNumbered,
     type RefHwm,
+    type RefHwmCallLimits,
     type RefRegistryMissing,
     refMissError,
     refNumber,
+    requireTab,
     unwrapFrame,
     validateRefId
 } from '../../shared';
@@ -105,6 +107,10 @@ interface ReadPageSnapshot {
     documentId: number
     /** SHA-256 (hex) of `lines` (`hashLines`). */
     hash:       string
+    /** The tab's `status` was `loading` when it was probed, just before the walk. */
+    loading:    boolean
+    /** The tab's own URL from that probe (`''` when the tab reports none). */
+    tabUrl:     string
 }
 
 /**
@@ -341,7 +347,8 @@ async function runAllocating<T extends object, A>(
 async function walkPage(
     deps: DomHandlerDeps,
     tabId: number,
-    walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>
+    walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>,
+    limits?: RefHwmCallLimits
 ): Promise<InjectedReadPageResult> {
     return deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
         const args: InjectedReadPageArgs = {
@@ -352,17 +359,46 @@ async function walkPage(
             maxRefs:    READ_PAGE_REF_RESERVE,
         };
         return runAllocating(deps, 'read_page', tabId, readPageInjected, args);
-    });
+    }, limits);
+}
+
+/**
+ * How long the app waits for a snapshot hop's response, in ms. Mirrors
+ * `ToolDispatcher.snapshotTimeout` (8 s).
+ */
+export const SNAPSHOT_TURN_BUDGET_MS = 8000;
+
+/**
+ * The time limits of a snapshot's allocation turn: it runs only if its walk
+ * (bounded at 5 s: the walk's 3 s limit plus injection and transfer) can end
+ * within {@link SNAPSHOT_TURN_BUDGET_MS} of the turn being queued, so a
+ * snapshot that waited for earlier `find` / `read_page` turns never starts
+ * after the app stopped waiting for it; it fails at once instead
+ * (`internal_error`, numbering nothing). The write of the mark after the walk
+ * (normally milliseconds, bounded by `REF_HWM_WRITE_WAIT_MS`) is not counted.
+ */
+const SNAPSHOT_LIMITS: RefHwmCallLimits = {
+    budgetMs:  SNAPSHOT_TURN_BUDGET_MS,
+    runWaitMs: 5000,
+    turnMaxMs: 5000,
+};
+
+/** The tab's `status` and `url` from the one tab probe (`requireTab`). */
+function tabLoadState(tab: object): { loading: boolean, tabUrl: string } {
+    const { status, url } = tab as { status?: unknown, url?: unknown };
+    return { loading: status === 'loading', tabUrl: typeof url === 'string' ? url : '' };
 }
 
 /**
  * The app's page-diff snapshot hop: the whole page (`filter: 'all'`, the
  * deepest walk the handler allows, never re-rooted) printed one node per line,
- * with refs. When `since` equals the new hash the page has not changed since
- * that snapshot, and `unchanged: true` is returned instead of the lines.
+ * with refs, and whether the tab was loading (and where) just before the walk.
+ * When `since` equals the new hash the page has not changed since that
+ * snapshot, and `unchanged: true` is returned instead of the lines.
  */
 async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string | undefined): Promise<ReadPageSnapshot> {
-    const walked = await walkPage(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined });
+    const tab = tabLoadState(await requireTab(deps.browser.tabs, 'read_page', tabId));
+    const walked = await walkPage(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined }, SNAPSHOT_LIMITS);
     const printed = printTreeLines(walked.root, FULL_OUTPUT_MAX);
     const hash = await hashLines(printed.text);
     const common = {
@@ -372,6 +408,7 @@ async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string |
         title:      walked.title,
         documentId: walked.documentId,
         hash,
+        ...tab,
     };
     return since === hash ? { unchanged: true, ...common } : { lines: printed.text, ...common };
 }

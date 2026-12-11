@@ -231,10 +231,12 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `dispatchViaSafariOverride` sees only the hops they are about.
     var pageDiffEnabled = true
 
-    /// The settle wait between an acting call's action and its "after"
-    /// snapshots (`settleNanoseconds`). Production sleeps; tests record the
-    /// duration and return at once. Cancellation during the wait throws.
-    var settleSleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    /// True when a request sent now would first have to launch Safari and
+    /// wait for its extension (`needsColdLaunchPreCheck`): an acting call then
+    /// takes no snapshot (`runWithPageDiff`).
+    var wouldColdLaunchSafari: Bool {
+        Self.needsColdLaunchPreCheck(mailboxListening: mailbox.isListening, safariRunning: isSafariRunning())
+    }
 
     /// Timeout (seconds) for the between-attempt `waitForStartupHello` re-checks
     /// inside the retry loop in `launchSafariAndRetryDispatch`. Defaults to 0.5s
@@ -310,11 +312,8 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         if name == Self.batchToolName {
             let actions = try Self.parseBatchActions(params)
-            // A batch naming an unknown tool fails before any step runs
-            // (`runBatch`), so it takes no snapshot.
-            let allKnown = actions.allSatisfy { registry.getTool(name: $0.name) != nil }
             let (result, pageDiff) = try await runWithPageDiff(
-                tool: name, tabs: allKnown ? Self.actingTabIds(in: actions) : [], isBatch: true
+                tool: name, tabs: batchActingTabIds(actions), isBatch: true
             ) { try await self.runBatch(actions) }
             return try postProcess(toolName: name, params: Self.batchParams(actions), result: result, pageDiff: pageDiff)
         }
@@ -323,6 +322,16 @@ final class ToolDispatcher: @unchecked Sendable {
             try await self.dispatchTool(name: name, params: params)
         }
         return try postProcess(toolName: name, params: params, result: result, pageDiff: pageDiff)
+    }
+
+    /// The tabs a batch's acting steps act on, counting only the steps that
+    /// can run: a batch naming an unknown tool fails before any step runs,
+    /// and a batch stops at the first step whose arguments fail their check
+    /// (`runBatchStep`), so the steps from there on never act.
+    private func batchActingTabIds(_ actions: [BatchAction]) -> [Int64] {
+        guard actions.allSatisfy({ registry.getTool(name: $0.name) != nil }) else { return [] }
+        let runnable = actions.prefix { registry.argumentProblem(name: $0.name, arguments: $0.input) == nil }
+        return Self.actingTabIds(in: Array(runnable))
     }
 
     /// The single-tool path, for a top-level call and for every
@@ -488,7 +497,9 @@ final class ToolDispatcher: @unchecked Sendable {
     /// (`fileWholeBatch`).
     ///
     /// Last, the call's `pageDiff` goes into what is left of that text
-    /// budget (`attachPageDiff`): the result is always fitted first.
+    /// budget (`attachPageDiff`): the result is always fitted first. For a
+    /// batch this happens before the reply ceiling is checked, so the ceiling
+    /// counts the diff's fields too.
     private func postProcess(toolName: String, params: JSONValue, result: JSONValue,
                              pageDiff: PageDiffReport? = nil) throws -> JSONValue {
         let scope = SavedOutputStore.CallScope()
@@ -496,8 +507,9 @@ final class ToolDispatcher: @unchecked Sendable {
         var images = InlineImageBudget(limit: inlineImageLimit)
         var text = InlineTextBudget(limit: inlineTextLimit)
         if toolName == "browser_batch",
-           let batch = postProcessBatch(params: params, result: result, scope: scope, images: &images, text: &text) {
-            return attachPageDiff(pageDiff, to: batch, toolName: toolName, scope: scope, budget: &text)
+           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, scope: scope,
+                                        images: &images, text: &text) {
+            return batch
         }
         let step = postProcessStep(toolName: toolName, params: params, result: result, scope: scope,
                                    images: &images, text: &text)
@@ -772,8 +784,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// the store's directory and `<mcpUuid>-<label>-<stamp>-999.json` with
     /// the largest 64-bit stamp (a taken name bumps the stamp; `-999` covers
     /// the collision suffix of a stem without one). A directory that cannot
-    /// be resolved counts as `PATH_MAX` bytes.
-    private func worstCaseSavePath(label: String) -> String {
+    /// be resolved counts as `PATH_MAX` bytes. A `.txt` name is as long.
+    func worstCaseSavePath(label: String) -> String {
         let dir = (try? pageReadStore.directoryURL().path) ?? String(repeating: "d", count: Int(PATH_MAX))
         return "\(dir)/\(mcpUuid)-\(label)-\(Int64.max)-999.json"
     }
@@ -1162,11 +1174,14 @@ final class ToolDispatcher: @unchecked Sendable {
     /// charged as is. Each tool's over-limit guidance goes on its first
     /// over-limit step only (`OverLimitNotes`).
     ///
-    /// Last, the reply text the batch would make (`MCPServer.replyTextBytes`,
-    /// the same layout `buildContentBlocks` sends) is measured; over
+    /// Then the batch's `pageDiff` is fitted into what is left
+    /// (`attachPageDiff`). Last, the reply text the batch would make
+    /// (`MCPServer.replyTextBytes`, the same layout `buildContentBlocks`
+    /// sends) is measured, `pageDiff` fields included; over
     /// `batchReplyCeiling` the whole batch is saved to one file instead
-    /// (`fileWholeBatch`).
-    private func postProcessBatch(params: JSONValue, result: JSONValue, scope: SavedOutputStore.CallScope,
+    /// (`fileWholeBatch`), whose stand-in keeps the `pageDiff` fields.
+    private func postProcessBatch(params: JSONValue, result: JSONValue, pageDiff: PageDiffReport?,
+                                  scope: SavedOutputStore.CallScope,
                                   images: inout InlineImageBudget, text: inout InlineTextBudget) -> JSONValue? {
         guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
             return nil
@@ -1188,6 +1203,10 @@ final class ToolDispatcher: @unchecked Sendable {
             confirmBatchStep(step, index: index, scope: scope)
         }
         batch["results"] = .array(confirmed)
+        if case let .object(withDiff) = attachPageDiff(pageDiff, to: .object(batch), toolName: Self.batchToolName,
+                                                       scope: scope, budget: &text) {
+            batch = withDiff
+        }
         let replyBytes = MCPServer.replyTextBytes(toolName: "browser_batch", result: .object(batch))
         guard replyBytes > batchReplyCeiling else { return .object(batch) }
         let ceiling = batchReplyCeiling

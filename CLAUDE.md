@@ -139,7 +139,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 751 tests across 38 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 762 tests across 38 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -499,21 +499,26 @@ sandboxed-TCC permission model are documented in
   `ToolDispatcher.call` wraps `dispatchTool` / `runBatch` in
   `runWithPageDiff` (`app/ClaudeSafariConnector/PageDiffDispatch.swift`;
   which calls act: `actingTabId`), so native and extension actions are
-  covered alike. Per tab: a "before" snapshot hop, the action, the 400 ms
-  settle wait through the injected `settleSleep` (tests record it and return
-  at once), an "after" hop with `_since`. A snapshot hop is `read_page` with
-  the internal `_snapshot` / `_since` sentinels and an 8 s timeout
-  (`dispatchViaSafari(…, timeout:)`); the extension walks the whole page as an
-  allocation and prints it one node per line (`printTreeLines`,
-  `src/extension/dom/tree-lines.ts`; `nodeFields` is the one key order, shared
-  with `serializeTreeWithinBudget`), with a SHA-256 `hash` (computed only in
-  TS) and `documentId` (`performance.timeOrigin`). `PageDiff.swift` is the one
-  pure differ. `postProcess` fits the result first, then `attachPageDiff` fits
-  the diff into what is left (else saves it as `.txt` via `.pageReads`). A
-  snapshot failure is a `[diff skipped: …]` note, never a failed call. The
-  description text is the one `ToolRegistry.pageDiffNote`. Tests of other
-  behaviour set `pageDiffEnabled = false`. See `docs/PROTOCOL.md` "Result
-  data: page diff".
+  covered alike. Per tab: a "before" snapshot hop, the action, then at once
+  (no wait) an "after" hop with `_since`; every call takes its own two
+  snapshots, nothing is carried between calls. No snapshot when a send would
+  cold-launch Safari (`wouldColdLaunchSafari`). A snapshot hop is `read_page`
+  with the internal `_snapshot` / `_since` sentinels and an 8 s response
+  timeout (`dispatchViaSafari(…, timeout:)`; a failed first send still goes
+  through the launch-and-retry path); the extension probes the tab
+  (`requireTab`: `loading` / `tabUrl`), walks the whole page as an allocation
+  with the short `SNAPSHOT_LIMITS` (`RefHwmCallLimits`, budget mirrored as
+  `SNAPSHOT_TURN_BUDGET_MS`) and prints it one node per line
+  (`printTreeLines`, `src/extension/dom/tree-lines.ts`; `nodeFields` is the
+  one key order, shared with `serializeTreeWithinBudget`), with a SHA-256
+  `hash` (computed only in TS) and `documentId` (`performance.timeOrigin`).
+  `PageDiff.swift` is the one pure differ. `postProcess` fits the result
+  first, then `attachPageDiff` fits every `pageDiff` form into what is left
+  (for a batch before the reply ceiling check), else saves it as `.txt` via
+  `.pageReads`. A snapshot failure is a `[diff skipped: …]` note, never a
+  failed call. Tests of other behaviour set `pageDiffEnabled = false` (their
+  overrides answer every hop alike and assert exact hop lists). See
+  `docs/PROTOCOL.md` "Result data: page diff".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an
   injected seam: `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`).

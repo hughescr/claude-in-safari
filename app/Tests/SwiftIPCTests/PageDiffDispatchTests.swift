@@ -9,8 +9,7 @@ import CoreGraphics
 /// A fake extension (`FakeExtension`) answers every `dispatchViaSafari` hop
 /// through `dispatchViaSafariOverride`: the `read_page` `_snapshot` hops from
 /// a script of page states per tab, every other request with a canned
-/// result. The settle wait goes through `settleSleep`, which records the
-/// duration and returns at once.
+/// result.
 final class PageDiffDispatchTests: XCTestCase {
 
     override func setUp() {
@@ -36,6 +35,9 @@ final class PageDiffDispatchTests: XCTestCase {
         var truncated = false
         var url = "https://page.test/"
         var title = "Page"
+        var loading = false
+        /// The tab's own URL; nil means "the document's URL".
+        var tabUrl: String?
 
         /// The fake's hash: the text itself (the real one is SHA-256 in TS).
         var text: String { lines.joined(separator: "\n") }
@@ -49,7 +51,7 @@ final class PageDiffDispatchTests: XCTestCase {
 
     /// Answers the dispatcher's hops and records them in order: `snapshot
     /// <tab>` / `snapshot <tab> since` for snapshot hops, the tool name for
-    /// everything else, and `settle <ns>` for the settle wait.
+    /// everything else.
     final class FakeExtension: @unchecked Sendable {
         private let lock = NSLock()
         private var answers: [Int64: [Answer]]
@@ -65,16 +67,12 @@ final class PageDiffDispatchTests: XCTestCase {
 
         var events: [String] { lock.withLock { log } }
 
-        func record(_ event: String) {
-            lock.withLock { log.append(event) }
-        }
-
         func handle(_ name: String, _ params: JSONValue) throws -> JSONValue {
             guard case let .object(obj) = params else { return .object([:]) }
             if name == "read_page", obj["_snapshot"] == .bool(true) {
                 return try snapshot(obj)
             }
-            record(name)
+            lock.withLock { log.append(name) }
             if let error = failures[name] { throw error }
             return results[name] ?? .object(["ok": .bool(true)])
         }
@@ -103,7 +101,9 @@ final class PageDiffDispatchTests: XCTestCase {
                     "url":        .string(page.url),
                     "title":      .string(page.title),
                     "documentId": page.documentId,
-                    "hash":       .string(page.text)
+                    "hash":       .string(page.text),
+                    "loading":    .bool(page.loading),
+                    "tabUrl":     .string(page.tabUrl ?? page.url)
                 ]
                 if since == page.text { result["unchanged"] = .bool(true) } else { result["lines"] = .string(page.text) }
                 return .object(result)
@@ -126,12 +126,12 @@ final class PageDiffDispatchTests: XCTestCase {
 
     private func makeDispatcher(_ fake: FakeExtension,
                                 input: ToolDispatcherTests.FakeInputBridge? = nil,
-                                window: ToolDispatcherTests.FakeWindowBridge? = nil) throws -> ToolDispatcher {
-        let mailbox = IPCMailbox(socketURL: tmpDir.appendingPathComponent("t.sock"), timeoutScheduler: { _, _ in })
-        let dispatcher = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main),
+                                window: ToolDispatcherTests.FakeWindowBridge? = nil,
+                                mailbox: IPCMailbox? = nil) throws -> ToolDispatcher {
+        let box = mailbox ?? IPCMailbox(socketURL: tmpDir.appendingPathComponent("t.sock"), timeoutScheduler: { _, _ in })
+        let dispatcher = ToolDispatcher(mailbox: box, registry: try ToolRegistry(bundle: .main),
                                         inputBridge: input, windowBridge: window, mcpUuid: "MCPUUID00001")
         dispatcher.dispatchViaSafariOverride = { name, params in try fake.handle(name, params) }
-        dispatcher.settleSleep = { fake.record("settle \($0)") }
         dispatcher.pageReadStore.directoryOverride = tmpDir.appendingPathComponent("page-reads")
         dispatcher.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
         return dispatcher
@@ -140,7 +140,7 @@ final class PageDiffDispatchTests: XCTestCase {
     private let checkbox = [
         #"{"refId":"ref_1","tagName":"BODY","role":"body","name":"","attributes":{}}"#,
         #"  {"refId":"ref_2","tagName":"H1","role":"h1","name":"Form","attributes":{}}"#,
-        #"  {"refId":"ref_3","tagName":"INPUT","role":"input","name":"Agree","value":"on","attributes":{"type":"checkbox"}}"#,
+        #"  {"refId":"ref_3","tagName":"INPUT","role":"input","name":"Agree","value":"on","attributes":{"type":"checkbox"},"state":{"checked":false}}"#,
         #"  {"refId":"ref_4","tagName":"BUTTON","role":"button","name":"Submit","attributes":{}}"#
     ]
 
@@ -170,26 +170,41 @@ final class PageDiffDispatchTests: XCTestCase {
         .object(["ref": .string("ref_3"), "value": .bool(true), "tabId": .int(tab)])
     }
 
+    private func formInputStep(tab: Int64) -> JSONValue {
+        .object(["name": .string("form_input"), "input": formInput(tab: tab)])
+    }
+
     // MARK: - Order and round trips
 
-    /// before → action → settle (400 ms) → after (with `_since`), one hop each.
-    func testCallOrder_beforeActionSettleAfter() async throws {
+    /// before → action → after (with `_since`), one hop each, and no wait.
+    func testCallOrder_beforeActionAfter() async throws {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
         fake.results["form_input"] = .object(["applied": .bool(true)])
         let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
-        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "settle 400000000", "snapshot 7 since"])
-        XCTAssertEqual(ToolDispatcher.settleNanoseconds, 400_000_000)
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "snapshot 7 since"])
         XCTAssertEqual(field(result, "applied"), .bool(true))
         XCTAssertEqual(pageDiff(result), """
             [diff — 25% changed]
               {"refId":"ref_1","tagName":"BODY","role":"body","name":"","attributes":{}}
                 {"refId":"ref_2","tagName":"H1","role":"h1","name":"Form","attributes":{}}
-            -   {"refId":"ref_3","tagName":"INPUT","role":"input","name":"Agree","value":"on","attributes":{"type":"checkbox"}}
+            -   {"refId":"ref_3","tagName":"INPUT","role":"input","name":"Agree","value":"on","attributes":{"type":"checkbox"},"state":{"checked":false}}
             +   {"refId":"ref_3","tagName":"INPUT","role":"input","name":"Agree","value":"on","attributes":{"type":"checkbox"},"state":{"checked":true}}
                 {"refId":"ref_4","tagName":"BUTTON","role":"button","name":"Submit","attributes":{}}
             """)
         XCTAssertEqual(pageDiff(result), checkboxDiff)
         XCTAssertNil(field(result, "pageDiffPath"))
+    }
+
+    /// Two calls in a row take four snapshots: nothing is carried over.
+    func testEveryCallTakesItsOwnTwoSnapshots() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked)),
+                                      .page(Page(lines: checked)), .page(Page(lines: checked))]])
+        let dispatcher = try makeDispatcher(fake)
+        _ = try await dispatcher.call(name: "form_input", params: formInput())
+        let second = try await dispatcher.call(name: "form_input", params: formInput())
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "snapshot 7 since",
+                                     "snapshot 7", "form_input", "snapshot 7 since"])
+        XCTAssertEqual(pageDiff(second), "(no changes)")
     }
 
     /// Every acting tool and `computer` action makes exactly two snapshot hops.
@@ -199,7 +214,6 @@ final class PageDiffDispatchTests: XCTestCase {
         }
         calls += [
             ("form_input", ["ref": .string("ref_1"), "value": .string("x"), "tabId": .int(3)]),
-            ("file_upload", ["paths": .array([.string("/x")]), "ref": .string("ref_1"), "tabId": .int(3)]),
             ("upload_image", ["imageId": .string("img"), "ref": .string("ref_1"), "tabId": .int(3)]),
             ("javascript_tool", ["action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(3)])
         ]
@@ -220,13 +234,14 @@ final class PageDiffDispatchTests: XCTestCase {
         let window = ToolDispatcherTests.FakeWindowBridge()
         let result = try await makeDispatcher(fake, window: window).call(
             name: "resize_window", params: .object(["width": .int(800), "height": .int(600), "tabId": .int(3)]))
-        XCTAssertEqual(fake.events, ["snapshot 3", "computer", "settle 400000000", "snapshot 3 since"])
+        XCTAssertEqual(fake.events, ["snapshot 3", "computer", "snapshot 3 since"])
         XCTAssertEqual(window.resizeCalls.count, 1)
-        XCTAssertTrue(pageDiff(result)?.hasPrefix("[diff — 25% changed]\n") == true)
+        XCTAssertEqual(pageDiff(result), checkboxDiff)
     }
 
     /// Calls that do not act on a page make no snapshot hop and carry no
-    /// `pageDiff`.
+    /// `pageDiff`; `file_upload` is one of them (it always returns
+    /// `not_supported`).
     func testNonActingCalls_makeNoSnapshotHops() async throws {
         let calls: [(String, [String: JSONValue])] = [
             ("computer", ["action": .string("screenshot"), "tabId": .int(3)]),
@@ -243,8 +258,10 @@ final class PageDiffDispatchTests: XCTestCase {
             ("gif_creator", ["action": .string("start_recording"), "tabId": .int(3)]),
             ("shortcuts_list", ["tabId": .int(3)]),
             ("shortcuts_execute", ["tabId": .int(3)]),
-            ("switch_browser", [:])
+            ("switch_browser", [:]),
+            ("file_upload", ["paths": .array([.string("/x")]), "ref": .string("ref_1"), "tabId": .int(3)])
         ]
+        XCTAssertFalse(ToolDispatcher.pageDiffTools.contains("file_upload"))
         for (tool, params) in calls {
             let fake = FakeExtension([3: [.page(Page(lines: checkbox))]])
             let result = try await makeDispatcher(fake).call(name: tool, params: .object(params))
@@ -264,6 +281,33 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertNil(field(result, "pageDiff"))
     }
 
+    /// A batch whose acting steps all come at or after a step that fails its
+    /// argument check never acts (it stops there), so it takes no snapshot.
+    func testBatchStoppingAtAnArgumentCheckBeforeAnyActingStep_makesNoSnapshotHops() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox))]])
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            .object(["name": .string("form_input"), "input": .object(["value": .bool(true), "tabId": .int(7)])]),
+            formInputStep(tab: 7)
+        ])]))
+        XCTAssertEqual(field(result, "stoppedAt"), .int(0))
+        XCTAssertEqual(fake.events, [], "the bad step is refused before it reaches the extension")
+        XCTAssertNil(field(result, "pageDiff"))
+    }
+
+    /// Only the acting steps before the first step that fails its argument
+    /// check count.
+    func testBatch_tabsAfterTheFirstBadStepAreNotRead() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            formInputStep(tab: 7),
+            .object(["name": .string("form_input"), "input": .object(["value": .bool(true), "tabId": .int(8)])]),
+            formInputStep(tab: 9)
+        ])]))
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "snapshot 7 since"])
+        XCTAssertEqual(field(result, "stoppedAt"), .int(1))
+        XCTAssertEqual(pageDiff(result), checkboxDiff)
+    }
+
     /// One diff for the whole batch: every tab its acting steps name is read
     /// before the first step and after the last, with one `tab <id>:` section
     /// per tab. A tab with no "before" (created inside the batch) is left out.
@@ -280,13 +324,13 @@ final class PageDiffDispatchTests: XCTestCase {
             .object(["name": .string("tabs_create")]),
             .object(["name": .string("javascript_tool"), "input": .object([
                 "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(9)])]),
-            .object(["name": .string("form_input"), "input": formInput(tab: 2)]),
+            formInputStep(tab: 2),
             .object(["name": .string("computer"), "input": .object(["action": .string("key"), "text": .string("a"), "tabId": .int(1)])])
         ])]))
         XCTAssertEqual(fake.events, [
             "snapshot 1", "snapshot 9", "snapshot 2",
             "computer", "tabs_create", "javascript_tool", "form_input", "computer",
-            "settle 400000000", "snapshot 1 since", "snapshot 2 since"
+            "snapshot 1 since", "snapshot 2 since"
         ])
         XCTAssertEqual(pageDiff(result), "tab 1:\n" + checkboxDiff + "\ntab 2:\n(no changes)")
         guard case let .array(results)? = field(result, "results") else { return XCTFail("no results") }
@@ -299,19 +343,19 @@ final class PageDiffDispatchTests: XCTestCase {
         let fake = FakeExtension([4: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
         fake.failures["javascript_tool"] = .toolError(.invalidParams, "bad", nil, nil)
         let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
-            .object(["name": .string("form_input"), "input": formInput(tab: 4)]),
+            formInputStep(tab: 4),
             .object(["name": .string("javascript_tool"), "input": .object([
                 "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(4)])]),
-            .object(["name": .string("form_input"), "input": formInput(tab: 4)])
+            formInputStep(tab: 4)
         ])]))
         XCTAssertEqual(field(result, "stoppedAt"), .int(1))
-        XCTAssertEqual(fake.events, ["snapshot 4", "form_input", "javascript_tool", "settle 400000000", "snapshot 4 since"])
-        XCTAssertTrue(pageDiff(result)?.hasPrefix("[diff — 25% changed]\n") == true, pageDiff(result) ?? "nil")
+        XCTAssertEqual(fake.events, ["snapshot 4", "form_input", "javascript_tool", "snapshot 4 since"])
+        XCTAssertEqual(pageDiff(result), checkboxDiff)
     }
 
     // MARK: - Failures and skips
 
-    /// The action's error is returned unchanged; no settle, no "after" hop.
+    /// The action's error is returned unchanged; no "after" hop.
     func testActionThrows_errorUnchanged_noAfterHop() async throws {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
         fake.failures["form_input"] = .toolError(.refStale, "stale ref", nil, .object(["ref": .string("ref_3")]))
@@ -326,7 +370,7 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(fake.events, ["snapshot 7", "form_input"])
     }
 
-    /// "before" fails: the action still runs, no settle and no "after" hop.
+    /// "before" fails: the action still runs, with no "after" hop.
     func testBeforeFails_skipNoteWithItsCode_noAfterHop() async throws {
         for (code, expected) in [(MailboxErrorCode.mailboxTimeout, "mailbox_timeout"), (.tabNotFound, "tab_not_found"),
                                  (.permissionDenied, "permission_denied")] {
@@ -385,6 +429,47 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(pageDiff(result), "[diff skipped: the action loaded a new page: \(expectedURL) — \(expectedTitle)]")
     }
 
+    /// The tab started loading during the action: the old document is still
+    /// there, so no diff.
+    func testTabStartedLoading_skipNoteNamesWhereItIsGoing() async throws {
+        var loading = Page(lines: checked)
+        loading.loading = true
+        loading.tabUrl = "https://page.test/next"
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(loading)]])
+        let result = try await makeDispatcher(fake).call(name: "computer", params: .object([
+            "action": .string("left_click"), "coordinate": .array([.int(1), .int(1)]), "tabId": .int(7)]))
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the action started loading a new page: https://page.test/next]")
+    }
+
+    /// The tab's URL is not the document's: a navigation is under way even
+    /// though the tab does not report loading.
+    func testTabHeadingElsewhere_skipNote() async throws {
+        var heading = Page(lines: checkbox)
+        heading.tabUrl = "https://page.test/next"
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(heading)]])
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the action started loading a new page: https://page.test/next]")
+    }
+
+    /// A tab that was already loading before the action, and still is, with
+    /// the same document and URL, is diffed; so is a same-document URL change
+    /// (`history.pushState`: the tab and the document agree on the new URL).
+    func testStillLoadingOrSameDocumentRoute_isDiffed() async throws {
+        var before = Page(lines: checkbox)
+        before.loading = true
+        var after = Page(lines: checked)
+        after.loading = true
+        let stillLoading = FakeExtension([7: [.page(before), .page(after)]])
+        let first = try await makeDispatcher(stillLoading).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(first), checkboxDiff)
+
+        var routed = Page(lines: checked)
+        routed.url = "https://page.test/#/next"
+        let route = FakeExtension([7: [.page(Page(lines: checkbox)), .page(routed)]])
+        let second = try await makeDispatcher(route).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(second), checkboxDiff)
+    }
+
     /// `_since` matched: the extension sends no lines, and the page is unchanged.
     func testUnchanged_isNoChanges() async throws {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
@@ -395,12 +480,10 @@ final class PageDiffDispatchTests: XCTestCase {
 
     /// A cut snapshot: both are compared up to the cut, and the header says so.
     func testTruncatedSnapshot_comparesUpToTheCut_andSaysSo() async throws {
-        var before = Page(lines: checkbox)
+        var before = Page(lines: Array(checkbox.prefix(3)))
         before.truncated = true
-        var after = Page(lines: checked + ["  {\"refId\":\"ref_5\"}"])
+        var after = Page(lines: checked)
         after.truncated = true
-        after.lines = Array(after.lines.prefix(4))
-        before.lines = Array(before.lines.prefix(3))
         let fake = FakeExtension([7: [.page(before), .page(after)]])
         let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
         XCTAssertEqual(pageDiff(result), [
@@ -409,16 +492,42 @@ final class PageDiffDispatchTests: XCTestCase {
         ].joined(separator: "\n"))
     }
 
-    /// Cancellation during the settle wait propagates; no "after" hop.
-    func testCancellationDuringSettle_propagates() async throws {
+    /// Cancellation during the "after" hop propagates; no diff.
+    func testCancellationDuringTheAfterHop_propagates() async throws {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
         let dispatcher = try makeDispatcher(fake)
-        dispatcher.settleSleep = { _ in throw CancellationError() }
+        let answer = fake.handle
+        dispatcher.dispatchViaSafariOverride = { name, params in
+            if case let .object(obj) = params, obj["_since"] != nil { throw CancellationError() }
+            return try answer(name, params)
+        }
         do {
             _ = try await dispatcher.call(name: "form_input", params: formInput())
             XCTFail("expected cancellation")
         } catch is CancellationError {}
         XCTAssertEqual(fake.events, ["snapshot 7", "form_input"])
+    }
+
+    /// Safari not running: the hop would have to launch it, so no snapshot is
+    /// taken; the action runs and `pageDiff` says why there is no diff.
+    func testSafariNotRunning_takesNoSnapshot() async throws {
+        // A short path: a Unix socket path is limited to 104 bytes.
+        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("csc-pd-\(UUID().uuidString.prefix(8)).sock")
+        let mailbox = IPCMailbox(socketURL: socket, timeoutScheduler: { _, _ in })
+        try mailbox.start()
+        defer {
+            mailbox.stop()
+            try? FileManager.default.removeItem(at: socket)
+        }
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        let dispatcher = try makeDispatcher(fake, mailbox: mailbox)
+        dispatcher.isSafariRunning = { false }
+        XCTAssertTrue(dispatcher.wouldColdLaunchSafari)
+        let result = try await dispatcher.call(name: "form_input", params: formInput())
+        XCTAssertEqual(fake.events, ["form_input"])
+        XCTAssertEqual(pageDiff(result), "[diff skipped: Safari was not running, so the page was not read]")
+        dispatcher.isSafariRunning = { true }
+        XCTAssertFalse(dispatcher.wouldColdLaunchSafari)
     }
 
     /// Off: no hop, no field (the seam other tests use).
@@ -444,7 +553,7 @@ final class PageDiffDispatchTests: XCTestCase {
         guard case let .string(path)? = field(result, "pageDiffPath"),
               case let .int(bytes)? = field(result, "pageDiffBytes") else { return XCTFail("no file fields: \(result)") }
         let saved = try String(contentsOfFile: path, encoding: .utf8)
-        XCTAssertTrue(saved.hasPrefix("[diff — 25% changed]\n  {\"refId\":\"ref_1\""))
+        XCTAssertEqual(saved, checkboxDiff)
         XCTAssertEqual(Int(bytes), saved.utf8.count)
         XCTAssertTrue(path.hasSuffix(".txt"))
         XCTAssertTrue(path.hasPrefix(tmpDir.appendingPathComponent("page-reads").path))
@@ -464,10 +573,60 @@ final class PageDiffDispatchTests: XCTestCase {
         }
         let small = try await run(resultBytes: 10)
         XCTAssertNil(field(small, "pageDiffPath"))
-        XCTAssertTrue(pageDiff(small)?.hasPrefix("[diff — 25% changed]\n") == true)
+        XCTAssertEqual(pageDiff(small), checkboxDiff)
         let large = try await run(resultBytes: 1_000)
         XCTAssertNotNil(field(large, "pageDiffPath"))
         XCTAssertNotNil(field(large, "note"), "the result itself still fits and is sent")
+    }
+
+    /// A short skip note is sent even when nothing is left of the budget:
+    /// saving it would add more than it is.
+    func testShortNote_isSentEvenOverTheBudget() async throws {
+        let fake = FakeExtension([7: [.error(.mailboxTimeout)]])
+        fake.results["form_input"] = .object(["note": .string(String(repeating: "n", count: 400))])
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.inlineTextLimit = 100
+        let result = try await dispatcher.call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(result), "[diff skipped: could not read the page before the action (mailbox_timeout)]")
+        XCTAssertNil(field(result, "pageDiffPath"))
+    }
+
+    /// Several tabs' sections with no changed line are fitted like any diff:
+    /// over what is left they are saved, and the summary has no percentage.
+    func testManyTabsOfNotes_overTheBudget_areSaved() async throws {
+        var answers: [Int64: [Answer]] = [:]
+        var steps: [JSONValue] = []
+        for tab in Int64(1)...12 {
+            answers[tab] = [.error(.permissionDenied)]
+            steps.append(formInputStep(tab: tab))
+        }
+        let fake = FakeExtension(answers)
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.inlineTextLimit = 1_000
+        let result = try await dispatcher.call(name: "browser_batch", params: .object(["actions": .array(steps)]))
+        guard case let .string(path)? = field(result, "pageDiffPath"),
+              case let .int(bytes)? = field(result, "pageDiffBytes") else { return XCTFail("not saved: \(result)") }
+        let saved = try String(contentsOfFile: path, encoding: .utf8)
+        XCTAssertTrue(saved.hasPrefix("tab 1:\n[diff skipped: could not read the page before the action (permission_denied)]\ntab 2:"))
+        XCTAssertEqual(pageDiff(result), "[diff — \(PageDiff.grouped(Int(bytes))) bytes; saved to pageDiffPath]")
+    }
+
+    /// The batch reply ceiling is checked with the `pageDiff` fields in the
+    /// reply: when they push it over, the whole batch is saved and its
+    /// stand-in keeps them.
+    func testBatchCeiling_countsTheDiffFields() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        fake.results["form_input"] = .object(["applied": .bool(true)])
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.inlineTextLimit = 250
+        dispatcher.batchCeilingMargin = 0
+        let result = try await dispatcher.call(name: "browser_batch", params: .object(["actions": .array([
+            formInputStep(tab: 7)
+        ])]))
+        XCTAssertEqual(field(result, "steps"), .int(1), "the reply with the diff's file fields is over 250 bytes: \(result)")
+        XCTAssertNotNil(field(result, "fullOutputPath"))
+        XCTAssertNotNil(field(result, "pageDiffPath"))
+        XCTAssertEqual(pageDiff(result).map { $0.hasSuffix("saved to pageDiffPath]") }, true)
     }
 
     /// The result itself is filed, and its diff fields stay in the reply.
@@ -480,7 +639,7 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertNotNil(field(result, "fullOutputPath"), "the result is filed")
         XCTAssertNil(field(result, "big"))
         XCTAssertEqual(field(result, "applied"), .bool(true))
-        XCTAssertTrue(pageDiff(result)?.hasPrefix("[diff — 25% changed") == true, pageDiff(result) ?? "nil")
+        XCTAssertNotNil(field(result, "pageDiff"))
         XCTAssertTrue(ToolDispatcher.dispatcherFields.isSuperset(of: ["pageDiff", "pageDiffPath", "pageDiffBytes"]))
     }
 
@@ -530,12 +689,13 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(input.clicks.count, 1)
         XCTAssertEqual(field(result, "method"), .string("native"))
         XCTAssertTrue(window.setFrontCalls.isEmpty, "the mouse path never raises a window")
-        XCTAssertEqual(fake.events, ["snapshot 7", "computer", "settle 400000000", "snapshot 7 since"])
-        XCTAssertTrue(pageDiff(result)?.hasPrefix("[diff — 25% changed]") == true)
+        XCTAssertEqual(fake.events, ["snapshot 7", "computer", "snapshot 7 since"])
+        XCTAssertEqual(pageDiff(result), checkboxDiff)
     }
 
-    /// A snapshot hop waits at most 8 s, not the 30 s request timeout: the
-    /// real mailbox path with an injected timeout scheduler.
+    /// A snapshot hop waits at most 8 s for its response, not the 30 s
+    /// request timeout: the real mailbox path with an injected timeout
+    /// scheduler.
     func testSnapshotHop_usesTheEightSecondTimeout() async throws {
         let delays = LockedBox<[TimeInterval]>([])
         let mailbox = IPCMailbox(socketURL: tmpDir.appendingPathComponent("m.sock"), timeoutScheduler: { delay, work in
@@ -545,7 +705,6 @@ final class PageDiffDispatchTests: XCTestCase {
         let dispatcher = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main), mcpUuid: "MCPUUID00002")
         dispatcher.isSafariRunning = { true }
         dispatcher.dispatchMessageOverride = { _, completion in completion(nil) }
-        dispatcher.settleSleep = { _ in XCTFail("no settle when the before hop failed") }
         do {
             _ = try await dispatcher.call(name: "form_input", params: formInput())
             XCTFail("the action times out too")

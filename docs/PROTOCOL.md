@@ -934,20 +934,30 @@ true`.
 ## Result data: page diff
 
 After every call that acts on a page, the reply carries `pageDiff`: a line
-diff of the tab's page before vs after the action. The calls that act on a
-page (`ToolDispatcher.pageDiffComputerActions` / `pageDiffTools`):
+diff of the tab's whole element tree, at full depth, read right before the
+call and right after it returns. The calls that act on a page
+(`ToolDispatcher.pageDiffComputerActions` / `pageDiffTools`):
 
 - `computer` with `left_click`, `right_click`, `double_click`,
   `triple_click`, `left_click_drag`, `hover`, `scroll`, `scroll_to`, `type`,
   `key` or `wait`;
-- `form_input`, `file_upload`, `upload_image`, `javascript_tool`,
-  `resize_window`;
-- `browser_batch` with at least one such step.
+- `form_input`, `upload_image`, `javascript_tool`, `resize_window`;
+- `browser_batch` with at least one such step that can run (see below).
 
 Every other call (`computer` `screenshot` / `zoom`, `find`, `read_page`,
 `get_page_text`, `tabs_*`, the console and network reads, `navigate`,
-`gif_creator`, `shortcuts_*`, `switch_browser`) makes no snapshot hop and has
-no `pageDiff`.
+`gif_creator`, `shortcuts_*`, `switch_browser`, and `file_upload`, which
+always returns `not_supported`) makes no snapshot hop and has no `pageDiff`.
+
+**What a diff shows.** Every call takes its own two snapshots, nothing is
+carried over from an earlier call, and the "after" read is sent as soon as
+the action returns: there is no wait. So the diff shows exactly what had
+changed in the page when it was read right after the call. An effect that
+lands later (a navigation, a network response, a timer, an animation) is not
+in it, and `(no changes)` does not mean the action did nothing: a following
+`wait` (which returns its own diff, of what changed during the wait) or
+`read_page` shows it. To see what a sequence of actions did as one diff, put
+them in one `browser_batch`.
 
 **Flow.** The app runs it (`ToolDispatcher.runWithPageDiff`,
 `app/ClaudeSafariConnector/PageDiffDispatch.swift`), around the single-tool
@@ -956,77 +966,127 @@ covered alike:
 
 1. "before" snapshot: one hop per tab;
 2. the action (or every step of the batch);
-3. a 400 ms settle wait (`settleNanoseconds`);
-4. "after" snapshot: one hop per tab whose "before" succeeded, with `_since`
+3. "after" snapshot: one hop per tab whose "before" succeeded, with `_since`
    set to the "before" hash;
-5. the diff (`PageDiff`, `app/ClaudeSafariConnector/PageDiff.swift`).
+4. the diff (`PageDiff`, `app/ClaudeSafariConnector/PageDiff.swift`).
 
 That is two round trips per acting call, two per distinct `tabId` among a
 batch's acting steps, and none otherwise. A batch gets one diff, from before
 its first step to after its last (a batch that stops at a failing step
-included), with one `tab <id>:` section per tab when there are several; a
-tab whose "before" hop finds no such tab (one created inside the batch) is
-left out. Each phase is timed and logged on one line (os_log subsystem
+included), with one `tab <id>:` section per tab when there are several.
+
+A batch has no `pageDiff` when none of its steps acts on a page, when it
+names an unknown tool (it fails before any step runs), when every acting
+step comes at or after the first step whose arguments fail their check (the
+batch stops there, so they never run; only the tabs of acting steps before
+that step are read), or when every acting tab's "before" hop finds no such
+tab: such a tab (one created inside the batch) is left out of the diff.
+
+No snapshot is taken when sending a request would first have to launch
+Safari (the same check, `ToolDispatcher.needsColdLaunchPreCheck`, that
+decides the cold-launch wait: the mailbox is listening and Safari is not
+running); `pageDiff` is then `[diff skipped: Safari was not running, so the
+page was not read]`.
+
+Each phase is timed and logged on one line (os_log subsystem
 `com.rungie.claude-in-safari`, category `PageDiff`: `before`, `action`,
-`settle`, `after`, `diff` in ms, plus `changed` and `lines`).
+`after`, `diff` in ms, plus `changed` and `lines`).
 
 **The `_snapshot` hop.** `read_page` with the internal sentinels
 `_snapshot: true` and, on the "after" hop, `_since: <hash>`; the app sends
-only `tabId` with them, with an 8 s response timeout
-(`ToolDispatcher.snapshotTimeout`) instead of the 30 s request timeout. Like
-every `_`-prefixed argument they are stripped from client arguments and batch
-steps (`MCPServer.sanitizeMCPArguments`). The extension walks the whole page
-as an allocation like any `read_page` (`RefHwm.allocate`, the same reserve,
-so the lines carry valid refs), with `filter: "all"` and the deepest depth the
-handler allows (100), and returns:
+only `tabId` with them. Like every `_`-prefixed argument they are stripped
+from client arguments and batch steps (`MCPServer.sanitizeMCPArguments`).
+The extension first probes the tab (`requireTab`, the one `tabs.get`; a
+missing tab is `tab_not_found` before anything is injected) for its `status`
+and `url`, then walks the whole page as an allocation like any `read_page`
+(`RefHwm.allocate`, the same reserve, so the lines carry valid refs), with
+`filter: "all"` and the deepest depth the handler allows (100), and returns:
 
 | Field        | Type    | Meaning |
 |--------------|---------|---------|
 | `lines`      | string  | The tree, one node per line (`printTreeLines`, `src/extension/dom/tree-lines.ts`): two spaces per level of depth, then `JSON.stringify` of the node without `children`, keys in the tree's order. Lines are joined by `\n`; `JSON.stringify` escapes every line break inside a value. At most `FULL_OUTPUT_MAX` (5,000,000) characters, cut on a line boundary. Absent when `unchanged`. |
 | `unchanged`  | `true`  | Only when `_since` equals the new `hash`: the page has not changed, and `lines` is not sent. |
 | `lineCount`  | number  | Lines in the printout. |
-| `truncated`  | boolean | The walk (size or 3 s time limit) or the printout stopped early. |
-| `url`, `title` | string | The document's. |
+| `truncated`  | boolean | The walk or the printout stopped early: over 5,000,000 characters of tree, the walk's 3 s time limit, or the walk's ref reserve (`maxRefs`: no new ref number above the mark plus the reserve). |
+| `url`, `title` | string | The walked document's. |
 | `documentId` | number  | The document's `performance.timeOrigin`: a navigation or reload makes a new one; a page restored by back/forward keeps its own. |
 | `hash`       | string  | Hex SHA-256 of `lines` (computed only in the extension). |
+| `loading`    | boolean | The tab's `status` was `loading` at the probe, just before the walk. |
+| `tabUrl`     | string  | The tab's own `url` at the probe (`""` when the tab reports none). |
+
+**Timing of a hop.** The app waits at most 8 s for a snapshot hop's response
+(`ToolDispatcher.snapshotTimeout`, instead of the 30 s request timeout). The
+hop goes through the ordinary send path, so when its first `dispatchMessage`
+fails (the extension cannot be reached although Safari runs), it first goes
+through the same launch-and-retry path as any request: up to 15 s waiting for
+the background page's startup hello, then up to three sends about 150 ms
+apart, each followed by up to 0.5 s of waiting for a hello; the 8 s response
+timeout runs from before the first send, so such a hop ends when that path
+ends (up to about 17 s). In the extension, the snapshot's allocation turn has
+its own limits (`SNAPSHOT_LIMITS` in `src/extension/dom/handlers.ts`, mirrored
+by `SNAPSHOT_TURN_BUDGET_MS` = 8 s): its injected walk is waited for at most
+5 s, and a turn that waited for earlier `find` / `read_page` turns so long
+that the walk could not end within 8 s of the turn being queued fails at once
+without running (`internal_error`, marked numbering nothing, so the mark is
+not raised), and the "before" or "after" read is reported skipped. The write
+of the mark after a walk (normally milliseconds, bounded at 4 s) is not
+counted in those 8 s. A walk whose `executeScript` rejects raises the mark by
+the reserve, like any allocating call: a rejection does not show reliably
+whether the page ran the walk.
 
 **`pageDiff` values.**
 
 | Value | When |
 |-------|------|
-| `[diff — 25% changed]` then the hunks | The page changed. The percentage is `round(100 × (removed + added) / (before lines + after lines))`. Each hunk line is `- ` (removed), `+ ` (added) or two spaces (unchanged) followed by the snapshot line; two unchanged lines surround each change, hunks whose context meets are merged, and hunks are separated by `---` lines. |
-| `(no changes)` | Nothing changed. |
-| `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath]` | The diff did not fit the reply (see **Size**). |
-| `[diff skipped: <reason>]` | No diff: `the action loaded a new page: <url> — <title>` (the documents' ids differ; URL and title each cut to 256 bytes), `the tab was closed` (the "after" hop found no tab), `could not read the page before the action (<code>)` (then there is no "after" hop and no settle wait), `could not read the page after the action (<code>)`, or a diff over the limit that could not be saved. |
+| `[diff — 25% changed]` then the hunks | The page changed. The percentage is `round(100 × (removed + added) / (before lines + after lines))`; a change that rounds to 0 is `<1%`. Each hunk line is `- ` (removed), `+ ` (added) or two spaces (unchanged) followed by the snapshot line; two unchanged lines surround each change, hunks whose context meets are merged, and hunks are separated by `---` lines. |
+| `(no changes)` | Nothing changed between the two reads. |
+| `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath]` | The diff did not fit the reply (see **Size**). `[diff — 1,203 bytes; saved to pageDiffPath]` for saved sections with no changed line (several tabs' notes). |
+| `[diff skipped: <reason>]` | No diff. Reasons: `the action loaded a new page: <url> — <title>` (the documents' ids differ); `the action started loading a new page: <url>` (same document, but the tab was not loading at the "before" read and is at the "after" read, or the tab's own URL is not the URL of the document read: a navigation is under way; `<url>` is the tab's URL); `the tab was closed` (the "after" hop found no tab); `could not read the page before the action (<code>)` (then there is no "after" hop); `could not read the page after the action (<code>)`; `Safari was not running, so the page was not read`; or a diff over the limit that could not be saved. URLs and titles are each cut to 256 bytes. |
+
+A same-document URL change (`history.pushState`: the tab and the document
+agree on the new URL) is diffed normally. A tab that was already loading at
+the "before" read is diffed unless its URL and the document's disagree.
 
 When a snapshot is truncated, both are compared only up to line N, the
 earlier cut, and the header (or `(no changes)`) adds `; tree truncated —
-changes past line N not shown`. The comparison interns lines to integers,
-trims the common prefix and suffix, and compares the middle with Swift's
-`difference(from:)`; when the two middles together hold more than 20,000
-lines (`PageDiff.fullComparisonLineLimit`) the middle is reported as all
-removed then all added, which bounds the cost.
+changes past line N not shown`. Lines near the cut can show as removed or
+added only because they moved across it. The comparison interns lines to
+integers, trims the common prefix and suffix, and compares the middle with
+Swift's `difference(from:)`; when the two middles together hold more than
+20,000 lines (`PageDiff.fullComparisonLineLimit`) the middle is reported as
+all removed then all added, which bounds the cost.
 
 **Failures.** The diff never turns a successful action into a failure. An
 action that throws returns its error unchanged, with no "after" hop and no
-diff; cancellation (including during the settle wait) propagates with no
-diff.
+diff; cancellation propagates with no diff.
 
 **Size.** The result is fitted first ([Result data: inline result
 limit](#result-data-inline-result-limit)); `pageDiff` then goes into what is
 left of the same 50,000-byte text budget (`ToolDispatcher.attachPageDiff`),
-and for a batch only if the reply stays within the 58,000-byte batch ceiling.
-A diff that does not fit is saved as `.txt` through the `.pageReads` store
-(the same folder, caps and session scope as other saved results);
-`pageDiff` becomes the one-line summary and `pageDiffPath` (absolute path)
-and `pageDiffBytes` (UTF-8 bytes) are added. Skip notes and `(no changes)`
-are always sent. `pageDiff`, `pageDiffPath` and `pageDiffBytes` are
-dispatcher fields, kept when the result itself is filed, and a batch saved
-whole keeps them on its stand-in.
+whatever its form (hunks, `(no changes)`, a skip note, several tabs'
+sections), and for a batch only if the reply then stays within the
+58,000-byte batch ceiling. When it does not fit but is no larger than what a
+saved copy would add (the summary, a worst-case `pageDiffPath` and
+`pageDiffBytes`), it is sent anyway, since saving it would save nothing; in
+practice that is a single skip note or `(no changes)`. Otherwise it is saved
+as `.txt` through the `.pageReads` store, and `pageDiff` becomes the
+one-line summary with `pageDiffPath` (absolute path) and `pageDiffBytes`
+(UTF-8 bytes) added. Whatever is sent is charged to the budget. For a batch
+this happens before the batch reply ceiling is checked, so the ceiling counts
+the `pageDiff` fields; a batch then over the ceiling is saved whole and its
+stand-in keeps them. `pageDiff`, `pageDiffPath` and `pageDiffBytes` are
+dispatcher fields, kept when the result itself is filed.
 
-The served descriptions of the acting tools and `browser_batch` state all of
-this in one shared sentence block (`ToolRegistry.pageDiffNote`, appended by
-`applyAddendum` before the inline-limit note).
+Saved diffs are saved results like any other: they share the `page-reads/`
+folder and its caps with `read_page` trees and other filed results. In
+particular the count cap (50 files per session) counts them, so once a
+session holds 50 saved files, each later save, a diff included, removes that
+session's oldest file, whatever its kind (a call's own files are protected
+until it returns).
+
+The served descriptions of the acting tools and `browser_batch` carry one
+short shared note (`ToolRegistry.pageDiffNote`, appended by `applyAddendum`
+before the inline-limit note); this section is the full contract.
 
 ## Known information leaks
 
@@ -1082,7 +1142,7 @@ graceful failures or partial results rather than wire-level errors.
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 | **`browser_batch` halts on first failure; `stoppedAt` reports where** | `browser_batch` | The batch executes actions sequentially and halts on the first failure, but the two failure kinds surface differently. A **runtime `ok: false` sub-action** breaks the batch at that entry: the failing entry IS recorded in the `results` array and the envelope carries `stoppedAt: number` (0-indexed position of the action where execution halted). By contrast, an **unknown sub-tool** fails the ENTIRE batch at the TOP LEVEL before any step runs (every name is checked first, so no step has acted): the reply is a tool error (`isError: true`, `_meta.code: "unknown_tool"`, `_meta.data: {tool, actionIndex}`) with NO `results` array and NO `stoppedAt` — the unknown tool is NOT recorded as a per-item `results` entry. For the runtime-failure case, `stoppedAt` is present **only when the batch did not run all actions to completion**, and when every action returns `ok: true` the field is absent. Use `stoppedAt` to recover and retry from the failing step without re-parsing the `results` tail for the boundary. |
 | **`computer.screenshot` throughput collapses under heavy multi-agent contention** | `computer` (action: `screenshot`) | **N-01 / 4-way contention (2026-05-21 pass-2).** `computer.screenshot` raises the target tab to the front of its window before capture (matching the upstream Chrome connector), then runs a verify-and-retry loop (50 ms × 3 backoff) to confirm the captured tab is still the intended one. Under heavy multi-agent contention — **≥3 agents driving the same Safari instance and all taking screenshots concurrently** — agents continually steal tab-front from each other, so the verify step keeps failing and throughput drops to ~0%: nearly every call returns a structured `tab_activation_lost` error rather than a screenshot. **This is by design** — returning `tab_activation_lost` is strictly better than serving a screenshot of whichever tab happened to be front when the capture fired (silent wrong-tab content). **Recommendation:** when multiple agents share a Safari instance, serialize screenshot calls (a shared lock / queue) so each capture completes its verify window before the next agent raises a different tab. Callers that see `tab_activation_lost` should retry with backoff; the error is transient under contention, not a hard failure. |
-| **`pageDiff` costs two hops and a settle wait; its edges are approximate** | `computer` acting actions, `form_input`, `file_upload`, `upload_image`, `javascript_tool`, `resize_window`, `browser_batch` with such a step | Every acting call takes a whole-page snapshot before and after the action (each one a full `read_page` walk, up to 3 s and 5,000,000 characters, plus up to the 8 s hop timeout) and waits 400 ms after it, so it is slower than the action alone; an action whose effect lands later than 400 ms (a slow fetch, an animation) shows only what had happened by then. A change that runs past 20,000 middle lines is shown as all removed then all added. With a truncated snapshot, lines near the cut can show as removed only because they moved past it. A navigation the action starts but that has not replaced the document within the 400 ms is not seen as a new page: the diff is of the old page (or the "after" read fails). `file_upload` always fails (`not_supported`), so its "before" hop is spent for nothing. See [Result data: page diff](#result-data-page-diff). |
+| **`pageDiff` costs two hops; it shows only what changed by the time the call returned** | `computer` acting actions, `form_input`, `upload_image`, `javascript_tool`, `resize_window`, `browser_batch` with such a step | Every acting call takes a whole-page snapshot before and after the action (each one a full `read_page` walk, up to 3 s and 5,000,000 characters), so it is slower than the action alone. The "after" read is taken as soon as the action returns, with no wait: an effect that lands later (a slow fetch, a timer, an animation) is not in the diff, and `(no changes)` does not mean the action did nothing; a following `wait` (with its own diff) or `read_page` shows it. A navigation the action starts but that has neither replaced the document nor shown in the tab's `status` / `url` by the "after" read is not seen as a new page: the diff is of the old page. A change that runs past 20,000 middle lines is shown as all removed then all added. With a truncated snapshot, lines near the cut can show as removed or added only because they moved across it. See [Result data: page diff](#result-data-page-diff). |
 | **Extension-disabled mid-call: 30s timeout**        | All tools routed via `dispatchMessage`                  | If the user disables the Safari extension while a tool call is in flight, the host-side waiter in the MCP server does not detect the disconnect immediately. Instead, the call waits for the full 30-second `requestTimeout` before failing with a timeout error. The host (`.app` MCP-server) side leaves `pendingResponses` intact on disconnect (`IPCMailbox._closeClientLocked` in `app/ClaudeSafariConnector/IPCMailbox.swift`) because the appex opens one transient connection per fragment, so a disconnect is the normal end of every delivery, not a sign that the response is lost. In the rare case where the extension is truly gone (user disabled it), no reconnect happens and the waiter pins for the full timeout. **Mitigation:** if the user disables the extension and immediately notices tool calls hanging, they can quit and relaunch the MCP client (Claude Code / Claude Desktop) to abort the stuck call faster than the 30s timeout. |
 | **`read_console_messages` and `read_network_requests` return `permission_denied` on privileged URLs** | `read_console_messages`, `read_network_requests` | When the target tab is on a URL scheme where content scripts cannot attach — `safari-web-extension://`, `about:`, `safari-extension://`, `chrome://`, `edge://`, `devtools://`, `data:`, `blob:`, or `view-source:` — `read_console_messages` and `read_network_requests` return a `permission_denied` wire error instead of an empty drain, but ONLY when the tab's raw buffer for that tool is empty. The drain cannot attach to these frames at all, so there are no entries to return. (A tab that logged or made requests on a normal page and then navigated to a privileged URL still has its buffered entries returned — `permission_denied` applies only when there is genuinely nothing to return.) Callers should check for `permission_denied` and inform the user that the connector cannot observe console output or network requests on privileged browser pages. |
 
@@ -1779,11 +1839,13 @@ is saved whole and replaced by one stand-in (see "The batch reply ceiling"
 there).
 A batch with at least one step that acts on a page also has a top-level
 `pageDiff` (with `pageDiffPath` / `pageDiffBytes` when it was saved): one
-diff for the whole batch, every tab its acting steps name read before the
-first step and after the last, fitted after the steps into what is left of
-the text budget (see [Result data: page diff](#result-data-page-diff)). In a
-batch laid out as one text block per step, it is in the last block, with
-`stoppedAt`.
+diff for the whole batch, every tab its acting steps name read right before
+the first step and right after the last, fitted after the steps into what is
+left of the text budget, before the reply ceiling is checked (see
+[Result data: page diff](#result-data-page-diff), which also lists when a
+batch has none). To see what a sequence of actions did as one diff, put them
+in one batch. In a batch laid out as one text block per step, it is in the
+last block, with `stoppedAt`.
 `results[i]` belongs to `actions[i]`, including a stop entry (an `invalid_url`
 navigate stop sits at the navigate's index). A result that is not an object
 passes through unchanged unless it does not fit the text budget, when it is

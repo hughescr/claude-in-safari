@@ -1,17 +1,17 @@
 /**
  * E2E tier: `pageDiff` — the line diff of the page an acting call returns.
  *
- * The published contract (`ToolRegistry.pageDiffNote` in
- * `app/ClaudeSafariConnector/ToolRegistry.swift`): a call that acts on a page
- * (`computer` click family, `hover`, `scroll`, `scroll_to`, `type`, `key`,
- * `wait`, `left_click_drag`; `form_input`, `file_upload`, `upload_image`,
+ * The contract (`docs/PROTOCOL.md` "Result data: page diff"): a call that
+ * acts on a page (`computer` click family, `hover`, `scroll`, `scroll_to`,
+ * `type`, `key`, `wait`, `left_click_drag`; `form_input`, `upload_image`,
  * `javascript_tool`, `resize_window`; a `browser_batch` with such a step)
- * returns `pageDiff`, the page read as `read_page` reads it, one node per line,
- * before the action and 400 ms after it:
+ * returns `pageDiff`, the whole element tree at full depth, one node per line,
+ * read right before the call and right after it returns (no wait):
  *   - `[diff — N% changed]` then hunks, lines prefixed `- `, `+ ` or two spaces;
  *   - `(no changes)`;
  *   - `[diff skipped: <reason>]`, e.g. when the action loaded a new page;
  *   - the `refId`s on added lines are valid refs.
+ * An effect that lands after the call returned is not in its diff.
  * Calls that do not act on a page (`navigate`, …) have no `pageDiff`.
  *
  * Every case opens its own tab on a CSP-free fixture route
@@ -51,7 +51,8 @@ gatedDescribe('pageDiff', () => {
             expect(diff).toMatch(/^\[diff — \d+% changed\]\n/);
             const lines = changedLines(diff).filter(l => l.node.refId === ref);
             expect(lines.map(l => l.sign)).toEqual(['-', '+']);
-            expect((lines[0]?.node.state as Record<string, unknown> | undefined)?.checked).toBeUndefined();
+            // `checked` is always written for a checkbox: false before, true after.
+            expect((lines[0]?.node.state as Record<string, unknown> | undefined)?.checked).toBe(false);
             expect((lines[1]?.node.state as Record<string, unknown> | undefined)?.checked).toBe(true);
             expect(await readBackString(tabId, 'String(document.getElementById("agree").checked)')).toBe('true');
         }, `${getBaseUrl()}/form`);
@@ -92,11 +93,34 @@ gatedDescribe('pageDiff', () => {
         }, `${getBaseUrl()}/basic`);
     });
 
-    gatedIt('a click that loads a new page gives the skipped note naming it', async () => {
+    // A click on a link returns as soon as the click is delivered, and the
+    // "after" read is taken right then: whether the navigation has started,
+    // or already replaced the page, by that moment is not fixed. So the click
+    // case asserts only that its `pageDiff` is one of the forms the contract
+    // allows, then that the new page loads; the new-page note is asserted
+    // where it is certain, on a `wait` during which the navigation happens.
+    gatedIt('a link click returns a pageDiff in one of its forms, and the new page then loads', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Basic Page');
             const ref = await refByElementId(tabId, 'lnk');
             const data = expectOk(await getClient().callTool('computer', { action: 'left_click', ref, tabId })) as DiffData;
+            expect(data.pageDiff).toMatch(/^(?:\[diff — (?:<1|\d+)% changed[\];]|\(no changes|\[diff skipped: )/);
+            await waitForTitle(tabId, 'E2E Basic Page 2');
+        }, `${getBaseUrl()}/basic`);
+    });
+
+    gatedIt('a wait during which the page navigates gives the skipped note naming the new page', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Basic Page');
+            // The navigation starts 2 s after this call; the `wait` below
+            // reads the page well before that and again after 5 s, when the
+            // loopback fixture has long finished loading.
+            expectOk(await getClient().callTool('javascript_tool', {
+                action: 'javascript_exec',
+                text:   'setTimeout(() => { location.href = "/basic2"; }, 2000); "scheduled"',
+                tabId,
+            }));
+            const data = expectOk(await getClient().callTool('computer', { action: 'wait', duration: 5, tabId })) as DiffData;
             expect(data.pageDiff).toStartWith('[diff skipped: the action loaded a new page: ');
             expect(data.pageDiff).toContain('/basic2');
             expect(data.pageDiff).toContain('E2E Basic Page 2');

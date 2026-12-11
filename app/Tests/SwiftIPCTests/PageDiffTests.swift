@@ -115,15 +115,22 @@ final class PageDiffTests: XCTestCase {
     }
 
     func testTexts() {
-        XCTAssertEqual(PageDiff.header(percent: 25, truncatedAt: nil), "[diff — 25% changed]")
-        XCTAssertEqual(PageDiff.header(percent: 3, truncatedAt: 41_234),
+        XCTAssertEqual(PageDiff.header(changed: 2, lines: 8, truncatedAt: nil), "[diff — 25% changed]")
+        XCTAssertEqual(PageDiff.header(changed: 3, lines: 100, truncatedAt: 41_234),
                        "[diff — 3% changed; tree truncated — changes past line 41,234 not shown]")
+        // A real change that rounds to 0% reads `<1%`.
+        XCTAssertEqual(PageDiff.header(changed: 1, lines: 201, truncatedAt: nil), "[diff — <1% changed]")
+        XCTAssertEqual(PageDiff.percentText(changed: 0, lines: 201), "0%")
         XCTAssertEqual(PageDiff.unchanged(truncatedAt: nil), "(no changes)")
         XCTAssertEqual(PageDiff.unchanged(truncatedAt: 7),
                        "(no changes; tree truncated — changes past line 7 not shown)")
         XCTAssertEqual(PageDiff.skipped("the tab was closed"), "[diff skipped: the tab was closed]")
-        XCTAssertEqual(PageDiff.savedSummary(percent: 87, bytes: 412_031),
+        XCTAssertEqual(PageDiff.savedSummary(changed: 87, lines: 100, bytes: 412_031),
                        "[diff — 87% changed; 412,031 bytes; saved to pageDiffPath]")
+        XCTAssertEqual(PageDiff.savedSummary(changed: 1, lines: 1_000, bytes: 1_200),
+                       "[diff — <1% changed; 1,200 bytes; saved to pageDiffPath]")
+        XCTAssertEqual(PageDiff.savedSummary(changed: 0, lines: 0, bytes: 1_200),
+                       "[diff — 1,200 bytes; saved to pageDiffPath]")
         XCTAssertEqual(PageDiff.grouped(0), "0")
         XCTAssertEqual(PageDiff.grouped(999), "999")
         XCTAssertEqual(PageDiff.grouped(1_000), "1,000")

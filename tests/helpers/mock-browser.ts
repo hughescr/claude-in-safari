@@ -105,6 +105,8 @@ export interface MockTabRecord {
     url:      string
     title:    string
     active:   boolean
+    /** `tabs.Tab.status`; absent for a tab whose status the test does not care about. */
+    status?:  'loading' | 'complete'
 }
 
 /**

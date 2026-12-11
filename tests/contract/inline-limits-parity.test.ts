@@ -11,6 +11,10 @@
  *   - `GIF_EXPORT_MAX_BYTES` (src/extension/capture/gif-creator.ts) ↔
  *     `ToolDispatcher.gifExportMaxBytes` (GifExport.swift): the app re-applies
  *     the extension's cap to every `_gifData` it saves.
+ *   - `SNAPSHOT_TURN_BUDGET_MS` (src/extension/dom/handlers.ts) ↔
+ *     `ToolDispatcher.snapshotTimeout` (PageDiffDispatch.swift): a page-diff
+ *     snapshot's ref-allocation turn never starts after the app stopped
+ *     waiting for it.
  *
  * The Swift constants are read from the source, so a change on either side
  * that the other does not match fails here.
@@ -19,11 +23,13 @@ import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { GIF_EXPORT_MAX_BYTES } from '@/extension/capture';
+import { SNAPSHOT_TURN_BUDGET_MS } from '@/extension/dom/handlers';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
 const APP_SOURCES = path.join(import.meta.dir, '..', '..', 'app', 'ClaudeSafariConnector');
 const DISPATCHER = path.join(APP_SOURCES, 'ToolDispatcher.swift');
 const GIF_EXPORT = path.join(APP_SOURCES, 'GifExport.swift');
+const PAGE_DIFF = path.join(APP_SOURCES, 'PageDiffDispatch.swift');
 
 function swiftIntConstant(source: string, name: string): number {
     const match = new RegExp(String.raw`static let ${name} = ([0-9_]+)\n`).exec(source);
@@ -46,5 +52,10 @@ describe('inline limits agree between the extension and the app', () => {
 
     it('GIF_EXPORT_MAX_BYTES equals ToolDispatcher.gifExportMaxBytes', () => {
         expect(swiftIntConstant(readFileSync(GIF_EXPORT, 'utf8'), 'gifExportMaxBytes')).toBe(GIF_EXPORT_MAX_BYTES);
+    });
+
+    it('SNAPSHOT_TURN_BUDGET_MS equals ToolDispatcher.snapshotTimeout (seconds)', () => {
+        const match = /static let snapshotTimeout: TimeInterval = (\d+)\n/.exec(readFileSync(PAGE_DIFF, 'utf8'));
+        expect(Number(match?.[1]) * 1000).toBe(SNAPSHOT_TURN_BUDGET_MS);
     });
 });

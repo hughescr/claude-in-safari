@@ -109,9 +109,29 @@ export interface RefHwm {
      * the persisted mark cannot be loaded or the new mark cannot be written,
      * when `run` times out, or (without running `run`) when the call waited
      * so long for its turn that it could not finish within its time budget.
-     * `location` names the tool in those errors.
+     * `location` names the tool in those errors. `limits` replaces the
+     * default time limits (the page-diff snapshot hop's are shorter).
      */
-    allocate<T extends { counter: number }>(location: string, reserve: number, run: (hwm: number) => Promise<T>): Promise<T>
+    allocate<T extends { counter: number }>(
+        location: string,
+        reserve: number,
+        run: (hwm: number) => Promise<T>,
+        limits?: RefHwmCallLimits
+    ): Promise<T>
+}
+
+/** The time limits of one allocating call (see {@link RefHwm.allocate}). */
+export interface RefHwmCallLimits {
+    /** Most milliseconds from when the call is queued to its reply. */
+    budgetMs:  number
+    /** How long the injected call is waited for. */
+    runWaitMs: number
+    /**
+     * The longest the call's turn is counted as taking from the start of its
+     * injected call: a call whose wait for its turn leaves less than this of
+     * `budgetMs` fails at once without running.
+     */
+    turnMaxMs: number
 }
 
 /** Why a ref did not resolve in the page. */

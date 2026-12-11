@@ -540,16 +540,42 @@ final class SavedOutputStoreTests: XCTestCase {
 
     // MARK: - ToolDispatcher full-output side channel
 
+    /// A dispatcher whose extension answers every request with `result` (one
+    /// entry per step for a batch-shaped one). With `pageDiffs`, acting calls
+    /// take snapshots too: each tab's snapshot hops answer, in turn, a page of
+    /// one line and the same page with a second line added (`snapshotAnswers`).
     private func dispatcher(returning result: JSONValue, readsDir: URL? = nil,
-                            mcpUuid: String = "MCPUUID00001") throws -> ToolDispatcher {
+                            mcpUuid: String = "MCPUUID00001", pageDiffs: Bool = false) throws -> ToolDispatcher {
         let mailbox = IPCMailbox(socketURL: tmpDir.appendingPathComponent("t.sock"), timeoutScheduler: { _, _ in })
         let d = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main), mcpUuid: mcpUuid)
-        d.pageDiffEnabled = false
-        d.dispatchViaSafariOverride = stepAnswers(result) ?? { _, _ in result }
+        d.pageDiffEnabled = pageDiffs
+        let answer = stepAnswers(result) ?? { _, _ in result }
+        let snapshot = snapshotAnswers()
+        d.dispatchViaSafariOverride = { name, params in
+            if case let .object(obj) = params, obj["_snapshot"] == .bool(true) { return snapshot(obj) }
+            return try await answer(name, params)
+        }
         d.pageReadStore.directoryOverride = readsDir ?? tmpDir.appendingPathComponent("page-reads")
         d.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
         d.screenshotStore.directoryOverride = tmpDir.appendingPathComponent("screenshots")
         return d
+    }
+
+    /// Answers to page-diff snapshot hops: a "before" hop (no `_since`) gets
+    /// a one-line page, an "after" hop that page plus a 300-byte line, so
+    /// every acting call has a small diff.
+    private func snapshotAnswers() -> ([String: JSONValue]) -> JSONValue {
+        { obj in
+            let first = #"{"refId":"ref_1","tagName":"BODY","role":"body","name":"","attributes":{}}"#
+            let added = #"  {"refId":"ref_2","tagName":"P","role":"p","name":""# + String(repeating: "a", count: 300)
+                + #"","attributes":{}}"#
+            let text = obj["_since"] == nil ? first : first + "\n" + added
+            return .object([
+                "lines": .string(text), "lineCount": .int(text == first ? 1 : 2), "truncated": .bool(false),
+                "url": .string("https://page.test/"), "title": .string("Page"), "documentId": .int(1),
+                "hash": .string(text), "loading": .bool(false), "tabUrl": .string("https://page.test/")
+            ])
+        }
     }
 
     /// For a batch-shaped `{results: [...]}`: the extension's answers to the
@@ -1559,6 +1585,40 @@ final class SavedOutputStoreTests: XCTestCase {
         let blocks = MCPServer.buildContentBlocks(toolName: "browser_batch", result: result, jsonString: replyText)
         XCTAssertEqual(blockTypes(blocks), ["text"])
         XCTAssertLessThanOrEqual(textBytes(blocks), 800)
+    }
+
+    /// Saved page diffs share the `.pageReads` store and its 50-files-per-
+    /// session count cap with every other saved result: once a session holds
+    /// 50, each diff saved by a later call pushes out that session's oldest
+    /// file, whatever kind it is (here a `read_page` tree). Diffs on, through
+    /// the main factory.
+    func testSavedPageDiffs_shareTheSessionCountCap_andPushOutTheOldestFile() throws {
+        let readsDir = tmpDir.appendingPathComponent("page-reads")
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        for i in 0 ..< 49 {
+            try plant("MCPUUID00001-read_page-\(i).json", in: readsDir, modified: now.addingTimeInterval(Double(i) - 100))
+        }
+        let d = try dispatcher(returning: .object(["applied": .bool(true)]), readsDir: readsDir, pageDiffs: true)
+        d.inlineTextLimit = 100  // every diff is over what is left
+        let params: [String: JSONValue] = ["ref": .string("ref_1"), "value": .string("x"), "tabId": .int(1)]
+
+        let first = try awaitCall(d, name: "form_input", params: params)
+        guard case let .object(firstFields) = first, case let .string(firstPath)? = firstFields["pageDiffPath"] else {
+            return XCTFail("not saved: \(first)")
+        }
+        XCTAssertEqual(try names(in: readsDir).count, 50, "49 trees + 1 diff: at the cap, nothing removed")
+        XCTAssertTrue(try names(in: readsDir).contains("MCPUUID00001-read_page-0.json"))
+
+        let second = try awaitCall(d, name: "form_input", params: params)
+        guard case let .object(secondFields) = second, case let .string(secondPath)? = secondFields["pageDiffPath"] else {
+            return XCTFail("not saved: \(second)")
+        }
+        let left = try names(in: readsDir)
+        XCTAssertEqual(left.count, 50)
+        XCTAssertFalse(left.contains("MCPUUID00001-read_page-0.json"), "the oldest file, a read_page tree, is pruned")
+        XCTAssertTrue(left.contains("MCPUUID00001-read_page-1.json"))
+        XCTAssertTrue(left.isSuperset(of: [URL(fileURLWithPath: firstPath).lastPathComponent,
+                                           URL(fileURLWithPath: secondPath).lastPathComponent]))
     }
 
     func testBatch_manyFiledStepsKeepAllTheirFilesPastTheCountCap() throws {

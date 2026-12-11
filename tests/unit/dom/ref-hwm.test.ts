@@ -17,6 +17,7 @@ import {
     buildReadPageHandler,
     type PersistedRefHwm,
     REF_HWM_CALL_BUDGET_MS,
+    REF_HWM_DEFAULT_LIMITS,
     REF_HWM_LOAD_WAIT_MS,
     REF_HWM_RUN_WAIT_MS,
     REF_HWM_TURN_MAX_MS,
@@ -27,7 +28,7 @@ import {
     type RefHwmTimer
 } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
-import { isNothingNumbered } from '@/shared';
+import { isNothingNumbered, type RefHwmCallLimits } from '@/shared';
 
 isolateRefState();
 
@@ -822,5 +823,52 @@ describe('refHwm — a call queued too long fails at once instead of overrunning
         read.resolve({ persisted: 0, seed: 0 });
         expect(await call).toBeInstanceOf(InternalError);
         expect(ran).toBe(false);
+    });
+});
+
+describe('ref mark: a call\'s own time limits (the page-diff snapshot\'s)', () => {
+    const SNAPSHOT: RefHwmCallLimits = { budgetMs: 8000, runWaitMs: 5000, turnMaxMs: 5000 };
+
+    /** A hung first call holding the chain, and a snapshot-limited call queued behind it at t = 0. */
+    async function snapshotBehindHungCall(): Promise<{ clock: { t: number }, timer: ManualTimer, second: Promise<unknown>, ran: () => boolean }> {
+        const clock = { t: 0 };
+        const timer = manualTimer();
+        attach(stubStorage(), timer.timer, () => clock.t);
+        const first = refHwm.allocate('find', RESERVE, () => new Promise<{ counter: number }>(() => { /* hung tab */ })).catch((e: unknown) => e);
+        let ran = false;
+        const second = refHwm.allocate('read_page', RESERVE, (hwm) => {
+            ran = true;
+            return Promise.resolve({ counter: hwm + 1 });
+        }, SNAPSHOT).catch((e: unknown) => e);
+        await settle();
+        return { clock, timer, second: first.then(() => second), ran: () => ran };
+    }
+
+    it('fails at once, numbering nothing, once its wait leaves less than its turn of its 8 s budget', async () => {
+        const { clock, timer, second, ran } = await snapshotBehindHungCall();
+        clock.t = 3001;
+        timer.fire(REF_HWM_RUN_WAIT_MS);
+        const err = await second;
+        expect(ran()).toBe(false);
+        expect(isNothingNumbered(err)).toBe(true);
+        expect((err as InternalError).data).toEqual({ reason: 'queue-timeout', waitedMs: 3001, budgetMs: 8000 });
+        expect(refHwm.get()).toBe(RESERVE);
+    });
+
+    it('runs when the turn still fits, and waits at most its own run wait for the page', async () => {
+        const { clock, timer, second, ran } = await snapshotBehindHungCall();
+        clock.t = 3000;
+        timer.fire(REF_HWM_RUN_WAIT_MS);
+        expect(await second).toEqual({ counter: RESERVE + 1 });
+        expect(ran()).toBe(true);
+        expect(timer.waits).toContain(5000);
+    });
+
+    it('a call without limits of its own keeps the default 24 s budget', () => {
+        expect(REF_HWM_DEFAULT_LIMITS).toEqual({
+            budgetMs:  REF_HWM_CALL_BUDGET_MS,
+            runWaitMs: REF_HWM_RUN_WAIT_MS,
+            turnMaxMs: REF_HWM_TURN_MAX_MS,
+        });
     });
 });

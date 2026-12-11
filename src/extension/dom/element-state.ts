@@ -177,6 +177,9 @@ type CheckVisibility = (options: { visibilityProperty: boolean }) => boolean;
  * though its children render, so on a false answer (and only then) its
  * computed `display` is read: a `contents` element is hidden only when its
  * parent is, by this same rule, up through consecutive `contents` wrappers.
+ * At the top of a shadow tree the parent is the shadow host
+ * ({@link composedParent}), so a `display: contents` element or a `<slot>`
+ * there is hidden when its host is.
  * An element without `checkVisibility` (itself or an ancestor) is not hidden.
  */
 function isNotRendered(start: Element): boolean {
@@ -191,9 +194,30 @@ function isNotRendered(start: Element): boolean {
         if(globalThis.getComputedStyle(el).display !== 'contents') {
             return true;
         }
-        el = el.parentElement;
+        el = composedParent(el);
     }
     return false;
+}
+
+/**
+ * `el`'s parent element, or, for a top-level element of a shadow tree (whose
+ * `parentElement` is null), the shadow root's host. `null` at the top of the
+ * document or of a detached subtree.
+ */
+function composedParent(el: Element): Element | null {
+    if(el.parentElement !== null) {
+        return el.parentElement;
+    }
+    // A test fake may lack `getRootNode`; a real element always has it.
+    if(typeof (el as { getRootNode?: unknown }).getRootNode !== 'function') {
+        return null;
+    }
+    const root = el.getRootNode() as Node & { host?: unknown };
+    // A shadow root is a document fragment (node type 11) with an element `host`.
+    if(root === el || root.nodeType !== 11 || typeof root.host !== 'object' || root.host === null) {
+        return null;
+    }
+    return root.host as Element;
 }
 
 /** `hidden`: the element is not rendered (see {@link isNotRendered}). */

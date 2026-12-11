@@ -4,7 +4,7 @@ import os.log
 private let pageDiffLogger = Logger(subsystem: "com.rungie.claude-in-safari", category: "PageDiff")
 
 /// `pageDiff`: after every tool call that acts on a page, the reply carries a
-/// line diff of the page tree before vs after the action (see
+/// line diff of the page tree right before vs right after the call (see
 /// `docs/PROTOCOL.md` "Result data: page diff").
 ///
 /// `ToolDispatcher.call` runs the action through `runWithPageDiff`, around
@@ -12,9 +12,11 @@ private let pageDiffLogger = Logger(subsystem: "com.rungie.claude-in-safari", ca
 /// CGEvent actions and extension actions are covered identically. Each
 /// snapshot is one extension hop: `read_page` with the internal `_snapshot`
 /// sentinel (and `_since: <hash>` on the "after" hop), which returns the whole
-/// page one node per line. The diff itself is `PageDiff`; fitting it into the
-/// reply is `attachPageDiff`, called by `postProcess` after the result itself
-/// is fitted.
+/// page one node per line. The "after" hop is sent as soon as the action
+/// returns: there is no wait, and every call takes its own two snapshots
+/// (nothing is carried over from an earlier call). The diff itself is
+/// `PageDiff`; fitting it into the reply is `attachPageDiff`, called by
+/// `postProcess` after the result itself is fitted.
 ///
 /// The extra never turns a successful action into a failure: a snapshot that
 /// fails is reported in `pageDiff` as a skipped diff. Only an action error or
@@ -29,16 +31,14 @@ extension ToolDispatcher {
         "hover", "scroll", "scroll_to", "type", "key", "wait"
     ]
 
-    /// The other tools that act on a page.
+    /// The other tools that act on a page. (`file_upload` is not one: it
+    /// always returns `not_supported`.)
     static let pageDiffTools: Set<String> = [
-        "form_input", "file_upload", "upload_image", "javascript_tool", "resize_window"
+        "form_input", "upload_image", "javascript_tool", "resize_window"
     ]
 
-    /// The pause between the action (the last step of a batch) and the
-    /// "after" snapshots, so the page's reaction is in them: 400 ms.
-    static let settleNanoseconds: UInt64 = 400_000_000
-
-    /// How long one snapshot hop waits for the extension: 8 s.
+    /// How long one snapshot hop waits for the extension's response: 8 s.
+    /// Mirrored by `SNAPSHOT_TURN_BUDGET_MS` in `src/extension/dom/handlers.ts`.
     static let snapshotTimeout: TimeInterval = 8
 
     /// The tab a call acts on, when `tool` with `params` acts on a page and
@@ -77,10 +77,15 @@ extension ToolDispatcher {
         let lines: [Substring]?
         let lineCount: Int
         let truncated: Bool
+        /// The walked document's URL and title.
         let url: String
         let title: String
         let documentId: JSONValue?
         let hash: String
+        /// The tab was loading when it was read (its `status`).
+        let loading: Bool
+        /// The tab's own URL (`tabs.get`); `""` when the extension cannot read it.
+        let tabUrl: String
 
         /// Parse the extension's snapshot result; nil when malformed.
         init?(_ result: JSONValue) {
@@ -96,12 +101,19 @@ extension ToolDispatcher {
             } else {
                 return nil
             }
-            if case let .string(url)? = obj["url"] { self.url = url } else { self.url = "" }
-            if case let .string(title)? = obj["title"] { self.title = title } else { self.title = "" }
+            url = Self.string(obj["url"])
+            title = Self.string(obj["title"])
+            tabUrl = Self.string(obj["tabUrl"])
+            loading = obj["loading"] == .bool(true)
             self.lineCount = lineCount
             self.truncated = truncated
             self.documentId = obj["documentId"]
             self.hash = hash
+        }
+
+        private static func string(_ value: JSONValue?) -> String {
+            if case let .string(text)? = value { return text }
+            return ""
         }
 
         private static func count(_ value: JSONValue?) -> Int? {
@@ -121,8 +133,8 @@ extension ToolDispatcher {
     }
 
     /// One snapshot hop: `read_page` with `_snapshot: true` (and `_since`),
-    /// waiting at most `snapshotTimeout`. Every failure is an outcome, never
-    /// an error, except cancellation.
+    /// waiting at most `snapshotTimeout` for the response. Every failure is
+    /// an outcome, never an error, except cancellation.
     func takeSnapshot(tabId: Int64, since: String?) async throws -> SnapshotOutcome {
         var hop: [String: JSONValue] = ["tabId": .int(tabId), "_snapshot": .bool(true)]
         if let since { hop["_since"] = .string(since) }
@@ -153,24 +165,30 @@ extension ToolDispatcher {
         let changed: Int
         /// Lines compared (before plus after), over every tab.
         let lines: Int
-        /// True when the text holds hunks (so it may be too big to send);
-        /// false for `(no changes)` and skip notes, which are short.
-        let hasDiff: Bool
     }
+
+    /// `pageDiff` when Safari is not running: taking the "before" snapshot
+    /// would have to launch it first.
+    static let safariNotRunningNote = PageDiff.skipped("Safari was not running, so the page was not read")
 
     /// Run `action` between snapshots of `tabs` and return its result with
     /// the page diff (nil when no diff applies: diffs are off, or `tabs` is
-    /// empty). Per tab: a "before" hop, then (after the action, and once
-    /// for all tabs) the 400 ms settle (`settleSleep`), then an "after" hop
-    /// with `_since` set to the "before" hash; no "after" hop for a tab whose
-    /// "before" failed. An action error is thrown unchanged, with no "after"
-    /// hop; cancellation is thrown wherever it lands.
+    /// empty). Per tab: a "before" hop right before the action, then right
+    /// after it returns an "after" hop with `_since` set to the "before"
+    /// hash; no "after" hop for a tab whose "before" failed. When a request
+    /// would first have to launch Safari (`wouldColdLaunchSafari`), no
+    /// snapshot is taken and `pageDiff` says so. An action error is thrown
+    /// unchanged, with no "after" hop; cancellation is thrown wherever it
+    /// lands.
     ///
     /// `isBatch`: a tab whose "before" hop found no such tab (one created
     /// inside the batch) is left out of the diff instead of reported.
     func runWithPageDiff(tool: String, tabs: [Int64], isBatch: Bool,
                          action: () async throws -> JSONValue) async throws -> (JSONValue, PageDiffReport?) {
         guard pageDiffEnabled, !tabs.isEmpty else { return (try await action(), nil) }
+        guard !wouldColdLaunchSafari else {
+            return (try await action(), PageDiffReport(text: Self.safariNotRunningNote, changed: 0, lines: 0))
+        }
         var clock = PhaseClock()
         var before: [(tabId: Int64, outcome: SnapshotOutcome)] = []
         for tabId in tabs {
@@ -180,16 +198,9 @@ extension ToolDispatcher {
         let result = try await action()
         let actionMs = clock.lap()
         var after: [Int64: SnapshotOutcome] = [:]
-        var settleMs = 0.0
-        let taken = before.compactMap { entry -> (Int64, PageSnapshot)? in
-            if case let .taken(snapshot) = entry.outcome { return (entry.tabId, snapshot) }
-            return nil
-        }
-        if !taken.isEmpty {
-            try await settleSleep(Self.settleNanoseconds)
-            settleMs = clock.lap()
-            for (tabId, snapshot) in taken {
-                after[tabId] = try await takeSnapshot(tabId: tabId, since: snapshot.hash)
+        for entry in before {
+            if case let .taken(snapshot) = entry.outcome {
+                after[entry.tabId] = try await takeSnapshot(tabId: entry.tabId, since: snapshot.hash)
             }
         }
         let afterMs = clock.lap()
@@ -197,9 +208,8 @@ extension ToolDispatcher {
         let diffMs = clock.lap()
         pageDiffLogger.info("""
             \(tool, privacy: .public) tabs=\(tabs.count) before=\(beforeMs, format: .fixed(precision: 1))ms \
-            action=\(actionMs, format: .fixed(precision: 1))ms settle=\(settleMs, format: .fixed(precision: 1))ms \
-            after=\(afterMs, format: .fixed(precision: 1))ms diff=\(diffMs, format: .fixed(precision: 1))ms \
-            changed=\(report?.changed ?? 0) lines=\(report?.lines ?? 0)
+            action=\(actionMs, format: .fixed(precision: 1))ms after=\(afterMs, format: .fixed(precision: 1))ms \
+            diff=\(diffMs, format: .fixed(precision: 1))ms changed=\(report?.changed ?? 0) lines=\(report?.lines ?? 0)
             """)
         return (result, report)
     }
@@ -222,7 +232,6 @@ extension ToolDispatcher {
         let text: String
         var changed = 0
         var lines = 0
-        var hasDiff = false
     }
 
     /// The diff of every tab: one section, or one `tab <id>:` section per
@@ -244,7 +253,23 @@ extension ToolDispatcher {
         let text = sections.count == 1 ? sections[0].text
             : sections.map { "tab \($0.tabId):\n\($0.text)" }.joined(separator: "\n")
         return PageDiffReport(text: text, changed: sections.reduce(0) { $0 + $1.changed },
-                              lines: sections.reduce(0) { $0 + $1.lines }, hasDiff: sections.contains { $0.hasDiff })
+                              lines: sections.reduce(0) { $0 + $1.lines })
+    }
+
+    /// The skip note when the two snapshots are not of one page, or nil:
+    /// the document was replaced (its id changed), or a navigation is under
+    /// way (the tab started loading during the action, or the tab's URL is
+    /// not the URL of the document read).
+    private static func pageChangeNote(before: PageSnapshot, after: PageSnapshot) -> String? {
+        guard after.documentId == before.documentId else {
+            return PageDiff.skipped(
+                "the action loaded a new page: \(boundedNoteText(after.url)) — \(boundedNoteText(after.title))")
+        }
+        let startedLoading = after.loading && !before.loading
+        let headingElsewhere = !after.tabUrl.isEmpty && after.tabUrl != after.url
+        guard startedLoading || headingElsewhere else { return nil }
+        let target = after.tabUrl.isEmpty ? after.url : after.tabUrl
+        return PageDiff.skipped("the action started loading a new page: \(boundedNoteText(target))")
     }
 
     /// One tab's section from its two snapshots. When a snapshot was cut,
@@ -260,9 +285,8 @@ extension ToolDispatcher {
         case .taken(let snapshot):
             after = snapshot
         }
-        guard after.documentId == before.documentId else {
-            return TabSection(tabId: tabId, text: PageDiff.skipped(
-                "the action loaded a new page: \(boundedNoteText(after.url)) — \(boundedNoteText(after.title))"))
+        if let note = pageChangeNote(before: before, after: after) {
+            return TabSection(tabId: tabId, text: note)
         }
         let truncatedAt = [before, after].filter(\.truncated).map(\.lineCount).min()
         guard let beforeLines = before.lines, let afterLines = after.lines else {
@@ -273,10 +297,9 @@ extension ToolDispatcher {
         guard compared.changed > 0 else {
             return TabSection(tabId: tabId, text: PageDiff.unchanged(truncatedAt: truncatedAt))
         }
-        let header = PageDiff.header(percent: PageDiff.percent(changed: compared.changed, lines: compared.lines),
-                                     truncatedAt: truncatedAt)
+        let header = PageDiff.header(changed: compared.changed, lines: compared.lines, truncatedAt: truncatedAt)
         return TabSection(tabId: tabId, text: header + "\n" + compared.hunks, changed: compared.changed,
-                          lines: compared.lines, hasDiff: true)
+                          lines: compared.lines)
     }
 
     /// A page's URL or title in a skip note: at most
@@ -288,45 +311,68 @@ extension ToolDispatcher {
 
     // MARK: - Fitting the diff into the reply
 
-    /// The bytes the `pageDiff` key adds to a result's JSON (`,"pageDiff":`).
-    static let pageDiffKeyBytes = ",\"pageDiff\":".utf8.count
+    /// The bytes `key` adds to a result's JSON as one more field (`,"key":`).
+    private static func fieldKeyBytes(_ key: String) -> Int {
+        ",\"\(key)\":".utf8.count
+    }
+
+    /// The text bytes `fields` add to a result.
+    private static func fieldBytes(_ fields: [String: JSONValue]) -> Int {
+        fields.reduce(0) { $0 + fieldKeyBytes($1.key) + MCPServer.jsonData($1.value).count }
+    }
+
+    /// The fields a saved diff of `report` (`bytes` UTF-8 bytes) puts in the
+    /// result: the one-line summary, `pageDiffPath` and `pageDiffBytes`.
+    private static func savedDiffFields(_ report: PageDiffReport, path: String, bytes: Int) -> [String: JSONValue] {
+        [
+            "pageDiff": .string(PageDiff.savedSummary(changed: report.changed, lines: report.lines, bytes: bytes)),
+            "pageDiffPath": .string(path),
+            "pageDiffBytes": .int(Int64(bytes))
+        ]
+    }
 
     /// Put the diff into the processed `result` (an object; anything else is
-    /// returned unchanged), after the result itself was fitted: as
-    /// `pageDiff` when it fits what is left of the reply's text `budget` (and,
-    /// for a batch, keeps the reply under `batchReplyCeiling`). A diff that
-    /// does not fit is saved as `.txt` through `pageReadStore` in this call's
-    /// scope; `pageDiff` is then its one-line summary, with `pageDiffPath` and
-    /// `pageDiffBytes`. Skip notes and `(no changes)` are short and always
-    /// sent. A diff that cannot be saved becomes a skip note naming why.
+    /// returned unchanged), after the result itself was fitted. Every form
+    /// (hunks, `(no changes)`, a skip note, several tabs' sections) is treated
+    /// alike, like a result in `fitText`: sent as `pageDiff` when it fits
+    /// what is left of the reply's text `budget` (and, for a batch, keeps the
+    /// reply within `batchReplyCeiling`); else, when it is no larger than the
+    /// fields a saved copy would add (with a worst-case path), sent anyway
+    /// since saving it would save nothing; else saved as `.txt` through
+    /// `pageReadStore` in this call's scope, and `pageDiff` is its one-line
+    /// summary with `pageDiffPath` and `pageDiffBytes`. A diff that cannot be
+    /// saved becomes a skip note naming why. Whatever is sent is charged to
+    /// `budget`.
     func attachPageDiff(_ report: PageDiffReport?, to result: JSONValue, toolName: String,
                         scope: SavedOutputStore.CallScope, budget: inout InlineTextBudget) -> JSONValue {
         guard let report, case var .object(fields) = result else { return result }
-        fields["pageDiff"] = .string(report.text)
-        let cost = MCPServer.jsonData(.string(report.text)).count + Self.pageDiffKeyBytes
-        guard report.hasDiff else {
-            budget.charge(cost)
-            return .object(fields)
+        let inline: [String: JSONValue] = ["pageDiff": .string(report.text)]
+        let inlineCost = Self.fieldBytes(inline)
+        var candidate = fields
+        candidate.merge(inline) { $1 }
+        let fitsBudget = inlineCost <= budget.limit - budget.used
+        let fitsReply = toolName != Self.batchToolName
+            || MCPServer.replyTextBytes(toolName: toolName, result: .object(candidate)) <= batchReplyCeiling
+        let bytes = report.text.utf8.count
+        let standInCost = Self.fieldBytes(Self.savedDiffFields(report, path: worstCaseSavePath(label: "pageDiff"),
+                                                               bytes: bytes))
+        if (fitsBudget && fitsReply) || inlineCost <= standInCost {
+            budget.charge(inlineCost)
+            return .object(candidate)
         }
-        if budget.admit(cost), toolName != Self.batchToolName
-            || MCPServer.replyTextBytes(toolName: toolName, result: .object(fields)) <= batchReplyCeiling {
-            return .object(fields)
-        }
-        let data = Data(report.text.utf8)
+        let added: [String: JSONValue]
         do {
-            let url = try pageReadStore.save(data, stem: "pageDiff-\(pageReadStore.nowMilliseconds)", ext: "txt",
-                                             session: mcpUuid, scope: scope)
-            fields["pageDiff"] = .string(PageDiff.savedSummary(
-                percent: PageDiff.percent(changed: report.changed, lines: report.lines), bytes: data.count))
-            fields["pageDiffPath"] = .string(url.path)
-            fields["pageDiffBytes"] = .int(Int64(data.count))
+            let url = try pageReadStore.save(Data(report.text.utf8), stem: "pageDiff-\(pageReadStore.nowMilliseconds)",
+                                             ext: "txt", session: mcpUuid, scope: scope)
+            added = Self.savedDiffFields(report, path: url.path, bytes: bytes)
         } catch {
             let reason = (error as? SavedOutputStore.SaveError)?.message ?? String(describing: error)
             pageDiffLogger.error("page diff not saved: \(reason, privacy: .public)")
-            fields["pageDiff"] = .string(PageDiff.skipped(
-                "the diff (\(PageDiff.grouped(data.count)) bytes) is over the reply-text limit and could not be saved: \(reason)"))
+            added = ["pageDiff": .string(PageDiff.skipped(
+                "the diff (\(PageDiff.grouped(bytes)) bytes) is over the reply-text limit and could not be saved: \(reason)"))]
         }
-        budget.charge(MCPServer.jsonData(fields["pageDiff"] ?? .null).count + Self.pageDiffKeyBytes)
+        budget.charge(Self.fieldBytes(added))
+        fields.merge(added) { $1 }
         return .object(fields)
     }
 }

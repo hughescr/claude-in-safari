@@ -26,6 +26,9 @@
  *   turn comes and the mark is loaded, less than the longest its injected
  *   call and mark write can take ({@link REF_HWM_TURN_MAX_MS}) is left, it
  *   fails at once (`internal_error`, `nothingNumbered`) without running.
+ *   A call can pass shorter limits of its own (`RefHwmCallLimits`): the
+ *   page-diff snapshot hop does, so its turn never starts after the app has
+ *   stopped waiting for it.
  * - An allocating call given `hwm` and reserve `R` never issues a new
  *   number above `hwm + R`, whatever the page's counter (the registry's
  *   `refNumberFor` takes that ceiling). When the injected call times out or
@@ -56,7 +59,7 @@
  */
 
 import { InternalError } from '../../errors';
-import { isNothingNumbered, nothingNumbered, type RefHwm } from '../../shared';
+import { isNothingNumbered, nothingNumbered, type RefHwm, type RefHwmCallLimits } from '../../shared';
 
 /** What storage holds: the mark under its own key, and the retired ref maps' highest number. */
 export interface PersistedRefHwm {
@@ -150,6 +153,13 @@ export const REF_HWM_TURN_MAX_MS = REF_HWM_RUN_WAIT_MS + 2 * REF_HWM_WRITE_WAIT_
  */
 export const REF_HWM_CALL_BUDGET_MS = 24_000;
 
+/** The time limits of an allocating call that passes none of its own. */
+export const REF_HWM_DEFAULT_LIMITS: RefHwmCallLimits = {
+    budgetMs:  REF_HWM_CALL_BUDGET_MS,
+    runWaitMs: REF_HWM_RUN_WAIT_MS,
+    turnMaxMs: REF_HWM_TURN_MAX_MS,
+};
+
 const TIMED_OUT = Symbol('timed-out');
 
 function realTimer(ms: number, fire: () => void): () => void {
@@ -221,9 +231,14 @@ class RefHwmImpl implements RefHwmStore {
         }
     }
 
-    public allocate<T extends { counter: number }>(location: string, reserve: number, run: (hwm: number) => Promise<T>): Promise<T> {
+    public allocate<T extends { counter: number }>(
+        location: string,
+        reserve: number,
+        run: (hwm: number) => Promise<T>,
+        limits: RefHwmCallLimits = REF_HWM_DEFAULT_LIMITS
+    ): Promise<T> {
         const queuedAt = this.now();
-        const turn = this.allocations.then(() => this.allocateNow(location, reserve, run, queuedAt));
+        const turn = this.allocations.then(() => this.allocateNow(location, reserve, run, queuedAt, limits));
         // The next call waits for this one to settle either way: a rejected
         // call must not wedge the chain. Every wait inside a turn is bounded.
         this.allocations = turn.then(noop).catch(noop);
@@ -275,44 +290,56 @@ class RefHwmImpl implements RefHwmStore {
         this.queuedWrite = undefined;
     }
 
-    private async allocateNow<T extends { counter: number }>(location: string, reserve: number, run: (hwm: number) => Promise<T>, queuedAt: number): Promise<T> {
+    private async allocateNow<T extends { counter: number }>(
+        location: string,
+        reserve: number,
+        run: (hwm: number) => Promise<T>,
+        queuedAt: number,
+        limits: RefHwmCallLimits
+    ): Promise<T> {
         await this.ensureLoaded(location);
-        this.ensureTimeLeft(location, queuedAt);
-        const result = await this.runBounded(location, reserve, run);
+        this.ensureTimeLeft(location, queuedAt, limits);
+        const result = await this.runBounded(location, reserve, run, limits.runWaitMs);
         this.raise(result.counter);
         await this.commit(location);
         return result;
     }
 
     /**
-     * Fail the call, before anything runs, when what is left of its
-     * {@link REF_HWM_CALL_BUDGET_MS} (counted from `queuedAt`) is less than
-     * the turn can take ({@link REF_HWM_TURN_MAX_MS}).
+     * Fail the call, before anything runs, when what is left of its budget
+     * (`limits.budgetMs`, by default {@link REF_HWM_CALL_BUDGET_MS}, counted
+     * from `queuedAt`) is less than the turn can take (`limits.turnMaxMs`, by
+     * default {@link REF_HWM_TURN_MAX_MS}).
      */
-    private ensureTimeLeft(location: string, queuedAt: number): void {
+    private ensureTimeLeft(location: string, queuedAt: number, limits: RefHwmCallLimits): void {
         const waitedMs = this.now() - queuedAt;
-        if(waitedMs + REF_HWM_TURN_MAX_MS <= REF_HWM_CALL_BUDGET_MS) {
+        if(waitedMs + limits.turnMaxMs <= limits.budgetMs) {
             return;
         }
         throw nothingNumbered(new InternalError(
             `${location}: earlier find / read_page calls kept this call waiting too long for it to finish in time, so it did not run; try again`,
-            { reason: 'queue-timeout', waitedMs: Math.round(waitedMs), budgetMs: REF_HWM_CALL_BUDGET_MS }
+            { reason: 'queue-timeout', waitedMs: Math.round(waitedMs), budgetMs: limits.budgetMs }
         ));
     }
 
     /**
-     * `run(mark)`, bounded by {@link REF_HWM_RUN_WAIT_MS}. On a timeout or a
+     * `run(mark)`, bounded by `runWaitMs`. On a timeout or a
      * rejection the mark is first raised to `mark + reserve` and a write of it
      * is attempted (see the module comment), then the call fails. A rejection marked
      * `nothingNumbered` (the page provably numbered nothing) fails the call
      * without raising the mark.
      */
-    private async runBounded<T extends { counter: number }>(location: string, reserve: number, run: (hwm: number) => Promise<T>): Promise<T> {
+    private async runBounded<T extends { counter: number }>(
+        location: string,
+        reserve: number,
+        run: (hwm: number) => Promise<T>,
+        runWaitMs: number
+    ): Promise<T> {
         const hwm = this.mark;
         const pending = invoke(run, hwm);
         let outcome: T | typeof TIMED_OUT;
         try {
-            outcome = await this.bounded(pending, REF_HWM_RUN_WAIT_MS);
+            outcome = await this.bounded(pending, runWaitMs);
         } catch (err) {
             if(!isNothingNumbered(err)) {
                 await this.reserveAbove(hwm, reserve);
@@ -327,7 +354,7 @@ class RefHwmImpl implements RefHwmStore {
         await this.reserveAbove(hwm, reserve);
         throw new InternalError(
             `${location}: the page did not respond in time; try again`,
-            { reason: 'page-timeout', timeoutMs: REF_HWM_RUN_WAIT_MS }
+            { reason: 'page-timeout', timeoutMs: runWaitMs }
         );
     }
 

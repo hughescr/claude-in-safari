@@ -164,11 +164,18 @@ enum PageDiff {
         "tree truncated — changes past line \(grouped(line)) not shown"
     }
 
+    /// How much changed, as a header says it: `25%`, or `<1%` for a change
+    /// that rounds to 0.
+    static func percentText(changed: Int, lines: Int) -> String {
+        let value = percent(changed: changed, lines: lines)
+        return value == 0 && changed > 0 ? "<1%" : "\(value)%"
+    }
+
     /// The first line of a diff: `[diff — 25% changed]`, with the truncation
     /// note when the snapshots were compared only up to `truncatedAt` lines.
-    static func header(percent: Int, truncatedAt: Int?) -> String {
+    static func header(changed: Int, lines: Int, truncatedAt: Int?) -> String {
         let note = truncatedAt.map { "; " + truncationNote(line: $0) } ?? ""
-        return "[diff — \(percent)% changed\(note)]"
+        return "[diff — \(percentText(changed: changed, lines: lines)) changed\(note)]"
     }
 
     /// `pageDiff` for no change, with the truncation note when the snapshots
@@ -183,9 +190,12 @@ enum PageDiff {
         "[diff skipped: \(reason)]"
     }
 
-    /// `pageDiff` of a diff saved to `pageDiffPath`.
-    static func savedSummary(percent: Int, bytes: Int) -> String {
-        "[diff — \(percent)% changed; \(grouped(bytes)) bytes; saved to pageDiffPath]"
+    /// `pageDiff` of a diff saved to `pageDiffPath`: with how much changed
+    /// when lines were compared and changed, else (only `(no changes)` and
+    /// skip notes, from several tabs) without.
+    static func savedSummary(changed: Int, lines: Int, bytes: Int) -> String {
+        guard changed > 0 else { return "[diff — \(grouped(bytes)) bytes; saved to pageDiffPath]" }
+        return "[diff — \(percentText(changed: changed, lines: lines)) changed; \(grouped(bytes)) bytes; saved to pageDiffPath]"
     }
 
     /// `n` with a comma between each group of three digits (`412,031`),

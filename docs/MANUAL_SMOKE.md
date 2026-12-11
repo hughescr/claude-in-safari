@@ -557,7 +557,7 @@ Expected:
   which every tool's note ends with, and, for `form_input`, the `pageDiff`
   sentences before it.
 - The tools whose calls can carry `pageDiff` (`computer`, `form_input`,
-  `file_upload`, `upload_image`, `javascript_tool`, `resize_window`) and
+  `upload_image`, `javascript_tool`, `resize_window`) and
   `browser_batch` have the shared `pageDiff` sentences
   (`ToolRegistry.pageDiffNote`) just before the inline-limit sentence; no
   other tool mentions `pageDiff`.
@@ -706,15 +706,17 @@ Use mcp__claude-in-safari__navigate { "url": "https://example.com", "tabId": <id
 
 Expected:
 - `form_input`: `pageDiff` starts `[diff — N% changed]`, and the checkbox's
-  line appears as a `- ` line without `"state":{"checked":true}` followed by a
-  `+ ` line with it.
+  line appears as a `- ` line with `"state":{"checked":false}` followed by a
+  `+ ` line with `"state":{"checked":true}`.
 - `wait`: `pageDiff` is `(no changes)` on a static page.
 - `navigate`: no `pageDiff` field.
-- Clicking a link with `computer` `left_click`: `pageDiff` is
-  `[diff skipped: the action loaded a new page: <url> — <title>]`.
+- Clicking a link with `computer` `left_click`: `pageDiff` is one of its forms
+  (which one depends on how far the navigation got by the "after" read, e.g.
+  `[diff skipped: the action started loading a new page: <url>]`); a
+  following `read_page` shows the new page.
 - `/usr/bin/log show --last 5m --info --predicate 'subsystem == "com.rungie.claude-in-safari" AND category == "PageDiff"'`
-  shows one line per acting call with the `before`, `action`, `settle`,
-  `after` and `diff` times in ms.
+  shows one line per acting call with the `before`, `action`, `after` and
+  `diff` times in ms.
 
 The automated version is `e2e/tools/page-diff.e2e.test.ts`.
 

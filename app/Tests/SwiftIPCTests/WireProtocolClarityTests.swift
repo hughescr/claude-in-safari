@@ -135,7 +135,7 @@ final class WireProtocolClarityTests: XCTestCase {
     func testActingToolsStateThePageDiffOnce() throws {
         let registry = try ToolRegistry(bundle: .main)
         XCTAssertEqual(ToolRegistry.pageDiffNoteTools, [
-            "computer", "form_input", "file_upload", "upload_image", "javascript_tool", "resize_window", "browser_batch"
+            "computer", "form_input", "upload_image", "javascript_tool", "resize_window", "browser_batch"
         ])
         for tool in registry.tools {
             let resolved = try XCTUnwrap(registry.displayDescription(for: tool.name))
@@ -146,10 +146,6 @@ final class WireProtocolClarityTests: XCTestCase {
                 XCTAssertFalse(resolved.contains("pageDiff"), tool.name)
             }
         }
-        for action in ToolDispatcher.pageDiffComputerActions {
-            XCTAssertTrue(ToolRegistry.pageDiffNote.contains("`\(action)`"), action)
-        }
-        XCTAssertTrue(ToolRegistry.pageDiffNote.contains("400 ms"))
         XCTAssertTrue(ToolRegistry.pageDiffNote.contains("[diff skipped: <reason>]"))
         XCTAssertTrue(ToolRegistry.pageDiffNote.contains("pageDiffPath"))
     }

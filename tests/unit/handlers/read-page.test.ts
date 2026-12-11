@@ -788,8 +788,21 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         '  {"refId":"ref_4","tagName":"DIV","role":"div","name":"d","attributes":{}}',
     ].join('\n');
 
+    /** A reader whose tab 1 exists, with `status` (the snapshot probes it with `tabs.get`). */
+    function snapshotReader(
+        root: TreeNode | null,
+        extras: WalkExtras = {},
+        status: 'loading' | 'complete' = 'complete'
+    ): { handler: ReturnType<typeof buildReadPageHandler>, calls: ExecuteScriptDetailsLike[] } {
+        const browser = createMockBrowserApi({
+            tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://example.com/next', title: 'T', active: true, status }],
+            executeScriptStub: () => walked(root, { documentId: DOCUMENT_ID, ...extras }),
+        });
+        return { handler: buildReadPageHandler({ browser, refHwm }), calls: browser.calls.executeScript };
+    }
+
     it('walks the whole page with filter all and the deepest depth, whatever else the params say', async () => {
-        const { handler, calls } = readerFor(tree, { documentId: DOCUMENT_ID });
+        const { handler, calls } = snapshotReader(tree);
         await handler({ tabId: 1, _snapshot: true, depth: 2, filter: 'interactive', ref_id: 'ref_9', max_chars: 10 });
         expect(calls).toHaveLength(1);
         expect(calls[0]?.args[0]).toEqual({
@@ -805,16 +818,18 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
 
     it('allocates like read_page: the global mark goes in as hwm and the page counter is folded back', async () => {
         refHwm.observe(30);
-        const { handler, calls } = readerFor(tree, { counter: 34, documentId: DOCUMENT_ID });
+        const { handler, calls } = snapshotReader(tree, { counter: 34, documentId: DOCUMENT_ID });
         await handler({ tabId: 1, _snapshot: true });
         expect((calls[0]?.args[0] as { hwm: number }).hwm).toBe(30);
         expect(refHwm.get()).toBe(34);
     });
 
-    it('returns exactly lines, lineCount, truncated, url, title, documentId and hash', async () => {
-        const { handler } = readerFor(tree, { documentId: DOCUMENT_ID });
+    it('returns exactly lines, lineCount, truncated, url, title, documentId, hash, loading and tabUrl', async () => {
+        const { handler } = snapshotReader(tree);
         const snap = await handler({ tabId: 1, _snapshot: true });
-        expect(sortedKeys(snap)).toEqual(['documentId', 'hash', 'lineCount', 'lines', 'title', 'truncated', 'url']);
+        expect(sortedKeys(snap)).toEqual([
+            'documentId', 'hash', 'lineCount', 'lines', 'loading', 'tabUrl', 'title', 'truncated', 'url',
+        ]);
         expect(snap).toEqual({
             lines:      expectedLines,
             lineCount:  4,
@@ -823,11 +838,21 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
             title:      'Example',
             documentId: DOCUMENT_ID,
             hash:       new Bun.CryptoHasher('sha256').update(expectedLines).digest('hex'),
+            loading:    false,
+            tabUrl:     'https://example.com/next',
         });
     });
 
+    it('reports a loading tab and its URL from the tab probe', async () => {
+        const { handler } = snapshotReader(tree, { documentId: DOCUMENT_ID }, 'loading');
+        const snap = await handler({ tabId: 1, _snapshot: true });
+        expect(snap.loading).toBe(true);
+        expect(snap.tabUrl).toBe('https://example.com/next');
+        expect(snap.url).toBe(URL_OF_PAGE);
+    });
+
     it('with _since equal to the new hash returns unchanged: true and no lines', async () => {
-        const { handler } = readerFor(tree, { documentId: DOCUMENT_ID });
+        const { handler } = snapshotReader(tree);
         const first = await handler({ tabId: 1, _snapshot: true });
         const again = await handler({ tabId: 1, _snapshot: true, _since: first.hash });
         expect(again).toEqual({
@@ -838,6 +863,8 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
             title:      'Example',
             documentId: DOCUMENT_ID,
             hash:       first.hash,
+            loading:    false,
+            tabUrl:     'https://example.com/next',
         });
         const changed = await handler({ tabId: 1, _snapshot: true, _since: 'not-the-hash' });
         expect(changed.lines).toBe(expectedLines);
@@ -845,22 +872,23 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
     });
 
     it('is truncated when the walk stopped early', async () => {
-        const { handler } = readerFor(tree, { truncated: true, documentId: DOCUMENT_ID });
+        const { handler } = snapshotReader(tree, { truncated: true, documentId: DOCUMENT_ID });
         const snap = await handler({ tabId: 1, _snapshot: true });
         expect(snap.truncated).toBe(true);
         expect(snap.lineCount).toBe(4);
     });
 
     it('prints no lines for a page with no tree', async () => {
-        const { handler } = readerFor(null, { documentId: DOCUMENT_ID });
+        const { handler } = snapshotReader(null);
         const snap = await handler({ tabId: 1, _snapshot: true });
         expect(snap).toMatchObject({ lines: '', lineCount: 0, truncated: false });
     });
 
-    it('is TabNotFoundError for a missing tab', async () => {
+    it('is TabNotFoundError for a missing tab, found by the tab probe before anything is injected', async () => {
         const browser = createMockBrowserApi({ executeScriptStub: () => Promise.reject(missingTabError(99)) });
         const handler = buildReadPageHandler({ browser, refHwm });
         await expect(handler({ tabId: 99, _snapshot: true })).rejects.toBeInstanceOf(TabNotFoundError);
+        expect(browser.calls.executeScript).toHaveLength(0);
     });
 
     it('refuses a non-boolean _snapshot or a non-string _since', async () => {

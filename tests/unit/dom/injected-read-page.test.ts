@@ -2537,6 +2537,43 @@ describe('readPageInjected — element state: ARIA, reachability', () => {
 
             expect(withComputedStyle(styles, [], () => statesOf([orphan, child]))).toEqual([undefined, undefined]);
         });
+
+        /** A shadow root (a document fragment, node type 11) hosted by `host`. */
+        const shadowRootOf = (host: FakeElement): { nodeType: number, host: FakeElement } => ({ nodeType: 11, host });
+        /** A boxless top-level element of `host`'s shadow tree: no parent element, its root node the shadow root. */
+        const shadowTop = (host: FakeElement, tag = 'div'): FakeElement => withProps(new FakeElement(tag), {
+            checkVisibility: () => false,
+            parentElement:   null,
+            getRootNode:     () => shadowRootOf(host),
+        });
+
+        it('at the top of a shadow tree, continues to the shadow host: hidden under a hidden host', () => {
+            const host = boxless(null);
+            const slot = shadowTop(host, 'slot');
+            const wrapper = shadowTop(host);
+            const styles = new Map([[host, none], [slot, contents], [wrapper, contents]]);
+
+            expect(withComputedStyle(styles, [], () => statesOf([slot, wrapper]))).toEqual([{ hidden: true }, { hidden: true }]);
+        });
+
+        it('at the top of a shadow tree, is not hidden under a rendered host', () => {
+            const slot = shadowTop(rendered(), 'slot');
+
+            expect(withComputedStyle(new Map([[slot, contents]]), [], () => statesOf([slot]))).toEqual([undefined]);
+        });
+
+        it('stops at a root node that is not a shadow root (a document, or a detached element itself)', () => {
+            const top = withProps(new FakeElement('div'), {
+                checkVisibility: () => false,
+                parentElement:   null,
+                getRootNode:     () => ({ nodeType: 9 }),
+            });
+            const detached = withProps(new FakeElement('a'), { checkVisibility: () => false, parentElement: null, host: 'x.test' });
+            withProps(detached, { getRootNode: () => detached });
+            const styles = new Map([[top, contents], [detached, contents]]);
+
+            expect(withComputedStyle(styles, [], () => statesOf([top, detached]))).toEqual([undefined, undefined]);
+        });
     });
 
     it('writes no hidden key when the element has no checkVisibility method', () => {

@@ -237,7 +237,9 @@
           "url": "https://example.com",
           "title": "Example",
           "documentId": 1700000000123.25,
-          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329"
+          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329",
+          "loading": false,
+          "tabUrl": "https://example.com"
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }
@@ -268,7 +270,9 @@
           "url": "https://example.com",
           "title": "Example",
           "documentId": 1700000000123.25,
-          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329"
+          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329",
+          "loading": false,
+          "tabUrl": "https://example.com"
         },
         "mcpUuid": "A1B2C3D4E5F6"
       }

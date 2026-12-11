@@ -148,11 +148,14 @@ hermetic:
   Otherwise it asserts unconditionally.
 - The `resize_window` test resizes the Safari window of its own tab and puts
   it back at its original size afterwards. The window keeps its position.
-- `page-diff.e2e.test.ts` asserts `pageDiff`, which reads the page 400 ms after
-  the action. Its link-click case expects the new page to have replaced the old
-  one within that time; the loopback fixture server is fast enough for that,
-  but a slow machine can see the old page instead (the test then fails rather
-  than passing on either outcome).
+- `page-diff.e2e.test.ts` asserts `pageDiff`, which reads the page right before
+  and right after each call, with no wait. A link click's own diff depends on
+  how far the navigation got by the "after" read, so that case asserts only
+  that its `pageDiff` is one of the contract's forms and that the new page then
+  loads. The new-page note is asserted on a `wait` of 5 s during which a page
+  timer navigates 2 s after the previous call; that relies on the `wait`'s
+  "before" read coming within those 2 s and the loopback page loading within
+  the remaining 3 s.
 
 ## Layout
 

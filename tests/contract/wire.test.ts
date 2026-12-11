@@ -122,7 +122,7 @@ interface ContractBrowserOptions {
 
 interface ContractBrowser {
     tabs: {
-        get:               (tabId: number) => Promise<{ id: number, windowId?: number, active?: boolean }>
+        get:               (tabId: number) => Promise<{ id: number, windowId?: number, active?: boolean, url?: string, status?: string }>
         update:            (tabId: number, props: { url: string }) => Promise<{ id: number, url: string }>
         goForward:         (tabId: number) => Promise<void>
         goBack:            (tabId: number) => Promise<void>
@@ -174,7 +174,7 @@ function makeContractBrowser(opts: ContractBrowserOptions = {}): ContractBrowser
                 if(tab === undefined) {
                     return Promise.reject(missingTabError(tabId));
                 }
-                return Promise.resolve({ id: tab.id, windowId: tab.windowId, active: tab.active });
+                return Promise.resolve({ id: tab.id, windowId: tab.windowId, active: tab.active, url: tab.url, status: 'complete' });
             },
             update(tabId, props) {
                 const tab = findTab(tabId);
@@ -1195,6 +1195,7 @@ describe('wire-protocol contract', () => {
             examples: { name: string, request: ToolRequest, responseOk?: ToolResponseOk }[]
         };
         const pageBrowser = makeContractBrowser({
+            tabs:                  [{ id: 1, windowId: 1, index: 0, url: 'https://example.com', title: 'Example', active: true }],
             executeScriptByFnName: {
                 readPageInjected: {
                     root:       { refId: 'ref_1', tagName: 'BODY', role: '', name: '', attributes: {}, children: [] },

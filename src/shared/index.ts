@@ -36,7 +36,7 @@ export {
     loadSnapshotAtRuntime
 } from './protocol';
 export type { JSONSchema, ToolName } from './protocol';
-export type { RefHwm, RefLookup, RefRegistry, RefRegistryHost, RefRegistryMissing } from './refs';
+export type { RefHwm, RefHwmCallLimits, RefLookup, RefRegistry, RefRegistryHost, RefRegistryMissing } from './refs';
 export { REF_ID_PATTERN, isNothingNumbered, nothingNumbered, refMissError, refNumber, validateRefId } from './refs';
 export { callExecuteScript, unwrapFrame } from './execute-script';
 export type { ExecuteScriptBrowserApi, ExecuteScriptFrameResult } from './execute-script';
