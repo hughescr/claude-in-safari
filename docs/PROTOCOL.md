@@ -642,7 +642,7 @@ too) and to a `browser_batch` error or stop entry's `error.message` and
 
 **`read_page`.** The page is walked once (same `ref_id` root, `depth` and
 `filter`), with refs, up to 5,000,000 characters of tree JSON. Each node is
-`{ refId, tagName, role, name, value?, attributes, children }`; every
+`{ refId, tagName, role, name, value?, attributes, state?, children }`; every
 attribute value, every source of `name` (`aria-label`, `placeholder`, `alt`,
 `title`) and the `value` is cut to 2,000 characters with a visible
 `…[cut: N more chars]` marker (a `data:` URI in `src` or a huge `<textarea>`
@@ -690,6 +690,26 @@ then:
 - **No tree**: a walk with nothing to report, or one stopped before its first
   node, is inline as `{ root: null, truncated, chars: 4, url, title }`, with
   `truncated: true` when it was stopped; no file is saved.
+
+**`state`** is the element's live state, read from its properties (a ticked
+checkbox is `checked: true` whether or not it has a `checked` attribute), so
+two reads of a page show what an action changed. A node has it only when it
+has at least one key; every key is written only as follows, and the object
+counts toward `max_chars` and the walk's size budget like any other field
+(`src/extension/dom/element-state.ts`).
+
+| Key | Written |
+|-----|---------|
+| `checked` | Always, as a boolean, for `<input>` checkbox and radio. `indeterminate: true` only when set. |
+| `disabled`, `readonly`, `required` | `true` when the element matches `:disabled` (so a control inside `<fieldset disabled>` has it), or its `readOnly` / `required` property is true. |
+| `selectedText`, `multiple` | `<select>`: the selected option's text (a string, absent when nothing is selected), or an array of the selected texts with `multiple: true` for a multiple select. Each text is cut like every other field (2,000 characters). |
+| `invalid`, `validationMessage` | `invalid: true` and the cut message, for an `<input>`, `<select>` or `<textarea>` that takes part in validation (`willValidate`) and fails it. |
+| `contenteditable` | `true` on an editing host: the element's own `contenteditable` attribute is present and is neither `false` nor `inherit`. |
+| `aria-expanded`, `aria-selected`, `aria-checked`, `aria-pressed`, `aria-current`, `aria-disabled`, `aria-invalid`, `aria-busy`, `aria-haspopup`, `aria-modal` | The attribute's string value, as it is (cut at 2,000 characters), when the attribute is present, so `"aria-expanded": "false"` is reported. The keys keep the `aria-` prefix, which keeps them apart from `disabled`, `checked` and `invalid`. |
+| `focused` | `true` on the focused element: `document.activeElement`, or the focused element inside an open shadow root when the active element is its host. Never `<body>` or `<html>`. |
+| `open` | Always, as a boolean, for `<details>` and `<dialog>`. |
+| `inert` | `true` when the element's own `inert` property is true. |
+| `scroll` | `{ x, y, scrollWidth, scrollHeight, clientWidth, clientHeight }`, whole pixels. Always on the page root (the `<body>` node: from `document.scrollingElement`), and on any scrollable region: content larger than its box in an axis whose computed `overflow` is `auto`, `scroll` or `overlay`. A walk rooted (`ref_id`) at another element has no page scroll. |
 
 The walk also stops (marked truncated) before it would issue more than
 106,484 new ref numbers in one call (see "Allocation is serialised" under

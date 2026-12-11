@@ -26,6 +26,7 @@ import { createMockBrowserApi } from '../../helpers/mock-browser';
 import { installedRefRegistry, installingRegistry, isolateRefState, numberElement, REF_REGISTRY_KEY, refRegistry } from '../../helpers/ref-hwm';
 import { RefStaleError, RefUnknownError } from '@/errors';
 import { buildReadPageHandler, refHwm } from '@/extension/dom';
+import { serializeTreeWithinBudget } from '@/extension/dom/full-output';
 import {
     type InjectedReadPageArgs,
     type InjectedReadPageNode,
@@ -80,7 +81,7 @@ class FakeElement {
      * walker should descend into `shadowRoot.children` exactly as it would
      * for `el.children`. Default null (no shadow tree).
      */
-    public shadowRoot: { children: FakeElement[] } | null = null;
+    public shadowRoot: { children: FakeElement[], activeElement?: FakeElement | null } | null = null;
 
     /**
      * JS-property onclick handler (M-04 interactive detection — the property
@@ -88,6 +89,22 @@ class FakeElement {
      * function to simulate `el.onclick = fn` assigned imperatively at runtime.
      */
     public onclick: ((ev: unknown) => void) | null = null;
+
+    /** Layout metrics, as `readPageInjected` reads them for `state.scroll`. */
+    public scrollLeft = 0;
+
+    public scrollTop = 0;
+
+    public scrollWidth = 0;
+
+    public scrollHeight = 0;
+
+    public clientWidth = 0;
+
+    public clientHeight = 0;
+
+    /** What `matches(':disabled')` answers (a real browser also applies `<fieldset disabled>`). */
+    public disabledMatch = false;
 
     private readonly attrs: Map<string, string>;
 
@@ -114,6 +131,10 @@ class FakeElement {
     public setAttribute(name: string, value: string): void {
         this.setAttributeCalls.push([name, value]);
         this.attrs.set(name, value);
+    }
+
+    public matches(selector: string): boolean {
+        return selector === ':disabled' && this.disabledMatch;
     }
 
     /** Used by `probeRefInjected` once a ref resolves. */
@@ -153,33 +174,65 @@ class FakeElement {
     }
 }
 
+/** The constraint-validation surface every form control has. */
+class FakeControl extends FakeElement {
+    public value = '';
+
+    public required = false;
+
+    public willValidate = false;
+
+    public validity = { valid: true };
+
+    public validationMessage = '';
+}
+
 /**
  * A form control: `readPageInjected` reads `.value` on anything that is
  * `instanceof HTMLInputElement` / `HTMLTextAreaElement`, which
  * `installFormControls` makes this class.
  */
-class FakeInput extends FakeElement {
-    public value = '';
+class FakeInput extends FakeControl {
+    public type = '';
+
+    public checked = false;
+
+    public indeterminate = false;
+
+    public readOnly = false;
 }
 
-/** Makes `FakeInput` the page's `HTMLInputElement` and `HTMLTextAreaElement`; returns the undo. */
+/** A `<select>`: `installFormControls` makes this class the page's `HTMLSelectElement`. */
+class FakeSelect extends FakeControl {
+    public multiple = false;
+
+    public selectedOptions: { text: string }[] = [];
+}
+
+/** Makes `FakeInput` the page's `HTMLInputElement` and `HTMLTextAreaElement`, `FakeSelect` its `HTMLSelectElement`; returns the undo. */
 function installFormControls(): () => void {
     const globals = globalThis as Record<string, unknown>;
     const prevInput = globals.HTMLInputElement;
     const prevTextarea = globals.HTMLTextAreaElement;
+    const prevSelect = globals.HTMLSelectElement;
     globals.HTMLInputElement = FakeInput;
     globals.HTMLTextAreaElement = FakeInput;
+    globals.HTMLSelectElement = FakeSelect;
     return () => {
         globals.HTMLInputElement = prevInput;
         globals.HTMLTextAreaElement = prevTextarea;
+        globals.HTMLSelectElement = prevSelect;
     };
 }
 
 interface FakeDocument {
-    body:          FakeElement
-    URL:           string
-    title:         string
-    querySelector: (selector: string) => FakeElement | null
+    body:              FakeElement
+    URL:               string
+    title:             string
+    querySelector:     (selector: string) => FakeElement | null
+    activeElement?:    FakeElement | null
+    documentElement?:  FakeElement
+    scrollingElement?: FakeElement | null
 }
 
 function findById(root: FakeElement, id: string): FakeElement | null {
@@ -2151,6 +2204,497 @@ describe('readPageInjected — depth', () => {
 // scope. `new Function` reproduces that isolation.
 // ─────────────────────────────────────────────────────────────────────────────
 
+// ─────────────────────────────────────────────────────────────────────────────
+// element state (`state` on a node)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** `el` with `props` assigned: the live properties a state test gives a fake element. */
+function withProps<T extends FakeElement>(el: T, props: Record<string, unknown>): T {
+    return Object.assign(el, props);
+}
+
+/** A checkbox / radio / text input fake of the given `type`, with `props` set. */
+function inputOf(type: string, props: Record<string, unknown> = {}): FakeInput {
+    return withProps(new FakeInput('input', { attrs: { type } }), { type, ...props });
+}
+
+/** The read of a page whose body holds `children`: the body's node (form controls installed). */
+function readBody(children: FakeElement[], opts: { doc?: Partial<FakeDocument>, args?: Partial<InjectedReadPageArgs> } = {}): InjectedReadPageNode {
+    const body = new FakeElement('body');
+    body.children = children;
+    const doc = Object.assign(makeDoc(body), opts.doc);
+    const { root } = withDoc(body, () => readPage(opts.args), { controls: true, doc });
+    if(root === null) {
+        throw new Error('the read returned no tree');
+    }
+    return root;
+}
+
+/** The `state` of each of `children`, in order (`undefined` where a node has none). */
+function statesOf(children: FakeElement[], opts: Parameters<typeof readBody>[1] = {}): (InjectedReadPageNode['state'] | undefined)[] {
+    return readBody(children, opts).children.map(c => c.state);
+}
+
+interface FakeStyle { overflowX: string, overflowY: string }
+
+/** Runs `fn` with `getComputedStyle` answering from `styles` (every other element: `visible`); records its calls. */
+function withComputedStyle<T>(styles: Map<FakeElement, FakeStyle>, calls: FakeElement[], fn: () => T): T {
+    const globals = globalThis as Record<string, unknown>;
+    const had = Object.hasOwn(globals, 'getComputedStyle');
+    const prev = globals.getComputedStyle;
+    globals.getComputedStyle = (el: FakeElement): FakeStyle => {
+        calls.push(el);
+        return styles.get(el) ?? { overflowX: 'visible', overflowY: 'visible' };
+    };
+    try {
+        return fn();
+    } finally {
+        if(had) {
+            globals.getComputedStyle = prev;
+        } else {
+            Reflect.deleteProperty(globals, 'getComputedStyle');
+        }
+    }
+}
+
+/** An element whose content is larger than its box on the given axes. */
+function overflowing(axes: { x?: boolean, y?: boolean }, tag = 'div'): FakeElement {
+    return withProps(new FakeElement(tag), {
+        scrollWidth:  axes.x === true ? 900 : 100,
+        clientWidth:  100,
+        scrollHeight: axes.y === true ? 500 : 100,
+        clientHeight: 100,
+    });
+}
+
+const ARIA_STATES = [
+    'aria-expanded', 'aria-selected', 'aria-checked', 'aria-pressed', 'aria-current',
+    'aria-disabled', 'aria-invalid', 'aria-busy', 'aria-haspopup', 'aria-modal',
+] as const;
+
+describe('readPageInjected — element state: form state', () => {
+    it('gives an ordinary element no state key at all', () => {
+        const root = readBody([new FakeElement('div', { textContent: 'plain' }), new FakeElement('a', { attrs: { href: '/x' }, textContent: 'link' })]);
+
+        expect(Object.hasOwn(root, 'state')).toBe(false);
+        for(const child of root.children) {
+            expect(Object.hasOwn(child, 'state')).toBe(false);
+        }
+    });
+
+    it('always writes checked for checkboxes and radios, from the live property, not the attribute', () => {
+        const states = statesOf([
+            inputOf('checkbox', { checked: true }),
+            withProps(new FakeInput('input', { attrs: { type: 'checkbox', checked: '' } }), { type: 'checkbox' }),
+            inputOf('radio'),
+            inputOf('radio', { checked: true }),
+        ]);
+
+        expect(states).toEqual([{ checked: true }, { checked: false }, { checked: false }, { checked: true }]);
+    });
+
+    it('writes no checked for other inputs, whatever their checked property says', () => {
+        expect(statesOf([inputOf('text', { checked: true }), inputOf('range'), new FakeInput('textarea')])).toEqual([undefined, undefined, undefined]);
+    });
+
+    it('writes indeterminate only when it is set', () => {
+        expect(statesOf([inputOf('checkbox', { indeterminate: true }), inputOf('checkbox')])).toEqual([
+            { checked: false, indeterminate: true },
+            { checked: false },
+        ]);
+    });
+
+    it('writes disabled when the element matches :disabled, with no disabled attribute of its own', () => {
+        const fieldset = withProps(new FakeElement('fieldset', { attrs: { disabled: '' } }), { disabledMatch: true });
+        // Inside `<fieldset disabled>` the browser makes the control match
+        // `:disabled`; it has no `disabled` attribute or property itself.
+        const inherited = withProps(inputOf('text'), { disabledMatch: true });
+        fieldset.children = [inherited];
+        const outside = inputOf('text');
+        const asked: string[] = [];
+        outside.matches = (selector: string): boolean => {
+            asked.push(selector);
+            return false;
+        };
+
+        const root = readBody([fieldset, outside]);
+
+        expect(inherited.hasAttribute('disabled')).toBe(false);
+        expect(root.children[0]?.state).toEqual({ disabled: true });
+        expect(root.children[0]?.children[0]?.state).toEqual({ disabled: true });
+        expect(root.children[1]?.state).toBeUndefined();
+        expect(asked).toEqual([':disabled']);
+    });
+
+    it('writes readonly and required from the live properties, only when true', () => {
+        const textarea = withProps(new FakeInput('textarea'), { readOnly: true });
+        const select = withProps(new FakeSelect('select'), { required: true });
+
+        expect(statesOf([
+            inputOf('text', { readOnly: true, required: true }),
+            textarea,
+            select,
+            inputOf('text', { readOnly: false, required: false }),
+        ])).toEqual([{ readonly: true, required: true }, { readonly: true }, { required: true }, undefined]);
+    });
+
+    it('reports the selected option text of a single select, and nothing when none is selected', () => {
+        const [chosen, empty] = statesOf([
+            withProps(new FakeSelect('select'), { selectedOptions: [{ text: 'Two' }] }),
+            new FakeSelect('select'),
+        ]);
+
+        expect(chosen).toEqual({ selectedText: 'Two' });
+        expect(empty).toBeUndefined();
+    });
+
+    it('reports a multiple select as multiple with an array of the selected texts', () => {
+        const [some, none] = statesOf([
+            withProps(new FakeSelect('select'), { multiple: true, selectedOptions: [{ text: 'A' }, { text: 'B' }] }),
+            withProps(new FakeSelect('select'), { multiple: true }),
+        ]);
+
+        expect(some).toEqual({ selectedText: ['A', 'B'], multiple: true });
+        expect(none).toEqual({ selectedText: [], multiple: true });
+    });
+
+    it('cuts selectedText with the walk text cap', () => {
+        const long = 'x'.repeat(2500);
+        const [single, multiple] = statesOf([
+            withProps(new FakeSelect('select'), { selectedOptions: [{ text: long }] }),
+            withProps(new FakeSelect('select'), { multiple: true, selectedOptions: [{ text: long }, { text: 'ok' }] }),
+        ]);
+
+        const cut = `${'x'.repeat(2000)}${cutMarker(500)}`;
+        expect(single?.selectedText).toBe(cut);
+        expect(multiple?.selectedText).toEqual([cut, 'ok']);
+    });
+
+    it('reports invalid with the capped validation message for a control that fails validation', () => {
+        const failing = inputOf('email', { willValidate: true, validity: { valid: false }, validationMessage: 'Please include an @' });
+        const failingSelect = withProps(new FakeSelect('select'), { willValidate: true, validity: { valid: false }, validationMessage: 'Pick one' });
+        const longMessage = inputOf('text', { willValidate: true, validity: { valid: false }, validationMessage: 'm'.repeat(2100) });
+
+        const [input, select, long] = statesOf([failing, failingSelect, longMessage]);
+
+        expect(input).toEqual({ invalid: true, validationMessage: 'Please include an @' });
+        expect(select).toEqual({ invalid: true, validationMessage: 'Pick one' });
+        expect(long?.validationMessage).toBe(`${'m'.repeat(2000)}${cutMarker(100)}`);
+    });
+
+    it('does not report invalid for a valid control or one outside validation', () => {
+        expect(statesOf([
+            inputOf('text', { willValidate: true }),
+            // A disabled or read-only control does not validate (`willValidate` false) even when its value is bad.
+            inputOf('text', { willValidate: false, validity: { valid: false }, validationMessage: 'ignored' }),
+        ])).toEqual([undefined, undefined]);
+    });
+
+    it('writes contenteditable on an editing host only', () => {
+        expect(statesOf([
+            new FakeElement('div', { attrs: { contenteditable: '' } }),
+            new FakeElement('div', { attrs: { contenteditable: 'true' } }),
+            new FakeElement('div', { attrs: { contenteditable: 'plaintext-only' } }),
+            new FakeElement('div', { attrs: { contenteditable: 'false' } }),
+            new FakeElement('div', { attrs: { contenteditable: 'inherit' } }),
+            new FakeElement('div'),
+        ])).toEqual([
+            { contenteditable: true },
+            { contenteditable: true },
+            { contenteditable: true },
+            undefined,
+            undefined,
+            undefined,
+        ]);
+    });
+});
+
+describe('readPageInjected — element state: ARIA, reachability', () => {
+    it('writes each ARIA state under its full attribute name with the value as is', () => {
+        for(const name of ARIA_STATES) {
+            const [state] = statesOf([new FakeElement('div', { attrs: { [name]: 'false' } })]);
+
+            expect(state).toEqual({ [name]: 'false' });
+        }
+    });
+
+    it('keeps aria-expanded="false" and an empty value, and ignores absent and unlisted attributes', () => {
+        expect(statesOf([
+            new FakeElement('button', { attrs: { 'aria-expanded': 'false', 'aria-haspopup': 'menu', 'aria-label': 'Menu', 'aria-controls': 'm' } }),
+            new FakeElement('div', { attrs: { 'aria-busy': '' } }),
+            new FakeElement('div', { attrs: { 'aria-label': 'only a label' } }),
+        ])).toEqual([{ 'aria-expanded': 'false', 'aria-haspopup': 'menu' }, { 'aria-busy': '' }, undefined]);
+    });
+
+    it('cuts a long ARIA value with the walk text cap', () => {
+        const [state] = statesOf([new FakeElement('div', { attrs: { 'aria-current': 'c'.repeat(2050) } })]);
+
+        expect(state?.['aria-current']).toBe(`${'c'.repeat(2000)}${cutMarker(50)}`);
+    });
+
+    it('writes focused on document.activeElement only', () => {
+        const first = new FakeElement('button', { textContent: 'a' });
+        const second = new FakeElement('button', { textContent: 'b' });
+
+        expect(statesOf([first, second], { doc: { activeElement: first } })).toEqual([{ focused: true }, undefined]);
+        expect(statesOf([first, second], { doc: { activeElement: null } })).toEqual([undefined, undefined]);
+    });
+
+    it('never writes focused on body or documentElement', () => {
+        const html = new FakeElement('html');
+        const body = new FakeElement('body');
+        const asBody = withDoc(body, () => readPage(), { doc: { ...makeDoc(body), activeElement: body } });
+        const asHtml = readBody([], { doc: { documentElement: html, activeElement: html } });
+
+        expect(asBody.root?.state).toBeUndefined();
+        expect(asHtml.state).toBeUndefined();
+    });
+
+    it('reports the focused element inside an open shadow root, not its host', () => {
+        const inner = new FakeElement('input');
+        const host = new FakeElement('my-widget');
+        host.shadowRoot = { children: [inner], activeElement: inner };
+
+        const root = readBody([host], { doc: { activeElement: host } });
+
+        expect(root.children[0]?.state).toBeUndefined();
+        expect(root.children[0]?.children[0]?.state).toEqual({ focused: true });
+    });
+
+    it('always writes open for details and dialog, and for nothing else', () => {
+        expect(statesOf([
+            withProps(new FakeElement('details'), { open: true }),
+            withProps(new FakeElement('details'), { open: false }),
+            new FakeElement('dialog'),
+            withProps(new FakeElement('dialog'), { open: true }),
+            withProps(new FakeElement('div'), { open: true }),
+        ])).toEqual([{ open: true }, { open: false }, { open: false }, { open: true }, undefined]);
+    });
+
+    it('writes inert only when the element’s own inert property is true', () => {
+        expect(statesOf([withProps(new FakeElement('div'), { inert: true }), withProps(new FakeElement('div'), { inert: false })]))
+            .toEqual([{ inert: true }, undefined]);
+    });
+
+    it('writes keys in a fixed order', () => {
+        const el = withProps(inputOf('checkbox', { checked: true, readOnly: true }), { disabledMatch: true, inert: true });
+        el.setAttribute('aria-pressed', 'true');
+        el.setAttribute('contenteditable', 'true');
+
+        const [state] = statesOf([el], { doc: { activeElement: el } });
+
+        expect(Object.keys(state ?? {})).toEqual(['checked', 'disabled', 'readonly', 'contenteditable', 'aria-pressed', 'focused', 'inert']);
+    });
+});
+
+describe('readPageInjected — element state: scroll', () => {
+    const page = (): FakeElement => withProps(new FakeElement('html'), {
+        scrollLeft:   3.4,
+        scrollTop:    120.6,
+        scrollWidth:  1280,
+        scrollHeight: 4000,
+        clientWidth:  1265,
+        clientHeight: 800,
+    });
+
+    it('writes scroll, in whole pixels, on the root from document.scrollingElement', () => {
+        const root = readBody([], { doc: { scrollingElement: page() } });
+
+        expect(root.state).toEqual({ scroll: { x: 3, y: 121, scrollWidth: 1280, scrollHeight: 4000, clientWidth: 1265, clientHeight: 800 } });
+    });
+
+    it('writes scroll on the root even when the page does not scroll', () => {
+        const fits = withProps(new FakeElement('html'), { scrollWidth: 800, clientWidth: 800, scrollHeight: 600, clientHeight: 600 });
+
+        const root = readBody([], { doc: { scrollingElement: fits } });
+
+        expect(root.state).toEqual({ scroll: { x: 0, y: 0, scrollWidth: 800, scrollHeight: 600, clientWidth: 800, clientHeight: 600 } });
+    });
+
+    it('writes no page scroll without a scrolling element', () => {
+        expect(readBody([], { doc: { scrollingElement: null } }).state).toBeUndefined();
+    });
+
+    it('writes page scroll on the root only: a walk re-rooted at another element gets none', () => {
+        const child = new FakeElement('div');
+        const body = new FakeElement('body');
+        body.children = [child];
+        const doc = makeDoc(body);
+        doc.scrollingElement = page();
+        const restore = installDocument(doc);
+        try {
+            const ref = seedRegistry(child);
+            const bodyRef = seedRegistry(body);
+
+            expect(readPage({ rootRef: ref }).root?.state).toBeUndefined();
+            expect(readPage({ rootRef: bodyRef }).root?.state?.scroll?.scrollHeight).toBe(4000);
+        } finally {
+            restore();
+        }
+    });
+
+    it('writes scroll on a scrollable region, per axis, only when computed overflow scrolls', () => {
+        const vertical = overflowing({ y: true });
+        const horizontal = overflowing({ x: true });
+        const overlay = overflowing({ y: true });
+        const clipped = overflowing({ y: true });
+        const visible = overflowing({ y: true });
+        // Overflows only horizontally, but only the vertical axis scrolls.
+        const wrongAxis = overflowing({ x: true });
+        const styles = new Map<FakeElement, FakeStyle>([
+            [vertical, { overflowX: 'visible', overflowY: 'auto' }],
+            [horizontal, { overflowX: 'scroll', overflowY: 'visible' }],
+            [overlay, { overflowX: 'visible', overflowY: 'overlay' }],
+            [clipped, { overflowX: 'hidden', overflowY: 'hidden' }],
+            [visible, { overflowX: 'visible', overflowY: 'visible' }],
+            [wrongAxis, { overflowX: 'visible', overflowY: 'auto' }],
+        ]);
+        const calls: FakeElement[] = [];
+
+        const states = withComputedStyle(styles, calls, () => statesOf([vertical, horizontal, overlay, clipped, visible, wrongAxis]));
+
+        const region = (width: number, height: number): object => ({ scroll: { x: 0, y: 0, scrollWidth: width, scrollHeight: height, clientWidth: 100, clientHeight: 100 } });
+        expect(states).toEqual([region(100, 500), region(900, 100), region(100, 500), undefined, undefined, undefined]);
+    });
+
+    it('reports the position of a scrollable region', () => {
+        const list = withProps(overflowing({ y: true }, 'ul'), { scrollTop: 42.2, scrollLeft: 0 });
+        const styles = new Map<FakeElement, FakeStyle>([[list, { overflowX: 'visible', overflowY: 'auto' }]]);
+
+        const [state] = withComputedStyle(styles, [], () => statesOf([list]));
+
+        expect(state?.scroll).toEqual({ x: 0, y: 42, scrollWidth: 100, scrollHeight: 500, clientWidth: 100, clientHeight: 100 });
+    });
+
+    it('reads the computed style only of elements whose content is larger than their box', () => {
+        const fits = withProps(new FakeElement('div'), { scrollWidth: 100, clientWidth: 100, scrollHeight: 100, clientHeight: 100 });
+        const noLayout = new FakeElement('span');
+        const overflows = overflowing({ y: true });
+        const styles = new Map<FakeElement, FakeStyle>([[fits, { overflowX: 'auto', overflowY: 'auto' }]]);
+        const calls: FakeElement[] = [];
+
+        const states = withComputedStyle(styles, calls, () => statesOf([fits, noLayout, overflows]));
+
+        // `fits` has `overflow: auto` but nothing to scroll: no state, and no style read.
+        expect(states).toEqual([undefined, undefined, undefined]);
+        expect(calls).toEqual([overflows]);
+    });
+
+    it('gives an overflow:visible element no scroll', () => {
+        const calls: FakeElement[] = [];
+
+        const [state] = withComputedStyle(new Map(), calls, () => statesOf([overflowing({ x: true, y: true })]));
+
+        expect(state).toBeUndefined();
+        expect(calls).toHaveLength(1);
+    });
+});
+
+describe('readPageInjected — element state: filter and budget', () => {
+    let restore: (() => void) | undefined;
+
+    afterEach(() => {
+        restore?.();
+        restore = undefined;
+    });
+
+    it('reports state on interactive nodes and on the wrapper under filter:"interactive"', () => {
+        const box = inputOf('checkbox', { checked: true });
+        const root = readBody([box, new FakeElement('div', { textContent: 'plain' })], {
+            args: { filter: 'interactive' },
+            doc:  { scrollingElement: withProps(new FakeElement('html'), { scrollWidth: 800, clientWidth: 800, scrollHeight: 900, clientHeight: 600 }) },
+        });
+
+        expect(root.children.map(c => c.tagName)).toEqual(['INPUT']);
+        expect(root.children[0]?.state).toEqual({ checked: true });
+        expect(root.state?.scroll?.scrollHeight).toBe(900);
+    });
+
+    it('counts state in the size estimate: nodes whose only weight is state run the walk out of budget', () => {
+        const heavy = (): FakeElement => new FakeElement('div', { attrs: { 'aria-current': 'c'.repeat(1500) } });
+        const light = (): FakeElement => new FakeElement('div');
+        const body = (make: () => FakeElement): FakeElement => {
+            const el = new FakeElement('body');
+            el.children = Array.from({ length: 50 }, () => make());
+            return el;
+        };
+
+        const withState = withDoc(body(heavy), () => readPage({ maxChars: 20_000 }));
+        const without = withDoc(body(light), () => readPage({ maxChars: 20_000 }));
+
+        // 50 × ~1.5 KB of aria-current is far past 20,000 chars; the same tree without it fits.
+        expect(without.truncated).toBe(false);
+        expect(withState.truncated).toBe(true);
+        expect(countNodes(withState.root)).toBeLessThan(51);
+    });
+
+    it('counts the root’s state too: a budget that fits a bare body does not fit the same body with page scroll', () => {
+        const bare = new FakeElement('body');
+        /** Smallest `maxChars` for which the root is not cut (binary search). */
+        function smallestBudget(doc: FakeDocument): number {
+            let lo = 0;
+            let hi = 10_000;
+            while(lo < hi) {
+                const mid = Math.floor((lo + hi) / 2);
+                Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+                const cut = withDoc(bare, () => readPage({ maxChars: mid }), { doc }).truncated;
+                if(cut) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+        const plain = makeDoc(bare);
+        const scrolled = makeDoc(bare);
+        scrolled.scrollingElement = withProps(new FakeElement('html'), { scrollWidth: 1280, scrollHeight: 4000, clientWidth: 1265, clientHeight: 800 });
+
+        expect(smallestBudget(scrolled)).toBeGreaterThan(smallestBudget(plain));
+    });
+
+    it('serialises the same JSON as the saved file does: state sits after attributes, before children', () => {
+        const box = inputOf('checkbox', { checked: true });
+        const root = readBody([box], { doc: { scrollingElement: withProps(new FakeElement('html'), { scrollHeight: 10, clientHeight: 10 }) } });
+
+        expect(Object.keys(root.children[0] ?? {})).toEqual(['refId', 'tagName', 'role', 'name', 'value', 'attributes', 'state', 'children']);
+        expect(Object.keys(root)).toEqual(['refId', 'tagName', 'role', 'name', 'attributes', 'state', 'children']);
+        expect(serializeTreeWithinBudget(root, 100_000)).toEqual({ json: JSON.stringify(root), truncated: false });
+    });
+
+    it('reads state without touching the DOM', () => {
+        const box = inputOf('checkbox', { checked: true });
+        const select = withProps(new FakeSelect('select'), { selectedOptions: [{ text: 'x' }] });
+
+        readBody([box, select]);
+
+        expect(box.setAttributeCalls).toHaveLength(0);
+        expect(select.setAttributeCalls).toHaveLength(0);
+    });
+
+    it('carries state through the handler into the saved file', async () => {
+        const box = inputOf('checkbox', { checked: true });
+        const body = new FakeElement('body');
+        body.children = [box];
+        const undoDoc = installDocument(makeDoc(body));
+        const undoControls = installFormControls();
+        restore = () => {
+            undoControls();
+            undoDoc();
+        };
+        const browser = createMockBrowserApi({
+            executeScriptStub: details => [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }],
+        });
+
+        // `max_chars` below the tree's size: the tree goes to the full output.
+        const result = await buildReadPageHandler({ browser, refHwm })({ tabId: 5, max_chars: 20 });
+
+        expect(result.root).toBeUndefined();
+        const saved = JSON.parse(result._fullOutput?.content ?? 'null') as InjectedReadPageNode;
+        expect(saved.children[0]?.state).toEqual({ checked: true });
+    });
+});
+
 describe('readPageInjected — page-world self-containment', () => {
     let restore: (() => void) | undefined;
 
@@ -2181,6 +2725,34 @@ describe('readPageInjected — page-world self-containment', () => {
 
         const missing = detached({ depth: 5, filter: 'all', maxChars: 10_000, rootRef: 77, hwm: 0, deadlineMs: 60_000, maxRefs: NO_REF_CAP });
         expect(missing.error).toBe('element-not-found');
+    });
+
+    it('reports element state from its serialized source, with the state helpers pasted in', () => {
+        const src = rawReadPageInjected.toString();
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: new Function() simulates page-world isolation; function source is from our own module
+        const detached = installingRegistry(new Function(`return (${src})`)() as typeof rawReadPageInjected);
+        const box = inputOf('checkbox', { checked: true });
+        const select = withProps(new FakeSelect('select'), { multiple: true, selectedOptions: [{ text: 'A' }] });
+        const body = new FakeElement('body');
+        body.children = [box, select, new FakeElement('div', { attrs: { 'aria-expanded': 'false' } })];
+        const doc = makeDoc(body);
+        doc.activeElement = box;
+        doc.scrollingElement = withProps(new FakeElement('html'), { scrollTop: 7, scrollHeight: 900, clientHeight: 600, scrollWidth: 800, clientWidth: 800 });
+        const undoDoc = installDocument(doc);
+        const undoControls = installFormControls();
+        restore = () => {
+            undoControls();
+            undoDoc();
+        };
+
+        const result = detached({ depth: 5, filter: 'all', maxChars: 10_000, rootRef: undefined, hwm: 0, deadlineMs: 60_000, maxRefs: NO_REF_CAP });
+
+        expect(result.root?.state?.scroll).toEqual({ x: 0, y: 7, scrollWidth: 800, scrollHeight: 900, clientWidth: 800, clientHeight: 600 });
+        expect(result.root?.children.map(c => c.state)).toEqual([
+            { checked: true, focused: true },
+            { selectedText: ['A'], multiple: true },
+            { 'aria-expanded': 'false' },
+        ]);
     });
 });
 

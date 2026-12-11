@@ -32,6 +32,45 @@ describe('serializeTreeWithinBudget', () => {
         expect(serializeTreeWithinBudget(sample, 10_000).json).toBe(JSON.stringify(sample));
     });
 
+    it('emits state between attributes and children, byte-identical to JSON.stringify', () => {
+        const withState: InjectedReadPageNode = {
+            refId:      'ref_1',
+            tagName:    'BODY',
+            role:       'body',
+            name:       '',
+            attributes: {},
+            state:      { scroll: { x: 0, y: 40, scrollWidth: 800, scrollHeight: 2000, clientWidth: 800, clientHeight: 600 } },
+            children:   [{
+                refId:      'ref_2',
+                tagName:    'INPUT',
+                role:       'input',
+                name:       '',
+                attributes: { type: 'checkbox' },
+                state:      { checked: true, 'aria-expanded': 'false' },
+                children:   [],
+            }],
+        };
+        const out = serializeTreeWithinBudget(withState, 10_000);
+
+        expect(out.truncated).toBe(false);
+        expect(out.json).toBe(JSON.stringify(withState));
+        expect(Object.keys(JSON.parse(out.json) as object)).toEqual(['refId', 'tagName', 'role', 'name', 'attributes', 'state', 'children']);
+    });
+
+    it('counts state against the budget', () => {
+        const heavy: InjectedReadPageNode = {
+            refId:      'ref_1',
+            tagName:    'DIV',
+            role:       'div',
+            name:       '',
+            attributes: {},
+            state:      { selectedText: 's'.repeat(500) },
+            children:   [],
+        };
+        expect(serializeTreeWithinBudget(heavy, 400)).toEqual({ json: 'null', truncated: true });
+        expect(serializeTreeWithinBudget(heavy, 10_000).json).toBe(JSON.stringify(heavy));
+    });
+
     it('keeps every ref', () => {
         const out = serializeTreeWithinBudget(sample, 10_000);
         const refs = [...out.json.matchAll(/"refId":"(ref_\d+)"/g)].map(m => m[1]);

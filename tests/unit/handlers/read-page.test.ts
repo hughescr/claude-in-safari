@@ -586,6 +586,11 @@ class FakeEl {
         return this.attrs.has(name);
     }
 
+    /** No selector matches: the fake has no form state. */
+    public matches(_selector: string): boolean {
+        return false;
+    }
+
     public get childNodes(): (FakeEl | FakeText)[] {
         const own: FakeText[] = this.text === '' ? [] : [{ nodeType: 3, nodeValue: this.text }];
         return [...own, ...this.children];

@@ -4,8 +4,8 @@
  * IMPORTANT: This function is converted to a string by the browser at
  * `scripting.executeScript({ func })` time and re-evaluated in the extension's
  * ISOLATED content-script world (NOT the page's main world). That means:
- *   - It must be self-contained: the helpers it calls (`isNonContentTag`) are
- *     pasted into its body by the inline-injected-helpers transform
+ *   - It must be self-contained: the helpers it calls (`isNonContentTag`,
+ *     `elementState`, `stateContext`) are pasted into its body by the inline-injected-helpers transform
  *     (`tools/inline-injected-helpers.ts`), which fails the build if any
  *     other module-scope reference is left.
  *   - It must serialize cleanly: no `new Function`, no template strings that
@@ -15,7 +15,10 @@
  *     a script.
  *
  * Output shape mirrors the upstream `read_page` accessibility tree:
- *   { refId, tagName, role, name, value?, attributes, children: [...] }
+ *   { refId, tagName, role, name, value?, attributes, state?, children: [...] }
+ *
+ * `state` is the element's live state (form, ARIA, focus, scroll); it is
+ * present only when it has a key. See `./element-state.ts`.
  *
  * `refId` is the element's permanent ref (`ref_<N>`) from the ISOLATED-world
  * registry `globalThis.__csc_ref_registry__v3` (`installRefRegistry`; see
@@ -36,6 +39,7 @@
  */
 
 import type { RefRegistry, RefRegistryHost, RefRegistryMissing } from '../../shared';
+import { type ElementState, elementState, stateContext } from './element-state';
 import { isNonContentTag } from './non-content-tags';
 
 /** Args passed to the injected function. */
@@ -77,6 +81,8 @@ export interface InjectedReadPageNode {
     name:       string
     value?:     string
     attributes: Record<string, string>
+    /** Live element state; absent when the element has none (see `ElementState`). */
+    state?:     ElementState
     children:   InjectedReadPageNode[]
 }
 
@@ -108,6 +114,10 @@ function approxSize(node: InjectedReadPageNode): number {
     size += node.value?.length ?? 0;
     for(const [key, v] of Object.entries(node.attributes)) {
         size += key.length + v.length + 6;
+    }
+    // The JSON of `state` is measured exactly; 9 is the `,"state":` it adds.
+    if(node.state !== undefined) {
+        size += JSON.stringify(node.state).length + 9;
     }
     return size;
 }
@@ -168,6 +178,8 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         seedRoot = hit.el;
     }
 
+    // Page-wide facts for each node's `state` (focus, the page scroller).
+    const stateCtx = stateContext(doc);
     const charsRef = { value: 0 };
     const truncatedRef = { value: false };
     const deadlineAt = globalThis.performance.now() + args.deadlineMs;
@@ -433,7 +445,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         const roleLen = role === null ? tagLen : role.length;
         // Per-child constant approximates serialized {refId,tagName,role,name,
         // attributes:{},children:[…]} overhead. ~50 chars per node is a tight
-        // lower bound that matches the empirical median for small leaves.
+        // lower bound that matches the empirical median for small leaves. It
+        // leaves out `state`, which is unknown before the node is built:
+        // `charge` counts it (`approxSize`) as soon as the node exists, and
+        // the node's children are not walked once that passes the budget.
         // Shadow-tree children are walked like light-DOM ones, so they count:
         // that keeps the child list `iterDescendants` copies within the budget.
         const childCount = el.children.length + (shadowChildren(el)?.length ?? 0);
@@ -551,6 +566,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             if(refId === undefined) {
                 return null;
             }
+            const state = elementState(el, stateCtx, capText);
             const node: InjectedReadPageNode = {
                 refId,
                 // tagName is emitted verbatim (DOM `el.tagName` is already
@@ -560,6 +576,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 role:       getRole(el),
                 name:       '',
                 attributes: {},
+                ...(state === undefined ? {} : { state }),
                 children,
             };
             charge(node);
@@ -571,9 +588,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             return null;
         }
         const value = getValue(el);
+        const state = elementState(el, stateCtx, capText);
         // Key order matches `serializeTreeWithinBudget` (value before
-        // attributes), so the inline tree and the saved file serialise
-        // identically.
+        // attributes, state after them), so the inline tree and the saved
+        // file serialise identically.
         const node: InjectedReadPageNode = {
             refId,
             // tagName is emitted verbatim (DOM `el.tagName` is already
@@ -584,6 +602,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             name:       getName(el),
             ...(value === undefined ? {} : { value }),
             attributes: collectAttrs(el),
+            ...(state === undefined ? {} : { state }),
             children:   [],
         };
         if(!charge(node)) {

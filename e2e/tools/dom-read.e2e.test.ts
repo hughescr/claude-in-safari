@@ -17,7 +17,7 @@
  *       otherwise { truncated: true, chars, url, title } (no root) plus
  *       fullOutputPath / fullOutputBytes / fullOutputTruncated / fullOutputNote
  *       for the whole tree, refs included, saved to a file.
- *       node: { refId, tagName, role, name, value?, attributes, children }.
+ *       node: { refId, tagName, role, name, value?, attributes, state?, children }.
  *   - get_page_text result: { text, url, title, truncated }; over the inline
  *       result limit { url, title, truncated: true } plus the file fields.
  *   - find result: { matches, total, returned }.

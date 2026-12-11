@@ -13,6 +13,9 @@ function nodeHead(node: InjectedReadPageNode): string {
         own.value = node.value;
     }
     own.attributes = node.attributes;
+    if(node.state !== undefined) {
+        own.state = node.state;
+    }
     own.children = [];
     // Drop the trailing `]}` so children can be appended.
     return JSON.stringify(own).slice(0, -2);

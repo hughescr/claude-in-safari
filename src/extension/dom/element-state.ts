@@ -1,0 +1,231 @@
+/**
+ * The live state of an element as `read_page` reports it: the `state` object
+ * on a tree node. It is read from the element's properties, not from its
+ * HTML attributes (a ticked checkbox whose `checked` attribute was never set
+ * is `checked: true`), so two reads of one page can be compared to see what
+ * an action changed.
+ *
+ * Every key is written only as stated here, so an ordinary element has no
+ * `state` at all:
+ *
+ * - Form state: `checked` (always, for `<input>` checkbox and radio),
+ *   `indeterminate`, `disabled` (the element matches `:disabled`, so a
+ *   control inside `<fieldset disabled>` is included), `readonly`,
+ *   `required`, `selectedText` and `multiple` (`<select>`), `invalid` with
+ *   `validationMessage` (a form control that takes part in validation and
+ *   fails it), and `contenteditable` (an editing host).
+ * - ARIA state: the attributes in {@link ARIA_STATE_ATTRIBUTES}, under their
+ *   full attribute names (`aria-expanded`, never `expanded`: the short names
+ *   would collide with `disabled`, `checked` and `invalid` above), with the
+ *   attribute's string value as it is, so `aria-expanded: "false"` is
+ *   reported.
+ * - Reachability: `focused` (the focused element, never `<body>` or
+ *   `<html>`), `open` (always, for `<details>` and `<dialog>`) and `inert`.
+ * - `scroll`: the position and size of the page on the tree's page root, and
+ *   of every scrollable region.
+ *
+ * Every function here is a stateless top-level helper that the
+ * inline-injected-helpers transform pastes into `readPageInjected`
+ * (`tools/inline-injected-helpers.ts`); `cap` is the walk's text cap.
+ */
+
+/** The ARIA states `read_page` reports. */
+const ARIA_STATE_ATTRIBUTES = [
+    'aria-expanded', 'aria-selected', 'aria-checked', 'aria-pressed', 'aria-current',
+    'aria-disabled', 'aria-invalid', 'aria-busy', 'aria-haspopup', 'aria-modal',
+] as const;
+
+type AriaStateAttribute = typeof ARIA_STATE_ATTRIBUTES[number];
+
+/** A scroll position and the size of what it scrolls, in whole pixels. */
+interface ScrollState {
+    x:            number
+    y:            number
+    scrollWidth:  number
+    scrollHeight: number
+    clientWidth:  number
+    clientHeight: number
+}
+
+/** `state` of a tree node; at least one key is present. */
+export interface ElementState extends Partial<Record<AriaStateAttribute, string>> {
+    checked?:           boolean
+    indeterminate?:     true
+    disabled?:          true
+    readonly?:          true
+    required?:          true
+    selectedText?:      string | string[]
+    multiple?:          true
+    invalid?:           true
+    validationMessage?: string
+    contenteditable?:   true
+    focused?:           true
+    open?:              boolean
+    inert?:             true
+    scroll?:            ScrollState
+}
+
+/** What one walk knows about the page, read once at its start. */
+interface StateContext {
+    /** The focused element, descending into open shadow roots; never `<body>` / `<html>`. */
+    focused:  Element | null
+    /** The element that stands for the page in the tree: `document.body`. */
+    pageRoot: Element | null
+    /** `document.scrollingElement`: what actually scrolls the page. */
+    scroller: Element | null
+}
+
+/**
+ * The element that has focus: `document.activeElement`, or when that hosts an
+ * open shadow root with a focused element, that element, down the tree.
+ * `null` for none, `<body>` or `<html>`.
+ */
+function focusedElement(doc: Document): Element | null {
+    let active: Element | null = doc.activeElement ?? null;
+    let inner = active?.shadowRoot?.activeElement ?? null;
+    while(inner !== null) {
+        active = inner;
+        inner = active.shadowRoot?.activeElement ?? null;
+    }
+    return active === doc.body || active === doc.documentElement ? null : active;
+}
+
+/** The page-wide facts {@link elementState} needs, read once per walk. */
+export function stateContext(doc: Document): StateContext {
+    return { focused: focusedElement(doc), pageRoot: doc.body, scroller: doc.scrollingElement ?? null };
+}
+
+/** `checked` and `indeterminate` of a checkbox or radio button. */
+function checkedState(el: Element, out: ElementState): void {
+    if(el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+        out.checked = el.checked;
+        if(el.indeterminate) {
+            out.indeterminate = true;
+        }
+    }
+}
+
+/** `disabled`, `readonly` and `required`. */
+function controlState(el: Element, out: ElementState): void {
+    if(el.matches(':disabled')) {
+        out.disabled = true;
+    }
+    const writable = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+    if(writable && el.readOnly) {
+        out.readonly = true;
+    }
+    if((writable || el instanceof HTMLSelectElement) && el.required) {
+        out.required = true;
+    }
+}
+
+/** `selectedText` and `multiple` of a `<select>`. */
+function selectState(el: Element, cap: (text: string) => string, out: ElementState): void {
+    if(!(el instanceof HTMLSelectElement)) {
+        return;
+    }
+    const texts = Array.from(el.selectedOptions, option => cap(option.text));
+    if(el.multiple) {
+        out.selectedText = texts;
+        out.multiple = true;
+    } else if(texts[0] !== undefined) {
+        out.selectedText = texts[0];
+    }
+}
+
+/** `invalid` and `validationMessage` of a form control that fails its constraints. */
+function validityState(el: Element, cap: (text: string) => string, out: ElementState): void {
+    const control = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+    if(control && el.willValidate && !el.validity.valid) {
+        out.invalid = true;
+        out.validationMessage = cap(el.validationMessage);
+    }
+}
+
+/** `contenteditable`: the element's own attribute makes it an editing host (`inherit` and `false` do not). */
+function editableState(el: Element, out: ElementState): void {
+    const attribute = el.getAttribute('contenteditable')?.toLowerCase();
+    if(attribute !== undefined && attribute !== 'false' && attribute !== 'inherit') {
+        out.contenteditable = true;
+    }
+}
+
+/** The `aria-*` states present on the element, with their attribute values. */
+function ariaState(el: Element, cap: (text: string) => string, out: ElementState): void {
+    for(const attribute of ARIA_STATE_ATTRIBUTES) {
+        const value = el.getAttribute(attribute);
+        if(value !== null) {
+            out[attribute] = cap(value);
+        }
+    }
+}
+
+/** `focused`, `open` and `inert`. */
+function reachState(el: Element, ctx: StateContext, out: ElementState): void {
+    if(el === ctx.focused) {
+        out.focused = true;
+    }
+    if(el.tagName === 'DETAILS' || el.tagName === 'DIALOG') {
+        out.open = Boolean((el as HTMLDetailsElement | HTMLDialogElement).open);
+    }
+    if((el as HTMLElement).inert) {
+        out.inert = true;
+    }
+}
+
+/** An `overflow` value that makes content larger than the box scrollable. */
+function scrollsOnOverflow(overflow: string): boolean {
+    return overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay';
+}
+
+/**
+ * True when `el` is a scrollable region: its content is larger than its box
+ * and its computed `overflow` in that axis scrolls. The sizes are compared
+ * first, so the computed style is read only for elements that overflow.
+ */
+function isScrollRegion(el: Element): boolean {
+    const overflowsY = el.scrollHeight > el.clientHeight;
+    const overflowsX = el.scrollWidth > el.clientWidth;
+    if(!overflowsY && !overflowsX) {
+        return false;
+    }
+    const style = globalThis.getComputedStyle(el);
+    return (overflowsY && scrollsOnOverflow(style.overflowY)) || (overflowsX && scrollsOnOverflow(style.overflowX));
+}
+
+/** The scroll position and sizes of `el`, in whole pixels. */
+function scrollMetrics(el: Element): ScrollState {
+    return {
+        x:            Math.round(el.scrollLeft),
+        y:            Math.round(el.scrollTop),
+        scrollWidth:  Math.round(el.scrollWidth),
+        scrollHeight: Math.round(el.scrollHeight),
+        clientWidth:  Math.round(el.clientWidth),
+        clientHeight: Math.round(el.clientHeight),
+    };
+}
+
+/** The `scroll` of the page root (always) or of a scrollable region; `undefined` for any other element. */
+function scrollOf(el: Element, ctx: StateContext): ScrollState | undefined {
+    if(el === ctx.pageRoot && ctx.scroller !== null) {
+        return scrollMetrics(ctx.scroller);
+    }
+    return isScrollRegion(el) ? scrollMetrics(el) : undefined;
+}
+
+/** The `state` of `el`; `undefined` when it has no key. */
+export function elementState(el: Element, ctx: StateContext, cap: (text: string) => string): ElementState | undefined {
+    const out: ElementState = {};
+    checkedState(el, out);
+    controlState(el, out);
+    selectState(el, cap, out);
+    validityState(el, cap, out);
+    editableState(el, out);
+    ariaState(el, cap, out);
+    reachState(el, ctx, out);
+    const scroll = scrollOf(el, ctx);
+    if(scroll !== undefined) {
+        out.scroll = scroll;
+    }
+    return Object.keys(out).length === 0 ? undefined : out;
+}
