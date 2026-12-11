@@ -2476,14 +2476,38 @@ describe('readPageInjected — element state: ARIA, reachability', () => {
             .toEqual([{ inert: true }, undefined]);
     });
 
+    it('writes hidden when checkVisibility answers false, and nothing when it answers true', () => {
+        const visibility = (visible: boolean): FakeElement => withProps(new FakeElement('div'), { checkVisibility: () => visible });
+
+        expect(statesOf([visibility(false), visibility(true)])).toEqual([{ hidden: true }, undefined]);
+    });
+
+    it('writes no hidden key when the element has no checkVisibility method', () => {
+        expect(statesOf([new FakeElement('div'), withProps(new FakeElement('div'), { checkVisibility: undefined })])).toEqual([undefined, undefined]);
+    });
+
+    it('calls checkVisibility once per element, on that element, with visibilityProperty: true', () => {
+        const calls: { self: unknown, options: unknown }[] = [];
+        const el = withProps(new FakeElement('div'), {
+            checkVisibility(this: unknown, options: unknown): boolean {
+                calls.push({ self: this, options });
+                return true;
+            },
+        });
+
+        statesOf([el]);
+
+        expect(calls).toEqual([{ self: el, options: { visibilityProperty: true } }]);
+    });
+
     it('writes keys in a fixed order', () => {
-        const el = withProps(inputOf('checkbox', { checked: true, readOnly: true }), { disabledMatch: true, inert: true });
+        const el = withProps(inputOf('checkbox', { checked: true, readOnly: true }), { disabledMatch: true, inert: true, checkVisibility: () => false });
         el.setAttribute('aria-pressed', 'true');
         el.setAttribute('contenteditable', 'true');
 
         const [state] = statesOf([el], { doc: { activeElement: el } });
 
-        expect(Object.keys(state ?? {})).toEqual(['checked', 'disabled', 'readonly', 'contenteditable', 'aria-pressed', 'focused', 'inert']);
+        expect(Object.keys(state ?? {})).toEqual(['checked', 'disabled', 'readonly', 'contenteditable', 'aria-pressed', 'focused', 'inert', 'hidden']);
     });
 });
 
@@ -2651,6 +2675,27 @@ describe('readPageInjected — element state: filter and budget', () => {
         scrolled.scrollingElement = withProps(new FakeElement('html'), { scrollWidth: 1280, scrollHeight: 4000, clientWidth: 1265, clientHeight: 800 });
 
         expect(smallestBudget(scrolled)).toBeGreaterThan(smallestBudget(plain));
+    });
+
+    it('counts hidden in the size estimate exactly: the state adds its own JSON length to the walk’s size', () => {
+        const hiddenDiv = (): FakeElement => withProps(new FakeElement('div'), { checkVisibility: () => false });
+        const shownDiv = (): FakeElement => withProps(new FakeElement('div'), { checkVisibility: () => true });
+        /** The tree's JSON length at the smallest `maxChars` that does not cut it. */
+        function fittingLength(make: () => FakeElement): number {
+            const body = new FakeElement('body');
+            body.children = [make()];
+            for(let budget = 0; budget < 10_000; budget += 1) {
+                Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+                const result = withDoc(body, () => readPage({ maxChars: budget }));
+                if(!result.truncated) {
+                    return budget;
+                }
+            }
+            throw new Error('no budget fits');
+        }
+
+        // The size estimate adds the state's own JSON (`{"hidden":true}`, 15 chars) plus the 9 of `,"state":`.
+        expect(fittingLength(hiddenDiv) - fittingLength(shownDiv)).toBe('{"hidden":true}'.length + 9);
     });
 
     it('serialises the same JSON as the saved file does: state sits after attributes, before children', () => {

@@ -710,6 +710,7 @@ counts toward `max_chars` and the walk's size budget like any other field
 | `focused` | `true` on the focused element: `document.activeElement`, or the focused element inside an open shadow root when the active element is its host. Never `<body>` or `<html>`. |
 | `open` | Always, as a boolean, for `<details>` and `<dialog>`. |
 | `inert` | `true` when the element's own `inert` property is true. |
+| `hidden` | `true` when `el.checkVisibility({ visibilityProperty: true })` is false: the element is not rendered (`display: none`, own or inherited, so every descendant of such an element has it; the `hidden` attribute; a closed `<dialog>`), is `visibility: hidden` or `collapse`, or is the content of a closed `<details>` (its `<summary>` is not). Hidden elements stay in the tree. `opacity: 0`, off-screen position, zero size, `aria-hidden`, `inert` and being covered by another element do not set it. No key when the element has no `checkVisibility` method. |
 | `scroll` | `{ x, y, scrollWidth, scrollHeight, clientWidth, clientHeight }`, whole pixels. Always on the page root (the `<body>` node: from `document.scrollingElement`), and on any scrollable region: content larger than its box in an axis whose computed `overflow` is `auto`, `scroll` or `overlay`. A walk rooted (`ref_id`) at another element has no page scroll. |
 
 The walk also stops (marked truncated) before it would issue more than

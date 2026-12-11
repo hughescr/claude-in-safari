@@ -101,6 +101,17 @@
                   "aria-haspopup": "menu"
                 },
                 "children": []
+              },
+              {
+                "refId": "ref_4",
+                "tagName": "UL",
+                "role": "list",
+                "name": "",
+                "attributes": {},
+                "state": {
+                  "hidden": true
+                },
+                "children": []
               }
             ]
           },

@@ -20,7 +20,8 @@
  *   attribute's string value as it is, so `aria-expanded: "false"` is
  *   reported.
  * - Reachability: `focused` (the focused element, never `<body>` or
- *   `<html>`), `open` (always, for `<details>` and `<dialog>`) and `inert`.
+ *   `<html>`), `open` (always, for `<details>` and `<dialog>`), `inert` and
+ *   `hidden` (the element is not rendered: see {@link hiddenState}).
  * - `scroll`: the position and size of the page on the tree's page root, and
  *   of every scrollable region.
  *
@@ -62,6 +63,7 @@ export interface ElementState extends Partial<Record<AriaStateAttribute, string>
     focused?:           true
     open?:              boolean
     inert?:             true
+    hidden?:            true
     scroll?:            ScrollState
 }
 
@@ -160,7 +162,23 @@ function ariaState(el: Element, cap: (text: string) => string, out: ElementState
     }
 }
 
-/** `focused`, `open` and `inert`. */
+/**
+ * `hidden`: the element is not rendered. One `checkVisibility` call with
+ * `visibilityProperty: true` answers false for an element with no box
+ * (`display: none`, own or inherited; the `hidden` attribute; a closed
+ * `<dialog>`), for `visibility: hidden` / `collapse`, and for content skipped
+ * by `content-visibility: hidden` (the contents of a closed `<details>`, but
+ * not its `<summary>`). It does not look at opacity, position, size, `inert`,
+ * `aria-hidden` or overlap. No key when the element has no `checkVisibility`.
+ */
+function hiddenState(el: Element, out: ElementState): void {
+    const check = (el as { checkVisibility?: (options: { visibilityProperty: boolean }) => boolean }).checkVisibility;
+    if(typeof check === 'function' && !check.call(el, { visibilityProperty: true })) {
+        out.hidden = true;
+    }
+}
+
+/** `focused`, `open`, `inert` and `hidden`. */
 function reachState(el: Element, ctx: StateContext, out: ElementState): void {
     if(el === ctx.focused) {
         out.focused = true;
@@ -171,6 +189,7 @@ function reachState(el: Element, ctx: StateContext, out: ElementState): void {
     if((el as HTMLElement).inert) {
         out.inert = true;
     }
+    hiddenState(el, out);
 }
 
 /** An `overflow` value that makes content larger than the box scrollable. */
