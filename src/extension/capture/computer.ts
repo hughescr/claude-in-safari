@@ -121,6 +121,7 @@ import {
     newCanvas,
     pngDataUrlSize,
     resizeToPng,
+    returnedImageScale,
     scaleRegion,
     screenshotResizeTarget,
     zoomScale
@@ -466,6 +467,14 @@ interface ComputerResult {
     imageId?:             string
     format?:              'png'
     dataUrl?:             string
+    /**
+     * Present for `screenshot` only when the image is NOT at the viewport's
+     * size in CSS pixels, so positions read off it are not coordinates as
+     * they are: the image's pixels per CSS pixel (its width over the
+     * viewport's), or `null` when that is unknown (the viewport's size could
+     * not be read).
+     */
+    imageScale?:          number | null
     /** Present for `wait`. */
     waitedMs?:            number
     /** Present for `scroll`. */
@@ -643,9 +652,11 @@ export function buildComputerHandler(deps: ComputerHandlerDeps): (params: unknow
 /**
  * `screenshot` action: the capture at the viewport's size in CSS pixels, the
  * space every coordinate the tools take is in, so a position read off the image
- * is a valid coordinate as it is. A capture already that size (or one whose
- * size cannot be compared, or whose aspect is not the viewport's) is returned
- * as captured; see {@link screenshotResizeTarget}.
+ * is a valid coordinate as it is. A capture already that size is returned as
+ * captured, and so is one that cannot be resampled to it (its size or the
+ * viewport's is unknown, or its aspect is not the viewport's: see
+ * {@link screenshotResizeTarget}); then the result's `imageScale` says the
+ * image is not at the viewport's size ({@link returnedImageScale}).
  */
 async function doScreenshot(
     params: ComputerParams,
@@ -664,6 +675,10 @@ async function doScreenshot(
         format:  shot.format,
         dataUrl,
     };
+    const imageScale = returnedImageScale(pngDataUrlSize(dataUrl), viewport);
+    if(imageScale !== undefined) {
+        out.imageScale = imageScale;
+    }
     if(params.saveToDisk === true) {
         // Disk persistence is handled by the Swift ToolDispatcher after
         // this JS result is returned: it decodes the dataUrl, writes a PNG
@@ -1162,9 +1177,9 @@ async function doResolveOnly(
  * the full rationale (the short version: Web Extension window ids
  * and Safari AppleScript window ids are different numbers).
  */
-async function tryLookupTab(tabId: number, deps: ComputerHandlerDeps): Promise<{ url?: string, windowId?: number }> {
+async function tryLookupTab(tabId: number, deps: ComputerHandlerDeps): Promise<{ url?: string, windowId?: number, active?: boolean }> {
     interface TabsGetLike {
-        get?: (tabId: number) => Promise<{ url?: string, windowId?: number } | null | undefined>
+        get?: (tabId: number) => Promise<{ url?: string, windowId?: number, active?: boolean } | null | undefined>
     }
     // boundary cast: ComputerHandlerDeps.browser is a minimal structural type; tabs.get exists at runtime but is not declared to avoid over-constraining the interface
     const tabs = (deps.browser as unknown as { tabs?: TabsGetLike }).tabs;
@@ -1174,12 +1189,15 @@ async function tryLookupTab(tabId: number, deps: ComputerHandlerDeps): Promise<{
     const tab = await requireTab({ get: tabs.get.bind(tabs) }, 'computer', tabId);
     // Tab exists — best-effort lookup; about:blank / mid-load tabs
     // have no readable URL yet, return no URL rather than throwing.
-    const out: { url?: string, windowId?: number } = {};
+    const out: { url?: string, windowId?: number, active?: boolean } = {};
     if(typeof tab.url === 'string' && tab.url.length > 0) {
         out.url = tab.url;
     }
     if(typeof tab.windowId === 'number') {
         out.windowId = tab.windowId;
+    }
+    if(typeof tab.active === 'boolean') {
+        out.active = tab.active;
     }
     return out;
 }
@@ -1308,12 +1326,17 @@ async function injectRefCoordinate(
  * activation, against the tab's viewport as it is now: the size the JS
  * fallback path checks too, since it never activates the tab. A ref-based
  * resolve has no points of its own (they come from the element's box) and
- * needs no pre-check. Costs one extra injection per coordinate-based native
- * pointer call; the later one still reads the screen origin after the
- * activation.
+ * needs no pre-check. A tab that is already the active tab of its window has
+ * nothing to activate, so the later injection, which checks the same points,
+ * is the only one; any other tab costs one extra injection before it, and the
+ * later one still reads the screen origin after the activation.
  */
 async function refuseOutsideViewportBeforeActivating(params: ComputerParams, deps: ComputerHandlerDeps): Promise<void> {
     if(typeof params.ref === 'string' || pointerPoints(params).length === 0) {
+        return;
+    }
+    const { active } = await tryLookupTab(params.tabId, deps);
+    if(active === true) {
         return;
     }
     await injectWindowScreenOrigin(params, deps);
@@ -1322,14 +1345,17 @@ async function refuseOutsideViewportBeforeActivating(params: ComputerParams, dep
 /**
  * Inject {@link windowScreenOriginInjected} to read `window.screenX/Y`.
  * Used when no ref is supplied: Swift gives us a viewport coord, we
- * translate to screen by adding the window origin.
+ * translate to screen by adding the window origin. Runs in the ISOLATED
+ * world, which shares the window's geometry but not the page's own
+ * script: a page cannot overwrite `innerWidth` there to change what the
+ * viewport check reads.
  */
 async function injectWindowScreenOrigin(
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<{ screenX?: number, screenY?: number }> {
     const points = pointerPoints(params).map(([, point]): [number, number] => [point[0], point[1]]);
-    const frames = await executeInTab(deps, params.action, params.tabId, windowScreenOriginInjected, [{ points }]);
+    const frames = await executeInTab(deps, params.action, params.tabId, windowScreenOriginInjected, [{ points }], 'ISOLATED');
     const result = unwrapFrame(frames, params.action, params.tabId);
     rejectOutsideViewport(result, params);
     return { screenX: result.screenX, screenY: result.screenY };
@@ -1339,10 +1365,13 @@ async function injectWindowScreenOrigin(
  * Read the target tab's viewport size (`innerWidth` × `innerHeight`, CSS
  * pixels), the space every coordinate is in, to compare a capture against.
  *
- * Best-effort: ANY failure (page-world locked down, injection error, a
- * reading that is not a size) resolves to `undefined` rather than throwing,
- * and the capture is then used as it is. A genuinely-missing tab still
- * surfaces because `captureTabScreenshot` runs first and raises
+ * Read in the ISOLATED world: a page script cannot overwrite `innerWidth`
+ * there, and it is available on pages whose own world is locked down.
+ *
+ * Best-effort: ANY failure (injection error, a reading that is not a size)
+ * resolves to `undefined` rather than throwing, and the capture is then used
+ * as it is (`screenshot` says so in `imageScale`). A genuinely-missing tab
+ * still surfaces because `captureTabScreenshot` runs first and raises
  * `TabNotFoundError` before this is called.
  */
 async function readViewportSize(
@@ -1350,7 +1379,7 @@ async function readViewportSize(
     deps: ComputerHandlerDeps
 ): Promise<PixelSize | undefined> {
     try {
-        const frames = await executeInTab(deps, params.action, params.tabId, viewportSizeInjected, []);
+        const frames = await executeInTab(deps, params.action, params.tabId, viewportSizeInjected, [], 'ISOLATED');
         return frames[0]?.result?.viewport;
     } catch{
         // Best-effort — no viewport size means the capture is used as it is.

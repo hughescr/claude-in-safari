@@ -3,8 +3,13 @@
  * `computer.ts` passes to `executeScript({ func })`:
  *   - {@link refCoordinateInjected} (ISOLATED): a ref's center plus the
  *     viewport's screen origin;
- *   - {@link windowScreenOriginInjected} (MAIN): the viewport's screen origin;
- *   - {@link viewportSizeInjected} (MAIN): the viewport's size in CSS pixels.
+ *   - {@link windowScreenOriginInjected} (ISOLATED): the viewport's screen origin;
+ *   - {@link viewportSizeInjected} (ISOLATED): the viewport's size in CSS pixels.
+ *
+ * Both only read window geometry, which the ISOLATED world shares with the
+ * page, so they run there: a page script cannot overwrite `innerWidth` or
+ * `outerWidth` for them (it can in MAIN), and they run on pages whose own
+ * world is locked down.
  *
  * The helpers they call are pasted into each function's body by the
  * inline-injected-helpers transform (`tools/inline-injected-helpers.ts`).
@@ -149,9 +154,9 @@ export function windowScreenOriginInjected(args: { points: [number, number][] })
  * `computer.zoom` maps its region by (see `screenshot-scale.ts`).
  *
  * Returns `{ viewport }` only when both are finite positive numbers; any
- * other reading is reported as `{}` so the caller uses the capture as it is.
- * No registry access, so this runs in MAIN like the other coordinate-space
- * reads.
+ * other reading is reported as `{}` so the caller uses the capture as it is
+ * (and says so in the result's `imageScale`). Runs in the ISOLATED world, as
+ * the file header says.
  */
 export function viewportSizeInjected(): ViewportSizeResult {
     const width: unknown = globalThis.innerWidth;

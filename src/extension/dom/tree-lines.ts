@@ -9,11 +9,9 @@ import { type ElementState, SCROLL_KEY_ORDER, STATE_KEY_ORDER } from './element-
 import type { InjectedReadPageNode } from './injected-read-page';
 import { ATTRIBUTE_KEYS, inKeyOrder } from './node-key-order';
 
-/** `state` with its keys, and those of its `scroll`, in canonical order. */
+/** `state` with its keys, and those of its `scroll` and any other nested object, in canonical order. */
 function orderedState(state: ElementState): Record<string, unknown> {
-    const ordered = inKeyOrder(state, STATE_KEY_ORDER);
-    const { scroll } = state;
-    return scroll === undefined ? ordered : { ...ordered, scroll: inKeyOrder(scroll, SCROLL_KEY_ORDER) };
+    return inKeyOrder(state, STATE_KEY_ORDER, { scroll: SCROLL_KEY_ORDER });
 }
 
 /**
@@ -22,9 +20,11 @@ function orderedState(state: ElementState): Record<string, unknown> {
  * nested object (`attributes`, `state`, `state.scroll`) in its canonical key
  * order (`node-key-order.ts`; the documented order, unknown keys sorted after
  * it), whatever order the keys arrived in. The one definition of that order:
- * the size-bounded tree serialiser uses it too, so the inline tree, the saved
- * file and the diff lines agree, and two walks of an unchanged page print the
- * same text.
+ * the size-bounded tree serialiser uses it too, so the saved file (and the
+ * `chars` count, which is the length of that serialisation) and the diff lines
+ * print each node alike, and two walks of an unchanged page print the same
+ * text. The inline `root` is not covered: the app decodes it and encodes it
+ * again for the client, in its own key order.
  */
 export function nodeFields(node: InjectedReadPageNode): Record<string, unknown> {
     const own: Record<string, unknown> = { refId: node.refId, tagName: node.tagName, role: node.role, name: node.name };

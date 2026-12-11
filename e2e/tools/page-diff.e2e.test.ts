@@ -10,7 +10,7 @@
  *   - `[diff — N% changed]` then hunks, lines prefixed `- `, `+ ` or two spaces;
  *   - `(no changes when the call returned)`;
  *   - `[diff skipped: <reason>]`, e.g. when the action loaded a new page, or
- *     the tab (a new one) has no page to read;
+ *     the tab (a new one) reports no URL;
  *   - the `refId`s on added lines are valid refs.
  * An effect that lands after the call returned is not in its diff.
  * Calls that do not act on a page (`navigate`, …) have no `pageDiff`.
@@ -163,7 +163,7 @@ gatedDescribe('pageDiff', () => {
     // "before". The note says so, and the failed read burns no ref numbers:
     // the number a `find` issues after is within a small bound of the one it
     // issued before (a rejected walk would have raised the mark by 106,484).
-    gatedIt('a batch that starts on a new tab says it has no page to read, and burns no ref numbers', async () => {
+    gatedIt('a batch that starts on a new tab says the tab reports no URL, and burns no ref numbers', async () => {
         const basic = `${getBaseUrl()}/basic`;
         const issued = async (): Promise<number> => withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Basic Page');
@@ -180,7 +180,7 @@ gatedDescribe('pageDiff', () => {
                 { name: 'computer', input: { action: 'wait', duration: 1, tabId: blank } },
             ],
         })) as DiffData);
-        expect(data.pageDiff).toBe('[diff skipped: the tab has no page to read]');
+        expect(data.pageDiff).toBe('[diff skipped: the tab reports no URL (a new tab, or a site the extension has no access to)]');
         const after = await issued();
         expect(after).toBeGreaterThan(before);
         expect(after - before).toBeLessThan(1000);

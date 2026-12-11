@@ -698,8 +698,8 @@ Expected:
   `[diff skipped: the action started loading a new page: <url>]`); a
   following `read_page` shows the new page.
 - On a new tab (`tabs_create`), a `browser_batch` of `navigate` then
-  `computer` `wait`: `pageDiff` is `[diff skipped: the tab has no page to
-  read]`, and a `find` on a page before and after the batch issues ref
+  `computer` `wait`: `pageDiff` is `[diff skipped: the tab reports no URL (a
+  new tab, or a site the extension has no access to)]`, and a `find` on a page before and after the batch issues ref
   numbers close together (no jump of about 106,000).
 - `javascript_tool` running `history.pushState({}, "", "?route=2")` (or
   `location.hash = "x"`) and adding an element: `pageDiff` is a diff with the

@@ -313,7 +313,8 @@ export class RefStaleError extends SafariConnectorError {
  *
  * Also the refusal of a call the tab's current state cannot serve: the
  * `data.reason` string names the state (`no_page`: the page-diff snapshot hop
- * found a tab that reports no URL, so there is no page to read).
+ * found a tab that reports no URL: a new tab, or a site the extension has no
+ * access to).
  */
 export class InvalidStateError extends SafariConnectorError {
     public constructor(message: string, data?: unknown) {

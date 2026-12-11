@@ -11,7 +11,10 @@
  *   - `screenshot` returns exactly the viewport's size in CSS pixels, so a
  *     position read off the image is a valid coordinate as it is
  *     ({@link screenshotResizeTarget}, {@link resizeToPng}). A capture that is
- *     already that size passes through untouched.
+ *     already that size passes through untouched. An image that is not that
+ *     size (the viewport's size could not be read, or the capture's aspect is
+ *     not the viewport's) is returned as captured, and the result says so
+ *     ({@link returnedImageScale}).
  *   - `zoom` keeps the full capture resolution and maps its CSS-pixel `region`
  *     into capture pixels with the measured scale ({@link zoomScale},
  *     {@link scaleRegion}).
@@ -100,8 +103,7 @@ function isUsableSize(size: PixelSize | undefined): size is PixelSize {
  * numbers of a viewport that may be fractional, so each axis' ratio is off by
  * up to about (scale + 1) / the viewport's smaller side. More than that means
  * the capture is not of this viewport: the window was resized between the
- * capture and the size read, a pinch zoom shows a different region than
- * `innerWidth` measures, or the capture includes something other than the
+ * capture and the size read, or the capture includes something other than the
  * viewport.
  */
 export function captureScale(capture: PixelSize, viewport: PixelSize): CaptureScale | undefined {
@@ -134,6 +136,24 @@ export function screenshotResizeTarget(
         return undefined;
     }
     return { width: viewport.width, height: viewport.height };
+}
+
+/**
+ * What `screenshot` tells the caller about the image it returns, for the
+ * result's `imageScale`: `undefined` when the image is at the viewport's size
+ * (a position read off it is a coordinate as it is, so nothing is said), the
+ * image's pixels per CSS pixel (its width over the viewport's) when it is not,
+ * and `null` when that cannot be known because the image's or the viewport's
+ * size is unknown.
+ */
+export function returnedImageScale(image: PixelSize | undefined, viewport: PixelSize | undefined): number | null | undefined {
+    if(!isUsableSize(image) || !isUsableSize(viewport)) {
+        return null;
+    }
+    if(image.width === viewport.width && image.height === viewport.height) {
+        return undefined;
+    }
+    return image.width / viewport.width;
 }
 
 /**
@@ -170,40 +190,33 @@ export function scaleRegion(
     ];
 }
 
-/* eslint-disable no-bitwise -- base64 encoding requires bit manipulation; RFC 4648 indices cannot be expressed cleanly without bitwise shifts and masks */
 /**
- * Convert a `Uint8Array` of bytes to a base64 string without relying on
- * `btoa`. RFC 4648 standard alphabet with `=` padding.
+ * Bytes per `btoa` call in {@link bytesToBase64}: a multiple of 3, so the
+ * base64 of each chunk but the last has no padding and the chunks' texts
+ * concatenate into the text of the whole. Small enough that spreading a chunk
+ * into `String.fromCodePoint` stays far below an engine's argument limit.
+ */
+const BASE64_CHUNK_BYTES = 3 * 8192;
+
+/**
+ * Convert a `Uint8Array` of bytes to a base64 string (RFC 4648 standard
+ * alphabet, `=` padding), the one encoder of every image the extension
+ * returns. The work is done by the engine's `btoa` on chunks of
+ * {@link BASE64_CHUNK_BYTES} bytes: each byte becomes the Latin-1 character of
+ * its value, which `btoa` accepts for all 0..255, and a capture of megabytes is
+ * a few hundred native calls rather than a loop over every character.
  *
- * Why hand-rolled instead of `btoa`: `btoa` only accepts a Latin-1 string and
- * throws an `InvalidCharacterError` on any code unit > 0xFF. The captured image
- * bytes here are an arbitrary-binary `Uint8Array` (from `Blob.arrayBuffer()`),
- * so the usual `btoa(String.fromCharCode(...bytes))` bridge is a footgun: it
- * happens to work for byte values ≤ 0xFF but is conceptually unsound for binary
- * data and brittle to refactors. Encoding the raw bytes directly is the correct,
- * binary-safe choice and avoids the throw entirely.
- *
- * Exported so the padding logic (the `i + 1 < len` / `i + 2 < len` branches,
- * exercised by inputs whose length is ≡ 0, 1, 2 mod 3) is directly
- * unit-testable against a known-good encoder without driving the
- * `OffscreenCanvas` path in {@link canvasToPngDataUrl}.
+ * Exported so the padding (inputs whose length is ≡ 0, 1, 2 mod 3) and the
+ * chunk boundaries are directly unit-testable against a known-good encoder
+ * without driving the `OffscreenCanvas` path in {@link canvasToPngDataUrl}.
  */
 export function bytesToBase64(bytes: Uint8Array): string {
-    const CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    let result = '';
-    const len = bytes.length;
-    for(let i = 0; i < len; i += 3) {
-        const b0 = bytes[i] ?? 0;
-        const b1 = bytes[i + 1] ?? 0;
-        const b2 = bytes[i + 2] ?? 0;
-        result += CHARS[b0 >> 2] ?? '';
-        result += CHARS[((b0 & 3) << 4) | (b1 >> 4)] ?? '';
-        result += i + 1 < len ? (CHARS[((b1 & 0xF) << 2) | (b2 >> 6)] ?? '') : '=';
-        result += i + 2 < len ? (CHARS[b2 & 0x3F] ?? '') : '=';
+    const parts: string[] = [];
+    for(let at = 0; at < bytes.length; at += BASE64_CHUNK_BYTES) {
+        parts.push(btoa(String.fromCodePoint(...bytes.subarray(at, at + BASE64_CHUNK_BYTES))));
     }
-    return result;
+    return parts.join('');
 }
-/* eslint-enable no-bitwise -- end of base64 bit-manipulation block */
 
 /** The 2D context of a fresh `OffscreenCanvas` of `width` × `height`, with the canvas. */
 export function newCanvas(width: number, height: number, action: string): { canvas: OffscreenCanvas, ctx: OffscreenCanvasRenderingContext2D } {
@@ -241,17 +254,21 @@ function drawScaled(source: CanvasImageSource, width: number, height: number): O
  * Resample the PNG `dataUrl` to `width` × `height` and return it as a PNG
  * data URL. A reduction by more than 2× on either axis halves repeatedly
  * first, so every source pixel contributes (one bilinear step from 3× or more
- * skips pixels and shreds text), then makes the final step to the exact size.
+ * skips pixels and shreds text), then makes the final step to the exact size,
+ * unless a halving step already landed on it.
  */
 export async function resizeToPng(dataUrl: string, width: number, height: number): Promise<{ dataUrl: string }> {
     const bitmap = await decodeDataUrl(dataUrl);
     let source: CanvasImageSource = bitmap;
+    let drawn: OffscreenCanvas | undefined;
     let currentW = bitmap.width;
     let currentH = bitmap.height;
     while(currentW >= 2 * width || currentH >= 2 * height) {
         currentW = Math.max(width, Math.ceil(currentW / 2));
         currentH = Math.max(height, Math.ceil(currentH / 2));
-        source = drawScaled(source, currentW, currentH);
+        drawn = drawScaled(source, currentW, currentH);
+        source = drawn;
     }
-    return { dataUrl: await canvasToPngDataUrl(drawScaled(source, width, height)) };
+    const exact = drawn !== undefined && currentW === width && currentH === height ? drawn : undefined;
+    return { dataUrl: await canvasToPngDataUrl(exact ?? drawScaled(source, width, height)) };
 }

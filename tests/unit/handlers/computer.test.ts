@@ -22,7 +22,7 @@ interface ExecuteScriptCall {
 }
 
 interface FakeBrowserOpts {
-    tabs?:              { id: number, windowId: number, url?: string }[]
+    tabs?:              { id: number, windowId: number, url?: string, active?: boolean }[]
     executeScriptStub?: (call: ExecuteScriptCall) => unknown
     capturedDataUrl?:   string
 }
@@ -31,7 +31,7 @@ interface ScriptingFrameResult<T> { result?: T, error?: unknown }
 
 interface FakeBrowser {
     tabs: {
-        get:               (tabId: number) => Promise<{ windowId?: number, url?: string }>
+        get:               (tabId: number) => Promise<{ windowId?: number, url?: string, active?: boolean }>
         captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
     }
     scripting: {
@@ -55,7 +55,7 @@ function makeBrowser(opts: FakeBrowserOpts = {}): FakeBrowser {
                 if(tab === undefined) {
                     return Promise.reject(missingTabError(tabId));
                 }
-                return Promise.resolve({ windowId: tab.windowId, url: tab.url });
+                return Promise.resolve({ windowId: tab.windowId, url: tab.url, active: tab.active });
             },
             captureVisibleTab(_windowId, _options) {
                 return Promise.resolve(opts.capturedDataUrl ?? 'data:image/png;base64,XYZ');
@@ -139,25 +139,51 @@ describe('computer', () => {
             expect(pngDataUrlSize(result.dataUrl ?? '')).toEqual({ width: 1023, height: 700 });
         });
 
-        it('passes a capture already at the viewport size through untouched', async () => {
+        it('passes a capture already at the viewport size through untouched, with no imageScale', async () => {
             const { result, captured, resizes } = await shotOf({ width: 1000, height: 800 }, { width: 1000, height: 800 });
             expect(resizes).toEqual([]);
             expect(result.dataUrl).toBe(captured);
+            expect(result).not.toHaveProperty('imageScale');
         });
 
-        it('passes a capture of a different aspect through untouched rather than distorting it', async () => {
+        it('passes a capture of a different aspect through untouched rather than distorting it, and says its scale', async () => {
             const { result, captured, resizes } = await shotOf({ width: 2000, height: 1400 }, { width: 1000, height: 800 });
             expect(resizes).toEqual([]);
             expect(result.dataUrl).toBe(captured);
+            expect(result.imageScale).toBe(2);
         });
 
-        it('passes the capture through untouched when the viewport size cannot be read', async () => {
+        it('passes the capture through untouched when the viewport size cannot be read, and says the scale is unknown', async () => {
             const { result, captured, resizes } = await shotOf({ width: 2000, height: 1600 }, undefined);
             expect(resizes).toEqual([]);
             expect(result.dataUrl).toBe(captured);
+            expect(result.imageScale).toBeNull();
         });
 
-        it('carries no size fields of its own: the image is the only statement of its size', async () => {
+        it('says the scale is unknown when the viewport read fails', async () => {
+            const browser = makeBrowser({
+                capturedDataUrl:   pngDataUrlOfSize(2000, 1600),
+                executeScriptStub: (call) => {
+                    if(call.fnName === 'viewportSizeInjected') {
+                        throw new Error('injection failed');
+                    }
+                    return { ok: true };
+                },
+            });
+            const result = await buildComputerHandler({ browser, refHwm })({ action: 'screenshot', tabId: 1 });
+            expect(result.imageScale).toBeNull();
+        });
+
+        it('reads the viewport size in the ISOLATED world, where the page cannot overwrite innerWidth', async () => {
+            const browser = makeBrowser({
+                capturedDataUrl:   pngDataUrlOfSize(1000, 800),
+                executeScriptStub: () => ({ viewport: { width: 1000, height: 800 } }),
+            });
+            await buildComputerHandler({ browser, refHwm })({ action: 'screenshot', tabId: 1 });
+            expect(browser.executeCalls.map(c => [c.fnName, c.world])).toEqual([['viewportSizeInjected', 'ISOLATED']]);
+        });
+
+        it('adds no field of its own when the image is at the viewport size: it is the only statement of its size', async () => {
             const { result } = await shotOf({ width: 2000, height: 1600 }, { width: 1000, height: 800 });
             expect(new Set(Object.keys(result))).toEqual(new Set(['action', 'dataUrl', 'format', 'imageId', 'tabId']));
         });
@@ -482,9 +508,10 @@ describe('computer', () => {
         });
 
         /** A browser with a `tabs.update` that records each activation, in order with the injections. */
-        function recordingActivations(stub: () => unknown): { browser: FakeBrowser, order: string[] } {
+        function recordingActivations(stub: () => unknown, tabs?: FakeBrowserOpts['tabs']): { browser: FakeBrowser, order: string[] } {
             const order: string[] = [];
             const browser = makeBrowser({
+                tabs,
                 executeScriptStub: (call) => {
                     order.push(call.fnName);
                     return stub();
@@ -518,6 +545,53 @@ describe('computer', () => {
             });
             expect(order).toEqual(['windowScreenOriginInjected', 'update 1 active=true', 'windowScreenOriginInjected']);
             expect(result.screenCoordinate).toEqual([110, 70]);
+        });
+
+        it('injects once for a tab that is already the active tab of its window: that injection checks the points', async () => {
+            const { browser, order } = recordingActivations(
+                () => ({ found: true, screenX: 100, screenY: 50 }),
+                [{ id: 1, windowId: 100, url: 'https://stub.test/', active: true }]
+            );
+            const result = await buildComputerHandler({ browser, refHwm })({
+                action: 'left_click', tabId: 1, coordinate: [10, 20], _resolveOnly: true,
+            });
+            expect(order).toEqual(['update 1 active=true', 'windowScreenOriginInjected']);
+            expect(browser.executeCalls[0]?.args).toEqual([{ points: [[10, 20]] }]);
+            expect(result.screenCoordinate).toEqual([110, 70]);
+        });
+
+        it('still refuses a point outside the viewport, for an active tab, in that one injection', async () => {
+            const { browser, order } = recordingActivations(
+                () => ({ found: true, outsideViewport: SIZE }),
+                [{ id: 1, windowId: 100, url: 'https://stub.test/', active: true }]
+            );
+            const err = await buildComputerHandler({ browser, refHwm })({
+                action: 'left_click', tabId: 1, coordinate: [10, -5], _resolveOnly: true,
+            }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(InvalidParamsError);
+            expect(order.filter(entry => entry === 'windowScreenOriginInjected')).toHaveLength(1);
+        });
+
+        it('checks the points before activating a background tab, then injects again after', async () => {
+            const { browser, order } = recordingActivations(
+                () => ({ found: true, screenX: 100, screenY: 50 }),
+                [{ id: 1, windowId: 100, url: 'https://stub.test/', active: false }]
+            );
+            await buildComputerHandler({ browser, refHwm })({
+                action: 'left_click', tabId: 1, coordinate: [10, 20], _resolveOnly: true,
+            });
+            expect(order).toEqual(['windowScreenOriginInjected', 'update 1 active=true', 'windowScreenOriginInjected']);
+        });
+
+        it('reads the screen origin and checks the points in the ISOLATED world', async () => {
+            const browser = makeBrowser({ executeScriptStub: () => ({ found: true, screenX: 0, screenY: 0 }) });
+            await buildComputerHandler({ browser, refHwm })({
+                action: 'left_click', tabId: 1, coordinate: [1, 2], _resolveOnly: true,
+            });
+            expect(browser.executeCalls.map(c => [c.fnName, c.world])).toEqual([
+                ['windowScreenOriginInjected', 'ISOLATED'],
+                ['windowScreenOriginInjected', 'ISOLATED'],
+            ]);
         });
 
         it('sends a drag\'s both ends to the resolve hop\'s check', async () => {
@@ -1017,6 +1091,22 @@ describe('computer', () => {
             // Exercises the high bit (0x80+) bytes that stress the masks/shifts.
             const bytes = new Uint8Array([0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF, 0xA5, 0x10, 0x3C, 0xC3, 0x99]);
             expect(bytesToBase64(bytes)).toBe(ref(bytes));
+        });
+
+        it('round-trips large input, across chunk boundaries and every padding residue', () => {
+            // Several megabytes, as a screenshot is: a multiple of the chunk size,
+            // one byte either side of it, and an odd size well past it.
+            const chunk = 3 * 8192;
+            for(const n of [chunk, chunk - 1, chunk + 1, chunk + 2, (3 * chunk) + 1, 5_000_003]) {
+                const bytes = new Uint8Array(n);
+                for(let i = 0; i < n; i += 1) {
+                    bytes[i] = (i * 31 + Math.floor(i / 256)) % 256;
+                }
+                const encoded = bytesToBase64(bytes);
+                expect(encoded.length).toBe(Math.ceil(n / 3) * 4);
+                expect(encoded === ref(bytes)).toBe(true);
+                expect(new Uint8Array(Buffer.from(encoded, 'base64')).every((b, i) => b === bytes[i])).toBe(true);
+            }
         });
 
         it('matches Buffer for every length 0..32 of a deterministic ramp', () => {

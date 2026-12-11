@@ -99,7 +99,7 @@ final class PageDiffDispatchTests: XCTestCase {
                 throw ToolDispatcher.DispatchError.toolError(code, "failed", nil, nil)
             case .noPage?:
                 throw ToolDispatcher.DispatchError.toolError(
-                    .invalidState, "read_page: tab \(tabId) has no page to read (it reports no URL)", nil,
+                    .invalidState, "read_page: tab \(tabId) reports no URL, so its page is not read (a new tab, or a site the extension has no access to)", nil,
                     .object(["reason": .string("no_page"), "tabId": .int(tabId)]))
             case .page(let page)?:
                 var result: [String: JSONValue] = [
@@ -383,13 +383,14 @@ final class PageDiffDispatchTests: XCTestCase {
         }
     }
 
-    /// A tab with no page (a new tab): the action still runs, the note says
-    /// so, and there is no "after" hop.
+    /// A tab that reports no URL (a new tab, or a real page of a site the
+    /// extension has no access to): the action still runs, the note says so
+    /// without claiming there is no page, and there is no "after" hop.
     func testBeforeFindsNoPage_skipNoteSaysSo_noAfterHop() async throws {
         let fake = FakeExtension([7: [.noPage]])
         let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
         XCTAssertEqual(fake.events, ["snapshot 7", "form_input"])
-        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab has no page to read]")
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab reports no URL (a new tab, or a site the extension has no access to)]")
     }
 
     /// A batch that starts on a new tab: its one diff is the same note.
@@ -400,7 +401,7 @@ final class PageDiffDispatchTests: XCTestCase {
             formInputStep(tab: 7)
         ])]))
         XCTAssertEqual(fake.events, ["snapshot 7", "navigate", "form_input"])
-        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab has no page to read]")
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab reports no URL (a new tab, or a site the extension has no access to)]")
     }
 
     /// Only `invalid_state` carrying `data.reason` `no_page` is the no-page
@@ -419,12 +420,12 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertFalse(ToolDispatcher.isNoPageRefusal(.toolError(.invalidState, "m", nil, .object(["reason": .string("other")]))))
     }
 
-    /// The page went away during the action (a start page, say): the note
-    /// says so.
+    /// The tab reports no URL after the action (it went to a start page, or
+    /// to a site the extension has no access to): the note says so.
     func testAfterFindsNoPage_skipNoteSaysSo() async throws {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .noPage]])
         let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
-        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab has no page to read after the action]")
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab reports no URL after the action (a new tab, or a site the extension has no access to)]")
     }
 
     func testAfterFails_skipNoteWithItsCode() async throws {

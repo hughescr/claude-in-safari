@@ -455,10 +455,14 @@ function computerScreenshotTest(): void {
             await withTab(async (blueTab) => {
                 await waitForTitle(blueTab, 'E2E Swatch');
 
-                const red = decodeImageBlock(await captureOk({ action: 'screenshot', tabId: redTab }));
+                const redResult = await captureOk({ action: 'screenshot', tabId: redTab });
+                const red = decodeImageBlock(redResult);
                 const view = await viewportOf(redTab);
                 expectImageSize(red, view.width, view.height);
                 expectSwatchColour(red, 'red');
+                // An image at the viewport's size carries no `imageScale`:
+                // docs/PROTOCOL.md "Image size: `screenshot` and `zoom`".
+                expect(expectOk(redResult)).not.toHaveProperty('imageScale');
 
                 const blue = decodeImageBlock(await captureOk({ action: 'screenshot', tabId: blueTab }));
                 expectSwatchColour(blue, 'blue');

@@ -380,8 +380,12 @@ and, for a point outside, returns `outsideViewport` and no origin). The
 resolve hop runs that check before it activates the target tab
 (`tabs.update({ active: true })`), against the tab's viewport as it is then,
 the size the JS path checks too; it reads the screen origin with a second
-injection after the activation. So a refused call changes nothing: no tab is
-selected, no event is dispatched. The app never receives a screen point for
+injection after the activation. A tab that is already the active tab of its
+window has nothing to activate, so for it the one injection after the
+activation does both. The resolve hop's injections run in the ISOLATED world
+(a page script cannot overwrite `innerWidth` there); the JS path's pointer
+functions check in the page's own world, where they act. So a refused call
+changes nothing: no tab is selected, no event is dispatched. The app never receives a screen point for
 such a coordinate and posts no real mouse event; the call falls back to the
 JS path, which refuses it too. No click can land on Safari's toolbar or tab
 bar through a coordinate above the viewport.
@@ -397,11 +401,21 @@ viewport's and resamples, with high-quality smoothing, only when they differ;
 a capture already at the viewport's size is returned as captured. A capture
 whose aspect differs from the viewport's by more than rounding (the window was
 resized during the call, or the capture is not of the viewport) is returned as
-captured too, never stretched, and so is a capture when the page hides its
-size. `zoom` returns its `region` at the capture's full resolution; the
+captured too, never stretched, and so is a capture when the viewport's size
+cannot be read. The viewport's size is read in the extension's ISOLATED world,
+where a page script cannot overwrite `innerWidth`.
+
+When the image returned is at the viewport's size the result has no size
+field: the image is the statement of its size. When it is not, positions read
+off it are not coordinates as they are, and the result says so with one field,
+`imageScale`: the image's pixels per CSS pixel (its width over the viewport's:
+`2` for an image twice the viewport's width), or `null` when that is unknown
+because the viewport's size could not be read. Divide a position read off the
+image by `imageScale` to get a coordinate.
+
+`zoom` returns its `region` at the capture's full resolution; the
 region's CSS pixels are mapped into capture pixels by the same measured scale.
-The result carries no width or height field: the image is the statement of its
-size. `save_to_disk` and the inline image budget apply to the image returned.
+`save_to_disk` and the inline image budget apply to the image returned.
 
 ## `computer` `type` / `key`: `tab_mismatch`
 
@@ -735,19 +749,26 @@ none, it is the element's text. A control or other interactive element (a
 link, button, form field, `option`, `label`, `summary`, `details`, an ARIA
 widget role, or any element with an `onclick` handler or a `tabindex`) is
 named by the text of its whole subtree, since its label often sits in a child
-`<span>`. Any other element is named by its own text only: its direct child
-text nodes, in order. The text inside a child element is that child's own
-`name` (the walk emits every element), so no text repeats at every level of
-the tree, and a changed word changes the `name` of one node. An element with
-no label and no own text has the `name` `""`. Every `name` has each run of
+`<span>`. Any other element whose children are walked is named by its own
+text only: its direct child text nodes, in order, each child element between
+them being a word break (`<p>foo<b>bar</b>baz</p>` names the `<p>` "foo baz").
+The text inside a child element is that child's own `name` (the walk emits
+every element), so no text repeats at every level of the tree: a changed
+word changes the `name` of the node that carries it, and of each control
+ancestor whose first 80 characters of subtree text include it. An element
+whose children are not all walked (the `depth` limit, or a size, ref or time
+budget that stopped the walk there) is named by the text of its whole
+subtree instead, so the text below it is not lost. An element whose
+children are walked, with no label and no own text, has the `name` `""`. Every `name` has each run of
 whitespace collapsed to one space and is trimmed. A `name` from
 `aria-labelledby` is collected boundedly (at most 32 ids) and ends
 `…[cut: more chars]`, with no count, when it was cut or ids were left unread;
 the text fallback for a `name` stays 80 characters plus `…` and is collected
 boundedly (at most 1,000 nodes and 10,000 scanned characters per name, a
-skipped child element counting as a node). With `depth` or the size budget
-cutting the walk, the text of the elements it did not reach is not in the
-tree. The walk stops after 3 seconds on the page's clock and
+skipped child element counting as a node). With `depth` or a budget
+cutting the walk, the text of the elements it did not reach is in the tree
+only as the first 80 characters in the `name` of the element it stopped at.
+The walk stops after 3 seconds on the page's clock and
 keeps what it collected. The extension serialises the tree, cutting at node
 boundaries to 5,000,000 characters so it stays valid JSON
 (`serializeTreeWithinBudget` in `src/extension/dom/full-output.ts`), and
@@ -1153,7 +1174,7 @@ rejected walk raises the mark by that reserve.
 | `[diff — 25% changed]` then the hunks | The page changed. The percentage is `round(100 × (removed + added) / (before lines + after lines))`; a change that rounds to 0 is `<1%`. Each hunk line is `- ` (removed), `+ ` (added) or two spaces (unchanged) followed by the snapshot line; two unchanged lines surround each change, hunks whose context meets are merged, and hunks are separated by `---` lines. |
 | `(no changes when the call returned)` | Nothing had changed between the two reads. |
 | `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath, a temporary file]` | The diff did not fit the reply (see **Size**). `[diff — 1,203 bytes; saved to pageDiffPath, a temporary file]` for saved sections with no changed line (several tabs' notes). |
-| `[diff skipped: <reason>]` | No diff. Reasons: `the action loaded a new page: <url> — <title>` (the documents' ids differ); `the action started loading a new page: <url>` (same document, and a navigation is under way: the tab's `loading` is false in the "before" snapshot and true in the "after" one, or the "after" snapshot's `tabUrl` is non-empty and differs from its `url` while the "before" snapshot's did not (its `tabUrl` was empty or equal to its `url`); a page whose `tabUrl` and `url` already differ in the "before" snapshot, e.g. because Safari writes the two differently, is diffed as usual, as is a same-document URL change such as `history.pushState` or a `location.hash` change, where the two agree; `<url>` is the "after" `tabUrl`, or its `url` when `tabUrl` is empty); `the tab was closed` (the "after" hop found no tab); `the tab has no page to read` (the "before" hop's `invalid_state` / `no_page` refusal: the tab reports no URL, e.g. a new tab; then there is no "after" hop) or `the tab has no page to read after the action` (the same refusal on the "after" hop); `could not read the page before the action (<code>)` (then there is no "after" hop; any other failure); `could not read the page after the action (<code>)`; `Safari was not running, so the page was not read`; or a diff over the limit that could not be saved. URLs and titles are each cut to 256 bytes. |
+| `[diff skipped: <reason>]` | No diff. Reasons: `the action loaded a new page: <url> — <title>` (the documents' ids differ); `the action started loading a new page: <url>` (same document, and a navigation is under way: the tab's `loading` is false in the "before" snapshot and true in the "after" one, or the "after" snapshot's `tabUrl` is non-empty and differs from its `url` while the "before" snapshot's did not (its `tabUrl` was empty or equal to its `url`); a page whose `tabUrl` and `url` already differ in the "before" snapshot, e.g. because Safari writes the two differently, is diffed as usual, as is a same-document URL change such as `history.pushState` or a `location.hash` change, where the two agree; `<url>` is the "after" `tabUrl`, or its `url` when `tabUrl` is empty); `the tab was closed` (the "after" hop found no tab); `the tab reports no URL (a new tab, or a site the extension has no access to)` (the "before" hop's `invalid_state` / `no_page` refusal: the tab reports no URL, which Safari does for a new tab and for a real page of a site the extension has no website access to; then there is no "after" hop) or `the tab reports no URL after the action (a new tab, or a site the extension has no access to)` (the same refusal on the "after" hop); `could not read the page before the action (<code>)` (then there is no "after" hop; any other failure); `could not read the page after the action (<code>)`; `Safari was not running, so the page was not read`; or a diff over the limit that could not be saved. URLs and titles are each cut to 256 bytes. |
 
 A same-document URL change (`history.pushState`: the tab and the document
 agree on the new URL) is diffed normally. A tab that was already loading at
@@ -1185,8 +1206,11 @@ is rebuilt in that order by `nodeFields`). `attributes` keys follow
 (`src/extension/dom/element-state.ts`: form state, the `aria-*` states,
 `focused`, `open`, `inert`, `hidden`, `scroll`); `scroll` keys are `x`, `y`,
 `scrollWidth`, `scrollHeight`, `clientWidth`, `clientHeight`. A key not in
-these lists is printed after them, sorted. The saved full-output tree
-(`serializeTreeWithinBudget`) uses the same order.
+these lists is printed after them, sorted; so is every key of any other
+object nested in a value, at any depth (an array keeps its order). The saved
+full-output tree (`serializeTreeWithinBudget`) uses the same order. The
+inline `root` is not part of this: the app re-encodes it for the client in
+its own key order.
 
 **Failures.** The diff never turns a successful action into a failure. An
 action that throws returns its error unchanged, with no "after" hop and no
@@ -1292,7 +1316,7 @@ rediscover them.
 | **Click family and `left_click_drag` accept a dedicated `modifiers` field** | `computer` (actions: `left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | Pass held modifier keys as a **`modifiers`** field (NOT the `text` field, which does not apply here). Accepted tokens: `"ctrl"`, `"shift"`, `"alt"`, `"cmd"` (or `"meta"`), `"win"` (or `"windows"`); combinable with `"+"` (e.g. `"cmd+shift"`). On the trusted CGEvent fast-path the modifiers are applied as `CGEventFlags` to the synthesized mouse event. On the JS synthetic fallback path the modifier flags are passed to the `MouseEvent` constructor's `eventInitDict`. The `modifiers` field is independent of the key `text` field used by `key` / `type` actions. |
 | **Per-tab capture-buffer isolation under concurrent load** | `read_console_messages`, `read_network_requests` | The per-tab `BufferStore` is keyed by `tabId` end-to-end: each tab's console/network entries live in their own FIFO buffers (`consoleByTab: Map<tabId, Entry[]>` / `networkByTab: Map<tabId, Entry[]>`). Concurrent activity in tab B never bleeds into tab A's drain, even under heavy load — the maps are independent and the per-call drain pulls only its tabId's slice. Cross-tab observers (e.g. a single console listener handling all tabs) are routed to the correct buffer via the `tabId` attached at capture-payload arrival. This holds across service-worker restarts thanks to the per-tab key persisting in `chrome.storage.local`. |
 | **`find` matches literal text, not semantic descriptions** | `find` | `find`'s `query` argument is a *literal* substring match against rendered text content (and `aria-label` / `name` / `placeholder` attributes), NOT a semantic / fuzzy / intent-based query. A query like `"Subscribe button or sign-in"` returns **0 matches** because no element literally contains that phrase; a query like `"Premium"` returns however many elements literally render the word `Premium` (e.g. 15 on a YouTube page). To locate an element by purpose rather than text, pass the literal label the element actually displays (`"Subscribe"`, `"Sign in"`), or use `read_page` and filter the returned tree client-side by `role` / `name`. Do not phrase `find` queries as descriptions of intent. |
-| **`read_page` `interactive` filter returns role-bearing parents AND their descendants** | `read_page` | The `interactive` filter on `read_page` is designed to return structural *context*, not a pruned list of only signal-bearing nodes: it emits elements with an interactive role **and** their descendants (so a `<button>` and the `<span>` / `<svg>` inside it both appear). This is intentional — the descendants carry the visible label / icon that disambiguates the parent. If a caller wants ONLY the signal-bearing refs (e.g. just the `<button>`, not its inner `<span>`), filter the returned entries client-side by the presence of a non-empty `name` / `role` / `aria-label`. The filter does not pre-prune because the connector cannot know which descendant the caller considers "the" interactive element. |
+| **`read_page` `interactive` filter returns interactive elements AND their ancestors as nameless wrappers** | `read_page` | The `interactive` filter on `read_page` returns structural *context*, not a flat list of only interactive elements: it emits each interactive element (see `name` above for what counts), and every ancestor that has an interactive descendant as a wrapper node with an empty `name`, empty `attributes` and no `value`, so the tree stays connected. An element that is neither interactive nor an ancestor of an interactive one is not emitted, so the `<span>` / `<svg>` inside a `<button>` do not appear: the button's `name` is the text of its whole subtree. A wrapper's own text is not in the tree. Wrappers are told apart from interactive elements by their empty `name` and `attributes` (an interactive element with no text, label or attribute looks the same, so use `filter: "all"` when that matters). |
 | **`tabs_context` `createIfEmpty` opens a new window when shaped entries are empty** | `tabs_context` | When `createIfEmpty: true` is passed and the shaped `entries` list is empty (i.e. the connector sees no eligible tabs in the current profile), `tabs_context` opens a **new window** via `browser.windows.create({})` rather than a new tab in an existing window. The emptiness check is gated on the shaped `entries` result (after any filtering), NOT on the raw whole-profile `tabs.query({})` count. This mirrors the upstream Chrome connector's behavior. On a non-empty shaped list, `createIfEmpty` is a no-op. |
 
 ## Identifiers

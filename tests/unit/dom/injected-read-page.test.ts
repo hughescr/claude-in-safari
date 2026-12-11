@@ -1754,9 +1754,9 @@ function withDoc<T>(body: FakeElement, fn: () => T, opts: { controls?: boolean, 
     }
 }
 
-/** The name `readPageInjected` gives `body` itself (a depth-0 read). */
+/** The name `readPageInjected` gives `body` itself when its children are walked (a depth-1 read). */
 function nameOfRoot(body: FakeElement): string {
-    return withDoc(body, () => readPage({ depth: 0 }).root?.name ?? '<no root>');
+    return withDoc(body, () => readPage({ depth: 1 }).root?.name ?? '<no root>');
 }
 
 /**
@@ -2215,6 +2215,101 @@ describe('readPageInjected — a container\'s name is its own text', () => {
         const root = read(make('body', {}, p)).root;
 
         expect(namesOf(root)).toEqual([['BODY', ''], ['P', 'Hello there'], ['B', 'world']]);
+    });
+
+    describe('a child element is a word break in the own text', () => {
+        it('names `<p>foo<b>bar</b>baz</p>` "foo baz", not "foobaz"', () => {
+            const p = make('p', { textContent: 'foo' }, make('b', { textContent: 'bar' }));
+            // `afterText` is the text node after the child element.
+            const withTail = make('p', { textContent: 'foo', afterText: 'baz' }, make('b', { textContent: 'bar' }));
+
+            expect(namesOf(read(make('body', {}, withTail)).root).slice(1)).toEqual([['P', 'foo baz'], ['B', 'bar']]);
+            expect(namesOf(read(make('body', {}, p)).root).slice(1)).toEqual([['P', 'foo'], ['B', 'bar']]);
+        });
+
+        it('names `<p>$<span>10</span>.00</p>` "$ .00", not "$.00"', () => {
+            const p = make('p', { textContent: '$', afterText: '.00' }, make('span', { textContent: '10' }));
+
+            expect(namesOf(read(make('body', {}, p)).root).slice(1)).toEqual([['P', '$ .00'], ['SPAN', '10']]);
+        });
+
+        it('adds no space at the start or end, and never two in a row', () => {
+            const spaced = make('p', { textContent: 'a ', afterText: ' b' }, make('i', { textContent: 'x' }), make('i', { textContent: 'y' }));
+            const leading = make('p', { afterText: 'tail' }, make('i', { textContent: 'x' }));
+            const trailing = make('p', { textContent: 'head' }, make('i', { textContent: 'x' }));
+            const twoChildren = make('p', { textContent: 'a', afterText: 'b' }, make('i', {}), make('i', {}));
+
+            const names = read(make('body', {}, spaced, leading, trailing, twoChildren)).root?.children.map(c => c.name);
+
+            expect(names).toEqual(['a b', 'tail', 'head', 'a b']);
+        });
+
+        it('does not count a skipped `<script>` as a break', () => {
+            const p = make('p', { textContent: 'foo', afterText: 'bar' }, make('script', { textContent: 'var x;' }));
+
+            expect(read(make('body', {}, p)).root?.children[0]?.name).toBe('foobar');
+        });
+    });
+
+    describe('an element whose children are not walked is named by the text of its whole subtree', () => {
+        const page = (): FakeElement => make('body', {}, make('div', { textContent: 'own ' }, make('span', { textContent: 'below ' }, make('b', { textContent: 'deep' }))));
+
+        it('at the depth limit, where the walked one above it keeps its own text', () => {
+            const nodes = namesOf(read(page(), { depth: 2 }).root);
+
+            expect(nodes).toEqual([['BODY', ''], ['DIV', 'own'], ['SPAN', 'below deep']]);
+        });
+
+        it('on a read of depth 0, the root', () => {
+            expect(namesOf(read(page(), { depth: 0 }).root)).toEqual([['BODY', 'own below deep']]);
+        });
+
+        it('cuts that text at 80 chars plus …', () => {
+            const body = make('body', {}, make('div', {}, make('span', { textContent: 's'.repeat(100) })));
+
+            expect(namesOf(read(body, { depth: 1 }).root).at(-1)).toEqual(['DIV', `${'s'.repeat(80)}…`]);
+        });
+
+        it('keeps an explicit label at the depth limit', () => {
+            const body = make('body', {}, make('div', { attrs: { 'aria-label': 'Menu' } }, make('span', { textContent: 'below' })));
+
+            expect(namesOf(read(body, { depth: 1 }).root).at(-1)).toEqual(['DIV', 'Menu']);
+        });
+
+        it('on a node whose children the size budget did not let the walk start', () => {
+            const body = make('body', {}, make('div', { textContent: 'own ' }, make('span', { textContent: 'below' })));
+            // The smallest budget that still numbers the div and cuts what is below it.
+            let cut: InjectedReadPageResult | undefined;
+            for(let budget = 0; budget < 2000 && cut === undefined; budget += 1) {
+                Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+                const r = withDoc(body, () => readPage({ maxChars: budget }));
+                if(r.truncated && namesOf(r.root).some(([tag]) => tag === 'DIV') && !namesOf(r.root).some(([tag]) => tag === 'SPAN')) {
+                    cut = r;
+                }
+            }
+
+            expect(namesOf(cut?.root).find(([tag]) => tag === 'DIV')).toEqual(['DIV', 'own below']);
+        });
+
+        it('on a node whose children the walk left half walked, but not on one whose children were all walked', () => {
+            const first = make('li', { textContent: 'first' });
+            const second = make('li', { textContent: 'second' });
+            const list = make('ul', { textContent: 'head' }, first, second);
+            // A budget that numbers the list and its first item and no more.
+            const body = make('body', {}, list);
+            let cut: InjectedReadPageResult | undefined;
+            for(let budget = 0; budget < 2000 && cut === undefined; budget += 1) {
+                Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+                const r = withDoc(body, () => readPage({ maxChars: budget }));
+                const tags = namesOf(r.root);
+                if(r.truncated && tags.filter(([tag]) => tag === 'LI').length === 1) {
+                    cut = r;
+                }
+            }
+
+            expect(namesOf(cut?.root).find(([tag]) => tag === 'UL')).toEqual(['UL', 'headfirstsecond']);
+            expect(namesOf(read(body).root).find(([tag]) => tag === 'UL')).toEqual(['UL', 'head']);
+        });
     });
 
     it('gives an element with no own text and no label the empty name, whatever its descendants hold', () => {

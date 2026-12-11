@@ -342,11 +342,37 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
                 ['DIV', ''],
                 ['P', 'Hello again'],
                 ['B', 'world'],
+                // A child element between two pieces of own text is a word break.
+                ['P', '$ .00'],
+                ['SPAN', '10'],
                 ['UL', ''],
                 ['LI', 'One'],
                 ['LI', 'Two'],
                 ['BUTTON', 'Save now'],
                 ['SPAN', 'Save'],
+                ['H2', 'Labelled heading'],
+            ]);
+        }, url);
+    });
+
+    gatedIt('read_page names an element at the depth limit by the text of its whole subtree, so no text is lost', async () => {
+        // docs/PROTOCOL.md `read_page`: an element whose children are not
+        // walked (here, the `depth` limit) is named by the text of its whole
+        // subtree, since nothing else in the tree carries the text below it.
+        const url = `${getBaseUrl()}/names`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Own text');
+
+            const data = expectOk(await getClient().callTool('read_page', { tabId, depth: 2, filter: 'all' })) as ReadPageData;
+            const nodes = flattenTree(data.root);
+
+            expect(nodes.map(node => [node.tagName, node.name])).toEqual([
+                ['BODY', ''],
+                ['DIV', ''],
+                ['P', 'Hello world again'],
+                ['P', '$10.00'],
+                ['UL', 'OneTwo'],
+                ['BUTTON', 'Save now'],
                 ['H2', 'Labelled heading'],
             ]);
         }, url);

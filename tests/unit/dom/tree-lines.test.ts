@@ -198,6 +198,27 @@ describe('canonical key order of nested objects', () => {
         expect(printTreeLines(node, 100_000).text).toContain('"state":{"selectedText":["b","a"]}');
     });
 
+    it('orders any nested plain object in a value, at any depth, and keeps an array\'s order', () => {
+        const state = {
+            checked:      true,
+            future:       { zebra: 1, apple: { y: 2, x: [{ b: 1, a: 2 }, 'z', 3] }, mid: null },
+            selectedText: ['b', 'a'],
+        } as unknown as ElementState;
+        const reversed = JSON.parse('{"selectedText":["b","a"],"future":{"mid":null,"apple":{"x":[{"a":2,"b":1},"z",3],"y":2},"zebra":1},"checked":true}') as ElementState;
+
+        const expected = '"state":{"checked":true,"selectedText":["b","a"],"future":{"apple":{"x":[{"a":2,"b":1},"z",3],"y":2},"mid":null,"zebra":1}}';
+
+        expect(printTreeLines(leaf(1, { state }), 100_000).text).toContain(expected);
+        expect(printTreeLines(leaf(1, { state: reversed }), 100_000).text).toContain(expected);
+    });
+
+    it('keeps the documented order of `scroll` inside a state whose other nested values are sorted', () => {
+        const state = { scroll: { clientHeight: 1, y: 2, x: 3, scrollWidth: 4, clientWidth: 5, scrollHeight: 6 }, future: { b: 1, a: 2 } } as unknown as ElementState;
+
+        expect(printTreeLines(leaf(1, { state }), 100_000).text)
+            .toContain('"state":{"scroll":{"x":3,"y":2,"scrollWidth":4,"scrollHeight":6,"clientWidth":5,"clientHeight":1},"future":{"a":2,"b":1}}');
+    });
+
     it('keeps a __proto__ key as a key', () => {
         const attributes = JSON.parse('{"__proto__":"p","id":"i"}') as Record<string, string>;
         expect(printTreeLines(leaf(1, { attributes }), 100_000).text).toContain('"attributes":{"id":"i","__proto__":"p"}');

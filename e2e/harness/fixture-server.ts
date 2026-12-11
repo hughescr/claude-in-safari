@@ -321,6 +321,7 @@ const NAMES_HTML = htmlDoc(
   <p id="mixed">Hello
       <b>world</b>
       again</p>
+  <p id="glued">$<span>10</span>.00</p>
   <ul id="items"><li>One</li><li>Two</li></ul>
   <button id="save"><span>Save</span>
       now</button>

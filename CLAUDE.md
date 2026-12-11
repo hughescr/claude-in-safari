@@ -528,9 +528,10 @@ sandboxed-TCC permission model are documented in
   timeout (`dispatchViaSafari(…, timeout:)`; a failed first send still goes
   through the launch-and-retry path); the extension probes the tab's
   existence and URL (`requireTab`, before the turn: a missing tab, or one
-  that reports no URL — a new tab: `invalid_state` with `data.reason`
-  `no_page`, which the app turns into `[diff skipped: the tab has no page to
-  read]` — burns no ref reserve), walks the whole page as an allocation with the short
+  that reports no URL — a new tab, or a site the extension has no access to:
+  `invalid_state` with `data.reason` `no_page`, which the app turns into
+  `[diff skipped: the tab reports no URL (a new tab, or a site the extension
+  has no access to)]` — burns no ref reserve), walks the whole page as an allocation with the short
   `SNAPSHOT_LIMITS` (`RefHwmCallLimits`, budget mirrored as
   `SNAPSHOT_TURN_BUDGET_MS`), reads `loading` / `tabUrl` through the same
   probe inside the turn right after the walk, and prints it one node per line

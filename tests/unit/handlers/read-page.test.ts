@@ -960,9 +960,10 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         expect(refHwm.get()).toBe(30);
     });
 
-    describe('a tab that reports no URL (a new tab or start page)', () => {
+    describe('a tab that reports no URL (a new tab, a start page, or a site the extension has no access to)', () => {
         // Safari reports `url: ''` for a fresh tab and will not run a script in
-        // it; a missing `url` is the same case.
+        // it; a missing `url` (what it gives for a real page of a site the
+        // extension has no access to) is the same case.
         const noUrlTabs = [
             ['an empty url', ''],
             ['a missing url', undefined],
@@ -979,6 +980,8 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
             expect(err).toBeInstanceOf(InvalidStateError);
             expect((err as InvalidStateError).code).toBe(ErrorCode.InvalidState);
             expect((err as InvalidStateError).data).toEqual({ reason: 'no_page', tabId: 1 });
+            // The message does not say there is no page: a real page may be there.
+            expect((err as InvalidStateError).message).toBe('read_page: tab 1 reports no URL, so its page is not read (a new tab, or a site the extension has no access to)');
             expect(browser.calls.executeScript).toHaveLength(0);
             expect(browser.calls.get).toEqual([1]);
             expect(refHwm.get()).toBe(30);

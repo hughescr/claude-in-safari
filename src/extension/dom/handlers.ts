@@ -439,7 +439,9 @@ const NO_PAGE_REASON = 'no_page';
  * The tab is read twice through the one shared probe (`requireTab`): before
  * the allocation turn, for its existence and its URL, so a tab that is
  * already gone is `tab_not_found`, and a tab that reports no URL (a new tab
- * or start page, which Safari will not run a script in) is `invalid_state`
+ * or start page, or a real page of a site the extension has no access to:
+ * Safari omits `tab.url` without website access, and will not run a script in
+ * such a tab) is `invalid_state`
  * with `data.reason` {@link NO_PAGE_REASON}, both without injecting anything
  * and without the turn raising the ref mark by `read_page`'s reserve (a walk
  * that fails in the page does raise it: Safari's rejection does not prove the
@@ -455,7 +457,7 @@ async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string |
     const probed = await requireTab(deps.browser.tabs, 'read_page', tabId);
     if(loadStateOf(probed).tabUrl === '') {
         throw new InvalidStateError(
-            `read_page: tab ${tabId.toString()} has no page to read (it reports no URL)`,
+            `read_page: tab ${tabId.toString()} reports no URL, so its page is not read (a new tab, or a site the extension has no access to)`,
             { reason: NO_PAGE_REASON, tabId }
         );
     }

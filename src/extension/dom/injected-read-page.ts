@@ -260,7 +260,8 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
      * The first `max` characters of the whitespace-collapsed, trimmed text of
      * `el`: of its whole subtree, or, when `ownOnly`, of its own direct child
      * text nodes only (the text inside child elements belongs to those
-     * children, which the walk emits as nodes). `<script>`, `<style>`,
+     * children, which the walk emits as nodes; each child element is a word
+     * break, so `foo<b>bar</b>baz` is "foo baz"). `<script>`, `<style>`,
      * `<noscript>` and `<template>` contents are skipped (L-FA / M-BB fix);
      * `more` is true when the text is certainly longer than `max`. The work is
      * bounded: collection stops once more than `max` characters are gathered,
@@ -304,8 +305,11 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             if(node.nodeType !== 1 /* Node.ELEMENT_NODE */ || isNonContentTag((node as Element).tagName)) {
                 return;
             }
-            // Own text only: an element below `el` is not entered.
+            // Own text only: an element below `el` is not entered, but it
+            // still separates the words on either side of it
+            // (`foo<b>bar</b>baz` is "foo baz", not "foobaz").
             if(ownOnly && node !== el) {
+                acc += acc === '' || acc.endsWith(' ') ? '' : ' ';
                 return;
             }
             for(const child of (node as Element).childNodes) {
@@ -386,15 +390,10 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     }
 
     /**
-     * The name of `el`. An explicit label wins (`aria-label`,
-     * `aria-labelledby`, `placeholder`, `alt`, `title`, in that order).
-     * Otherwise a control or other interactive element (`isInteractive`) is
-     * named by the text of its whole subtree, since its label often sits in a
-     * child `<span>`; any other element by its own text alone (its direct
-     * child text nodes), because its child elements are nodes of the tree
-     * that carry their own text. All names are whitespace-collapsed and cut.
+     * The explicit label of `el` (`aria-label`, `aria-labelledby`,
+     * `placeholder`, `alt`, `title`, in that order), or `''` when it has none.
      */
-    function getName(el: Element): string {
+    function explicitLabel(el: Element): string {
         const aria = labelAttr(el, 'aria-label');
         if(aria !== '') {
             return aria;
@@ -412,11 +411,23 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 return label;
             }
         }
-        // Fall back to text (first 80 chars). Use the script/style-skipping,
-        // bounded helper so we don't bake inline CSS or JS source into the
-        // accessibility tree name (L-FA / M-BB fix) and never read a whole
-        // subtree for 80 characters.
-        const { text, more } = collectText(el, 80, !isInteractive(el));
+        return '';
+    }
+
+    /**
+     * The text name of `el`, used when it has no explicit label. A control or
+     * other interactive element (`isInteractive`) is named by the text of its
+     * whole subtree, since its label often sits in a child `<span>`; so is any
+     * element whose children are not walked (`childrenWalked` false), since
+     * nothing else carries the text below it. Any other element is named by
+     * its own text alone (its direct child text nodes, a child element being a
+     * word break), because its child elements are nodes of the tree that carry
+     * their own text. Whitespace-collapsed, first 80 chars. The script/style
+     * skipping, bounded helper keeps inline CSS or JS source out of the name
+     * (L-FA / M-BB fix) and never reads a whole subtree for 80 characters.
+     */
+    function textName(el: Element, childrenWalked: boolean): string {
+        const { text, more } = collectText(el, 80, childrenWalked && !isInteractive(el));
         return more ? `${text}…` : text;
     }
 
@@ -560,22 +571,41 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         return false;
     }
 
-    /** The walked children of `el` (light DOM, then its open shadow root), until the read is truncated. */
-    function walkChildren(el: Element, depthLeft: number): InjectedReadPageNode[] {
+    /**
+     * The walked children of `el` (light DOM, then its open shadow root),
+     * until the read is truncated; `complete` is false when a child was left
+     * unwalked (the depth limit, or a budget ran out before the last one).
+     */
+    function walkChildren(el: Element, depthLeft: number): { children: InjectedReadPageNode[], complete: boolean } {
         const children: InjectedReadPageNode[] = [];
         if(depthLeft <= 0) {
-            return children;
+            return { children, complete: false };
         }
-        for(const child of iterDescendants(el)) {
+        const candidates = iterDescendants(el);
+        for(const [i, child] of candidates.entries()) {
             const n = walk(child, depthLeft - 1);
             if(n !== null) {
                 children.push(n);
             }
             if(truncatedRef.value) {
-                break;
+                return { children, complete: n !== null && i === candidates.length - 1 };
             }
         }
-        return children;
+        return { children, complete: true };
+    }
+
+    /**
+     * Charges `node` (built for `el`, named by `label` or, with none, by text
+     * that assumed its children would be walked) and walks its children. When
+     * they are not all walked, the text below `el` would be lost, so an
+     * unlabelled node is named by the text of its whole subtree instead.
+     */
+    function completeNode(el: Element, node: InjectedReadPageNode, label: string, depthLeft: number): void {
+        const walked = charge(node) ? undefined : walkChildren(el, depthLeft);
+        node.children = walked?.children ?? [];
+        if(label === '' && depthLeft > 0 && walked?.complete !== true) {
+            node.name = textName(el, false);
+        }
     }
 
     function walk(el: Element, depthLeft: number): InjectedReadPageNode | null {
@@ -585,7 +615,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         if(args.filter === 'interactive' && !isInteractive(el)) {
             // Skip non-interactive but still descend — interactive descendants
             // are still relevant. Shadow-root descendants traverse the same way.
-            const children = walkChildren(el, depthLeft);
+            const { children } = walkChildren(el, depthLeft);
             // If no interactive descendants, drop this branch entirely.
             if(children.length === 0) {
                 return null;
@@ -619,6 +649,7 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
         }
         const value = getValue(el);
         const state = elementState(el, stateCtx, capText);
+        const label = explicitLabel(el);
         // Key order matches `serializeTreeWithinBudget` (value before
         // attributes, state after them), so the inline tree and the saved
         // file serialise identically.
@@ -629,15 +660,13 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             // contract fixtures and a case-sensitive chrome-trained client.
             tagName:    el.tagName,
             role:       getRole(el),
-            name:       getName(el),
+            name:       label === '' ? textName(el, depthLeft > 0) : label,
             ...(value === undefined ? {} : { value }),
             attributes: collectAttrs(el),
             ...(state === undefined ? {} : { state }),
             children:   [],
         };
-        if(!charge(node)) {
-            node.children = walkChildren(el, depthLeft);
-        }
+        completeNode(el, node, label, depthLeft);
         return node;
     }
 

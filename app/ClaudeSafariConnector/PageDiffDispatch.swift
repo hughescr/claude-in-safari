@@ -84,7 +84,8 @@ extension ToolDispatcher {
         /// The tab was loading when it was read, right after the walk (its `status`).
         let loading: Bool
         /// The tab's own URL (`tabs.get`, read right after the walk); `""`
-        /// when the extension cannot read it.
+        /// when the tab reports none at that moment (Safari omits `tab.url`
+        /// for a new tab, and for a site the extension has no access to).
         let tabUrl: String
 
         /// The tab reports a URL, and it is not the walked document's.
@@ -131,9 +132,10 @@ extension ToolDispatcher {
     /// What one snapshot hop gave.
     enum SnapshotOutcome {
         case taken(PageSnapshot)
-        /// The tab has no page to read: it reports no URL (a new tab, a start
-        /// page), so the extension refused the hop before injecting anything
-        /// (`invalid_state`, `data.reason` `noPageReason`).
+        /// The tab reports no URL (a new tab, a start page, or a real page of
+        /// a site the extension has no access to: Safari omits `tab.url`
+        /// without website access), so the extension refused the hop before
+        /// injecting anything (`invalid_state`, `data.reason` `noPageReason`).
         case noPage
         /// The hop failed; the error code (`tab_not_found`, `mailbox_timeout`, …).
         case failed(String)
@@ -167,7 +169,7 @@ extension ToolDispatcher {
             throw CancellationError()
         } catch let error as DispatchError {
             if Self.isNoPageRefusal(error) {
-                pageDiffLogger.info("snapshot of tab \(tabId): the tab has no page to read")
+                pageDiffLogger.info("snapshot of tab \(tabId): the tab reports no URL")
                 return .noPage
             }
             pageDiffLogger.info("snapshot of tab \(tabId) failed: \(error.code.rawValue, privacy: .public)")
@@ -265,7 +267,7 @@ extension ToolDispatcher {
             case .failed(let code) where isBatch && code == MailboxErrorCode.tabNotFound.rawValue:
                 return nil
             case .noPage:
-                return TabSection(tabId: tabId, text: PageDiff.skipped("the tab has no page to read"))
+                return TabSection(tabId: tabId, text: PageDiff.skipped("the tab reports no URL (a new tab, or a site the extension has no access to)"))
             case .failed(let code):
                 return TabSection(tabId: tabId, text: PageDiff.skipped("could not read the page before the action (\(code))"))
             case .taken(let snapshot):
@@ -308,7 +310,7 @@ extension ToolDispatcher {
         case .failed(let code) where code == MailboxErrorCode.tabNotFound.rawValue:
             return TabSection(tabId: tabId, text: PageDiff.skipped("the tab was closed"))
         case .noPage:
-            return TabSection(tabId: tabId, text: PageDiff.skipped("the tab has no page to read after the action"))
+            return TabSection(tabId: tabId, text: PageDiff.skipped("the tab reports no URL after the action (a new tab, or a site the extension has no access to)"))
         case .failed(let code):
             return TabSection(tabId: tabId, text: PageDiff.skipped("could not read the page after the action (\(code))"))
         case .taken(let snapshot):
