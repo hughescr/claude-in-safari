@@ -300,6 +300,18 @@ the modifiers it added once it finishes. Input actions run one at a time (one
 lock in the app, held per action and per `browser_batch` step), so concurrent
 MCP sessions never interleave mouse or keyboard events.
 
+**`scroll` result.** On the fast-path the call posts a wheel event and returns
+`{ ok, action, tabId, method: "native" }` with **no** `scrolledX` / `scrolledY`:
+the wheel event is delivered and applied asynchronously, so how far the page
+moved (or whether it moved at all, e.g. when the event is swallowed by a
+sheet or a page that takes the wheel) is not known when the call returns, and
+the connector reports nothing it did not observe. Read the page's scroll
+position (`read_page` `state.scroll`, or `javascript_tool`) to see the effect.
+On the fallback path `scrolledX` / `scrolledY` are the signed pixel offset
+(down and right positive) that the synthetic wheel event carried and that
+`scrollBy` was asked to apply, 100 px per `scroll_amount` tick; a page already
+at its boundary still reports it.
+
 **Fallback (synthetic DOM events):** any predicate miss falls through to the
 JS page-world helper (`clickInjected` or `coordinateClickInjected`). On this
 path `defaults` is present and carries the per-event `defaultPrevented` flags.
@@ -1083,9 +1095,15 @@ Each phase is timed and logged on one line (os_log subsystem
 `_snapshot: true` and, on the "after" hop, `_since: <hash>`; the app sends
 only `tabId` with them. Like every `_`-prefixed argument they are stripped
 from client arguments and batch steps (`MCPServer.sanitizeMCPArguments`).
-The extension first probes the tab for its existence (`requireTab`, the one
-shared `tabs.get` probe; a missing tab is `tab_not_found` before anything is
-injected, and the ref mark is not raised), then walks the whole page as an
+The extension first probes the tab for its existence and URL (`requireTab`,
+the one shared `tabs.get` probe; a missing tab is `tab_not_found` before
+anything is injected, and the ref mark is not raised; a tab that reports no
+URL, empty or absent, as a new tab or start page does, is `invalid_state`
+with `data.reason: "no_page"`, also before anything is injected and with the
+mark not raised: Safari will not run a script there, so the walk could only be
+rejected, and a rejected walk raises the mark by its whole reserve. Only an
+empty or missing URL counts; any URL, `about:blank` included, takes the normal
+path), then walks the whole page as an
 allocation like any `read_page` (`RefHwm.allocate`, the same reserve, so the
 lines carry valid refs), with `filter: "all"` and the deepest depth the
 handler allows (100). Inside the same allocation turn, right after the walk,
@@ -1124,7 +1142,9 @@ not raised), and the "before" or "after" read is reported skipped. The write
 of the mark after a walk (normally milliseconds, bounded at 4 s) is not
 counted in those 8 s. A walk whose `executeScript` rejects raises the mark by
 the reserve, like any allocating call: a rejection does not show reliably
-whether the page ran the walk.
+whether the page ran the walk. An ordinary `read_page` (reserve 106,484) or
+`find` (reserve 20) on a tab that reports no URL has no early check, so its
+rejected walk raises the mark by that reserve.
 
 **`pageDiff` values.**
 
@@ -1133,7 +1153,7 @@ whether the page ran the walk.
 | `[diff — 25% changed]` then the hunks | The page changed. The percentage is `round(100 × (removed + added) / (before lines + after lines))`; a change that rounds to 0 is `<1%`. Each hunk line is `- ` (removed), `+ ` (added) or two spaces (unchanged) followed by the snapshot line; two unchanged lines surround each change, hunks whose context meets are merged, and hunks are separated by `---` lines. |
 | `(no changes when the call returned)` | Nothing had changed between the two reads. |
 | `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath, a temporary file]` | The diff did not fit the reply (see **Size**). `[diff — 1,203 bytes; saved to pageDiffPath, a temporary file]` for saved sections with no changed line (several tabs' notes). |
-| `[diff skipped: <reason>]` | No diff. Reasons: `the action loaded a new page: <url> — <title>` (the documents' ids differ); `the action started loading a new page: <url>` (same document, and a navigation is under way: the tab's `loading` is false in the "before" snapshot and true in the "after" one, or the "after" snapshot's `tabUrl` is non-empty and differs from its `url` while the "before" snapshot's did not (its `tabUrl` was empty or equal to its `url`); a page whose `tabUrl` and `url` already differ in the "before" snapshot, e.g. because Safari writes the two differently, is diffed as usual, as is a same-document URL change such as `history.pushState` or a `location.hash` change, where the two agree; `<url>` is the "after" `tabUrl`, or its `url` when `tabUrl` is empty); `the tab was closed` (the "after" hop found no tab); `could not read the page before the action (<code>)` (then there is no "after" hop); `could not read the page after the action (<code>)`; `Safari was not running, so the page was not read`; or a diff over the limit that could not be saved. URLs and titles are each cut to 256 bytes. |
+| `[diff skipped: <reason>]` | No diff. Reasons: `the action loaded a new page: <url> — <title>` (the documents' ids differ); `the action started loading a new page: <url>` (same document, and a navigation is under way: the tab's `loading` is false in the "before" snapshot and true in the "after" one, or the "after" snapshot's `tabUrl` is non-empty and differs from its `url` while the "before" snapshot's did not (its `tabUrl` was empty or equal to its `url`); a page whose `tabUrl` and `url` already differ in the "before" snapshot, e.g. because Safari writes the two differently, is diffed as usual, as is a same-document URL change such as `history.pushState` or a `location.hash` change, where the two agree; `<url>` is the "after" `tabUrl`, or its `url` when `tabUrl` is empty); `the tab was closed` (the "after" hop found no tab); `the tab has no page to read` (the "before" hop's `invalid_state` / `no_page` refusal: the tab reports no URL, e.g. a new tab; then there is no "after" hop) or `the tab has no page to read after the action` (the same refusal on the "after" hop); `could not read the page before the action (<code>)` (then there is no "after" hop; any other failure); `could not read the page after the action (<code>)`; `Safari was not running, so the page was not read`; or a diff over the limit that could not be saved. URLs and titles are each cut to 256 bytes. |
 
 A same-document URL change (`history.pushState`: the tab and the document
 agree on the new URL) is diffed normally. A tab that was already loading at

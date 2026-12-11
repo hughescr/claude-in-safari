@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
 import { scrambleKeys } from '../../helpers/scramble-keys';
-import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, InvalidStateError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
@@ -958,6 +958,48 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         await expect(handler({ tabId: 99, _snapshot: true })).rejects.toBeInstanceOf(TabNotFoundError);
         expect(browser.calls.executeScript).toHaveLength(0);
         expect(refHwm.get()).toBe(30);
+    });
+
+    describe('a tab that reports no URL (a new tab or start page)', () => {
+        // Safari reports `url: ''` for a fresh tab and will not run a script in
+        // it; a missing `url` is the same case.
+        const noUrlTabs = [
+            ['an empty url', ''],
+            ['a missing url', undefined],
+        ] as const;
+
+        it.each(noUrlTabs)('with %s is invalid_state with reason no_page, before anything is injected or the mark is touched', async (_label, url) => {
+            refHwm.observe(30);
+            const browser = createMockBrowserApi({
+                // boundary cast: a tab record with no `url`, as the probe may return it
+                tabs:              [{ id: 1, windowId: 1, index: 0, url: url as unknown as string, title: '', active: true }],
+                executeScriptStub: () => Promise.reject(new Error('Safari would not run the script')),
+            });
+            const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(InvalidStateError);
+            expect((err as InvalidStateError).code).toBe(ErrorCode.InvalidState);
+            expect((err as InvalidStateError).data).toEqual({ reason: 'no_page', tabId: 1 });
+            expect(browser.calls.executeScript).toHaveLength(0);
+            expect(browser.calls.get).toEqual([1]);
+            expect(refHwm.get()).toBe(30);
+        });
+
+        it('is the same refusal on the "after" hop (with _since)', async () => {
+            const browser = createMockBrowserApi({ tabs: [{ id: 1, windowId: 1, index: 0, url: '', title: '', active: true }] });
+            const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true, _since: 'abc' }).catch((e: unknown) => e);
+            expect((err as InvalidStateError).data).toEqual({ reason: 'no_page', tabId: 1 });
+            expect(browser.calls.executeScript).toHaveLength(0);
+        });
+
+        it('about:blank (and any other URL) takes the normal path', async () => {
+            const browser = createMockBrowserApi({
+                tabs:              [{ id: 1, windowId: 1, index: 0, url: 'about:blank', title: '', active: true, status: 'complete' }],
+                executeScriptStub: () => walked(null, { documentId: DOCUMENT_ID }),
+            });
+            const snap = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true });
+            expect(browser.calls.executeScript).toHaveLength(1);
+            expect(snap.tabUrl).toBe('about:blank');
+        });
     });
 
     it('refuses a non-boolean _snapshot or a non-string _since', async () => {

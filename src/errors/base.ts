@@ -310,6 +310,10 @@ export class RefStaleError extends SafariConnectorError {
  * legitimate user-induced race that the caller may choose to retry. Distinct
  * from `InvalidParamsError`: the params themselves were valid; the live
  * state changed underneath.
+ *
+ * Also the refusal of a call the tab's current state cannot serve: the
+ * `data.reason` string names the state (`no_page`: the page-diff snapshot hop
+ * found a tab that reports no URL, so there is no page to read).
  */
 export class InvalidStateError extends SafariConnectorError {
     public constructor(message: string, data?: unknown) {

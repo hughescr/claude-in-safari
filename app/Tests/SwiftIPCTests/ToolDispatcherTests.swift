@@ -1477,18 +1477,18 @@ final class ToolDispatcherTests: XCTestCase {
         XCTAssertEqual(bridge.scrolls[0].deltaY, 300,
                        "down+amount 3 → deltaY = +(100 * 3) = +300")
         XCTAssertEqual(bridge.scrolls[0].targetPid, Self.stubSafariPid)
-        // Result-shape parity: native scroll must report the DOM-convention
-        // pixel deltas as scrolledX/scrolledY (NOT the CGEvent-inverted values
-        // the bridge posts), matching the JS fallback so the shape is
-        // focus-independent.
+        // Native scroll posts a wheel event whose effect is asynchronous, so
+        // the distance the page moved is not known when the call returns:
+        // the result carries no scrolledX/scrolledY (the JS path reports the
+        // offset it applied synchronously), and no other distance either.
         guard case let .object(obj) = result else {
             XCTFail("scroll result must be an object"); return
         }
         XCTAssertEqual(obj["method"], .string("native"))
-        XCTAssertEqual(obj["scrolledX"], .int(0),
-                       "native scroll must report scrolledX (DOM-convention delta)")
-        XCTAssertEqual(obj["scrolledY"], .int(300),
-                       "native scroll must report scrolledY (DOM-convention delta)")
+        XCTAssertEqual(obj["ok"], .bool(true))
+        XCTAssertEqual(obj["action"], .string("scroll"))
+        XCTAssertEqual(Set(obj.keys), ["ok", "action", "tabId", "method"],
+                       "native scroll states no distance: nothing observed it")
     }
 
     /// scroll "up" on fast-path → negative deltaY (scroll up).

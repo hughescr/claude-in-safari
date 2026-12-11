@@ -20,7 +20,7 @@
  * `globalThis.__csc_ref_registry__v3` is invisible to hostile pages.
  */
 
-import { InternalError, InvalidParamsError, TabNotFoundError } from '../../errors';
+import { InternalError, InvalidParamsError, InvalidStateError, TabNotFoundError } from '../../errors';
 import {
     type ExecuteScriptBrowserApi,
     FULL_OUTPUT_MAX,
@@ -413,9 +413,21 @@ async function tabLoadState(deps: DomHandlerDeps, tabId: number): Promise<TabLoa
         }
         throw err;
     }
+    return loadStateOf(tab);
+}
+
+/** The `status` and `url` of a probed tab; `tabUrl` is `''` when the tab reports none. */
+function loadStateOf(tab: object): TabLoadState {
     const { status, url } = tab as { status?: unknown, url?: unknown };
     return { loading: status === 'loading', tabUrl: typeof url === 'string' ? url : '' };
 }
+
+/**
+ * `data.reason` of the snapshot hop's refusal of a tab with no page (see
+ * {@link readSnapshot}). Mirrored by `ToolDispatcher.noPageReason` in the app,
+ * which reads it to say so in `pageDiff`.
+ */
+const NO_PAGE_REASON = 'no_page';
 
 /**
  * The app's page-diff snapshot hop: the whole page (`filter: 'all'`, the
@@ -425,17 +437,28 @@ async function tabLoadState(deps: DomHandlerDeps, tabId: number): Promise<TabLoa
  * snapshot, and `unchanged: true` is returned instead of the lines.
  *
  * The tab is read twice through the one shared probe (`requireTab`): before
- * the allocation turn, only for its existence, so a tab that is already gone
- * is `tab_not_found` without the turn raising the ref mark by `read_page`'s
- * reserve (a walk that fails in the page does raise it: Safari's rejection
- * does not prove the page numbered nothing); then inside the turn, right
- * after the walk, for its `status` and `url`, so the URL reported is never
- * older than the document walked. A tab that closes between the walk and
- * the second read is `tab_not_found` too, after the turn has folded in the
- * walk's counter.
+ * the allocation turn, for its existence and its URL, so a tab that is
+ * already gone is `tab_not_found`, and a tab that reports no URL (a new tab
+ * or start page, which Safari will not run a script in) is `invalid_state`
+ * with `data.reason` {@link NO_PAGE_REASON}, both without injecting anything
+ * and without the turn raising the ref mark by `read_page`'s reserve (a walk
+ * that fails in the page does raise it: Safari's rejection does not prove the
+ * page numbered nothing); then inside the turn, right after the walk, for its
+ * `status` and `url`, so the URL reported is never older than the document
+ * walked. A tab that closes between the walk and the second read is
+ * `tab_not_found` too, after the turn has folded in the walk's counter.
+ *
+ * Only an empty or missing URL counts as no page: any URL, `about:blank`
+ * included, takes the normal path.
  */
 async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string | undefined): Promise<ReadPageSnapshot> {
-    await requireTab(deps.browser.tabs, 'read_page', tabId);
+    const probed = await requireTab(deps.browser.tabs, 'read_page', tabId);
+    if(loadStateOf(probed).tabUrl === '') {
+        throw new InvalidStateError(
+            `read_page: tab ${tabId.toString()} has no page to read (it reports no URL)`,
+            { reason: NO_PAGE_REASON, tabId }
+        );
+    }
     const { walked, tab } = await deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
         const result = await walkInTurn(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined }, hwm);
         return { walked: result, tab: await tabLoadState(deps, tabId), counter: result.counter };

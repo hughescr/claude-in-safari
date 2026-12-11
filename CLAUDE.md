@@ -153,7 +153,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 756 tests across 39 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 761 tests across 39 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -527,8 +527,10 @@ sandboxed-TCC permission model are documented in
   with the internal `_snapshot` / `_since` sentinels and an 8 s response
   timeout (`dispatchViaSafari(…, timeout:)`; a failed first send still goes
   through the launch-and-retry path); the extension probes the tab's
-  existence (`requireTab`, before the turn: a missing tab burns no ref
-  reserve), walks the whole page as an allocation with the short
+  existence and URL (`requireTab`, before the turn: a missing tab, or one
+  that reports no URL — a new tab: `invalid_state` with `data.reason`
+  `no_page`, which the app turns into `[diff skipped: the tab has no page to
+  read]` — burns no ref reserve), walks the whole page as an allocation with the short
   `SNAPSHOT_LIMITS` (`RefHwmCallLimits`, budget mirrored as
   `SNAPSHOT_TURN_BUDGET_MS`), reads `loading` / `tabUrl` through the same
   probe inside the turn right after the walk, and prints it one node per line

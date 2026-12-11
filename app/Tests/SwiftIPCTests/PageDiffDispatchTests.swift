@@ -47,6 +47,9 @@ final class PageDiffDispatchTests: XCTestCase {
     enum Answer {
         case page(Page)
         case error(MailboxErrorCode)
+        /// The extension's refusal of a tab that reports no URL:
+        /// `invalid_state` with `data.reason` `no_page`.
+        case noPage
     }
 
     /// Answers the dispatcher's hops and records them in order: `snapshot
@@ -94,6 +97,10 @@ final class PageDiffDispatchTests: XCTestCase {
             case .error(let code)?:
                 if code == .mailboxTimeout { throw ToolDispatcher.DispatchError.mailboxTimeout("Tool read_page did not respond within 8s") }
                 throw ToolDispatcher.DispatchError.toolError(code, "failed", nil, nil)
+            case .noPage?:
+                throw ToolDispatcher.DispatchError.toolError(
+                    .invalidState, "read_page: tab \(tabId) has no page to read (it reports no URL)", nil,
+                    .object(["reason": .string("no_page"), "tabId": .int(tabId)]))
             case .page(let page)?:
                 var result: [String: JSONValue] = [
                     "lineCount":  .int(Int64(page.lines.count)),
@@ -374,6 +381,50 @@ final class PageDiffDispatchTests: XCTestCase {
             XCTAssertEqual(fake.events, ["snapshot 7", "form_input"], expected)
             XCTAssertEqual(pageDiff(result), "[diff skipped: could not read the page before the action (\(expected))]")
         }
+    }
+
+    /// A tab with no page (a new tab): the action still runs, the note says
+    /// so, and there is no "after" hop.
+    func testBeforeFindsNoPage_skipNoteSaysSo_noAfterHop() async throws {
+        let fake = FakeExtension([7: [.noPage]])
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input"])
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab has no page to read]")
+    }
+
+    /// A batch that starts on a new tab: its one diff is the same note.
+    func testBatchOnATabWithNoPage_skipNote() async throws {
+        let fake = FakeExtension([7: [.noPage]])
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            .object(["name": .string("navigate"), "input": .object(["url": .string("https://page.test/"), "tabId": .int(7)])]),
+            formInputStep(tab: 7)
+        ])]))
+        XCTAssertEqual(fake.events, ["snapshot 7", "navigate", "form_input"])
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab has no page to read]")
+    }
+
+    /// Only `invalid_state` carrying `data.reason` `no_page` is the no-page
+    /// refusal; any other `invalid_state` is an ordinary failed hop.
+    func testOtherInvalidState_isAnOrdinaryFailedHop() async throws {
+        let fake = FakeExtension([7: [.error(.invalidState)]])
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(result), "[diff skipped: could not read the page before the action (invalid_state)]")
+    }
+
+    func testIsNoPageRefusal_decidesOnCodeAndReasonNeverOnTheMessage() {
+        let data = JSONValue.object(["reason": .string("no_page")])
+        XCTAssertTrue(ToolDispatcher.isNoPageRefusal(.toolError(.invalidState, "m", nil, data)))
+        XCTAssertFalse(ToolDispatcher.isNoPageRefusal(.toolError(.internalError, "m", nil, data)))
+        XCTAssertFalse(ToolDispatcher.isNoPageRefusal(.toolError(.invalidState, "no_page", nil, nil)))
+        XCTAssertFalse(ToolDispatcher.isNoPageRefusal(.toolError(.invalidState, "m", nil, .object(["reason": .string("other")]))))
+    }
+
+    /// The page went away during the action (a start page, say): the note
+    /// says so.
+    func testAfterFindsNoPage_skipNoteSaysSo() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .noPage]])
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab has no page to read after the action]")
     }
 
     func testAfterFails_skipNoteWithItsCode() async throws {

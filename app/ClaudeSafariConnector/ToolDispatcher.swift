@@ -2235,16 +2235,14 @@ final class ToolDispatcher: @unchecked Sendable {
             // `do/catch` → JS fallback). `scroll`/`hover` ignore modifiers
             // (they carry none on the wire).
             let modifiers = try parseModifiers(obj["modifiers"])
-            // Contract success fields the native fast-path must return so its
-            // result shape is IDENTICAL to the JS synthetic fallback (and the
-            // contract fixtures) regardless of window focus: the click family
-            // and `hover` report `clicked:true` / `hovered:true`, `scroll`
-            // reports the DOM-convention pixel deltas as `scrolledX/scrolledY`.
-            // A trusted HID-tap event DID perform the action, so reporting
-            // success here is truthful. `method:"native"` is added below to
-            // discriminate the trusted path. Captured here so it can be folded
-            // into the `extra` payload after the dispatch switch.
-            var scrollDeltaForResult: (x: Int, y: Int)?
+            // Success fields the native fast-path returns: the click family
+            // and `hover` report `clicked:true` / `hovered:true`. A trusted
+            // HID-tap event DID post, so reporting that is truthful.
+            // `scroll` reports no distance: the wheel event is delivered
+            // asynchronously and nothing here observes how far (or whether)
+            // the page moved, so `scrolledX` / `scrolledY` (which the JS
+            // synthetic path reports) are absent on this path.
+            // `method:"native"` is added below to discriminate the trusted path.
             switch action {
             case "left_click":
                 try await bridge.leftClick(at: screenCoordinate, modifiers: modifiers, targetPid: pid)
@@ -2306,10 +2304,6 @@ final class ToolDispatcher: @unchecked Sendable {
                     return nil
                 }
                 try await bridge.scroll(at: screenCoordinate, deltaX: deltaX, deltaY: deltaY, targetPid: pid)
-                // Report the DOM-convention deltas (NOT the CGEvent-inverted
-                // values the bridge posts), matching the JS path's
-                // `{scrolledX, scrolledY}`.
-                scrollDeltaForResult = (x: deltaX, y: deltaY)
             default:
                 // Should not happen given the caller's switch.
                 return nil
@@ -2318,7 +2312,7 @@ final class ToolDispatcher: @unchecked Sendable {
             return successPayload(
                 obj: obj,
                 action: action,
-                extra: mouseSuccessFields(action: action, obj: obj, scrollDelta: scrollDeltaForResult)
+                extra: mouseSuccessFields(action: action, obj: obj)
             )
         } catch {
             mouseLogger.warning("\(action, privacy: .public): gate6 error — \(String(describing: error), privacy: .public); JS fallback")
@@ -3057,9 +3051,7 @@ final class ToolDispatcher: @unchecked Sendable {
     // MARK: - Native dispatch helpers
 
     /// Build the per-action `extra` success fields for the native mouse
-    /// fast-path so its result shape is IDENTICAL to the JS synthetic
-    /// fallback (and the `computer.json` contract fixtures) regardless of
-    /// window focus. Always includes `method:"native"` (the trusted-path
+    /// fast-path. Always includes `method:"native"` (the trusted-path
     /// discriminator) plus the contract success field(s):
     ///
     ///   - click family (`left_click`/`right_click`/`double_click`/
@@ -3068,18 +3060,18 @@ final class ToolDispatcher: @unchecked Sendable {
     ///     carry no `coordinate` on the wire, mirroring the JS handler which
     ///     only echoes `coordinate` when present).
     ///   - `hover`: `hovered:true`.
-    ///   - `scroll`: `scrolledX`/`scrolledY` (DOM-convention pixel deltas,
-    ///     passed in via `scrollDelta`).
+    ///   - `scroll`: none. The JS path's `scrolledX`/`scrolledY` are absent:
+    ///     the wheel event is delivered asynchronously, so the distance the
+    ///     page moved is not known when the call returns, and the connector
+    ///     reports nothing it did not observe.
     ///
-    /// A trusted HID-tap event DID perform the action, so reporting success
-    /// here is truthful — the only thing the JS path could add that the
-    /// native path can't is the `visible`/`defaults` introspection of the
-    /// synthetic DOM dispatch, which has no native-event analogue and which
-    /// the contract marks optional.
+    /// A trusted HID-tap event DID post, so reporting that is truthful — the
+    /// only things the JS path adds that the native path can't are the
+    /// `visible`/`defaults` introspection of the synthetic DOM dispatch and
+    /// the scroll deltas.
     private func mouseSuccessFields(
         action: String,
-        obj: [String: JSONValue],
-        scrollDelta: (x: Int, y: Int)?
+        obj: [String: JSONValue]
     ) -> [String: JSONValue] {
         var extra: [String: JSONValue] = ["method": .string("native")]
         switch action {
@@ -3090,11 +3082,6 @@ final class ToolDispatcher: @unchecked Sendable {
             }
         case "hover":
             extra["hovered"] = .bool(true)
-        case "scroll":
-            if let delta = scrollDelta {
-                extra["scrolledX"] = .int(Int64(delta.x))
-                extra["scrolledY"] = .int(Int64(delta.y))
-            }
         default:
             break
         }

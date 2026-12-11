@@ -9,7 +9,8 @@
  * read right before the call and right after it returns (no wait):
  *   - `[diff — N% changed]` then hunks, lines prefixed `- `, `+ ` or two spaces;
  *   - `(no changes when the call returned)`;
- *   - `[diff skipped: <reason>]`, e.g. when the action loaded a new page;
+ *   - `[diff skipped: <reason>]`, e.g. when the action loaded a new page, or
+ *     the tab (a new one) has no page to read;
  *   - the `refId`s on added lines are valid refs.
  * An effect that lands after the call returned is not in its diff.
  * Calls that do not act on a page (`navigate`, …) have no `pageDiff`.
@@ -156,6 +157,34 @@ gatedDescribe('pageDiff', () => {
             }, `${getBaseUrl()}/basic`);
         });
     }
+
+    // A new tab (`tabs_create`) reports no URL and Safari will not script it,
+    // so a batch that starts on one (navigate first) has nothing to read
+    // "before". The note says so, and the failed read burns no ref numbers:
+    // the number a `find` issues after is within a small bound of the one it
+    // issued before (a rejected walk would have raised the mark by 106,484).
+    gatedIt('a batch that starts on a new tab says it has no page to read, and burns no ref numbers', async () => {
+        const basic = `${getBaseUrl()}/basic`;
+        const issued = async (): Promise<number> => withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Basic Page');
+            const found = expectOk(await getClient().callTool('find', { query: 'Next', tabId })) as { matches: { refId: string }[] };
+            const refId = found.matches[0]?.refId ?? '';
+            expect(refId).toMatch(/^ref_\d+$/);
+            return Number(refId.slice('ref_'.length));
+        }, basic);
+        const before = await issued();
+        const data = await withTab(async blank => expectOk(await getClient().callTool('browser_batch', {
+            actions: [
+                { name: 'navigate', input: { url: basic, tabId: blank } },
+                { name: 'find', input: { query: 'Next', tabId: blank } },
+                { name: 'computer', input: { action: 'wait', duration: 1, tabId: blank } },
+            ],
+        })) as DiffData);
+        expect(data.pageDiff).toBe('[diff skipped: the tab has no page to read]');
+        const after = await issued();
+        expect(after).toBeGreaterThan(before);
+        expect(after - before).toBeLessThan(1000);
+    });
 
     gatedIt('navigate has no pageDiff', async () => {
         await withTab(async (tabId) => {

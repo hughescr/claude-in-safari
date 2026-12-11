@@ -610,8 +610,10 @@ const HORIZONTAL: AxisCase = { axis: 'x', forward: 'right', back: 'left', field:
  * One `scroll` call under `pathCase`, anchored at viewport (100, 100) over the
  * 5000×5000 spacer (the native wheel event needs a screen point; the
  * synthetic path uses the same point). Asserts the path discriminator and the
- * reported deltas' direction (DOM convention: down/right positive), then
- * returns the settled page position.
+ * reported deltas: the synthetic path reports the offset it applied in the
+ * direction asked (DOM convention: down/right positive), the native path
+ * reports no distance at all (a wheel event's effect is asynchronous, so none
+ * is observed). Returns the settled page position.
  */
 async function scrollOnce(
     pathCase: PathCase,
@@ -628,9 +630,14 @@ async function scrollOnce(
         tabId,
     }) as Record<string, unknown>;
     expectPathMethod(data, pathCase.expectNative);
-    const sign = direction === axisCase.forward ? 1 : -1;
-    expect(Math.sign(Number(data[axisCase.field]))).toBe(sign);
-    expect(data[axisCase.other]).toBe(0);
+    if(pathCase.expectNative) {
+        expect(data.scrolledX).toBeUndefined();
+        expect(data.scrolledY).toBeUndefined();
+    } else {
+        const sign = direction === axisCase.forward ? 1 : -1;
+        expect(Math.sign(Number(data[axisCase.field]))).toBe(sign);
+        expect(data[axisCase.other]).toBe(0);
+    }
     return settledScroll(tabId, axisCase.axis);
 }
 
