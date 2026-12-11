@@ -32,6 +32,46 @@ function expectSync(value: ReturnType<typeof javascriptInjected>): InjectedJavas
     return value;
 }
 
+describe('javascriptInjected marks every cut it makes', () => {
+    it('keeps an array\'s first 50 items and ends it with a marker naming how many were left out', () => {
+        const result = expectSync(javascriptInjected({ text: 'Array.from({ length: 120 }, (_, i) => i)', maxInlineBytes: CAP }));
+        expect(result.result).toEqual([...Array.from({ length: 50 }, (_, i) => i), '[Truncated: 70 more items]']);
+    });
+
+    it('keeps an object\'s first 50 keys and adds a "[Truncated]" key naming how many were left out', () => {
+        const result = expectSync(javascriptInjected({
+            text:           'Object.fromEntries(Array.from({ length: 80 }, (_, i) => ["k" + i, i]))',
+            maxInlineBytes: CAP,
+        }));
+        expect(result.result).toEqual({
+            ...Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i.toString()}`, i])),
+            '[Truncated]': '30 more keys',
+        });
+    });
+
+    it('adds no marker to an array or object of exactly 50 entries', () => {
+        const array = expectSync(javascriptInjected({ text: 'Array.from({ length: 50 }, (_, i) => i)', maxInlineBytes: CAP }));
+        expect(array.result).toEqual(Array.from({ length: 50 }, (_, i) => i));
+        const object = expectSync(javascriptInjected({
+            text:           'Object.fromEntries(Array.from({ length: 50 }, (_, i) => ["k" + i, i]))',
+            maxInlineBytes: CAP,
+        }));
+        expect(Object.keys(object.result as object)).toHaveLength(50);
+    });
+
+    it('replaces a value nested deeper than 6 levels with "[Truncated]"', () => {
+        const result = expectSync(javascriptInjected({
+            text:           '(() => { let o = { leaf: true }; for (let i = 0; i < 10; i++) { o = { n: o }; } return o; })()',
+            maxInlineBytes: CAP,
+        }));
+        let node: unknown = result.result;
+        for(let level = 0; level < 7; level++) {
+            node = (node as { n: unknown }).n;
+        }
+        expect(node).toBe('[Truncated]');
+    });
+});
+
 describe('javascriptInjected serializeValue defensive guards', () => {
     it('serializes a value with a throwing getter using the [Throwing getter] placeholder', () => {
         // Simulate a return value with a throwing getter. The `text`
@@ -857,10 +897,58 @@ describe('javascriptInjected H-04 CSP fallback', () => {
         expect(result.ok).toBe(false);
         expect(result.via).toBe('script-tag');
         expect(result.error?.name).toBe('EvalError');
-        // The error message names the CSP-block cause.
-        expect(result.error?.message.toLowerCase()).toContain('csp');
+        // The message names both causes (CSP, or code that is not one
+        // expression) and what to do.
+        expect(result.error?.message).toBe(
+            'This page blocks eval, so the code ran as an inline script, and it never reported back: '
+            + "either the page's CSP blocked it, or the code is not a single expression (statements and "
+            + 'declarations need eval). Retry with one expression, e.g. (() => { …; return x; })(); '
+            + 'if that also fails, use read_page, find or get_page_text.'
+        );
         // The script element was still appended (the page just dropped it).
         expect(appendedScripts).toHaveLength(1);
+    });
+
+    it('says the page refused the inline script, and what to use instead, when setting its text throws (Trusted Types)', async () => {
+        const src = javascriptInjected.toString();
+        const { document: fakeDoc } = makeFakeDocument({
+            runScriptBody(): void {
+                // Never reached: the text cannot be set.
+            },
+        });
+        const createElement = fakeDoc.createElement;
+        fakeDoc.createElement = (tag: string): FakeScriptElement => {
+            const el = createElement(tag);
+            Object.defineProperty(el, 'textContent', {
+                get(): string {
+                    return '';
+                },
+                set(): void {
+                    throw new TypeError('This assignment requires a TrustedScript');
+                },
+            });
+            return el;
+        };
+        const forcedEval = (_text: string): never => {
+            throw new EvalError('eval is blocked by the page');
+        };
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval, sonarjs/code-eval -- intentional: page-world isolation simulation
+        const detached = new Function('document', 'eval', 'setTimeout', 'clearTimeout', 'crypto', `return (${src})`)(
+            fakeDoc,
+            forcedEval,
+            globalThis.setTimeout,
+            globalThis.clearTimeout,
+            (globalThis as { crypto?: unknown }).crypto
+        ) as typeof javascriptInjected;
+
+        const result = await detached({ text: '"ok"', maxInlineBytes: CAP });
+        expect(result.ok).toBe(false);
+        expect(result.via).toBe('script-tag');
+        expect(result.error).toEqual({
+            name:    'TypeError',
+            message: 'javascript_tool cannot run code on this page: it blocks eval and refused the inline script '
+              + '(This assignment requires a TrustedScript). Use read_page, find or get_page_text instead.',
+        });
     });
 });
 

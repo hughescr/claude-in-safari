@@ -239,9 +239,9 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         // The handler's literal scorer matches all 25, but caps:
         //   returned = min(matches, FIND_LIMIT)       = 20
         //   total    = min(rawTotal, FIND_LIMIT + 1)  = 21  ("more than 20 exist")
-        // This asserts the documented "returns up to 20 matching elements; if
-        // more than 20 matches exist you'll be notified" contract from the
-        // tool description + the Safari addendum's literal-scoring note.
+        // This asserts the "up to 20 elements" contract of the tool
+        // description and the `total` / `truncated` fields documented in
+        // `docs/PROTOCOL.md`.
         // We assert COUNTS, not which specific refs came back, to stay
         // deterministic under scorer tie-breaking across 25 identical buttons.
         const url = `${getBaseUrl()}/manyrefs`;
@@ -324,7 +324,7 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
     });
 
     gatedIt('read_page over max_chars sends no tree and saves the whole tree, with usable refs, to a file', async () => {
-        // The Safari addendum: output over the limit is NOT an error — the
+        // docs/PROTOCOL.md: output over the limit is NOT an error — the
         // result has no `root`, `truncated: true`, and fullOutputPath /
         // fullOutputBytes / fullOutputTruncated / fullOutputNote for the
         // complete tree saved to a file. The reserved `_fullOutput` side

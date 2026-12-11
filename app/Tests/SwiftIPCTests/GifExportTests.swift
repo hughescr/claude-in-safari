@@ -100,15 +100,6 @@ final class GifExportTests: XCTestCase {
         XCTAssertEqual(ToolDispatcher.gifExportMaxBytes, 50_000_000)
     }
 
-    /// A batched `export` step saves a GIF, and a batch removes no file it
-    /// saved even past that folder's caps, so the `browser_batch` note must
-    /// name the recordings caps, from the policy, as it does the others.
-    func testBatchNoteNamesTheRecordingsCaps() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        let description = try XCTUnwrap(registry.displayDescription(for: "browser_batch"))
-        XCTAssertTrue(description.contains("the 20-file and 250 MB caps for saved GIF recordings"), description)
-    }
-
     // MARK: - Top-level export
 
     func testExport_savesTheGifUnderTheRequestedNameAndReturnsItsPath() throws {

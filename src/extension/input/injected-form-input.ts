@@ -32,8 +32,8 @@
  * Wire-protocol note: the `form_input` handler at the background layer
  * accepts `string | number | boolean | string[]` payloads (see
  * `parseFormInputParams` in `handlers.ts`). The `string[]` branch is a
- * Safari-specific schema extension over upstream `claude-in-chrome`
- * (`docs/PROTOCOL.md` "Safari-specific schema differences") so the multi-
+ * schema addition over the Chrome connector's
+ * (`docs/PROTOCOL.md` "Schema additions") so the multi-
  * select REPLACE-semantics path is reachable from the wire — without it
  * the array path here would be dead code.
  */

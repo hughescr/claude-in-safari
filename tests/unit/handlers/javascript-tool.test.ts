@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, missingTabError } from '../../helpers/mock-browser';
-import { InvalidParamsError, TabNotFoundError } from '@/errors';
+import { InternalError, InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildJavascriptHandler } from '@/extension/input';
 import type { InjectedJavascriptArgs, javascriptInjected } from '@/extension/input/injected-javascript';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
@@ -22,7 +22,7 @@ describe('javascript_tool', () => {
         });
         const handler = buildJavascriptHandler({ browser });
         const result = await handler({ action: 'javascript_exec', text: '1 + 41', tabId: 1 });
-        // The Safari overlay description promises a `method` discriminator
+        // docs/PROTOCOL.md documents a `method` discriminator
         // ("eval" / "csp_fallback"); the handler MUST forward the injected
         // function's `via` mapped onto that wire value. The primary eval path
         // reports `method: "eval"`.
@@ -35,8 +35,7 @@ describe('javascript_tool', () => {
         });
         const handler = buildJavascriptHandler({ browser });
         const result = await handler({ action: 'javascript_exec', text: '"ok"', tabId: 1 });
-        // The Safari-effective description (safariSchemaOverlays in
-        // ToolRegistry.swift) advertises `method: "eval"` for the default
+        // docs/PROTOCOL.md documents `method: "eval"` for the default
         // `(0, eval)(text)` path. Assert the exact wire value, not just shape.
         expect(result.method).toBe('eval');
         expect(result.result).toBe('ok');
@@ -89,14 +88,15 @@ describe('javascript_tool', () => {
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+    it('reports an injection rejection as internal_error, quoting it, when the tab still exists', async () => {
         const rejection = new Error('Extension context invalidated');
         const browser = createMockBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
             executeScriptStub: () => Promise.reject(rejection),
         });
         const err = await buildJavascriptHandler({ browser })({ action: 'javascript_exec', text: '1', tabId: 1 }).catch((e: unknown) => e);
-        expect(err).toBe(rejection);
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toContain('(Extension context invalidated)');
     });
 
     // ─── text length cap (review pass #12 fix #4) ────────────────────────
@@ -128,10 +128,9 @@ describe('javascript_tool', () => {
     //
     // When the injected fn reports `via: 'script-tag'` (the strict-CSP
     // `<script>`-tag fallback), the handler maps that onto the published
-    // `method: "csp_fallback"` wire value. The Safari overlay description
-    // explicitly advertises this discriminator ("eval" / "csp_fallback") so
-    // callers can tell which path executed — so the handler MUST forward it,
-    // not consume it silently.
+    // `method: "csp_fallback"` wire value. docs/PROTOCOL.md documents this
+    // discriminator ("eval" / "csp_fallback") so callers can tell which path
+    // executed — so the handler MUST forward it, not consume it silently.
 
     it('returns the result with method "csp_fallback" when the injected fn used the script-tag fallback (H-04)', async () => {
         const browser = createMockBrowserApi({
@@ -139,8 +138,8 @@ describe('javascript_tool', () => {
         });
         const handler = buildJavascriptHandler({ browser });
         const result = await handler({ action: 'javascript_exec', text: '"csp-bypassed"', tabId: 1 });
-        // `via: 'script-tag'` → wire `method: 'csp_fallback'`, exactly as the
-        // Safari-effective `javascript_tool` description promises.
+        // `via: 'script-tag'` → wire `method: 'csp_fallback'`, exactly as
+        // docs/PROTOCOL.md documents.
         expect(result).toEqual({ result: 'csp-bypassed', method: 'csp_fallback' });
     });
 

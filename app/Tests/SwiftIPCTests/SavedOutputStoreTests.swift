@@ -646,7 +646,8 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(true))
         XCTAssertEqual(obj["fullOutputNote"], .string(ToolDispatcher.overLimitSavedNote(for: "read_page")))
         XCTAssertEqual(obj["fullOutputNote"], .string(
-            "The accessibility tree is not in this reply; it was saved to fullOutputPath. Its refIds are valid: "
+            "The accessibility tree is not in this reply; it was saved to fullOutputPath, a temporary file. "
+                + "Its refIds are valid: "
                 + "pass one as `ref` or `ref_id`. For a smaller tree, call `find`, or `read_page` with `ref_id`, "
                 + "a smaller `depth`, or `filter: \"interactive\"`."))
         XCTAssertEqual(obj["truncated"], .bool(true))
@@ -667,7 +668,8 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "abc and the rest — ünïcode")
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
         XCTAssertEqual(obj["fullOutputNote"], .string(
-            "The result exceeded the inline size limit and was saved to fullOutputPath. To act on something you "
+            "The result exceeded the inline size limit and was saved to fullOutputPath, a temporary file. "
+                + "To act on something you "
                 + "find there, call `find` with its text, or `read_page` to get element refs."))
         XCTAssertNil(obj["_fullOutput"])
         XCTAssertNil(obj["text"])
@@ -690,7 +692,8 @@ final class SavedOutputStoreTests: XCTestCase {
         XCTAssertEqual(obj["fullOutputBytes"], .int(Int64("<html> and the rest — ünïcode".utf8.count)))
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(true))
         XCTAssertEqual(obj["fullOutputNote"], .string(
-            "The result exceeded the inline size limit and was saved to fullOutputPath. Read that file for the "
+            "The result exceeded the inline size limit and was saved to fullOutputPath, a temporary file. "
+                + "Read that file for the "
                 + "value, or re-run with an expression that returns only the part you need."))
         XCTAssertEqual(obj["result"], sentinel, "only the sentinel, no part of the value")
         XCTAssertEqual(obj["method"], .string("eval"))
@@ -1095,7 +1098,7 @@ final class SavedOutputStoreTests: XCTestCase {
         guard case let .object(obj) = result else { return XCTFail("expected an object, got \(result)") }
         let path = tmpDir.appendingPathComponent("screenshots/img_big.png").path
         XCTAssertEqual(obj["path"], .string(path))
-        XCTAssertEqual(obj["imageNote"], .string("Image exceeded the inline size limit and was saved to path."))
+        XCTAssertEqual(obj["imageNote"], .string("Image exceeded the inline size limit and was saved to path, a temporary file."))
         XCTAssertNil(obj["dataUrl"])
         XCTAssertNil(obj["saveError"])
         XCTAssertEqual(obj["imageId"], .string("img_big"), "the rest of the result is kept")
@@ -1346,7 +1349,7 @@ final class SavedOutputStoreTests: XCTestCase {
         }
         XCTAssertEqual(Set(obj.keys), ["total", "tabId", "fullOutputPath", "fullOutputBytes", "fullOutputTruncated",
                                        "fullOutputNote"])
-        XCTAssertEqual(obj["fullOutputNote"], .string("The result exceeded the inline size limit and was saved to fullOutputPath."))
+        XCTAssertEqual(obj["fullOutputNote"], .string("The result exceeded the inline size limit and was saved to fullOutputPath, a temporary file."))
         XCTAssertEqual(obj["fullOutputTruncated"], .bool(false))
         XCTAssertEqual(URL(fileURLWithPath: path).lastPathComponent, "MCPUUID00001-read_network_requests-1700000000000.json")
         let saved = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -1449,7 +1452,8 @@ final class SavedOutputStoreTests: XCTestCase {
         }
         XCTAssertEqual(Set(sobj.keys), ["method", "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote"])
         XCTAssertEqual(sobj["fullOutputNote"], .string(
-            "The result exceeded the inline size limit and was saved to fullOutputPath. Read that file for the "
+            "The result exceeded the inline size limit and was saved to fullOutputPath, a temporary file. "
+                + "Read that file for the "
                 + "value, or re-run with an expression that returns only the part you need."))
     }
 

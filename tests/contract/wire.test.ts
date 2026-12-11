@@ -9,11 +9,11 @@
  *   4. We assert `kind`, `id`, and `ok` match the expected outcome and that
  *      the result/error shape is JSON-serializable.
  *
- * NotSupportedError-only tools (file_upload, upload_image, switch_browser,
- * shortcuts_*) and the export action of gif_creator are exercised on the
- * error path.
+ * The tools the app serves itself (browser_batch, resize_window), whose
+ * extension entries are NotSupportedError stubs, and the export action of
+ * gif_creator are exercised on the error path.
  *
- * The 20-tool coverage assertion at the bottom guarantees this test file
+ * The tool coverage assertion at the bottom guarantees this test file
  * stays exhaustive: a new tool added to `TOOL_NAMES` will fail the count
  * check until a case is added here.
  */
@@ -32,7 +32,6 @@ import {
 import {
     buildComputerHandler,
     buildGifCreatorHandler,
-    buildUploadImageHandler,
     type GifEncoderApi,
     resetGifStateForTesting
 } from '@/extension/capture';
@@ -56,11 +55,7 @@ import {
 } from '@/extension/input';
 import {
     buildBrowserBatchHandler,
-    buildFileUploadHandler,
-    buildResizeWindowHandler,
-    buildShortcutsExecuteHandler,
-    buildShortcutsListHandler,
-    buildSwitchBrowserHandler
+    buildResizeWindowHandler
 } from '@/extension/stubs';
 import {
     buildNavigateHandler,
@@ -431,14 +426,6 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         // available in the test runtime; the wire contract only checks the
         // envelope shape, not pixels.
         computer:              buildComputerHandler({ browser, refHwm, setTimeout: syncSetTimeout, cropImage: dataUrl => Promise.resolve({ dataUrl }) }),
-        file_upload:           buildFileUploadHandler(),
-        // upload_image is now a real ref-only handler. The contract case below
-        // exercises the coordinate arm (still not_supported), so resolveImageBytes
-        // is never consulted — stub it to undefined.
-        upload_image:          buildUploadImageHandler({ browser, refHwm, resolveImageBytes: () => undefined }),
-        switch_browser:        buildSwitchBrowserHandler(),
-        shortcuts_execute:     buildShortcutsExecuteHandler(),
-        shortcuts_list:        buildShortcutsListHandler(),
         browser_batch:         buildBrowserBatchHandler(),
         resize_window:         buildResizeWindowHandler(),
     };
@@ -572,31 +559,16 @@ const CONTRACTS: ToolContract[] = [
                 expect:  { ok: false, errorCode: ErrorCode.RefUnknown },
             },
             {
-                // Safari-specific schema overlay (review pass #14 fix #3):
-                // the `string[]` form is required for `<select multiple>`
-                // REPLACE semantics with multiple selected options. The
-                // upstream snapshot's `value.oneOf` lists 3 arms; the
-                // Safari `safariSchemaOverlays` map in `ToolRegistry.swift`
-                // appends a 4th array arm at `tools/list` time so the
-                // model sees the wider type. The runtime handler's
-                // `isStringArray` accept set is the upstream set ∪ the
-                // Safari extension, which is what makes this contract
-                // case pass through `dispatch()` without rejection.
-                // See `docs/PROTOCOL.md` "Safari-specific schema
-                // differences".
+                // The `string[]` arm of `value` (in the served schema,
+                // `tests/fixtures/tool-schemas.snapshot.json`) is the
+                // `<select multiple>` REPLACE path: exactly the listed
+                // options end up selected. See `docs/PROTOCOL.md`
+                // "Schema additions".
                 name:    'select-multiple-array-value',
                 request: { tool: 'form_input', params: { ref: 'ref_1', value: ['a', 'c'], tabId: 1 } },
                 expect:  { ok: true },
             },
         ],
-    },
-    {
-        tool:  'file_upload',
-        cases: [{
-            name:    'not-supported',
-            request: { tool: 'file_upload', params: { paths: ['/tmp/x'], ref: 'ref_1', tabId: 1 } },
-            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
-        }],
     },
     {
         tool:  'read_console_messages',
@@ -746,48 +718,12 @@ const CONTRACTS: ToolContract[] = [
         }],
     },
     {
-        tool:  'shortcuts_execute',
-        cases: [{
-            name:    'not-supported',
-            request: { tool: 'shortcuts_execute', params: { name: 'Some Shortcut' } },
-            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
-        }],
-    },
-    {
-        tool:  'shortcuts_list',
-        cases: [{
-            name:    'not-supported',
-            request: { tool: 'shortcuts_list', params: {} },
-            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
-        }],
-    },
-    {
         tool:  'browser_batch',
         cases: [{
             // The app runs batches and sends each step as its own request;
             // the extension refuses a stray browser_batch request.
             name:    'runs-in-the-app',
             request: { tool: 'browser_batch', params: { actions: [{ name: 'tabs_context', input: {} }] } },
-            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
-        }],
-    },
-    {
-        tool:  'upload_image',
-        cases: [{
-            // The coordinate (drag-and-drop) arm stays not_supported on Safari;
-            // the ref arm is the real path (covered by the upload-image unit
-            // suite and e2e). Using the coordinate arm here keeps the contract
-            // case dependency-free (no imageId byte store / ref setup).
-            name:    'coordinate-not-supported',
-            request: { tool: 'upload_image', params: { imageId: 'img_x', coordinate: [10, 20], tabId: 1 } },
-            expect:  { ok: false, errorCode: ErrorCode.NotSupported },
-        }],
-    },
-    {
-        tool:  'switch_browser',
-        cases: [{
-            name:    'not-supported',
-            request: { tool: 'switch_browser', params: { browser: 'chrome' } },
             expect:  { ok: false, errorCode: ErrorCode.NotSupported },
         }],
     },

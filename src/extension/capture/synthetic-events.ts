@@ -93,6 +93,43 @@ export function parseModifiers(modifiers: string | undefined): ModifierState {
     return state;
 }
 
+/** The page viewport's size, in CSS pixels. */
+export interface ViewportSize {
+    width:  number
+    height: number
+}
+
+/**
+ * Whether viewport point (`x`, `y`), in CSS pixels, lies inside a viewport of
+ * `size`: `0 <= x < width` and `0 <= y < height`. The one definition, used by
+ * the page check ({@link viewportMiss}) and the error that names the point.
+ */
+export function insideViewport(x: number, y: number, size: ViewportSize): boolean {
+    return x >= 0 && y >= 0 && x < size.width && y < size.height;
+}
+
+/**
+ * The viewport's size when any of `points` (viewport CSS pixels, `[x, y]`)
+ * lies outside it, else `undefined`. Every coordinate-taking pointer action
+ * checks its points with this before it dispatches or reports anything, so no
+ * event, synthetic or real, lands outside the page. When the page hides its
+ * size, nothing is refused.
+ */
+export function viewportMiss(points: readonly (readonly [number, number])[]): ViewportSize | undefined {
+    const width: unknown = globalThis.innerWidth;
+    const height: unknown = globalThis.innerHeight;
+    if(typeof width !== 'number' || typeof height !== 'number') {
+        return undefined;
+    }
+    const size = { width, height };
+    for(const [x, y] of points) {
+        if(!insideViewport(x, y, size)) {
+            return size;
+        }
+    }
+    return undefined;
+}
+
 /**
  * The viewport's top-left corner in screen coordinates. `window.screenX/Y` is
  * the outer-window (title bar) corner; adding the browser-chrome inset makes

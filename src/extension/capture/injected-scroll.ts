@@ -31,12 +31,14 @@ import type { RefLookup, RefRegistryHost } from '../../shared';
 import {
     type ClickKind,
     type InjectedClickDefaults,
+    type ViewportSize,
     clickDownInit,
     dispatchClickSequence,
     dispatchHoverEntry,
     mouseEventInit,
     pointerEventCtor,
-    pointerEventInit
+    pointerEventInit,
+    viewportMiss
 } from './synthetic-events';
 
 export type { InjectedClickDefaults } from './synthetic-events';
@@ -52,8 +54,10 @@ export interface InjectedScrollArgs {
 }
 
 export interface InjectedScrollResult {
-    scrolledX: number
-    scrolledY: number
+    scrolledX:        number
+    scrolledY:        number
+    /** Set, and nothing done, when the anchor is outside the viewport. */
+    outsideViewport?: ViewportSize
 }
 
 /** The scroll offset, in px, of `amount` ticks in `direction`. */
@@ -112,6 +116,12 @@ function scrollableAncestor(start: Element | null, dx: number, dy: number): Elem
  */
 export function scrollInjected(args: InjectedScrollArgs): InjectedScrollResult {
     const win = globalThis;
+    if(typeof args.x === 'number' && typeof args.y === 'number') {
+        const outsideViewport = viewportMiss([[args.x, args.y]]);
+        if(outsideViewport !== undefined) {
+            return { scrolledX: 0, scrolledY: 0, outsideViewport };
+        }
+    }
     const { dx, dy } = scrollDelta(args.direction, args.amount);
 
     const cx = typeof args.x === 'number' ? args.x : win.innerWidth / 2;
@@ -200,15 +210,17 @@ export interface InjectedHoverArgs {
 }
 
 export interface InjectedHoverResult {
-    hovered:  boolean
+    hovered:          boolean
     /**
      * `'element-not-found'` / `'disconnected'` when the ref-bearing variant's
      * lookup misses (the handler maps those to `ref_stale` / `ref_unknown`);
      * `'element-not-found'` also when a coordinate hits nothing.
      */
-    reason?:  string
+    reason?:          string
     /** The registry's counter; ref-bearing variant only. */
-    counter?: number
+    counter?:         number
+    /** Set, and nothing dispatched, when the coordinate is outside the viewport. */
+    outsideViewport?: ViewportSize
 }
 
 /**
@@ -241,6 +253,10 @@ export function hoverInjected(args: InjectedHoverArgs): InjectedHoverResult {
     } else if(typeof args.x === 'number' && typeof args.y === 'number') {
         cx = args.x;
         cy = args.y;
+        const outsideViewport = viewportMiss([[cx, cy]]);
+        if(outsideViewport !== undefined) {
+            return { hovered: false, outsideViewport };
+        }
         el = globalThis.document.elementFromPoint(cx, cy);
     }
     if(el === null) {
@@ -337,10 +353,12 @@ export interface InjectedCoordinateClickArgs {
 }
 
 export interface InjectedCoordinateClickResult {
-    clicked:   boolean
-    visible?:  boolean
-    defaults?: InjectedClickDefaults
-    reason?:   string
+    clicked:          boolean
+    visible?:         boolean
+    defaults?:        InjectedClickDefaults
+    reason?:          string
+    /** Set, and nothing dispatched, when the coordinate is outside the viewport. */
+    outsideViewport?: ViewportSize
 }
 
 /**
@@ -365,6 +383,10 @@ export interface InjectedCoordinateClickResult {
  */
 export function coordinateClickInjected(args: InjectedCoordinateClickArgs): InjectedCoordinateClickResult {
     const { x, y } = args;
+    const outsideViewport = viewportMiss([[x, y]]);
+    if(outsideViewport !== undefined) {
+        return { clicked: false, outsideViewport };
+    }
     const target = globalThis.document.elementFromPoint(x, y);
     // When elementFromPoint returns null (hit on whitespace/transparent area),
     // dispatch on documentElement to mirror real browser behavior.
@@ -392,7 +414,9 @@ export interface InjectedDragArgs {
 }
 
 export interface InjectedDragResult {
-    dragged: boolean
+    dragged:          boolean
+    /** Set, and nothing dispatched, when either end is outside the viewport. */
+    outsideViewport?: ViewportSize
 }
 
 /**
@@ -409,6 +433,10 @@ export interface InjectedDragResult {
  * Events have `isTrusted: false`.
  */
 export function dragInjected(args: InjectedDragArgs): InjectedDragResult {
+    const outsideViewport = viewportMiss([[args.startX, args.startY], [args.endX, args.endY]]);
+    if(outsideViewport !== undefined) {
+        return { dragged: false, outsideViewport };
+    }
     const startTarget = globalThis.document.elementFromPoint(args.startX, args.startY);
     const startEl = startTarget ?? globalThis.document.documentElement;
     const endTarget = globalThis.document.elementFromPoint(args.endX, args.endY);

@@ -11,7 +11,7 @@ import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isolateRefState } from '../../helpers/ref-hwm';
-import { buildComputerHandler, buildUploadImageHandler } from '@/extension/capture';
+import { buildComputerHandler } from '@/extension/capture';
 import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
 
@@ -96,14 +96,6 @@ const ROWS: Row[] = [
         build:      browser => buildFormInputHandler({ browser, refHwm }),
         params:     { ref: 'ref_3', value: 'x', tabId: 1 },
         result:     counter => ({ applied: true, value: 'x', counter }),
-    },
-    {
-        tool:       'upload_image',
-        label:      'upload_image(ref)',
-        allocating: false,
-        build:      browser => buildUploadImageHandler({ browser, refHwm, resolveImageBytes: () => PNG }),
-        params:     { imageId: 'img_1', ref: 'ref_3', tabId: 1 },
-        result:     counter => ({ applied: true, counter }),
     },
     {
         tool:       'computer',

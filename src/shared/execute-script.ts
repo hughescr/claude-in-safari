@@ -10,7 +10,7 @@
  * it must stay an exported top-level function declaration, called only
  * directly.
  */
-import { InvariantViolationError } from '../errors';
+import { InternalError, InvariantViolationError, SafariConnectorError } from '../errors';
 import { type TabsGetApi, requireTab } from './tab-probe';
 
 /** Single-frame `executeScript` result entry. */
@@ -117,8 +117,13 @@ export function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], tool: stri
  *
  * A rejection is mapped here, once, for every caller: the shared existence
  * probe ({@link requireTab}) decides whether the tab is gone. Gone is a
- * `TabNotFoundError` naming `tool`; otherwise the original error is rethrown
- * unchanged. The rejection's message is never read (it is engine-specific).
+ * `TabNotFoundError` naming `tool`. Otherwise Safari refused to run the
+ * script in a tab that exists, almost always because of the page the tab
+ * shows (a browser page, an error page, a redirect step on a bare host):
+ * the rejection becomes an `InternalError` saying so and what to do, its own
+ * text quoted. The rejection's message is only quoted, never decided on (it
+ * is engine-specific). An error that is already a `SafariConnectorError` is
+ * rethrown unchanged.
  */
 export async function callExecuteScript<T, A extends unknown[]>(
     deps: { browser: ExecuteScriptBrowserApi },
@@ -137,6 +142,23 @@ export async function callExecuteScript<T, A extends unknown[]>(
         });
     } catch (err) {
         await requireTab(deps.browser.tabs, tool, tabId);
-        throw err;
+        throw scriptRefusedError(err, tool, tabId);
     }
+}
+
+/**
+ * The error for an `executeScript` rejection in a tab that exists: what went
+ * wrong (Safari's own words quoted) and what to do.
+ */
+function scriptRefusedError(err: unknown, tool: string, tabId: number): Error {
+    if(err instanceof SafariConnectorError) {
+        return err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    return new InternalError(
+        `${tool}: Safari would not run the extension's script in tab ${tabId.toString()} (${detail}). `
+        + 'The tab may show a page extensions cannot script (a browser page, an error page or a redirect step); '
+        + 'navigate it to an ordinary page (for a bare host, a path under it, e.g. /login) and retry.',
+        { tabId, name: err instanceof Error ? err.name : typeof err }
+    );
 }

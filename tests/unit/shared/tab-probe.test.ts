@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from 'bun:test';
 import { missingTabError } from '../../helpers/mock-browser';
-import { ErrorCode, TabNotFoundError } from '@/errors';
+import { ErrorCode, InternalError, InvalidStateError, TabNotFoundError } from '@/errors';
 import { callExecuteScript, requireTab } from '@/shared';
 
 describe('requireTab', () => {
@@ -58,8 +58,21 @@ describe('callExecuteScript rejection mapping', () => {
         expect((err as TabNotFoundError).message).toBe('find: tab 5 not found');
     });
 
-    it('a rejection for a tab that exists is rethrown as the very same error, even when its text is Chrome\'s', async () => {
+    it('a rejection for a tab that exists is an internal_error saying what to do, quoting it, even when its text is Chrome\'s', async () => {
         const rejection = new Error('No tab with id: 5');
+        const deps = browser(() => Promise.resolve({ id: 5 }), rejection);
+        const err = await callExecuteScript(deps, 5, noop, [], 'MAIN', 'find').catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toBe(
+            'find: Safari would not run the extension\'s script in tab 5 (No tab with id: 5). '
+            + 'The tab may show a page extensions cannot script (a browser page, an error page or a redirect step); '
+            + 'navigate it to an ordinary page (for a bare host, a path under it, e.g. /login) and retry.'
+        );
+        expect((err as InternalError).data).toEqual({ tabId: 5, name: 'Error' });
+    });
+
+    it('a typed connector error is rethrown as the very same error', async () => {
+        const rejection = new InvalidStateError('already typed');
         const deps = browser(() => Promise.resolve({ id: 5 }), rejection);
         expect(await callExecuteScript(deps, 5, noop, [], 'MAIN', 'find').catch((e: unknown) => e)).toBe(rejection);
     });

@@ -56,12 +56,23 @@ class FakeElement {
 
 describe('windowScreenOriginInjected', () => {
     it('reports the viewport origin: the outer-window corner plus the chrome inset', () => {
-        expect(detached(windowScreenOriginInjected)()).toEqual({ found: true, screenX: 10, screenY: 91 });
+        expect(detached(windowScreenOriginInjected)({ points: [] })).toEqual({ found: true, screenX: 10, screenY: 91 });
+        // Points on the viewport's edges are inside (0 ≤ x < 1000, 0 ≤ y < 1238).
+        expect(detached(windowScreenOriginInjected)({ points: [[0, 0], [999, 1237]] }))
+            .toEqual({ found: true, screenX: 10, screenY: 91 });
     });
 
     it('omits the origin when the window geometry is hidden', () => {
         root.window = {};
-        expect(detached(windowScreenOriginInjected)()).toEqual({ found: true });
+        expect(detached(windowScreenOriginInjected)({ points: [] })).toEqual({ found: true });
+    });
+
+    it('reports the viewport size and no origin when a point is outside the viewport', () => {
+        const size = { width: 1000, height: 1238 };
+        for(const point of [[10, -1], [-1, 10], [1000, 10], [10, 1238]] as [number, number][]) {
+            expect(detached(windowScreenOriginInjected)({ points: [[5, 5], point] }))
+                .toEqual({ found: true, outsideViewport: size });
+        }
     });
 });
 

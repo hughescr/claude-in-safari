@@ -1085,7 +1085,8 @@ async function exportRecording(
         // a recording whose tab was never the active tab of its window).
         throw new InvalidStateError(
             'gif_creator: export has no frames to encode — start_recording and capture at least one frame first '
-            + '(frames are captured only while the tab is the active tab of its window).',
+            + '(frames are captured only while the tab is the active tab of its window). Frames are also lost when '
+            + "Safari unloads the extension's background page after a while idle: export soon after stop_recording.",
             { tool: 'gif_creator', action: 'export', tabId: params.tabId, frameCount: 0 }
         );
     }

@@ -10,8 +10,6 @@ Each step is annotated:
 - **[OK]** expected to work.
 - **[PERM]** requires a one-time permission grant.
 - **[PARTIAL]** works with a known limitation; see notes.
-- **[STUB]** not supported; included so you can confirm the
-  rejection is wired through correctly.
 
 ## Quick install (notarized) — recommended
 
@@ -324,7 +322,7 @@ Returns the visible text of the current page.
 Use mcp__claude-in-safari__javascript_tool { "action": "javascript_exec", "text": "1 + 1", "tabId": <id> }
 ```
 
-Returns `{ "result": 2, "method": "eval", "pageDiff": "(no changes)" }`.
+Returns `{ "result": 2, "method": "eval", "pageDiff": "(no changes when the call returned)" }`.
 This exercises the content-script eval path (and, through `pageDiff`, the
 `read_page` `_snapshot` hop before and after it; see §22).
 
@@ -437,18 +435,18 @@ Expected:
 
 Re-grant Accessibility and relaunch the .app afterwards.
 
-## 15. Stubs — should reject cleanly [STUB]
+## 15. Out-of-viewport coordinates are refused [OK]
 
 ```text
-Use mcp__claude-in-safari__file_upload      # NotSupported
-Use mcp__claude-in-safari__switch_browser   # NotSupported (single-browser connector)
-Use mcp__claude-in-safari__shortcuts_list   # NotSupported
-Use mcp__claude-in-safari__shortcuts_execute # NotSupported
-Use mcp__claude-in-safari__upload_image { "coordinate": [10, 10], ... }  # NotSupported (the `ref` form works)
+Use mcp__claude-in-safari__computer { "action": "left_click", "coordinate": [10, -5], "tabId": <id> }
 ```
 
-Each returns a `tool_response` with `ok: false` and `error.code: "not_supported"`.
-See the README's Tools table.
+Expected: an `invalid_params` error, `computer.left_click: coordinate (10, -5)
+is outside the viewport (<w>×<h> CSS pixels); scroll the target into view or
+use its ref.`, with `data.viewport` set. Nothing is clicked, with Safari
+frontmost or not, and the mouse pointer does not move. A coordinate inside the
+viewport still clicks. See `docs/PROTOCOL.md` "`computer` coordinates and the
+viewport guard".
 
 ## 16. Logs surface in the UI [OK]
 
@@ -523,7 +521,7 @@ Expected:
 If the 10 oldest requests appear instead of the 10 newest, the
 `slice(-N)` tail-selection logic regressed.
 
-## 20. Safari addenda appear on `tools/list` [OK]
+## 20. `tools/list` serves the snapshot [OK]
 
 ```text
 Use mcp__claude-in-safari__tabs_context  (then inspect the MCP tool list)
@@ -541,29 +539,12 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
 > needs the registered SMAppService worker — see §21.
 
 Expected:
-- The response includes tools with a "Safari note" addendum appended to
-  their description. The authoritative list is
-  `ToolRegistry.safariDescriptionAddenda` in
-  `app/ClaudeSafariConnector/ToolRegistry.swift`; it covers 16 tools:
-  `browser_batch`, `computer`, `file_upload`, `find`, `get_page_text`,
-  `gif_creator`, `javascript_tool`, `navigate`, `read_network_requests`,
-  `read_page`, `resize_window`, `shortcuts_execute`, `shortcuts_list`,
-  `switch_browser`, `tabs_context`, `upload_image`.
-- Each note is separated from the upstream description by a blank
-  line and begins with `**Safari note**:`.
-- The other four tools (`form_input`, `read_console_messages`,
-  `tabs_create`, `tabs_close`) get a `**Safari note**:` holding only the
-  shared sentences: the inline-limit sentence (`ToolRegistry.inlineLimitNote`),
-  which every tool's note ends with, and, for `form_input`, the `pageDiff`
-  sentences before it.
-- The tools whose calls can carry `pageDiff` (`computer`, `form_input`,
-  `upload_image`, `javascript_tool`, `resize_window`) and
-  `browser_batch` have the shared `pageDiff` sentences
-  (`ToolRegistry.pageDiffNote`) just before the inline-limit sentence; no
-  other tool mentions `pageDiff`.
-
-If a tool is missing its addendum, `ToolRegistry.safariDescriptionAddenda`
-was not populated for that entry or `applyAddendum` is failing silently.
+- `tools/list` returns 15 tools: `navigate`, `tabs_create`, `tabs_close`,
+  `tabs_context`, `read_page`, `get_page_text`, `find`, `javascript_tool`,
+  `form_input`, `read_console_messages`, `read_network_requests`,
+  `gif_creator`, `computer`, `resize_window`, `browser_batch`.
+- Each tool's `description` and `inputSchema` equal the entry of the same name
+  in `tests/fixtures/tool-schemas.snapshot.json`, unchanged.
 
 ## 21. TCC re-attribution: shim → SMAppService worker [PERM / RELEASE GATE]
 
@@ -708,7 +689,7 @@ Expected:
 - `form_input`: `pageDiff` starts `[diff — N% changed]`, and the checkbox's
   line appears as a `- ` line with `"state":{"checked":false}` followed by a
   `+ ` line with `"state":{"checked":true}`.
-- `wait`: `pageDiff` is `(no changes)` on a static page.
+- `wait`: `pageDiff` is `(no changes when the call returned)` on a static page.
 - `navigate`: no `pageDiff` field.
 - Clicking a link with `computer` `left_click`: `pageDiff` is one of its forms
   (which one depends on how far the navigation got by the "after" read, e.g.

@@ -7,10 +7,12 @@ as a single sandboxed `.app`, signed with a Developer ID, notarized, and
 installed to `/Applications` by `app/scripts/build-and-install.sh`. The
 `.app` embeds a Safari Web
 Extension (`.appex`) and the main binary doubles as the stdio MCP
-server. It exposes 20 tools whose names and schemas exactly mirror
-`mcp__claude-in-chrome__*`; the only externally visible difference is
-the prefix swap to `mcp__claude-in-safari__*` at the MCP-server
-registration layer.
+server. It exposes 15 of the `mcp__claude-in-chrome__*` tools under the
+`mcp__claude-in-safari__*` prefix: their names and parameter schemas match
+the Chrome connector's (so callers trained on it send the same calls); their
+descriptions are the project's own, minimal and budget-tested. The Chrome
+connector's `upload_image`, `file_upload`, `switch_browser`,
+`shortcuts_list` and `shortcuts_execute` are not served.
 
 ## Two-language layout
 
@@ -89,25 +91,33 @@ documentation.
 
 ## Tool surface
 
-20 tools, registered in
+15 tools, registered in
 [`src/extension/background/dispatch.ts`](src/extension/background/dispatch.ts)
 via `buildProductionRegistry`. The closed set of names lives in
 [`src/shared/protocol.ts`](src/shared/protocol.ts) (`TOOL_NAMES`).
 
-The schema snapshot used by both languages is
-[`tests/fixtures/tool-schemas.snapshot.json`](tests/fixtures/tool-schemas.snapshot.json),
-loaded by:
+[`tests/fixtures/tool-schemas.snapshot.json`](tests/fixtures/tool-schemas.snapshot.json)
+is the ONE source of every served tool: name, description, input schema.
+The Swift side loads it from the .app bundle's Resources
+(`tool-schemas.snapshot.json`, copied in by `project.yml`) and serves it
+exactly as it is (`tools/list`, and `ToolRegistry.argumentProblem`
+validates every call against the same schema); the TS side imports it in
+`protocol.ts`. Never add description text, notes or schema changes
+anywhere else.
 
-- the TS side via `import ... with { type: 'json' }` in `protocol.ts`;
-- the Swift side from the .app bundle's Resources at runtime
-  (`tool-schemas.snapshot.json`, copied in by `project.yml`).
-
-The snapshot is character-for-character verbatim from the upstream
-`mcp__claude-in-chrome__*` tools. Renaming the prefix to
-`mcp__claude-in-safari__*` happens **only** at the MCP-server
-registration layer (Swift `MCPServer.swift`); descriptions, schemas,
-and parameter shapes pass through untouched so models trained on the
-Chrome connector work without prompt changes.
+- **Names and schemas** (tool names, parameter names, types, enums, bounds,
+  `required`, nesting) match the Chrome connector's, plus two additions:
+  `read_network_requests.details` and the `string[]` arm of
+  `form_input.value`. `tests/schemas/tool-schemas.test.ts` pins them against
+  the frozen `tests/fixtures/tool-structure.json`; change that fixture only
+  on purpose.
+- **Descriptions** are the project's own: what a tool does, and what a
+  parameter means only where a model could not guess. No response formats,
+  shared notes, constraints whose violation returns an informative error, or
+  history; a parameter that needs nothing has no description. Results and
+  errors explain themselves instead. The same test caps all descriptions
+  together at 3,500 characters: shorten, never raise the cap. Detail an
+  agent or maintainer still needs lives in `docs/PROTOCOL.md`.
 
 ## Module boundaries (TS)
 
@@ -139,7 +149,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 762 tests across 38 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 745 tests across 38 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -362,7 +372,12 @@ sandboxed-TCC permission model are documented in
   round-trip falls through to the JS synthetic fallback instead of
   freezing the mouse path); the resolve hop must also not report the
   target `visible:false` (a zero-area element is a predicate miss, served
-  by the JS path). On a match, mouse events are delivered via
+  by the JS path). A coordinate outside the page viewport is never
+  translated: every coordinate-taking injected function (the resolve hop's
+  `windowScreenOriginInjected` included) checks its points with
+  `viewportMiss` (`capture/synthetic-events.ts`) before acting, and the
+  handler's `rejectOutsideViewport` turns that into `invalid_params`, so no
+  real or synthetic event lands outside the page. On a match, mouse events are delivered via
   the HID event tap (`event.post(tap: .cghidEventTap)`, `isTrusted: true`)
   to the frontmost Safari window. The HID tap is required because
   `CGEvent.postToPid` does not reliably deliver mouse events into WebKit's
@@ -414,7 +429,9 @@ sandboxed-TCC permission model are documented in
   closed-function check. Tests: `tests/tools/inline-injected-helpers.test.ts`
   and `tests/tools/injected-call-sites.test.ts`.
 - **Add a tool** — start at `src/shared/protocol.ts` (`TOOL_NAMES`),
-  the snapshot, and `src/extension/background/dispatch.ts`. Then a
+  the snapshot (description within the budget) and
+  `tests/fixtures/tool-structure.json`, and
+  `src/extension/background/dispatch.ts`. Then a
   fixture under `tests/contract/fixtures/<tool>.json` and a case in
   `tests/contract/wire.test.ts`. See `docs/PROTOCOL.md` "Adding a new
   tool".
@@ -583,8 +600,8 @@ sandboxed-TCC permission model are documented in
   `saveScreenshotToDisk` (with or without `save_to_disk`) and loses its
   `dataUrl`, gaining `path` + `imageNote`, so the lifter only ever sees
   images that fit. See `docs/PROTOCOL.md` "Result data: inline image limit".
-  Every tool's served description ends with the one shared
-  `ToolRegistry.inlineLimitNote`, appended by `applyAddendum`.
+  Every note that names a saved file says the file is temporary (all three
+  stores prune), so no description has to.
 - **Shim / SMAppService worker (TCC attribution)** — the launch
   discriminator is `App.swift main()`; the shim is `MCPShim.swift`; the
   demand-launched multiplex worker + per-session quartet + idle-exit is

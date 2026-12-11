@@ -223,8 +223,8 @@ describe('read_console_messages — injected matcher', () => {
     });
 
     it('propagates a VALID-pattern + worker-runtime-error as not_supported/regex_worker (NOT invalid_params)', async () => {
-        // The description tells the model to ALWAYS pass `pattern` (it is the
-        // filter), so a perfectly valid pattern whose off-thread match could not
+        // `pattern` is the filter a model passes, so a perfectly valid
+        // pattern whose off-thread match could not
         // RUN — the regex worker was constructed but errored at runtime — must
         // surface as the documented `regex_worker` DEGRADATION, never as a
         // bad-parameter error. This emulates `workerErroredError` (the production

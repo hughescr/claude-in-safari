@@ -1,8 +1,9 @@
 /**
  * Tool catalog & schema lookup.
  *
- * Reads the upstream snapshot pinned at
- * `tests/fixtures/tool-schemas.snapshot.json` to produce:
+ * Reads the tool definitions in `tests/fixtures/tool-schemas.snapshot.json`
+ * (the one source of the served names, descriptions and input schemas; the
+ * app serves the same file) to produce:
  *   - {@link TOOL_NAMES}      — the closed set of tools we accept on the wire
  *   - {@link ToolName}        — a literal-union TS type for static checks
  *   - {@link getInputSchema} — raw JSON-Schema fragment for runtime validation
@@ -54,9 +55,7 @@ interface SnapshotTool {
 }
 
 interface Snapshot {
-    capturedAt: string
-    namespace:  string
-    tools:      readonly SnapshotTool[]
+    tools: readonly SnapshotTool[]
 }
 
 const typedSnapshot: Snapshot = snapshot;
@@ -77,17 +76,12 @@ export const TOOL_NAMES = [
     'find',
     'javascript_tool',
     'form_input',
-    'file_upload',
     'read_console_messages',
     'read_network_requests',
     'gif_creator',
     'computer',
     'resize_window',
-    'shortcuts_execute',
-    'shortcuts_list',
     'browser_batch',
-    'upload_image',
-    'switch_browser',
 ] as const satisfies readonly string[];
 
 /**

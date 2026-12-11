@@ -11,7 +11,7 @@
  *
  * ## The published contract these tests assert
  *
- * The `computer` Safari note (`app/ClaudeSafariConnector/ToolRegistry.swift`):
+ * The `computer` tool as `docs/PROTOCOL.md` documents it:
  *   - mouse actions (the click family, `hover`, `scroll`, `left_click_drag`)
  *     are dual-path: trusted CGEvents (`isTrusted: true`, result
  *     `method: "native"`) when Safari is the key window and its front tab is
@@ -306,9 +306,8 @@ function formInputSelectTest(): void {
  * The Safari-only `string[]` arm: set TWO options on a `<select multiple>` in
  * one call (REPLACE semantics) and read back the selected option values. This
  * is a prime regression target — the array form is reachable only because
- * `ToolRegistry.swift` overlays the schema and `handlers.ts` accepts `string[]`
- * at the boundary; the snapshot itself stays upstream-verbatim
- * (string|number|boolean).
+ * the served schema (`tests/fixtures/tool-schemas.snapshot.json`) declares it
+ * and `handlers.ts` accepts `string[]` at the boundary.
  */
 function formInputSelectMultipleTest(): void {
     gatedIt('selects multiple options on <select multiple> (string[] arm) and fires change', async () => {

@@ -9,7 +9,7 @@
  * `src/extension/dom/injected-ref-registry.ts`, the one copy of its code):
  * an element gets its number the first time any tool
  * reports it and keeps it for as long as it exists. Consumer tools
- * (`form_input`, `computer` ref actions, `scroll_to`, `upload_image`,
+ * (`form_input`, `computer` ref actions, `scroll_to`,
  * `read_page(ref_id)`) pass `N` back into the page, which looks the element
  * up directly. There is no background translation table.
  *
@@ -46,7 +46,7 @@ import { InvalidRefError, RefStaleError, RefUnknownError } from '../errors';
  * `ref_<digits>` may pass.
  *
  * This is the single source of truth for the format; ext-dom and the per-tool
- * handlers in ext-input / ext-capture / ext-stubs all consume it via
+ * handlers in ext-input / ext-capture all consume it via
  * {@link validateRefId}.
  */
 export const REF_ID_PATTERN = /^ref_\d+$/;

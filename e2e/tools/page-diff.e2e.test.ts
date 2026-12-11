@@ -3,12 +3,12 @@
  *
  * The contract (`docs/PROTOCOL.md` "Result data: page diff"): a call that
  * acts on a page (`computer` click family, `hover`, `scroll`, `scroll_to`,
- * `type`, `key`, `wait`, `left_click_drag`; `form_input`, `upload_image`,
+ * `type`, `key`, `wait`, `left_click_drag`; `form_input`,
  * `javascript_tool`, `resize_window`; a `browser_batch` with such a step)
  * returns `pageDiff`, the whole element tree at full depth, one node per line,
  * read right before the call and right after it returns (no wait):
  *   - `[diff — N% changed]` then hunks, lines prefixed `- `, `+ ` or two spaces;
- *   - `(no changes)`;
+ *   - `(no changes when the call returned)`;
  *   - `[diff skipped: <reason>]`, e.g. when the action loaded a new page;
  *   - the `refId`s on added lines are valid refs.
  * An effect that lands after the call returned is not in its diff.
@@ -58,11 +58,11 @@ gatedDescribe('pageDiff', () => {
         }, `${getBaseUrl()}/form`);
     });
 
-    gatedIt('wait on a static page gives (no changes)', async () => {
+    gatedIt('wait on a static page gives (no changes when the call returned)', async () => {
         await withTab(async (tabId) => {
             await waitForTitle(tabId, 'E2E Basic Page');
             const data = expectOk(await getClient().callTool('computer', { action: 'wait', duration: 1, tabId })) as DiffData;
-            expect(data.pageDiff).toBe('(no changes)');
+            expect(data.pageDiff).toBe('(no changes when the call returned)');
         }, `${getBaseUrl()}/basic`);
     });
 
@@ -104,7 +104,7 @@ gatedDescribe('pageDiff', () => {
             await waitForTitle(tabId, 'E2E Basic Page');
             const ref = await refByElementId(tabId, 'lnk');
             const data = expectOk(await getClient().callTool('computer', { action: 'left_click', ref, tabId })) as DiffData;
-            expect(data.pageDiff).toMatch(/^(?:\[diff — (?:<1|\d+)% changed[\];]|\(no changes|\[diff skipped: )/);
+            expect(data.pageDiff).toMatch(/^(?:\[diff — (?:<1|\d+)% changed[\];]|\(no changes when the call returned|\[diff skipped: )/);
             await waitForTitle(tabId, 'E2E Basic Page 2');
         }, `${getBaseUrl()}/basic`);
     });

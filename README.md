@@ -133,7 +133,9 @@ appear under the `mcp__claude-in-safari__*` prefix.
 
 ## Tools
 
-20 tools, in five rough categories.
+15 tools. Their names and parameters match the Claude in Chrome connector's;
+their descriptions are this project's own, kept short (see
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) "Tool schemas").
 
 | Tool | Category | Status | Notes |
 | --- | --- | --- | --- |
@@ -152,22 +154,19 @@ appear under the `mcp__claude-in-safari__*` prefix.
 | `gif_creator` | Capture | degraded | Captures the visible viewport, only while the tab is the active tab of its window; no click/label overlays. `export` saves the GIF to a file in the app's Caches (up to 50 MB) and returns its `path`; Safari has no browser download. |
 | `computer` | Capture/Input | mouse fast-path: requires Accessibility; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use a dual-path strategy: trusted CGEvent via HID tap (`isTrusted: true`, `method: "native"`) when Safari is the key window and the tab URL matches; synthetic DOM events (`isTrusted: false`) otherwise. `left_click_drag` uses the same dual-path strategy as the click family. Keyboard (`type`, `key`) always uses native CGEvent (`isTrusted: true`) and requires Accessibility grant; typing and plain keys reach Safari whether or not it is the active app, but a `cmd` chord (e.g. `cmd+a`) takes effect only while Safari is the active app. Input actions run one at a time, so concurrent sessions never interleave events. |
 | `browser_batch` | Misc | implemented | Runs in the app: each step, in order, goes through the same path as that tool called alone (native bridge included); stops at the first error; refuses nested calls and unknown tool names before any step runs. |
-| `upload_image` | Input | implemented | The `ref` form (a file input and an `imageId` from a screenshot or zoom of the current session). The `coordinate` form returns `not_supported`. |
-| `file_upload` | Stub | not supported | Returns `not_supported`; the native bridge does not read host files for the extension. |
-| `switch_browser` | Stub | not applicable | Single-browser connector. |
-| `shortcuts_execute` | Stub | not supported | Returns `not_supported`; there is no macOS Shortcuts bridge. |
-| `shortcuts_list` | Stub | not supported | Same. |
 
 Categories at a glance:
 
 - **Tabs / navigation** — `navigate`, `tabs_create`, `tabs_close`,
   `tabs_context`.
 - **DOM** — `read_page`, `get_page_text`, `find`, `javascript_tool`.
-- **Input** — `form_input` (DOM), `computer` (mouse: trusted CGEvent fast-path when Safari is key window, synthetic DOM fallback; keyboard: native CGEvent), `upload_image`.
+- **Input** — `form_input` (DOM), `computer` (mouse: trusted CGEvent fast-path when Safari is key window, synthetic DOM fallback; keyboard: native CGEvent).
 - **Capture** — `gif_creator`.
 - **Drains** — `read_console_messages`, `read_network_requests`.
 - **Batch / misc** — `browser_batch`, `resize_window`.
-- **Stubs** — `file_upload`, `switch_browser`, `shortcuts_*`.
+
+The Chrome connector's `upload_image`, `file_upload`, `switch_browser`,
+`shortcuts_list` and `shortcuts_execute` are not served.
 
 ## Limitations
 
@@ -206,9 +205,11 @@ Categories at a glance:
   that `type` / `key` use, and the mouse fast-path's front-window URL check
   use it. No tool runs JavaScript through Apple Events, so Safari's "Allow
   JavaScript from Apple Events" setting is not needed.
-- **`file_upload`** is not supported (`not_supported`). `upload_image`
-  works only with a `ref` to a file input; its `coordinate` form returns
-  `not_supported`.
+- **No file uploads.** No tool puts a file into a file input; a click on
+  one opens Safari's file picker on the user's screen.
+- **Coordinates must lie in the page viewport.** A `computer` click, hover,
+  scroll or drag at a point outside it returns `invalid_params` and sends
+  nothing.
 - **Refs belong to one tab's current page.** An element keeps its `ref_N`
   for as long as it stays in the page, and numbers are never reused in any
   tab. A ref sent with another tab's `tabId`, or one issued before a

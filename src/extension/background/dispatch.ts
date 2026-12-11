@@ -46,9 +46,7 @@ import { assertNever } from '../../utils';
 import {
     buildComputerHandler,
     buildGifCreatorHandler,
-    buildUploadImageHandler,
-    type ComputerBrowserApi,
-    resolveImageBytes
+    type ComputerBrowserApi
 } from '../capture';
 import {
     buildFindHandler,
@@ -68,11 +66,7 @@ import {
 } from '../input';
 import {
     buildBrowserBatchHandler,
-    buildFileUploadHandler,
-    buildResizeWindowHandler,
-    buildShortcutsExecuteHandler,
-    buildShortcutsListHandler,
-    buildSwitchBrowserHandler
+    buildResizeWindowHandler
 } from '../stubs';
 import {
     buildNavigateHandler,
@@ -183,21 +177,11 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         gif_creator:           buildGifCreatorHandler({
             browser: deps.browser,
         }),
-        computer:     buildComputerHandler({ browser: deps.browser, refHwm: deps.refHwm }),
-        upload_image: buildUploadImageHandler({
-            browser: deps.browser,
-            refHwm:  deps.refHwm,
-            resolveImageBytes,
-        }),
-        // Stubs awaiting a native-bridge implementation
-        file_upload:       buildFileUploadHandler(),
-        switch_browser:    buildSwitchBrowserHandler(),
-        shortcuts_execute: buildShortcutsExecuteHandler(),
-        shortcuts_list:    buildShortcutsListHandler(),
+        computer:      buildComputerHandler({ browser: deps.browser, refHwm: deps.refHwm }),
         // The app runs batches; each step arrives as its own request.
-        browser_batch:     buildBrowserBatchHandler(),
+        browser_batch: buildBrowserBatchHandler(),
         // The app resizes the window (AppleScript); the extension cannot.
-        resize_window:     buildResizeWindowHandler(),
+        resize_window: buildResizeWindowHandler(),
     };
     return { ...stubs, ...overlay };
 }

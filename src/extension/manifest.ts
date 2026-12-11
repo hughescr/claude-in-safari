@@ -185,7 +185,7 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
         name:             'MCP Connector',
         description:
             'Browser automation for Safari over MCP. '
-            + 'Same tool surface as the Claude in Chrome connector.',
+            + 'Its tools take the same names and parameters as the Claude in Chrome connector\'s.',
         version,
         icons:      iconSet,
         background: {

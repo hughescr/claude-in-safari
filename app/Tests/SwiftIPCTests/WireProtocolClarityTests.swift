@@ -2,12 +2,11 @@ import XCTest
 import CoreGraphics
 @testable import ClaudeSafariConnector
 
-/// Tests for the two wire-protocol clarity fixes:
+/// Tests for:
 ///
-/// 1. `ToolRegistry.applyAddendum` (and the `safariDescriptionAddenda`
-///    map) — the serving-layer description-override mechanism that lets
-///    the model see Safari-correct descriptions while keeping the
-///    snapshot resource (the upstream-pin source of truth) untouched.
+/// 1. `ToolRegistry` — `tools/list` serves the bundled snapshot resource
+///    (`tests/fixtures/tool-schemas.snapshot.json`) exactly as it is, and
+///    every call's arguments are checked against that same schema.
 ///    See `app/ClaudeSafariConnector/ToolRegistry.swift`.
 ///
 /// 2. `ToolDispatcher.mapBridgeError` — the dispatcher emits the
@@ -39,697 +38,76 @@ final class WireProtocolClarityTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Fix 1: description addendum
+    // MARK: - Fix 1: the served tools are the snapshot resource
 
-    /// The `tabs_context` upstream description claims tab-group-scoped
-    /// behavior ("Returns all tab IDs inside the group"); Safari's
-    /// implementation returns ALL tabs in the profile (intentional UX
-    /// win — see `docs/PROTOCOL.md` "Known information leaks"). The
-    /// addendum must be appended so the model has the right mental model.
-    func testTabsContextAddendumIsAppended() throws {
+    /// Every registry entry (what `tools/list` serves: name, description,
+    /// inputSchema) equals its entry in the bundled resource, in order, with
+    /// nothing added to the description or the schema.
+    func testRegistryServesTheSnapshotResourceAsItIs() throws {
         let registry = try ToolRegistry(bundle: .main)
-        guard let resolved = registry.displayDescription(for: "tabs_context") else {
-            XCTFail("tabs_context not found in registry")
+        let url = try XCTUnwrap(Bundle.main.url(forResource: AppConstants.toolSchemasResourceName,
+                                                withExtension: "json"))
+        let file = try JSONDecoder().decode(JSONValue.self, from: Data(contentsOf: url))
+        guard case let .object(root) = file, case let .array(entries)? = root["tools"] else {
+            XCTFail("snapshot resource has no tools array")
             return
         }
-        guard let original = registry.getTool(name: "tabs_context")?.description else {
-            XCTFail("tabs_context definition missing")
-            return
-        }
-        // The original (upstream) description must remain the prefix —
-        // we append, never replace.
-        XCTAssertTrue(
-            resolved.hasPrefix(original),
-            "addendum must preserve the upstream description as prefix"
-        )
-        // The addendum body must be present so the model sees the
-        // Safari-specific clarification.
-        XCTAssertTrue(
-            resolved.contains("ALL open tabs"),
-            "Safari note about returning all profile tabs must be appended"
-        )
-        XCTAssertTrue(
-            resolved.contains("Safari note"),
-            "addendum must be visibly labelled as a Safari-specific note"
-        )
-        // Resolved description must be strictly longer than the upstream
-        // one (proves something was appended, not e.g. a no-op).
-        XCTAssertGreaterThan(resolved.count, original.count)
-    }
-
-    /// `switch_browser` is unsupported on Safari (single-instance — no
-    /// concept of multiple browser windows hosting the extension). The
-    /// addendum tells the model the tool will always return
-    /// `NotSupportedError`.
-    func testSwitchBrowserAddendumIsAppended() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        guard let resolved = registry.displayDescription(for: "switch_browser") else {
-            XCTFail("switch_browser not found in registry")
-            return
-        }
-        XCTAssertTrue(resolved.contains("not supported on Safari"))
-        XCTAssertTrue(resolved.contains("NotSupportedError"))
-    }
-
-    /// Tools without a registered addendum keep the upstream description
-    /// verbatim and get a Safari note holding only the shared inline-limit
-    /// sentence. Picking `tabs_create` because it's a stable always-present
-    /// tool that we have no other Safari-specific note for.
-    func testToolWithoutAddendumGetsOnlyTheSharedInlineLimitNote() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        XCTAssertNil(ToolRegistry.safariDescriptionAddenda["tabs_create"])
-        guard let original = registry.getTool(name: "tabs_create")?.description else {
-            XCTFail("tabs_create definition missing")
-            return
-        }
-        guard let resolved = registry.displayDescription(for: "tabs_create") else {
-            XCTFail("tabs_create not resolved")
-            return
-        }
-        XCTAssertEqual(resolved, original + "\n\n**Safari note**: " + ToolRegistry.inlineLimitNote)
-    }
-
-    /// Every tool's served description states the inline text limit, once,
-    /// at the end of its Safari note (one code path, not per-tool copies).
-    func testEveryToolStatesTheInlineLimitOnce() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        XCTAssertEqual(registry.tools.count, 20)
-        XCTAssertTrue(ToolRegistry.inlineLimitNote.contains("\(ToolDispatcher.maxInlineTextBytes) bytes"))
-        XCTAssertTrue(ToolRegistry.inlineLimitNote.contains("fullOutputPath"))
-        XCTAssertTrue(ToolRegistry.inlineLimitNote.contains("saveError"))
-        for tool in registry.tools {
-            let resolved = try XCTUnwrap(registry.displayDescription(for: tool.name))
-            XCTAssertTrue(resolved.hasSuffix(ToolRegistry.inlineLimitNote), tool.name)
-            XCTAssertEqual(resolved.components(separatedBy: ToolRegistry.inlineLimitNote).count, 2, tool.name)
-            XCTAssertEqual(resolved.components(separatedBy: "**Safari note**").count, 2, tool.name)
-            XCTAssertFalse(resolved.contains("preview"), "\(tool.name): no tool returns a preview any more")
-            XCTAssertFalse(resolved.contains("262,144"), tool.name)
-            XCTAssertFalse(resolved.contains("100,000 bytes"), tool.name)
-            XCTAssertFalse(resolved.contains("valid only until"), "\(tool.name): refs are permanent")
-            XCTAssertFalse(resolved.contains("no element refs"), "\(tool.name): saved trees keep their refs")
+        XCTAssertEqual(registry.tools.count, 15)
+        XCTAssertEqual(registry.tools.count, entries.count)
+        for (def, entry) in zip(registry.tools, entries) {
+            XCTAssertEqual(entry, .object([
+                "name": .string(def.name),
+                "description": .string(def.description),
+                "inputSchema": def.inputSchema
+            ]), def.name)
         }
     }
 
-    /// The tools whose calls can carry `pageDiff` (and `browser_batch`) state
-    /// it once, just before the inline-limit note; no other tool mentions it.
-    func testActingToolsStateThePageDiffOnce() throws {
+    /// The five Chrome-connector tools Safari does not serve are unknown:
+    /// a call gets the ordinary `unknown_tool` error.
+    func testRemovedToolsAreUnknown() async throws {
         let registry = try ToolRegistry(bundle: .main)
-        XCTAssertEqual(ToolRegistry.pageDiffNoteTools, [
-            "computer", "form_input", "upload_image", "javascript_tool", "resize_window", "browser_batch"
-        ])
-        for tool in registry.tools {
-            let resolved = try XCTUnwrap(registry.displayDescription(for: tool.name))
-            if ToolRegistry.pageDiffNoteTools.contains(tool.name) {
-                XCTAssertTrue(resolved.hasSuffix(ToolRegistry.pageDiffNote + " " + ToolRegistry.inlineLimitNote), tool.name)
-                XCTAssertEqual(resolved.components(separatedBy: ToolRegistry.pageDiffNote).count, 2, tool.name)
-            } else {
-                XCTAssertFalse(resolved.contains("pageDiff"), tool.name)
+        let dispatcher = try makeDispatcher()
+        for name in ["upload_image", "file_upload", "shortcuts_list", "shortcuts_execute", "switch_browser"] {
+            XCTAssertNil(registry.getTool(name: name), name)
+            do {
+                _ = try await dispatcher.call(name: name, params: .object(["tabId": .int(1)]))
+                XCTFail("\(name) must be unknown")
+            } catch let err as ToolDispatcher.DispatchError {
+                guard case .unknownTool = err else {
+                    XCTFail("\(name): expected unknown_tool, got \(err)")
+                    continue
+                }
             }
         }
-        XCTAssertTrue(ToolRegistry.pageDiffNote.contains("[diff skipped: <reason>]"))
-        XCTAssertTrue(ToolRegistry.pageDiffNote.contains("pageDiffPath"))
     }
 
-    /// `find` and `read_page` state the permanent-ref contract; `read_page`
-    /// says an over-limit tree is saved with valid refs.
-    func testFindAndReadPageStateThePermanentRefContract() throws {
+    /// Arguments are checked against the served schema, including its two
+    /// additions over the Chrome connector's: `read_network_requests.details`
+    /// and the `string[]` arm of `form_input.value`.
+    func testArgumentsAreCheckedAgainstTheServedSchema() throws {
         let registry = try ToolRegistry(bundle: .main)
-        for name in ["find", "read_page"] {
-            let resolved = try XCTUnwrap(registry.displayDescription(for: name))
-            XCTAssertTrue(resolved.contains(ToolRegistry.refLifetimeNote), name)
-        }
-        XCTAssertTrue(ToolRegistry.refLifetimeNote.contains("[ref_stale]"))
-        XCTAssertTrue(ToolRegistry.refLifetimeNote.contains("[ref_unknown]"))
-        // Back/forward restores the old document with its registry.
-        XCTAssertTrue(ToolRegistry.refLifetimeNote.contains("unless back/forward restores that page"))
-        let uploadImage = try XCTUnwrap(registry.displayDescription(for: "upload_image"))
-        XCTAssertTrue(uploadImage.contains("unless back/forward restores that page"))
-        let readPage = try XCTUnwrap(registry.displayDescription(for: "read_page"))
-        XCTAssertTrue(readPage.contains("The saved `refId`s are valid"))
-    }
-
-    /// `displayDescription(for:)` returns nil for unknown tools so the
-    /// caller can route to the wire `unknown_tool` error rather than
-    /// silently emitting an empty description.
-    func testUnknownToolReturnsNil() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        XCTAssertNil(registry.displayDescription(for: "this_tool_does_not_exist"))
-    }
-
-    /// `applyAddendum` is a pure function — same inputs always produce
-    /// the same output, and a tool not in the map gets only the shared note.
-    func testApplyAddendumIsPure() {
-        let base = "An imaginary tool description."
-        let unknown = ToolRegistry.applyAddendum(name: "imaginary_tool", base: base)
-        XCTAssertEqual(unknown, base + "\n\n**Safari note**: " + ToolRegistry.inlineLimitNote)
-
-        let mapped = ToolRegistry.applyAddendum(name: "tabs_context", base: base)
-        XCTAssertTrue(mapped.hasPrefix(base))
-        XCTAssertTrue(mapped.contains("Safari note"))
-        // Idempotent under same inputs.
-        XCTAssertEqual(
-            ToolRegistry.applyAddendum(name: "tabs_context", base: base),
-            mapped
-        )
-    }
-
-    // MARK: - Fix 3: Safari-specific schema overlays (review pass #14)
-
-    /// The upstream-pin source of truth (`tool-schemas.snapshot.json`)
-    /// declares `form_input.value.oneOf` with three arms (string, boolean,
-    /// number). The Safari connector additionally accepts `string[]` so
-    /// the `<select multiple>` REPLACE-semantics path is reachable from
-    /// the wire. Past iterations of this fix mutated the snapshot itself,
-    /// which violated the pin and would have either drifted from upstream
-    /// or broken `tests/schemas/upstream-pin.test.ts`. The current design
-    /// applies a runtime overlay at `tools/list` time so the bytes on
-    /// disk stay upstream-pinned.
-    func testFormInputValueOverlayAddsArrayArm() throws {
-        let registry = try ToolRegistry(bundle: .main)
-
-        // Upstream snapshot: 3-arm oneOf, no array.
-        guard let upstream = registry.getTool(name: "form_input")?.inputSchema,
-              case let .object(upstreamSchema) = upstream,
-              case let .object(upstreamProps)? = upstreamSchema["properties"],
-              case let .object(upstreamValue)? = upstreamProps["value"],
-              case let .array(upstreamOneOf)? = upstreamValue["oneOf"]
-        else {
-            XCTFail("upstream form_input schema missing or malformed")
-            return
-        }
-        XCTAssertEqual(upstreamOneOf.count, 3,
-                       "upstream pin must keep form_input.value.oneOf to 3 arms (string, boolean, number)")
-
-        // Overlaid: 4-arm oneOf, last arm is the string[] form.
-        guard let overlaid = registry.displayInputSchema(for: "form_input"),
-              case let .object(overlaidSchema) = overlaid,
-              case let .object(overlaidProps)? = overlaidSchema["properties"],
-              case let .object(overlaidValue)? = overlaidProps["value"],
-              case let .array(overlaidOneOf)? = overlaidValue["oneOf"]
-        else {
-            XCTFail("overlaid form_input schema missing or malformed")
-            return
-        }
-        XCTAssertEqual(overlaidOneOf.count, 4,
-                       "overlay must append exactly one arm onto upstream's three")
-
-        // The appended arm is the `{type: "array", items: {type: "string"}}`
-        // shape that lets the model pass `value: ["a", "b"]` for
-        // <select multiple> REPLACE semantics.
-        guard case let .object(arrayArm) = overlaidOneOf.last,
-              case let .string(arrayType)? = arrayArm["type"],
-              case let .object(items)? = arrayArm["items"],
-              case let .string(itemType)? = items["type"]
-        else {
-            XCTFail("appended arm must be a string-array schema; got \(String(describing: overlaidOneOf.last))")
-            return
-        }
-        XCTAssertEqual(arrayType, "array")
-        XCTAssertEqual(itemType, "string")
-
-        // The overlay also revises `value.description` so the model has
-        // prose explaining the new arm. The first three arms stay at the
-        // same indices so existing schemas don't shift.
-        guard case let .string(overlaidDesc)? = overlaidValue["description"] else {
-            XCTFail("overlaid value description missing")
-            return
-        }
-        XCTAssertTrue(overlaidDesc.contains("<select multiple>"),
-                      "overlay description must mention <select multiple>; got: \(overlaidDesc)")
-        XCTAssertTrue(overlaidDesc.contains("Safari-only"),
-                      "overlay description must flag the Safari-only extension; got: \(overlaidDesc)")
-    }
-
-    /// The `computer.coordinate` and `computer.start_coordinate` overlay
-    /// revises the upstream description prose to make the viewport
-    /// coordinate system explicit. The upstream wording ("pixels from the
-    /// left edge") is ambiguous — it could mean screen, window, or
-    /// viewport. The Safari native bridge translates viewport coordinates
-    /// through the WebArea screen rect, so callers must use viewport
-    /// (NOT screen/window) semantics. The overlay nails that down without
-    /// touching the upstream-pinned snapshot.
-    func testComputerCoordinateOverlayClarifiesViewportSemantics() throws {
-        let registry = try ToolRegistry(bundle: .main)
-
-        // Upstream pin: the snapshot description must remain the verbatim
-        // Chrome-connector text, unchanged by the overlay.
-        guard let original = registry.getTool(name: "computer")?.inputSchema,
-              case let .object(origSchema) = original,
-              case let .object(origProps)? = origSchema["properties"],
-              case let .object(origCoord)? = origProps["coordinate"],
-              case let .string(origDesc)? = origCoord["description"]
-        else {
-            XCTFail("upstream computer.coordinate missing or malformed")
-            return
-        }
-        XCTAssertFalse(origDesc.contains("viewport"),
-                       "upstream pin must NOT mention viewport (that's the overlay's job)")
-
-        // Overlaid: the displayed description must mention viewport AND
-        // event.clientX so the model has a concrete coordinate-system
-        // reference.
-        guard let overlaid = registry.displayInputSchema(for: "computer"),
-              case let .object(overlaidSchema) = overlaid,
-              case let .object(overlaidProps)? = overlaidSchema["properties"],
-              case let .object(overlaidCoord)? = overlaidProps["coordinate"],
-              case let .string(overlaidDesc)? = overlaidCoord["description"]
-        else {
-            XCTFail("overlaid computer.coordinate missing or malformed")
-            return
-        }
-        XCTAssertTrue(overlaidDesc.contains("viewport"),
-                      "overlay must mention viewport; got: \(overlaidDesc)")
-        XCTAssertTrue(overlaidDesc.contains("event.clientX"),
-                      "overlay must reference event.clientX for coordinate-system clarity; got: \(overlaidDesc)")
-
-        // start_coordinate carries the same clarification.
-        guard case let .object(overlaidStart)? = overlaidProps["start_coordinate"],
-              case let .string(startDesc)? = overlaidStart["description"]
-        else {
-            XCTFail("overlaid computer.start_coordinate missing or malformed")
-            return
-        }
-        XCTAssertTrue(startDesc.contains("viewport"),
-                      "start_coordinate overlay must also mention viewport; got: \(startDesc)")
-    }
-
-    /// The snapshot-on-disk MUST stay upstream-pinned: applying the
-    /// overlay does not mutate the stored definition. This guards
-    /// against an accidental in-place mutation slipping in.
-    func testApplyOverlayDoesNotMutateRegistryDefinition() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        guard let snapshotBefore = registry.getTool(name: "form_input")?.inputSchema else {
-            XCTFail("form_input missing")
-            return
-        }
-        _ = registry.displayInputSchema(for: "form_input")
-        guard let snapshotAfter = registry.getTool(name: "form_input")?.inputSchema else {
-            XCTFail("form_input missing after overlay call")
-            return
-        }
-        XCTAssertEqual(snapshotBefore, snapshotAfter,
-                       "applying the overlay must not mutate the stored upstream definition")
-    }
-
-    /// Tools without a registered overlay must round-trip their upstream
-    /// `inputSchema` verbatim. Picking `navigate` because it's stable and
-    /// has no Safari-specific divergence.
-    func testToolWithoutOverlayPassesSchemaThrough() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        guard let original = registry.getTool(name: "navigate")?.inputSchema,
-              let resolved = registry.displayInputSchema(for: "navigate")
-        else {
-            XCTFail("navigate definition missing")
-            return
-        }
-        XCTAssertEqual(resolved, original,
-                       "tools with no overlay must pass through unchanged")
-    }
-
-    // MARK: - read_network_requests overlay (details + limit)
-
-    /// Extract `properties` and `required` from an `inputSchema`.
-    private func propertiesAndRequired(
-        _ schema: JSONValue?
-    ) -> (properties: [String: JSONValue], required: [JSONValue])? {
-        guard case let .object(dict)? = schema,
-              case let .object(props)? = dict["properties"]
-        else { return nil }
-        var required: [JSONValue] = []
-        if case let .array(r)? = dict["required"] { required = r }
-        return (props, required)
-    }
-
-    /// The served `read_network_requests` schema declares the optional
-    /// Safari-only `details` enum and states the true Safari default for
-    /// `limit`, while the raw snapshot (upstream pin) stays untouched.
-    func testReadNetworkRequestsOverlayDeclaresDetailsAndLimitDefault() throws {
-        let registry = try ToolRegistry(bundle: .main)
-
-        // Upstream pin: no `details`, `limit` still says 100.
-        guard let raw = propertiesAndRequired(registry.getTool(name: "read_network_requests")?.inputSchema) else {
-            XCTFail("upstream read_network_requests schema missing or malformed")
-            return
-        }
-        XCTAssertNil(raw.properties["details"],
-                     "upstream pin must NOT declare `details` (that's the overlay's job)")
-        if case let .object(rawLimit)? = raw.properties["limit"],
-           case let .string(rawDesc)? = rawLimit["description"] {
-            XCTAssertTrue(rawDesc.contains("100"),
-                          "upstream pin keeps the Chrome default of 100; got: \(rawDesc)")
-        } else {
-            XCTFail("upstream limit property missing")
-        }
-
-        // Overlaid view.
-        guard let served = propertiesAndRequired(registry.displayInputSchema(for: "read_network_requests")) else {
-            XCTFail("overlaid read_network_requests schema missing or malformed")
-            return
-        }
-        guard case let .object(details)? = served.properties["details"],
-              case let .array(allowed)? = details["enum"]
-        else {
-            XCTFail("overlaid schema must declare properties.details with an enum")
-            return
-        }
-        XCTAssertEqual(details["type"], .string("string"))
-        XCTAssertEqual(allowed, [.string("none"), .string("headers"), .string("all")])
-        guard case let .string(detailsDesc)? = details["description"] else {
-            XCTFail("details must carry a description")
-            return
-        }
-        XCTAssertTrue(detailsDesc.contains("default"),
-                      "details description must state the default; got: \(detailsDesc)")
-        XCTAssertFalse(served.required.contains(.string("details")),
-                       "details must stay optional")
-        XCTAssertEqual(served.required, raw.required,
-                       "overlay must not alter `required`")
-
-        guard case let .object(limit)? = served.properties["limit"],
-              case let .string(limitDesc)? = limit["description"]
-        else {
-            XCTFail("overlaid limit property missing description")
-            return
-        }
-        XCTAssertTrue(limitDesc.contains("250"),
-                      "limit description must state the Safari default of 250; got: \(limitDesc)")
-        XCTAssertFalse(limitDesc.contains("100"),
-                       "limit description must not repeat the upstream default of 100; got: \(limitDesc)")
-        XCTAssertEqual(limit["type"], .string("number"),
-                       "overlay revises limit's prose only, not its shape")
-
-        // Stored definition not mutated by serving the overlay.
-        XCTAssertNil(propertiesAndRequired(registry.getTool(name: "read_network_requests")?.inputSchema)?
-            .properties["details"])
-    }
-
-    /// `addProperties` only inserts a property the base schema does not
-    /// already declare: an upstream-declared `details` wins untouched.
-    func testAddPropertiesDoesNotOverwriteExistingProperty() {
-        let upstreamDetails: JSONValue = .object([
-            "type": .string("boolean"),
-            "description": .string("upstream-declared details")
-        ])
-        let base: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "tabId": .object(["type": .string("number")]),
-                "details": upstreamDetails
-            ]),
-            "required": .array([.string("tabId")])
-        ])
-        let result = ToolRegistry.applyOverlay(name: "read_network_requests", base: base)
-        guard let parts = propertiesAndRequired(result) else {
-            XCTFail("overlay output malformed")
-            return
-        }
-        XCTAssertEqual(parts.properties["details"], upstreamDetails,
-                       "an existing property must not be overwritten by addProperties")
-        XCTAssertEqual(parts.required, [.string("tabId")],
-                       "addProperties must not touch `required`")
-    }
-
-    /// Pre-IPC validation uses the overlaid schema: `details` absent and
-    /// valid enum values pass, an out-of-enum value is rejected.
-    func testReadNetworkRequestsDetailsValidation() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        guard let schema = registry.displayInputSchema(for: "read_network_requests") else {
-            XCTFail("read_network_requests schema missing")
-            return
-        }
-        XCTAssertEqual(
-            SchemaValidator.validate(.object(["tabId": .int(1)]), against: schema),
-            .valid
-        )
+        XCTAssertNil(registry.argumentProblem(name: "read_network_requests",
+                                              arguments: .object(["tabId": .int(1)])))
         for value in ["none", "headers", "all"] {
-            XCTAssertEqual(
-                SchemaValidator.validate(
-                    .object(["tabId": .int(1), "details": .string(value)]),
-                    against: schema
-                ),
-                .valid,
-                "details: \(value) must validate"
-            )
+            XCTAssertNil(registry.argumentProblem(
+                name: "read_network_requests",
+                arguments: .object(["tabId": .int(1), "details": .string(value)])), value)
         }
-        let bogus = SchemaValidator.validate(
-            .object(["tabId": .int(1), "details": .string("bogus")]),
-            against: schema
-        )
-        guard case let .invalid(path, _) = bogus else {
-            XCTFail("details: \"bogus\" must be rejected; got \(bogus)")
-            return
-        }
-        XCTAssertEqual(path, "details")
-    }
+        let bogus = try XCTUnwrap(registry.argumentProblem(
+            name: "read_network_requests",
+            arguments: .object(["tabId": .int(1), "details": .string("bogus")])))
+        XCTAssertTrue(bogus.hasPrefix("Invalid params for tool 'read_network_requests': details:"), bogus)
 
-    /// `displayInputSchema(for:)` returns nil for unknown tools so the
-    /// caller can route to the wire `unknown_tool` error rather than
-    /// silently emitting an empty schema.
-    func testUnknownToolReturnsNilSchema() throws {
-        let registry = try ToolRegistry(bundle: .main)
-        XCTAssertNil(registry.displayInputSchema(for: "this_tool_does_not_exist"))
-    }
-
-    /// `applyOverlay` is a pure function. It mirrors `applyAddendum`'s
-    /// design: same inputs always produce the same output. A tool not in
-    /// the map round-trips its base unchanged.
-    func testApplyOverlayIsPure() {
-        // Synthetic upstream schema — the overlay is data-driven and
-        // doesn't need the real snapshot for this test.
-        let upstream: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "value": .object([
-                    "description": .string("a value"),
-                    "oneOf": .array([
-                        .object(["type": .string("string")]),
-                        .object(["type": .string("number")])
-                    ])
-                ])
-            ]),
-            "required": .array([.string("value")])
-        ])
-        // No overlay registered for this synthetic name → identity.
-        let unchanged = ToolRegistry.applyOverlay(name: "imaginary_tool", base: upstream)
-        XCTAssertEqual(unchanged, upstream)
-
-        // The real `form_input` overlay applied to the synthetic schema:
-        // appends the array arm and revises the description.
-        let mutated = ToolRegistry.applyOverlay(name: "form_input", base: upstream)
-        guard case let .object(mutatedSchema) = mutated,
-              case let .object(mutatedProps)? = mutatedSchema["properties"],
-              case let .object(mutatedValue)? = mutatedProps["value"],
-              case let .array(oneOf)? = mutatedValue["oneOf"]
-        else {
-            XCTFail("synthetic overlay output missing properties.value.oneOf")
-            return
-        }
-        XCTAssertEqual(oneOf.count, 3, "two upstream arms + one appended array arm")
-
-        // Idempotent under same inputs.
-        XCTAssertEqual(
-            ToolRegistry.applyOverlay(name: "form_input", base: upstream),
-            mutated
-        )
-    }
-
-    /// Defensive: if the upstream snapshot ever drops `properties.value.oneOf`
-    /// (e.g. the upstream connector replaces the disjunction with a single
-    /// `type: "string"`), the overlay's `appendOneOf` must NOT fabricate a
-    /// new `oneOf` from scratch. Doing so would silently invert the schema
-    /// shape on a future snapshot refresh. Fail-soft: leave the property
-    /// alone and let the snapshot-refresh review pick up the divergence.
-    func testApplyOverlaySkipsAppendWhenOneOfMissing() {
-        let upstreamWithoutOneOf: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "value": .object([
-                    "description": .string("a value"),
-                    "type": .string("string")
-                ])
-            ])
-        ])
-        let result = ToolRegistry.applyOverlay(name: "form_input", base: upstreamWithoutOneOf)
-        guard case let .object(resultSchema) = result,
-              case let .object(props)? = resultSchema["properties"],
-              case let .object(valueProp)? = props["value"]
-        else {
-            XCTFail("missing properties.value")
-            return
-        }
-        // The overlay's description still applies (description is a
-        // separate, additive concern), but no `oneOf` is invented.
-        XCTAssertNil(valueProp["oneOf"],
-                     "overlay must not fabricate a oneOf when upstream has none")
-    }
-
-    // MARK: - Fix 4: overlay arm-dedupe (review pass #15)
-
-    /// The overlay's `appendOneOf` arms are deep-equality checked against
-    /// the existing `oneOf` before being appended. If a future upstream
-    /// snapshot refresh pulls in an upstream that already declares the
-    /// `string[]` arm we contribute, an unconditional append would
-    /// produce a `oneOf` with two equal `{type:"array",items:{type:"string"}}`
-    /// arms — JSON-Schema `oneOf` is XOR (exactly-one match), so two
-    /// equal arms make every value matching that arm fail validation at
-    /// every conforming client. The dedupe makes the overlay degrade to
-    /// a no-op for the duplicated arm rather than producing the broken
-    /// 5-arm result.
-    func testApplyOverlaySkipsAppendWhenArmAlreadyPresent() {
-        // Synthetic upstream that already includes the array arm the
-        // form_input overlay would append (matching what a future
-        // upstream snapshot refresh might pull in).
-        let upstreamWithArrayArm: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "value": .object([
-                    "description": .string("a value"),
-                    "oneOf": .array([
-                        .object(["type": .string("string")]),
-                        .object(["type": .string("boolean")]),
-                        .object(["type": .string("number")]),
-                        .object([
-                            "type": .string("array"),
-                            "items": .object(["type": .string("string")])
-                        ])
-                    ])
-                ])
-            ])
-        ])
-        let result = ToolRegistry.applyOverlay(
+        XCTAssertNil(registry.argumentProblem(
             name: "form_input",
-            base: upstreamWithArrayArm
-        )
-        guard case let .object(resultSchema) = result,
-              case let .object(props)? = resultSchema["properties"],
-              case let .object(valueProp)? = props["value"],
-              case let .array(oneOf)? = valueProp["oneOf"]
-        else {
-            XCTFail("missing properties.value.oneOf")
-            return
-        }
-        // Pre-fix this would have been 5 arms (4 upstream + 1 duplicate).
-        // Post-fix: 4 arms — the overlay's append was a no-op because
-        // the array arm was already present.
-        XCTAssertEqual(oneOf.count, 4,
-                       "overlay must not duplicate an arm that's already present in upstream's oneOf")
-        // Sanity: the array arm appears exactly once.
-        let arrayArm: JSONValue = .object([
-            "type": .string("array"),
-            "items": .object(["type": .string("string")])
-        ])
-        let arrayArmCount = oneOf.filter { $0 == arrayArm }.count
-        XCTAssertEqual(arrayArmCount, 1,
-                       "the array arm must appear exactly once after dedupe")
-    }
-
-    /// Partial deduplication: the overlay's `appendOneOf` may carry
-    /// multiple arms (today only one, but the overlay model permits
-    /// more), and dedupe MUST evaluate per-arm so the non-duplicates
-    /// still flow through. This guards against a future change adding a
-    /// second arm to the overlay only to discover the dedupe accidentally
-    /// dropped both when one matched.
-    func testApplyOverlayPartialDeduplication() {
-        // Build a custom registry-shaped overlay (not using the
-        // production `safariSchemaOverlays` map) so we can exercise the
-        // multi-arm path. The function under test is `apply(overlay:to:)`
-        // which is private, but `applyOverlay(name:base:)` routes
-        // through it via the static map. To test multi-arm dedupe
-        // directly we drive the overlay through a synthetic schema
-        // where the production overlay still applies — but with a
-        // hypothetical second arm we can't add to the production map
-        // without a code change. Instead we verify the principle: the
-        // form_input overlay's single arm dedupes correctly when the
-        // upstream has a SUPERSET of the overlay's arms (some match,
-        // some don't), and verify the surviving arms include both the
-        // pre-existing non-overlay arm and the overlay's contribution.
-        let upstream: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "value": .object([
-                    "description": .string("a value"),
-                    "oneOf": .array([
-                        // Pre-existing arms NOT contributed by the overlay.
-                        .object(["type": .string("string")]),
-                        .object(["type": .string("boolean")]),
-                        // Hypothetical arm not in the overlay's append set
-                        // — must survive untouched alongside the appended one.
-                        .object([
-                            "type": .string("integer"),
-                            "minimum": .int(0)
-                        ])
-                    ])
-                ])
-            ])
-        ])
-        let result = ToolRegistry.applyOverlay(name: "form_input", base: upstream)
-        guard case let .object(resultSchema) = result,
-              case let .object(props)? = resultSchema["properties"],
-              case let .object(valueProp)? = props["value"],
-              case let .array(oneOf)? = valueProp["oneOf"]
-        else {
-            XCTFail("missing properties.value.oneOf")
-            return
-        }
-        // 3 upstream arms (string, boolean, integer) + 1 appended array
-        // arm = 4. The integer arm is preserved because it's not the
-        // same shape as anything in the overlay's append set.
-        XCTAssertEqual(oneOf.count, 4,
-                       "non-matching upstream arms must survive alongside the appended overlay arm")
-        // The integer arm must still be present.
-        let integerArm: JSONValue = .object([
-            "type": .string("integer"),
-            "minimum": .int(0)
-        ])
-        XCTAssertTrue(oneOf.contains(integerArm),
-                      "non-overlay upstream arm must survive the overlay")
-        // The array arm must be present (overlay applied normally because
-        // it wasn't a duplicate of any pre-existing arm).
-        let arrayArm: JSONValue = .object([
-            "type": .string("array"),
-            "items": .object(["type": .string("string")])
-        ])
-        XCTAssertTrue(oneOf.contains(arrayArm),
-                      "non-duplicate overlay arm must be appended")
-    }
-
-    /// Append order is stable: the overlay's arms are appended AFTER all
-    /// upstream arms, in declaration order. Stable order matters so
-    /// schema-aware client tooling (e.g. UI that lists arms in order)
-    /// renders consistently across server restarts and across upstream
-    /// snapshot refreshes that don't change arm content.
-    func testApplyOverlayPreservesArmOrdering() {
-        let upstream: JSONValue = .object([
-            "type": .string("object"),
-            "properties": .object([
-                "value": .object([
-                    "description": .string("a value"),
-                    "oneOf": .array([
-                        .object(["type": .string("string")]),
-                        .object(["type": .string("boolean")]),
-                        .object(["type": .string("number")])
-                    ])
-                ])
-            ])
-        ])
-        let result = ToolRegistry.applyOverlay(name: "form_input", base: upstream)
-        guard case let .object(resultSchema) = result,
-              case let .object(props)? = resultSchema["properties"],
-              case let .object(valueProp)? = props["value"],
-              case let .array(oneOf)? = valueProp["oneOf"]
-        else {
-            XCTFail("missing properties.value.oneOf")
-            return
-        }
-        // Upstream arms first, in declaration order.
-        XCTAssertEqual(oneOf[0], .object(["type": .string("string")]))
-        XCTAssertEqual(oneOf[1], .object(["type": .string("boolean")]))
-        XCTAssertEqual(oneOf[2], .object(["type": .string("number")]))
-        // Overlay arm appended last.
-        XCTAssertEqual(oneOf[3], .object([
-            "type": .string("array"),
-            "items": .object(["type": .string("string")])
-        ]))
+            arguments: .object(["ref": .string("ref_1"), "tabId": .int(1),
+                                "value": .array([.string("a"), .string("b")])])))
+        XCTAssertNotNil(registry.argumentProblem(
+            name: "form_input",
+            arguments: .object(["ref": .string("ref_1"), "tabId": .int(1),
+                                "value": .array([.int(1)])])))
+        XCTAssertNil(registry.argumentProblem(name: "no_such_tool", arguments: .object([:])))
     }
 
     // MARK: - Fix 2: requires taxonomy on permission_denied
@@ -968,16 +346,16 @@ final class WireProtocolClarityTests: XCTestCase {
     /// The `DispatchError.toolError` carrier exposes its `requires` slot via
     /// the `requires` accessor, distinct from `code`/`message`/`data`. This is
     /// the channel that `dispatchViaSafari` populates from the decoded
-    /// `ToolResponseError.requires` (line 825) and that `MCPServer` reads to
-    /// emit `_meta.requires` for the JS-served path (stubs / computer type+key
+    /// `ToolResponseError.requires` and that `MCPServer` reads to emit
+    /// `_meta.requires` for the JS-served path (stubs / computer type+key
     /// / gif export). Without a dedicated slot the token would be structurally
     /// undeliverable.
     func testDispatchErrorRequiresAccessorIsThreaded() {
         let withRequires = ToolDispatcher.DispatchError.toolError(
             .notSupported,
-            "file_upload requires the native bridge",
+            "resize_window runs in the app",
             "native_bridge",
-            .object(["tool": .string("file_upload")])
+            .object(["tool": .string("resize_window")])
         )
         XCTAssertEqual(withRequires.requires, "native_bridge")
         XCTAssertEqual(withRequires.code, .notSupported)
@@ -985,7 +363,7 @@ final class WireProtocolClarityTests: XCTestCase {
         if case let .object(payload)? = withRequires.data {
             XCTAssertNil(payload["requires"],
                          "requires must live in the slot, not in data; got \(payload)")
-            XCTAssertEqual(payload["tool"], .string("file_upload"),
+            XCTAssertEqual(payload["tool"], .string("resize_window"),
                            "non-requires data fields must survive")
         } else {
             XCTFail("expected object data payload")

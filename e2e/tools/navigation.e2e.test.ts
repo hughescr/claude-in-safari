@@ -28,7 +28,7 @@
  *     windowId, index, url}`; `tabs_close {tabId}` → `{tabId, closed:true}` and
  *     `tab_not_found` on a double-close; `tabs_context {}` → `{tabs:[...]}` with
  *     entries `{tabId, windowId, url, title, active, index}`.
- *   - `resize_window` (its Safari note in `ToolRegistry.swift`) — params
+ *   - `resize_window` (`docs/PROTOCOL.md`) — params
  *     `{width, height, tabId}` (all required); the app resizes the window of
  *     `tabId` with AppleScript and returns `{windowId, tabId, width, height}`,
  *     `width`/`height` MEASURED after the resize. `tabId` must be the selected
@@ -213,8 +213,8 @@ function navigateTabNotFoundTest(): void {
         // `navigate` runs over the real mailbox → extension JS path.
         // `buildNavigateHandler` does a positive `browser.tabs.get(tabId)`
         // existence probe BEFORE the mutating `tabs.update`, so an unknown
-        // tabId resolves to the recoverable `tab_not_found` code the tool
-        // description promises — independent of the browser's rejection
+        // tabId resolves to the recoverable `tab_not_found` code
+        // `docs/PROTOCOL.md` documents — independent of the browser's rejection
         // message (the old `/no tab with id/i` Chrome-string match surfaced
         // `internal_error` on Safari).
         const url = `${getBaseUrl()}/basic`;
@@ -260,7 +260,7 @@ function tabsCloseTest(): void {
         // Second close of the same (now-closed) tabId → recoverable tab_not_found.
         // `buildTabsCloseHandler` does a positive `browser.tabs.get(tabId)`
         // existence probe BEFORE `tabs.remove`, so the already-closed tab maps
-        // to the recoverable `tab_not_found` code the tool description promises
+        // to the recoverable `tab_not_found` code `docs/PROTOCOL.md` documents
         // — independent of the browser's rejection message (the old
         // `/no tab with id/i` Chrome-string match surfaced `internal_error` on
         // Safari).
@@ -396,7 +396,7 @@ function resizeWindowUnknownTabTest(): void {
 
 function resizeWindowNotSelectedTest(): void {
     gatedIt('resize_window for a tab that is not its window\'s selected tab is tab_mismatch and resizes nothing', async () => {
-        // The Safari note: `tabId` must be the selected tab of its window;
+        // docs/PROTOCOL.md: `tabId` must be the selected tab of its window;
         // otherwise the call fails with `tab_mismatch`
         // (`data.reason: tab_not_selected_in_window`) and resizes nothing.
         await withTab(async (backTab) => {

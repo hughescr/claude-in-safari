@@ -115,7 +115,7 @@ describe('install-on-miss for allocating tools', () => {
         refHwm.observe(5);
         const { browser } = scripted([frame(MISSING), reject('install failed')]);
         const error = await failureOf(buildFindHandler({ browser, refHwm })({ query: 'go', tabId: 1 }));
-        expect((error as Error).message).toBe('install failed');
+        expect((error as Error).message).toContain('(install failed)');
         expect(refHwm.get()).toBe(5);
     });
 
@@ -123,7 +123,7 @@ describe('install-on-miss for allocating tools', () => {
         refHwm.observe(5);
         const { browser } = scripted([frame(MISSING), frame({ installed: true }), reject('retry failed')]);
         const error = await failureOf(buildFindHandler({ browser, refHwm })({ query: 'go', tabId: 1 }));
-        expect((error as Error).message).toBe('retry failed');
+        expect((error as Error).message).toContain('(retry failed)');
         expect(refHwm.get()).toBe(5 + FIND_RESERVE);
     });
 

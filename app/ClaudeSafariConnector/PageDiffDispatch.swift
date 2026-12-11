@@ -31,10 +31,9 @@ extension ToolDispatcher {
         "hover", "scroll", "scroll_to", "type", "key", "wait"
     ]
 
-    /// The other tools that act on a page. (`file_upload` is not one: it
-    /// always returns `not_supported`.)
+    /// The other tools that act on a page.
     static let pageDiffTools: Set<String> = [
-        "form_input", "upload_image", "javascript_tool", "resize_window"
+        "form_input", "javascript_tool", "resize_window"
     ]
 
     /// How long one snapshot hop waits for the extension's response: 8 s.

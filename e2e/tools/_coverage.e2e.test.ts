@@ -1,7 +1,7 @@
 /**
- * E2E tier: STATIC all-20 coverage scan (UNGATED).
+ * E2E tier: STATIC all-tools coverage scan (UNGATED).
  *
- * This file proves that every one of the closed 20-name tool set has a
+ * This file proves that every one of the closed 15-name tool set has a
  * dedicated `callTool('<name>')` callsite somewhere in the per-tool e2e suite.
  *
  * Why STATIC (source scan) rather than RUNTIME (exercised-name union):
@@ -60,7 +60,7 @@ function collectExercisedToolNames(): Set<string> {
 }
 
 describe('static coverage scan: every tool has a dedicated callsite', () => {
-    it('the e2e tool suite calls every tool in the closed 20-name set', () => {
+    it('the e2e tool suite calls every tool in the closed 15-name set', () => {
         const exercised = collectExercisedToolNames();
         // Each expected name must have at least one `callTool('<name>')` callsite
         // somewhere in the suite. Listing the SHORTFALL (not just a boolean) so a

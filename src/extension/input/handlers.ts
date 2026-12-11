@@ -65,14 +65,11 @@ interface JavascriptToolResult {
     error?:       { name: string, message: string }
     /**
      * Which page-world path produced this result, surfaced to the wire so the
-     * model can distinguish them. The Safari-effective `javascript_tool`
-     * description (the `safariSchemaOverlays` entry in
-     * `app/ClaudeSafariConnector/ToolRegistry.swift`) promises this field:
-     * `"eval"` for the primary `(0, eval)(text)` path, `"csp_fallback"` for
-     * the strict-CSP `<script>`-tag injection path. That published contract
-     * MUST be honored, so the handler maps the injected function's internal
-     * `via` discriminator (`'eval'` / `'script-tag'`) onto these wire values
-     * instead of consuming it silently.
+     * model can distinguish them (`docs/PROTOCOL.md` documents it): `"eval"`
+     * for the primary `(0, eval)(text)` path, `"csp_fallback"` for the
+     * strict-CSP `<script>`-tag injection path. The handler maps the injected
+     * function's internal `via` discriminator (`'eval'` / `'script-tag'`)
+     * onto these wire values instead of consuming it silently.
      */
     method:       'eval' | 'csp_fallback'
     /**
@@ -86,7 +83,7 @@ interface JavascriptToolResult {
 
 /**
  * Map the injected function's internal path discriminator (`via`) onto the
- * wire-facing `method` value the Safari overlay description advertises:
+ * wire-facing `method` value `docs/PROTOCOL.md` documents:
  *   - `'eval'`       → `'eval'`        (primary `(0, eval)(text)` path)
  *   - `'script-tag'` → `'csp_fallback'` (strict-CSP `<script>`-tag fallback)
  *
@@ -222,30 +219,16 @@ interface FormInputResult {
  * unreachable dead code: a model that passes `value: ["a", "b"]` would
  * be rejected here at the boundary before ever reaching the page world.
  *
- * The schema-shape divergence is applied at `tools/list` time by the
- * `safariSchemaOverlays` map in `app/ClaudeSafariConnector/ToolRegistry.swift`
- * — the snapshot file (`tests/fixtures/tool-schemas.snapshot.json`)
- * stays character-for-character verbatim from upstream, and the upstream
- * pin test (`tests/schemas/upstream-pin.test.ts`) verifies that
- * invariant. The runtime accept set here is the upstream set ∪ Safari
- * extension; that asymmetry is intentional (the runtime is on the Safari
- * side, so it MUST accept everything it advertises plus everything
- * upstream advertises).
+ * The served schema (`tests/fixtures/tool-schemas.snapshot.json`) declares
+ * the `string[]` arm, and the structure test
+ * (`tests/schemas/tool-schemas.test.ts`) pins it.
  *
  * Each array element is required to be a string. Mixed-type arrays
  * (`["a", 1, true]`) are rejected — the page-world helper compares each
  * element to option `value`/textContent which are strings, so a
  * heterogeneous array would be ambiguous (does `1` mean the string
- * `"1"`?). The strict shape avoids that ambiguity.
- *
- * Drift accepted because:
- *   1. Safari has no equivalent of Chrome's multi-call protocol idioms;
- *      a model that needs to select multiple options on a `<select
- *      multiple>` realistically must send them in one call.
- *   2. The upstream-pin test only checks tool count + name set + shape,
- *      not specific schema content, so the runtime overlay doesn't break
- *      the pin.
- *   3. Documented in `docs/PROTOCOL.md` "Safari-specific schema differences".
+ * `"1"`?). The strict shape avoids that ambiguity. See `docs/PROTOCOL.md`
+ * "Schema additions".
  */
 function isStringArray(v: unknown): v is string[] {
     return Array.isArray(v) && v.every(item => typeof item === 'string');

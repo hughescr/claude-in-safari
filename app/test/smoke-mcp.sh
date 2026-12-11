@@ -4,7 +4,7 @@
 # Builds the app (incrementally) and feeds a few JSON-RPC requests through
 # its stdio. We assert:
 #  - `initialize` returns serverInfo.name == "claude-in-safari".
-#  - `tools/list` returns 20 tools.
+#  - `tools/list` returns 15 tools.
 #  - `ping` round-trips.
 #
 # Tools/call is intentionally NOT exercised here: it'd require a live Safari
@@ -87,8 +87,8 @@ if [[ "$INIT_NAME" != "claude-in-safari" ]]; then
     echo "FAIL: initialize.serverInfo.name was '$INIT_NAME'" >&2
     exit 1
 fi
-if [[ "$TOOL_COUNT" != "20" ]]; then
-    echo "FAIL: tools/list returned $TOOL_COUNT tools (expected 20)" >&2
+if [[ "$TOOL_COUNT" != "15" ]]; then
+    echo "FAIL: tools/list returned $TOOL_COUNT tools (expected 15)" >&2
     exit 1
 fi
 if [[ "$PING_RESULT" != "{}" ]]; then
@@ -96,4 +96,4 @@ if [[ "$PING_RESULT" != "{}" ]]; then
     exit 1
 fi
 
-echo "OK: initialize, tools/list (20 tools), ping all pass."
+echo "OK: initialize, tools/list (15 tools), ping all pass."

@@ -600,7 +600,8 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// `fullOutputNote` of a result over the inline limit that was saved,
     /// before any tool-specific guidance (`overLimitSavedNote(for:)`).
-    static let overLimitSaved = "The result exceeded the inline size limit and was saved to fullOutputPath."
+    static let overLimitSaved = "The result exceeded the inline size limit and was saved to fullOutputPath, "
+        + "a temporary file."
 
     /// `fullOutputNote` of a result over the inline limit that could not be
     /// saved (the reason is in `saveError`), before the tool-specific advice.
@@ -610,7 +611,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `read_page`'s `overLimitSaved`. Worded to hold for every reason a tree
     /// is filed: over `max_chars`, over the inline limit, over what is left
     /// of a batch reply's budget, or a walk stopped by its time limit.
-    static let readPageSaved = "The accessibility tree is not in this reply; it was saved to fullOutputPath."
+    static let readPageSaved = "The accessibility tree is not in this reply; it was saved to fullOutputPath, "
+        + "a temporary file."
 
     /// `read_page`'s `overLimitUnsaved`.
     static let readPageUnsaved = "The accessibility tree could not be saved (see saveError), so it is not in "
@@ -844,7 +846,8 @@ final class ToolDispatcher: @unchecked Sendable {
     var batchReplyCeiling: Int { inlineTextLimit + batchCeilingMargin }
 
     /// `fullOutputNote` of a batch saved whole.
-    static let batchSavedNote = "The batch reply exceeded the inline size limit and was saved to fullOutputPath as JSON: "
+    static let batchSavedNote = "The batch reply exceeded the inline size limit and was saved to fullOutputPath, "
+        + "a temporary file, as JSON: "
         + "every step's entry as it would have been sent, without image data. Files saved for "
         + "single steps remain valid; their paths are in that file. The `inlineImages` images after this text are "
         + "those of the entries marked `inlineImage: true` there, in step order."
@@ -976,7 +979,7 @@ final class ToolDispatcher: @unchecked Sendable {
 
     /// `imageNote` on a result whose image was over the inline budget and was
     /// saved to `path` instead.
-    static let imageNoteSaved = "Image exceeded the inline size limit and was saved to path."
+    static let imageNoteSaved = "Image exceeded the inline size limit and was saved to path, a temporary file."
 
     /// `imageNote` on a result whose image was over the inline budget and
     /// could not be saved (the reason is in `saveError`).
@@ -2673,16 +2676,35 @@ final class ToolDispatcher: @unchecked Sendable {
         if phase == .post, let estimate = bestEstimateMisdeliveredChars {
             extras["bestEstimateMisdeliveredChars"] = .int(Int64(estimate))
         }
-        let phaseDesc = phase == .pre ? "before" : "after"
         logger.warning(
             "verifyActiveTab(\(phase.rawValue, privacy: .public)): tab_mismatch for \(action, privacy: .public) — requested=\(String(describing: requestedTabId), privacy: .public) active=\(String(describing: verify.activeTabIdInWindow), privacy: .public)"
         )
         throw DispatchError.toolError(
             .tabMismatch,
-            "computer.\(action): requested tab \(requestedTabId.map(String.init) ?? "?") is not the active tab in its window \(phaseDesc) delivery",
+            Self.tabMismatchMessage(action: action, requested: requestedTabId, active: verify.activeTabIdInWindow,
+                                    phase: phase, misdelivered: bestEstimateMisdeliveredChars),
             nil,
             .object(extras)
         )
+    }
+
+    /// The `tab_mismatch` message of a `type` / `key` whose tab was not (or
+    /// stopped being) the active tab of its window: what happened to the
+    /// input, and what to do.
+    static func tabMismatchMessage(action: String, requested: Int64?, active: Int64?, phase: VerifyPhase,
+                                   misdelivered: Int?) -> String {
+        let tab = "tab \(requested.map(String.init) ?? "?")"
+        let other = active.map { "tab \($0)" } ?? "another tab"
+        switch phase {
+        case .pre:
+            return "computer.\(action): \(tab) could not be made the active tab of its window (\(other) is); "
+                + "nothing was sent. Retry."
+        case .post:
+            let unit = action == "type" ? "characters" : "key presses"
+            let amount = misdelivered.map { "up to \($0) \(unit)" } ?? "some \(unit)"
+            return "computer.\(action): \(tab) stopped being the active tab of its window during the call; "
+                + "\(amount) may have gone to \(other). Check that tab before retrying."
+        }
     }
 
     /// Coerce a JSONValue carrying a numeric (int|double) tabId to Int64.
@@ -3004,19 +3026,22 @@ final class ToolDispatcher: @unchecked Sendable {
         guard hop.activeTabIdInWindow == tabId else {
             throw resizeNotIdentified(
                 tabId, "tab_not_selected_in_window",
-                "the tab is not the selected tab of its window, so its URL does not identify its window"
+                "the tab is not the selected tab of its window, so its URL does not identify its window",
+                advice: "Make it the active tab of its window first (a computer screenshot of it does), then retry."
             )
         }
         return (url, windowId)
     }
 
     /// The `tab_mismatch` error for a `resize_window` whose window cannot be
-    /// pinned to its tab.
-    private func resizeNotIdentified(_ tabId: Int64, _ reason: String, _ why: String) -> DispatchError {
+    /// pinned to its tab, with `advice` (what to do) when there is any.
+    private func resizeNotIdentified(_ tabId: Int64, _ reason: String, _ why: String,
+                                     advice: String? = nil) -> DispatchError {
         logger.warning("resize_window: window not identified (\(reason, privacy: .public)); nothing resized")
         return .toolError(
             .tabMismatch,
-            "resize_window: the window of tab \(tabId) cannot be identified: \(why). Nothing was resized.",
+            "resize_window: the window of tab \(tabId) cannot be identified: \(why). Nothing was resized."
+                + (advice.map { " " + $0 } ?? ""),
             nil,
             .object(["reason": .string(reason), "requestedTabId": .int(tabId)])
         )

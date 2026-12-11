@@ -22,7 +22,6 @@
     "lint": "eslint --cache --max-warnings 0 --format unix .",
     "lint:fix": "eslint --cache --fix --format overview .",
     "lint:overview": "eslint --cache --format overview .",
-    "snapshot:upstream": "bun run tools/snapshot-upstream-schemas.ts",
     "test": "bun test ${CI:+--timeout 60}",
     "test:contract": "bun test tests/contract",
     "test:e2e": "BUN_CONFIG_PATH=./e2e/bunfig.toml bun test ./e2e --preload ./e2e/preload.ts --timeout 60000 --seed 1",

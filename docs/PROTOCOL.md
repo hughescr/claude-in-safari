@@ -199,7 +199,7 @@ Defined values for `requires`:
 | Value                            | Meaning                                                                                                                                                                                                                                              |
 |----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `"native_bridge"`                | The tool needs the Swift host's native bridge (e.g. `CGEventBridge` for OS-level input synthesis, `AppleScriptBridge` for Apple-Events-driven Safari control). Available when the .app is signed and the bridge classes are wired in; not present in some build configurations. |
-| `"platform_specific_capability"` | The tool exposes a capability that does not translate to Safari (e.g. `switch_browser` is a Chrome-only concept — Safari has a single browser instance and a single extension).                                                                       |
+| `"platform_specific_capability"` | The tool exposes a capability that does not translate to Safari (a concept that exists only in another browser). No served tool emits it today.                                                                                                      |
 | `"gif_encoder_bundle"`           | The tool needs the bundled gif.js encoder (or `runtime.getURL` to find its worker), which this background page does not have — a misbuilt bundle. Frame collection works; export does not.                                                          |
 | `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by keyboard actions (`type`, `key`) in the `computer` tool whose native CGEvent path was rejected by the Post-Event-access check (`CGPreflightPostEventAccess`). For mouse actions (`left_click`, `right_click`, etc.), Accessibility is checked as part of the trusted fast-path predicate (key-window gate); a missing grant causes the fast-path to skip silently to the JS synthetic-DOM fallback — no `accessibility_grant` error is emitted on the mouse path. The accompanying `hint` field carries a one-line user-facing instruction. |
 | `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation). Used by the AppleScript bridge for `resize_window` and for the window ordering behind `type` / `key`. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
@@ -209,11 +209,6 @@ Stub and partial handlers that emit `requires` today:
 
 | Tool / action                                               | `requires` value                |
 |-------------------------------------------------------------|---------------------------------|
-| `file_upload`                                               | `native_bridge`                 |
-| `upload_image`                                              | `native_bridge`                 |
-| `switch_browser`                                            | `platform_specific_capability`  |
-| `shortcuts_execute`                                         | `native_bridge`                 |
-| `shortcuts_list`                                            | `native_bridge`                 |
 | `gif_creator` (action: `export`, encoder missing)           | `gif_encoder_bundle`            |
 | `computer` (action: `key`)                                  | `native_bridge`                 |
 | `computer` (action: `type`, fallback failure)               | `native_bridge`                 |
@@ -343,6 +338,56 @@ sequence regardless of cancellation (matching real browsers' behavior for
 non-trusted events) and report each step's result; the caller chooses
 whether to short-circuit on the flag.
 
+## `computer` coordinates and the viewport guard
+
+`coordinate`, `start_coordinate` and `region` are CSS pixels in the page
+viewport, the space of `event.clientX` / `event.clientY` and
+`getBoundingClientRect()`. The pointer actions `left_click`, `right_click`,
+`double_click`, `triple_click`, `hover`, `scroll` and `left_click_drag` refuse a
+coordinate that lies outside the viewport (a point is inside when
+`0 <= x < innerWidth` and `0 <= y < innerHeight`; for a drag, both
+`start_coordinate` and `coordinate` are checked). The call fails with
+`invalid_params`, and nothing is dispatched or posted:
+
+```json
+{
+  "code": "invalid_params",
+  "message": "computer.left_click: coordinate (10, -5) is outside the viewport (800×600 CSS pixels); scroll the target into view or use its ref.",
+  "data": { "tool": "computer", "action": "left_click", "coordinate": [10, -5], "viewport": { "width": 800, "height": 600 } }
+}
+```
+
+`data` names the offending parameter (`coordinate` or, for a drag's start
+point, `start_coordinate`) and the viewport size. When the page hides its size
+(`innerWidth` / `innerHeight` not numbers), nothing is refused. Ref-based
+actions are unaffected: the point comes from the element's own box.
+
+The check (`viewportMiss`, `src/extension/capture/synthetic-events.ts`) runs
+in each page-world injected function before it acts, including the resolve
+hop of the native fast-path (`windowScreenOriginInjected` takes `{ points }`
+and, for a point outside, returns `outsideViewport` and no origin). The app
+therefore never receives a screen point for such a coordinate and posts no
+real mouse event; the call falls back to the JS path, which refuses it too.
+No click can land on Safari's toolbar or tab bar through a coordinate above
+the viewport.
+
+## `computer` `type` / `key`: `tab_mismatch`
+
+Keyboard actions are delivered natively to Safari, so the app checks that the
+target tab is the active tab of its window (`verifyActiveTab`) before it sends
+anything and again after. A failed check is `tab_mismatch`:
+
+| Phase | Message |
+|-------|---------|
+| Before delivery | `computer.type: tab 12 could not be made the active tab of its window (tab 15 is); nothing was sent. Retry.` |
+| After delivery | `computer.type: tab 12 stopped being the active tab of its window during the call; up to 37 characters may have gone to tab 15. Check that tab before retrying.` |
+
+For `key` the unit is "key presses". Without an estimate the text is "some
+characters" / "some key presses"; when the active tab is unknown it is "another
+tab". `data` carries `phase` (`pre` / `post`), `requestedTabId`, and, when
+known, `activeTabIdInWindow`, `activeUrlInWindow`, `requestedUrl` and, after
+delivery, `bestEstimateMisdeliveredChars`.
+
 ## Result data: `computer` screenshot with `save_to_disk`
 
 When `save_to_disk: true` is passed to `computer { action: "screenshot" }`,
@@ -414,7 +459,7 @@ The `screenshots/` directory is opened without following symlinks: if a symlink
 stands in its place, nothing is written and the save fails.
 
 **Error policy:** if `save_to_disk: true` is requested but the screenshot cannot
-be saved, the call throws `internal_error` — the schema promises a path and the
+be saved, the call throws `internal_error` — the call is meant to return a path and the
 caller must know persistence failed. (An image over the inline limit is the
 exception: its save failure is reported in the result as `saveError` plus
 `imageNote`, never thrown; see
@@ -500,6 +545,13 @@ an `export` GIF is saved by the app instead:
 There is no `downloadId`. `download: false` returns only the first five
 fields and saves nothing (the size of a GIF over the cap is still reported).
 
+**No frames.** `export` with no frames to encode fails with `invalid_state`
+(`data.frameCount: 0`): `gif_creator: export has no frames to encode —
+start_recording and capture at least one frame first (frames are captured only
+while the tab is the active tab of its window). Frames are also lost when
+Safari unloads the extension's background page after a while idle: export soon
+after stop_recording.`
+
 **Retention:** 24 hours, at most 20 files and 250 MB in the directory
 (oldest deleted first, after each save); not tied to the MCP session. As with
 every saved file, no prune removes a file of a call that has not returned, and
@@ -545,7 +597,7 @@ The rule, applied by `ToolDispatcher.postProcess` to the results in step order:
   requested**, and its `dataUrl` is removed, so no image block is sent and no
   image data appears in any text block. Its result gets `path` (the saved
   file) and `imageNote: "Image exceeded the inline size limit and was saved to
-  path."`. It uses none of the budget, so a later, smaller image in the same
+  path, a temporary file."`. It uses none of the budget, so a later, smaller image in the same
   batch is still sent inline if it fits what is left.
 - If that save fails (or the file is removed before the call returns), the
   result gets `saveError` (the same messages as above) and an `imageNote`
@@ -562,10 +614,7 @@ existing file.
 The budget lives in the dispatcher's post-processing, not in
 `buildContentBlocks`, because moving an image needs the save, which needs the
 call's scope; `buildContentBlocks` then lifts whatever `dataUrl` is left,
-unchanged. `upload_image` is unaffected: an `imageId`'s bytes are kept in the
-extension background page when the screenshot is captured, not taken from
-the reply, so an image that was not sent inline can still be uploaded by its
-`imageId`.
+unchanged. The saved file is named after the screenshot's `imageId`.
 
 ## Result data: inline result limit
 
@@ -576,7 +625,7 @@ encodes it into the reply's text block(s) (`MCPServer.jsonData`, the one reply
 encoder), without an image `dataUrl` that the lifter moves into an image block
 (images have their own budget; see
 [Result data: inline image limit](#result-data-inline-image-limit)). The limit
-applies to all 20 tools, to single calls and `browser_batch` steps alike, and
+applies to all 15 tools, to single calls and `browser_batch` steps alike, and
 to native-bridge results too: every successful result goes through
 `ToolDispatcher.postProcess`. Tool errors are bounded separately (see
 **Errors** below). `INLINE_RESULT_MAX_BYTES` in `src/shared/full-output.ts`
@@ -600,7 +649,7 @@ its own would need hundreds of short top-level fields).
 | `fullOutputPath`      | string  | Absolute path of the file. |
 | `fullOutputBytes`     | number  | Size of the file in bytes. |
 | `fullOutputTruncated` | boolean | `true` when the saved content itself was cut at 5,000,000 (see [Size cap](#result-data-inline-result-limit) below). |
-| `fullOutputNote`      | string  | `The result exceeded the inline size limit and was saved to fullOutputPath.`, followed for `get_page_text` and `javascript_tool` by advice on acting on the file (see the per-tool notes below). `read_page` has its own wording for the first sentence (`ToolDispatcher.readPageSaved` / `readPageUnsaved`, which hold for every reason a tree is filed) followed by its own advice. In a `browser_batch` only the first over-limit result of each tool carries that advice; later ones of the same tool get the short sentence alone (`ToolDispatcher.OverLimitNotes`). |
+| `fullOutputNote`      | string  | `The result exceeded the inline size limit and was saved to fullOutputPath, a temporary file.`, followed for `get_page_text` and `javascript_tool` by advice on acting on the file (see the per-tool notes below). `read_page` has its own wording for the first sentence (`ToolDispatcher.readPageSaved` / `readPageUnsaved`, which hold for every reason a tree is filed) followed by its own advice. In a `browser_batch` only the first over-limit result of each tool carries that advice; later ones of the same tool get the short sentence alone (`ToolDispatcher.OverLimitNotes`). |
 
 The retained fields are every top-level field of the result whose value is
 `null`, a boolean, a number, or a string of at most 256 UTF-8 bytes
@@ -659,8 +708,7 @@ boundaries to 5,000,000 characters so it stays valid JSON
 then:
 
 - **Inline**, when the walk was not stopped early and nothing was cut, the tree's JSON is at most `max_chars`
-  characters (default 50,000, at most 5,000,000; the upstream parameter is
-  unchanged) and the whole result's JSON is at most 50,000 UTF-8 bytes: the
+  characters (default 50,000, at most 5,000,000) and the whole result's JSON is at most 50,000 UTF-8 bytes: the
   result is `{ root, truncated: false, chars, url, title }`, `chars` being
   the JavaScript string length of the tree's JSON.
 - **File**, otherwise: the result has **no `root`**; it is
@@ -674,7 +722,7 @@ then:
   app's own re-cap of the same size is a defensive bound that extension
   output never reaches. The app saves it and adds the four file fields;
   `fullOutputNote` is `ToolDispatcher.readPageSaved` (*The accessibility tree
-  is not in this reply; it was saved to fullOutputPath.*, true whatever made
+  is not in this reply; it was saved to fullOutputPath, a temporary file.*, true whatever made
   the tree go to a file, including a `browser_batch` step that fits the
   limit but not what is left of the reply budget) followed, on the first over-limit `read_page` result of a
   reply, by the advice (`ToolDispatcher.overLimitSavedGuidance`): *Its refIds
@@ -738,7 +786,10 @@ tool's.
 
 **`javascript_tool`.** The value is first serialised in the page world
 (`serializeValue`): arrays and objects are cut to their first 50 items or
-keys, values nested deeper than 6 levels become `"[Truncated]"`, cycles
+keys, and a cut is marked (an array over 50 items ends with a last item
+`"[Truncated: N more items]"`; an object over 50 keys gets an extra key
+`"[Truncated]": "N more keys"`), values nested deeper than 6 levels become
+`"[Truncated]"`, cycles
 `"[Circular]"`, functions `"[Function: name]"`, bigints `"<n>n"`; dates,
 regexps and errors become strings or `{name, message}`. That serialised value
 is what is returned inline and what any file holds. The limit applies to the
@@ -819,10 +870,11 @@ without image data (`read_page` trees keep their refs), and
 The reply's text is then one block holding only the batch's own fields
 (`stoppedAt` when the batch stopped), `steps` (the number of entries),
 `inlineImages` (how many images follow), the four file fields and
-`fullOutputNote` (`ToolDispatcher.batchSavedNote`: the batch reply exceeded
-the inline size limit and was saved; files saved for single steps remain
-valid and their paths are in it; the images after the text are those of the
-entries marked `inlineImage: true`, in step order). If that file cannot be
+`fullOutputNote` (`ToolDispatcher.batchSavedNote`: *The batch reply exceeded
+the inline size limit and was saved to fullOutputPath, a temporary file, as
+JSON: …*, then that files saved for single steps remain valid and their paths
+are in it, and that the images after the text are those of the entries marked
+`inlineImage: true`, in step order). If that file cannot be
 written, the text holds `saveError` and `batchUnsavedNote` instead of the file
 fields. The images the image budget admitted are still sent, as image blocks
 right after that text block, in step order (they are already within their
@@ -941,20 +993,19 @@ call and right after it returns. The calls that act on a page
 - `computer` with `left_click`, `right_click`, `double_click`,
   `triple_click`, `left_click_drag`, `hover`, `scroll`, `scroll_to`, `type`,
   `key` or `wait`;
-- `form_input`, `upload_image`, `javascript_tool`, `resize_window`;
+- `form_input`, `javascript_tool`, `resize_window`;
 - `browser_batch` with at least one such step that can run (see below).
 
 Every other call (`computer` `screenshot` / `zoom`, `find`, `read_page`,
-`get_page_text`, `tabs_*`, the console and network reads, `navigate`,
-`gif_creator`, `shortcuts_*`, `switch_browser`, and `file_upload`, which
-always returns `not_supported`) makes no snapshot hop and has no `pageDiff`.
+`get_page_text`, `tabs_*`, the console and network reads, `navigate` and
+`gif_creator`) makes no snapshot hop and has no `pageDiff`.
 
 **What a diff shows.** Every call takes its own two snapshots, nothing is
 carried over from an earlier call, and the "after" read is sent as soon as
 the action returns: there is no wait. So the diff shows exactly what had
 changed in the page when it was read right after the call. An effect that
 lands later (a navigation, a network response, a timer, an animation) is not
-in it, and `(no changes)` does not mean the action did nothing: a following
+in it, and `(no changes when the call returned)` does not mean the action did nothing: a following
 `wait` (which returns its own diff, of what changed during the wait) or
 `read_page` shows it. To see what a sequence of actions did as one diff, put
 them in one `browser_batch`.
@@ -1039,8 +1090,8 @@ whether the page ran the walk.
 | Value | When |
 |-------|------|
 | `[diff — 25% changed]` then the hunks | The page changed. The percentage is `round(100 × (removed + added) / (before lines + after lines))`; a change that rounds to 0 is `<1%`. Each hunk line is `- ` (removed), `+ ` (added) or two spaces (unchanged) followed by the snapshot line; two unchanged lines surround each change, hunks whose context meets are merged, and hunks are separated by `---` lines. |
-| `(no changes)` | Nothing changed between the two reads. |
-| `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath]` | The diff did not fit the reply (see **Size**). `[diff — 1,203 bytes; saved to pageDiffPath]` for saved sections with no changed line (several tabs' notes). |
+| `(no changes when the call returned)` | Nothing had changed between the two reads. |
+| `[diff — 87% changed; 412,031 bytes; saved to pageDiffPath, a temporary file]` | The diff did not fit the reply (see **Size**). `[diff — 1,203 bytes; saved to pageDiffPath, a temporary file]` for saved sections with no changed line (several tabs' notes). |
 | `[diff skipped: <reason>]` | No diff. Reasons: `the action loaded a new page: <url> — <title>` (the documents' ids differ); `the action started loading a new page: <url>` (same document, but the tab was not loading at the "before" read and is at the "after" read, or the tab's own URL is not the URL of the document read: a navigation is under way; `<url>` is the tab's URL); `the tab was closed` (the "after" hop found no tab); `could not read the page before the action (<code>)` (then there is no "after" hop); `could not read the page after the action (<code>)`; `Safari was not running, so the page was not read`; or a diff over the limit that could not be saved. URLs and titles are each cut to 256 bytes. |
 
 A same-document URL change (`history.pushState`: the tab and the document
@@ -1048,8 +1099,9 @@ agree on the new URL) is diffed normally. A tab that was already loading at
 the "before" read is diffed unless its URL and the document's disagree.
 
 When a snapshot is truncated, both are compared only up to line N, the
-earlier cut, and the header (or `(no changes)`) adds `; tree truncated —
-changes past line N not shown`. Lines near the cut can show as removed or
+earlier cut, and the header adds `; tree truncated — changes past line N not
+shown`; an unchanged truncated page is `(no changes when the call returned;
+tree truncated — changes past line N not shown)`. Lines near the cut can show as removed or
 added only because they moved across it. The comparison interns lines to
 integers, trims the common prefix and suffix, and compares the middle with
 Swift's `difference(from:)`; when the two middles together hold more than
@@ -1063,12 +1115,12 @@ diff; cancellation propagates with no diff.
 **Size.** The result is fitted first ([Result data: inline result
 limit](#result-data-inline-result-limit)); `pageDiff` then goes into what is
 left of the same 50,000-byte text budget (`ToolDispatcher.attachPageDiff`),
-whatever its form (hunks, `(no changes)`, a skip note, several tabs'
+whatever its form (hunks, `(no changes when the call returned)`, a skip note, several tabs'
 sections), and for a batch only if the reply then stays within the
 58,000-byte batch ceiling. When it does not fit but is no larger than what a
 saved copy would add (the summary, a worst-case `pageDiffPath` and
 `pageDiffBytes`), it is sent anyway, since saving it would save nothing; in
-practice that is a single skip note or `(no changes)`. Otherwise it is saved
+practice that is a single skip note or `(no changes when the call returned)`. Otherwise it is saved
 as `.txt` through the `.pageReads` store, and `pageDiff` becomes the
 one-line summary with `pageDiffPath` (absolute path) and `pageDiffBytes`
 (UTF-8 bytes) added. Whatever is sent is charged to the budget. For a batch
@@ -1084,10 +1136,6 @@ session holds 50 saved files, each later save, a diff included, removes that
 session's oldest file, whatever its kind (a call's own files are protected
 until it returns).
 
-The served descriptions of the acting tools and `browser_batch` carry one
-short shared note (`ToolRegistry.pageDiffNote`, appended by `applyAddendum`
-before the inline-limit note); this section is the full contract.
-
 ## Known information leaks
 
 The connector's design balances information density to the model against
@@ -1100,7 +1148,7 @@ so they are not mistaken for accidental:
 | `computer.*click*.result.defaults`   | Whether page handlers called `preventDefault()` on each step of a synthetic click sequence.                                            | Low      | Functionally equivalent to the model running `el.addEventListener('click', e => console.log(e.defaultPrevented))` itself via `javascript_tool`; the field just surfaces it without an explicit eval. |
 | `read_console_messages`              | Page-emitted `console.log/info/warn/error/debug` after the content script attaches; also uncaught exceptions (`window` `'error'` event) and unhandled promise rejections (`'unhandledrejection'`) surfaced as `level: 'error'` entries (Chrome `onlyErrors` parity). | Low      | Documented in the README's Limitations as part of the drain's contract; pages already know `console.*` is observable from devtools. |
 | `read_network_requests`              | Page-initiated `fetch` / `XHR` URL, status, headers, and (truncated) body.                                                             | Low      | Browser-initiated requests (image/CSS/nav, `<link rel=preload\|prefetch>`), `WebSocket`, `EventSource`, and `navigator.sendBeacon` are not exposed; documented limitation. **Safari divergence:** the capture buffer persists across navigation, including cross-domain navigation. Entries from before a nav remain readable until `clear: true` is passed or the tab is closed. The Chrome connector auto-clears on cross-domain navigation; this connector does not — agents benefit from seeing pre-navigation network state. `limit: N` returns the **N most recent** requests (tail of the buffer), not the oldest. |
-| `read_page` / `find` ref registry | The connector keeps its element refs in `__csc_ref_registry__v3` (a `WeakMap` element → number plus a `Map` number → `WeakRef`, with the methods that number and look up elements) on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; pre-plant attacks (page writing the global, or replacing its methods, before `installRefRegistry` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. The DOM is never modified (no attributes stamped). **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `upload_image`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. The background stores only ONE number for all tabs (the ref mark, the highest number ever issued), `csc:refhwm:v1` in `storage.local`, never element data. | None | A new document (top-frame navigation) has a fresh ISOLATED `globalThis` and so a fresh registry, which continues numbering above the ref mark: an old ref is `ref_stale`, never another element. Back/forward is the exception: when Safari restores a page from its back/forward cache, the old document returns with its registry, and its refs resolve again, to the same elements. An SPA route change (`history.pushState`) keeps the document, so refs to elements still in it keep working. See [`ref_id` namespace](#ref_id-namespace), `src/shared/refs.ts` and `src/extension/dom/ref-hwm.ts`. |
+| `read_page` / `find` ref registry | The connector keeps its element refs in `__csc_ref_registry__v3` (a `WeakMap` element → number plus a `Map` number → `WeakRef`, with the methods that number and look up elements) on the **ISOLATED** content-script world's `globalThis` — NOT the page's `window`. The page cannot read, enumerate, or write to this registry; pre-plant attacks (page writing the global, or replacing its methods, before `installRefRegistry` runs) and post-tamper attacks (writing to `idToRef`, observing `counter`) are impossible because the ISOLATED world has a completely separate global scope from the page. The DOM is never modified (no attributes stamped). **Cross-world bridge:** because the registry lives in ISOLATED, every ref-consuming injected helper (`form_input`, `computer.left_click`/`right_click`/`double_click`/`triple_click`/`hover` with `ref:`, `scroll_to`, plus `_resolveOnly` for the HID fast-path) runs in `world: 'ISOLATED'`. Synthetic DOM events dispatched from ISOLATED reach the page's listeners normally because both worlds share the same live DOM. The background stores only ONE number for all tabs (the ref mark, the highest number ever issued), `csc:refhwm:v1` in `storage.local`, never element data. | None | A new document (top-frame navigation) has a fresh ISOLATED `globalThis` and so a fresh registry, which continues numbering above the ref mark: an old ref is `ref_stale`, never another element. Back/forward is the exception: when Safari restores a page from its back/forward cache, the old document returns with its registry, and its refs resolve again, to the same elements. An SPA route change (`history.pushState`) keeps the document, so refs to elements still in it keep working. See [`ref_id` namespace](#ref_id-namespace), `src/shared/refs.ts` and `src/extension/dom/ref-hwm.ts`. |
 | Saved over-limit results (every tool) | Any tool result over the 50,000-byte inline result limit is written to `Caches/page-reads/` in the app's sandbox container instead of being sent: a page's tree or text (up to 5,000,000 bytes of text or 5,000,000 characters of tree JSON), a script's value (up to 5,000,000 bytes), and any other result as its JSON — network requests with their headers and bodies, console output, tab lists, and a `pageDiff` over what is left of the limit (lines of the page tree). The tree of a `read_page` that does not go inline (over `max_chars` or the limit) is written there too, with its element refs. So that content sits on disk outside the conversation. | Low | The content is what the tool already read or the script already returned; only its persistence is new. The client gets the path so it can open the file. Files are `0600`, excluded from backups, named from the session id and tool only, and deleted at session end, by pruning (1 hour / 50 files per session / 100 MB in all; any session's save can prune another's older file by age or total size, but never one of a call that has not returned), or by the worker's startup sweep. A `browser_batch` whose reply would exceed 58,000 bytes of text is saved whole there too. See [Result data: inline result limit](#result-data-inline-result-limit). |
 | `computer` screenshot files over the inline image limit | A `screenshot` / `zoom` image that does not fit the reply's 5,000,000-byte inline image budget is written to `Caches/screenshots/` in the app's sandbox container even though the client did not pass `save_to_disk`, so pixels of the tab sit on disk outside the conversation. | Low | The image is what the tool already captured; it is saved instead of being sent, and the client gets the path. Same handling as `save_to_disk` files: `0600`, excluded from backups, named from the `imageId`, pruned at 24 h / 100 files (never while the call that wrote it is in flight). See [Result data: inline image limit](#result-data-inline-image-limit). |
 | `gif_creator` export files | An `export` GIF (the recorded tab's visible pixels over the recording) is written to `Caches/recordings/` in the app's sandbox container and outlives the MCP session, so pixels of the tab sit on disk outside the conversation for up to 24 hours. | Low | Safari has no browser download channel, so the file is the export. Frames are only of the recorded tab while it is the active tab of its window. `0600`, excluded from backups, named from the caller's sanitized `filename`, pruned at 24 h / 20 files / 250 MB. See [Result data: `gif_creator` export](#result-data-gif_creator-export). |
@@ -1122,19 +1170,18 @@ graceful failures or partial results rather than wire-level errors.
 
 | Limitation                                          | Affected tools                                          | Behavior |
 |-----------------------------------------------------|---------------------------------------------------------|----------|
-| **Very large responses cost one native round-trip per 512 KiB** | Any tool with a multi-MB result (big `read_page` / `get_page_text` / `javascript_tool`, `computer` screenshots, `gif_creator` `export`; in a `browser_batch` each step is its own response) | No message size limit applies (see [Fragment layer](#fragment-layer)), but the extension sends a response's fragments one at a time, each acked by the appex before the next, so a 20 MiB response is ~40 sequential `port.postMessage` → appex → mailbox round-trips. If one fragment cannot be delivered the call fails at once with an `internal_error` naming the cause, rather than at the 30 s request timeout; if the native port dropped, that error response goes out right after the extension reconnects. Responses over the 256 MiB safety ceiling are refused the same way, and an MCP result over it (worker → shim) fails only that request with a JSON-RPC error. The MCP reply to the client carries at most 5,000,000 decoded bytes of images and 50,000 bytes of result text inline; larger images and results are saved to disk and returned as a path and a note (see [Result data: inline image limit](#result-data-inline-image-limit) and [Result data: inline result limit](#result-data-inline-result-limit)), so transport of a multi-MB result from the extension still costs these round-trips even when it does not go into the reply. A large *request* (a long `javascript_tool` text, `upload_image`) sent while Safari is cold-launching has not been verified on device; see [Sending](#sending). |
-| **SPA route changes keep refs** | `read_page`, `find`, `computer` (any `ref`-based action), `form_input`, `upload_image` | A ref names an element, not a page view. Single-page applications that route via `history.pushState` / `replaceState` keep the document, so a ref to an element that survived the route change still works, and a ref to an element the app removed is `ref_stale` (with `data.reason`). Nothing needs to detect the route change. Call `read_page` / `find` to see what the new view contains. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors). |
+| **Very large responses cost one native round-trip per 512 KiB** | Any tool with a multi-MB result (big `read_page` / `get_page_text` / `javascript_tool`, `computer` screenshots, `gif_creator` `export`; in a `browser_batch` each step is its own response) | No message size limit applies (see [Fragment layer](#fragment-layer)), but the extension sends a response's fragments one at a time, each acked by the appex before the next, so a 20 MiB response is ~40 sequential `port.postMessage` → appex → mailbox round-trips. If one fragment cannot be delivered the call fails at once with an `internal_error` naming the cause, rather than at the 30 s request timeout; if the native port dropped, that error response goes out right after the extension reconnects. Responses over the 256 MiB safety ceiling are refused the same way, and an MCP result over it (worker → shim) fails only that request with a JSON-RPC error. The MCP reply to the client carries at most 5,000,000 decoded bytes of images and 50,000 bytes of result text inline; larger images and results are saved to disk and returned as a path and a note (see [Result data: inline image limit](#result-data-inline-image-limit) and [Result data: inline result limit](#result-data-inline-result-limit)), so transport of a multi-MB result from the extension still costs these round-trips even when it does not go into the reply. A large *request* (a long `javascript_tool` text) sent while Safari is cold-launching has not been verified on device; see [Sending](#sending). |
+| **SPA route changes keep refs** | `read_page`, `find`, `computer` (any `ref`-based action), `form_input` | A ref names an element, not a page view. Single-page applications that route via `history.pushState` / `replaceState` keep the document, so a ref to an element that survived the route change still works, and a ref to an element the app removed is `ref_stale` (with `data.reason`). Nothing needs to detect the route change. Call `read_page` / `find` to see what the new view contains. See the [`ref_id` namespace section](#ref_id-namespace) and ["Ref-resolution errors"](#ref-resolution-errors). |
 | **Browser-initiated network requests invisible**    | `read_network_requests`                                 | Safari Web Extensions don't expose Chrome's `chrome.webRequest` (and there's no `chrome.debugger`-equivalent); the network drain works by monkey-patching page-world `fetch` and `XMLHttpRequest` (see `src/extension/shims/network.ts`). The following are **NOT** intercepted and never surface in `read_network_requests`: `WebSocket` connections (no events, no frames); `EventSource` (Server-Sent Events / `text/event-stream` streams); `navigator.sendBeacon` (Beacon API used for analytics on unload); background-initiated requests (the document HTML itself, image/CSS/font loads, `<script src>`, `<link rel=preload\|prefetch>`, prefetch hints, service-worker-initiated requests, navigation requests). Any tool that needs visibility into these surfaces would require a permission Safari Web Extensions don't grant. See README's Limitations section. |
 | **`read_network_requests` buffer persists across navigation; `limit` returns newest** | `read_network_requests` | **Safari divergence from Chrome connector.** The per-tab network capture buffer is **not** cleared on navigation, including cross-domain navigation. Entries from before a navigate remain readable until the caller passes `clear: true` or the tab closes. The Chrome connector auto-clears on cross-domain navigation; this connector intentionally does not, since agents typically benefit from seeing pre-navigation requests alongside post-navigation ones. `limit: N` returns the **N most recent** requests (the tail of the FIFO buffer — equivalent to `slice(-N)`), not the N oldest. To get the oldest N entries, drain without a limit and slice client-side. |
 | **`read_network_requests` saturation on ad-heavy sites** | `read_network_requests` | **L-06 (2026-05-20 E2E pass).** Pages that issue dozens of tracker/analytics requests per page-load can saturate both the per-tab buffer (`maxNetworkBufferPerTab`, default 2000) and the per-call `limit` (default 250). Mitigations baked in: (1) the FIFO buffer cap is 2000, which extends the visible window; (2) the default per-call `limit` is 250 (upstream: 100); (3) `read_network_requests` accepts an `excludeHosts: string[]` param to drop noisy hosts at filter time (BEFORE the limit slice) so the visible budget is spent on requests the caller actually wants. Entries are case-insensitive literal hostnames (`"foo.com"`) or left-anchored wildcards (`"*.foo.com"`). Match cost is bounded by `MAX_EXCLUDE_HOSTS = 64` entries of ≤253 chars each. Composes with `urlPattern` (intersection — both must allow the entry through). |
 | **`read_network_requests` entry `captureError`**    | `read_network_requests`                                 | Optional string on a returned entry, **additive to the upstream entry shape** (absent on the normal path). It means the fetch shim skipped or failed an observation of that request; the page's request, result, error and timing were NOT affected, but fields the skipped stage would have filled may be missing or partial. It is distinct from `error`, which is the request's own failure (network error / abort). **`error` text:** built without running page code: `name: message`, where `message` is an own data string property (or a native `DOMException`'s message) and `name` is an own data property or a data property a few prototypes up; a string rejection reason is used as is; capped at 256 characters; any other reason is the literal `<non-error rejection>`. **Format:** `<stage>: <reason>`, multiple items joined with `; `, capped at 256 characters (whole items only). Both parts come from a fixed vocabulary and never contain page text (no error messages, header values, URLs or bodies). **Stages:** `request-meta` (URL / method / `init` members), `request-headers`, `request-body`, `response` (the value the page's `fetch` returned), `response-headers`, `response-body`, `dispatch` (the full entry could not be posted; the entry that arrived is a slim retry without headers or bodies), `capture` (an internal failure). **Reasons:** `threw`, `natives unavailable`, `input not a native Request or URL` (the URL is then the literal `<unreadable>`), `init.<method\|headers\|body> skipped (not an own data property)`, `init.<method\|headers\|body> skipped (unsupported value)` (a skipped `init.method` makes the entry's `method` the literal `<unknown>`; `GET` is reported only when neither `init` nor the input supplies a method), `unsupported value skipped` (also: `init.headers` that is a Map or another non-array iterable, which is never iterated, and header lists or records over 256 entries, which are truncated), `already used`, `no readable stream`, `clone unavailable` (the clone was not a separate object with a separate body stream, so it was neither read nor cancelled), `timed out`, `non-native promise`, `not a native Response`. `response: natives unavailable` means the `Response` natives were missing at install, so no response is observed; `response: not a native Response` means the fulfilment value failed the brand check and was handed back untouched; `response: non-native promise` means the page's `fetch` did not return a native promise, so its outcome was not observed at all. **How the shim observes:** only through natives captured from the page realm at install (`Request`/`Response`/`URL`/`Headers`/`Promise`/`DOMException` prototype getters and methods, stream reader methods, `Date.now`, timers), invoked as brand checks, and through own data properties; it never runs a page getter, `toString`, an iterator, an overridden `clone`, or `.then` on the page's result. Exception: a Proxy passed as `init`, as `init.headers` or as a rejection reason sees its `getOwnPropertyDescriptor`, `ownKeys` and `getPrototypeOf` traps (descriptor reads cannot avoid them); a Proxy returned as the result sees `getPrototypeOf` / `ownKeys`. The size and time bounds rely on the natives captured at install: if the page replaced them before the shim was installed, the alias checks catch the detectable cases only. If the page's `fetch` returns anything other than an undecorated native promise, the page gets that same object back and the entry carries `response: non-native promise` with no response fields. On the normal path the page gets a promise derived with the native `then`: one extra microtask, the very same fulfilment value / rejection reason, and a fulfilment value with its own `then` member is re-assimilated as the Promise spec requires. **Redaction type:** the effective content type is derived as Fetch does: an explicit `content-type` in the effective (replacement) headers, trimmed of HTTP whitespace; else, for an own-data `init.body`, the body kind's type (`URLSearchParams` → form, string → `text/plain`). Replacement headers that are present but unreadable make the type unknown (the Request's old type is never used), and an unknown type is redacted conservatively, on both the request and the response side. **Bodies:** a native `Request` with a body is cloned with the native `clone` before the call, and a native `Response` likewise after it; the body is read from the clone only through the captured stream-reader natives (capped at 64 KiB and 5 s), only when the clone is a different object whose body stream differs from the original's, and not at all when the body is already used or the reader / cancel natives are missing. Side effects: the clone tees the body, so afterwards `request.body` / `response.body` is a new stream object (still unlocked, `bodyUsed` still `false`, every request byte still sent), a stream object the page obtained earlier is locked to the tee, and a later cancellation reaches the underlying source with the tee's combined reasons and timing (after both branches cancel). With N stacked shim wrappers a Request is teed N times; the outer wrappers cancel their branches immediately. **Fail-open:** the whole capture setup is one outer `try`/`catch` that only disables capture for that call; the page's `fetch` is called exactly once with the original receiver and arguments. **Layered wrappers:** when the page re-wraps `window.fetch` (e.g. zone.js / Angular), the innermost shim wrapper a call reaches synchronously produces the one entry for that request and every enclosing shim wrapper discards its own (cancelling its request-body clone), so the entry reflects the arguments actually sent and, when that wrapper sits on native `fetch`, the native response even if an outer page layer returns a non-native promise. Limits: a page wrapper that forwards to an earlier shim wrapper asynchronously (after its own synchronous body returned) yields two entries, one from each shim wrapper; a page wrapper that synchronously issues a different `fetch` through an earlier shim wrapper and forwards the main call elsewhere or later loses the entry for the main call; and when no earlier shim wrapper is reached and the page's `fetch` returns a non-native promise (e.g. the shim was injected after a Promise-replacing library had already wrapped `fetch`), the entry has no response fields and carries `response: non-native promise`. **Delivery:** a synchronous delivery failure triggers the slim retry; an asynchronous `runtime.sendMessage` rejection cannot be reported and the entry is lost. Kept by every `details` mode. Safari-side only; the wire envelope is unchanged (results are opaque to it). |
-| **Synthetic events are not `isTrusted`** (fallback path only) | `form_input`, `computer` (mouse fallback path) | `computer` mouse actions (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `hover`, `scroll`) use a dual-path strategy. **Fast-path**: when Safari is the key window AND the front window's tab URL matches the target tab, events are dispatched as trusted CGEvents via the HID event tap (`isTrusted: true`); the response carries `method: "native"`. **Fallback**: any predicate miss silently falls back to synthetic DOM events injected into the page via the JS handler (`isTrusted: false`). `form_input` is always synthetic. Sites that gate on `event.isTrusted` (anti-bot protections, native-menu triggers, browser-gated dialogs) may not respond on the fallback path. Keyboard input (`type`, `key`) is always native CGEvent (`isTrusted: true`); typing and plain (unmodified) keys reach Safari whether or not it is the active app, but a chord with the command key (e.g. `cmd+a`) takes effect only while Safari is the active app (the page still receives it as a trusted key event; the connector never activates Safari, so bring Safari forward first or use `triple_click` / `javascript_tool`). For `type` and `key` the dispatcher makes a `_resolveOnly` JS hop to look up the target tab's URL, then calls `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`, which iterates Safari's windows via AppleScript and matches on `URL of current tab of window N` to reorder the window stack WITHOUT activating Safari at the macOS app level. The mouse path never reorders windows or activates Safari. The following actions cannot be performed at all: native file picker dialogs (use `file_upload` / `upload_image` instead), WebAuthn/passkey prompts, `beforeunload` dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets. |
+| **Synthetic events are not `isTrusted`** (fallback path only) | `form_input`, `computer` (mouse fallback path) | `computer` mouse actions (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `hover`, `scroll`) use a dual-path strategy. **Fast-path**: when Safari is the key window AND the front window's tab URL matches the target tab, events are dispatched as trusted CGEvents via the HID event tap (`isTrusted: true`); the response carries `method: "native"`. **Fallback**: any predicate miss silently falls back to synthetic DOM events injected into the page via the JS handler (`isTrusted: false`). `form_input` is always synthetic. Sites that gate on `event.isTrusted` (anti-bot protections, native-menu triggers, browser-gated dialogs) may not respond on the fallback path. Keyboard input (`type`, `key`) is always native CGEvent (`isTrusted: true`); typing and plain (unmodified) keys reach Safari whether or not it is the active app, but a chord with the command key (e.g. `cmd+a`) takes effect only while Safari is the active app (the page still receives it as a trusted key event; the connector never activates Safari, so bring Safari forward first or use `triple_click` / `javascript_tool`). For `type` and `key` the dispatcher makes a `_resolveOnly` JS hop to look up the target tab's URL, then calls `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`, which iterates Safari's windows via AppleScript and matches on `URL of current tab of window N` to reorder the window stack WITHOUT activating Safari at the macOS app level. The mouse path never reorders windows or activates Safari. The following actions cannot be performed at all: native file picker dialogs, WebAuthn/passkey prompts, `beforeunload` dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets. |
 | **`gif_creator` viewport-only, active tab only, export to a file** | `gif_creator`                              | Frames are the visible viewport, captured only while the tab is the active tab of its window (others are skipped; the recorder never activates the tab); no click / label / progress overlays. `export` saves the GIF (at most 50,000,000 bytes, else `invalid_state`) to `Caches/recordings/` and returns `path` — there is no browser download or `downloadId`. See [Result data: `gif_creator` export](#result-data-gif_creator-export). |
 | **`gif_creator` bounded buffer (auto-stop)**        | `gif_creator`                                           | Recording sessions are capped at `MAX_FRAMES = 6000` (~20 minutes at the ~5 fps capture rate) AND `MAX_RECORDING_MS = 20 * 60 * 1000` (20-minute wall-clock ceiling). When either cap is reached the next interval tick clears the timer and flips `recording = false`; existing frames are retained. A subsequent `stop_recording` returns them with a normal success envelope (the already-stopped state short-circuits the final-frame capture). The auto-stop is silent (nothing is logged) — callers detect it by comparing returned `frameCount` / `durationMs` against the cap values. See `src/extension/capture/gif-creator.ts`. |
 | **`gif_creator` lifecycle quirks**                  | `gif_creator`                                           | **L-05 (2026-05-20 E2E pass), extended L-EB (2026-05-21 pass-2).** Two idempotency flags surface in the result envelope so callers can disambiguate the lifecycle without pre-checking state: (1) `start_recording` against a tab that's *already* recording returns `{ok: true, alreadyRecording: true, ...counts}` with counts reflecting the pre-existing session (no new interval is scheduled); (2) `stop_recording` against a tab with no *active* recording returns `{ok: true, notStarted: true, frameCount: 0, durationMs: 0}` (no timer was scheduled or cleared). The `notStarted` case covers BOTH stop-without-start AND **stop-after-stop**: a second `stop_recording` after a normal stop sees state that still exists in the map (frames retained for a potential `export`) but with `recording === false` — it returns the zeroed `notStarted` envelope, NOT the prior session's cached `frameCount` / `durationMs`. Callers wanting the just-stopped session's frame count must read it from the FIRST `stop_recording` response or via `export`. Both flags are absent on the "normal" path — present `=== true` only on the edge case. **`durationMs` semantics:** wall-clock-at-stop minus wall-clock-at-start, accumulated across previous start→stop cycles via `pausedMs`. The timer uses real wall-clock (`Date.now()`) so it INCLUDES service-worker suspension intervals — if Safari unloaded the bg page for 30s mid-recording, that 30s is counted toward `durationMs`. There is no pause/resume API; consecutive `start_recording` → `stop_recording` cycles on the same tab accumulate, but a fresh `start_recording` after `stop_recording` is a clean slate (frames + pausedMs reset). |
-| **Stub tools require native bridge**                | `file_upload`, `shortcuts_*`, `upload_image` (`coordinate` form only) | Return `not_supported`; the `requires` field on the error response says why. `upload_image` with a `ref` works. |
-| **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | **Anomaly (2026-05-21 pass-2).** Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** `javascript_tool` returns a structured `TypeError` envelope on these pages. **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the H-04 strict-CSP eval limit. |
-| **`navigate` to a bare-host URL may land on an unbindable frame** | `navigate` (and the next `read_page` / `find` on that tab) | **L-AA (2026-05-21 pass-2).** Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the top-level frame loaded — but the *next* content-script-backed tool call (`read_page`, `find`, `computer` with a `ref`) on that tab fails with `[internal_error] Extension does not have access to this frame`. The connector does NOT auto-detect-and-retry this: the failure mode is a brittle WebKit-error-string match and surfaces only on the follow-up call, not at `navigate` time, and `navigate` only waits for the load (see "`navigate` load wait"), it does not probe the frame. **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host. If a bare-host `navigate` is followed by a frame-access `internal_error`, re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry the read. |
+| **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** when the page refuses the inline script itself, `javascript_tool` returns an error `{name, message}` whose `name` is the thrown error's name (e.g. `TypeError`) and whose `message` is `javascript_tool cannot run code on this page: it blocks eval and refused the inline script (<browser message>). Use read_page, find or get_page_text instead.` When the script is accepted but never reports back (the page's CSP blocked it, or the code is not a single expression: statements and declarations need eval), the result is an `EvalError` (a result, not a tool error): `This page blocks eval, so the code ran as an inline script, and it never reported back: either the page's CSP blocked it, or the code is not a single expression (statements and declarations need eval). Retry with one expression, e.g. (() => { …; return x; })(); if that also fails, use read_page, find or get_page_text.` **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the H-04 strict-CSP eval limit. |
+| **A page the extension cannot script (e.g. a bare-host redirect step)** | `navigate` (and the next DOM-reading or page-acting call on that tab) | Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the top-level frame loaded — but the *next* call that runs the extension's script in that tab (`read_page`, `find`, `get_page_text`, `javascript_tool`, `form_input`, `computer` page work) fails. Every such failure for a tab that still exists is one `internal_error`, built in one place (`callExecuteScript`, `src/shared/execute-script.ts`; a missing tab is still `tab_not_found`): `<tool>: Safari would not run the extension's script in tab N (<Safari's message>). The tab may show a page extensions cannot script (a browser page, an error page or a redirect step); navigate it to an ordinary page (for a bare host, a path under it, e.g. /login) and retry.` The connector does NOT auto-detect-and-retry: the failure surfaces only on the follow-up call, not at `navigate` time, and `navigate` only waits for the load (see "`navigate` load wait"), it does not probe the frame. **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host — or re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry. |
 | **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
 | **Element adopted into a same-origin iframe keeps its ref** | All `ref`-based tools | The registry is per document and walks only the top frame, but a ref names the element object. An element moved into a same-origin iframe with `adoptNode` still resolves by its ref (it is connected, in another document); its coordinates are then relative to the iframe, not the top-frame viewport. |
 | **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
@@ -1142,7 +1189,7 @@ graceful failures or partial results rather than wire-level errors.
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 | **`browser_batch` halts on first failure; `stoppedAt` reports where** | `browser_batch` | The batch executes actions sequentially and halts on the first failure, but the two failure kinds surface differently. A **runtime `ok: false` sub-action** breaks the batch at that entry: the failing entry IS recorded in the `results` array and the envelope carries `stoppedAt: number` (0-indexed position of the action where execution halted). By contrast, an **unknown sub-tool** fails the ENTIRE batch at the TOP LEVEL before any step runs (every name is checked first, so no step has acted): the reply is a tool error (`isError: true`, `_meta.code: "unknown_tool"`, `_meta.data: {tool, actionIndex}`) with NO `results` array and NO `stoppedAt` — the unknown tool is NOT recorded as a per-item `results` entry. For the runtime-failure case, `stoppedAt` is present **only when the batch did not run all actions to completion**, and when every action returns `ok: true` the field is absent. Use `stoppedAt` to recover and retry from the failing step without re-parsing the `results` tail for the boundary. |
 | **`computer.screenshot` throughput collapses under heavy multi-agent contention** | `computer` (action: `screenshot`) | **N-01 / 4-way contention (2026-05-21 pass-2).** `computer.screenshot` raises the target tab to the front of its window before capture (matching the upstream Chrome connector), then runs a verify-and-retry loop (50 ms × 3 backoff) to confirm the captured tab is still the intended one. Under heavy multi-agent contention — **≥3 agents driving the same Safari instance and all taking screenshots concurrently** — agents continually steal tab-front from each other, so the verify step keeps failing and throughput drops to ~0%: nearly every call returns a structured `tab_activation_lost` error rather than a screenshot. **This is by design** — returning `tab_activation_lost` is strictly better than serving a screenshot of whichever tab happened to be front when the capture fired (silent wrong-tab content). **Recommendation:** when multiple agents share a Safari instance, serialize screenshot calls (a shared lock / queue) so each capture completes its verify window before the next agent raises a different tab. Callers that see `tab_activation_lost` should retry with backoff; the error is transient under contention, not a hard failure. |
-| **`pageDiff` costs two hops; it shows only what changed by the time the call returned** | `computer` acting actions, `form_input`, `upload_image`, `javascript_tool`, `resize_window`, `browser_batch` with such a step | Every acting call takes a whole-page snapshot before and after the action (each one a full `read_page` walk, up to 3 s and 5,000,000 characters), so it is slower than the action alone. The "after" read is taken as soon as the action returns, with no wait: an effect that lands later (a slow fetch, a timer, an animation) is not in the diff, and `(no changes)` does not mean the action did nothing; a following `wait` (with its own diff) or `read_page` shows it. A navigation the action starts but that has neither replaced the document nor shown in the tab's `status` / `url` by the "after" read is not seen as a new page: the diff is of the old page. A change that runs past 20,000 middle lines is shown as all removed then all added. With a truncated snapshot, lines near the cut can show as removed or added only because they moved across it. See [Result data: page diff](#result-data-page-diff). |
+| **`pageDiff` costs two hops; it shows only what changed by the time the call returned** | `computer` acting actions, `form_input`, `javascript_tool`, `resize_window`, `browser_batch` with such a step | Every acting call takes a whole-page snapshot before and after the action (each one a full `read_page` walk, up to 3 s and 5,000,000 characters), so it is slower than the action alone. The "after" read is taken as soon as the action returns, with no wait: an effect that lands later (a slow fetch, a timer, an animation) is not in the diff, and `(no changes)` does not mean the action did nothing; a following `wait` (with its own diff) or `read_page` shows it. A navigation the action starts but that has neither replaced the document nor shown in the tab's `status` / `url` by the "after" read is not seen as a new page: the diff is of the old page. A change that runs past 20,000 middle lines is shown as all removed then all added. With a truncated snapshot, lines near the cut can show as removed or added only because they moved across it. See [Result data: page diff](#result-data-page-diff). |
 | **Extension-disabled mid-call: 30s timeout**        | All tools routed via `dispatchMessage`                  | If the user disables the Safari extension while a tool call is in flight, the host-side waiter in the MCP server does not detect the disconnect immediately. Instead, the call waits for the full 30-second `requestTimeout` before failing with a timeout error. The host (`.app` MCP-server) side leaves `pendingResponses` intact on disconnect (`IPCMailbox._closeClientLocked` in `app/ClaudeSafariConnector/IPCMailbox.swift`) because the appex opens one transient connection per fragment, so a disconnect is the normal end of every delivery, not a sign that the response is lost. In the rare case where the extension is truly gone (user disabled it), no reconnect happens and the waiter pins for the full timeout. **Mitigation:** if the user disables the extension and immediately notices tool calls hanging, they can quit and relaunch the MCP client (Claude Code / Claude Desktop) to abort the stuck call faster than the 30s timeout. |
 | **`read_console_messages` and `read_network_requests` return `permission_denied` on privileged URLs** | `read_console_messages`, `read_network_requests` | When the target tab is on a URL scheme where content scripts cannot attach — `safari-web-extension://`, `about:`, `safari-extension://`, `chrome://`, `edge://`, `devtools://`, `data:`, `blob:`, or `view-source:` — `read_console_messages` and `read_network_requests` return a `permission_denied` wire error instead of an empty drain, but ONLY when the tab's raw buffer for that tool is empty. The drain cannot attach to these frames at all, so there are no entries to return. (A tab that logged or made requests on a normal page and then navigated to a privileged URL still has its buffered entries returned — `permission_denied` applies only when there is genuinely nothing to return.) Callers should check for `permission_denied` and inform the user that the connector cannot observe console output or network requests on privileged browser pages. |
 
@@ -1161,7 +1208,7 @@ test pass. They are documented here so callers don't have to rediscover them.
 | **`cmd+z`-style modifier combos work in a SINGLE `key` call** (I-03) | `computer` (action: `key`) | Pass the full combo as one `text` value, e.g. `text: "cmd+z"`, `"cmd+shift+a"`, `"ctrl+alt+t"`. Do NOT chain modifiers via separate `key` calls — each `key` call is a discrete press sequence; chaining would press and release `cmd` between the modifier and the chord key, producing nothing. Parsed modifiers: `cmd` / `meta` (Mac Command), `ctrl`, `alt` / `option`, `shift`, `win` / `windows` (treated as `cmd` on macOS). Combine with `+`. Multiple chords can be separated by whitespace in `text` (`"cmd+a Delete"` = select all + delete) — each chord still fires as a single chord. |
 | **Click family and `left_click_drag` accept a dedicated `modifiers` field** (I-05) | `computer` (actions: `left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | Pass held modifier keys as a **`modifiers`** field (NOT the `text` field, which does not apply here). Accepted tokens: `"ctrl"`, `"shift"`, `"alt"`, `"cmd"` (or `"meta"`), `"win"` (or `"windows"`); combinable with `"+"` (e.g. `"cmd+shift"`). On the trusted CGEvent fast-path the modifiers are applied as `CGEventFlags` to the synthesized mouse event. On the JS synthetic fallback path the modifier flags are passed to the `MouseEvent` constructor's `eventInitDict`. The `modifiers` field is independent of the key `text` field used by `key` / `type` actions. |
 | **Per-tab capture-buffer isolation under concurrent load** (I-04) | `read_console_messages`, `read_network_requests` | The per-tab `BufferStore` is keyed by `tabId` end-to-end: each tab's console/network entries live in their own FIFO buffers (`consoleByTab: Map<tabId, Entry[]>` / `networkByTab: Map<tabId, Entry[]>`). Concurrent activity in tab B never bleeds into tab A's drain, even under heavy load — the maps are independent and the per-call drain pulls only its tabId's slice. Cross-tab observers (e.g. a single console listener handling all tabs) are routed to the correct buffer via the `tabId` attached at capture-payload arrival. This holds across service-worker restarts thanks to the per-tab key persisting in `chrome.storage.local`. |
-| **`find` matches literal text, not semantic descriptions** (L-CA) | `find` | **L-CA (2026-05-21 pass-2).** `find`'s `text` argument is a *literal* substring match against rendered text content (and `aria-label` / `name` / `placeholder` attributes), NOT a semantic / fuzzy / intent-based query. A query like `"Subscribe button or sign-in"` returns **0 matches** because no element literally contains that phrase; a query like `"Premium"` returns however many elements literally render the word `Premium` (e.g. 15 on a YouTube page). To locate an element by purpose rather than text, pass the literal label the element actually displays (`"Subscribe"`, `"Sign in"`), or use `read_page` and filter the returned tree client-side by `role` / `name`. Do not phrase `find` queries as descriptions of intent. |
+| **`find` matches literal text, not semantic descriptions** (L-CA) | `find` | `find`'s `query` argument is a *literal* substring match against rendered text content (and `aria-label` / `name` / `placeholder` attributes), NOT a semantic / fuzzy / intent-based query. A query like `"Subscribe button or sign-in"` returns **0 matches** because no element literally contains that phrase; a query like `"Premium"` returns however many elements literally render the word `Premium` (e.g. 15 on a YouTube page). To locate an element by purpose rather than text, pass the literal label the element actually displays (`"Subscribe"`, `"Sign in"`), or use `read_page` and filter the returned tree client-side by `role` / `name`. Do not phrase `find` queries as descriptions of intent. |
 | **`read_page` `interactive` filter returns role-bearing parents AND their descendants** (L-CB) | `read_page` | **L-CB (2026-05-21 pass-2).** The `interactive` filter on `read_page` is designed to return structural *context*, not a pruned list of only signal-bearing nodes: it emits elements with an interactive role **and** their descendants (so a `<button>` and the `<span>` / `<svg>` inside it both appear). This is intentional — the descendants carry the visible label / icon that disambiguates the parent. If a caller wants ONLY the signal-bearing refs (e.g. just the `<button>`, not its inner `<span>`), filter the returned entries client-side by the presence of a non-empty `name` / `role` / `aria-label`. The filter does not pre-prune because the connector cannot know which descendant the caller considers "the" interactive element. |
 | **`tabs_context` `createIfEmpty` opens a new window when shaped entries are empty** (I-06) | `tabs_context` | When `createIfEmpty: true` is passed and the shaped `entries` list is empty (i.e. the connector sees no eligible tabs in the current profile), `tabs_context` opens a **new window** via `browser.windows.create({})` rather than a new tab in an existing window. The emptiness check is gated on the shaped `entries` result (after any filtering), NOT on the raw whole-profile `tabs.query({})` count. This mirrors the upstream Chrome connector's behavior. On a non-empty shaped list, `createIfEmpty` is a no-op. |
 
@@ -1174,7 +1221,7 @@ and `heartbeat` it is informational.
 ### `ref_id` namespace
 
 `read_page` and `find` report elements as `ref_<digits>` (e.g. `ref_1`,
-`ref_2`, …), which ref-consuming tools (`form_input`, `upload_image`,
+`ref_2`, …), which ref-consuming tools (`form_input`,
 `computer.left_click(ref:)`, `computer.scroll_to`, `computer.hover(ref:)`,
 `read_page(ref_id)`, …) use to point back at the element. The rules:
 
@@ -1300,7 +1347,7 @@ rejection messages are no reliable sign that the function never ran. The
 mark is not raised when the failure came while installing the registry, or
 was a second `registryMissing`: up to the second call the page has provably
 numbered nothing. A consumer
-tool (`computer` ref actions, `form_input`, `upload_image`) that sees a
+tool (`computer` ref actions, `form_input`) that sees a
 higher counter writes it without waiting. Nothing is written before the
 stored mark has been loaded (a lower mark must never overwrite it). The
 mark key is never removed or pruned; when its write is refused for quota,
@@ -1475,7 +1522,7 @@ lockstep by the golden fixtures under
   `connectNative` port open for a cold-launch `dispatchMessage` only for
   300 ms after acking the startup hello (see [The ack exception](#the-ack-exception)).
   A request over 512 KiB (several fragments; in practice a long
-  `javascript_tool` text or an `upload_image`) sent at cold launch may have
+  `javascript_tool` text) sent at cold launch may have
   later fragments dispatched after that window. If Safari drops them, the
   extension holds an incomplete message that expires after 30 s and the
   call fails at the app's request timeout (`mailbox_timeout`); it is never
@@ -1654,7 +1701,7 @@ with this build stalls instead of failing fast.
 
 ## Per-tool shapes
 
-Every one of the 20 registered tools has at least one fixture under
+Every one of the 15 registered tools has at least one fixture under
 `tests/contract/fixtures/<tool>.json`. Each fixture file has:
 
 ```jsonc
@@ -1675,45 +1722,40 @@ Every one of the 20 registered tools has at least one fixture under
 }
 ```
 
-The 20 tools (matching `TOOL_NAMES` in `src/shared/protocol.ts`):
+The 15 tools (matching `TOOL_NAMES` in `src/shared/protocol.ts`):
 
 ```
 navigate, tabs_create, tabs_close, tabs_context,
 read_page, get_page_text, find, javascript_tool, form_input,
-file_upload, read_console_messages, read_network_requests,
-gif_creator, computer, resize_window, shortcuts_execute,
-shortcuts_list, browser_batch, upload_image, switch_browser
+read_console_messages, read_network_requests,
+gif_creator, computer, resize_window, browser_batch
 ```
 
-## Safari-specific schema differences
+A call to any other name gets the ordinary unknown-tool error (JSON-RPC
+`unknown_tool`).
 
-### Intentional divergence: tool naming
+## Tool schemas
 
-The three tab-management tools drop the vestigial `_mcp` suffix that the
-upstream Chrome connector uses. The Safari connector exposes them as
-`tabs_create`, `tabs_close`, and `tabs_context` (not `tabs_create_mcp`,
-`tabs_close_mcp`, `tabs_context_mcp`). The snapshot and all fixture files
-reflect this renamed set. The `upstream-pin.test.ts` gate likewise tests
-against the Safari names. This is a deliberate ergonomic improvement; the
-`_mcp` suffix was an implementation artifact that added noise to prompts
-without conveying new information.
+`tests/fixtures/tool-schemas.snapshot.json` (`{ "tools": [...] }`) is the one
+source of every tool's name, description and input schema. The app serves it
+exactly as it is: `ToolRegistry` loads it from the app bundle's Resources,
+`MCPServer` answers `tools/list` with each definition's `description` and
+`inputSchema` unchanged, and `tools/call` validates the arguments
+(`MCPServer.handleToolsCall`, `ToolRegistry.argumentProblem`) against that same
+schema before dispatching, so the view served to clients is the one used to
+fast-reject obvious garbage on the Swift side. The TS side reads the same file
+(`src/shared/protocol.ts`). There are no addenda, shared notes or schema
+overlays on top of it.
 
-### Runtime overlays
-
-The schema snapshot at `tests/fixtures/tool-schemas.snapshot.json` is the
-**upstream-pin source of truth** for the remaining 17 tools; it reflects
-the renamed tabs tools described above. Safari-specific runtime divergences
-beyond tool naming are applied at runtime by two parallel overlays in
-`app/ClaudeSafariConnector/ToolRegistry.swift`, NOT by mutating the
-snapshot file. The overlays run on **both** code paths that touch the
-schema:
-
-- `tools/list` — advertisement to the model. The overlaid schema is
-  serialized into the `tools/list` response.
-- `tools/call` — pre-IPC validation. `MCPServer.handleToolsCall` runs
-  `SchemaValidator.validate(arguments, against: ToolRegistry.applyOverlay(...))`
-  before dispatching, so the same view served to clients is the one used
-  to fast-reject obvious garbage on the Swift side.
+Tool names, parameter names, types, enums, `required` lists and nesting match
+the Chrome connector's (the three tab tools drop its `_mcp` suffix:
+`tabs_create`, `tabs_close`, `tabs_context`), so callers trained on that
+connector send the same arguments. `tests/schemas/tool-schemas.test.ts` pins
+that structure against the frozen `tests/fixtures/tool-structure.json`.
+Descriptions are short and this project's own; the same test caps the total
+characters of all descriptions, tool and parameter, at 3,500 (about 2,268 are
+served). Detail an agent or maintainer needs beyond a description is in this
+document.
 
 Note that `SchemaValidator` (the minimal validator wired in pre-IPC) is
 deliberately a subset of JSON-Schema: it understands `type`, `required`,
@@ -1727,68 +1769,19 @@ enforces the full shape and remains the definitive gate; the Swift validator
 is a fast reject for obvious garbage. Callers relying on `anyOf` / `allOf`
 for pre-IPC validation must be aware those keywords pass through unchecked.
 
-- **`safariDescriptionAddenda`** — per-tool prose appended to the
-  upstream tool description (separated by a blank line). Used when
-  Safari behavior diverges from the description's wording (e.g.
-  `tabs_context` returns all profile tabs, `switch_browser` is
-  unsupported single-instance). `ToolRegistry.applyAddendum` ends every
-  tool's Safari note — with or without an addendum — with the one shared
-  `ToolRegistry.inlineLimitNote`, which states the 50,000-byte inline
-  result limit and the fields of a filed result (see
-  [Result data: inline result limit](#result-data-inline-result-limit)).
+### Schema additions
 
-- **`safariSchemaOverlays`** — per-tool `inputSchema` deltas applied
-  via the `SchemaOverlay` / `PropertyOverlay` value types. The
-  overlay supports three orthogonal mutations:
-    1. `appendOneOf` — append additional arms to an existing
-       `properties.<name>.oneOf` array. The upstream property MUST
-       already declare `oneOf`; if it doesn't, the append is silently
-       skipped (defensive: prevents a future snapshot refresh from
-       changing schema shape under the overlay). Each arm is also
-       deep-equality checked against the existing `oneOf` and SKIPPED
-       if already present, so a future upstream that already declares
-       one of our extension arms degrades the overlay to a no-op for
-       that arm rather than producing a `oneOf` with two equal arms
-       (which JSON-Schema XOR rejects against every value matching
-       that arm).
-    2. `description` — replace the property's description prose with
-       a Safari-aware version (for `form_input.value`, one that mentions
-       the appended arm).
-    3. `addProperties` — add a whole optional property that upstream does
-       not declare (the complete JSON-Schema fragment is supplied by the
-       overlay). A property is inserted ONLY if the base schema does not
-       already declare that name, so a future upstream that declares it
-       itself wins and the overlay degrades to a no-op for it. Added
-       properties are never added to `required`.
+Two additions to the Chrome connector's schemas live directly in the snapshot:
 
-Both overlays are pure functions (`ToolRegistry.applyAddendum` and
-`ToolRegistry.applyOverlay`); they return new `JSONValue`s without
-mutating the registry's stored definitions.
+| Tool        | Field               | Schema                                  | Why                                                                                                                                                                                                  |
+|-------------|---------------------|-----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `form_input` | `value`            | `oneOf: [string, boolean, number, string[]]` (the Chrome connector's three arms plus the array arm) | The `<select multiple>` path needs an array form to select several options in one call, with REPLACE semantics: exactly the listed options end up selected. See `src/extension/input/injected-form-input.ts` and the type guard `isStringArray` in `src/extension/input/handlers.ts`. |
+| `read_network_requests` | `details` | `type: "string"`, `enum: ["none", "headers", "all"]`, optional (absent means `"all"`) | The TS handler (`ReadNetworkDetails` / `parseDetails` in `src/extension/drains/handlers.ts`) implements it: `"all"` returns `responseHeaders` + `responseBody`, `"headers"` drops `responseBody`, `"none"` drops both. Declaring it in the schema lets clients discover it and lets the pre-IPC validator reject out-of-enum values with `-32602`. |
 
-The currently-registered overlay-driven divergences:
-
-| Tool        | Field               | Upstream                                | Safari (served at `tools/list`)                                                                  | Why                                                                                                                                                                                                  |
-|-------------|---------------------|-----------------------------------------|-----------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `form_input` | `value`            | `oneOf: [string, boolean, number]`      | `oneOf: [string, boolean, number, string[]]` (overlay appends the array arm)                       | The Safari `<select multiple>` REPLACE-semantics path needs an array form to select multiple options in one call; without the overlay the page-world array branch is unreachable dead code. See `src/extension/input/injected-form-input.ts` and the type guard `isStringArray` in `src/extension/input/handlers.ts`. The runtime handler accepts the Safari 4-arm view; the snapshot's 3-arm view is exposed only via `tests/schemas/upstream-pin.test.ts` (the byte-pinning test) so the upstream-pin invariant stays green while the model and pre-IPC validator both see the 4-arm Safari view.  |
-| `computer` | `coordinate`, `start_coordinate` | "pixels from the left/top edge" (ambiguous about which edge — screen, window, viewport) | "pixels from the left/top edge of the browser viewport — same coordinate system as `event.clientX` / `event.clientY`. Coordinates above the viewport (Safari URL bar, tab bar) are NOT supported." | On the trusted CGEvent fast-path, the Swift dispatcher converts the viewport coordinate to screen space (via a JS `_resolveOnly` hop that reads `window.screenX/Y` plus chrome insets) before posting the HID event. When the dual-path predicate falls back to JS synthetic events, the JS handler calls `document.elementFromPoint(x, y)` to resolve the target element. In both cases the coordinate must be in viewport CSS pixels (the same space as `getBoundingClientRect()` and `event.clientX/Y`). The overlay nails this down so the model doesn't ask for clicks at y<0 (which the upstream wording technically permits). |
-| `read_network_requests` | `details` | not declared | `type: "string"`, `enum: ["none", "headers", "all"]`, optional (overlay adds the property; not in `required`) | The TS handler (`ReadNetworkDetails` / `parseDetails` in `src/extension/drains/handlers.ts`) and the Safari description note already implement `details`: `"all"` (default) returns `responseHeaders` + `responseBody`, `"headers"` drops `responseBody`, `"none"` drops both. Declaring it in the served schema lets clients discover it and lets the pre-IPC validator reject out-of-enum values with `-32602`. |
-| `read_network_requests` | `limit` | "Defaults to 100." | "the most recent N after `urlPattern` and `excludeHosts` have been applied. Defaults to 250." | The Safari network default is 250 (`DEFAULT_NETWORK_LIMIT`), and `limit` caps the post-filter result count; the upstream prose states the Chrome default of 100. |
-
-The upstream-pin test (`tests/schemas/upstream-pin.test.ts`) validates
-shape only — name set, count, presence of `description` and `inputSchema`
-— so it stays green as long as the snapshot bytes match upstream
-verbatim. The overlays live in code, not in the snapshot, so they
-don't trip the pin. The `WireProtocolClarityTests` Swift suite verifies
-both that the upstream pin remains 3-arm AND that the overlaid view
-reaches the model with the 4th arm. If a future change needs to add or
-remove a tool, that's a Schema-level change that requires upstream-pin
-test updates as well.
-
-When the snapshot is refreshed from upstream (`bun run snapshot:upstream`),
-the `safariSchemaOverlays` map should be re-reviewed to make sure it
-still targets fields that exist in the new snapshot. The overlay's
-defensive no-op on missing fields means a stale overlay degrades to
-upstream behavior rather than crashing the server.
+The `WireProtocolClarityTests` Swift suite checks that arguments are validated
+against the served schema, both additions included. Because the structure test
+pins the schemas against `tool-structure.json`, changing either addition means
+updating that file too.
 
 ## `browser_batch` result shape
 
@@ -1979,6 +1972,16 @@ Errors, with nothing resized:
 | `permission_denied` | Automation for Safari not granted (`requires: "apple_events_grant"`).                                                                                                 |
 | `tab_mismatch`      | The tab's window cannot be pinned down. `data.reason`: `tab_url_unavailable` (no readable URL yet), `tab_window_unavailable`, `tab_not_selected_in_window` (the tab is not the selected tab of its window, so its URL does not identify the window), `no_window_matches`, `several_windows_match` (two windows show the same URL as their selected tab). `data.requestedTabId` is set on all but the last two. |
 
+The `tab_mismatch` message is `resize_window: the window of tab N cannot be
+identified: <why>. Nothing was resized.`; for a tab that is not the selected
+tab of its window, `<why>` is `the tab is not the selected tab of its window, so
+its URL does not identify its window`, and the message ends `Make it the active
+tab of its window first (a computer screenshot of it does), then retry.`, e.g.
+`resize_window: the window of tab 7 cannot be identified: the tab is not the
+selected tab of its window, so its URL does not identify its window. Nothing was
+resized. Make it the active tab of its window first (a computer screenshot of
+it does), then retry.`
+
 A window the app cannot identify is never replaced by Safari's front window.
 
 ## Contract tests
@@ -2036,9 +2039,11 @@ should follow them so callers see consistent shapes.
 
 ### Adding a new tool
 
-1. **Snapshot the upstream schema** — `bun run snapshot:upstream`. Names
-   and parameter shapes pass through verbatim from
-   `mcp__claude-in-chrome__*`.
+1. **Add the tool to the snapshot** (`tests/fixtures/tool-schemas.snapshot.json`)
+   with a short description of its own, keeping the total of all descriptions
+   within the 3,500-character budget, and to the frozen
+   `tests/fixtures/tool-structure.json` (the same test,
+   `tests/schemas/tool-schemas.test.ts`, checks both).
 2. **Register the literal name** in `TOOL_NAMES`
    (`src/shared/protocol.ts`); the closed set drives fixture counts.
 3. **Add Swift codes** (if new). Any new wire-level error code must be
@@ -2093,8 +2098,9 @@ page-internal observable state to the model go in
 [Known information leaks](#known-information-leaks). Both lists are part
 of the protocol contract.
 
-### Snapshot drift
+### The tool snapshot
 
-`tests/fixtures/tool-schemas.snapshot.json` ships in both the TS bundle
-and the .app's Resources. Drift between the bundled copy and the TS
-import surfaces as a startup-time mismatch in `MCPServer.swift`.
+`tests/fixtures/tool-schemas.snapshot.json` is the one file both languages
+read: the TS side imports it (`src/shared/protocol.ts`) and `project.yml`
+copies it into the .app's Resources, where `ToolRegistry` loads it. Edit it
+there; there is no second copy to keep in step.

@@ -67,7 +67,7 @@
  * ## Hard-fail surface (synthetic DOM events cannot help)
  *
  * These actions cannot be accomplished with synthetic DOM events:
- * - Native `<input type=file>` picker (use `file_upload` / `upload_image` tools)
+ * - Native `<input type=file>` picker
  * - WebAuthn / Passkey prompts (browser-gated, require real user gesture)
  * - `beforeunload` confirmation dialogs
  * - Autoplay / fullscreen / clipboard-paste user-activation gates
@@ -115,6 +115,7 @@ import {
     typeInjected
 } from './injected-scroll';
 import { type CaptureBrowserApi, captureTabScreenshot } from './screenshot';
+import { type ViewportSize, insideViewport } from './synthetic-events';
 
 /** Aggregate browser API surface used by computer. */
 export type ComputerBrowserApi = CaptureBrowserApi & ExecuteScriptBrowserApi;
@@ -378,6 +379,44 @@ interface ComputerHandlerDeps {
 /** The shared {@link unwrapSharedFrame}, naming the tool `computer.<action>`. */
 function unwrapFrame<T>(frames: ExecuteScriptFrameResult<T>[], action: string, tabId: number): T {
     return unwrapSharedFrame(frames, `computer.${action}`, tabId);
+}
+
+/**
+ * The one out-of-viewport error. Every coordinate-taking pointer action's
+ * injected function checks its points against the page viewport before it
+ * does anything (`viewportMiss`), and reports `outsideViewport` instead of
+ * acting; this turns that report into an `invalid_params` error naming the
+ * first point outside. On the native path the report comes from the resolve
+ * hop, so no screen point is produced and nothing is posted.
+ */
+function rejectOutsideViewport(result: { outsideViewport?: ViewportSize }, params: ComputerParams): void {
+    const size = result.outsideViewport;
+    if(size === undefined) {
+        return;
+    }
+    const outside = pointerPoints(params).find(([, point]) => !insideViewport(point[0], point[1], size));
+    const [name, point] = outside ?? ['coordinate', [Number.NaN, Number.NaN] as const];
+    throw new InvalidParamsError(
+        `computer.${params.action}: ${name} (${point[0].toString()}, ${point[1].toString()}) is outside the viewport `
+        + `(${size.width.toString()}×${size.height.toString()} CSS pixels); scroll the target into view or use its ref.`,
+        { tool: 'computer', action: params.action, [name]: point, viewport: size }
+    );
+}
+
+/**
+ * The viewport points a pointer action uses, each with its parameter name:
+ * a drag's `start_coordinate` and `coordinate`, else the `coordinate` (if
+ * any). These are the points its injected function checks.
+ */
+function pointerPoints(params: ComputerParams): [string, readonly [number, number]][] {
+    const points: [string, readonly [number, number]][] = [];
+    if(params.action === 'left_click_drag' && params.startCoordinate !== undefined) {
+        points.push(['start_coordinate', params.startCoordinate]);
+    }
+    if(params.coordinate !== undefined) {
+        points.push(['coordinate', params.coordinate]);
+    }
+    return points;
 }
 
 /**
@@ -646,6 +685,7 @@ async function doScroll(
     }
     const frames = await executeInTab(deps, 'scroll', params.tabId, scrollInjected, [args]);
     const result = unwrapFrame(frames, 'scroll', params.tabId);
+    rejectOutsideViewport(result, params);
     return {
         action:    'scroll',
         tabId:     params.tabId,
@@ -705,6 +745,7 @@ async function doHover(
     const world: 'MAIN' | 'ISOLATED' = usingRef ? 'ISOLATED' : 'MAIN';
     const frames = await executeInTab(deps, 'hover', params.tabId, hoverInjected, [args], world);
     const result = unwrapFrame(frames, 'hover', params.tabId);
+    rejectOutsideViewport(result, params);
     if(result.counter !== undefined) {
         deps.refHwm.observe(result.counter);
     }
@@ -814,6 +855,7 @@ async function doCoordinateClick(
     };
     const frames = await executeInTab(deps, action, params.tabId, coordinateClickInjected, [args]);
     const result = unwrapFrame(frames, action, params.tabId);
+    rejectOutsideViewport(result, params);
     const out: ComputerResult = {
         action,
         tabId:      params.tabId,
@@ -1234,8 +1276,10 @@ async function injectWindowScreenOrigin(
     params: ComputerParams,
     deps: ComputerHandlerDeps
 ): Promise<{ screenX?: number, screenY?: number }> {
-    const frames = await executeInTab(deps, params.action, params.tabId, windowScreenOriginInjected, []);
+    const points = pointerPoints(params).map(([, point]): [number, number] => [point[0], point[1]]);
+    const frames = await executeInTab(deps, params.action, params.tabId, windowScreenOriginInjected, [{ points }]);
     const result = unwrapFrame(frames, params.action, params.tabId);
+    rejectOutsideViewport(result, params);
     return { screenX: result.screenX, screenY: result.screenY };
 }
 
@@ -1481,6 +1525,7 @@ async function doDrag(
     };
     const frames = await executeInTab(deps, 'left_click_drag', params.tabId, dragInjected, [args]);
     const result = unwrapFrame(frames, 'left_click_drag', params.tabId);
+    rejectOutsideViewport(result, params);
     return {
         action:     'left_click_drag',
         tabId:      params.tabId,

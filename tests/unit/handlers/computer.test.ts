@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
-import { ErrorCode, InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, NotSupportedError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler, bytesToBase64, normalizeCropRect, scaleRegionByDpr } from '@/extension/capture';
 import { refHwm } from '@/extension/dom';
 
@@ -360,6 +360,59 @@ describe('computer', () => {
         const handler = buildComputerHandler({ browser, refHwm });
         await expect(handler({ action: 'left_click', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
+    });
+
+    describe('a coordinate outside the viewport', () => {
+        const SIZE = { width: 800, height: 600 };
+
+        /** The handler's error when the page reports the point outside a viewport of SIZE. */
+        async function outsideError(params: Record<string, unknown>, injected: Record<string, unknown>): Promise<InvalidParamsError> {
+            const browser = makeBrowser({ executeScriptStub: () => ({ ...injected, outsideViewport: SIZE }) });
+            const err = await buildComputerHandler({ browser, refHwm })({ tabId: 1, ...params }).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(InvalidParamsError);
+            return err as InvalidParamsError;
+        }
+
+        it('is invalid_params naming the point and the viewport, on every synthetic pointer action', async () => {
+            const cases: [Record<string, unknown>, Record<string, unknown>, string][] = [
+                [{ action: 'left_click', coordinate: [10, -5] }, { clicked: false }, 'computer.left_click: coordinate (10, -5)'],
+                [{ action: 'double_click', coordinate: [900, 5] }, { clicked: false }, 'computer.double_click: coordinate (900, 5)'],
+                [{ action: 'hover', coordinate: [10, 600] }, { hovered: false }, 'computer.hover: coordinate (10, 600)'],
+                [{ action: 'scroll', coordinate: [-1, 5], scroll_direction: 'down' }, { scrolledX: 0, scrolledY: 0 }, 'computer.scroll: coordinate (-1, 5)'],
+                [{ action: 'left_click_drag', start_coordinate: [5, -40], coordinate: [5, 5] }, { dragged: false }, 'computer.left_click_drag: start_coordinate (5, -40)'],
+                [{ action: 'left_click_drag', start_coordinate: [5, 5], coordinate: [5, 700] }, { dragged: false }, 'computer.left_click_drag: coordinate (5, 700)'],
+            ];
+            for(const [params, injected, head] of cases) {
+                const err = await outsideError(params, injected);
+                expect(err.message).toBe(`${head} is outside the viewport (800×600 CSS pixels); scroll the target into view or use its ref.`);
+                expect(err.data).toMatchObject({ tool: 'computer', viewport: SIZE });
+            }
+        });
+
+        it('is the same error on the native path\'s resolve hop, which then returns no screen point', async () => {
+            const browser = makeBrowser({ executeScriptStub: () => ({ found: true, outsideViewport: SIZE }) });
+            const handler = buildComputerHandler({ browser, refHwm });
+            const err = await handler({ action: 'left_click', tabId: 1, coordinate: [10, -5], _resolveOnly: true })
+                .catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(InvalidParamsError);
+            expect((err as InvalidParamsError).message).toBe(
+                'computer.left_click: coordinate (10, -5) is outside the viewport (800×600 CSS pixels); '
+                + 'scroll the target into view or use its ref.'
+            );
+            // The resolve hop sends the points to check to the page.
+            const call = browser.executeCalls.at(-1)!;
+            expect(call.fnName).toBe('windowScreenOriginInjected');
+            expect(call.args).toEqual([{ points: [[10, -5]] }]);
+        });
+
+        it('sends a drag\'s both ends to the resolve hop\'s check', async () => {
+            const browser = makeBrowser({ executeScriptStub: () => ({ found: true, screenX: 0, screenY: 0 }) });
+            await buildComputerHandler({ browser, refHwm })({
+                action: 'left_click_drag', tabId: 1, start_coordinate: [1, 2], coordinate: [3, 4], _resolveOnly: true,
+            });
+            const call = browser.executeCalls.at(-1)!;
+            expect(call.args).toEqual([{ points: [[1, 2], [3, 4]] }]);
+        });
     });
 
     describe('ref-based clicks', () => {
@@ -1022,7 +1075,7 @@ describe('computer', () => {
             expect((err as TabNotFoundError).message).toBe('computer.hover: tab 7 not found');
         });
 
-        it('an executeScript rejection for a tab that still exists is rethrown unchanged', async () => {
+        it('an executeScript rejection for a tab that still exists is internal_error, quoting it', async () => {
             const rejection = new Error('Extension context invalidated');
             const browser = makeBrowser({
                 tabs:              openTab(),
@@ -1031,7 +1084,8 @@ describe('computer', () => {
                 },
             });
             const err = await buildComputerHandler({ browser, refHwm })({ action: 'hover', tabId: 42, coordinate: [1, 1] }).catch((e: unknown) => e);
-            expect(err).toBe(rejection);
+            expect(err).toBeInstanceOf(InternalError);
+            expect((err as InternalError).message).toContain('(Extension context invalidated)');
         });
 
         it('_resolveOnly: a tabs.update rejection for a vanished tab is TabNotFoundError', async () => {

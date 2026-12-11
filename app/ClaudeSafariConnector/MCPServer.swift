@@ -287,26 +287,13 @@ final class MCPServer {
     }
 
     private func handleToolsList(_ req: RPCRequest) {
-        // Apply the Safari-specific overlays at the serving layer so the
-        // snapshot resource (the upstream-pin source of truth) stays
-        // untouched while the model still sees a Safari-correct view of
-        // each tool. Two layers of overlay run here:
-        //
-        //   * `applyAddendum` appends per-tool prose addenda to the
-        //     description (e.g. `tabs_context` returning all profile
-        //     tabs, `switch_browser` being unsupported single-instance).
-        //   * `applyOverlay` rewrites targeted slots in the inputSchema
-        //     (today: `form_input.value` accepts `string[]` to reach the
-        //     `<select multiple>` REPLACE-semantics path).
-        //
-        // Both paths preserve the snapshot bytes on disk; the upstream
-        // pin test (`tests/schemas/upstream-pin.test.ts`) verifies that
-        // invariant.
+        // Every tool as it is in the snapshot resource, the one source of
+        // the served descriptions and schemas.
         let tools: [JSONValue] = registry.tools.map { def in
             .object([
                 "name": .string(def.name),
-                "description": .string(ToolRegistry.applyAddendum(name: def.name, base: def.description)),
-                "inputSchema": ToolRegistry.applyOverlay(name: def.name, base: def.inputSchema)
+                "description": .string(def.description),
+                "inputSchema": def.inputSchema
             ])
         }
         sendResult(id: req.id, result: .object([

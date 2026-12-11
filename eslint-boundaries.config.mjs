@@ -16,8 +16,8 @@ import boundariesPlugin from 'eslint-plugin-boundaries';
  *    ext-capture - Screenshot/GIF capture/computer
  *    ext-shims   - Console/network shim primitives
  *    ext-drains  - Console/network drain handlers
- *    ext-stubs   - NotSupportedError-throwing stubs (file_upload, switch_browser,
- *                  browser_batch: the app runs batches, ...)
+ *    ext-stubs   - NotSupportedError-throwing stubs for the tools the app
+ *                  serves itself (browser_batch, resize_window)
  * 6. ext-content - Content-script orchestration
  * 7. ext-bg      - Background service worker (composition for the extension)
  * 8. app         - Build-time composition root (src/extension/manifest.ts).

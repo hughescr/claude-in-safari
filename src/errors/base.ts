@@ -73,7 +73,7 @@ export class SafariConnectorError extends Error {
      * `{code, message, requires?, ...extras}` documented in
      * `docs/PROTOCOL.md`. Constructors throughout the codebase still pass
      * `requires` inside `data` (e.g. `new NotSupportedError(msg, { requires:
-     * 'native_bridge', tool: 'file_upload' })`); the lift is a wire-layer
+     * 'native_bridge', tool: 'resize_window' })`); the lift is a wire-layer
      * concern, not a callsite concern. The remaining `data` keys stay nested.
      */
     public toJSON(): SafariConnectorErrorJSON {

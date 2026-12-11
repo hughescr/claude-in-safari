@@ -446,15 +446,20 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
     function serializeValue(value: unknown): unknown {
         const seen = new WeakMap<object, true>();
 
+        /**
+         * An object's first {@link SERIALIZE_MAX_KEYS} own keys; when it has
+         * more, a last key `"[Truncated]"` says how many were left out, so a
+         * cut object never passes for a whole one.
+         */
         function walkObject(v: object, depth: number): unknown {
-            let keys: string[];
+            let allKeys: string[];
             try {
-                keys = Object.keys(v).slice(0, SERIALIZE_MAX_KEYS);
+                allKeys = Object.keys(v);
             } catch{
                 return '[Throwing getter]';
             }
             const out: Record<string, unknown> = {};
-            for(const key of keys) {
+            for(const key of allKeys.slice(0, SERIALIZE_MAX_KEYS)) {
                 let propValue: unknown;
                 try {
                     propValue = (v as Record<string, unknown>)[key];
@@ -464,7 +469,29 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                 }
                 out[key] = walk(propValue, depth + 1);
             }
+            if(allKeys.length > SERIALIZE_MAX_KEYS) {
+                out['[Truncated]'] = `${(allKeys.length - SERIALIZE_MAX_KEYS).toString()} more keys`;
+            }
             return out;
+        }
+
+        /**
+         * An array's first {@link SERIALIZE_MAX_KEYS} items; when it has more,
+         * a last item `"[Truncated: N more items]"` says how many were left
+         * out. Iterating `v` directly would invoke `@@iterator` (patchable);
+         * `slice` is safer but still goes through a proxy, so the whole read
+         * is guarded.
+         */
+        function walkArray(v: unknown[], depth: number): unknown {
+            try {
+                const items = v.slice(0, SERIALIZE_MAX_KEYS).map(item => walk(item, depth + 1));
+                if(v.length > SERIALIZE_MAX_KEYS) {
+                    items.push(`[Truncated: ${(v.length - SERIALIZE_MAX_KEYS).toString()} more items]`);
+                }
+                return items;
+            } catch{
+                return '[Throwing iterator]';
+            }
         }
 
         function walk(v: unknown, depth: number): unknown {
@@ -495,13 +522,7 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
             seen.set(obj, true);
             const c = classifyValue(v);
             if(c.isArray) {
-                // Iterating `v` directly would invoke `@@iterator` (patchable);
-                // `slice` is safer but still goes through the proxy. Wrap.
-                try {
-                    return (v as unknown[]).slice(0, SERIALIZE_MAX_KEYS).map(item => walk(item, depth + 1));
-                } catch{
-                    return '[Throwing iterator]';
-                }
+                return walkArray(v as unknown[], depth);
             }
             if(c.isDate || c.isRegExp || c.isError) {
                 return convertBranded(v, c);
@@ -713,7 +734,10 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                     ok:    false,
                     error: {
                         name:    'EvalError',
-                        message: 'script-tag fallback: CSP blocked the inline script or it never dispatched (likely strict CSP without a usable nonce)',
+                        message: 'This page blocks eval, so the code ran as an inline script, and it never reported back: '
+                          + "either the page's CSP blocked it, or the code is not a single expression (statements and "
+                          + 'declarations need eval). Retry with one expression, e.g. (() => { …; return x; })(); '
+                          + 'if that also fails, use read_page, find or get_page_text.',
                     },
                     via: 'script-tag',
                 });
@@ -757,12 +781,17 @@ export function javascriptInjected(args: InjectedJavascriptArgs): InjectedJavasc
                 }
                 head.append(scriptEl);
             } catch (e) {
+                // Building or inserting the script element threw: the page
+                // refused the inline script itself (e.g. it requires Trusted
+                // Types). Say so; the browser's own words are quoted.
                 const err = e as { name?: unknown, message?: unknown };
+                const detail = typeof err.message === 'string' ? err.message : String(e);
                 safeResolve({
                     ok:    false,
                     error: {
                         name:    typeof err.name === 'string' ? err.name : 'Error',
-                        message: typeof err.message === 'string' ? err.message : String(e),
+                        message: `javascript_tool cannot run code on this page: it blocks eval and refused the inline script (${detail}). `
+                          + 'Use read_page, find or get_page_text instead.',
                     },
                     via: 'script-tag',
                 });

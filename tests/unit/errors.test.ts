@@ -136,14 +136,14 @@ describe('SafariConnectorError direct', () => {
 describe('L-01: toJSON promotes string-valued `data.requires` to a top-level sibling', () => {
     it('lifts requires out of data and strips it from data when other keys remain', () => {
         const err = new SafariConnectorError('msg', ErrorCode.NotSupported, {
-            tool:     'file_upload',
+            tool:     'resize_window',
             requires: 'native_bridge',
         });
         expect(err.toJSON()).toEqual({
             code:     ErrorCode.NotSupported,
             message:  'msg',
             requires: 'native_bridge',
-            data:     { tool: 'file_upload' },
+            data:     { tool: 'resize_window' },
         });
     });
 

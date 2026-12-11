@@ -19,7 +19,7 @@ enum PageDiff {
     static let hunkSeparator = "---"
 
     /// `pageDiff` when nothing changed.
-    static let noChanges = "(no changes)"
+    static let noChanges = "(no changes when the call returned)"
 
     /// The result of comparing two snapshots.
     struct Comparison: Equatable {
@@ -182,7 +182,7 @@ enum PageDiff {
     /// were compared only up to `truncatedAt` lines.
     static func unchanged(truncatedAt: Int?) -> String {
         guard let line = truncatedAt else { return noChanges }
-        return "(no changes; \(truncationNote(line: line)))"
+        return "(no changes when the call returned; \(truncationNote(line: line)))"
     }
 
     /// `pageDiff` when no diff is given: `[diff skipped: <reason>]`.
@@ -194,8 +194,9 @@ enum PageDiff {
     /// when lines were compared and changed, else (only `(no changes)` and
     /// skip notes, from several tabs) without.
     static func savedSummary(changed: Int, lines: Int, bytes: Int) -> String {
-        guard changed > 0 else { return "[diff — \(grouped(bytes)) bytes; saved to pageDiffPath]" }
-        return "[diff — \(percentText(changed: changed, lines: lines)) changed; \(grouped(bytes)) bytes; saved to pageDiffPath]"
+        let saved = "\(grouped(bytes)) bytes; saved to pageDiffPath, a temporary file]"
+        guard changed > 0 else { return "[diff — " + saved }
+        return "[diff — \(percentText(changed: changed, lines: lines)) changed; " + saved
     }
 
     /// `n` with a comma between each group of three digits (`412,031`),

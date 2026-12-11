@@ -204,7 +204,7 @@ final class PageDiffDispatchTests: XCTestCase {
         let second = try await dispatcher.call(name: "form_input", params: formInput())
         XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "snapshot 7 since",
                                      "snapshot 7", "form_input", "snapshot 7 since"])
-        XCTAssertEqual(pageDiff(second), "(no changes)")
+        XCTAssertEqual(pageDiff(second), "(no changes when the call returned)")
     }
 
     /// Every acting tool and `computer` action makes exactly two snapshot hops.
@@ -214,7 +214,6 @@ final class PageDiffDispatchTests: XCTestCase {
         }
         calls += [
             ("form_input", ["ref": .string("ref_1"), "value": .string("x"), "tabId": .int(3)]),
-            ("upload_image", ["imageId": .string("img"), "ref": .string("ref_1"), "tabId": .int(3)]),
             ("javascript_tool", ["action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(3)])
         ]
         for (tool, params) in calls {
@@ -222,7 +221,7 @@ final class PageDiffDispatchTests: XCTestCase {
             let result = try await makeDispatcher(fake).call(name: tool, params: .object(params))
             let label = "\(tool) \(params["action"].map { "\($0)" } ?? "")"
             XCTAssertEqual(fake.events.filter { $0.hasPrefix("snapshot") }, ["snapshot 3", "snapshot 3 since"], label)
-            XCTAssertEqual(pageDiff(result), "(no changes)", label)
+            XCTAssertEqual(pageDiff(result), "(no changes when the call returned)", label)
         }
     }
 
@@ -240,8 +239,7 @@ final class PageDiffDispatchTests: XCTestCase {
     }
 
     /// Calls that do not act on a page make no snapshot hop and carry no
-    /// `pageDiff`; `file_upload` is one of them (it always returns
-    /// `not_supported`).
+    /// `pageDiff`.
     func testNonActingCalls_makeNoSnapshotHops() async throws {
         let calls: [(String, [String: JSONValue])] = [
             ("computer", ["action": .string("screenshot"), "tabId": .int(3)]),
@@ -255,13 +253,8 @@ final class PageDiffDispatchTests: XCTestCase {
             ("read_console_messages", ["tabId": .int(3)]),
             ("read_network_requests", ["tabId": .int(3)]),
             ("navigate", ["url": .string("https://x.test/"), "tabId": .int(3)]),
-            ("gif_creator", ["action": .string("start_recording"), "tabId": .int(3)]),
-            ("shortcuts_list", ["tabId": .int(3)]),
-            ("shortcuts_execute", ["tabId": .int(3)]),
-            ("switch_browser", [:]),
-            ("file_upload", ["paths": .array([.string("/x")]), "ref": .string("ref_1"), "tabId": .int(3)])
+            ("gif_creator", ["action": .string("start_recording"), "tabId": .int(3)])
         ]
-        XCTAssertFalse(ToolDispatcher.pageDiffTools.contains("file_upload"))
         for (tool, params) in calls {
             let fake = FakeExtension([3: [.page(Page(lines: checkbox))]])
             let result = try await makeDispatcher(fake).call(name: tool, params: .object(params))
@@ -332,7 +325,7 @@ final class PageDiffDispatchTests: XCTestCase {
             "computer", "tabs_create", "javascript_tool", "form_input", "computer",
             "snapshot 1 since", "snapshot 2 since"
         ])
-        XCTAssertEqual(pageDiff(result), "tab 1:\n" + checkboxDiff + "\ntab 2:\n(no changes)")
+        XCTAssertEqual(pageDiff(result), "tab 1:\n" + checkboxDiff + "\ntab 2:\n(no changes when the call returned)")
         guard case let .array(results)? = field(result, "results") else { return XCTFail("no results") }
         XCTAssertEqual(results.count, 5)
     }
@@ -475,7 +468,7 @@ final class PageDiffDispatchTests: XCTestCase {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
         let result = try await makeDispatcher(fake).call(name: "computer", params: .object([
             "action": .string("wait"), "duration": .int(1), "tabId": .int(7)]))
-        XCTAssertEqual(pageDiff(result), "(no changes)")
+        XCTAssertEqual(pageDiff(result), "(no changes when the call returned)")
     }
 
     /// A cut snapshot: both are compared up to the cut, and the header says so.
@@ -557,7 +550,7 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(Int(bytes), saved.utf8.count)
         XCTAssertTrue(path.hasSuffix(".txt"))
         XCTAssertTrue(path.hasPrefix(tmpDir.appendingPathComponent("page-reads").path))
-        XCTAssertEqual(pageDiff(result), "[diff — 25% changed; \(PageDiff.grouped(Int(bytes))) bytes; saved to pageDiffPath]")
+        XCTAssertEqual(pageDiff(result), "[diff — 25% changed; \(PageDiff.grouped(Int(bytes))) bytes; saved to pageDiffPath, a temporary file]")
         XCTAssertEqual(field(result, "applied"), .bool(true))
     }
 
@@ -608,7 +601,7 @@ final class PageDiffDispatchTests: XCTestCase {
               case let .int(bytes)? = field(result, "pageDiffBytes") else { return XCTFail("not saved: \(result)") }
         let saved = try String(contentsOfFile: path, encoding: .utf8)
         XCTAssertTrue(saved.hasPrefix("tab 1:\n[diff skipped: could not read the page before the action (permission_denied)]\ntab 2:"))
-        XCTAssertEqual(pageDiff(result), "[diff — \(PageDiff.grouped(Int(bytes))) bytes; saved to pageDiffPath]")
+        XCTAssertEqual(pageDiff(result), "[diff — \(PageDiff.grouped(Int(bytes))) bytes; saved to pageDiffPath, a temporary file]")
     }
 
     /// The batch reply ceiling is checked with the `pageDiff` fields in the
@@ -626,7 +619,7 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(field(result, "steps"), .int(1), "the reply with the diff's file fields is over 250 bytes: \(result)")
         XCTAssertNotNil(field(result, "fullOutputPath"))
         XCTAssertNotNil(field(result, "pageDiffPath"))
-        XCTAssertEqual(pageDiff(result).map { $0.hasSuffix("saved to pageDiffPath]") }, true)
+        XCTAssertEqual(pageDiff(result).map { $0.hasSuffix("saved to pageDiffPath, a temporary file]") }, true)
     }
 
     /// The result itself is filed, and its diff fields stay in the reply.
@@ -656,7 +649,7 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(field(result, "steps"), .int(3), "the batch is saved whole: \(result)")
         XCTAssertNotNil(field(result, "fullOutputPath"))
         XCTAssertNotNil(field(result, "pageDiffPath"), "nothing is left of the budget, so the diff is saved too")
-        XCTAssertTrue(pageDiff(result)?.hasSuffix("saved to pageDiffPath]") == true, pageDiff(result) ?? "nil")
+        XCTAssertTrue(pageDiff(result)?.hasSuffix("saved to pageDiffPath, a temporary file]") == true, pageDiff(result) ?? "nil")
     }
 
     // MARK: - Sanitizing and the mouse path

@@ -23,11 +23,9 @@
  *   - SUCCESS result `data` shape is `{ result: <serialized value>, method }`.
  *     There is NO `ok` field on the wire `data` — the injected function's
  *     internal `ok` discriminator is consumed handler-side and never forwarded.
- *     The handler DOES forward a `method` field, because the Safari-effective
- *     `javascript_tool` description (the `safariSchemaOverlays` entry in
- *     `app/ClaudeSafariConnector/ToolRegistry.swift`) promises it: `"eval"` for
- *     the default `(0, eval)(text)` path, `"csp_fallback"` for the strict-CSP
- *     `<script>`-tag fallback. The contract fixture `happy-path` (a verbatim
+ *     The handler DOES forward a `method` field, documented in
+ *     `docs/PROTOCOL.md`: `"eval"` for the default `(0, eval)(text)` path,
+ *     `"csp_fallback"` for the strict-CSP `<script>`-tag fallback. The contract fixture `happy-path` (a verbatim
  *     upstream Chrome capture) confirms `result: { result: 2 }`; the wire
  *     contract test only requires the result be defined, so the Safari-added
  *     `method` field rides alongside it. These CSP-free fixtures only exercise
@@ -62,8 +60,8 @@ interface JavascriptOkData {
     /** Present when the user's code threw (still an `isError: false` envelope). */
     error?:  { name: string, message: string }
     /**
-     * Which page-world path executed. The Safari-effective `javascript_tool`
-     * description advertises `"eval"` (default `(0, eval)(text)` path) or
+     * Which page-world path executed (`docs/PROTOCOL.md`): `"eval"`
+     * (default `(0, eval)(text)` path) or
      * `"csp_fallback"` (strict-CSP `<script>`-tag fallback). The CSP-free
      * fixtures in this suite only ever exercise the eval path, so this is
      * always `"eval"` here.
@@ -129,11 +127,9 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             const data = await evalOk(tabId, '1 + 1');
             expect(data.error).toBeUndefined();
             expect(data.result).toBe(2);
-            // Contract: the published Safari description promises a `method`
+            // Contract (docs/PROTOCOL.md): the result carries a `method`
             // discriminator. A CSP-free page always takes the primary eval
-            // path, so a successful eval MUST report `method: "eval"`. This
-            // strengthens the check from return-shape-only to the actual
-            // wire value the description guarantees.
+            // path, so a successful eval MUST report `method: "eval"`.
             expect(data.method).toBe('eval');
         }, url);
     });
@@ -189,18 +185,21 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
         }, url);
     });
 
-    gatedIt('serialises arrays and objects to their first 50 items / keys', async () => {
+    gatedIt('serialises arrays and objects to their first 50 items / keys, marking the cut', async () => {
         const url = `${getBaseUrl()}/basic`;
         await withTab(async (tabId) => {
             await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
 
-            // The Safari note: arrays and objects are cut to their first 50
-            // items or keys.
+            // Arrays and objects are cut to their first 50 items or keys,
+            // and the cut is marked in the value (docs/PROTOCOL.md).
             const array = await evalOk(tabId, 'Array.from({ length: 120 }, (_, i) => i)');
-            expect(array.result).toEqual(Array.from({ length: 50 }, (_, i) => i));
+            expect(array.result).toEqual([...Array.from({ length: 50 }, (_, i) => i), '[Truncated: 70 more items]']);
 
             const object = await evalOk(tabId, 'Object.fromEntries(Array.from({ length: 80 }, (_, i) => ["k" + i, i]))');
-            expect(object.result).toEqual(Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i.toString()}`, i])));
+            expect(object.result).toEqual({
+                ...Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i.toString()}`, i])),
+                '[Truncated]': '30 more keys',
+            });
         }, url);
     });
 
@@ -227,7 +226,7 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
         await withTab(async (tabId) => {
             await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
 
-            // The Safari addendum: a value whose JSON is over the 50,000-byte
+            // docs/PROTOCOL.md: a value whose JSON is over the 50,000-byte
             // inline result limit comes back as `{ _truncated, originalSize }`
             // with no preview, and the value is saved to a file of up to
             // 5,000,000 bytes. A 22,000,000-char string crosses the real
@@ -240,7 +239,7 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             expect(String(data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-javascript_tool-\d+(-\d+)?\.txt$/);
             expect(data.fullOutputBytes).toBe(5_000_000);
             expect(data.fullOutputTruncated).toBe(true);
-            expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit and was saved to fullOutputPath');
+            expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit and was saved to fullOutputPath, a temporary file');
         }, url);
     });
 

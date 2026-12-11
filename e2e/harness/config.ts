@@ -55,13 +55,13 @@ export function resolveBinaryPath(): string {
 export const EXPECTED_SERVER_NAME = 'claude-in-safari';
 
 /**
- * The closed set of 20 bare tool names the server exposes via `tools/list`.
+ * The closed set of 15 bare tool names the server exposes via `tools/list`.
  *
  * Hardcoded here (rather than imported from `src/shared/protocol.ts`) on
  * purpose: `src/**` is governed by the `eslint-boundaries` element graph and
  * importing it from `e2e/**` would either trip the boundary rule or force the
  * e2e tree into that graph. The parity is guarded two ways:
- *   - the preflight asserts `tools/list` returns exactly these 20 names; and
+ *   - the preflight asserts `tools/list` returns exactly these 15 names; and
  *   - `src/shared/protocol.ts` carries its own snapshot-parity unit test.
  *
  * Order matches `TOOL_NAMES` in `src/shared/protocol.ts`.
@@ -76,21 +76,16 @@ export const EXPECTED_TOOL_NAMES: readonly string[] = [
     'find',
     'javascript_tool',
     'form_input',
-    'file_upload',
     'read_console_messages',
     'read_network_requests',
     'gif_creator',
     'computer',
     'resize_window',
-    'shortcuts_execute',
-    'shortcuts_list',
     'browser_batch',
-    'upload_image',
-    'switch_browser',
 ] as const;
 
 /** Expected count of tools — `EXPECTED_TOOL_NAMES.length`, pinned for clarity. */
-export const EXPECTED_TOOL_COUNT = 20;
+export const EXPECTED_TOOL_COUNT = 15;
 
 /**
  * Timeout constants (milliseconds).

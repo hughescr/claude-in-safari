@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
-import { InvalidParamsError, TabNotFoundError } from '@/errors';
+import { InternalError, InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, refHwm } from '@/extension/dom';
 
 isolateRefState();
@@ -136,14 +136,15 @@ describe('find', () => {
         await expect(handler({ query: 'x', tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+    it('reports an injection rejection as internal_error, quoting it, when the tab still exists', async () => {
         const rejection = new Error('Extension context invalidated');
         const browser = createMockBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
             executeScriptStub: () => Promise.reject(rejection),
         });
         const err = await buildFindHandler({ browser, refHwm })({ query: 'x', tabId: 1 }).catch((e: unknown) => e);
-        expect(err).toBe(rejection);
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toContain('(Extension context invalidated)');
     });
 
     // ─── injected args ───────────────────────────────────────────────────

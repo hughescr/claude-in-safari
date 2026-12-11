@@ -625,11 +625,13 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected tab_mismatch on pre-verify failure")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case let .toolError(code, _, _, data) = err else {
+            guard case let .toolError(code, message, _, data) = err else {
                 XCTFail("expected DispatchError.toolError, got \(err)")
                 return
             }
             XCTAssertEqual(code, .tabMismatch, "code must be tabMismatch")
+            XCTAssertEqual(message, "computer.type: tab 2 could not be made the active tab of its window "
+                + "(tab 999 is); nothing was sent. Retry.")
             // Verify the payload carries the phase + active tab info.
             guard case let .object(payload)? = data else {
                 XCTFail("expected data payload with extras")
@@ -691,11 +693,13 @@ final class ToolDispatcherTests: XCTestCase {
             ]))
             XCTFail("expected tab_mismatch on post-verify failure")
         } catch let err as ToolDispatcher.DispatchError {
-            guard case let .toolError(code, _, _, data) = err else {
+            guard case let .toolError(code, message, _, data) = err else {
                 XCTFail("expected DispatchError.toolError, got \(err)")
                 return
             }
             XCTAssertEqual(code, .tabMismatch)
+            XCTAssertEqual(message, "computer.type: tab 2 stopped being the active tab of its window during the "
+                + "call; up to 11 characters may have gone to tab 888. Check that tab before retrying.")
             guard case let .object(payload)? = data else {
                 XCTFail("expected data payload")
                 return
@@ -712,6 +716,19 @@ final class ToolDispatcherTests: XCTestCase {
                        "post-verify mismatch is detected AFTER delivery; bridge was called")
         XCTAssertEqual(verifyCallCount, 2,
                        "both pre- and post-verify hops fired")
+    }
+
+    /// `key` counts key presses, and a missing estimate or active tab is
+    /// worded without a number or tab id.
+    func testTabMismatchMessage_keyAndUnknowns() {
+        XCTAssertEqual(
+            ToolDispatcher.tabMismatchMessage(action: "key", requested: 4, active: 7, phase: .post, misdelivered: 3),
+            "computer.key: tab 4 stopped being the active tab of its window during the call; up to 3 key presses "
+                + "may have gone to tab 7. Check that tab before retrying.")
+        XCTAssertEqual(
+            ToolDispatcher.tabMismatchMessage(action: "key", requested: 4, active: nil, phase: .post, misdelivered: nil),
+            "computer.key: tab 4 stopped being the active tab of its window during the call; some key presses "
+                + "may have gone to another tab. Check that tab before retrying.")
     }
 
     /// `setSafariWindowFront` error in `focusTargetWindow` now propagates
@@ -1600,6 +1617,46 @@ final class ToolDispatcherTests: XCTestCase {
                              "JS path must be invoked for unknown direction")
     }
 
+    /// A coordinate outside the page viewport: the extension refuses it on
+    /// the resolve hop (no screen point) and on the JS path alike, so the
+    /// call fails with `invalid_params` and no real mouse event is posted —
+    /// not even with every native gate open.
+    func testMouseFastPath_coordinateOutsideViewport_postsNothingAndFails() async throws {
+        let bridge = FakeInputBridge()
+        let window = FakeWindowBridge()
+        SafariUIQueries.safariFrontmostOverride = true
+        window.frontTabURL = "https://fast.test/"
+        let dispatcher = try makeDispatcher(input: bridge, window: window)
+        var hops: [Bool] = []
+        dispatcher.dispatchViaSafariOverride = { _, p in
+            let resolve: Bool
+            if case let .object(req) = p, case .bool(true)? = req["_resolveOnly"] { resolve = true } else { resolve = false }
+            hops.append(resolve)
+            throw ToolDispatcher.DispatchError.toolError(
+                .invalidParams,
+                "computer.left_click: coordinate (10, -40) is outside the viewport (800×600 CSS pixels); "
+                    + "scroll the target into view or use its ref.",
+                nil, nil)
+        }
+        for action in ["left_click", "hover", "scroll", "left_click_drag"] {
+            hops = []
+            var args: [String: JSONValue] = [
+                "action":     .string(action),
+                "coordinate": .array([.int(10), .int(-40)]),
+                "tabId":      .int(1)
+            ]
+            if action == "scroll" { args["scroll_direction"] = .string("down") }
+            if action == "left_click_drag" { args["start_coordinate"] = .array([.int(5), .int(5)]) }
+            let thrown = await thrownDispatchError { try await dispatcher.call(name: "computer", params: params(args)) }
+            XCTAssertEqual(thrown?.code, .invalidParams, action)
+            XCTAssertEqual(hops, [true, false], "\(action): the resolve hop, then the JS path")
+        }
+        XCTAssertTrue(bridge.clicks.isEmpty, "no click posted")
+        XCTAssertTrue(bridge.scrolls.isEmpty, "no scroll posted")
+        XCTAssertTrue(bridge.moves.isEmpty, "no pointer move posted")
+        XCTAssertTrue(bridge.drags.isEmpty, "no drag posted")
+    }
+
     /// Coordinate-based click: verifies that the incoming `coordinate` is
     /// forwarded as `viewport:` to resolveOnly (Bug-1 regression test).
     /// The fake resolve override only emits `screenCoordinate` when the
@@ -2462,6 +2519,12 @@ final class ToolDispatcherTests: XCTestCase {
             guard let err = thrown else { return XCTFail("\(testCase.name): expected resize_window to throw") }
             XCTAssertEqual(err.code, .tabMismatch, testCase.name)
             XCTAssertEqual(reason(of: err), testCase.reason, testCase.name)
+            if testCase.reason == "tab_not_selected_in_window" {
+                XCTAssertEqual(err.message, "resize_window: the window of tab 7 cannot be identified: the tab is not "
+                    + "the selected tab of its window, so its URL does not identify its window. Nothing was resized. "
+                    + "Make it the active tab of its window first (a computer screenshot of it does), then retry.",
+                    testCase.name)
+            }
             XCTAssertTrue(window.resizeCalls.isEmpty, "\(testCase.name): nothing was resized")
             XCTAssertTrue(window.setFrontCalls.isEmpty, "\(testCase.name): no window was raised either")
             XCTAssertTrue(forwarded.value.isEmpty, "\(testCase.name): the extension is never asked to resize")

@@ -9,7 +9,7 @@
  * so these handlers can read it back without an upward dependency on
  * `ext-bg`.
  *
- * Filtering rules (mirroring the upstream snapshot):
+ * Filtering rules (the served tool schemas):
  *   - `read_console_messages.pattern` is a JS regex (string) matched against
  *     the joined `args.map(String).join(' ')` of each entry.
  *   - `read_console_messages.onlyErrors` short-circuits to entries with

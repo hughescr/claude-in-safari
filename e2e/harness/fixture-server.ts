@@ -296,46 +296,6 @@ const REFS_HTML = htmlDoc(
 </script>`
 );
 
-const UPLOAD_HTML = htmlDoc(
-    'E2E Upload',
-    '',
-    `<h1 id="hdr">Upload Fixture</h1>
-<input id="file" type="file" accept="image/*">
-<div id="filecount">0</div>
-<div id="filename"></div>
-<script>
-(function () {
-  // Mirror the file input's selection into observable DOM nodes so a tool can
-  // verify upload_image populated the input via read_page / javascript_tool.
-  // The first file's MIME type, size and first 8 bytes (read with
-  // arrayBuffer(), comma-joined decimals) land in window.__e2eUpload{Type,
-  // Size,Magic}; __e2eUploadMagic is set last, once the read completes.
-  var input = document.getElementById('file');
-  var count = document.getElementById('filecount');
-  var name = document.getElementById('filename');
-  function mirror() {
-    var files = input.files;
-    var first = (files && files[0]) ? files[0] : null;
-    count.textContent = String(files ? files.length : 0);
-    name.textContent = first ? first.name : '';
-    window.__e2eUploadCount = files ? files.length : 0;
-    window.__e2eUploadName = first ? first.name : '';
-    window.__e2eUploadType = first ? first.type : '';
-    window.__e2eUploadSize = first ? first.size : 0;
-    window.__e2eUploadMagic = '';
-    if (first) {
-      first.arrayBuffer().then(function (buf) {
-        window.__e2eUploadMagic = Array.prototype.join.call(new Uint8Array(buf.slice(0, 8)), ',');
-      });
-    }
-  }
-  input.addEventListener('input', mirror);
-  input.addEventListener('change', mirror);
-  mirror();
-})();
-</script>`
-);
-
 /**
  * /manyrefs — 25 buttons all sharing the literal text "Pick me".
  *
@@ -483,7 +443,6 @@ const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
     ['/scroll', SCROLL_HTML],
     ['/batch', BATCH_HTML],
     ['/refs', REFS_HTML],
-    ['/upload', UPLOAD_HTML],
     ['/manyrefs', MANYREFS_HTML],
     ['/modkeys', MODKEYS_HTML],
     ['/bigpage', BIGPAGE_HTML],

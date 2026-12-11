@@ -4,7 +4,7 @@
 # Verifies that two concurrent MCP-server processes can co-exist against the
 # same App Group container without socket conflicts. Tests:
 #   - Both processes start successfully (distinct per-UUID sockets).
-#   - Both respond to `tools/list` (20 tools each) concurrently.
+#   - Both respond to `tools/list` (15 tools each) concurrently.
 #   - Both respond to `ping` concurrently.
 #   - Neither socket collides with the other.
 #
@@ -92,8 +92,8 @@ check_output() {
     if [[ "$init_name" != "claude-in-safari" ]]; then
         echo "FAIL [$label]: initialize.serverInfo.name was '$init_name'" >&2; return 1
     fi
-    if [[ "$tool_count" != "20" ]]; then
-        echo "FAIL [$label]: tools/list returned $tool_count tools (expected 20)" >&2; return 1
+    if [[ "$tool_count" != "15" ]]; then
+        echo "FAIL [$label]: tools/list returned $tool_count tools (expected 15)" >&2; return 1
     fi
     if [[ "$ping_result" != "{}" ]]; then
         echo "FAIL [$label]: ping returned $ping_result" >&2; return 1
@@ -106,7 +106,7 @@ check_output() {
         return 1
     fi
 
-    echo "OK [$label]: initialize, tools/list (20 tools), ping all pass."
+    echo "OK [$label]: initialize, tools/list (15 tools), ping all pass."
 }
 
 A_OUT=$(cat "$OUT_A")

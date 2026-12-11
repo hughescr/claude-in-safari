@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
-import { ErrorCode, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildFindHandler, buildReadPageHandler, refHwm } from '@/extension/dom';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
@@ -126,14 +126,15 @@ describe('read_page: params and what is sent to the page', () => {
         await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+    it('reports an injection rejection as internal_error, quoting it, when the tab still exists', async () => {
         const rejection = new Error('Extension context invalidated');
         const browser = createMockBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
             executeScriptStub: () => Promise.reject(rejection),
         });
         const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1 }).catch((e: unknown) => e);
-        expect(err).toBe(rejection);
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toContain('(Extension context invalidated)');
     });
 
     it('throws InvalidParamsError for missing or non-integer tabId', async () => {

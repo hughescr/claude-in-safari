@@ -21,7 +21,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { installedRefRegistry, isolateRefState, numberElement, REF_REGISTRY_KEY, refRegistry } from '../../helpers/ref-hwm';
-import { clickInjected, hoverInjected, scrollToInjected } from '@/extension/capture/injected-scroll';
+import {
+    clickInjected,
+    coordinateClickInjected,
+    dragInjected,
+    hoverInjected,
+    scrollInjected,
+    scrollToInjected
+} from '@/extension/capture/injected-scroll';
 
 isolateRefState();
 
@@ -802,5 +809,67 @@ describe('ref-bearing injected functions on a page with no registry', () => {
         expect(el.received).toHaveLength(0);
         expect(el.scrollIntoViewCalls).toBe(0);
         expect(Object.hasOwn(globalThis, REF_REGISTRY_KEY)).toBe(false);
+    });
+});
+
+describe('coordinate pointer actions outside the viewport', () => {
+    const root = globalThis as Record<string, unknown>;
+    const SIZE = { width: 800, height: 600 };
+    let env: InstalledGlobals;
+    let saved: Map<string, PropertyDescriptor | undefined>;
+    let el: FakeElement;
+    let scrolledBy: number;
+
+    beforeEach(() => {
+        env = installPageGlobals();
+        saved = new Map(['innerWidth', 'innerHeight', 'scrollBy'].map(key => [key, Object.getOwnPropertyDescriptor(root, key)]));
+        scrolledBy = 0;
+        Object.assign(root, {
+            innerWidth:  SIZE.width,
+            innerHeight: SIZE.height,
+            scrollBy:    () => {
+                scrolledBy += 1;
+            },
+        });
+        el = new FakeElement(0, DEFAULT_RECT);
+        env.document.pointElement = el;
+    });
+
+    afterEach(() => {
+        for(const [key, descriptor] of saved) {
+            if(descriptor === undefined) {
+                delete root[key];
+            } else {
+                Object.defineProperty(root, key, descriptor);
+            }
+        }
+        env.restore();
+    });
+
+    const OUTSIDE: [number, number][] = [[10, -1], [-1, 10], [800, 10], [10, 600]];
+
+    it('click, hover and scroll report the viewport size and dispatch nothing', () => {
+        for(const [x, y] of OUTSIDE) {
+            expect(coordinateClickInjected({ kind: 'left', x, y })).toEqual({ clicked: false, outsideViewport: SIZE });
+            expect(hoverInjected({ x, y })).toEqual({ hovered: false, outsideViewport: SIZE });
+            expect(scrollInjected({ direction: 'down', amount: 3, x, y }))
+                .toEqual({ scrolledX: 0, scrolledY: 0, outsideViewport: SIZE });
+        }
+        expect(el.received).toHaveLength(0);
+        expect(scrolledBy).toBe(0);
+    });
+
+    it('drag reports the viewport size and dispatches nothing when either end is outside', () => {
+        for(const [x, y] of OUTSIDE) {
+            expect(dragInjected({ startX: x, startY: y, endX: 5, endY: 5 })).toEqual({ dragged: false, outsideViewport: SIZE });
+            expect(dragInjected({ startX: 5, startY: 5, endX: x, endY: y })).toEqual({ dragged: false, outsideViewport: SIZE });
+        }
+        expect(el.received).toHaveLength(0);
+    });
+
+    it('points on the viewport\'s edges are inside and act as before', () => {
+        expect(coordinateClickInjected({ kind: 'left', x: 0, y: 0 }).clicked).toBe(true);
+        expect(hoverInjected({ x: 799, y: 599 })).toEqual({ hovered: true });
+        expect(el.received.length).toBeGreaterThan(0);
     });
 });

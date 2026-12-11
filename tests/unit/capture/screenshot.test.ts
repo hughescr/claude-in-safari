@@ -9,14 +9,10 @@
  * to capture the wrong tab. These tests pin both behaviours.
  */
 
-import { afterEach, describe, expect, it } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
 import { missingTabError } from '../../helpers/mock-browser';
 import { TabActivationLostError, TabNotFoundError } from '@/errors';
-import {
-    captureTabScreenshot,
-    resetImageStoreForTesting,
-    resolveImageBytes
-} from '@/extension/capture';
+import { captureTabScreenshot } from '@/extension/capture';
 
 interface Call<P> { tabId?: number, windowId?: number, props: P }
 
@@ -399,33 +395,14 @@ describe('captureTabScreenshot — N-01 verify-and-retry under multi-agent conte
     });
 });
 
-describe('captureTabScreenshot — in-session imageId byte store', () => {
-    afterEach(() => {
-        resetImageStoreForTesting();
-    });
-
-    it('retains the captured dataUrl so resolveImageBytes returns it by imageId', async () => {
-        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }] });
-        const result = await captureTabScreenshot(browser, 1, { sleep: makeFakeSleep().sleep });
-        // The minted imageId resolves back to the exact captured PNG dataUrl.
-        expect(resolveImageBytes(result.imageId)).toBe(result.dataUrl);
-    });
-
-    it('retains bytes for the no-verify (no tabs.query) capture path too', async () => {
-        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }], omitQuery: true });
-        const result = await captureTabScreenshot(browser, 1);
-        expect(resolveImageBytes(result.imageId)).toBe(result.dataUrl);
-    });
-
-    it('returns undefined for an imageId that was never minted', () => {
-        expect(resolveImageBytes('img_never_minted')).toBeUndefined();
-    });
-
-    it('resetImageStoreForTesting drops retained bytes', async () => {
-        const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }] });
-        const result = await captureTabScreenshot(browser, 1, { sleep: makeFakeSleep().sleep });
-        expect(resolveImageBytes(result.imageId)).toBe(result.dataUrl);
-        resetImageStoreForTesting();
-        expect(resolveImageBytes(result.imageId)).toBeUndefined();
+describe('captureTabScreenshot — imageId', () => {
+    it('gives every capture its own imageId, on both capture paths', async () => {
+        const verified = makeBrowser({ tabs: [{ id: 1, windowId: 100 }] });
+        const unverified = makeBrowser({ tabs: [{ id: 1, windowId: 100 }], omitQuery: true });
+        const first = await captureTabScreenshot(verified, 1, { sleep: makeFakeSleep().sleep });
+        const second = await captureTabScreenshot(unverified, 1);
+        expect(first.imageId).toMatch(/^img_/);
+        expect(second.imageId).toMatch(/^img_/);
+        expect(second.imageId).not.toBe(first.imageId);
     });
 });

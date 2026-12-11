@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
-import { ErrorCode, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
+import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { refHwm } from '@/extension/dom';
 import { buildFormInputHandler } from '@/extension/input';
 
@@ -175,12 +175,10 @@ describe('form_input', () => {
 
     // ─── string[] value (review pass #14 fix #2) ─────────────────────────
     //
-    // Safari-specific schema lift: the upstream `claude-in-chrome` schema
-    // accepts `string|number|boolean` only, but the Safari connector lifts
-    // `value` to `oneOf: [string, boolean, number, string[]]` so the
-    // multi-select REPLACE-semantics path in `injected-form-input` is
-    // reachable from the wire. See `docs/PROTOCOL.md` "Safari-specific
-    // schema differences".
+    // Schema addition: the Chrome connector's schema accepts
+    // `string|number|boolean` only; the served schema adds a `string[]` arm
+    // so the multi-select REPLACE-semantics path in `injected-form-input` is
+    // reachable from the wire. See `docs/PROTOCOL.md` "Schema additions".
 
     it('accepts string[] for <select multiple> REPLACE semantics (fix-up #14 fix #2)', async () => {
         const browser = createMockBrowserApi({
@@ -255,13 +253,14 @@ describe('form_input', () => {
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+    it('reports an injection rejection as internal_error, quoting it, when the tab still exists', async () => {
         const rejection = new Error('Extension context invalidated');
         const browser = createMockBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
             executeScriptStub: () => Promise.reject(rejection),
         });
         const err = await buildFormInputHandler({ browser, refHwm })({ ref: 'ref_1', value: 'x', tabId: 1 }).catch((e: unknown) => e);
-        expect(err).toBe(rejection);
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toContain('(Extension context invalidated)');
     });
 });

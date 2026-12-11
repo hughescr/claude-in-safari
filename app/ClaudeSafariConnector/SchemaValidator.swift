@@ -4,7 +4,7 @@ import Foundation
 /// MCP tool snapshots actually use.
 ///
 /// Why not pull in a full JSON-Schema library?
-///   - All 20 tool schemas in `tool-schemas.snapshot.json` are
+///   - All tool schemas in `tool-schemas.snapshot.json` are
 ///     `type: "object"` with `required` + per-property `type` (and
 ///     occasional `enum`/`items`/range constraints). A few hundred
 ///     lines covers them.

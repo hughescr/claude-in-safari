@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { createMockBrowserApi, missingTabError } from '../../helpers/mock-browser';
-import { InvalidParamsError, TabNotFoundError } from '@/errors';
+import { InternalError, InvalidParamsError, TabNotFoundError } from '@/errors';
 import { buildGetPageTextHandler } from '@/extension/dom';
 import { getPageTextInjected } from '@/extension/dom/injected-get-page-text';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
@@ -41,14 +41,15 @@ describe('get_page_text', () => {
         await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
     });
 
-    it('rethrows an injection rejection unchanged when the tab still exists', async () => {
+    it('reports an injection rejection as internal_error, quoting it, when the tab still exists', async () => {
         const rejection = new Error('Extension context invalidated');
         const browser = createMockBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
             executeScriptStub: () => Promise.reject(rejection),
         });
         const err = await buildGetPageTextHandler({ browser })({ tabId: 1 }).catch((e: unknown) => e);
-        expect(err).toBe(rejection);
+        expect(err).toBeInstanceOf(InternalError);
+        expect((err as InternalError).message).toContain('(Extension context invalidated)');
     });
 
     it('throws InvalidParamsError for missing tabId', async () => {

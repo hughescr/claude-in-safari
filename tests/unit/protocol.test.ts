@@ -17,21 +17,16 @@ const EXPECTED_NAMES = [
     'find',
     'javascript_tool',
     'form_input',
-    'file_upload',
     'read_console_messages',
     'read_network_requests',
     'gif_creator',
     'computer',
     'resize_window',
-    'shortcuts_execute',
-    'shortcuts_list',
     'browser_batch',
-    'upload_image',
-    'switch_browser',
 ] as const;
 
 describe('TOOL_NAMES', () => {
-    it('contains exactly the 20 expected names', () => {
+    it('contains exactly the 15 expected names', () => {
         expect(TOOL_NAMES.length).toBe(EXPECTED_NAMES.length);
         for(const name of EXPECTED_NAMES) {
             expect(TOOL_NAMES).toContain(name);

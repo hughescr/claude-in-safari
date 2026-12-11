@@ -4,7 +4,7 @@
  * Exercises the recorder lifecycle against REAL Safari through the installed
  * shim → worker → extension path: start a recording, bring the tab to the
  * front, stop, export, then clear. The export contract on Safari (the
- * `gif_creator` Safari note in `app/ClaudeSafariConnector/ToolRegistry.swift`):
+ * `gif_creator` section of `docs/PROTOCOL.md`):
  * the extension encodes the frames with `gif.js` and the app saves the GIF to
  * a file, so the result has `path` (an existing GIF file), `filename` (the
  * requested name) and `gifSize` (its byte count), and never the reserved

@@ -15,16 +15,16 @@
  *   - `read_network_requests` → `{ requests: Entry[], cleared: boolean }`,
  *     each entry `{ t, type: 'fetch'|'xhr', method, url, status?, … }`.
  *     Params: `tabId` (req), `urlPattern`, `excludeHosts`, `limit`, `clear`.
- *   - `pattern` is a regex (the upstream description; the published contract
- *     tells the model to ALWAYS pass it). On Safari it is matched in an
+ *   - `pattern` is a regex (the tool's `pattern` description). On Safari it
+ *     is matched in an
  *     off-thread worker (`regex-worker.js`); a valid pattern must filter. The
  *     `not_supported` / `regex_worker` degradation exists for a runtime with
  *     no worker at all, which the shipped extension on Safari is not, so the
  *     pattern case requires success.
- *   - `limit: N` keeps the N MOST RECENT entries (network: the Safari note;
- *     console: the same tail slice, `handlers.ts`).
- *   - Buffers PERSIST across navigation, including cross-domain (the
- *     `read_network_requests` Safari note), and bleed between cases sharing a
+ *   - `limit: N` keeps the N MOST RECENT entries (both tools' `limit`
+ *     descriptions).
+ *   - Buffers PERSIST across navigation, including cross-domain (both tools'
+ *     descriptions), and bleed between cases sharing a
  *     tab, so every case opens its own tab via `withTab`.
  *   - `read_network_requests` is PAGE-INITIATED-ONLY: only the page's own
  *     `fetch`/`XHR` are captured — never the document/image subresource loads.
@@ -471,7 +471,7 @@ gatedDescribe('drains: read_network_requests', () => {
     });
 
     gatedIt('limit:1 returns the most recent request', async () => {
-        // The Safari note: `limit: N` returns the N most recent requests. The
+        // The `limit` description: `limit: N` returns the N most recent requests. The
         // fixture's own fetch + XHR settle in either order, so a third request
         // is made after both are captured: it is the newest.
         await withTab(async (tabId) => {
@@ -487,8 +487,8 @@ gatedDescribe('drains: read_network_requests', () => {
     });
 
     gatedIt('the buffer persists across a cross-domain navigation', async () => {
-        // The Safari note: entries from before a navigation (including
-        // cross-domain) stay readable until `clear: true` or the tab closes.
+        // The tool description: entries from before a navigation (including
+        // cross-domain) stay readable until cleared (or the tab closes).
         // 127.0.0.1 → localhost is a different host on the same fixture server.
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);

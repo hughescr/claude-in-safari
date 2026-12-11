@@ -10,7 +10,7 @@
  *
  * Three gated stages, each mapping to a {@link PreflightStatus} on failure:
  *   1. binary present + executable           → `NOT_INSTALLED`
- *   2. MCP handshake + 20 bare tools + name  → `WORKER_UNREACHABLE` / `WRONG_BINARY`
+ *   2. MCP handshake + 15 bare tools + name → `WORKER_UNREACHABLE` / `WRONG_BINARY`
  *   3. one cheap real Safari call (canary)   → `EXTENSION_NOT_CONNECTED` / `EXTENSION_ERROR`
  *
  * `PASS` means all three succeeded and the suite may drive Safari.

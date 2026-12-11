@@ -34,18 +34,18 @@
  */
 
 import type { RefLookup, RefRegistryHost } from '../../shared';
-import { viewportOrigin } from './synthetic-events';
+import { type ViewportSize, viewportMiss, viewportOrigin } from './synthetic-events';
 
 /** Page-world result from {@link refCoordinateInjected} / {@link windowScreenOriginInjected}. */
 export interface RefCoordinateResult {
-    found:    boolean
-    x?:       number
-    y?:       number
-    visible?: boolean
+    found:            boolean
+    x?:               number
+    y?:               number
+    visible?:         boolean
     /** Why a ref did not resolve (`refCoordinateInjected` only). */
-    reason?:  'element-not-found' | 'disconnected'
+    reason?:          'element-not-found' | 'disconnected'
     /** The ref registry's counter (`refCoordinateInjected` only). */
-    counter?: number
+    counter?:         number
     /**
      * The screen-space X origin of the viewport's **top-left corner**
      * (not the outer window's top-left corner). Computed in the page
@@ -59,7 +59,7 @@ export interface RefCoordinateResult {
      * hide the window geometry properties — the resolve hop treats that
      * as a fatal failure since there's no sandbox-compatible fallback.
      */
-    screenX?: number
+    screenX?:         number
     /**
      * The screen-space Y origin of the viewport's **top-left corner**
      * (not the outer window's top-left corner). Computed in the page
@@ -73,7 +73,12 @@ export interface RefCoordinateResult {
      *   A real human click at clientY=613 recorded event.screenY=704
      *   704 = 91 + 613 ✓
      */
-    screenY?: number
+    screenY?:         number
+    /**
+     * `windowScreenOriginInjected` only: set, with no origin, when one of
+     * the points to translate is outside the viewport.
+     */
+    outsideViewport?: ViewportSize
 }
 
 /** Page-world result from {@link devicePixelRatioInjected}. */
@@ -116,8 +121,17 @@ function windowViewportOrigin(): { screenX: number, screenY: number } | undefine
  * If the page-world is cross-origin-locked down enough to hide the
  * window geometry properties, we omit them; Swift propagates a
  * `permission_denied`-style failure rather than guessing.
+ *
+ * `args.points` are the viewport points the caller will translate (the
+ * click / hover / scroll point, both ends of a drag): when one is outside
+ * the viewport the result carries `outsideViewport` and no origin, so no
+ * screen point is ever produced for it.
  */
-export function windowScreenOriginInjected(): RefCoordinateResult {
+export function windowScreenOriginInjected(args: { points: [number, number][] }): RefCoordinateResult {
+    const outsideViewport = viewportMiss(args.points);
+    if(outsideViewport !== undefined) {
+        return { found: true, outsideViewport };
+    }
     const origin = windowViewportOrigin();
     if(origin === undefined) {
         return { found: true };
