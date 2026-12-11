@@ -309,6 +309,26 @@ const pickMeButtons = Array.from(
     { length: 25 },
     (_, i) => `<button class="pm" id="pm${(i + 1).toString()}">Pick me</button>`
 ).join('\n');
+/**
+ * /names — `read_page` names: a container is named by its own text, a control
+ * by the text of its whole subtree, an explicit label over both, each with its
+ * whitespace collapsed (the markup spreads the text over lines on purpose).
+ */
+const NAMES_HTML = htmlDoc(
+    'E2E Names',
+    '',
+    `<div id="wrap">
+  <p id="mixed">Hello
+      <b>world</b>
+      again</p>
+  <ul id="items"><li>One</li><li>Two</li></ul>
+  <button id="save"><span>Save</span>
+      now</button>
+  <h2 id="labelled" aria-label="  Labelled
+      heading ">Own text</h2>
+</div>`
+);
+
 const MANYREFS_HTML = htmlDoc(
     'E2E Many Refs',
     '',
@@ -443,6 +463,7 @@ const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
     ['/scroll', SCROLL_HTML],
     ['/batch', BATCH_HTML],
     ['/refs', REFS_HTML],
+    ['/names', NAMES_HTML],
     ['/manyrefs', MANYREFS_HTML],
     ['/modkeys', MODKEYS_HTML],
     ['/bigpage', BIGPAGE_HTML],

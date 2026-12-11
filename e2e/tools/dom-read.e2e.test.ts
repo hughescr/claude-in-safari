@@ -323,6 +323,35 @@ gatedDescribe('dom-read tools (read_page, get_page_text, find)', () => {
         }, url);
     });
 
+    gatedIt('read_page names a container by its own text only, a control by its whole subtree, and collapses whitespace', async () => {
+        // docs/PROTOCOL.md `read_page`: an explicit label wins; a control
+        // (button, link, field, ARIA widget) is named by the text of its whole
+        // subtree; any other element by its own direct text alone, because
+        // its child elements are nodes that carry their own text. Runs of
+        // whitespace (the /names markup spreads the text over lines) are one
+        // space. The <h2>'s aria-label wins over its text.
+        const url = `${getBaseUrl()}/names`;
+        await withTab(async (tabId) => {
+            await navigateAndAwait(tabId, url, 'Own text');
+
+            const data = expectOk(await getClient().callTool('read_page', { tabId, depth: 5, filter: 'all' })) as ReadPageData;
+            const nodes = flattenTree(data.root);
+
+            expect(nodes.map(node => [node.tagName, node.name])).toEqual([
+                ['BODY', ''],
+                ['DIV', ''],
+                ['P', 'Hello again'],
+                ['B', 'world'],
+                ['UL', ''],
+                ['LI', 'One'],
+                ['LI', 'Two'],
+                ['BUTTON', 'Save now'],
+                ['SPAN', 'Save'],
+                ['H2', 'Labelled heading'],
+            ]);
+        }, url);
+    });
+
     gatedIt('read_page over max_chars sends no tree and saves the whole tree, with usable refs, to a file', async () => {
         // docs/PROTOCOL.md: output over the limit is NOT an error — the
         // result has no `root`, `truncated: true`, and fullOutputPath /

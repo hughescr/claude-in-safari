@@ -110,10 +110,14 @@ class FakeElement {
 
     private readonly inheritedTextContent: string;
 
-    public constructor(tagName: string, init: { attrs?: Record<string, string>, textContent?: string, id?: string } = {}) {
+    /** Text that follows the element children (`<p>Hello <b>world</b> there</p>`: `afterText` is ` there`). */
+    private readonly trailingText: string;
+
+    public constructor(tagName: string, init: { attrs?: Record<string, string>, textContent?: string, afterText?: string, id?: string } = {}) {
         this.tagName = tagName.toUpperCase();
         this.attrs = new Map<string, string>(Object.entries(init.attrs ?? {}));
         this.inheritedTextContent = init.textContent ?? '';
+        this.trailingText = init.afterText ?? '';
         this.id = init.id ?? '';
         if(this.id !== '') {
             this.attrs.set('id', this.id);
@@ -146,14 +150,14 @@ class FakeElement {
 
     public get textContent(): string {
         if(this.children.length === 0) {
-            return this.inheritedTextContent;
+            return this.inheritedTextContent + this.trailingText;
         }
         // Concat self text + children text in tree order, mirroring the DOM.
         // Critically: this aggregates EVERY descendant's text — including the
         // source of any `<script>` / `<style>` child. The fix under test is
         // that the walker no longer calls this directly; it uses
         // `collectText`, which skips `isNonContentTag` tags.
-        return this.inheritedTextContent + this.children.map(c => c.textContent).join('');
+        return this.inheritedTextContent + this.children.map(c => c.textContent).join('') + this.trailingText;
     }
 
     /**
@@ -169,6 +173,9 @@ class FakeElement {
         }
         for(const c of this.children) {
             out.push(c);
+        }
+        if(this.trailingText !== '') {
+            out.push(new FakeTextNode(this.trailingText));
         }
         return out;
     }
@@ -1450,7 +1457,9 @@ describe('readPageInjected — L-FA script/style text cleanliness', () => {
             maxRefs:    NO_REF_CAP,
         });
         const outerNode = result.root?.children.find(c => c.tagName === 'DIV');
-        expect(outerNode?.name).toBe('outer inner');
+        // Each element carries its own text: the span's is on the span.
+        expect(outerNode?.name).toBe('outer');
+        expect(outerNode?.children[0]?.name).toBe('inner');
     });
 });
 
@@ -1750,16 +1759,23 @@ function nameOfRoot(body: FakeElement): string {
     return withDoc(body, () => readPage({ depth: 0 }).root?.name ?? '<no root>');
 }
 
-/** The previous implementation: all descendant text, trimmed, first 80 chars + `…` when longer. */
-function referenceName(el: FakeElement): string {
+/**
+ * The unbounded implementation of the text name: the text of `el`'s whole
+ * subtree (or, with `ownOnly`, of its direct child text nodes), whitespace
+ * collapsed and trimmed, first 80 chars + `…` when longer.
+ */
+function referenceName(el: FakeElement, ownOnly = false): string {
     const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
     const collect = (node: FakeElement | FakeTextNode): string => {
         if(node instanceof FakeTextNode) {
             return node.nodeValue;
         }
-        return skip.has(node.tagName) ? '' : node.childNodes.map(c => collect(c)).join('');
+        if(skip.has(node.tagName) || (ownOnly && node !== el)) {
+            return '';
+        }
+        return node.childNodes.map(c => collect(c)).join('');
     };
-    const text = collect(el).trim();
+    const text = collect(el).replaceAll(/\s+/g, ' ').trim();
     return text.length > 80 ? `${text.slice(0, 80)}…` : text;
 }
 
@@ -2076,30 +2092,33 @@ describe('readPageInjected — value and name caps', () => {
 });
 
 describe('readPageInjected — bounded name collection', () => {
-    it('keeps the name the unbounded collection gave, for text of every length and shape', () => {
-        const nested = new FakeElement('div', { textContent: '  ab ' });
-        nested.children = [
-            new FakeElement('span', { textContent: 'cd ' }),
-            new FakeElement('script', { textContent: 'var secret = 1;' }),
-            new FakeElement('span', { textContent: ' ef' }),
-        ];
-        const cases = [
-            new FakeElement('div', { textContent: 'x'.repeat(80) }),
-            new FakeElement('div', { textContent: 'x'.repeat(81) }),
-            new FakeElement('div', { textContent: '   \n  hello world  ' }),
-            new FakeElement('div', { textContent: `${'x'.repeat(80)}${' '.repeat(50)}` }),
-            new FakeElement('div', { textContent: `${'x'.repeat(80)} y` }),
-            new FakeElement('div', { textContent: '' }),
-            new FakeElement('div', { textContent: ' \n\t ' }),
-            new FakeElement('div', { textContent: 'ab '.repeat(100_000) }),
-            nested,
-        ];
+    // `div` takes its own text only; `button` (interactive) its whole subtree.
+    for(const [tag, ownOnly] of [['div', true], ['button', false]] as const) {
+        it(`keeps the name the unbounded collection gave, for text of every length and shape (${tag})`, () => {
+            const nested = new FakeElement(tag, { textContent: '  ab ', afterText: ' \n gh ' });
+            nested.children = [
+                new FakeElement('span', { textContent: 'cd ' }),
+                new FakeElement('script', { textContent: 'var secret = 1;' }),
+                new FakeElement('span', { textContent: ' ef' }),
+            ];
+            const cases = [
+                new FakeElement(tag, { textContent: 'x'.repeat(80) }),
+                new FakeElement(tag, { textContent: 'x'.repeat(81) }),
+                new FakeElement(tag, { textContent: '   \n  hello \t\n world  ' }),
+                new FakeElement(tag, { textContent: `${'x'.repeat(80)}${' '.repeat(50)}` }),
+                new FakeElement(tag, { textContent: `${'x'.repeat(80)} y` }),
+                new FakeElement(tag, { textContent: '' }),
+                new FakeElement(tag, { textContent: ' \n\t ' }),
+                new FakeElement(tag, { textContent: 'ab '.repeat(100_000) }),
+                nested,
+            ];
 
-        for(const el of cases) {
-            expect(nameOfRoot(el)).toBe(referenceName(el));
-        }
-        expect(nameOfRoot(nested)).toBe('ab cd  ef');
-    });
+            for(const el of cases) {
+                expect(nameOfRoot(el)).toBe(referenceName(el, ownOnly));
+            }
+            expect(nameOfRoot(nested)).toBe(ownOnly ? 'ab gh' : 'ab cd ef gh');
+        });
+    }
 
     it('reads about as many text nodes as the 80 chars need, out of thousands', () => {
         const stats = { reads: 0, yielded: 0 };
@@ -2169,6 +2188,212 @@ describe('readPageInjected — bounded name collection', () => {
         const root = new FakeElement('div', { textContent: `${' '.repeat(50_000)}tail` });
 
         expect(nameOfRoot(root)).toBe('');
+    });
+});
+
+describe('readPageInjected — a container\'s name is its own text', () => {
+    /** An element with `children`, in one expression. */
+    function make(tag: string, init: ConstructorParameters<typeof FakeElement>[1], ...children: FakeElement[]): FakeElement {
+        const el = new FakeElement(tag, init);
+        el.children = children;
+        return el;
+    }
+
+    /** A whole walk (depth 5, a budget nothing reaches) of `body`, with form controls installed. */
+    function read(body: FakeElement, args: Partial<InjectedReadPageArgs> = {}): InjectedReadPageResult {
+        return withDoc(body, () => readPage({ maxChars: 5_000_000, ...args }), { controls: true });
+    }
+
+    /** `[tagName, name]` of every node, depth-first pre-order. */
+    function namesOf(node: InjectedReadPageNode | null | undefined): [string, string][] {
+        return node === null || node === undefined ? [] : [[node.tagName, node.name], ...node.children.flatMap(c => namesOf(c))];
+    }
+
+    it('names `<p>Hello <b>world</b> there</p>` "Hello there" and its `<b>` "world", so no text is lost', () => {
+        const p = make('p', { textContent: 'Hello ', afterText: ' there' }, make('b', { textContent: 'world' }));
+
+        const root = read(make('body', {}, p)).root;
+
+        expect(namesOf(root)).toEqual([['BODY', ''], ['P', 'Hello there'], ['B', 'world']]);
+    });
+
+    it('gives an element with no own text and no label the empty name, whatever its descendants hold', () => {
+        const ul = make('ul', {}, make('li', { textContent: 'one' }), make('li', { textContent: 'two' }));
+
+        const root = read(make('body', { textContent: ' \n ' }, ul)).root;
+
+        expect(namesOf(root)).toEqual([['BODY', ''], ['UL', ''], ['LI', 'one'], ['LI', 'two']]);
+    });
+
+    it('collapses every run of whitespace to one space and trims, across text nodes too', () => {
+        const wrapper = make('div', { textContent: 'Main menu\n\t\n\t\n\n\n\t\t\t\t\n\t\t\n\n\t\n\tMain menu\n\tmove to sidebar  ', afterText: '\n\t hide' });
+
+        const root = read(make('body', {}, wrapper)).root;
+
+        expect(root?.children[0]?.name).toBe('Main menu Main menu move to sidebar hide');
+    });
+
+    it('cuts the own text at 80 chars plus …, and counts nothing from child elements toward it', () => {
+        const child = make('span', { textContent: 'c'.repeat(50) });
+        const shortOwn = make('div', { textContent: 'o'.repeat(70) }, child);
+        const longOwn = make('div', { textContent: 'o'.repeat(100) });
+
+        const root = read(make('body', {}, shortOwn, longOwn)).root;
+
+        expect(root?.children[0]?.name).toBe('o'.repeat(70));
+        expect(root?.children[1]?.name).toBe(`${'o'.repeat(80)}…`);
+    });
+
+    it('changes only the name of the leaf whose text changed, never an ancestor\'s', () => {
+        const tree = (leafText: string): FakeElement => make(
+            'body', { textContent: 'page' },
+            make('div', { textContent: 'wrapper' },
+                make('ul', {},
+                    make('li', { textContent: 'first' }),
+                    make('li', { textContent: 'second ' }, make('span', { textContent: leafText })))));
+
+        const before = namesOf(read(tree('old word')).root);
+        const after = namesOf(read(tree('new word')).root);
+
+        expect(before.map(([, name]) => name)).toEqual(['page', 'wrapper', '', 'first', 'second', 'old word']);
+        const changed = before.flatMap(([, name], i) => (name === after[i]?.[1] ? [] : [i]));
+        expect(changed).toEqual([5]);
+        expect(after.at(-1)).toEqual(['SPAN', 'new word']);
+    });
+
+    describe('an interactive element keeps the text of its whole subtree', () => {
+        const label = (): FakeElement => make('span', { textContent: 'Save ' }, make('i', { textContent: 'now' }));
+
+        for(const [what, build] of [
+            ['a button', (): FakeElement => make('button', {}, label())],
+            ['a link', (): FakeElement => make('a', { attrs: { href: '/x' } }, label())],
+            ['a div with role="button"', (): FakeElement => make('div', { attrs: { role: 'button' } }, label())],
+            ['a div with a tabindex', (): FakeElement => make('div', { attrs: { tabindex: '0' } }, label())],
+            ['a div with an onclick attribute', (): FakeElement => make('div', { attrs: { onclick: 'go()' } }, label())],
+            ['a div with an onclick property', (): FakeElement => {
+                const div = make('div', {}, label());
+                // eslint-disable-next-line unicorn/prefer-add-event-listener -- intentional: the `el.onclick = fn` property form is what the interactive check reads
+                div.onclick = (): void => { /* a handler assigned at runtime */ };
+                return div;
+            }],
+            ['a label wrapping its text', (): FakeElement => make('label', {}, label())],
+        ] as const) {
+            it(`${what}, and its children still carry theirs`, () => {
+                const root = read(make('body', {}, build())).root;
+
+                expect(namesOf(root).slice(1).map(([, name]) => name)).toEqual(['Save now', 'Save', 'now']);
+            });
+        }
+
+        it('cuts that text at 80 chars plus …, as before', () => {
+            const button = make('button', { textContent: 'a'.repeat(60) }, make('span', { textContent: 'b'.repeat(60) }));
+
+            const root = read(make('body', {}, button)).root;
+
+            expect(root?.children[0]?.name).toBe(`${'a'.repeat(60)}${'b'.repeat(20)}…`);
+        });
+
+        it('keeps a button\'s text in the interactive filter, where its ancestors are nameless wrappers', () => {
+            const body = make('body', { textContent: 'page text' }, make('div', { textContent: 'wrapper text' }, make('button', {}, label())));
+
+            const root = read(body, { filter: 'interactive' }).root;
+
+            expect(namesOf(root)).toEqual([['BODY', ''], ['DIV', ''], ['BUTTON', 'Save now']]);
+        });
+    });
+
+    describe('an explicit label wins over own text, for containers and interactive elements alike', () => {
+        const text = { textContent: 'own text' };
+
+        it('aria-label, with its whitespace collapsed', () => {
+            const root = read(make('body', {}, make('div', { ...text, attrs: { 'aria-label': ' Close\n  panel ' } }), make('button', { ...text, attrs: { 'aria-label': 'Go' } }))).root;
+
+            expect(namesOf(root).slice(1)).toEqual([['DIV', 'Close panel'], ['BUTTON', 'Go']]);
+        });
+
+        it('aria-labelledby, over title, alt and own text', () => {
+            const lbl = make('span', { id: 'lbl', textContent: 'From\n label' });
+            const target = make('div', { ...text, attrs: { 'aria-labelledby': 'lbl', title: 'T', alt: 'A' } });
+
+            const root = read(make('body', {}, lbl, target)).root;
+
+            expect(root?.children[1]?.name).toBe('From label');
+        });
+
+        it('placeholder, then alt, then title, for the elements that have them', () => {
+            const input = new FakeInput('input', { attrs: { placeholder: 'Search\n here', alt: 'A', title: 'T' } });
+            const img = make('img', { attrs: { alt: ' A\n b ', title: 'T' } });
+            const area = make('div', { ...text, attrs: { title: 'Tip' } });
+
+            const root = read(make('body', {}, input, img, area)).root;
+
+            expect(namesOf(root).slice(1)).toEqual([['INPUT', 'Search here'], ['IMG', 'A b'], ['DIV', 'Tip']]);
+        });
+
+        it('a whitespace-only label gives way to the next source', () => {
+            const root = read(make('body', {}, make('div', { ...text, attrs: { 'aria-label': ' \n ' } }))).root;
+
+            expect(root?.children[0]?.name).toBe('own text');
+        });
+    });
+
+    it('leaves headings, text-only labels and table cells as the text they hold, a cell with markup as its own text', () => {
+        const cellWithMarkup = make('td', { textContent: 'Total ' }, make('b', { textContent: '42' }));
+        const body = make('body', {},
+            make('h1', { textContent: 'Title\n  here' }),
+            make('label', { textContent: 'Email ' }, new FakeInput('input', { attrs: { placeholder: 'you@x.test' } })),
+            make('table', {}, make('tr', {}, make('td', { textContent: 'A1' }), cellWithMarkup)));
+
+        const root = read(body).root;
+
+        expect(namesOf(root)).toEqual([
+            ['BODY', ''], ['H1', 'Title here'],
+            ['LABEL', 'Email'], ['INPUT', 'you@x.test'],
+            ['TABLE', ''], ['TR', ''], ['TD', 'A1'], ['TD', 'Total'], ['B', '42'],
+        ]);
+    });
+
+    it('names a shadow host by its own light-DOM text, and its shadow content by the shadow elements', () => {
+        const slot = make('slot', { textContent: 'fallback text' });
+        const host = make('my-widget', { textContent: 'light text' }, make('span', { textContent: 'slotted' }));
+        host.shadowRoot = { children: [make('div', { textContent: 'shadow text' }, slot)] };
+
+        const root = read(make('body', {}, host)).root;
+
+        expect(namesOf(root)).toEqual([
+            ['BODY', ''], ['MY-WIDGET', 'light text'],
+            ['SPAN', 'slotted'], ['DIV', 'shadow text'], ['SLOT', 'fallback text'],
+        ]);
+    });
+
+    it('keeps every word of the page in some node of a full walk of non-interactive markup', () => {
+        const body = make('body', { textContent: 'top ', afterText: ' bottom' },
+            make('main', { textContent: 'm1 ' },
+                make('p', { textContent: 'Hello\n', afterText: ' tail ' }, make('em', { textContent: 'deep ' }, make('b', { textContent: 'deeper' }))),
+                make('ul', {}, make('li', { textContent: 'x ', afterText: ' y ' }), make('li', {}, make('span', { textContent: 'z ' })))),
+            make('section', { afterText: ' after' }, make('h2', { textContent: 'head' })));
+        const words = (s: string): string[] => s.split(/\s+/).filter(w => w !== '').toSorted((a, b) => a.localeCompare(b));
+
+        const root = read(body).root;
+
+        expect(words(namesOf(root).map(([, name]) => name).join(' '))).toEqual(words(body.textContent));
+    });
+
+    it('counts exactly the collapsed own-text name in the size estimate', () => {
+        /** The smallest `maxChars` that does not cut the walk of a body holding a `div` of this text. */
+        function fittingBudget(own: string): number {
+            const body = make('body', {}, make('div', { textContent: own }, make('span', { textContent: 'a long child text that is not part of the name' })));
+            for(let budget = 0; budget < 10_000; budget += 1) {
+                Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
+                if(!withDoc(body, () => readPage({ maxChars: budget })).truncated) {
+                    return budget;
+                }
+            }
+            throw new Error('no budget fits');
+        }
+
+        expect(fittingBudget('ab\n\n\t   cd')).toBe(fittingBudget('ab cd'));
+        expect(fittingBudget('ab cdef') - fittingBudget('ab cd')).toBe(2);
     });
 });
 

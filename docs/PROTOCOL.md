@@ -717,11 +717,25 @@ attribute value, every source of `name` (`aria-label`, `placeholder`, `alt`,
 `title`) and the `value` is cut to 2,000 characters with a visible
 `…[cut: N more chars]` marker (a `data:` URI in `src` or a huge `<textarea>`
 can otherwise run to megabytes), so one oversized field never forces a file
-by itself. A `name` from `aria-labelledby` is collected boundedly (at most 32
-ids) and ends `…[cut: more chars]`, with no count, when it was cut or ids
-were left unread; the text fallback for a `name` stays 80 characters plus
-`…` and is collected boundedly (at most 1,000 nodes and 10,000 scanned
-characters per name). The walk stops after 3 seconds on the page's clock and
+by itself. A `name` is the first of `aria-label`, `aria-labelledby`,
+`placeholder` (inputs and textareas), `alt` and `title` that yields text; with
+none, it is the element's text. A control or other interactive element (a
+link, button, form field, `option`, `label`, `summary`, `details`, an ARIA
+widget role, or any element with an `onclick` handler or a `tabindex`) is
+named by the text of its whole subtree, since its label often sits in a child
+`<span>`. Any other element is named by its own text only: its direct child
+text nodes, in order. The text inside a child element is that child's own
+`name` (the walk emits every element), so no text repeats at every level of
+the tree, and a changed word changes the `name` of one node. An element with
+no label and no own text has the `name` `""`. Every `name` has each run of
+whitespace collapsed to one space and is trimmed. A `name` from
+`aria-labelledby` is collected boundedly (at most 32 ids) and ends
+`…[cut: more chars]`, with no count, when it was cut or ids were left unread;
+the text fallback for a `name` stays 80 characters plus `…` and is collected
+boundedly (at most 1,000 nodes and 10,000 scanned characters per name, a
+skipped child element counting as a node). With `depth` or the size budget
+cutting the walk, the text of the elements it did not reach is not in the
+tree. The walk stops after 3 seconds on the page's clock and
 keeps what it collected. The extension serialises the tree, cutting at node
 boundaries to 5,000,000 characters so it stays valid JSON
 (`serializeTreeWithinBudget` in `src/extension/dom/full-output.ts`), and

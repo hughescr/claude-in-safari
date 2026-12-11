@@ -109,6 +109,11 @@ export interface InjectedReadPageResult {
     error?:     'element-not-found' | 'disconnected'
 }
 
+/** `s` with every run of whitespace turned into one space, and trimmed. */
+function collapseWs(s: string): string {
+    return s.replaceAll(/\s+/g, ' ').trim();
+}
+
 /**
  * Estimated JSON characters of one node without its children. Reads the
  * node as built, so it sees the capped `name`, `value` and attributes and
@@ -252,14 +257,17 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     }
 
     /**
-     * The first `max` characters of the trimmed text of `el`'s subtree, while
-     * skipping the contents of `<script>`, `<style>`, `<noscript>`, and
-     * `<template>` elements (L-FA / M-BB fix); `more` is true when the trimmed
-     * text is certainly longer than `max`. The work is bounded: collection
-     * stops once more than `max` characters (after the trailing whitespace) are
-     * gathered, and in any case after `NAME_NODES_MAX` nodes or `NAME_SCAN_MAX`
-     * characters of text-node values. Each text node is sliced to the
-     * characters still in budget, never pushed whole.
+     * The first `max` characters of the whitespace-collapsed, trimmed text of
+     * `el`: of its whole subtree, or, when `ownOnly`, of its own direct child
+     * text nodes only (the text inside child elements belongs to those
+     * children, which the walk emits as nodes). `<script>`, `<style>`,
+     * `<noscript>` and `<template>` contents are skipped (L-FA / M-BB fix);
+     * `more` is true when the text is certainly longer than `max`. The work is
+     * bounded: collection stops once more than `max` characters are gathered,
+     * and in any case after `NAME_NODES_MAX` nodes (an element child skipped
+     * for `ownOnly` counts as one) or `NAME_SCAN_MAX` characters of text-node
+     * values. Each text node is sliced to the characters still in budget,
+     * never pushed whole.
      *
      * `Element.textContent` includes ALL descendant text — including the source
      * code of any `<script>` or `<style>` child. On real pages this meant the
@@ -270,7 +278,9 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
      * stops at any element whose tagName is in the skip-set, so only visible
      * text-node values reach the caller.
      */
-    function collectText(el: Element, max: number): { text: string, more: boolean } {
+    function collectText(el: Element, max: number, ownOnly: boolean): { text: string, more: boolean } {
+        // Whitespace-collapsed, never starting with a space and ending in at
+        // most one.
         let acc = '';
         let nodesLeft = NAME_NODES_MAX;
         let scanLeft = NAME_SCAN_MAX;
@@ -284,12 +294,18 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
             if(node.nodeType === 3 /* Node.TEXT_NODE */) {
                 const piece = (node.nodeValue ?? '').slice(0, scanLeft);
                 scanLeft -= piece.length;
-                // Leading whitespace is dropped, so `acc` starts at the text.
-                acc += acc === '' ? piece.trimStart() : piece;
-                done = acc.length > max && acc.trimEnd().length > max;
+                // A run of whitespace is one space, and never two in a row
+                // across text nodes, so `acc` starts at the text.
+                const collapsed = piece.replaceAll(/\s+/g, ' ');
+                acc += acc === '' || acc.endsWith(' ') ? collapsed.trimStart() : collapsed;
+                done = acc.trimEnd().length > max;
                 return;
             }
             if(node.nodeType !== 1 /* Node.ELEMENT_NODE */ || isNonContentTag((node as Element).tagName)) {
+                return;
+            }
+            // Own text only: an element below `el` is not entered.
+            if(ownOnly && node !== el) {
                 return;
             }
             for(const child of (node as Element).childNodes) {
@@ -360,13 +376,28 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
     /** The first `room` chars of the text of the element with id `id`, if there is one. */
     function labelText(id: string, room: number): { text: string, more: boolean } {
         const ref = id.length > ATTR_MAX ? null : doc.querySelector(`#${CSS.escape(id)}`);
-        return ref === null ? { text: '', more: false } : collectText(ref, room);
+        return ref === null ? { text: '', more: false } : collectText(ref, room, false);
     }
 
+    /** The whitespace-collapsed, capped value of attribute `attr`, or `''` when it has none. */
+    function labelAttr(el: Element, attr: string): string {
+        const value = el.getAttribute(attr);
+        return value === null ? '' : capText(collapseWs(value));
+    }
+
+    /**
+     * The name of `el`. An explicit label wins (`aria-label`,
+     * `aria-labelledby`, `placeholder`, `alt`, `title`, in that order).
+     * Otherwise a control or other interactive element (`isInteractive`) is
+     * named by the text of its whole subtree, since its label often sits in a
+     * child `<span>`; any other element by its own text alone (its direct
+     * child text nodes), because its child elements are nodes of the tree
+     * that carry their own text. All names are whitespace-collapsed and cut.
+     */
     function getName(el: Element): string {
-        const aria = el.getAttribute('aria-label');
-        if(aria !== null && aria !== '') {
-            return capText(aria);
+        const aria = labelAttr(el, 'aria-label');
+        if(aria !== '') {
+            return aria;
         }
         const labelledBy = el.getAttribute('aria-labelledby');
         if(labelledBy !== null && labelledBy !== '') {
@@ -375,25 +406,17 @@ export function readPageInjected(args: InjectedReadPageArgs): InjectedReadPageRe
                 return fromRefs;
             }
         }
-        if(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-            const placeholder = el.getAttribute('placeholder');
-            if(placeholder !== null && placeholder !== '') {
-                return capText(placeholder);
+        const placeholder = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? labelAttr(el, 'placeholder') : '';
+        for(const label of [placeholder, labelAttr(el, 'alt'), labelAttr(el, 'title')]) {
+            if(label !== '') {
+                return label;
             }
         }
-        const alt = el.getAttribute('alt');
-        if(alt !== null && alt !== '') {
-            return capText(alt);
-        }
-        const title = el.getAttribute('title');
-        if(title !== null && title !== '') {
-            return capText(title);
-        }
-        // Fall back to direct text content (first 80 chars). Use the
-        // script/style-skipping, bounded helper so we don't bake inline CSS or
-        // JS source into the accessibility tree name (L-FA / M-BB fix) and
-        // never read a whole subtree for 80 characters.
-        const { text, more } = collectText(el, 80);
+        // Fall back to text (first 80 chars). Use the script/style-skipping,
+        // bounded helper so we don't bake inline CSS or JS source into the
+        // accessibility tree name (L-FA / M-BB fix) and never read a whole
+        // subtree for 80 characters.
+        const { text, more } = collectText(el, 80, !isInteractive(el));
         return more ? `${text}…` : text;
     }
 
