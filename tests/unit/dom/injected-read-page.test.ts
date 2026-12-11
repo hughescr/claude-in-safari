@@ -2235,7 +2235,7 @@ function statesOf(children: FakeElement[], opts: Parameters<typeof readBody>[1] 
     return readBody(children, opts).children.map(c => c.state);
 }
 
-interface FakeStyle { overflowX: string, overflowY: string }
+interface FakeStyle { overflowX: string, overflowY: string, display?: string }
 
 /** Runs `fn` with `getComputedStyle` answering from `styles` (every other element: `visible`); records its calls. */
 function withComputedStyle<T>(styles: Map<FakeElement, FakeStyle>, calls: FakeElement[], fn: () => T): T {
@@ -2244,7 +2244,7 @@ function withComputedStyle<T>(styles: Map<FakeElement, FakeStyle>, calls: FakeEl
     const prev = globals.getComputedStyle;
     globals.getComputedStyle = (el: FakeElement): FakeStyle => {
         calls.push(el);
-        return styles.get(el) ?? { overflowX: 'visible', overflowY: 'visible' };
+        return styles.get(el) ?? { overflowX: 'visible', overflowY: 'visible', display: 'block' };
     };
     try {
         return fn();
@@ -2479,7 +2479,64 @@ describe('readPageInjected — element state: ARIA, reachability', () => {
     it('writes hidden when checkVisibility answers false, and nothing when it answers true', () => {
         const visibility = (visible: boolean): FakeElement => withProps(new FakeElement('div'), { checkVisibility: () => visible });
 
-        expect(statesOf([visibility(false), visibility(true)])).toEqual([{ hidden: true }, undefined]);
+        expect(withComputedStyle(new Map(), [], () => statesOf([visibility(false), visibility(true)]))).toEqual([{ hidden: true }, undefined]);
+    });
+
+    it('reads the computed style only for an element checkVisibility reports as not rendered', () => {
+        const rendered = withProps(new FakeElement('div'), { checkVisibility: () => true });
+        const gone = withProps(new FakeElement('div'), { checkVisibility: () => false });
+        const calls: FakeElement[] = [];
+
+        withComputedStyle(new Map(), calls, () => statesOf([rendered, gone]));
+
+        expect(calls).toEqual([gone]);
+    });
+
+    describe('display: contents', () => {
+        const contents: FakeStyle = { overflowX: 'visible', overflowY: 'visible', display: 'contents' };
+        const none: FakeStyle = { overflowX: 'visible', overflowY: 'visible', display: 'none' };
+        /** A fake with no box (`checkVisibility` false), a `display` style and `parent` as its parent. */
+        const boxless = (parent: FakeElement | null): FakeElement => withProps(new FakeElement('div'), { checkVisibility: () => false, parentElement: parent });
+        const rendered = (): FakeElement => withProps(new FakeElement('div'), { checkVisibility: () => true });
+
+        it('is not hidden under a rendered parent', () => {
+            const wrapper = boxless(rendered());
+
+            expect(withComputedStyle(new Map([[wrapper, contents]]), [], () => statesOf([wrapper]))).toEqual([undefined]);
+        });
+
+        it('is hidden under a parent that has no box and is not display: contents', () => {
+            const parent = boxless(null);
+            const wrapper = boxless(parent);
+
+            expect(withComputedStyle(new Map([[parent, none], [wrapper, contents]]), [], () => statesOf([wrapper]))).toEqual([{ hidden: true }]);
+        });
+
+        it('is not hidden through a chain of display: contents wrappers over a rendered parent', () => {
+            const outer = boxless(rendered());
+            const inner = boxless(outer);
+            const styles = new Map([[outer, contents], [inner, contents]]);
+
+            expect(withComputedStyle(styles, [], () => statesOf([inner, outer]))).toEqual([undefined, undefined]);
+        });
+
+        it('is hidden through a chain of display: contents wrappers under a display: none parent', () => {
+            const parent = boxless(null);
+            const outer = boxless(parent);
+            const inner = boxless(outer);
+            const styles = new Map([[parent, none], [outer, contents], [inner, contents]]);
+
+            expect(withComputedStyle(styles, [], () => statesOf([inner]))).toEqual([{ hidden: true }]);
+        });
+
+        it('is not hidden when it has no parent, or its parent has no checkVisibility', () => {
+            const orphan = boxless(null);
+            const plain = new FakeElement('div');
+            const child = boxless(plain);
+            const styles = new Map([[orphan, contents], [child, contents]]);
+
+            expect(withComputedStyle(styles, [], () => statesOf([orphan, child]))).toEqual([undefined, undefined]);
+        });
     });
 
     it('writes no hidden key when the element has no checkVisibility method', () => {
@@ -2505,7 +2562,7 @@ describe('readPageInjected — element state: ARIA, reachability', () => {
         el.setAttribute('aria-pressed', 'true');
         el.setAttribute('contenteditable', 'true');
 
-        const [state] = statesOf([el], { doc: { activeElement: el } });
+        const [state] = withComputedStyle(new Map(), [], () => statesOf([el], { doc: { activeElement: el } }));
 
         expect(Object.keys(state ?? {})).toEqual(['checked', 'disabled', 'readonly', 'contenteditable', 'aria-pressed', 'focused', 'inert', 'hidden']);
     });
@@ -2686,7 +2743,7 @@ describe('readPageInjected — element state: filter and budget', () => {
             body.children = [make()];
             for(let budget = 0; budget < 10_000; budget += 1) {
                 Reflect.deleteProperty(globalThis, REF_REGISTRY_KEY);
-                const result = withDoc(body, () => readPage({ maxChars: budget }));
+                const result = withComputedStyle(new Map(), [], () => withDoc(body, () => readPage({ maxChars: budget })));
                 if(!result.truncated) {
                     return budget;
                 }

@@ -21,7 +21,8 @@
  *   reported.
  * - Reachability: `focused` (the focused element, never `<body>` or
  *   `<html>`), `open` (always, for `<details>` and `<dialog>`), `inert` and
- *   `hidden` (the element is not rendered: see {@link hiddenState}).
+ *   `hidden` (the element is not rendered; a `display: contents` element only
+ *   when its parent is: see {@link isNotRendered}).
  * - `scroll`: the position and size of the page on the tree's page root, and
  *   of every scrollable region.
  *
@@ -162,18 +163,42 @@ function ariaState(el: Element, cap: (text: string) => string, out: ElementState
     }
 }
 
+/** `Element.checkVisibility`, which an older engine or a test fake may lack. */
+type CheckVisibility = (options: { visibilityProperty: boolean }) => boolean;
+
 /**
- * `hidden`: the element is not rendered. One `checkVisibility` call with
+ * True when `el` is not rendered. One `checkVisibility` call with
  * `visibilityProperty: true` answers false for an element with no box
  * (`display: none`, own or inherited; the `hidden` attribute; a closed
  * `<dialog>`), for `visibility: hidden` / `collapse`, and for content skipped
  * by `content-visibility: hidden` (the contents of a closed `<details>`, but
  * not its `<summary>`). It does not look at opacity, position, size, `inert`,
- * `aria-hidden` or overlap. No key when the element has no `checkVisibility`.
+ * `aria-hidden` or overlap. A `display: contents` element has no box either
+ * though its children render, so on a false answer (and only then) its
+ * computed `display` is read: a `contents` element is hidden only when its
+ * parent is, by this same rule, up through consecutive `contents` wrappers.
+ * An element without `checkVisibility` (itself or an ancestor) is not hidden.
  */
+function isNotRendered(start: Element): boolean {
+    let el: Element | null = start;
+    while(el !== null) {
+        const check = (el as { checkVisibility?: CheckVisibility }).checkVisibility;
+        // No method: nothing can be said, so the element counts as rendered.
+        const rendered = typeof check !== 'function' || check.call(el, { visibilityProperty: true });
+        if(rendered) {
+            return false;
+        }
+        if(globalThis.getComputedStyle(el).display !== 'contents') {
+            return true;
+        }
+        el = el.parentElement;
+    }
+    return false;
+}
+
+/** `hidden`: the element is not rendered (see {@link isNotRendered}). */
 function hiddenState(el: Element, out: ElementState): void {
-    const check = (el as { checkVisibility?: (options: { visibilityProperty: boolean }) => boolean }).checkVisibility;
-    if(typeof check === 'function' && !check.call(el, { visibilityProperty: true })) {
+    if(isNotRendered(el)) {
         out.hidden = true;
     }
 }
