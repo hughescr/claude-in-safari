@@ -170,10 +170,14 @@ final class ToolDispatcher: @unchecked Sendable {
         mailboxListening && !safariRunning
     }
 
-    /// Whether Safari is running (input to `needsColdLaunchPreCheck`). Tests
-    /// replace it so a listening mailbox never launches the real Safari.
+    /// Whether Safari is running (input to `needsColdLaunchPreCheck`), read by
+    /// `RunningApplicationProbe.safari`, which confirms an empty
+    /// running-application list against the Safari process seen last (the
+    /// list alone can omit a running Safari for a moment, and every such miss
+    /// cost a 25 s wait). Tests replace it so a listening mailbox never
+    /// launches the real Safari.
     var isSafariRunning: () -> Bool = {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty
+        RunningApplicationProbe.safari.read().pid != nil
     }
 
     /// Most times one request is re-sent because a startup hello arrived
@@ -1580,8 +1584,8 @@ final class ToolDispatcher: @unchecked Sendable {
         let launchGeneration = mailbox.startupHelloGeneration
         if Self.needsColdLaunchPreCheck(mailboxListening: mailbox.isListening,
                                         safariRunning: isSafariRunning()) {
-            logger.info(
-                "Cold-launch pre-check: Safari not running — launching Safari proactively"
+            logger.notice(
+                "Cold-launch pre-check: Safari not running (not in the running-application list, and no Safari process seen running since) — launching Safari and waiting up to 25s for a startup hello after generation \(launchGeneration, privacy: .public)"
             )
             // Fire-and-forget: if the launch fails, dispatchMessage will
             // also fail and the error-triggered fallback handles it. We
@@ -1602,7 +1606,7 @@ final class ToolDispatcher: @unchecked Sendable {
             // while keeping 5s headroom for the subsequent dispatchMessage.
             do {
                 _ = try await mailbox.waitForStartupHello(after: launchGeneration, timeout: 25.0)
-                logger.info("Cold-launch pre-check: bg page ready — proceeding to dispatchMessage")
+                logger.notice("Cold-launch pre-check: bg page ready — proceeding to dispatchMessage")
             } catch let posix as POSIXError where posix.code == .ETIMEDOUT {
                 logger.warning(
                     "Cold-launch pre-check: bg page did not become ready within 25s — proceeding anyway"

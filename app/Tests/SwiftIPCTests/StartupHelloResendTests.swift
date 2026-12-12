@@ -485,6 +485,45 @@ final class StartupHelloResendTests: XCTestCase {
         }
     }
 
+    /// Safari is running, but the running-application list leaves it out on
+    /// the read that decides the cold-launch wait (as the real list does for a
+    /// moment while another process checks out of Launch Services). Safari's
+    /// process was seen on an earlier read and has not exited, so it counts as
+    /// running: the call sends at once, with no Safari launch and no 25 s wait
+    /// for a startup hello that a running page never sends.
+    func testMomentarilyUnlistedSafariSendsWithoutColdLaunchWait() async throws {
+        final class RunningSafari: RunningApplicationInstance {
+            let isTerminated = false
+            let processIdentifier: pid_t = 4242
+        }
+        final class FlickeringList: @unchecked Sendable {
+            private let lock = NSLock()
+            private var listsSafari = true
+            let safari = RunningSafari()
+            func read() -> [any RunningApplicationInstance] { lock.withLock { listsSafari ? [safari] : [] } }
+            func dropSafari() { lock.withLock { listsSafari = false } }
+        }
+        let harness = try await makeHarness()
+        defer { harness.stop() }
+        let list = FlickeringList()
+        let probe = RunningApplicationProbe(name: "Safari") { list.read() }
+        XCTAssertEqual(probe.read(), .listed(pid: 4242), "an earlier call saw Safari")
+        list.dropSafari()
+        harness.dispatcher.isSafariRunning = { probe.read().pid != nil }
+        harness.dispatcher.openApplicationOverride = { XCTFail("Safari was launched"); return nil }
+
+        let call = startCall(harness.dispatcher)
+        await harness.recorder.waitForCount(1)
+        await harness.mailbox.waitForTestState { $0.responseWaiters == 1 }
+        XCTAssertFalse(
+            (0..<timeouts.count).contains { timeouts.delay($0) == 25 },
+            "no cold-launch hello wait was scheduled"
+        )
+        try respond(harness)
+        _ = try await call.value
+        XCTAssertEqual(harness.recorder.userInfos.count, 1)
+    }
+
     // MARK: - Error-retry path and the hello re-send share one hello
 
     /// The first send fails; the startup hello lands BEFORE the retry path

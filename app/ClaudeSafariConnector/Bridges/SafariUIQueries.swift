@@ -121,9 +121,10 @@ public enum SafariUIQueries {
     }
 
     /// Returns Safari's PID if it's running, or nil if Safari is not
-    /// running. Re-queries NSWorkspace on every call (O(running-procs) —
-    /// cheap); a stale cached value after a Safari restart is exactly
-    /// the bug we're trying to avoid.
+    /// running. Reads `RunningApplicationProbe.safari` on every call: the
+    /// running-application list (a Safari restart shows at once), confirmed
+    /// against the Safari process seen last when the list leaves Safari out
+    /// for a moment.
     ///
     /// We deliberately do NOT launch Safari from here — that's the
     /// dispatcher's job, gated on `mailbox.isListening` and the cold-launch
@@ -131,10 +132,6 @@ public enum SafariUIQueries {
     /// "is Safari already running, and if so, what's its PID?".
     public static func safariPid() -> pid_t? {
         if let override = safariPidOverride { return override }
-
-        let apps = NSWorkspace.shared.runningApplications.filter {
-            $0.bundleIdentifier == "com.apple.Safari"
-        }
-        return apps.first?.processIdentifier
+        return RunningApplicationProbe.safari.read().pid
     }
 }
