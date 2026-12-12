@@ -15,6 +15,10 @@
  *     `ToolDispatcher.snapshotTimeout` (PageDiffDispatch.swift): a page-diff
  *     snapshot's ref-allocation turn never starts after the app stopped
  *     waiting for it.
+ *   - `GIF_START_MAX_MS` (src/extension/capture/gif-creator.ts) +
+ *     the background page's 5 s restore wait + 10 s for the hops =
+ *     `ToolDispatcher.gifStartTimeout` (Swift): a `gif_creator`
+ *     `start_recording` answers before the app stops waiting for it.
  *
  * The Swift constants are read from the source, so a change on either side
  * that the other does not match fails here.
@@ -22,7 +26,7 @@
 import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { GIF_EXPORT_MAX_BYTES } from '@/extension/capture';
+import { GIF_EXPORT_MAX_BYTES, GIF_START_MAX_MS } from '@/extension/capture';
 import { SNAPSHOT_TURN_BUDGET_MS } from '@/extension/dom/handlers';
 import { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES } from '@/shared';
 
@@ -57,5 +61,11 @@ describe('inline limits agree between the extension and the app', () => {
     it('SNAPSHOT_TURN_BUDGET_MS equals ToolDispatcher.snapshotTimeout (seconds)', () => {
         const match = /static let snapshotTimeout: TimeInterval = (\d+)\n/.exec(readFileSync(PAGE_DIFF, 'utf8'));
         expect(Number(match?.[1]) * 1000).toBe(SNAPSHOT_TURN_BUDGET_MS);
+    });
+
+    it('ToolDispatcher.gifStartTimeout covers GIF_START_MAX_MS, the background page\'s 5 s restore wait and 10 s for the hops', () => {
+        expect(GIF_START_MAX_MS).toBe(35_000);
+        const match = /static let gifStartTimeout: TimeInterval = (\d+)\n/.exec(source);
+        expect(Number(match?.[1]) * 1000).toBe(GIF_START_MAX_MS + 5000 + 10_000);
     });
 });

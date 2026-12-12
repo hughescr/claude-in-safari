@@ -27,7 +27,7 @@ import {
     MAX_RECORDING_MS,
     resetGifStateForTesting
 } from '@/extension/capture';
-import { type GifOpenOptions, buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
+import { type GifOpenOptions, type GifWorkerLike, buildWorkerGifEncoder, GIF_WORKER_REQUEST_TIMEOUT_MS } from '@/extension/capture/gif-encoder';
 
 /**
  * Let a whole capture (two tab checks, the capture, the viewport read, the
@@ -1876,11 +1876,12 @@ describe('gif_creator', () => {
             expect(restarted.frameCount).toBe(1);
         });
 
-        it('a first capture that never answers does not hold start_recording past the deadline', async () => {
+        it('a first capture that never answers does not hold start_recording past the deadline, and holds back every tick until the browser answers it', async () => {
             const browser = makeBrowser();
+            const enc = makeEncoderStub();
             const timer = makeTimer();
-            const handler = gifHandler({ browser, timerApi: timer });
-            holdCapture(browser, 1);
+            const handler = gifHandler({ browser, timerApi: timer, encoder: enc.api });
+            const release = holdCapture(browser, 1);
             const starting = handler({ action: 'start_recording', tabId: 1 });
             await flushMicrotasks();
             // The start's wait for its first capture (started before the capture's own deadline) runs out first.
@@ -1892,12 +1893,190 @@ describe('gif_creator', () => {
             timer.fireOnce();
             await flushMicrotasks();
             expect(browser.captureCalls).toHaveLength(1);
-            // Once its own deadline runs out, ticks capture again.
+            // Its own deadline runs out too, but the browser is still capturing: still no tick captures.
             timer.expireTimeouts();
             await flushMicrotasks();
             timer.fireOnce();
             await flushMicrotasks();
+            expect(browser.captureCalls).toHaveLength(1);
+            // The browser answers at last: the answer is discarded, and ticks capture again.
+            release();
+            await flushMicrotasks();
+            expect(enc.frames).toHaveLength(0);
+            timer.fireOnce();
+            await flushMicrotasks();
             expect(browser.captureCalls).toHaveLength(2);
+            expect(await handler({ action: 'export', tabId: 1, download: false })).toMatchObject({ frameCount: 1 });
+            expect(enc.frames.map(([tag]) => tag)).toEqual([2]);
+        });
+
+        it('a first capture that answers after the start stopped waiting for it is discarded, though its own deadline had not run out', async () => {
+            const browser = makeBrowser();
+            const enc = makeEncoderStub();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, encoder: enc.api });
+            const release = holdCapture(browser, 1);
+            const starting = handler({ action: 'start_recording', tabId: 1 });
+            await flushMicrotasks();
+            timer.expireOldest();
+            expect(await starting).toMatchObject({ frameCount: 0 });
+            release();
+            await flushMicrotasks();
+            // Not offered, not counted: the recording still has no frame, and no tick has captured.
+            expect(enc.frames).toHaveLength(0);
+            await expect(handler({ action: 'export', tabId: 1 })).rejects.toBeInstanceOf(InvalidStateError);
+            expect(browser.captureCalls).toHaveLength(1);
+        });
+
+        it('a first capture still being prepared when the start stopped waiting for it is left out and not counted', async () => {
+            const enc = makeEncoderStub();
+            const frames = makeFramesStub();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser: makeBrowser(), timerApi: timer, encoder: enc.api, frames: frames.api });
+            const releaseKeep = holdKeep(frames, 'frame1');
+            const starting = handler({ action: 'start_recording', tabId: 1 });
+            await flushMicrotasks();
+            // The start's wait for its first frame and the keep's own deadline are pending; the start's runs out first.
+            expect(timer.pending()).toBe(2);
+            timer.expireOldest();
+            expect(await starting).toMatchObject({ frameCount: 0 });
+            releaseKeep();
+            await flushMicrotasks();
+            expect(frames.kept).toEqual(['frame1']);
+            expect(enc.frames).toHaveLength(0);
+            await expect(handler({ action: 'export', tabId: 1 })).rejects.toBeInstanceOf(InvalidStateError);
+        });
+
+        it('a capture the browser never answers is the recording\'s only one: no tick past its deadline starts another', async () => {
+            const browser = makeBrowser();
+            const enc = makeEncoderStub();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, encoder: enc.api });
+            await handler({ action: 'start_recording', tabId: 1 });
+            holdCapture(browser, 2);
+            timer.fireOnce();
+            await flushMicrotasks();
+            timer.expireTimeouts();
+            await flushMicrotasks();
+            for(let i = 0; i < 3; i++) {
+                timer.fireOnce();
+                await flushMicrotasks();
+            }
+            expect(browser.captureCalls).toHaveLength(2);
+            // The stop takes no final frame beside it, and still ends.
+            expect(await handler({ action: 'stop_recording', tabId: 1 })).toEqual({ tabId: 1, action: 'stop_recording', frameCount: 1, durationMs: 0 });
+            expect(browser.captureCalls).toHaveLength(2);
+        });
+
+        it('a stop takes no final frame while a capture whose waits ran out is still outstanding; a new recording of the tab is not held back by it', async () => {
+            const browser = makeBrowser();
+            const enc = makeEncoderStub();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, encoder: enc.api });
+            const release = holdCapture(browser, 1);
+            const starting = handler({ action: 'start_recording', tabId: 1 });
+            await flushMicrotasks();
+            timer.expireOldest();
+            await starting;
+            timer.expireTimeouts();
+            await flushMicrotasks();
+            expect(await handler({ action: 'stop_recording', tabId: 1 })).toEqual({ tabId: 1, action: 'stop_recording', frameCount: 0, durationMs: 0 });
+            expect(browser.captureCalls).toHaveLength(1);
+            // The next recording captures at once, though the old capture is still outstanding.
+            expect(await handler({ action: 'start_recording', tabId: 1 })).toMatchObject({ frameCount: 1 });
+            expect(browser.captureCalls).toHaveLength(2);
+            // The old capture's late answer touches neither recording.
+            release();
+            await flushMicrotasks();
+            expect(await handler({ action: 'stop_recording', tabId: 1 })).toMatchObject({ frameCount: 2 });
+            expect(enc.frames.map(([tag]) => tag)).toEqual([2, 3]);
+        });
+
+        for(const [how, drop] of [
+            ['clear', async (handler: ReturnType<typeof gifHandler>) => {
+                await handler({ action: 'clear', tabId: 1 });
+            }],
+            ['the tab closing', async (_handler: ReturnType<typeof gifHandler>, timer: FakeTimer) => {
+                dropTabFromGifState(1, timer);
+            }],
+        ] as const) {
+            it(`${how} cancels a start waiting for the stop of the recording it drops: nothing starts`, async () => {
+                const browser = makeBrowser();
+                const enc = makeEncoderStub();
+                const timer = makeTimer();
+                const handler = gifHandler({ browser, timerApi: timer, encoder: enc.api });
+                await handler({ action: 'start_recording', tabId: 1 });
+                const releaseFinal = holdCapture(browser, 2);
+                const stopping = handler({ action: 'stop_recording', tabId: 1 });
+                await flushMicrotasks();
+                const restarting = handler({ action: 'start_recording', tabId: 1 }).catch((error: unknown) => error);
+                await drop(handler, timer);
+                releaseFinal();
+                const err = await restarting;
+                expect(err).toBeInstanceOf(InvalidStateError);
+                expect((err as Error).message).toBe('gif_creator: start_recording was canceled by a concurrent clear()/start_recording call');
+                await stopping;
+                await flushMicrotasks();
+                expect(enc.opened).toHaveLength(1);
+                expect(timer.callbacks).toHaveLength(1);
+                expect(await handler({ action: 'stop_recording', tabId: 1 })).toMatchObject({ notStarted: true });
+            });
+        }
+
+        it('a start that finds a stop running waits for it at most the browser-wait limit, then fails invalid_state and starts nothing', async () => {
+            const browser = makeBrowser();
+            const enc = makeEncoderStub();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, encoder: enc.api });
+            await handler({ action: 'start_recording', tabId: 1 });
+            const releaseFinal = holdCapture(browser, 2);
+            const stopping = handler({ action: 'stop_recording', tabId: 1 });
+            await flushMicrotasks();
+            const restarting = handler({ action: 'start_recording', tabId: 1 }).catch((error: unknown) => error);
+            await flushMicrotasks();
+            // The start's wait is the newest deadline.
+            timer.expireNewest();
+            const err = await restarting;
+            expect(err).toBeInstanceOf(InvalidStateError);
+            expect((err as Error).message).toBe('gif_creator: the previous recording of this tab is still being finished; retry start_recording');
+            expect((err as InvalidStateError).data).toEqual({ tabId: 1, action: 'start_recording', timeoutMs: GIF_BROWSER_WAIT_TIMEOUT_MS });
+            expect(enc.opened).toHaveLength(1);
+            expect(timer.callbacks).toHaveLength(1);
+            // Once the stop ends, a retry starts.
+            releaseFinal();
+            expect(await stopping).toMatchObject({ frameCount: 2 });
+            expect(await handler({ action: 'start_recording', tabId: 1 })).toMatchObject({ frameCount: 1 });
+            expect(enc.opened).toHaveLength(2);
+        });
+
+        it('a start whose encoder never opens fails after the worker\'s limit and leaves nothing running: no worker, no timer', async () => {
+            const worker = { terminated: false, posted: 0 };
+            const silent: GifWorkerLike = {
+                postMessage: () => {
+                    worker.posted += 1;
+                },
+                terminate: () => {
+                    worker.terminated = true;
+                },
+                addEventListener: () => undefined,
+            };
+            const timeouts = fakeTimeouts();
+            const host = { getResourceUrl: (path: string) => path, createWorker: () => silent, startTimeout: timeouts.startTimeout };
+            const browser = makeBrowser();
+            const timer = makeTimer();
+            const handler = gifHandler({ browser, timerApi: timer, encoder: buildWorkerGifEncoder(host) });
+            const starting = handler({ action: 'start_recording', tabId: 1 }).catch((error: unknown) => error);
+            await flushMicrotasks();
+            expect(worker.posted).toBe(1);
+            timeouts.advancePastLimit();
+            const err = await starting;
+            expect(err).toBeInstanceOf(InternalError);
+            expect((err as InternalError).data).toMatchObject({ phase: 'start the encoder', timeoutMs: GIF_WORKER_REQUEST_TIMEOUT_MS });
+            expect(worker.terminated).toBe(true);
+            expect(timer.callbacks).toHaveLength(0);
+            expect(timer.pending()).toBe(0);
+            expect(browser.captureCalls).toHaveLength(0);
+            expect(await handler({ action: 'stop_recording', tabId: 1 })).toMatchObject({ notStarted: true });
         });
 
         it('a tab check that never answers fails start_recording naming the phase, and leaves no recording', async () => {
@@ -1915,6 +2094,7 @@ describe('gif_creator', () => {
             expect(await handler({ action: 'stop_recording', tabId: 1 })).toMatchObject({ notStarted: true });
             await expect(handler({ action: 'export', tabId: 1 })).rejects.toBeInstanceOf(InvalidStateError);
             expect(enc.opened).toEqual([]);
+            expect(timer.callbacks).toHaveLength(0);
         });
 
         it('a page-side decode that never answers fails the recording naming the phase', async () => {

@@ -380,13 +380,29 @@ final class ToolDispatcher: @unchecked Sendable {
     /// a worker request that gets no reply in 20 s.
     static let gifDrainTimeout: TimeInterval = 300
 
+    /// How long a `gif_creator` `start_recording` may take before the app
+    /// stops waiting for the extension's reply: 50 s. The extension's start
+    /// takes at most `GIF_START_MAX_MS` = 35 s (a wait for a stop in
+    /// progress, the tab check and the wait for the first frame, 5 s each,
+    /// and the GIF worker's open, 20 s); the background page may first wait
+    /// up to 5 s for its state to be restored (`HYDRATE_TIMEOUT_MS`), and
+    /// 10 s cover the hops. `tests/contract/inline-limits-parity.test.ts`
+    /// checks the sum.
+    static let gifStartTimeout: TimeInterval = 50
+
     /// How long to wait for the extension's reply to `tool` called with
     /// `params`: `gifDrainTimeout` for a `gif_creator` `stop_recording` or
-    /// `export`, else `nil` (the dispatcher's request timeout, 30 s).
+    /// `export`, `gifStartTimeout` for its `start_recording`, else `nil` (the
+    /// dispatcher's request timeout, 30 s).
     static func responseTimeout(tool: String, params: JSONValue) -> TimeInterval? {
-        guard tool == "gif_creator", case let .object(obj) = params, case let .string(action)? = obj["action"],
-              action == "export" || action == "stop_recording" else { return nil }
-        return gifDrainTimeout
+        guard tool == "gif_creator", case let .object(obj) = params, case let .string(action)? = obj["action"] else {
+            return nil
+        }
+        switch action {
+        case "export", "stop_recording": return gifDrainTimeout
+        case "start_recording": return gifStartTimeout
+        default: return nil
+        }
     }
 
     // MARK: - browser_batch (the one batch loop)
@@ -1607,7 +1623,8 @@ final class ToolDispatcher: @unchecked Sendable {
     ///
     /// `timeout` bounds the wait for the response (default `requestTimeout`,
     /// 30 s); the page-diff snapshot hop passes `snapshotTimeout` and a
-    /// `gif_creator` `stop_recording` or `export` passes `gifDrainTimeout`.
+    /// `gif_creator` `stop_recording` or `export` passes `gifDrainTimeout`,
+    /// and its `start_recording` `gifStartTimeout`.
     ///
     /// `mayLaunch: false` (the diagnostic hop after a failed action) sends
     /// once or not at all: when Safari is not running nothing is sent

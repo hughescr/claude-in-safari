@@ -156,7 +156,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 835 tests across 40 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 836 tests across 40 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -346,14 +346,26 @@ limit, and a non-destructive `enc_finish(end_cs)`).
   never touches the recording that replaced it. It stops ONCE (`beginStop`,
   shared by concurrent `stop_recording` calls, a cap and a failure; `stopping`
   is entered synchronously, before any wait); setup and stop are serialized (a
-  stop during setup waits for it; a failed start leaves no recording; a start
-  during a stop waits). Every non-worker wait (tab check, capture, viewport
-  script, `keep`, the page-side decode, a stop's wait for the capture in
-  progress and its final capture) is bounded by
-  `GIF_BROWSER_WAIT_TIMEOUT_MS` (5 s) on the injected
-  `GifTimerApi.startTimeout`. The recording is capped by `MAX_FRAMES`,
-  `MAX_RECORDING_MS` and the GIF's size, `GIF_EXPORT_MAX_BYTES` (the encoder
-  refuses a frame that would take the finished GIF past it, exactly, with room
+  stop during setup waits for it; a failed start leaves no recording, worker
+  or timer; a start during a stop waits for it at most
+  `GIF_BROWSER_WAIT_TIMEOUT_MS`, then fails `invalid_state` asking for a
+  retry; `clear` or the tab's drop cancels a start waiting for a stop, via the
+  dropped recording's `dropped` flag). Every non-worker wait (tab check,
+  capture, viewport script, `keep`, the page-side decode, a start's wait for
+  its first frame, a stop's wait for the capture in progress and its final
+  capture) is bounded by `GIF_BROWSER_WAIT_TIMEOUT_MS` (5 s) on the injected
+  `GifTimerApi.startTimeout`; a start ends within `GIF_START_MAX_MS` (35 s),
+  and the app waits `ToolDispatcher.gifStartTimeout` (50 s: that, the 5 s
+  restore wait and 10 s of hops; the parity test checks the sum). A deadline
+  ends the wait, never the browser's capture: a recording has ONE capture at a
+  time (`inFlight`, a `CaptureAttempt`), and its `captureVisibleTab` call
+  still unanswered past its deadline (`browserCapture`) counts as one, so no
+  tick captures and no final frame is taken until it settles; a capture whose
+  wait ran out is marked invalid and its frame discarded whenever it comes
+  (checked before the offer and after `prepare`). The gate is per `Recording`,
+  so a call that never settles never holds back a later recording. The
+  recording is capped by `MAX_FRAMES`, `MAX_RECORDING_MS` and the GIF's size,
+  `GIF_EXPORT_MAX_BYTES` (the encoder refuses a frame that would take the finished GIF past it, exactly, with room
   for continuation frames); `stop_recording` takes no final frame past a cap,
   and the cap that decided where the GIF ends (a refused frame over any other)
   is in `stoppedBy` / `limit` (`max_frames`, `max_duration`, `max_gif_bytes`)

@@ -30,6 +30,7 @@ export {
     dropTabFromGifState,
     GIF_BROWSER_WAIT_TIMEOUT_MS,
     GIF_EXPORT_MAX_BYTES,
+    GIF_START_MAX_MS,
     MAX_FRAMES,
     MAX_GIF_TABS,
     MAX_RECORDING_MS,

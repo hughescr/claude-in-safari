@@ -635,19 +635,40 @@ encoder is the Rust crate `wasm/gif-encoder/`):
   is cleared, no tick captures any more and its `durationMs` is fixed; every
   `stop_recording` that arrives while it stops gets the same result. A
   `stop_recording` during `start_recording`'s setup waits for it, and reports
-  `notStarted` when the start failed (a start that fails leaves no recording:
-  `export` is then `invalid_state`); a `start_recording` during a stop waits
-  for the stop to end, then starts a new recording.
+  `notStarted` when the start failed (a start that fails leaves no recording,
+  worker or timer: `export` is then `invalid_state`); a `start_recording`
+  during a stop waits for the stop to end, at most 5 s
+  (`GIF_BROWSER_WAIT_TIMEOUT_MS`), then starts a new recording. A stop that
+  takes longer fails the start with `invalid_state` and starts nothing
+  (`gif_creator: the previous recording of this tab is still being finished;
+  retry start_recording`, `data.timeoutMs: 5000`). A `clear`, or the tab
+  closing or navigating, cancels every start still waiting for a stop of the
+  tab, as it cancels one in setup (`invalid_state`, `gif_creator:
+  start_recording was canceled by a concurrent clear()/start_recording call`):
+  nothing starts that was asked for before the `clear`.
 - **Every wait on the browser is bounded.** A tab check, a capture, the
-  viewport-size script, turning a capture into bytes, a page-side decode, and
-  a stop's wait for the capture in progress and for its final capture each
-  last at most `GIF_BROWSER_WAIT_TIMEOUT_MS` = 5 s. A capture past it is a
-  skipped frame (and while it is still running, no other capture starts, nor a
-  final frame beside it); a tab check at `start_recording` past it fails the
-  start (`internal_error`, `data.phase: "check that the tab exists"`,
-  `data.timeoutMs`); a page-side decode past it fails the recording
-  (`data.phase: "decode a capture on the background page"`). So
-  `stop_recording` always ends.
+  viewport-size script, turning a capture into bytes, a page-side decode, a
+  start's wait for its first frame, and a stop's wait for the capture in
+  progress and for its final capture each last at most
+  `GIF_BROWSER_WAIT_TIMEOUT_MS` = 5 s. A capture past it is a skipped frame; a
+  tab check at `start_recording` past it fails the start (`internal_error`,
+  `data.phase: "check that the tab exists"`, `data.timeoutMs`); a page-side
+  decode past it fails the recording (`data.phase: "decode a capture on the
+  background page"`). So `stop_recording` always ends, and a
+  `start_recording` ends within `GIF_START_MAX_MS` = 35 s (a wait for a stop,
+  the tab check and the first frame, 5 s each, and the worker's open, 20 s).
+- **Captures never overlap.** A deadline ends the wait, not the browser's
+  capture: a recording has at most one capture at a time, and a
+  `captureVisibleTab` call Safari has not answered still counts as one, past
+  its deadline too. Until it settles, that recording's ticks take no capture
+  (like a tick that comes while a capture is in progress: nothing is counted)
+  and its `stop_recording` takes no final frame. A capture whose wait ran out
+  is discarded whenever it comes: never added or counted, whether the
+  recording is running, stopping or stopped, and also when it was the first
+  frame of a `start_recording` that already answered (with `frameCount: 0`).
+  The rule is per recording: a call Safari never answers holds back only its
+  own recording, never a later recording of the tab, so at most one such call
+  is left per recording.
 - **Limits.** A recording stops by itself at 6,000 frames
   (`max_frames`; ~20 minutes at ~5 captures a second), after 20 minutes
   (`max_duration`), or when the encoder refuses a frame because it would take
@@ -789,7 +810,12 @@ encoder is the Rust crate `wasm/gif-encoder/`):
   for a 2056 × 1238 page scrolling in new colours, the costliest case: every
   frame changes everywhere and gets its own palette; 8 ms for an unchanged
   frame), and the worker's decode was not measured on Safari. The limit allows
-  twenty times that.
+  twenty times that. **`start_recording` waits up to 50 s**
+  (`ToolDispatcher.gifStartTimeout`): the extension's 35 s at most
+  (`GIF_START_MAX_MS`, above), the background page's wait of up to 5 s for its
+  state to be restored before it runs any tool, and 10 s for the hops. Every
+  other `gif_creator` action waits the usual 30 s. A `browser_batch` step
+  waits as long as the same call alone.
 - The module needs WebAssembly SIMD (Safari 16.4 and later).
 
 **No frames.** `export` with no frames to encode fails with `invalid_state`

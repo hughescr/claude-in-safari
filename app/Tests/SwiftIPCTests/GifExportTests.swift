@@ -203,21 +203,29 @@ final class GifExportTests: XCTestCase {
         XCTAssertEqual(stopped.delays, [300])
     }
 
-    func testOtherGifCreatorActionsKeepTheThirtySecondLimit() throws {
-        for action in ["start_recording", "clear"] {
-            let outcome = try timeoutsScheduled(for: ["action": .string(action), "tabId": .int(1)])
-            XCTAssertEqual(outcome.delays.last, 30, action)
-            XCTAssertFalse(outcome.delays.contains(300), action)
-        }
+    /// A start may first wait for a stop in progress, then open the GIF
+    /// worker, so the app waits for its reply longer than 30 s too.
+    func testStart_waitsFiftySecondsForTheExtensionsReply() throws {
+        XCTAssertEqual(ToolDispatcher.gifStartTimeout, 50)
+        let started = try timeoutsScheduled(for: ["action": .string("start_recording"), "tabId": .int(1)])
+        XCTAssertEqual(started.delays, [50])
+        XCTAssertEqual(started.message, "Tool gif_creator did not respond within 50s")
     }
 
-    func testResponseTimeout_isLongOnlyForAGifCreatorStopOrExport() {
+    func testClearKeepsTheThirtySecondLimit() throws {
+        let outcome = try timeoutsScheduled(for: ["action": .string("clear"), "tabId": .int(1)])
+        XCTAssertEqual(outcome.delays.last, 30)
+        XCTAssertFalse(outcome.delays.contains(300))
+        XCTAssertFalse(outcome.delays.contains(50))
+    }
+
+    func testResponseTimeout_isLongOnlyForAGifCreatorStartStopOrExport() {
         let export: JSONValue = .object(["action": .string("export"), "tabId": .int(1)])
         XCTAssertEqual(ToolDispatcher.responseTimeout(tool: "gif_creator", params: export), 300)
         XCTAssertEqual(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object(["action": .string("stop_recording")])), 300)
+        XCTAssertEqual(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object(["action": .string("start_recording")])), 50)
         XCTAssertNil(ToolDispatcher.responseTimeout(tool: "computer", params: export))
         XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object(["action": .string("clear")])))
-        XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object(["action": .string("start_recording")])))
         XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object([:])))
         XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .null))
     }
