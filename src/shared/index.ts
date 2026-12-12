@@ -42,6 +42,9 @@ export { callExecuteScript, unwrapFrame } from './execute-script';
 export type { ExecuteScriptBrowserApi, ExecuteScriptFrameResult } from './execute-script';
 export { requireTab } from './tab-probe';
 export type { NetworkEntry } from './network-entry';
+export { isPageAbortError } from './network-entry';
+export { ACTIVITY_MAX_ENTRIES, ACTIVITY_TEXT_MAX_CHARS, isActivityCursor } from './activity';
+export type { ActivityFields, ActivityList, ActivityLog, ConsoleActivity, RequestActivity } from './activity';
 export { FULL_OUTPUT_MAX, INLINE_RESULT_MAX_BYTES, exceedsInlineLimit } from './full-output';
 export type { FullOutput } from './full-output';
 export {

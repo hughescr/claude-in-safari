@@ -65,6 +65,7 @@ import {
     buildTabsCreateHandler
 } from '@/extension/tabs';
 import {
+    type ActivityLog,
     parseEnvelope,
     PROTOCOL_VERSION,
     type ToolName,
@@ -1161,6 +1162,61 @@ describe('wire-protocol contract', () => {
             const reparsed = parseEnvelope(structuredClone(responses[0]));
             expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
             expect((reparsed as ToolResponseOk).result).toEqual(example.responseOk.result);
+        }
+    });
+
+    /**
+     * The activity fields of the snapshot hops: the "after" hop's report and
+     * cursor, the cursor-only hop (`_activity`), and the cursor in the data of
+     * a no-page refusal. Each response equals its example in
+     * `tests/contract/fixtures/read_page.json` ("snapshot-after-activity",
+     * "activity-only", "snapshot-no-page"), which the Swift fixture validator
+     * also decodes. The activity log is a fixed fake: what it reports is
+     * `tests/unit/drains/activity.test.ts`'s subject.
+     */
+    it('read_page activity hops round-trip as their fixture examples', async () => {
+        const fixture = JSON.parse(readFileSync(path.join(import.meta.dir, 'fixtures', 'read_page.json'), 'utf8')) as {
+            examples: { name: string, request: ToolRequest, responseOk?: ToolResponse, responseErr?: ToolResponse }[]
+        };
+        const epoch = '3f2b9c1e-6a4d-4e8b-9c2a-1d5e7f9a0b3c';
+        const activity: ActivityLog = {
+            cursor: () => `${epoch}:44`,
+            since:  (_tabId, cursor) => (cursor === `${epoch}:41`
+                ? {
+                    consoleMessages: { entries: [{ level: 'error', text: 'Uncaught TypeError: cart.total is not a function' }] },
+                    failedRequests:  { entries: [{ method: 'POST', url: 'https://example.com/api/cart', status: 500 }] },
+                }
+                : {}),
+        };
+        const pageBrowser = makeContractBrowser({
+            tabs: [
+                { id: 1, windowId: 1, index: 0, url: 'https://example.com', title: 'Example', active: true },
+                { id: 2, windowId: 1, index: 1, url: '', title: '', active: false },
+            ],
+            executeScriptByFnName: {
+                readPageInjected: {
+                    root:       { refId: 'ref_1', tagName: 'BODY', role: '', name: '', attributes: {}, children: [] },
+                    truncated:  false,
+                    url:        'https://example.com',
+                    title:      'Example',
+                    counter:    PAGE_COUNTER,
+                    documentId: 1_700_000_000_123.25,
+                },
+            },
+        });
+        const { registry: baseRegistry } = buildContractRegistry();
+        const registry: ToolRegistry = { ...baseRegistry, read_page: buildReadPageHandler({ browser: pageBrowser, refHwm, activity }) };
+        for(const name of ['snapshot-after-activity', 'activity-only', 'snapshot-no-page']) {
+            const example = fixture.examples.find(e => e.name === name);
+            const expected = example?.responseOk ?? example?.responseErr;
+            if(example === undefined || expected === undefined) {
+                throw new Error(`fixture example ${name} missing`);
+            }
+            const responses: ToolResponse[] = [];
+            await dispatch(parseEnvelope(structuredClone(example.request)), (r) => {
+                responses.push(r);
+            }, { registry });
+            expect(parseEnvelope(structuredClone(responses[0]))).toEqual(expected);
         }
     });
 });

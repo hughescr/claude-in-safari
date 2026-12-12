@@ -22,11 +22,13 @@
 
 import { InternalError, InvalidParamsError, InvalidStateError, TabNotFoundError } from '../../errors';
 import {
+    type ActivityLog,
     type ExecuteScriptBrowserApi,
     FULL_OUTPUT_MAX,
     type FullOutput,
     callExecuteScript,
     exceedsInlineLimit,
+    isActivityCursor,
     nothingNumbered,
     type RefHwm,
     type RefHwmCallLimits,
@@ -55,6 +57,7 @@ import {
     readPageInjected
 } from './injected-read-page';
 import { installRefRegistry } from './injected-ref-registry';
+import { type ActivityHopFields, readActivity, withActivity } from './snapshot-activity';
 import { hashLines, printTreeLines } from './tree-lines';
 
 /** Slice of `browser.scripting` we depend on. */
@@ -72,6 +75,12 @@ interface DomHandlerDeps {
     refHwm:          RefHwm
     /** Test seam for {@link DEFAULT_WALK_DEADLINE_MS}; production leaves it unset. */
     walkDeadlineMs?: number
+    /**
+     * The capture buffers' activity log, read by the app's snapshot hops
+     * (`snapshot-activity.ts`). Production always wires it; without it the
+     * hops carry no activity fields.
+     */
+    activity?:       ActivityLog
 }
 
 // ─────────────────── read_page ───────────────────
@@ -86,8 +95,14 @@ interface ReadPageParams {
      * Set by the app's page-diff snapshot hop (`_snapshot: true`, with
      * `_since: <hash>` on the "after" hop); never by an MCP client, whose
      * `_`-prefixed arguments the app strips (`MCPServer.sanitizeMCPArguments`).
+     * `_activitySince: <cursor>` on either hop asks for the activity report.
      */
-    snapshot?: { since?: string }
+    snapshot?: { since?: string, activitySince?: string }
+    /**
+     * The app's cursor-only hop (`_activity: true`, `_activitySince` on the
+     * "after" hop): activity fields only, no walk.
+     */
+    activity?: { since?: string }
 }
 
 /**
@@ -229,7 +244,7 @@ function validateReadPageFields(depth: unknown, filter: unknown, maxChars: unkno
     }
 }
 
-/** The app's snapshot sentinels (`_snapshot`, `_since`), validated. */
+/** The app's snapshot sentinels (`_snapshot`, `_since`, `_activitySince`), validated. */
 function parseSnapshotFields(raw: Record<string, unknown>): ReadPageParams['snapshot'] {
     const { _snapshot: snapshot, _since: since } = raw;
     if(snapshot !== undefined && typeof snapshot !== 'boolean') {
@@ -241,6 +256,32 @@ function parseSnapshotFields(raw: Record<string, unknown>): ReadPageParams['snap
     if(snapshot !== true) {
         return undefined;
     }
+    const activitySince = parseActivitySince(raw);
+    return {
+        ...(since === undefined ? {} : { since }),
+        ...(activitySince === undefined ? {} : { activitySince }),
+    };
+}
+
+/** `_activitySince`, validated: an activity cursor, or absent. */
+function parseActivitySince(raw: Record<string, unknown>): string | undefined {
+    const { _activitySince: since } = raw;
+    if(since !== undefined && !isActivityCursor(since)) {
+        throw new InvalidParamsError('read_page: _activitySince must be an activity cursor', { received: since });
+    }
+    return since;
+}
+
+/** The app's cursor-only hop sentinels (`_activity`, `_activitySince`), validated. */
+function parseActivityHop(raw: Record<string, unknown>): ReadPageParams['activity'] {
+    const { _activity: activity } = raw;
+    if(activity !== undefined && typeof activity !== 'boolean') {
+        throw new InvalidParamsError('read_page: _activity must be a boolean', { received: activity });
+    }
+    if(activity !== true) {
+        return undefined;
+    }
+    const since = parseActivitySince(raw);
     return since === undefined ? {} : { since };
 }
 
@@ -254,7 +295,12 @@ function parseReadPageParams(raw: unknown): ReadPageParams {
     }
     validateReadPageFields(depth, filter, maxChars, refId);
     const snapshot = parseSnapshotFields(raw);
-    const out: ReadPageParams = snapshot === undefined ? { tabId } : { tabId, snapshot };
+    const activity = parseActivityHop(raw);
+    const out: ReadPageParams = {
+        tabId,
+        ...(snapshot === undefined ? {} : { snapshot }),
+        ...(activity === undefined ? {} : { activity }),
+    };
     if(typeof depth === 'number') {
         // Clamp to MAX_DEPTH at the boundary. Documented as silent (not
         // rejected) so a buggy model that passes `depth: 1_000_000` doesn't
@@ -497,21 +543,27 @@ async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string |
 
 /**
  * The `read_page` handler. Params carrying `_snapshot: true` (the app's
- * page-diff hop) get a {@link ReadPageSnapshot}; any other params a
- * {@link ReadPageResult}.
+ * page-diff hop) get a {@link ReadPageSnapshot} with the activity fields
+ * (`snapshot-activity.ts`; they also go in the `data` of its error), params
+ * carrying `_activity: true` (the app's cursor-only hop) only the activity
+ * fields; any other params a {@link ReadPageResult}.
  */
 export interface ReadPageHandler {
-    (params: { _snapshot: true } & Record<string, unknown>): Promise<ReadPageSnapshot>
+    (params: { _snapshot: true } & Record<string, unknown>): Promise<ReadPageSnapshot & Partial<ActivityHopFields>>
+    (params: { _activity: true } & Record<string, unknown>): Promise<Partial<ActivityHopFields>>
     (params: unknown): Promise<ReadPageResult>
 }
 
 export function buildReadPageHandler(deps: DomHandlerDeps): ReadPageHandler {
-    // boundary cast: one implementation serves both overloads of `ReadPageHandler`; which result it returns is decided by the `_snapshot` sentinel at run time, as the overloads state.
-    return (async (rawParams: unknown): Promise<ReadPageResult | ReadPageSnapshot> => {
+    // boundary cast: one implementation serves every overload of `ReadPageHandler`; which result it returns is decided by the `_snapshot` / `_activity` sentinels at run time, as the overloads state.
+    return (async (rawParams: unknown): Promise<ReadPageResult | ReadPageSnapshot | Partial<ActivityHopFields>> => {
         const parsed = parseReadPageParams(rawParams);
-        const { tabId, refId } = parsed;
-        if(parsed.snapshot !== undefined) {
-            return readSnapshot(deps, tabId, parsed.snapshot.since);
+        const { tabId, refId, snapshot, activity } = parsed;
+        if(activity !== undefined) {
+            return readActivity(deps.browser, deps.activity, tabId, activity.since);
+        }
+        if(snapshot !== undefined) {
+            return withActivity(deps.activity, tabId, snapshot.activitySince, () => readSnapshot(deps, tabId, snapshot.since));
         }
         // Whether the tree goes inline is decided afterwards from its
         // measured JSON.

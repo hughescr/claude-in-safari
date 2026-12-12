@@ -53,16 +53,29 @@ final class PageDiffDispatchTests: XCTestCase {
     }
 
     /// Answers the dispatcher's hops and records them in order: `snapshot
-    /// <tab>` / `snapshot <tab> since` for snapshot hops, the tool name for
-    /// everything else.
+    /// <tab>` / `snapshot <tab> since` for snapshot hops, `activity <tab>` /
+    /// `activity <tab> since` for cursor-only hops (a hop sending
+    /// `_activitySince` ends in ` activity` / is the `since` form), the tool
+    /// name for everything else.
     final class FakeExtension: @unchecked Sendable {
         private let lock = NSLock()
         private var answers: [Int64: [Answer]]
         private var log: [String] = []
+        private var hops = 0
+        private var sentCursors: [JSONValue] = []
         /// What every non-snapshot request returns, by tool name.
         var results: [String: JSONValue] = [:]
         /// Tools whose request throws this error.
         var failures: [String: ToolDispatcher.DispatchError] = [:]
+        /// When set, every snapshot and cursor-only hop returns an
+        /// `activityCursor` (`cursor-<n>`, counting those hops), in its result
+        /// or its error's `data`, as the extension does.
+        var cursors = false
+        /// What a hop with `_activitySince` reports for a tab (the
+        /// extension's `consoleMessages` / `failedRequests` objects).
+        var activity: [Int64: [String: JSONValue]] = [:]
+        /// Tabs the cursor-only hop finds gone.
+        var closedTabs: Set<Int64> = []
 
         init(_ answers: [Int64: [Answer]]) {
             self.answers = answers
@@ -70,14 +83,43 @@ final class PageDiffDispatchTests: XCTestCase {
 
         var events: [String] { lock.withLock { log } }
 
+        /// The `_activitySince` of every hop that sent one, in order.
+        var activitySinceSent: [JSONValue] { lock.withLock { sentCursors } }
+
         func handle(_ name: String, _ params: JSONValue) throws -> JSONValue {
             guard case let .object(obj) = params else { return .object([:]) }
             if name == "read_page", obj["_snapshot"] == .bool(true) {
                 return try snapshot(obj)
             }
+            if name == "read_page", obj["_activity"] == .bool(true) {
+                return try activityHop(obj)
+            }
             lock.withLock { log.append(name) }
             if let error = failures[name] { throw error }
             return results[name] ?? .object(["ok": .bool(true)])
+        }
+
+        /// The activity fields of a hop on `tabId` (nothing unless `cursors`).
+        private func activityFields(_ obj: [String: JSONValue], tabId: Int64) -> [String: JSONValue] {
+            lock.withLock {
+                guard cursors else { return [:] }
+                hops += 1
+                var out: [String: JSONValue] = ["activityCursor": .string("cursor-\(hops)")]
+                if let since = obj["_activitySince"] {
+                    sentCursors.append(since)
+                    out.merge(activity[tabId] ?? [:]) { $1 }
+                }
+                return out
+            }
+        }
+
+        private func activityHop(_ obj: [String: JSONValue]) throws -> JSONValue {
+            guard case let .int(tabId)? = obj["tabId"] else { throw ToolDispatcher.DispatchError.internalError("no tabId") }
+            lock.withLock { log.append(obj["_activitySince"] == nil ? "activity \(tabId)" : "activity \(tabId) since") }
+            if closedTabs.contains(tabId) {
+                throw ToolDispatcher.DispatchError.toolError(.tabNotFound, "no tab \(tabId)", nil, .object(["tabId": .int(tabId)]))
+            }
+            return .object(activityFields(obj, tabId: tabId))
         }
 
         private func snapshot(_ obj: [String: JSONValue]) throws -> JSONValue {
@@ -85,7 +127,8 @@ final class PageDiffDispatchTests: XCTestCase {
             var since: String?
             if case let .string(hash)? = obj["_since"] { since = hash }
             let answer: Answer? = lock.withLock {
-                log.append(since == nil ? "snapshot \(tabId)" : "snapshot \(tabId) since")
+                let label = since == nil ? "snapshot \(tabId)" : "snapshot \(tabId) since"
+                log.append(obj["_activitySince"] == nil ? label : label + " activity")
                 guard var queue = answers[tabId], !queue.isEmpty else { return nil }
                 let next = queue.removeFirst()
                 answers[tabId] = queue
@@ -96,11 +139,14 @@ final class PageDiffDispatchTests: XCTestCase {
                 throw ToolDispatcher.DispatchError.toolError(.tabNotFound, "no tab \(tabId)", nil, nil)
             case .error(let code)?:
                 if code == .mailboxTimeout { throw ToolDispatcher.DispatchError.mailboxTimeout("Tool read_page did not respond within 8s") }
-                throw ToolDispatcher.DispatchError.toolError(code, "failed", nil, nil)
+                let data = activityFields(obj, tabId: tabId)
+                throw ToolDispatcher.DispatchError.toolError(code, "failed", nil, data.isEmpty ? nil : .object(data))
             case .noPage?:
+                var data: [String: JSONValue] = ["reason": .string("no_page"), "tabId": .int(tabId)]
+                data.merge(activityFields(obj, tabId: tabId)) { $1 }
                 throw ToolDispatcher.DispatchError.toolError(
                     .invalidState, "read_page: tab \(tabId) reports no URL, so its page is not read (a new tab, or a site the extension has no access to)", nil,
-                    .object(["reason": .string("no_page"), "tabId": .int(tabId)]))
+                    .object(data))
             case .page(let page)?:
                 var result: [String: JSONValue] = [
                     "lineCount":  .int(Int64(page.lines.count)),
@@ -113,6 +159,7 @@ final class PageDiffDispatchTests: XCTestCase {
                     "tabUrl":     .string(page.tabUrl ?? page.url)
                 ]
                 if since == page.text { result["unchanged"] = .bool(true) } else { result["lines"] = .string(page.text) }
+                result.merge(activityFields(obj, tabId: tabId)) { $1 }
                 return .object(result)
             }
         }
@@ -261,7 +308,6 @@ final class PageDiffDispatchTests: XCTestCase {
             ("tabs_close", ["tabId": .int(3)]),
             ("read_console_messages", ["tabId": .int(3)]),
             ("read_network_requests", ["tabId": .int(3)]),
-            ("navigate", ["url": .string("https://x.test/"), "tabId": .int(3)]),
             ("gif_creator", ["action": .string("start_recording"), "tabId": .int(3)])
         ]
         for (tool, params) in calls {
@@ -785,5 +831,284 @@ final class PageDiffDispatchTests: XCTestCase {
             XCTAssertEqual(error.message, "Tool form_input did not respond within 30s")
         }
         XCTAssertEqual(delays.value, [8, 30])
+    }
+
+    // MARK: - Console and request activity
+
+    private let twoErrors: JSONValue = .object(["entries": .array([
+        .object(["level": .string("error"), "text": .string("Uncaught TypeError: cart.total is not a function")]),
+        .object(["level": .string("warn"), "text": .string("deprecated API")])
+    ])])
+
+    private let oneFailure: JSONValue = .object(["entries": .array([
+        .object(["method": .string("GET"), "url": .string("https://page.test/api/cart"), "status": .int(404)])
+    ])])
+
+    private func navigate(tab: Int64) -> JSONValue {
+        .object(["url": .string("https://page.test/"), "tabId": .int(tab)])
+    }
+
+    /// One acting call: the "after" snapshot hop sends the "before" hop's
+    /// cursor and its report goes in the result beside `pageDiff`, as the
+    /// extension sent it; no extra hop.
+    func testActivity_singleCall_besideThePageDiff_noExtraHop() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors, "failedRequests": oneFailure]
+        fake.results["form_input"] = .object(["applied": .bool(true)])
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "snapshot 7 since activity"])
+        XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1")])
+        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+        XCTAssertEqual(field(result, "failedRequests"), oneFailure)
+        XCTAssertEqual(pageDiff(result), checkboxDiff)
+        XCTAssertEqual(field(result, "applied"), .bool(true))
+        XCTAssertNil(field(result, "activityCursor"), "the cursor is internal")
+    }
+
+    /// Nothing recorded: no field at all.
+    func testActivity_nothingToReport_noFields() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertNil(field(result, "consoleMessages"))
+        XCTAssertNil(field(result, "failedRequests"))
+        XCTAssertEqual(pageDiff(result), "(no changes when the call returned)")
+    }
+
+    /// Overflow: the extension's `total` and `note` pass through unchanged.
+    func testActivity_overflowFieldsPassThrough() async throws {
+        let overflow: JSONValue = .object([
+            "entries": .array(Array(repeating: .object(["level": .string("error"), "text": .string("e")]), count: 10)),
+            "total": .int(14),
+            "note": .string("first 10 shown; use read_console_messages for the rest")
+        ])
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": overflow]
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(field(result, "consoleMessages"), overflow)
+    }
+
+    /// A batch over several tabs: one report for the whole batch, each kind
+    /// listed per tab with `tabId`, only for the tabs that have that kind.
+    func testActivity_batchOverSeveralTabs_groupedByTab() async throws {
+        let fake = FakeExtension([
+            1: [.page(Page(lines: checkbox)), .page(Page(lines: checked))],
+            2: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]
+        ])
+        fake.cursors = true
+        fake.activity[1] = ["consoleMessages": twoErrors]
+        fake.activity[2] = ["failedRequests": oneFailure]
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            formInputStep(tab: 1), formInputStep(tab: 2), formInputStep(tab: 1)
+        ])]))
+        XCTAssertEqual(fake.events, ["snapshot 1", "snapshot 2", "form_input", "form_input", "form_input",
+                                     "snapshot 1 since activity", "snapshot 2 since activity"])
+        XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1"), .string("cursor-2")])
+        guard case let .object(errors) = twoErrors, case let .object(failures) = oneFailure else { return XCTFail("fixtures") }
+        XCTAssertEqual(field(result, "consoleMessages"), .array([.object(errors.merging(["tabId": .int(1)]) { $1 })]))
+        XCTAssertEqual(field(result, "failedRequests"), .array([.object(failures.merging(["tabId": .int(2)]) { $1 })]))
+        XCTAssertEqual(pageDiff(result), "tab 1:\n" + checkboxDiff + "\ntab 2:\n(no changes when the call returned)")
+    }
+
+    /// The fields: one tab read, each kind's object as sent; several, an
+    /// array of those objects with `tabId`, for the tabs that have the kind.
+    func testActivity_resultFields() {
+        let boom: [String: JSONValue] = ["entries": .array([.object(["level": .string("error"), "text": .string("boom")])])]
+        let tabs: [ToolDispatcher.PageActivity.Tab] = [.init(tabId: 12, fields: ["consoleMessages": .object(boom)])]
+        XCTAssertEqual(ToolDispatcher.PageActivity(tabs: tabs, grouped: false).resultFields,
+                       ["consoleMessages": .object(boom)])
+        var tagged = boom
+        tagged["tabId"] = .int(12)
+        XCTAssertEqual(ToolDispatcher.PageActivity(tabs: tabs, grouped: true).resultFields,
+                       ["consoleMessages": .array([.object(tagged)])])
+        XCTAssertNil(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [12: .init(), 15: .init()]))
+        XCTAssertEqual(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [15: .init(.object(["consoleMessages": .object(boom)]))]),
+                       ToolDispatcher.PageActivity(tabs: [.init(tabId: 15, fields: ["consoleMessages": .object(boom)])], grouped: true))
+    }
+
+    /// `navigate` has no diff and keeps none, but reports activity: a
+    /// cursor-only hop before and after it, no tree walk.
+    func testActivity_navigate_cursorOnlyHops_noDiff() async throws {
+        let fake = FakeExtension([:])
+        fake.cursors = true
+        fake.activity[3] = ["consoleMessages": twoErrors]
+        let result = try await makeDispatcher(fake).call(name: "navigate", params: navigate(tab: 3))
+        XCTAssertEqual(fake.events, ["activity 3", "navigate", "activity 3 since"])
+        XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1")])
+        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+        XCTAssertNil(field(result, "pageDiff"))
+    }
+
+    /// `navigate` with nothing to report, or without a cursor (an extension
+    /// that sends none): no field, and no "after" hop without a cursor.
+    func testActivity_navigate_nothingToReport() async throws {
+        let quiet = FakeExtension([:])
+        quiet.cursors = true
+        let first = try await makeDispatcher(quiet).call(name: "navigate", params: navigate(tab: 3))
+        XCTAssertEqual(quiet.events, ["activity 3", "navigate", "activity 3 since"])
+        XCTAssertNil(field(first, "consoleMessages"))
+        let noCursor = FakeExtension([:])
+        _ = try await makeDispatcher(noCursor).call(name: "navigate", params: navigate(tab: 3))
+        XCTAssertEqual(noCursor.events, ["activity 3", "navigate"])
+    }
+
+    /// A batch with `navigate` but no acting step reports too, once for the
+    /// batch.
+    func testActivity_batchWithNavigateButNoActingStep() async throws {
+        let fake = FakeExtension([:])
+        fake.cursors = true
+        fake.activity[3] = ["failedRequests": oneFailure]
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            .object(["name": .string("navigate"), "input": navigate(tab: 3)]),
+            .object(["name": .string("find"), "input": .object(["query": .string("x"), "tabId": .int(3)])])
+        ])]))
+        XCTAssertEqual(fake.events, ["activity 3", "navigate", "find", "activity 3 since"])
+        XCTAssertEqual(field(result, "failedRequests"), oneFailure)
+        XCTAssertNil(field(result, "pageDiff"))
+    }
+
+    /// A batch that navigates a new tab (no URL yet) and then acts on it: the
+    /// "before" snapshot is refused (no page) but its error carries the
+    /// cursor, so the batch gets a cursor-only "after" hop and reports what
+    /// the loaded page logged; the diff says it was skipped, as before.
+    func testActivity_newTabNavigatedThenActedOn_reportsTheLoadedPage() async throws {
+        let fake = FakeExtension([7: [.noPage]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors]
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            .object(["name": .string("navigate"), "input": navigate(tab: 7)]),
+            formInputStep(tab: 7)
+        ])]))
+        XCTAssertEqual(fake.events, ["snapshot 7", "navigate", "form_input", "activity 7 since"])
+        XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1")])
+        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab reports no URL (a new tab, or a site the extension has no access to)]")
+    }
+
+    /// The "after" snapshot fails but its error carries the report: it is
+    /// used, with no extra hop.
+    func testActivity_afterSnapshotFails_reportFromItsErrorData() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .error(.internalError)]])
+        fake.cursors = true
+        fake.activity[7] = ["failedRequests": oneFailure]
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "snapshot 7 since activity"])
+        XCTAssertEqual(field(result, "failedRequests"), oneFailure)
+        XCTAssertEqual(pageDiff(result), "[diff skipped: could not read the page after the action (internal_error)]")
+    }
+
+    /// A tab closed by the action reports nothing, and gets no extra hop.
+    func testActivity_tabClosedByTheAction_reportsNothing() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors]
+        let result = try await makeDispatcher(fake).call(name: "computer", params: .object([
+            "action": .string("key"), "text": .string("cmd+w"), "tabId": .int(7)]))
+        XCTAssertEqual(fake.events, ["snapshot 7", "computer", "snapshot 7 since activity"])
+        XCTAssertNil(field(result, "consoleMessages"))
+        XCTAssertEqual(pageDiff(result), "[diff skipped: the tab was closed]")
+        // A navigate whose tab closes before the "after" hop.
+        let navigated = FakeExtension([:])
+        navigated.cursors = true
+        navigated.activity[3] = ["consoleMessages": twoErrors]
+        let dispatcher = try makeDispatcher(navigated)
+        let answer = navigated.handle
+        dispatcher.dispatchViaSafariOverride = { name, params in
+            if name == "navigate" { navigated.closedTabs = [3] }
+            return try answer(name, params)
+        }
+        let closed = try await dispatcher.call(name: "navigate", params: navigate(tab: 3))
+        XCTAssertEqual(navigated.events, ["activity 3", "navigate", "activity 3 since"])
+        XCTAssertNil(field(closed, "consoleMessages"))
+    }
+
+    /// Safari not running: no hop at all, so no activity, for an acting call
+    /// and for `navigate`.
+    func testActivity_safariNotRunning_noHops() async throws {
+        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("csc-pa-\(UUID().uuidString.prefix(8)).sock")
+        let mailbox = IPCMailbox(socketURL: socket, timeoutScheduler: { _, _ in })
+        try mailbox.start()
+        defer {
+            mailbox.stop()
+            try? FileManager.default.removeItem(at: socket)
+        }
+        let fake = FakeExtension([:])
+        fake.cursors = true
+        fake.activity[3] = ["consoleMessages": twoErrors]
+        let dispatcher = try makeDispatcher(fake, mailbox: mailbox)
+        dispatcher.isSafariRunning = { false }
+        let result = try await dispatcher.call(name: "navigate", params: navigate(tab: 3))
+        XCTAssertEqual(fake.events, ["navigate"])
+        XCTAssertNil(field(result, "consoleMessages"))
+        XCTAssertNil(field(result, "pageDiff"))
+    }
+
+    /// Off (the seam other tests use): `navigate` makes no extra hop either.
+    func testActivity_disabled_navigateMakesNoHop() async throws {
+        let fake = FakeExtension([:])
+        fake.cursors = true
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.pageDiffEnabled = false
+        _ = try await dispatcher.call(name: "navigate", params: navigate(tab: 3))
+        XCTAssertEqual(fake.events, ["navigate"])
+    }
+
+    /// A result filed for being over the inline budget keeps the activity
+    /// fields inline: they are added after the result is fitted, never filed.
+    func testActivity_filedResult_keepsTheFieldsInline() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors]
+        fake.results["form_input"] = .object(["applied": .bool(true), "big": .string(String(repeating: "x", count: 5_000))])
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.inlineTextLimit = 1_000
+        let result = try await dispatcher.call(name: "form_input", params: formInput())
+        XCTAssertNotNil(field(result, "fullOutputPath"), "the result is filed")
+        XCTAssertNil(field(result, "big"))
+        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+        XCTAssertTrue(ToolDispatcher.dispatcherFields.isSuperset(of: ["consoleMessages", "failedRequests"]))
+    }
+
+    /// The activity fields count against the text budget: with them, a diff
+    /// that would otherwise fit is saved.
+    func testActivity_chargedToTheBudgetBeforeTheDiff() async throws {
+        func run(report: Bool) async throws -> JSONValue {
+            let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+            fake.cursors = true
+            if report { fake.activity[7] = ["consoleMessages": twoErrors, "failedRequests": oneFailure] }
+            let dispatcher = try makeDispatcher(fake)
+            dispatcher.inlineTextLimit = 700
+            return try await dispatcher.call(name: "form_input", params: formInput())
+        }
+        let without = try await run(report: false)
+        XCTAssertNil(field(without, "pageDiffPath"))
+        let with = try await run(report: true)
+        XCTAssertNotNil(field(with, "consoleMessages"))
+        XCTAssertNotNil(field(with, "pageDiffPath"), "the activity left too little for the diff: \(with)")
+    }
+
+    /// A batch saved whole keeps the activity fields in its stand-in.
+    func testActivity_batchSavedWhole_keepsTheFields() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors]
+        fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "r", count: 900)), "method": .string("eval")])
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.inlineTextLimit = 1_000
+        dispatcher.batchCeilingMargin = 0
+        let step: JSONValue = .object(["name": .string("javascript_tool"), "input": .object([
+            "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)])])
+        let result = try await dispatcher.call(name: "browser_batch", params: .object(["actions": .array([step, step, step])]))
+        XCTAssertEqual(field(result, "steps"), .int(3), "the batch is saved whole: \(result)")
+        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+    }
+
+    /// A client cannot send the activity sentinels either.
+    func testClientActivitySentinelsAreStripped() {
+        XCTAssertEqual(MCPServer.sanitizeMCPArguments(.object([
+            "tabId": .int(1), "_activity": .bool(true), "_activitySince": .string("e:1")
+        ])), .object(["tabId": .int(1)]))
     }
 }

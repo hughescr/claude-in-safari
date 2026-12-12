@@ -174,6 +174,24 @@ describe('BufferStore', () => {
         store.push(1, consolePayload('a'));
         expect(store.sizes(1).console).toBe(1);
     });
+
+    it('numbers every accepted entry as it arrives, in all tabs; refused and restored entries get no number', () => {
+        const store = new BufferStore();
+        for(const [tabId, payload] of [[1, consolePayload('a')], [2, networkPayload('https://x')], [-1, consolePayload('refused tab')]] as const) {
+            store.push(tabId, payload);
+        }
+        expect(store.position()).toBe(2);
+        const [first] = store.drainConsole(1);
+        const [second] = store.drainNetwork(2);
+        expect(first === undefined ? undefined : store.arrivalOf(first)).toBe(1);
+        expect(second === undefined ? undefined : store.arrivalOf(second)).toBe(2);
+        const restored = new BufferStore();
+        restored.restoreSnapshot(store.persistedSnapshot());
+        const [again] = restored.drainConsole(1);
+        expect(again === undefined ? 'missing' : restored.arrivalOf(again)).toBeUndefined();
+        expect(restored.position()).toBe(0);
+        expect(restored.epoch).not.toBe(store.epoch);
+    });
 });
 
 describe('handleShimMessage', () => {

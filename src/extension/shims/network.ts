@@ -436,8 +436,8 @@ interface XhrInstance {
     open:                           (...args: unknown[]) => void
     send:                           (body?: unknown) => void
     setRequestHeader:               (name: string, value: string) => void
-    addEventListener:               (type: string, handler: () => void) => void
-    removeEventListener?:           (type: string, handler: () => void) => void
+    addEventListener:               (type: string, handler: (event?: unknown) => void) => void
+    removeEventListener?:           (type: string, handler: (event?: unknown) => void) => void
     getAllResponseHeaders?:         () => string
     status?:                        number
     response?:                      unknown
@@ -2546,6 +2546,13 @@ interface XhrPrivateState {
      * a caller catches a `send()` error and retries via `.open()` + `.send()`.
      */
     loadendHandler:         (() => void) | undefined
+    /**
+     * The `abort` / `timeout` listener attached by the same `patchedSend`
+     * (removed with it); it records which of the two ended the request.
+     */
+    endHandler:             ((event?: unknown) => void) | undefined
+    /** `'abort'` or `'timeout'` when that event fired before `loadend`. */
+    endedBy:                string | undefined
 }
 
 const XHR_STATE = Symbol.for('csc.shims.network.xhr.state');
@@ -2572,12 +2579,8 @@ function installXhrShim(target: XhrHostShape): () => void {
         // Removing it here — before creating fresh state — ensures exactly one
         // dispatch per request lifecycle.
         const prevState = (this as Record<PropertyKey, unknown>)[XHR_STATE] as XhrPrivateState | undefined;
-        if(prevState?.loadendHandler !== undefined && typeof this.removeEventListener === 'function') {
-            try {
-                this.removeEventListener('loadend', prevState.loadendHandler);
-            } catch{
-                // best-effort: some environments don't implement removeEventListener
-            }
+        if(prevState !== undefined) {
+            removeXhrListeners(this, prevState);
         }
         const method = typeof args[0] === 'string' ? args[0] : 'GET';
         const url = redactUrl(parseXhrUrl(args[1]));
@@ -2591,6 +2594,8 @@ function installXhrShim(target: XhrHostShape): () => void {
             start:                  0,
             captured:               false,
             loadendHandler:         undefined,
+            endHandler:             undefined,
+            endedBy:                undefined,
         };
         (this as Record<PropertyKey, unknown>)[XHR_STATE] = state;
         originalOpen.apply(this, args);
@@ -2612,17 +2617,7 @@ function installXhrShim(target: XhrHostShape): () => void {
             state.requestBody = extracted.value;
             state.requestBodyPlaceholder = extracted.placeholder === true;
             state.requestTruncated = extracted.truncated;
-            const finish = makeXhrFinishHandler(this, state);
-            // H5: store the handler reference so patchedOpen can remove it
-            // on a subsequent open() call before the listener ever fires
-            // (e.g. when originalSend threw and the caller retries via
-            // .open() + .send()).
-            state.loadendHandler = finish;
-            try {
-                this.addEventListener('loadend', finish);
-            } catch{
-                // Some test stubs may not have addEventListener — fall through.
-            }
+            attachXhrListeners(this, state);
         }
         originalSend.call(this, body);
     };
@@ -2667,6 +2662,65 @@ function parseXhrUrl(value: unknown): string {
  * request. Extracted so the patched `send` doesn't have to alias `this`
  * (which the `unicorn/no-this-assignment` rule forbids).
  */
+/**
+ * Attach the request's `loadend` listener (it records the entry) and its
+ * `abort` / `timeout` listener (it notes which ended the request; both fire
+ * before `loadend`). H5: both are stored on `state` so `patchedOpen` can
+ * remove them on a later `open()` before they ever fire (e.g. when
+ * originalSend threw and the caller retries via `.open()` + `.send()`).
+ */
+function attachXhrListeners(xhr: XhrInstance, state: XhrPrivateState): void {
+    const finish = makeXhrFinishHandler(xhr, state);
+    const noteEnd = (event?: unknown): void => {
+        const type = (event as { type?: unknown } | undefined)?.type;
+        state.endedBy = typeof type === 'string' ? type : undefined;
+    };
+    state.loadendHandler = finish;
+    state.endHandler = noteEnd;
+    try {
+        xhr.addEventListener('abort', noteEnd);
+        xhr.addEventListener('timeout', noteEnd);
+        xhr.addEventListener('loadend', finish);
+    } catch{
+        // Some test stubs may not have addEventListener — fall through.
+    }
+}
+
+/** H5: remove the listeners a previous `send()` attached ({@link attachXhrListeners}). */
+function removeXhrListeners(xhr: XhrInstance, state: XhrPrivateState): void {
+    if(typeof xhr.removeEventListener !== 'function') {
+        return;
+    }
+    try {
+        if(state.loadendHandler !== undefined) {
+            xhr.removeEventListener('loadend', state.loadendHandler);
+        }
+        if(state.endHandler !== undefined) {
+            xhr.removeEventListener('abort', state.endHandler);
+            xhr.removeEventListener('timeout', state.endHandler);
+        }
+    } catch{
+        // best-effort: some environments don't implement removeEventListener
+    }
+}
+
+/** `error` of an XHR the page aborted; the `AbortError` name is what `isPageAbortError` reads. */
+const XHR_ABORT_ERROR = 'AbortError: the request was aborted';
+
+/** `error` of an XHR that timed out. */
+const XHR_TIMEOUT_ERROR = 'TimeoutError: the request timed out';
+
+/** `error` of an XHR that ended with status 0 otherwise (network error, CORS refusal). */
+const XHR_NETWORK_ERROR = 'network error';
+
+/** An XHR's `error` when it ended with status 0, by the event that ended it. */
+function xhrEndError(endedBy: string | undefined): string {
+    if(endedBy === 'abort') {
+        return XHR_ABORT_ERROR;
+    }
+    return endedBy === 'timeout' ? XHR_TIMEOUT_ERROR : XHR_NETWORK_ERROR;
+}
+
 function makeXhrFinishHandler(xhr: XhrInstance, state: XhrPrivateState): () => void {
     return () => {
         if(state.captured) {
@@ -2729,7 +2783,7 @@ function captureXhrCompletion(xhr: XhrInstance, state: XhrPrivateState): void {
         }
     }
     if(typeof xhr.status === 'number' && xhr.status === 0) {
-        entry.error = 'network error or aborted';
+        entry.error = xhrEndError(state.endedBy);
     }
     dispatchCaptured('network', entry);
 }

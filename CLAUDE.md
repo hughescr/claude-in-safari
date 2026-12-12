@@ -156,7 +156,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 787 tests across 40 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 804 tests across 40 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -658,6 +658,20 @@ sandboxed-TCC permission model are documented in
   failed call. Tests of other behaviour set `pageDiffEnabled = false` (their
   overrides answer every hop alike and assert exact hop lists). See
   `docs/PROTOCOL.md` "Result data: page diff".
+- **`consoleMessages` / `failedRequests`** (console warnings / errors and
+  failed requests recorded while an acting call or `navigate` ran) — ride the
+  `pageDiff` hops: every snapshot hop returns `activityCursor` (in its error's
+  `data` too, e.g. `no_page`), the "after" hop sends it back as
+  `_activitySince`; a tab with no "after" snapshot hop, or that `navigate`
+  loads, gets a cursor-only hop (`read_page` `_activity: true`, no walk, no
+  refs). The cursor counts entries as `BufferStore` receives them
+  (`position` / `arrivalOf`, plus `epoch`); the report (first 10 per kind,
+  `total` / `note` past that, texts cut at 300) is built ONCE, in
+  `src/extension/drains/activity.ts` (`buildActivityLog`), served by
+  `src/extension/dom/snapshot-activity.ts`; the app only groups it by tab and
+  adds it, always inline, before `pageDiff`
+  (`app/ClaudeSafariConnector/PageActivity.swift`). Reading changes no
+  buffer. See `docs/PROTOCOL.md` "Result data: console and request activity".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an
   injected seam: `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`).

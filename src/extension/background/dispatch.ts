@@ -30,6 +30,7 @@ import {
     UnknownToolError
 } from '../../errors';
 import {
+    type ActivityLog,
     type Envelope,
     type Hello,
     newId,
@@ -126,6 +127,11 @@ interface ProductionRegistryDeps {
      * `drainConsole` / `drainNetwork` methods here.
      */
     drainSource: DrainSource
+    /**
+     * The activity log over the same buffers (`buildActivityLog`), read by
+     * the app's snapshot hops on `read_page`.
+     */
+    activityLog: ActivityLog
 }
 
 /**
@@ -161,7 +167,7 @@ export function buildProductionRegistry(deps: ProductionRegistryDeps): ToolRegis
         tabs_create:           buildTabsCreateHandler(deps.browser),
         tabs_close:            buildTabsCloseHandler(deps.browser),
         tabs_context:          buildTabsContextHandler(deps.browser),
-        read_page:             buildReadPageHandler({ browser: deps.browser, refHwm: deps.refHwm }),
+        read_page:             buildReadPageHandler({ browser: deps.browser, refHwm: deps.refHwm, activity: deps.activityLog }),
         get_page_text:         buildGetPageTextHandler({ browser: deps.browser }),
         find:                  buildFindHandler({ browser: deps.browser, refHwm: deps.refHwm }),
         javascript_tool:       buildJavascriptHandler({ browser: deps.browser }),

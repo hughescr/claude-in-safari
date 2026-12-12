@@ -534,12 +534,15 @@ interface FakeXhr {
     responseText:           string
     responseType:           string
     loadendHandlers:        (() => void)[]
+    /** `abort` / `timeout`: fired (with `{ type }`) by `send` before `loadend`. */
+    endEvent:               string | undefined
+    endHandlers:            Map<string, ((event?: unknown) => void)[]>
     rawResponseHeaders:     string
     open:                   (method: string, url: string) => void
     send:                   (body?: unknown) => void
     setRequestHeader:       (name: string, value: string) => void
-    addEventListener:       (type: string, handler: () => void) => void
-    removeEventListener:    (type: string, handler: () => void) => void
+    addEventListener:       (type: string, handler: (event?: unknown) => void) => void
+    removeEventListener:    (type: string, handler: (event?: unknown) => void) => void
     getAllResponseHeaders?: () => string
 }
 
@@ -577,6 +580,10 @@ function makeFakeXhrCtor(
 
         public loadendHandlers: (() => void)[] = [];
 
+        public endEvent: string | undefined = undefined;
+
+        public endHandlers = new Map<string, ((event?: unknown) => void)[]>();
+
         public rawResponseHeaders = defaultRawHeaders;
 
         public open(method: string, url: string): void {
@@ -586,6 +593,12 @@ function makeFakeXhrCtor(
 
         public send(body?: unknown): void {
             this.sentBody = body;
+            const type = this.endEvent;
+            if(type !== undefined) {
+                for(const h of this.endHandlers.get(type) ?? []) {
+                    h({ type });
+                }
+            }
             for(const h of this.loadendHandlers) {
                 h();
             }
@@ -595,18 +608,19 @@ function makeFakeXhrCtor(
             this.sentHeaders[name.toLowerCase()] = value;
         }
 
-        public addEventListener(type: string, handler: () => void): void {
+        public addEventListener(type: string, handler: (event?: unknown) => void): void {
             if(type === 'loadend') {
                 this.loadendHandlers.push(handler);
+                return;
             }
+            this.endHandlers.set(type, [...this.endHandlers.get(type) ?? [], handler]);
         }
 
-        public removeEventListener(type: string, handler: () => void): void {
-            if(type === 'loadend') {
-                const idx = this.loadendHandlers.indexOf(handler);
-                if(idx !== -1) {
-                    this.loadendHandlers.splice(idx, 1);
-                }
+        public removeEventListener(type: string, handler: (event?: unknown) => void): void {
+            const list = type === 'loadend' ? this.loadendHandlers : this.endHandlers.get(type) ?? [];
+            const idx = list.indexOf(handler);
+            if(idx !== -1) {
+                list.splice(idx, 1);
             }
         }
 
@@ -694,6 +708,38 @@ describe('installNetworkShim — XMLHttpRequest', () => {
         const captureBytes = new TextEncoder().encode(responseBody).length;
         expect(captureBytes).toBeLessThanOrEqual(MAX_BODY_BYTES);
         expect(responseBody.includes('�')).toBe(false);
+    });
+
+    it.each([
+        ['abort', 'AbortError: the request was aborted'],
+        ['timeout', 'TimeoutError: the request timed out'],
+        [undefined, 'network error'],
+    ] as const)('status 0 ended by %p is recorded with error %p', (endEvent, error) => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.status = 0;
+        xhr.endEvent = endEvent;
+        xhr.open('GET', 'https://api.example.com/end');
+        xhr.send();
+        const captured = readPosted(env);
+        expect(captured.map(c => c.entry.error)).toEqual([error]);
+    });
+
+    it('a later open() removes the listeners an earlier send() attached, so they cannot mark the new request', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.open('GET', 'https://api.example.com/first');
+        xhr.send();
+        expect(xhr.endHandlers.get('abort')).toHaveLength(1);
+        expect(xhr.endHandlers.get('timeout')).toHaveLength(1);
+        xhr.open('GET', 'https://api.example.com/second');
+        expect(xhr.endHandlers.get('abort')).toHaveLength(0);
+        expect(xhr.endHandlers.get('timeout')).toHaveLength(0);
+        expect(xhr.loadendHandlers).toHaveLength(0);
     });
 
     it('idempotent install: only one wrapper layer is added', () => {

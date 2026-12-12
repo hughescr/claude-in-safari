@@ -15,6 +15,8 @@ export type {
     WorkerFactory,
     WorkerLike
 } from './handlers';
+export type { ActivitySource } from './activity';
+export { buildActivityLog } from './activity';
 export {
     buildReadConsoleMessagesHandler,
     buildReadNetworkRequestsHandler,

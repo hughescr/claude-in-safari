@@ -32,7 +32,13 @@ export interface NetworkEntry<TType extends string = string> {
     responseHeaders?:   Record<string, string>
     responseBody?:      string
     responseTruncated?: boolean
-    /** Network error / aborted, if the request never produced a response. */
+    /**
+     * Why the request never produced a response. A fetch: its rejection,
+     * `<name>: <message>` (a page abort is `AbortError: …`). An XHR that
+     * ended with status 0: `AbortError: the request was aborted`,
+     * `TimeoutError: the request timed out` or `network error`, by the event
+     * that ended it.
+     */
     error?:             string
     /**
      * Set when OUR capture machinery skipped or failed an observation of this
@@ -45,4 +51,15 @@ export interface NetworkEntry<TType extends string = string> {
      * `details` projection keeps it.
      */
     captureError?:      string
+}
+
+/**
+ * Whether a request's `error` says the page aborted it: the `AbortError`
+ * DOMException name, which a fetch rejected by `AbortController.abort()`
+ * carries (`AbortError: <message>`) and an XHR whose `abort` event fired is
+ * given (`XHR_ABORT_ERROR` in the network shim). A page abort with a reason
+ * of its own rejects with that reason instead, and is not recognised.
+ */
+export function isPageAbortError(error: string): boolean {
+    return error.startsWith('AbortError');
 }

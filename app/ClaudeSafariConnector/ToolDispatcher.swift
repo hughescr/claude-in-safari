@@ -230,8 +230,9 @@ final class ToolDispatcher: @unchecked Sendable {
     /// this seam without advancing wall-clock time.
     var retrySleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
 
-    /// Whether acting calls carry `pageDiff` (`runWithPageDiff`). On in
-    /// production. Test seam: tests of other behaviour turn it off so their
+    /// Whether acting calls carry `pageDiff`, and acting and `navigate` calls
+    /// the activity fields (`runWithPageDiff`). On in production. Test seam:
+    /// tests of other behaviour turn it off so their
     /// `dispatchViaSafariOverride` sees only the hops they are about.
     var pageDiffEnabled = true
 
@@ -309,33 +310,38 @@ final class ToolDispatcher: @unchecked Sendable {
     /// A call that acts on a page (`actingTabId`), or a batch with at least
     /// one such step, runs between page snapshots (`runWithPageDiff`) and
     /// its reply carries `pageDiff`: one diff for the whole batch, from
-    /// before its first step to after its last.
+    /// before its first step to after its last. The same hops give the
+    /// console and request activity (`consoleMessages` / `failedRequests`),
+    /// which a `navigate` call or step also reports, without a diff.
     func call(name: String, params: JSONValue) async throws -> JSONValue {
         guard registry.getTool(name: name) != nil else {
             throw DispatchError.unknownTool("Unknown tool: \(name)")
         }
         if name == Self.batchToolName {
             let actions = try Self.parseBatchActions(params)
-            let (result, pageDiff) = try await runWithPageDiff(
-                tool: name, tabs: batchActingTabIds(actions), isBatch: true
+            let runnable = batchRunnableActions(actions)
+            let tabs = Self.actingTabIds(in: runnable)
+            let (result, pageDiff, activity) = try await runWithPageDiff(
+                tool: name, tabs: tabs, activityTabs: Self.navigateTabIds(in: runnable, excluding: tabs), isBatch: true
             ) { try await self.runBatch(actions) }
-            return try postProcess(toolName: name, params: Self.batchParams(actions), result: result, pageDiff: pageDiff)
+            return try postProcess(toolName: name, params: Self.batchParams(actions), result: result, pageDiff: pageDiff,
+                                   activity: activity)
         }
         let tabs = Self.actingTabId(tool: name, params: params).map { [$0] } ?? []
-        let (result, pageDiff) = try await runWithPageDiff(tool: name, tabs: tabs, isBatch: false) {
-            try await self.dispatchTool(name: name, params: params)
-        }
-        return try postProcess(toolName: name, params: params, result: result, pageDiff: pageDiff)
+        let navigated = Self.navigateTabId(tool: name, params: params).map { [$0] } ?? []
+        let (result, pageDiff, activity) = try await runWithPageDiff(
+            tool: name, tabs: tabs, activityTabs: navigated, isBatch: false
+        ) { try await self.dispatchTool(name: name, params: params) }
+        return try postProcess(toolName: name, params: params, result: result, pageDiff: pageDiff, activity: activity)
     }
 
-    /// The tabs a batch's acting steps act on, counting only the steps that
-    /// can run: a batch naming an unknown tool fails before any step runs,
-    /// and a batch stops at the first step whose arguments fail their check
-    /// (`runBatchStep`), so the steps from there on never act.
-    private func batchActingTabIds(_ actions: [BatchAction]) -> [Int64] {
+    /// The steps of a batch that can run: a batch naming an unknown tool
+    /// fails before any step runs, and a batch stops at the first step whose
+    /// arguments fail their check (`runBatchStep`), so the steps from there
+    /// on never act.
+    private func batchRunnableActions(_ actions: [BatchAction]) -> [BatchAction] {
         guard actions.allSatisfy({ registry.getTool(name: $0.name) != nil }) else { return [] }
-        let runnable = actions.prefix { registry.argumentProblem(name: $0.name, arguments: $0.input) == nil }
-        return Self.actingTabIds(in: Array(runnable))
+        return Array(actions.prefix { registry.argumentProblem(name: $0.name, arguments: $0.input) == nil })
     }
 
     /// The single-tool path, for a top-level call and for every
@@ -523,19 +529,20 @@ final class ToolDispatcher: @unchecked Sendable {
     /// text would still exceed `batchReplyCeiling` is saved whole
     /// (`fileWholeBatch`).
     ///
-    /// Last, the call's `pageDiff` goes into what is left of that text
+    /// Last, the call's activity fields (`attachPageActivity`, always
+    /// inline) and then its `pageDiff` go into what is left of that text
     /// budget (`attachPageDiff`): the result is always fitted first. For a
     /// batch this happens before the reply ceiling is checked, so the ceiling
-    /// counts the diff's fields too.
+    /// counts those fields too.
     private func postProcess(toolName: String, params: JSONValue, result: JSONValue,
-                             pageDiff: PageDiffReport? = nil) throws -> JSONValue {
+                             pageDiff: PageDiffReport? = nil, activity: PageActivity? = nil) throws -> JSONValue {
         let scope = SavedOutputStore.CallScope()
         defer { scope.end() }
         var images = InlineImageBudget(limit: inlineImageLimit)
         var text = InlineTextBudget(limit: inlineTextLimit)
         if toolName == "browser_batch",
-           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, scope: scope,
-                                        images: &images, text: &text) {
+           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, activity: activity,
+                                        scope: scope, images: &images, text: &text) {
             return batch
         }
         let step = postProcessStep(toolName: toolName, params: params, result: result, scope: scope,
@@ -545,7 +552,8 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         let (processed, goneError) = confirmSavedFiles(fitted, toolName: toolName, scope: scope)
         if let error = step.saveError ?? goneError { throw error }
-        return attachPageDiff(pageDiff, to: processed, toolName: toolName, scope: scope, budget: &text)
+        let withActivity = attachPageActivity(activity, to: processed, budget: &text)
+        return attachPageDiff(pageDiff, to: withActivity, toolName: toolName, scope: scope, budget: &text)
     }
 
     // MARK: - Inline text budget
@@ -622,7 +630,7 @@ final class ToolDispatcher: @unchecked Sendable {
     static let dispatcherFields: Set<String> = [
         "path", "imageNote", "saveError",
         "fullOutputPath", "fullOutputBytes", "fullOutputTruncated", "fullOutputNote",
-        "pageDiff", "pageDiffPath", "pageDiffBytes"
+        "pageDiff", "pageDiffPath", "pageDiffBytes", "consoleMessages", "failedRequests"
     ]
 
     /// `fullOutputNote` of a result over the inline limit that was saved,
@@ -1205,14 +1213,14 @@ final class ToolDispatcher: @unchecked Sendable {
     /// charged as is. Each tool's over-limit guidance goes on its first
     /// over-limit step only (`OverLimitNotes`).
     ///
-    /// Then the batch's `pageDiff` is fitted into what is left
-    /// (`attachPageDiff`). Last, the reply text the batch would make
-    /// (`MCPServer.replyTextBytes`, the same layout `buildContentBlocks`
-    /// sends) is measured, `pageDiff` fields included; over
-    /// `batchReplyCeiling` the whole batch is saved to one file instead
-    /// (`fileWholeBatch`), whose stand-in keeps the `pageDiff` fields.
+    /// Then the batch's activity fields are added (`attachPageActivity`) and
+    /// its `pageDiff` is fitted into what is left (`attachPageDiff`). Last,
+    /// the reply text the batch would make (`MCPServer.replyTextBytes`, the
+    /// same layout `buildContentBlocks` sends) is measured, those fields
+    /// included; over `batchReplyCeiling` the whole batch is saved to one
+    /// file instead (`fileWholeBatch`), whose stand-in keeps them.
     private func postProcessBatch(params: JSONValue, result: JSONValue, pageDiff: PageDiffReport?,
-                                  scope: SavedOutputStore.CallScope,
+                                  activity: PageActivity?, scope: SavedOutputStore.CallScope,
                                   images: inout InlineImageBudget, text: inout InlineTextBudget) -> JSONValue? {
         guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
             return nil
@@ -1234,7 +1242,8 @@ final class ToolDispatcher: @unchecked Sendable {
             confirmBatchStep(step, index: index, scope: scope)
         }
         batch["results"] = .array(confirmed)
-        if case let .object(withDiff) = attachPageDiff(pageDiff, to: .object(batch), toolName: Self.batchToolName,
+        let withActivity = attachPageActivity(activity, to: .object(batch), budget: &text)
+        if case let .object(withDiff) = attachPageDiff(pageDiff, to: withActivity, toolName: Self.batchToolName,
                                                        scope: scope, budget: &text) {
             batch = withDiff
         }

@@ -21,6 +21,9 @@ private let pageDiffLogger = Logger(subsystem: "com.rungie.claude-in-safari", ca
 /// The extra never turns a successful action into a failure: a snapshot that
 /// fails is reported in `pageDiff` as a skipped diff. Only an action error or
 /// cancellation fails the call, as it would without the diff.
+///
+/// The same hops carry the console and request activity of the tab
+/// (`PageActivity.swift`).
 extension ToolDispatcher {
 
     // MARK: - Which calls act on a page
@@ -51,6 +54,11 @@ extension ToolDispatcher {
         } else if !pageDiffTools.contains(tool) {
             return nil
         }
+        return integerTabId(obj)
+    }
+
+    /// The params' `tabId` when it is an integer; otherwise nil.
+    private static func integerTabId(_ obj: [String: JSONValue]) -> Int64? {
         switch obj["tabId"] {
         case .int(let tabId)?:
             return tabId
@@ -65,6 +73,20 @@ extension ToolDispatcher {
     static func actingTabIds(in actions: [BatchAction]) -> [Int64] {
         var seen = Set<Int64>()
         return actions.compactMap { actingTabId(tool: $0.name, params: $0.input) }.filter { seen.insert($0).inserted }
+    }
+
+    /// The tab a `navigate` call loads (an integer `tabId`); otherwise nil.
+    /// It gets the activity report (`PageActivity.swift`) but no diff.
+    static func navigateTabId(tool: String, params: JSONValue) -> Int64? {
+        guard tool == "navigate", case let .object(obj) = params else { return nil }
+        return integerTabId(obj)
+    }
+
+    /// The distinct tabs a batch's `navigate` steps load, in first-seen
+    /// order, leaving out `acting` (those already get a diff hop).
+    static func navigateTabIds(in actions: [BatchAction], excluding acting: [Int64]) -> [Int64] {
+        var seen = Set(acting)
+        return actions.compactMap { navigateTabId(tool: $0.name, params: $0.input) }.filter { seen.insert($0).inserted }
     }
 
     // MARK: - Snapshots
@@ -152,30 +174,34 @@ extension ToolDispatcher {
         return data["reason"] == .string(noPageReason)
     }
 
-    /// One snapshot hop: `read_page` with `_snapshot: true` (and `_since`),
-    /// waiting at most `snapshotTimeout` for the response. Every failure is
-    /// an outcome, never an error, except cancellation.
-    func takeSnapshot(tabId: Int64, since: String?) async throws -> SnapshotOutcome {
+    /// One snapshot hop: `read_page` with `_snapshot: true` (and `_since`,
+    /// and `_activitySince` when the "before" hop returned a cursor), waiting
+    /// at most `snapshotTimeout` for the response. Every failure is an
+    /// outcome, never an error, except cancellation. The hop's activity
+    /// (`HopActivity`) comes from its result, or from its error's `data`.
+    func takeSnapshot(tabId: Int64, since: String?,
+                      activitySince: JSONValue? = nil) async throws -> (SnapshotOutcome, HopActivity) {
         var hop: [String: JSONValue] = ["tabId": .int(tabId), "_snapshot": .bool(true)]
         if let since { hop["_since"] = .string(since) }
+        if let activitySince { hop["_activitySince"] = activitySince }
         do {
             let result = try await dispatchViaSafari(name: "read_page", params: .object(hop), timeout: Self.snapshotTimeout)
             guard let snapshot = PageSnapshot(result) else {
                 pageDiffLogger.warning("snapshot of tab \(tabId): malformed result")
-                return .failed(MailboxErrorCode.internalError.rawValue)
+                return (.failed(MailboxErrorCode.internalError.rawValue), HopActivity(result))
             }
-            return .taken(snapshot)
+            return (.taken(snapshot), HopActivity(result))
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as DispatchError {
             if Self.isNoPageRefusal(error) {
                 pageDiffLogger.info("snapshot of tab \(tabId): the tab reports no URL")
-                return .noPage
+                return (.noPage, HopActivity(error: error))
             }
             pageDiffLogger.info("snapshot of tab \(tabId) failed: \(error.code.rawValue, privacy: .public)")
-            return .failed(error.code.rawValue)
+            return (.failed(error.code.rawValue), HopActivity(error: error))
         } catch {
-            return .failed(MailboxErrorCode.internalError.rawValue)
+            return (.failed(MailboxErrorCode.internalError.rawValue), HopActivity())
         }
     }
 
@@ -197,45 +223,76 @@ extension ToolDispatcher {
 
     /// Run `action` between snapshots of `tabs` and return its result with
     /// the page diff (nil when no diff applies: diffs are off, or `tabs` is
-    /// empty). Per tab: a "before" hop right before the action, then right
-    /// after it returns an "after" hop with `_since` set to the "before"
-    /// hash; no "after" hop for a tab whose "before" failed. When a request
-    /// would first have to launch Safari (`wouldColdLaunchSafari`), no
-    /// snapshot is taken and `pageDiff` says so. An action error is thrown
-    /// unchanged, with no "after" hop; cancellation is thrown wherever it
-    /// lands.
+    /// empty) and the activity report (`PageActivity.swift`; nil when there
+    /// is nothing to report). Per tab: a "before" hop right before the
+    /// action, then right after it returns an "after" hop with `_since` set
+    /// to the "before" hash and `_activitySince` to its cursor; no "after"
+    /// snapshot hop for a tab whose "before" failed. `activityTabs` (tabs a
+    /// `navigate` loads, not in `tabs`) get a cursor-only hop before and
+    /// after instead, and so does a tab of `tabs` whose "before" snapshot
+    /// failed but returned a cursor. When a request would first have to
+    /// launch Safari (`wouldColdLaunchSafari`), no hop is sent and `pageDiff`
+    /// says so. An action error is thrown unchanged, with no "after" hop;
+    /// cancellation is thrown wherever it lands.
     ///
     /// `isBatch`: a tab whose "before" hop found no such tab (one created
     /// inside the batch) is left out of the diff instead of reported.
-    func runWithPageDiff(tool: String, tabs: [Int64], isBatch: Bool,
-                         action: () async throws -> JSONValue) async throws -> (JSONValue, PageDiffReport?) {
-        guard pageDiffEnabled, !tabs.isEmpty else { return (try await action(), nil) }
+    func runWithPageDiff(tool: String, tabs: [Int64], activityTabs: [Int64] = [], isBatch: Bool,
+                         action: () async throws -> JSONValue) async throws -> (JSONValue, PageDiffReport?, PageActivity?) {
+        guard pageDiffEnabled, !(tabs.isEmpty && activityTabs.isEmpty) else { return (try await action(), nil, nil) }
         guard !wouldColdLaunchSafari else {
-            return (try await action(), PageDiffReport(text: Self.safariNotRunningNote, changed: 0, lines: 0))
+            let note = tabs.isEmpty ? nil : PageDiffReport(text: Self.safariNotRunningNote, changed: 0, lines: 0)
+            return (try await action(), note, nil)
         }
         var clock = PhaseClock()
         var before: [(tabId: Int64, outcome: SnapshotOutcome)] = []
+        var cursors: [(tabId: Int64, cursor: JSONValue)] = []
         for tabId in tabs {
-            before.append((tabId, try await takeSnapshot(tabId: tabId, since: nil)))
+            let (outcome, activity) = try await takeSnapshot(tabId: tabId, since: nil)
+            before.append((tabId, outcome))
+            if let cursor = activity.cursor { cursors.append((tabId, cursor)) }
+        }
+        for tabId in activityTabs {
+            if let cursor = try await takeActivity(tabId: tabId, since: nil).cursor { cursors.append((tabId, cursor)) }
         }
         let beforeMs = clock.lap()
         let result = try await action()
         let actionMs = clock.lap()
-        var after: [Int64: SnapshotOutcome] = [:]
-        for entry in before {
-            if case let .taken(snapshot) = entry.outcome {
-                after[entry.tabId] = try await takeSnapshot(tabId: entry.tabId, since: snapshot.hash)
-            }
-        }
+        let (after, hops) = try await takeAfterHops(before: before, cursors: cursors)
         let afterMs = clock.lap()
         let report = Self.pageDiffReport(before: before, after: after, isBatch: isBatch)
+        let activity = Self.pageActivity(tabs: cursors.map(\.tabId), hops: hops)
         let diffMs = clock.lap()
         pageDiffLogger.info("""
-            \(tool, privacy: .public) tabs=\(tabs.count) before=\(beforeMs, format: .fixed(precision: 1))ms \
+            \(tool, privacy: .public) tabs=\(tabs.count)+\(activityTabs.count) before=\(beforeMs, format: .fixed(precision: 1))ms \
             action=\(actionMs, format: .fixed(precision: 1))ms after=\(afterMs, format: .fixed(precision: 1))ms \
-            diff=\(diffMs, format: .fixed(precision: 1))ms changed=\(report?.changed ?? 0) lines=\(report?.lines ?? 0)
+            diff=\(diffMs, format: .fixed(precision: 1))ms changed=\(report?.changed ?? 0) lines=\(report?.lines ?? 0) \
+            activityTabs=\(activity?.tabs.count ?? 0)
             """)
-        return (result, report)
+        return (result, report, activity)
+    }
+
+    /// The "after" hops: a snapshot hop (carrying `_activitySince`) for each
+    /// tab whose "before" snapshot was taken, then a cursor-only hop for each
+    /// other tab that has a cursor.
+    private func takeAfterHops(before: [(tabId: Int64, outcome: SnapshotOutcome)],
+                               cursors: [(tabId: Int64, cursor: JSONValue)])
+        async throws -> ([Int64: SnapshotOutcome], [Int64: HopActivity]) {
+        let cursorOf = Dictionary(cursors, uniquingKeysWith: { first, _ in first })
+        var after: [Int64: SnapshotOutcome] = [:]
+        var hops: [Int64: HopActivity] = [:]
+        for entry in before {
+            if case let .taken(snapshot) = entry.outcome {
+                let (outcome, activity) = try await takeSnapshot(
+                    tabId: entry.tabId, since: snapshot.hash, activitySince: cursorOf[entry.tabId])
+                after[entry.tabId] = outcome
+                hops[entry.tabId] = activity
+            }
+        }
+        for (tabId, cursor) in cursors where hops[tabId] == nil {
+            hops[tabId] = try await takeActivity(tabId: tabId, since: cursor)
+        }
+        return (after, hops)
     }
 
     /// Elapsed time between phases, from the monotonic clock.
@@ -348,7 +405,7 @@ extension ToolDispatcher {
     }
 
     /// The text bytes `fields` add to a result.
-    private static func fieldBytes(_ fields: [String: JSONValue]) -> Int {
+    static func fieldBytes(_ fields: [String: JSONValue]) -> Int {
         fields.reduce(0) { $0 + fieldKeyBytes($1.key) + MCPServer.jsonData($1.value).count }
     }
 

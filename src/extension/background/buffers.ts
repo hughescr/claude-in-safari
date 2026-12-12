@@ -99,12 +99,44 @@ export class BufferStore {
 
     private onMutate: (() => void) | undefined;
 
+    /**
+     * Identifies this store (one per background-page instance) in activity
+     * cursors (`buildActivityLog` in `ext-drains`): a cursor taken by an
+     * earlier instance predates every entry this one received.
+     */
+    public readonly epoch: string = crypto.randomUUID();
+
+    /** Entries received so far, in all tabs ({@link position}). */
+    private received = 0;
+
+    /** Each received entry's number ({@link arrivalOf}); restored entries have none. */
+    private readonly arrivals = new WeakMap<object, number>();
+
     public constructor(opts: BufferStoreOptions = DEFAULT_CAPACITIES) {
         this.capacities = {
             console: clampCap(opts.console, DEFAULT_CAPACITIES.console),
             network: clampCap(opts.network, DEFAULT_CAPACITIES.network),
         };
         this.onMutate = opts.onMutate;
+    }
+
+    /**
+     * How many entries this store has received, in all tabs and both
+     * channels. Eviction, clearing and `dropTab` do not lower it.
+     */
+    public position(): number {
+        return this.received;
+    }
+
+    /**
+     * The number a buffered entry got when it was received: 1 for the first,
+     * then one more for each ({@link position} right after it arrived).
+     * `undefined` for an entry restored from storage ({@link restoreSnapshot})
+     * or never pushed. Entries in a tab's buffer are in arrival order, the
+     * restored ones first.
+     */
+    public arrivalOf(entry: object): number | undefined {
+        return this.arrivals.get(entry);
     }
 
     /**
@@ -126,6 +158,8 @@ export class BufferStore {
         if(!this.pushIntoBuffer(tabId, payload)) {
             return;
         }
+        this.received += 1;
+        this.arrivals.set(payload.entry, this.received);
         this.onMutate?.();
     }
 

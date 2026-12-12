@@ -1187,7 +1187,9 @@ covered alike:
 4. the diff (`PageDiff`, `app/ClaudeSafariConnector/PageDiff.swift`).
 
 That is two round trips per acting call, two per distinct `tabId` among a
-batch's acting steps, and none otherwise. A batch gets one diff, from before
+batch's acting steps, and none otherwise (apart from the cursor-only hops of
+[console and request activity](#result-data-console-and-request-activity),
+e.g. for `navigate`). A batch gets one diff, from before
 its first step to after its last (a batch that stops at a failing step
 included), with one `tab <id>:` section per tab when there are several.
 
@@ -1332,6 +1334,94 @@ by the worker's startup sweep; each session keeps at most 20 of them and the
 folder at most 50 MB (oldest first; a call's own files are protected until it
 returns). They are counted apart from `page-reads/`, so saving diffs never
 removes a `read_page` / `get_page_text` file or any other filed result.
+
+## Result data: console and request activity
+
+Beside `pageDiff`, a call that acts on a page (the calls listed under
+[Result data: page diff](#result-data-page-diff)) and `navigate` (which has
+no `pageDiff`) report what the extension recorded for the tab while they
+ran:
+
+- `consoleMessages`: console entries of level `warn` or `error` (uncaught
+  exceptions and unhandled rejections are `error` entries);
+- `failedRequests`: page `fetch` / XHR requests answered with a status of 400
+  or more, or that failed with no response (network error, CORS refusal,
+  timeout). A request the page aborted (`AbortError`: `AbortController.abort()`
+  on a fetch, `abort()` on an XHR) is not a failure; a fetch aborted with a
+  reason of the page's own rejects with that reason and is counted.
+
+Each field appears only when it has an entry; with nothing to report there
+is no field. A tab's value is `{entries, total?, note?}`: `entries` are the
+first 10 recorded, oldest first (the ones closest to what the action set off;
+later ones are often its consequences); with more, `total` is how many were
+recorded and `note` says `first 10 shown; use read_console_messages for the
+rest` (or `read_network_requests`). A console entry is `{level, text}`: its
+arguments joined by spaces (strings as they are, anything else as JSON); a
+request is `{method, url, status}` or `{method, url, error}`. `text`, `url`
+and `error` are cut at 300 characters, `…` marking a cut. The buffers hold no
+source location for a console call (a capture stack only, which
+`read_console_messages` returns); an uncaught error's text includes its stack,
+whose first frame is where it was thrown.
+
+```json
+{"applied": true, "pageDiff": "…",
+ "consoleMessages": {"entries": [
+   {"level": "error", "text": "Uncaught TypeError: cart.total is not a function"},
+   {"level": "warn", "text": "deprecated API"}]}}
+```
+
+With more than 10, and a batch over tabs 12 and 15 (each kind lists, with
+`tabId`, only the tabs that have it):
+
+```json
+{"results": […], "pageDiff": "tab 12:\n…\ntab 15:\n…",
+ "consoleMessages": [{"tabId": 12, "entries": [/* 10 */], "total": 14,
+   "note": "first 10 shown; use read_console_messages for the rest"}],
+ "failedRequests": [{"tabId": 15, "entries": [
+   {"method": "GET", "url": "https://example.com/api/cart", "status": 404}]}]}
+```
+
+**The interval.** The extension numbers every entry as its background page
+receives it (`BufferStore.position` / `arrivalOf`); the cursor is that count
+plus an id of the background-page instance. A console entry is received when
+it is logged; a request when it completes (the shim records it then), so a
+request reported is one that completed in the interval, wherever it started.
+Every snapshot hop returns the cursor (`activityCursor`) at its end, also in
+the `data` of a hop that failed or was refused (`no_page`), so a tab with no
+URL (a new tab before `navigate`) still has one; the "after" hop sends the
+"before" cursor back as `_activitySince` and returns the report for the
+entries received after it, up to the hop's own end. There is no wait: an
+entry received after the "after" hop is not reported (the next call's report,
+or `read_*`, has it). For an acting call this costs no hop: the cursor and
+report ride the snapshot hops. A tab with no "after" snapshot hop (its "before"
+snapshot failed but returned a cursor) and a tab `navigate` loads get a
+cursor-only hop before and after the call instead: `read_page` with
+`_activity: true` (and `_activitySince`), which only probes that the tab
+exists (`tab_not_found` otherwise), injects nothing and numbers no ref.
+`_activity` and `_activitySince` are stripped from client arguments like
+every `_` argument. A `browser_batch` gets one report, from before its first
+step to after its last, per tab (its acting steps' tabs and its `navigate`
+steps' tabs); with more than one tab read, each kind is an array of the tab
+values with `tabId`. No hop is sent when it would cold-launch Safari, so
+then there is no report.
+
+**Edge cases.** The buffers outlive navigation, so a page the action loaded
+is reported (the diff is skipped, the report is not). A tab closed by the
+action reports nothing (its buffers are dropped). A tab whose "before" hop
+got no cursor (a timeout, a tab created inside a batch) reports nothing.
+Entries evicted from a full buffer (1,000 console, 2,000 network entries per
+tab) or removed by `read_*` with `clear: true` between the two hops are not
+reported; entries restored from storage after a background-page restart are
+never reported, and a cursor from before such a restart counts every entry
+received since. Reading changes nothing: the entries stay in the buffers for
+`read_console_messages` / `read_network_requests`, which are unchanged.
+
+**Size.** The fields are added after the result is fitted and before
+`pageDiff` (`ToolDispatcher.attachPageActivity`), always inline and charged
+to the text budget, so a diff gets what is left after them. They are
+dispatcher fields: a filed result, and a batch saved whole, keep them.
+The data is what `read_console_messages` and `read_network_requests` already
+return for the tab, cut shorter.
 
 ## Known information leaks
 

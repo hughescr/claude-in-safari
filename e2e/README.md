@@ -185,6 +185,12 @@ hermetic:
   timer navigates 2 s after the previous call; that relies on the `wait`'s
   "before" read coming within those 2 s and the loopback page loading within
   the remaining 3 s.
+- `activity.e2e.test.ts` asserts `consoleMessages` / `failedRequests`. A
+  request is recorded when it completes and the "after" read has no wait, so
+  the click that logs an error and fetches a missing path runs as a batch of
+  the click and a 1 s `wait`, whose one report covers both. The `navigate`
+  case relies on the page's load-time error reaching the extension before
+  `navigate` returns (the page logs it from a script in its `<head>`).
 
 ## Layout
 

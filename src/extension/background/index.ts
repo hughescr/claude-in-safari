@@ -39,7 +39,7 @@ import { loadConfig } from '../../config';
 import { type AlarmsLike, type BridgeStatus, installBridgeAlarms, makeRecoverAlarmTrigger } from '../bridge';
 import { dropTabFromGifState } from '../capture';
 import { refHwm } from '../dom';
-import type { DrainSource } from '../drains';
+import { type ActivitySource, buildActivityLog, type DrainSource } from '../drains';
 import { attachShimListener, BufferStore, persistableBuffers, type RuntimeOnMessageLike } from './buffers';
 import { setupBridge } from './connect';
 import { buildProductionRegistry, dispatch, type GreetedSet, type ProductionBrowserApi } from './dispatch';
@@ -214,11 +214,25 @@ const drainSource: DrainSource = {
     drainNetwork: buffers.drainNetwork.bind(buffers),
 };
 
+/** The same adapter plus the arrival numbering the activity log reads. */
+const activitySource: ActivitySource = {
+    ...drainSource,
+    epoch:     buffers.epoch,
+    position:  buffers.position.bind(buffers),
+    arrivalOf: buffers.arrivalOf.bind(buffers),
+};
+
+/**
+ * The capture buffers' activity log: what an acting call reports of the
+ * console warnings / errors and failed requests recorded while it ran.
+ */
+const activityLog = buildActivityLog(activitySource);
+
 const browserApi = resolveBrowserApi();
 
 const registry = browserApi === undefined
     ? undefined
-    : buildProductionRegistry({ browser: browserApi, refHwm, drainSource });
+    : buildProductionRegistry({ browser: browserApi, refHwm, drainSource, activityLog });
 
 // ──────────────────── runtime.onMessage — shim listener only ─────────────────
 //

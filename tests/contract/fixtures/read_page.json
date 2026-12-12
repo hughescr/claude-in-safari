@@ -278,6 +278,112 @@
       }
     },
     {
+      "name": "snapshot-after-activity",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000048",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 1,
+          "_snapshot": true,
+          "_since": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329",
+          "_activitySince": "3f2b9c1e-6a4d-4e8b-9c2a-1d5e7f9a0b3c:41"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000048",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "unchanged": true,
+          "lineCount": 1,
+          "truncated": false,
+          "url": "https://example.com",
+          "title": "Example",
+          "documentId": 1700000000123.25,
+          "hash": "ffa090d63a3aae6ae7a977b8a4af24245beca77312d83bc2f05f51eec65f5329",
+          "loading": false,
+          "tabUrl": "https://example.com",
+          "consoleMessages": {
+            "entries": [
+              {
+                "level": "error",
+                "text": "Uncaught TypeError: cart.total is not a function"
+              }
+            ]
+          },
+          "failedRequests": {
+            "entries": [
+              {
+                "method": "POST",
+                "url": "https://example.com/api/cart",
+                "status": 500
+              }
+            ]
+          },
+          "activityCursor": "3f2b9c1e-6a4d-4e8b-9c2a-1d5e7f9a0b3c:44"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "activity-only",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000049",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 1,
+          "_activity": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000049",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "activityCursor": "3f2b9c1e-6a4d-4e8b-9c2a-1d5e7f9a0b3c:44"
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "snapshot-no-page",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-00000000004a",
+        "kind": "tool_request",
+        "tool": "read_page",
+        "params": {
+          "tabId": 2,
+          "_snapshot": true
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseErr": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-00000000004a",
+        "kind": "tool_response",
+        "ok": false,
+        "error": {
+          "code": "invalid_state",
+          "message": "read_page: tab 2 reports no URL (a new tab, or a site the extension has no access to); navigate it to a page, or grant the extension access to the site, and retry",
+          "data": {
+            "reason": "no_page",
+            "tabId": 2,
+            "activityCursor": "3f2b9c1e-6a4d-4e8b-9c2a-1d5e7f9a0b3c:44"
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
       "name": "invariant-violation",
       "request": {
         "v": 2,

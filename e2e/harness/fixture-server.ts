@@ -158,6 +158,26 @@ console.error('E2E_ERROR boom');
     '<h1>Console fixture</h1>'
 );
 
+// /activity: `#fail` logs an error and fetches a path the server answers 404;
+// `#quiet` changes the page and logs nothing. Neither does anything at load.
+const ACTIVITY_HTML = htmlDoc(
+    'E2E Activity',
+    '',
+    `<h1>Activity fixture</h1>
+<button id="fail" onclick="console.error('E2E_ACTIVITY_ERROR'); fetch(location.origin + '/e2e-activity-missing');">Fail</button>
+<button id="quiet" onclick="document.getElementById('status').textContent = 'quiet clicked';">Quiet</button>
+<p id="status">idle</p>`
+);
+
+// /activity-load logs an error while it loads.
+const ACTIVITY_LOAD_HTML = htmlDoc(
+    'E2E Activity Load',
+    `<script>
+console.error('E2E_LOAD_ERROR');
+</script>`,
+    '<h1>Activity load fixture</h1>'
+);
+
 // /network builds its requests against its own origin, computed at request
 // time from the Host header so the fetched URL matches the page origin.
 function networkHtml(origin: string): string {
@@ -548,6 +568,8 @@ const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
     ['/basic2', BASIC2_HTML],
     ['/form', FORM_HTML],
     ['/console', CONSOLE_HTML],
+    ['/activity', ACTIVITY_HTML],
+    ['/activity-load', ACTIVITY_LOAD_HTML],
     ['/click', CLICK_HTML],
     ['/scroll', SCROLL_HTML],
     ['/batch', BATCH_HTML],
