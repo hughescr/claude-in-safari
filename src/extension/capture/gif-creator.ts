@@ -75,16 +75,17 @@
  *
  * ## Bounded buffer (Pass #9 fix)
  *
- * Recording is capped along three axes to prevent the background page's memory
+ * Recording is capped along four axes to prevent the background page's memory
  * from growing without bound:
  *
  * - **{@link MAX_FRAMES} = 6000** frames (~20 minutes at the ~5fps capture
  *   rate).
- * - **{@link MAX_RECORDING_BYTES} = 1,000,000,000** bytes of kept PNGs. A kept
- *   frame is the capture as `captureVisibleTab` returned it (device
- *   resolution: a 2× capture has four times the pixels of the page's size), so
- *   6000 of them could hold gigabytes; the byte cap fires first on a busy
- *   page.
+ * - **{@link MAX_RECORDING_BYTES} = 2,000,000,000** bytes of kept PNGs per
+ *   recording, and **{@link MAX_TOTAL_RECORDING_BYTES} = 4,000,000,000** over
+ *   every tab's kept frames. A kept frame is the capture as
+ *   `captureVisibleTab` returned it (device resolution: a 2× capture has four
+ *   times the pixels of the page's size), so 6000 of them could hold
+ *   gigabytes; the byte caps fire first on a busy page.
  * - A capture tick that comes while the previous tick's frame is still being
  *   captured is skipped, so a slow capture never piles up work.
  * - **{@link MAX_RECORDING_MS} = 20 minutes**. Hard ceiling on session
@@ -93,12 +94,11 @@
  * When a limit is reached the next interval tick auto-stops the
  * recording: the timer is cleared and the `recording` flag is flipped to
  * false. The frames captured so far are retained — a subsequent
- * `stop_recording` call returns them with a normal success envelope (it
- * observes the already-stopped state and short-circuits the final-frame
- * capture). Callers that want to detect the auto-stop can compare
- * `frameCount`/`durationMs` against the cap values; the auto-stop is
- * silent because no structured logger is wired at this layer (planned:
- * P5/P6) and raw `console.*` is banned by the project's ast-grep rule.
+ * `stop_recording` call returns them (it observes the already-stopped state
+ * and short-circuits the final-frame capture). The recording remembers which
+ * cap stopped it, and the results of `stop_recording` and `export` say so
+ * (`stoppedBy` and `limit`, present only for a recording the connector
+ * stopped; a fresh `start_recording` forgets it).
  *
  * ## start_recording-after-stop contract (Pass #10 fix)
  *
@@ -164,13 +164,24 @@ const CAPTURE_INTERVAL_MS = 200;
 export const MAX_FRAMES = 6000;
 
 /**
- * Hard cap on the bytes of the PNGs a single recording keeps (1 GB). Frames
+ * Hard cap on the bytes of the PNGs a single recording keeps (2 GB). Frames
  * are kept as captured, at device resolution, so the frame count alone does not
- * bound memory. Checked at the top of each tick, before a capture: the frame
+ * bound memory. A capture is about 2 MB at device resolution, and at ~5 fps
+ * that is ~10 MB per second: 2 GB holds about 1000 captures, ~3.3 minutes of a
+ * busy page. Checked at the top of each tick, before a capture: the frame
  * that crosses it is kept, so a recording holds at most one frame more.
  * Reaching it auto-stops the recording like the other caps.
  */
-export const MAX_RECORDING_BYTES = 1_000_000_000;
+export const MAX_RECORDING_BYTES = 2_000_000_000;
+
+/**
+ * Hard cap on the bytes of the PNGs kept by every tab's recording together
+ * (4 GB: two recordings at {@link MAX_RECORDING_BYTES}). Counts stopped
+ * recordings that still hold their frames. Checked like
+ * {@link MAX_RECORDING_BYTES}, on each tick of a recording: a recording whose
+ * tick finds the total reached stops with `max_total_bytes`.
+ */
+export const MAX_TOTAL_RECORDING_BYTES = 4_000_000_000;
 
 /**
  * Hard cap on recording wall-clock duration in milliseconds (20 minutes).
@@ -212,6 +223,8 @@ interface GifTabState {
     frames:          GifFrame[]
     /** The total bytes of the kept frames' PNGs ({@link MAX_RECORDING_BYTES}). */
     keptBytes:       number
+    /** Which cap ended the recording, when the connector stopped it ({@link autoStopRecording}); a fresh start clears it. */
+    autoStop?:       AutoStop
     /** The recording's frame sizes: the GIF's, fixed by its first capture, and the last capture's. */
     geometry:        FrameGeometry
     /** An interval tick's frame is being captured; the next tick is skipped until it is done. */
@@ -406,6 +419,32 @@ interface GifCreatorResult {
      * inferring from `frameCount === 0`.
      */
     notStarted?:       boolean
+    /**
+     * Present on a `stop_recording` or `export` result for a recording the
+     * connector stopped by itself: the cap that did, so the caller can tell
+     * the recording ended early. Absent for a recording the caller stopped.
+     */
+    stoppedBy?:        AutoStopReason
+    /**
+     * With `stoppedBy`: the cap's value, in the unit of its reason (frames for
+     * `max_frames`, bytes for `max_bytes` and `max_total_bytes`, milliseconds
+     * for `max_duration`).
+     */
+    limit?:            number
+}
+
+/** The cap that made the connector stop a recording. */
+type AutoStopReason = 'max_frames' | 'max_bytes' | 'max_total_bytes' | 'max_duration';
+
+/** A recording the connector stopped: the cap and its value. */
+interface AutoStop {
+    reason: AutoStopReason
+    limit:  number
+}
+
+/** The `stoppedBy` / `limit` result fields of `state`'s recording: none unless the connector stopped it. */
+function autoStopFields(state: GifTabState | undefined): Pick<GifCreatorResult, 'limit' | 'stoppedBy'> {
+    return state?.autoStop === undefined ? {} : { stoppedBy: state.autoStop.reason, limit: state.autoStop.limit };
 }
 
 function parseParams(raw: unknown): GifCreatorParams {
@@ -530,40 +569,44 @@ function elapsedMs(state: GifTabState, timerApi: GifTimerApi): number {
 }
 
 interface GifCreatorDeps {
-    browser:            GifBrowserApi
-    timerApi?:          GifTimerApi
+    browser:                 GifBrowserApi
+    timerApi?:               GifTimerApi
     /**
      * GIF encoder. Defaults to {@link buildWorkerGifEncoder} (the WebAssembly
      * encoder in a `gif-worker.js` Worker). Tests inject their own.
      */
-    encoder?:           GifEncoderApi
+    encoder?:                GifEncoderApi
     /**
      * Keeping captures and, when the worker cannot, decoding them for the
      * export. Defaults to {@link defaultGifFramesApi} (the background page's
      * APIs). Tests inject their own.
      */
-    frames?:            GifFramesApi
+    frames?:                 GifFramesApi
     /** Export size cap. Defaults to {@link GIF_EXPORT_MAX_BYTES}; test seam. */
-    maxGifBytes?:       number
+    maxGifBytes?:            number
     /** Recording size cap. Defaults to {@link MAX_RECORDING_BYTES}; test seam. */
-    maxRecordingBytes?: number
+    maxRecordingBytes?:      number
+    /** Size cap over every tab's recordings. Defaults to {@link MAX_TOTAL_RECORDING_BYTES}; test seam. */
+    maxTotalRecordingBytes?: number
 }
 
 /** What capturing a frame needs. */
 interface CaptureDeps {
-    browser:           GifBrowserApi
-    frames:            GifFramesApi
-    timer:             GifTimerApi
-    maxRecordingBytes: number
+    browser:                GifBrowserApi
+    frames:                 GifFramesApi
+    timer:                  GifTimerApi
+    maxRecordingBytes:      number
+    maxTotalRecordingBytes: number
 }
 
 export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) => Promise<GifCreatorResult> {
     const timerApi = deps.timerApi ?? defaultGifTimerApi;
     const capture: CaptureDeps = {
-        browser:           deps.browser,
-        frames:            deps.frames ?? defaultGifFramesApi,
-        timer:             timerApi,
-        maxRecordingBytes: deps.maxRecordingBytes ?? MAX_RECORDING_BYTES,
+        browser:                deps.browser,
+        frames:                 deps.frames ?? defaultGifFramesApi,
+        timer:                  timerApi,
+        maxRecordingBytes:      deps.maxRecordingBytes ?? MAX_RECORDING_BYTES,
+        maxTotalRecordingBytes: deps.maxTotalRecordingBytes ?? MAX_TOTAL_RECORDING_BYTES,
     };
     const exportDeps: ExportDeps = {
         encoder:     deps.encoder ?? buildWorkerGifEncoder(),
@@ -626,6 +669,7 @@ function abortedStartResult(
         action,
         frameCount: live === undefined ? 0 : live.frames.length,
         durationMs: live === undefined ? 0 : elapsedMs(live, timerApi),
+        ...autoStopFields(live),
     };
 }
 
@@ -642,17 +686,12 @@ function startRecordingCanceledError(tabId: number): InvalidStateError {
     );
 }
 
-interface AutoStopReason {
-    reason:     'max_frames' | 'max_bytes' | 'max_duration'
-    tabId:      number
-    frames:     number
-    durationMs: number
-}
-
 /**
  * Pass #9 bounded-buffer fallout: tear down the active timer, flip the
- * recording flag to false, and book the elapsed wall-clock time into
- * `pausedMs` so the post-stop result reports an honest `durationMs`.
+ * recording flag to false, remember which cap `stop` was (the results of
+ * `stop_recording` and `export` report it), and book the elapsed wall-clock
+ * time into `pausedMs` so the post-stop result reports an honest
+ * `durationMs`.
  *
  * Safe to call from inside the interval callback: we don't bump
  * `state.session` here because the recording is being implicitly stopped
@@ -665,23 +704,15 @@ interface AutoStopReason {
  * the new session begins. Callers who want both behaviors (read prior
  * frames AND start a new recording) must `stop_recording`/`export` first.
  *
- * The auto-stop is silent because no structured logger is wired at this
- * layer yet (planned: P5/P6) and raw `console.*` is banned by the project's
- * ast-grep rule (see `.ast-grep/no-raw-console.yml`). Callers detect the
- * auto-stop by comparing `frameCount` / `durationMs` against
- * {@link MAX_FRAMES} / {@link MAX_RECORDING_MS}.
- *
- * `info` carries the trigger context for future logger wiring; rebound into a
- * discard variable so the body satisfies `no-unused-vars` until P5/P6 lands.
  */
-function autoStopRecording(state: GifTabState, timerApi: GifTimerApi, info: AutoStopReason): void {
+function autoStopRecording(state: GifTabState, timerApi: GifTimerApi, stop: AutoStop): void {
     if(state.timer !== undefined) {
         timerApi.clearInterval(state.timer);
         state.timer = undefined;
     }
     state.pausedMs += timerApi.now() - state.startTime;
     state.recording = false;
-    const _info = info;
+    state.autoStop = stop;
 }
 
 async function startRecording(params: GifCreatorParams, capture: CaptureDeps): Promise<GifCreatorResult> {
@@ -723,6 +754,7 @@ async function startRecording(params: GifCreatorParams, capture: CaptureDeps): P
     // calling `start_recording` again.
     state.frames = [];
     state.keptBytes = 0;
+    state.autoStop = undefined;
     state.geometry = {};
     state.pausedMs = 0;
     // L-EB: a fresh session has not yet been stopped-and-consumed, so clear
@@ -838,15 +870,31 @@ async function startRecordingInner(
     };
 }
 
-/** Which cap the recording of `state` has reached ({@link MAX_FRAMES}, {@link MAX_RECORDING_BYTES}, {@link MAX_RECORDING_MS}), if any. */
-function reachedCap(state: GifTabState, capture: CaptureDeps): AutoStopReason['reason'] | undefined {
+/** The PNG bytes every tab's recording keeps, stopped ones that still hold their frames included. */
+function totalKeptBytes(): number {
+    let total = 0;
+    for(const state of stateByTab.values()) {
+        total += state.keptBytes;
+    }
+    return total;
+}
+
+/**
+ * The cap the recording of `state` has reached ({@link MAX_FRAMES},
+ * {@link MAX_RECORDING_BYTES}, {@link MAX_TOTAL_RECORDING_BYTES},
+ * {@link MAX_RECORDING_MS}) with its value, if any.
+ */
+function reachedCap(state: GifTabState, capture: CaptureDeps): AutoStop | undefined {
     if(state.frames.length >= MAX_FRAMES) {
-        return 'max_frames';
+        return { reason: 'max_frames', limit: MAX_FRAMES };
     }
     if(state.keptBytes >= capture.maxRecordingBytes) {
-        return 'max_bytes';
+        return { reason: 'max_bytes', limit: capture.maxRecordingBytes };
     }
-    return capture.timer.now() - state.startTime >= MAX_RECORDING_MS ? 'max_duration' : undefined;
+    if(totalKeptBytes() >= capture.maxTotalRecordingBytes) {
+        return { reason: 'max_total_bytes', limit: capture.maxTotalRecordingBytes };
+    }
+    return capture.timer.now() - state.startTime >= MAX_RECORDING_MS ? { reason: 'max_duration', limit: MAX_RECORDING_MS } : undefined;
 }
 
 /** Keep `frame` in its place in `state`'s frames and count its bytes. */
@@ -871,14 +919,9 @@ function captureTick(tabId: number, capture: CaptureDeps, state: GifTabState, se
     // `isStateSuperseded` so any in-flight tick that started before the
     // auto-stop ran will safely no-op when it resolves.
     if(stateByTab.get(tabId) === state && state.session === session && state.recording) {
-        const reason = reachedCap(state, capture);
-        if(reason !== undefined) {
-            autoStopRecording(state, timerApi, {
-                reason,
-                tabId,
-                frames:     state.frames.length,
-                durationMs: timerApi.now() - state.startTime,
-            });
+        const stop = reachedCap(state, capture);
+        if(stop !== undefined) {
+            autoStopRecording(state, timerApi, stop);
             return;
         }
     }
@@ -1057,6 +1100,7 @@ async function stopRecording(params: GifCreatorParams, capture: CaptureDeps): Pr
         action:     'stop_recording',
         frameCount: state.frames.length,
         durationMs: elapsedMs(state, timerApi),
+        ...autoStopFields(state),
     };
 }
 
@@ -1128,6 +1172,7 @@ async function exportRecording(
         frameCount: frames.length,
         durationMs,
         gifSize:    gif.byteLength,
+        ...autoStopFields(state),
     };
     // `download` defaults to true for export; only an explicit `false` skips
     // delivery (no `_gifData`, so the app saves no file) — useful for callers

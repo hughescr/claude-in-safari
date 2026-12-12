@@ -529,19 +529,24 @@ final class ToolDispatcher: @unchecked Sendable {
     /// text would still exceed `batchReplyCeiling` is saved whole
     /// (`fileWholeBatch`).
     ///
-    /// Last, the call's activity fields (`attachPageActivity`, always
-    /// inline) and then its `pageDiff` go into what is left of that text
-    /// budget (`attachPageDiff`): the result is always fitted first. For a
-    /// batch this happens before the reply ceiling is checked, so the ceiling
-    /// counts those fields too.
+    /// The call's activity fields (`activityFields`: bounded by
+    /// construction, `maxActivityBytes` over every tab) are measured and
+    /// reserved in that budget first, so the result is fitted into what is
+    /// left of it; they are always inline (`attachPageActivity`), and a
+    /// result filed for lack of room keeps them. Last, the call's `pageDiff`
+    /// goes into what is left (`attachPageDiff`). For a batch this happens
+    /// before the reply ceiling is checked, so the ceiling counts those
+    /// fields too.
     private func postProcess(toolName: String, params: JSONValue, result: JSONValue,
                              pageDiff: PageDiffReport? = nil, activity: PageActivity? = nil) throws -> JSONValue {
         let scope = SavedOutputStore.CallScope()
         defer { scope.end() }
         var images = InlineImageBudget(limit: inlineImageLimit)
         var text = InlineTextBudget(limit: inlineTextLimit)
+        let reported = activityFields(activity)
+        text.charge(Self.fieldBytes(reported))
         if toolName == "browser_batch",
-           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, activity: activity,
+           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, activityFields: reported,
                                         scope: scope, images: &images, text: &text) {
             return batch
         }
@@ -552,7 +557,7 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         let (processed, goneError) = confirmSavedFiles(fitted, toolName: toolName, scope: scope)
         if let error = step.saveError ?? goneError { throw error }
-        let withActivity = attachPageActivity(activity, to: processed, budget: &text)
+        let withActivity = attachPageActivity(reported, to: processed)
         return attachPageDiff(pageDiff, to: withActivity, toolName: toolName, scope: scope, budget: &text)
     }
 
@@ -570,6 +575,10 @@ final class ToolDispatcher: @unchecked Sendable {
     /// The inline text limit this dispatcher applies. Test seam: tests set a
     /// small value instead of building 50 KB results.
     var inlineTextLimit = ToolDispatcher.maxInlineTextBytes
+
+    /// The activity byte limit this dispatcher applies
+    /// (`ToolDispatcher.maxActivityBytes`). Test seam, like `inlineTextLimit`.
+    var activityByteLimit = ToolDispatcher.maxActivityBytes
 
     /// The running inline text budget of one reply, counted in step order.
     /// A result is admitted iff its text cost is at most what is left, so a
@@ -1213,14 +1222,16 @@ final class ToolDispatcher: @unchecked Sendable {
     /// charged as is. Each tool's over-limit guidance goes on its first
     /// over-limit step only (`OverLimitNotes`).
     ///
-    /// Then the batch's activity fields are added (`attachPageActivity`) and
-    /// its `pageDiff` is fitted into what is left (`attachPageDiff`). Last,
+    /// Then the batch's activity fields (already reserved in `text` by
+    /// `postProcess`, before any step was fitted) are added
+    /// (`attachPageActivity`) and its `pageDiff` is fitted into what is left
+    /// (`attachPageDiff`). Last,
     /// the reply text the batch would make (`MCPServer.replyTextBytes`, the
     /// same layout `buildContentBlocks` sends) is measured, those fields
     /// included; over `batchReplyCeiling` the whole batch is saved to one
     /// file instead (`fileWholeBatch`), whose stand-in keeps them.
     private func postProcessBatch(params: JSONValue, result: JSONValue, pageDiff: PageDiffReport?,
-                                  activity: PageActivity?, scope: SavedOutputStore.CallScope,
+                                  activityFields: [String: JSONValue], scope: SavedOutputStore.CallScope,
                                   images: inout InlineImageBudget, text: inout InlineTextBudget) -> JSONValue? {
         guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
             return nil
@@ -1242,7 +1253,7 @@ final class ToolDispatcher: @unchecked Sendable {
             confirmBatchStep(step, index: index, scope: scope)
         }
         batch["results"] = .array(confirmed)
-        let withActivity = attachPageActivity(activity, to: .object(batch), budget: &text)
+        let withActivity = attachPageActivity(activityFields, to: .object(batch))
         if case let .object(withDiff) = attachPageDiff(pageDiff, to: withActivity, toolName: Self.batchToolName,
                                                        scope: scope, budget: &text) {
             batch = withDiff

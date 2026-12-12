@@ -12,6 +12,7 @@ import {
     redactUrl,
     REDACTED_PLACEHOLDER
 } from '@/extension/shims';
+import { isPageAbortError } from '@/shared';
 // `findCleanCutPoint` (the network shim's and `get_page_text`'s UTF-8 cut)
 // lives in `src/utils`; tested directly here for the capture-path cases.
 import { findCleanCutPoint } from '@/utils';
@@ -256,6 +257,53 @@ describe('installNetworkShim — fetch', () => {
         const captured = readPosted(env);
         const last = captured[captured.length - 1];
         expect(last?.entry.error).toContain('Failed');
+    });
+
+    describe('a request that ends while the page is unloading', () => {
+        const fireWindowEvent = (type: string): void => {
+            (globalThis as unknown as { dispatchEvent: (event: Event) => boolean }).dispatchEvent(new Event(type));
+        };
+
+        /** Install the shim over a `fetch` that rejects with `reason`, fire `events` on the window, call it, and return the recorded `error`. */
+        async function rejectedError(reason: Error, events: readonly string[]): Promise<string | undefined> {
+            const target = globalThis as unknown as { fetch: (input: unknown, init?: unknown) => Promise<unknown> };
+            target.fetch = () => Promise.reject(reason);
+            teardown = installNetworkShim(globalThis as never);
+            for(const type of events) {
+                fireWindowEvent(type);
+            }
+            await target.fetch('https://api.example.com/pending').catch(() => {
+                // expected
+            });
+            await flushUntilPosted(env, 1);
+            return readPosted(env).at(-1)?.entry.error;
+        }
+
+        it('is recorded as an abort that says why, keeping the original error', async () => {
+            const error = await rejectedError(new TypeError('Load failed'), ['pagehide']);
+            expect(error).toBe('AbortError: the page was unloading: TypeError: Load failed');
+            expect(isPageAbortError(error ?? '')).toBe(true);
+        });
+
+        it('keeps its own error when the page had not been hidden', async () => {
+            expect(await rejectedError(new TypeError('Load failed'), [])).toBe('TypeError: Load failed');
+        });
+
+        it('keeps its own error once the page is shown again (restored from the back/forward cache)', async () => {
+            expect(await rejectedError(new TypeError('Load failed'), ['pagehide', 'pageshow'])).toBe('TypeError: Load failed');
+        });
+
+        it('does not rewrite an abort the page made itself', async () => {
+            const error = await rejectedError(new DOMException('The operation was aborted.', 'AbortError'), ['pagehide']);
+            expect(error).toBe('AbortError: The operation was aborted.');
+        });
+
+        it('is no longer watched after the teardown', async () => {
+            teardown = installNetworkShim(globalThis as never);
+            fireWindowEvent('pagehide');
+            teardown();
+            expect(await rejectedError(new TypeError('Load failed'), [])).toBe('TypeError: Load failed');
+        });
     });
 
     // ─── streaming bound (review pass #12 fix #1) ──────────────────────
@@ -725,6 +773,19 @@ describe('installNetworkShim — XMLHttpRequest', () => {
         xhr.send();
         const captured = readPosted(env);
         expect(captured.map(c => c.entry.error)).toEqual([error]);
+    });
+
+    it('status 0 while the page is unloading is recorded as an abort that says why', () => {
+        const fake = makeFakeXhrCtor();
+        (globalThis as { XMLHttpRequest?: unknown }).XMLHttpRequest = fake.ctor;
+        teardown = installNetworkShim(globalThis as never);
+        (globalThis as unknown as { dispatchEvent: (event: Event) => boolean }).dispatchEvent(new Event('pagehide'));
+        const xhr = new (globalThis as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
+        xhr.status = 0;
+        xhr.open('GET', 'https://api.example.com/end');
+        xhr.send();
+        const captured = readPosted(env);
+        expect(captured.map(c => c.entry.error)).toEqual(['AbortError: the page was unloading: network error']);
     });
 
     it('a later open() removes the listeners an earlier send() attached, so they cannot mark the new request', () => {

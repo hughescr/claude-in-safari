@@ -156,7 +156,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 804 tests across 40 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 821 tests across 40 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -320,8 +320,10 @@ pixels transparent, identical frames folded into the previous delay).
   file). Recording does no image work: a capture is kept as the PNG `Blob`
   `captureVisibleTab` returned, with its size from the PNG header and the size
   it is drawn at (`capture/gif-frames.ts`; a tick is guard, capture, store, and
-  the recording is capped by `MAX_FRAMES`, `MAX_RECORDING_BYTES` (1 GB of
-  PNGs) and `MAX_RECORDING_MS`). The GIF's size is fixed once, by the
+  the recording is capped by `MAX_FRAMES`, `MAX_RECORDING_BYTES` (2 GB of
+  PNGs), `MAX_TOTAL_RECORDING_BYTES` (4 GB over every tab) and
+  `MAX_RECORDING_MS`; a recording the connector stops by itself says which cap
+  in `stoppedBy` / `limit` on `stop_recording` and `export`). The GIF's size is fixed once, by the
   recording's first capture (the viewport in CSS pixels, else the capture's own
   size), the viewport is read again only when a capture's pixel size changes,
   and a frame of another size is drawn scaled to fit inside the GIF's size and
@@ -668,10 +670,18 @@ sandboxed-TCC permission model are documented in
   (`position` / `arrivalOf`, plus `epoch`); the report (first 10 per kind,
   `total` / `note` past that, texts cut at 300) is built ONCE, in
   `src/extension/drains/activity.ts` (`buildActivityLog`), served by
-  `src/extension/dom/snapshot-activity.ts`; the app only groups it by tab and
-  adds it, always inline, before `pageDiff`
-  (`app/ClaudeSafariConnector/PageActivity.swift`). Reading changes no
-  buffer. See `docs/PROTOCOL.md` "Result data: console and request activity".
+  `src/extension/dom/snapshot-activity.ts`; the app groups it by tab (a
+  `browser_batch` always grouped, a single call never), bounds it by
+  construction — each entry at most `maxActivityEntryBytes` (600) encoded
+  bytes, the whole report at most `maxActivityBytes` (8,000), fewer entries
+  saying so through `total` / `note` — reserves its bytes in the text budget
+  BEFORE the result is fitted, and adds it, always inline, before `pageDiff`
+  (`app/ClaudeSafariConnector/PageActivity.swift`: `PageActivity.fitted`).
+  When the action throws, `runWithPageDiff` takes cursor-only hops and puts
+  the report in the error's `data` (`DispatchError.addingActivity`, fitted to
+  what `maxErrorTextBytes` leaves; a failing hop never replaces the error).
+  The interval is per tab, not per MCP session. Reading changes no buffer.
+  See `docs/PROTOCOL.md` "Result data: console and request activity".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an
   injected seam: `MCPTransport.swift` (`StdioTransport` / `MailboxTransport`).

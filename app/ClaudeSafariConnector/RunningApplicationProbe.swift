@@ -27,9 +27,13 @@ import os.log
 /// The rule, in order:
 ///  1. The list has the application: running; its pid is remembered.
 ///  2. The list is empty, and the remembered pid is a live process
-///     (`kill(pid, 0)`: success or `EPERM`) still named like the application
-///     (a pid the kernel has handed to another program does not count):
-///     running.
+///     (`kill(pid, 0)`: success or `EPERM`) that the kernel names like the
+///     application: running. A pid the kernel has handed to another program
+///     does not count, and neither does one whose name the kernel does not
+///     give while it gives names (the process is gone, or not the
+///     application). Only when the kernel refuses to name processes at all
+///     (the lookup fails, its errno recorded) does a live pid count by
+///     itself.
 ///  3. Otherwise the kernel's process table is searched for a process of that
 ///     name: found means running (its pid is remembered).
 ///  4. Not found, or the table could not be read (the sandbox may deny it):
@@ -78,9 +82,11 @@ final class RunningApplicationProbe: @unchecked Sendable {
     /// What the kernel says of one pid.
     enum PidState: Equatable, Sendable {
         case gone
-        /// The process exists; `name` is the kernel's name for it, nil when it
-        /// could not be read.
-        case alive(name: String?)
+        /// The process exists, and the kernel names it.
+        case alive(name: String)
+        /// The process exists, but the kernel refused to name it (the lookup
+        /// failed; `errno` says why): nothing is known of what it is.
+        case aliveNameDenied(errno: Int32)
     }
 
     private let name: String
@@ -146,10 +152,16 @@ final class RunningApplicationProbe: @unchecked Sendable {
         let known = lock.withLock { remembered }
         if let known {
             switch pidState(known) {
-            case .alive(let processName) where processName == nil || processName == executableName:
+            case .alive(let processName) where processName == executableName:
                 noteSource(
                     "remembered-pid",
                     "\(name) is missing from the running-application list, but its process \(known) seen earlier is alive: counted as running"
+                )
+                return .unlistedButAlive(pid: known)
+            case .aliveNameDenied(let code):
+                noteSource(
+                    "remembered-pid-name-denied-\(code)",
+                    "\(name) is missing from the running-application list, and its process \(known) seen earlier is alive but the kernel refuses to name it (errno \(code)): counted as running"
                 )
                 return .unlistedButAlive(pid: known)
             case .alive, .gone:
@@ -190,16 +202,22 @@ final class RunningApplicationProbe: @unchecked Sendable {
 /// exists (still "exists") and `ESRCH` for one that does not.
 enum KernelProcessTable {
 
-    /// Whether `pid` is a live process and, when the kernel says, its name.
-    /// `kill(pid, 0)` decides existence: success or `EPERM` is alive, anything
-    /// else gone. A zombie (exited, not yet reaped) is gone.
-    static func state(of pid: pid_t) -> RunningApplicationProbe.PidState {
+    /// Whether `pid` is a live process and its name. `kill(pid, 0)` decides
+    /// existence: success or `EPERM` is alive, anything else gone. Then the
+    /// kernel's entry for it (`process`) says more: a zombie (exited, not yet
+    /// reaped) or no entry at all is gone, an entry gives the name, and a
+    /// failed lookup (`errno` recorded) is a live process the kernel will not
+    /// name.
+    static func state(of pid: pid_t,
+                      process: (pid_t) -> Result<kinfo_proc?, ReadError> = { singleProcess($0) }) -> RunningApplicationProbe.PidState {
         guard pid > 0 else { return .gone }
         errno = 0
         if kill(pid, 0) != 0, errno != EPERM { return .gone }
-        guard let info = singleProcess(pid) else { return .alive(name: nil) }
-        if isZombie(info) { return .gone }
-        return .alive(name: processName(info))
+        switch process(pid) {
+        case .failure(let error): return .aliveNameDenied(errno: error.code)
+        case .success(let info?) where !isZombie(info): return .alive(name: processName(info))
+        case .success: return .gone
+        }
     }
 
     /// The current user's processes (every process Safari could be).
@@ -219,7 +237,7 @@ enum KernelProcessTable {
         Int32(info.kp_proc.p_stat) == SZOMB
     }
 
-    private struct ReadError: Error { let code: Int32 }
+    struct ReadError: Error, Equatable { let code: Int32 }
 
     /// `sysctl` of a `KERN_PROC` list. The table can grow between the size
     /// query and the read (`ENOMEM`), so the size gets headroom and the read is
@@ -246,11 +264,11 @@ enum KernelProcessTable {
         return .failure(ReadError(code: lastCode))
     }
 
-    /// One process's entry, nil when the kernel has none or the read failed.
-    private static func singleProcess(_ pid: pid_t) -> kinfo_proc? {
+    /// One process's entry: nil when the kernel has none, a failure when the
+    /// read failed.
+    static func singleProcess(_ pid: pid_t) -> Result<kinfo_proc?, ReadError> {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        guard case .success(let table) = read(&mib) else { return nil }
-        return table.first { $0.kp_proc.p_pid == pid }
+        return read(&mib).map { table in table.first { $0.kp_proc.p_pid == pid } }
     }
 
     /// The kernel's name for a process: its executable's name, cut at 16

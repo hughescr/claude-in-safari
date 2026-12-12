@@ -190,7 +190,12 @@ hermetic:
   the click that logs an error and fetches a missing path runs as a batch of
   the click and a 1 s `wait`, whose one report covers both. The `navigate`
   case relies on the page's load-time error reaching the extension before
-  `navigate` returns (the page logs it from a script in its `<head>`).
+  `navigate` returns (the page logs it from a script in its `<head>`). The
+  unload case follows a link while the page's fetch of a path the fixture
+  server never answers is pending, and asserts the cancelled request is not
+  reported as failed; it depends on Safari rejecting that fetch after
+  `pagehide` (the network shim then records `AbortError: the page was
+  unloading: …`), or never delivering the rejection.
 
 ## Layout
 

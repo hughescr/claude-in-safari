@@ -23,6 +23,7 @@ import {
     MAX_GIF_TABS,
     MAX_RECORDING_BYTES,
     MAX_RECORDING_MS,
+    MAX_TOTAL_RECORDING_BYTES,
     resetGifStateForTesting
 } from '@/extension/capture';
 import { buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
@@ -908,8 +909,56 @@ describe('gif_creator', () => {
     });
 
     describe('recording size cap', () => {
-        it('is 1,000,000,000 bytes', () => {
-            expect(MAX_RECORDING_BYTES).toBe(1_000_000_000);
+        it('is 2,000,000,000 bytes per recording and 4,000,000,000 over every tab', () => {
+            expect(MAX_RECORDING_BYTES).toBe(2_000_000_000);
+            expect(MAX_TOTAL_RECORDING_BYTES).toBe(4_000_000_000);
+        });
+
+        it('says which cap stopped a recording, in stop_recording and export, and not for one the caller stopped', async () => {
+            const browser = makeBrowser();
+            const timer = makeTimer();
+            const handler = buildGifCreatorHandler({
+                browser, timerApi: timer, frames: makeFramesStub().api, encoder: makeEncoderStub().api, maxRecordingBytes: 10,
+            });
+            await handler({ action: 'start_recording', tabId: 1 });
+            timer.fireOnce();
+            await flushMicrotasks();
+            timer.fireOnce();
+            const exported = await handler({ action: 'export', tabId: 1 });
+            expect(exported.stoppedBy).toBe('max_bytes');
+            expect(exported.limit).toBe(10);
+            const stopped = await handler({ action: 'stop_recording', tabId: 1 });
+            expect(stopped).toMatchObject({ frameCount: 2, stoppedBy: 'max_bytes', limit: 10 });
+            // Reported to the first stop only: the second is the no-op it always was.
+            expect(await handler({ action: 'stop_recording', tabId: 1 })).toEqual({
+                tabId: 1, action: 'stop_recording', frameCount: 0, durationMs: 0, notStarted: true,
+            });
+            // A fresh recording the caller stops carries no reason.
+            await handler({ action: 'start_recording', tabId: 1 });
+            const explicit = await handler({ action: 'stop_recording', tabId: 1 });
+            expect('stoppedBy' in explicit).toBe(false);
+            expect('limit' in explicit).toBe(false);
+        });
+
+        it('stops the tab whose tick finds every recording\'s kept bytes at the total cap, with its own reason', async () => {
+            const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }, { id: 2, windowId: 101 }] });
+            const timer = makeTimer();
+            const handler = buildGifCreatorHandler({
+                browser, timerApi: timer, frames: makeFramesStub().api, maxTotalRecordingBytes: 15,
+            });
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'start_recording', tabId: 2 });
+            // 6 + 6 = 12 bytes kept: tab 1's tick captures (18), tab 2's tick finds the total reached.
+            timer.callbacks[0]?.();
+            await flushMicrotasks();
+            expect(timer.cleared.size).toBe(0);
+            timer.callbacks[1]?.();
+            expect(timer.cleared).toEqual(new Set([2]));
+            const two = await handler({ action: 'stop_recording', tabId: 2 });
+            expect(two).toMatchObject({ frameCount: 1, stoppedBy: 'max_total_bytes', limit: 15 });
+            timer.callbacks[0]?.();
+            const one = await handler({ action: 'stop_recording', tabId: 1 });
+            expect(one).toMatchObject({ frameCount: 2, stoppedBy: 'max_total_bytes', limit: 15 });
         });
 
         it('auto-stops the recording at the next tick once the kept PNGs reach the cap, keeping the frames', async () => {
@@ -1461,6 +1510,7 @@ describe('gif_creator', () => {
         // pushes; the auto-stop tick bailed before its own capture).
         const stopped = await handler({ action: 'stop_recording', tabId: 1 });
         expect(stopped.frameCount).toBe(MAX_FRAMES);
+        expect(stopped).toMatchObject({ stoppedBy: 'max_frames', limit: MAX_FRAMES });
         // No EXTRA timer.clearInterval call from stop_recording — the
         // auto-stop already cleared the timer and stop_recording observes
         // the already-stopped state via `state.recording === false`.
@@ -1500,6 +1550,7 @@ describe('gif_creator', () => {
         expect(stopped.frameCount).toBe(1);
         // durationMs reflects elapsed wall-clock through the auto-stop.
         expect(stopped.durationMs).toBeGreaterThanOrEqual(MAX_RECORDING_MS);
+        expect(stopped).toMatchObject({ stoppedBy: 'max_duration', limit: MAX_RECORDING_MS });
     });
 
     it('start_recording after auto-stop is a clean slate (Pass #10 fix)', async () => {

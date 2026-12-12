@@ -460,11 +460,13 @@ export function installNetworkShim(
 ): () => void {
     // boundary cast: globalThis carries real fetch/XMLHttpRequest at runtime but its TS type describes the full DOM surface; FetchTarget/XhrHostShape are intentionally minimal slices so we route through unknown to hand installers a typed view of just what they need.
     const resolved = target ?? (globalThis as unknown as FetchTarget & XhrHostShape);
+    const teardownUnload = installUnloadWatch(resolved);
     const teardownFetch = installFetchShim(resolved);
     const teardownXhr = installXhrShim(resolved);
     return () => {
         teardownFetch();
         teardownXhr();
+        teardownUnload();
     };
 }
 
@@ -713,6 +715,62 @@ function capText(text: string, max: number): string {
     const last = text[max - 1];
     const cut = last !== undefined && last >= '\uD800' && last <= '\uDBFF' ? max - 1 : max;
     return reflectApply(stringSlice, text, [0, cut]);
+}
+
+/**
+ * Whether the page is being unloaded: `pagehide` fired and no `pageshow` has
+ * followed (a page restored from the back/forward cache shows again). The
+ * browser cancels a document's pending requests as it unloads it, after
+ * `pagehide`; a request that ends then ended because its document went away,
+ * not because it failed ({@link unloadingError}).
+ */
+let pageUnloading = false;
+
+function markPageHidden(): void {
+    pageUnloading = true;
+}
+
+function markPageShown(): void {
+    pageUnloading = false;
+}
+
+/** `error` prefix of a request that ended without a response while the page was unloading; `isPageAbortError` reads the `AbortError` name. */
+const PAGE_UNLOADING_ERROR = 'AbortError: the page was unloading';
+
+/** The `AbortError` name a request's `error` starts with when the page aborted it. */
+const ABORT_ERROR_NAME = 'AbortError';
+
+/**
+ * `error` of a request that ended without a response, as recorded: unchanged
+ * unless the page is unloading, then `AbortError: the page was unloading:
+ * <error>` (capped), unless it is already an abort.
+ */
+function unloadingError(error: string): string {
+    if(!pageUnloading || reflectApply(stringSlice, error, [0, ABORT_ERROR_NAME.length]) === ABORT_ERROR_NAME) {
+        return error;
+    }
+    return capText(`${PAGE_UNLOADING_ERROR}: ${error}`, MAX_ERROR_CHARS);
+}
+
+/**
+ * Track {@link pageUnloading} with capture-phase `pagehide` / `pageshow`
+ * listeners on `target`, through the `addEventListener` and
+ * `removeEventListener` it has at install (the page cannot reach them, and
+ * ours run first). A target without them is not watched. Returns the teardown.
+ */
+function installUnloadWatch(target: FetchTarget): () => void {
+    const add = target.addEventListener;
+    const remove = target.removeEventListener;
+    if(typeof add !== 'function' || typeof remove !== 'function') {
+        return noop;
+    }
+    reflectApply(add, target, ['pagehide', markPageHidden, true]);
+    reflectApply(add, target, ['pageshow', markPageShown, true]);
+    return () => {
+        reflectApply(remove, target, ['pagehide', markPageHidden, true]);
+        reflectApply(remove, target, ['pageshow', markPageShown, true]);
+        markPageShown();
+    };
 }
 
 /** A native getter or method captured at install; only ever invoked via `Reflect.apply`. */
@@ -2098,12 +2156,12 @@ function captureResponse(natives: FetchNatives, call: FetchCall, response: unkno
 }
 
 function captureRejection(natives: FetchNatives, call: FetchCall, reason: unknown): void {
-    void finishRejected(call, describeError(natives, reason), natives.now() - call.start);
+    void finishRejected(call, unloadingError(describeError(natives, reason)), natives.now() - call.start);
 }
 
 function captureSyncThrow(natives: FetchNatives, call: FetchCall, error: unknown): void {
     cancelRequestClone(natives, call);
-    void finishRejected(call, describeError(natives, error), natives.now() - call.start);
+    void finishRejected(call, unloadingError(describeError(natives, error)), natives.now() - call.start);
 }
 
 /**
@@ -2783,7 +2841,7 @@ function captureXhrCompletion(xhr: XhrInstance, state: XhrPrivateState): void {
         }
     }
     if(typeof xhr.status === 'number' && xhr.status === 0) {
-        entry.error = xhrEndError(state.endedBy);
+        entry.error = unloadingError(xhrEndError(state.endedBy));
     }
     dispatchCaptured('network', entry);
 }

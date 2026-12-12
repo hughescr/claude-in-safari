@@ -848,6 +848,27 @@ final class PageDiffDispatchTests: XCTestCase {
         .object(["url": .string("https://page.test/"), "tabId": .int(tab)])
     }
 
+    /// What a `browser_batch` reports for one kind of one tab: the list of
+    /// that tab's object, with its `tabId`.
+    private func batchValue(_ value: JSONValue, tab: Int64) -> JSONValue {
+        guard case var .object(obj) = value else { return value }
+        obj["tabId"] = .int(tab)
+        return .array([.object(obj)])
+    }
+
+    /// `count` console entries of `size` bytes of text each.
+    private func consoleEntries(_ count: Int, size: Int = 20, label: String = "e") -> [JSONValue] {
+        (0..<count).map { index in
+            .object(["level": .string("error"), "text": .string("\(label)\(index):" + String(repeating: "x", count: size))])
+        }
+    }
+
+    /// The text bytes the activity fields of `result` add to a reply.
+    private func activityBytes(_ result: JSONValue) -> Int {
+        guard case let .object(obj) = result else { return 0 }
+        return ToolDispatcher.fieldBytes(obj.filter { ToolDispatcher.activityFieldNames.contains($0.key) })
+    }
+
     /// One acting call: the "after" snapshot hop sends the "before" hop's
     /// cursor and its report goes in the result beside `pageDiff`, as the
     /// extension sent it; no extra hop.
@@ -914,18 +935,391 @@ final class PageDiffDispatchTests: XCTestCase {
 
     /// The fields: one tab read, each kind's object as sent; several, an
     /// array of those objects with `tabId`, for the tabs that have the kind.
-    func testActivity_resultFields() {
+    func testActivity_fittedFields() {
         let boom: [String: JSONValue] = ["entries": .array([.object(["level": .string("error"), "text": .string("boom")])])]
         let tabs: [ToolDispatcher.PageActivity.Tab] = [.init(tabId: 12, fields: ["consoleMessages": .object(boom)])]
-        XCTAssertEqual(ToolDispatcher.PageActivity(tabs: tabs, grouped: false).resultFields,
+        let limit = ToolDispatcher.maxActivityBytes
+        XCTAssertEqual(ToolDispatcher.PageActivity(tabs: tabs, grouped: false).fitted(limit: limit),
                        ["consoleMessages": .object(boom)])
         var tagged = boom
         tagged["tabId"] = .int(12)
-        XCTAssertEqual(ToolDispatcher.PageActivity(tabs: tabs, grouped: true).resultFields,
+        XCTAssertEqual(ToolDispatcher.PageActivity(tabs: tabs, grouped: true).fitted(limit: limit),
                        ["consoleMessages": .array([.object(tagged)])])
-        XCTAssertNil(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [12: .init(), 15: .init()]))
-        XCTAssertEqual(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [15: .init(.object(["consoleMessages": .object(boom)]))]),
-                       ToolDispatcher.PageActivity(tabs: [.init(tabId: 15, fields: ["consoleMessages": .object(boom)])], grouped: true))
+        XCTAssertNil(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [12: .init(), 15: .init()], grouped: true))
+        XCTAssertEqual(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [15: .init(.object(["consoleMessages": .object(boom)]))],
+                                                   grouped: false),
+                       ToolDispatcher.PageActivity(tabs: [.init(tabId: 15, fields: ["consoleMessages": .object(boom)])], grouped: false))
+    }
+
+    // MARK: - Activity report size
+
+    /// One entry is cut, on a character boundary, until its encoded JSON is
+    /// within the bound: escapes and non-ASCII count as the bytes they
+    /// encode to, and a cut is marked with `…`.
+    func testActivity_entryIsBoundedAsEncodedBytes() {
+        func bound(_ text: String, max: Int = 120) -> JSONValue {
+            ToolDispatcher.boundedActivityEntry(.object(["level": .string("error"), "text": .string(text)]), maxBytes: max)
+        }
+        func size(_ value: JSONValue) -> Int { MCPServer.jsonData(value).count }
+        let small: JSONValue = .object(["level": .string("error"), "text": .string("short")])
+        XCTAssertEqual(bound("short"), small)
+        for text in [String(repeating: "x", count: 500),
+                     String(repeating: "\n", count: 500),            // each escapes to 2 bytes
+                     String(repeating: "\u{1}", count: 500),         // each escapes to 6 bytes
+                     String(repeating: "é", count: 500),             // 2 bytes
+                     String(repeating: "👍🏽", count: 200),            // a character of 8 bytes
+                     String(repeating: "a\u{301}", count: 300)] {    // combining marks stay with their base
+            let cut = bound(text)
+            XCTAssertLessThanOrEqual(size(cut), 120, text.prefix(4).debugDescription)
+            guard case let .object(obj) = cut, case let .string(kept)? = obj["text"] else { return XCTFail("shape") }
+            XCTAssertTrue(kept.hasSuffix("…"))
+            XCTAssertTrue(text.hasPrefix(String(kept.dropLast())), "a prefix of the text, on a character boundary")
+            // The longest that fits: one more character would not.
+            let longer = String(text.prefix(kept.count)) + "…"
+            XCTAssertGreaterThan(size(.object(["level": .string("error"), "text": .string(longer)])), 120)
+        }
+    }
+
+    /// A request entry: the longest of its strings is cut first; the status stays.
+    func testActivity_requestEntryCutsTheLongestString() {
+        let entry: JSONValue = .object(["method": .string("GET"), "url": .string("https://page.test/" + String(repeating: "p", count: 900)),
+                                        "error": .string("TypeError: Load failed")])
+        guard case let .object(cut) = ToolDispatcher.boundedActivityEntry(entry), case let .string(url)? = cut["url"] else {
+            return XCTFail("shape")
+        }
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(.object(cut)).count, ToolDispatcher.maxActivityEntryBytes)
+        XCTAssertTrue(url.hasPrefix("https://page.test/ppp") && url.hasSuffix("…"))
+        XCTAssertEqual(cut["method"], .string("GET"))
+        XCTAssertEqual(cut["error"], .string("TypeError: Load failed"))
+    }
+
+    /// The reviewer's case: a 49,000-byte result with 10 errors and 10 failed
+    /// requests of long text. The activity is reserved first, the result is
+    /// fitted into what is left, and the reply stays within 50,000 bytes.
+    func testActivity_overTheInlineLimit_resultIsFiledAndTheReplyHoldsTheLimit() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        let requests: [JSONValue] = (0..<10).map { index in
+            .object(["method": .string("GET"), "url": .string("https://page.test/\(index)/" + String(repeating: "u", count: 290)),
+                     "error": .string(String(repeating: "\n", count: 290))])
+        }
+        fake.activity[7] = [
+            "consoleMessages": .object(["entries": .array(consoleEntries(10, size: 290)), "total": .int(10)]),
+            "failedRequests": .object(["entries": .array(requests)])
+        ]
+        fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "r", count: 49_000)), "method": .string("eval")])
+        let result = try await makeDispatcher(fake).call(name: "javascript_tool", params: .object([
+            "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)]))
+        XCTAssertLessThanOrEqual(activityBytes(result), ToolDispatcher.maxActivityBytes)
+        XCTAssertGreaterThan(activityBytes(result), 0)
+        XCTAssertLessThanOrEqual(ToolDispatcher.replyTextBytes(of: result), ToolDispatcher.maxInlineTextBytes)
+        XCTAssertNotNil(field(result, "fullOutputPath"), "the result did not fit what the activity left, so it is filed")
+        XCTAssertNil(field(result, "result"))
+        XCTAssertNotNil(field(result, "consoleMessages"), "and the report stays inline")
+    }
+
+    /// Entries that do not all fit the reply's activity bound: each kind
+    /// shows fewer, in rounds, and says so with `total` and `note`; the
+    /// bound counts the encoded bytes of the fields.
+    func testActivity_entriesOverTheBound_showFewerWithTotalAndNote() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        let requests: [JSONValue] = (0..<10).map { index in
+            .object(["method": .string("GET"), "url": .string("https://page.test/\(index)/" + String(repeating: "u", count: 280)),
+                     "status": .int(500)])
+        }
+        fake.activity[7] = [
+            "consoleMessages": .object(["entries": .array(consoleEntries(10, size: 280)), "total": .int(25),
+                                        "note": .string("first 10 shown; use read_console_messages for the rest")]),
+            "failedRequests": .object(["entries": .array(requests)])
+        ]
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.activityByteLimit = 2_000
+        let result = try await dispatcher.call(name: "form_input", params: formInput())
+        XCTAssertLessThanOrEqual(activityBytes(result), 2_000)
+        guard case let .object(console)? = field(result, "consoleMessages"), case let .array(shownConsole)? = console["entries"],
+              case let .object(failed)? = field(result, "failedRequests"), case let .array(shownFailed)? = failed["entries"] else {
+            return XCTFail("shape: \(result)")
+        }
+        XCTAssertEqual(console["total"], .int(25), "the extension's total is kept")
+        XCTAssertEqual(console["note"], .string("first \(shownConsole.count) shown; use read_console_messages for the rest"))
+        XCTAssertEqual(failed["total"], .int(10))
+        XCTAssertEqual(failed["note"], .string("first \(shownFailed.count) shown; use read_network_requests for the rest"))
+        XCTAssertLessThan(shownConsole.count, 10)
+        XCTAssertLessThan(shownFailed.count, 10)
+        XCTAssertGreaterThan(shownConsole.count, 0)
+        XCTAssertLessThanOrEqual(abs(shownConsole.count - shownFailed.count), 1, "the kinds are filled in rounds")
+    }
+
+    /// The default bound is 8,000 bytes; a report of 20 maximal entries is
+    /// held to it.
+    func testActivity_defaultBound_isEightThousandBytes() async throws {
+        XCTAssertEqual(ToolDispatcher.maxActivityBytes, 8_000)
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = [
+            "consoleMessages": .object(["entries": .array(consoleEntries(10, size: 590)), "total": .int(10)]),
+            "failedRequests": .object(["entries": .array(consoleEntries(10, size: 590))])
+        ]
+        let result = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+        XCTAssertLessThanOrEqual(activityBytes(result), 8_000)
+        XCTAssertGreaterThan(activityBytes(result), 7_000, "the bound is used, not undershot")
+    }
+
+    /// A batch over many tabs: the report holds the bound, every tab that fits
+    /// is listed, and the tabs that do not are summarised in one element per
+    /// kind (no entries, the first such tab's id, the sum of their totals).
+    func testActivity_manyTabsInABatch_areBoundedAndSummarised() async throws {
+        var answers: [Int64: [Answer]] = [:]
+        var activity: [Int64: [String: JSONValue]] = [:]
+        var steps: [JSONValue] = []
+        let tabCount = 200
+        for tab in Int64(1)...Int64(tabCount) {
+            answers[tab] = [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]
+            activity[tab] = ["consoleMessages": .object(["entries": .array(consoleEntries(3, size: 100)), "total": .int(3)])]
+            steps.append(formInputStep(tab: tab))
+        }
+        let fake = FakeExtension(answers)
+        fake.cursors = true
+        fake.activity = activity
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array(steps)]))
+        XCTAssertLessThanOrEqual(activityBytes(result), ToolDispatcher.maxActivityBytes)
+        guard case let .array(list)? = field(result, "consoleMessages"), case let .object(last)? = list.last else {
+            return XCTFail("shape: \(result)")
+        }
+        XCTAssertTrue(list.allSatisfy { if case let .object(o) = $0 { return o["tabId"] != nil } else { return false } })
+        XCTAssertEqual(last["entries"], .array([]))
+        guard case let .string(note)? = last["note"], case let .int(total)? = last["total"], case let .int(firstOmitted)? = last["tabId"] else {
+            return XCTFail("summary shape: \(last)")
+        }
+        XCTAssertTrue(note.contains("none shown for this tab and "), note)
+        XCTAssertTrue(note.hasSuffix("use read_console_messages for each"), note)
+        let omitted = tabCount - Int(firstOmitted) + 1
+        XCTAssertGreaterThan(omitted, 1)
+        XCTAssertEqual(Int(total), omitted * 3, "the summary's total is the sum over the tabs it stands for")
+        XCTAssertEqual(list.count, Int(firstOmitted), "the tabs before it are listed one each, in order")
+    }
+
+    /// The batch reply ceiling holds with activity for many tabs, both when
+    /// the batch is sent and when it is saved whole (its stand-in keeps the
+    /// bounded report).
+    func testActivity_manyTabsInABatch_replyStaysWithinTheCeiling() async throws {
+        for bulky in [false, true] {
+            var answers: [Int64: [Answer]] = [:]
+            var activity: [Int64: [String: JSONValue]] = [:]
+            var steps: [JSONValue] = []
+            for tab in Int64(1)...60 {
+                answers[tab] = [.page(Page(lines: checkbox)), .page(Page(lines: checked))]
+                activity[tab] = [
+                    "consoleMessages": .object(["entries": .array(consoleEntries(10, size: 280, label: "t\(tab)-")), "total": .int(10)]),
+                    "failedRequests": .object(["entries": .array(consoleEntries(10, size: 280))])
+                ]
+                steps.append(formInputStep(tab: tab))
+            }
+            let fake = FakeExtension(answers)
+            fake.cursors = true
+            fake.activity = activity
+            fake.results["form_input"] = .object(["value": .string(String(repeating: "v", count: bulky ? 3_000 : 10))])
+            let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array(steps)]))
+            XCTAssertEqual(field(result, "fullOutputPath") != nil, bulky, "bulky=\(bulky)")
+            XCTAssertLessThanOrEqual(activityBytes(result), ToolDispatcher.maxActivityBytes, "bulky=\(bulky)")
+            XCTAssertLessThanOrEqual(MCPServer.replyTextBytes(toolName: "browser_batch", result: result),
+                                     ToolDispatcher.maxBatchReplyTextBytes, "bulky=\(bulky)")
+        }
+    }
+
+    /// Activity's reserved bytes shrink what the result may use: the same
+    /// result is sent whole with no report and filed with one.
+    func testActivity_reservedBeforeTheResultIsFitted() async throws {
+        func run(report: Bool) async throws -> JSONValue {
+            let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+            fake.cursors = true
+            if report { fake.activity[7] = ["consoleMessages": .object(["entries": .array(consoleEntries(4, size: 100))])] }
+            fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "r", count: 800))])
+            let dispatcher = try makeDispatcher(fake)
+            dispatcher.inlineTextLimit = 1_000
+            return try await dispatcher.call(name: "javascript_tool", params: .object([
+                "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)]))
+        }
+        let without = try await run(report: false)
+        XCTAssertNotNil(field(without, "result"))
+        XCTAssertNil(field(without, "fullOutputPath"))
+        let with = try await run(report: true)
+        XCTAssertNil(field(with, "result"), "the report took the room the result needed")
+        XCTAssertNotNil(field(with, "fullOutputPath"))
+        XCTAssertNotNil(field(with, "consoleMessages"))
+    }
+
+    // MARK: - Shape by call kind
+
+    /// A single acting call or `navigate` gets the one tab's object; a batch
+    /// always gets the list with `tabId` on every item, whatever the number
+    /// of tabs.
+    func testActivity_shapeFollowsTheKindOfCallNotTheTabCount() async throws {
+        let single = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        single.cursors = true
+        single.activity[7] = ["consoleMessages": twoErrors]
+        let one = try await makeDispatcher(single).call(name: "form_input", params: formInput())
+        XCTAssertEqual(field(one, "consoleMessages"), twoErrors)
+
+        let batch = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        batch.cursors = true
+        batch.activity[7] = ["consoleMessages": twoErrors]
+        let oneTabBatch = try await makeDispatcher(batch).call(name: "browser_batch", params: .object([
+            "actions": .array([formInputStep(tab: 7)])]))
+        XCTAssertEqual(field(oneTabBatch, "consoleMessages"), batchValue(twoErrors, tab: 7))
+    }
+
+    // MARK: - A failed action
+
+    /// A failing single call carries the report, under the same field names,
+    /// in its error's `data`, beside the data it had; the hops are
+    /// cursor-only, and there is no "after" snapshot.
+    func testActivity_failedCall_errorDataCarriesTheReport() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors, "failedRequests": oneFailure]
+        fake.failures["form_input"] = .toolError(.refStale, "stale ref", nil, .object(["ref": .string("ref_3")]))
+        do {
+            _ = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+            XCTFail("expected the action's error")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.code, .refStale)
+            XCTAssertEqual(error.message, "stale ref")
+            XCTAssertEqual(error.data, .object(["ref": .string("ref_3"), "consoleMessages": twoErrors, "failedRequests": oneFailure]))
+        }
+        XCTAssertEqual(fake.events, ["snapshot 7", "form_input", "activity 7 since"])
+        XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1")])
+    }
+
+    /// An error with no data gets an object of the report; one whose code
+    /// is not a `toolError` keeps its code and message.
+    func testActivity_failedCall_errorWithoutData_andOtherErrorKinds() async throws {
+        let fake = FakeExtension([:])
+        fake.cursors = true
+        fake.activity[3] = ["consoleMessages": twoErrors]
+        fake.failures["navigate"] = .toolError(.invalidParams, "bad url", "native_bridge", nil)
+        do {
+            _ = try await makeDispatcher(fake).call(name: "navigate", params: navigate(tab: 3))
+            XCTFail("expected the action's error")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.data, .object(["consoleMessages": twoErrors]))
+            XCTAssertEqual(error.requires, "native_bridge")
+        }
+        fake.failures["navigate"] = .mailboxTimeout("Tool navigate did not respond within 30s")
+        do {
+            _ = try await makeDispatcher(fake).call(name: "navigate", params: navigate(tab: 3))
+            XCTFail("expected the action's error")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.code, .mailboxTimeout)
+            XCTAssertEqual(error.message, "Tool navigate did not respond within 30s")
+            XCTAssertEqual(error.data, .object(["consoleMessages": twoErrors]))
+        }
+    }
+
+    /// An error whose data is not an object, or whose hops report nothing, is
+    /// thrown as it is.
+    func testActivity_failedCall_nothingToAddLeavesTheErrorAlone() async throws {
+        let quiet = FakeExtension([7: [.page(Page(lines: checkbox))]])
+        quiet.cursors = true
+        quiet.failures["form_input"] = .toolError(.refStale, "stale ref", nil, .string("text data"))
+        quiet.activity[7] = ["consoleMessages": twoErrors]
+        do {
+            _ = try await makeDispatcher(quiet).call(name: "form_input", params: formInput())
+            XCTFail("expected the action's error")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.data, .string("text data"))
+        }
+        let silent = FakeExtension([7: [.page(Page(lines: checkbox))]])
+        silent.cursors = true
+        silent.failures["form_input"] = .toolError(.refStale, "stale ref", nil, nil)
+        do {
+            _ = try await makeDispatcher(silent).call(name: "form_input", params: formInput())
+            XCTFail("expected the action's error")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertNil(error.data)
+        }
+    }
+
+    /// The report fits what `boundedErrorData` leaves after the error's own
+    /// data, so the bound never turns the data into text; with no room there
+    /// is no report.
+    func testActivity_failedCall_reportFitsTheErrorDataBound() async throws {
+        func run(ownBytes: Int) async throws -> ToolDispatcher.DispatchError {
+            let fake = FakeExtension([7: [.page(Page(lines: checkbox))]])
+            fake.cursors = true
+            fake.activity[7] = [
+                "consoleMessages": .object(["entries": .array(consoleEntries(10, size: 290)), "total": .int(10)]),
+                "failedRequests": .object(["entries": .array(consoleEntries(10, size: 290))])
+            ]
+            fake.failures["form_input"] = .toolError(.refStale, "stale", nil, .object(["pad": .string(String(repeating: "p", count: ownBytes))]))
+            do {
+                _ = try await makeDispatcher(fake).call(name: "form_input", params: formInput())
+            } catch let error as ToolDispatcher.DispatchError {
+                return error
+            }
+            throw XCTSkip("no error")
+        }
+        let roomy = try await run(ownBytes: 100)
+        let data = try XCTUnwrap(roomy.data)
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(data).count, ToolDispatcher.maxErrorTextBytes)
+        XCTAssertEqual(ToolDispatcher.boundedErrorData(data), data, "kept as an object")
+        guard case let .object(obj) = data else { return XCTFail("shape") }
+        XCTAssertNotNil(obj["consoleMessages"])
+        let full = try await run(ownBytes: 3_950)
+        XCTAssertEqual(full.data.map { MCPServer.jsonData($0).count <= ToolDispatcher.maxErrorTextBytes }, true)
+        guard case let .object(fullObj)? = full.data else { return XCTFail("shape") }
+        XCTAssertNil(fullObj["consoleMessages"], "no room left for a report")
+    }
+
+    /// A failing hop never masks the action's error; cancellation during it
+    /// propagates.
+    func testActivity_failedCall_aFailingHopNeverMasksTheError_cancellationPropagates() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors]
+        fake.failures["form_input"] = .toolError(.refStale, "stale ref", nil, nil)
+        let dispatcher = try makeDispatcher(fake)
+        let answer = fake.handle
+        dispatcher.dispatchViaSafariOverride = { name, params in
+            if case let .object(obj) = params, obj["_activitySince"] != nil {
+                throw ToolDispatcher.DispatchError.mailboxTimeout("Tool read_page did not respond within 8s")
+            }
+            return try answer(name, params)
+        }
+        do {
+            _ = try await dispatcher.call(name: "form_input", params: formInput())
+            XCTFail("expected the action's error")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.code, .refStale, "the hop's timeout did not replace the action's error")
+            XCTAssertNil(error.data)
+        }
+        dispatcher.dispatchViaSafariOverride = { name, params in
+            if case let .object(obj) = params, obj["_activitySince"] != nil { throw CancellationError() }
+            return try answer(name, params)
+        }
+        do {
+            _ = try await dispatcher.call(name: "form_input", params: formInput())
+            XCTFail("expected cancellation")
+        } catch is CancellationError {}
+    }
+
+    /// A failed `browser_batch` step is not a failed call: the batch returns
+    /// its stop entry, and its one report covers the batch up to the failure.
+    func testActivity_batchStoppedAtAStep_reportCoversTheBatchUpToTheFailure() async throws {
+        let fake = FakeExtension([4: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        fake.cursors = true
+        fake.activity[4] = ["failedRequests": oneFailure]
+        fake.failures["javascript_tool"] = .toolError(.invalidParams, "bad", nil, nil)
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([
+            formInputStep(tab: 4),
+            .object(["name": .string("javascript_tool"), "input": .object([
+                "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(4)])]),
+            formInputStep(tab: 4)
+        ])]))
+        XCTAssertEqual(field(result, "stoppedAt"), .int(1))
+        XCTAssertEqual(field(result, "failedRequests"), batchValue(oneFailure, tab: 4))
+        XCTAssertEqual(pageDiff(result), checkboxDiff)
     }
 
     /// `navigate` has no diff and keeps none, but reports activity: a
@@ -965,7 +1359,7 @@ final class PageDiffDispatchTests: XCTestCase {
             .object(["name": .string("find"), "input": .object(["query": .string("x"), "tabId": .int(3)])])
         ])]))
         XCTAssertEqual(fake.events, ["activity 3", "navigate", "find", "activity 3 since"])
-        XCTAssertEqual(field(result, "failedRequests"), oneFailure)
+        XCTAssertEqual(field(result, "failedRequests"), batchValue(oneFailure, tab: 3))
         XCTAssertNil(field(result, "pageDiff"))
     }
 
@@ -983,7 +1377,7 @@ final class PageDiffDispatchTests: XCTestCase {
         ])]))
         XCTAssertEqual(fake.events, ["snapshot 7", "navigate", "form_input", "activity 7 since"])
         XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1")])
-        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+        XCTAssertEqual(field(result, "consoleMessages"), batchValue(twoErrors, tab: 7))
         XCTAssertEqual(pageDiff(result), "[diff skipped: the tab reports no URL (a new tab, or a site the extension has no access to)]")
     }
 
@@ -1102,7 +1496,7 @@ final class PageDiffDispatchTests: XCTestCase {
             "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)])])
         let result = try await dispatcher.call(name: "browser_batch", params: .object(["actions": .array([step, step, step])]))
         XCTAssertEqual(field(result, "steps"), .int(3), "the batch is saved whole: \(result)")
-        XCTAssertEqual(field(result, "consoleMessages"), twoErrors)
+        XCTAssertEqual(field(result, "consoleMessages"), batchValue(twoErrors, tab: 7))
     }
 
     /// A client cannot send the activity sentinels either.

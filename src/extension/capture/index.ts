@@ -33,5 +33,6 @@ export {
     MAX_GIF_TABS,
     MAX_RECORDING_BYTES,
     MAX_RECORDING_MS,
+    MAX_TOTAL_RECORDING_BYTES,
     resetGifStateForTesting
 } from './gif-creator';

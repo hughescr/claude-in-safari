@@ -232,11 +232,14 @@ extension ToolDispatcher {
     /// after instead, and so does a tab of `tabs` whose "before" snapshot
     /// failed but returned a cursor. When a request would first have to
     /// launch Safari (`wouldColdLaunchSafari`), no hop is sent and `pageDiff`
-    /// says so. An action error is thrown unchanged, with no "after" hop;
-    /// cancellation is thrown wherever it lands.
+    /// says so. An action error is thrown with no "after" snapshot and no
+    /// diff, but with the activity report of the tabs that have a cursor in
+    /// its `data` (`errorWithActivity`); cancellation is thrown wherever it
+    /// lands.
     ///
     /// `isBatch`: a tab whose "before" hop found no such tab (one created
-    /// inside the batch) is left out of the diff instead of reported.
+    /// inside the batch) is left out of the diff instead of reported, and the
+    /// activity report is grouped by tab however many tabs it has.
     func runWithPageDiff(tool: String, tabs: [Int64], activityTabs: [Int64] = [], isBatch: Bool,
                          action: () async throws -> JSONValue) async throws -> (JSONValue, PageDiffReport?, PageActivity?) {
         guard pageDiffEnabled, !(tabs.isEmpty && activityTabs.isEmpty) else { return (try await action(), nil, nil) }
@@ -256,12 +259,17 @@ extension ToolDispatcher {
             if let cursor = try await takeActivity(tabId: tabId, since: nil).cursor { cursors.append((tabId, cursor)) }
         }
         let beforeMs = clock.lap()
-        let result = try await action()
+        let result: JSONValue
+        do {
+            result = try await action()
+        } catch let error as DispatchError {
+            throw try await errorWithActivity(error, cursors: cursors, isBatch: isBatch)
+        }
         let actionMs = clock.lap()
         let (after, hops) = try await takeAfterHops(before: before, cursors: cursors)
         let afterMs = clock.lap()
         let report = Self.pageDiffReport(before: before, after: after, isBatch: isBatch)
-        let activity = Self.pageActivity(tabs: cursors.map(\.tabId), hops: hops)
+        let activity = Self.pageActivity(tabs: cursors.map(\.tabId), hops: hops, grouped: isBatch)
         let diffMs = clock.lap()
         pageDiffLogger.info("""
             \(tool, privacy: .public) tabs=\(tabs.count)+\(activityTabs.count) before=\(beforeMs, format: .fixed(precision: 1))ms \
@@ -270,6 +278,28 @@ extension ToolDispatcher {
             activityTabs=\(activity?.tabs.count ?? 0)
             """)
         return (result, report, activity)
+    }
+
+    /// `error` (the action's) with the activity report of the tabs that have
+    /// a cursor in its `data`, under the same field names a result uses: a
+    /// cursor-only hop per tab (`takeActivity`, at most `snapshotTimeout`
+    /// each; no tree walk), reported for the interval up to now. The report
+    /// is fitted to what is left of `maxErrorTextBytes` after the error's own
+    /// data, the size `boundedErrorData` allows, so the bound never turns it
+    /// into text. A hop that fails gives no report; the original error is
+    /// always the one thrown, whatever happens here, except for cancellation,
+    /// which propagates.
+    private func errorWithActivity(_ error: DispatchError, cursors: [(tabId: Int64, cursor: JSONValue)],
+                                   isBatch: Bool) async throws -> DispatchError {
+        guard !cursors.isEmpty else { return error }
+        var hops: [Int64: HopActivity] = [:]
+        for (tabId, cursor) in cursors {
+            hops[tabId] = try await takeActivity(tabId: tabId, since: cursor)
+        }
+        guard let activity = Self.pageActivity(tabs: cursors.map(\.tabId), hops: hops, grouped: isBatch) else { return error }
+        let ownBytes = error.data.map { MCPServer.jsonData($0).count } ?? "{}".utf8.count
+        let room = min(activityByteLimit, Self.maxErrorTextBytes - ownBytes)
+        return error.addingActivity(activity.fitted(limit: room))
     }
 
     /// The "after" hops: a snapshot hop (carrying `_activitySince`) for each

@@ -5,7 +5,8 @@
  * The contract (`docs/PROTOCOL.md` "Result data: console and request
  * activity"): the result carries `consoleMessages` (console warnings and
  * errors) and `failedRequests` (page requests answered 400 or more, or failed
- * outright; not ones the page aborted) recorded for the tab between the
+ * outright; not ones the page aborted, nor ones cancelled by the page
+ * unloading) recorded for the tab between the
  * "before" and "after" reads of the call, each `{ entries, total?, note? }`,
  * and neither field when there is nothing to report. Reading them clears
  * nothing: `read_console_messages` still returns the entry.
@@ -69,6 +70,23 @@ gatedDescribe('console and request activity', () => {
             expect(data.consoleMessages).toBeUndefined();
             expect(data.failedRequests).toBeUndefined();
         }, `${getBaseUrl()}/activity?case=quiet`);
+    });
+
+    gatedIt('a click that follows a link while a request of the page is still pending does not report that request as failed', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Activity Unload');
+            const ref = await refByElementId(tabId, 'away');
+            const data = expectOk(await getClient().callTool('browser_batch', {
+                actions: [
+                    { name: 'computer', input: { action: 'left_click', ref, tabId } },
+                    { name: 'computer', input: { action: 'wait', duration: 1, tabId } },
+                ],
+            })) as ActivityData;
+            // The navigation cancelled the old page's pending fetch: the page did that, not a failure.
+            expect(data.failedRequests).toBeUndefined();
+            expect(data.consoleMessages).toBeUndefined();
+            await waitForTitle(tabId, 'E2E Basic Page 2');
+        }, `${getBaseUrl()}/activity-unload`);
     });
 
     gatedIt('navigate of a new tab to a page that logs an error while it loads reports it, with no pageDiff', async () => {

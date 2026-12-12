@@ -169,6 +169,20 @@ const ACTIVITY_HTML = htmlDoc(
 <p id="status">idle</p>`
 );
 
+// /activity-unload starts a fetch of a path the server never answers
+// (`HANGING_PATH`), and has a link to another page: following the link
+// cancels the pending request by tearing its document down.
+const ACTIVITY_UNLOAD_HTML = htmlDoc(
+    'E2E Activity Unload',
+    '',
+    `<h1>Activity unload fixture</h1>
+<a id="away" href="/basic2">Away</a>
+<script>fetch(location.origin + '/e2e-activity-hang').catch(function () {});</script>`
+);
+
+/** The path the server never answers: a request for it stays pending until its client goes away. */
+const HANGING_PATH = '/e2e-activity-hang';
+
 // /activity-load logs an error while it loads.
 const ACTIVITY_LOAD_HTML = htmlDoc(
     'E2E Activity Load',
@@ -570,6 +584,7 @@ const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
     ['/console', CONSOLE_HTML],
     ['/activity', ACTIVITY_HTML],
     ['/activity-load', ACTIVITY_LOAD_HTML],
+    ['/activity-unload', ACTIVITY_UNLOAD_HTML],
     ['/click', CLICK_HTML],
     ['/scroll', SCROLL_HTML],
     ['/batch', BATCH_HTML],
@@ -631,6 +646,12 @@ export class FixtureServer {
                 // actual bound host:port (and avoids reading `this.server`
                 // before the Bun.serve() assignment completes).
                 const origin = url.origin;
+                if(url.pathname === HANGING_PATH) {
+                    // Never settles: `stop(true)` ends the connection.
+                    return new Promise<Response>(() => {
+                        // pending on purpose
+                    });
+                }
                 return routeResponse(url, origin) ?? new Response('not found', {
                     status:  404,
                     headers: { 'Cache-Control': 'no-store' },

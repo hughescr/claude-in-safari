@@ -86,17 +86,36 @@ final class RunningApplicationProbeTests: XCTestCase {
         XCTAssertEqual(probe.read(), .listed(pid: 42))
     }
 
-    /// The kernel confirms the process exists but will not name it (the
-    /// name read failed): the pid counts.
-    func testRememberedPidWithUnreadableNameCountsAsRunning() {
+    /// The kernel refuses to name processes at all (the lookup failed, its
+    /// errno recorded): the live pid counts by itself, and the refusal is
+    /// logged once.
+    func testRememberedPidTheKernelRefusesToNameCountsAsRunning() {
         let script = Script()
         let probe = script.makeProbe()
         script.listed = [42]
         _ = probe.read()
         script.listed = []
-        script.pidStates = [42: .alive(name: nil)]
+        script.pidStates = [42: .aliveNameDenied(errno: EPERM)]
+        XCTAssertEqual(probe.read(), .unlistedButAlive(pid: 42))
         XCTAssertEqual(probe.read(), .unlistedButAlive(pid: 42))
         XCTAssertEqual(script.tableReads, 0)
+        XCTAssertEqual(script.logs.filter { $0.contains("refuses to name it (errno \(EPERM))") }.count, 1)
+    }
+
+    /// The kernel names processes (it names others) but gives no name for the
+    /// remembered pid: that process is gone, so the table is searched, and the
+    /// pid is forgotten.
+    func testRememberedPidWithNoNameFromAKernelThatNamesProcessesFallsThroughToTheTable() {
+        let script = Script()
+        let probe = script.makeProbe()
+        script.listed = [42]
+        _ = probe.read()
+        script.listed = []
+        script.pidStates = [42: .gone]
+        script.table = .processes([safari(77)])
+        XCTAssertEqual(probe.read(), .foundInKernelTable(pid: 77))
+        XCTAssertEqual(script.tableReads, 1)
+        XCTAssertEqual(script.pidStateAsks, [42])
     }
 
     /// Safari quit for real: its pid is gone and the table has no Safari. Not
@@ -215,7 +234,7 @@ final class RunningApplicationProbeTests: XCTestCase {
 
         script.listed = []
         script.table = .denied(errno: EPERM)
-        script.pidStates = [42: .alive(name: nil)]
+        script.pidStates = [42: .aliveNameDenied(errno: EPERM)]
         XCTAssertEqual(probe.read(), .unlistedButAlive(pid: 42))
 
         script.pidStates = [42: .gone]
@@ -282,7 +301,26 @@ final class RunningApplicationProbeTests: XCTestCase {
     func testStateOfThisProcessIsAliveWithItsName() {
         let state = KernelProcessTable.state(of: getpid())
         guard case .alive(let name) = state else { return XCTFail("\(state)") }
-        XCTAssertFalse(try XCTUnwrap(name).isEmpty)
+        XCTAssertFalse(name.isEmpty)
+    }
+
+    /// What the kernel's entry for a live pid says: its name; a failed lookup
+    /// is a live process that is not named (errno kept); no entry, or a
+    /// zombie, is gone.
+    func testStateOfALivePidFollowsTheKernelEntry() {
+        var named = kinfo_proc()
+        named.kp_proc.p_stat = Int8(SRUN)
+        withUnsafeMutablePointer(to: &named.kp_proc.p_comm) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 17) { _ = strlcpy($0, "Safari", 17) }
+        }
+        var zombie = named
+        zombie.kp_proc.p_stat = Int8(SZOMB)
+        let me = getpid()
+        XCTAssertEqual(KernelProcessTable.state(of: me) { _ in .success(named) }, .alive(name: "Safari"))
+        XCTAssertEqual(KernelProcessTable.state(of: me) { _ in .failure(.init(code: EPERM)) }, .aliveNameDenied(errno: EPERM))
+        XCTAssertEqual(KernelProcessTable.state(of: me) { _ in .success(nil) }, .gone)
+        XCTAssertEqual(KernelProcessTable.state(of: me) { _ in .success(zombie) }, .gone)
+        XCTAssertEqual(KernelProcessTable.state(of: Int32.max) { _ in .success(named) }, .gone, "kill says no such process")
     }
 
     /// `kill(pid, 0)` answers `EPERM` for a process of another owner, which
