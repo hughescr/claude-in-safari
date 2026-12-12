@@ -701,6 +701,10 @@ Expected:
   `computer` `wait`: `pageDiff` is `[diff skipped: the tab reports no URL (a
   new tab, or a site the extension has no access to)]`, and a `find` on a page before and after the batch issues ref
   numbers close together (no jump of about 106,000).
+- `read_page` and `find` on a new tab (`tabs_create`, before any `navigate`):
+  each fails with `invalid_state` (`data.reason` `no_page`), and a `find` on a
+  page before and after issues ref numbers close together (no jump of about
+  106,000, nor of 20).
 - `javascript_tool` running `history.pushState({}, "", "?route=2")` (or
   `location.hash = "x"`) and adding an element: `pageDiff` is a diff with the
   element's `+ ` line, not a skip note.

@@ -9,7 +9,7 @@
  * test itself (no wall-clock waits).
  */
 import { describe, expect, it } from 'bun:test';
-import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { createPageBrowserApi } from '../../helpers/mock-browser';
 import { isolateRefState } from '../../helpers/ref-hwm';
 import { ErrorCode, InternalError, RefStaleError } from '@/errors';
 import {
@@ -175,7 +175,7 @@ describe('refHwm — one global mark', () => {
  * numbers start above max(its counter, hwm), and answers find / form_input
  * injections like the real injected functions do.
  */
-function fakeTabs(): { browser: ReturnType<typeof createMockBrowserApi>, close: (tabId: number) => void, navigate: (tabId: number) => void } {
+function fakeTabs(): { browser: ReturnType<typeof createPageBrowserApi>, close: (tabId: number) => void, navigate: (tabId: number) => void } {
     const registries = new Map<number, { counter: number, live: Set<number> }>();
     const registryOf = (tabId: number): { counter: number, live: Set<number> } => {
         let r = registries.get(tabId);
@@ -185,7 +185,7 @@ function fakeTabs(): { browser: ReturnType<typeof createMockBrowserApi>, close: 
         }
         return r;
     };
-    const browser = createMockBrowserApi({
+    const browser = createPageBrowserApi({
         executeScriptStub: (details: { target: { tabId: number }, args: unknown[] }) => {
             const reg = registryOf(details.target.tabId);
             const args = details.args[0] as Record<string, unknown>;
@@ -513,7 +513,7 @@ describe('refHwm — allocating calls never number from an unloaded mark', () =>
 
     it('the find handler surfaces that error as its own result', async () => {
         attach(unreadableStorage());
-        const browser = createMockBrowserApi();
+        const browser = createPageBrowserApi();
         const err = await buildFindHandler({ browser, refHwm })({ query: 'q', tabId: 1 }).catch((e: unknown) => e);
         expect(err).toBeInstanceOf(InternalError);
         expect(browser.calls.executeScript).toHaveLength(0);
@@ -524,7 +524,7 @@ describe('refHwm — allocating calls never number from an unloaded mark', () =>
         storage.holdRead = deferred<PersistedRefHwm | undefined>();
         attach(storage);
         void refHwm.load();
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             executeScriptStub: () => [{ result: { applied: false, value: 'x', reason: 'element-not-found', counter: 4 } }],
         });
         await expect(buildFormInputHandler({ browser, refHwm })({ ref: 'ref_2', value: 'x', tabId: 1 }))
@@ -537,7 +537,7 @@ describe('refHwm — allocating calls never number from an unloaded mark', () =>
 describe('refHwm — allocating calls run one at a time', () => {
     it('two overlapping calls whose injected functions resolve in reverse order never get the same hwm', async () => {
         const pending: { hwm: number, done: Deferred<unknown[]> }[] = [];
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             executeScriptStub: (details: { args: unknown[] }) => {
                 const done = deferred<unknown[]>();
                 pending.push({ hwm: (details.args[0] as { hwm: number }).hwm, done });
@@ -578,7 +578,7 @@ describe('refHwm — allocating calls run one at a time', () => {
     it('back-to-back calls (the app sends each browser_batch step as its own request) take their own turns, and a concurrent call interleaves without collision', async () => {
         const seen: number[] = [];
         let counter = 0;
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             executeScriptStub: (details: { args: unknown[] }) => {
                 const args = details.args[0] as { hwm: number, depth?: number };
                 seen.push(args.hwm);
@@ -723,7 +723,7 @@ describe('refHwm — a hung or failed injected call cannot block or duplicate', 
         attach(storage, clock.timer);
         const seen: { hwm: number, maxRefs?: number }[] = [];
         let hang = true;
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             executeScriptStub: (details: { args: unknown[] }) => {
                 const args = details.args[0] as { hwm: number, maxRefs?: number };
                 seen.push(args);

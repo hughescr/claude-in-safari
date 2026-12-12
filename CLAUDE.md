@@ -492,7 +492,14 @@ sandboxed-TCC permission model are documented in
   covering mark is stored), unless the rejection is marked `nothingNumbered`
   (`src/shared/refs.ts`: the page provably numbered nothing). A call that
   waited so long for its turn that it could not finish within its 24 s
-  budget (`REF_HWM_CALL_BUDGET_MS`) fails at once, `nothingNumbered`.
+  budget (`REF_HWM_CALL_BUDGET_MS`) fails at once, `nothingNumbered`. A tab
+  that reports no URL (empty or absent: a new tab, or a site the extension
+  has no access to; `about:blank` and every other URL do not count) never
+  reaches `allocate`: `requireScriptableTab` (`src/extension/dom/handlers.ts`,
+  the ONE pre-check of `read_page`, `find` and the snapshot hop) reads the tab
+  through `requireTab` first, a missing tab is `tab_not_found`, and one with no
+  URL is `invalid_state` / `no_page`, so a rejected injection never raises the
+  mark by the reserve there.
   `refMissError` in `src/shared/refs.ts` is the ONE
   `ref_stale` / `ref_unknown` rule (at or below the mark but not resolving
   in this tab: stale; above it: never issued). The registry's code exists
@@ -527,11 +534,13 @@ sandboxed-TCC permission model are documented in
   with the internal `_snapshot` / `_since` sentinels and an 8 s response
   timeout (`dispatchViaSafari(…, timeout:)`; a failed first send still goes
   through the launch-and-retry path); the extension probes the tab's
-  existence and URL (`requireTab`, before the turn: a missing tab, or one
-  that reports no URL — a new tab, or a site the extension has no access to:
-  `invalid_state` with `data.reason` `no_page`, which the app turns into
+  existence and URL (`requireScriptableTab`, the ONE pre-check of
+  `read_page`, `find` and this hop, before the turn: a missing tab is
+  `tab_not_found`; one that reports no URL — a new tab, or a site the
+  extension has no access to — is `invalid_state` with `data.reason`
+  `no_page`, which the app turns into
   `[diff skipped: the tab reports no URL (a new tab, or a site the extension
-  has no access to)]` — burns no ref reserve), walks the whole page as an allocation with the short
+  has no access to)]`; neither injects or burns a ref reserve), walks the whole page as an allocation with the short
   `SNAPSHOT_LIMITS` (`RefHwmCallLimits`, budget mirrored as
   `SNAPSHOT_TURN_BUDGET_MS`), reads `loading` / `tabUrl` through the same
   probe inside the turn right after the walk, and prints it one node per line

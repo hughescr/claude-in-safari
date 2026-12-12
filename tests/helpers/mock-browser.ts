@@ -114,20 +114,28 @@ export interface MockTabRecord {
  * canned responses they want each API call to emit.
  */
 export interface MockBrowserApiOptions {
-    tabs?:              MockTabRecord[]
+    tabs?:               MockTabRecord[]
+    /**
+     * `true`: `tabs.get` answers a tab id that is not in `tabs` with a loaded
+     * page at {@link PAGE_TAB_URL} instead of rejecting (the tab is not added
+     * to `tabs`, so `query` and `remove` do not see it). For tests of calls
+     * that probe the tab before injecting (`read_page`, `find`) and do not
+     * care which tab it is; the default `false` keeps an unknown tab missing.
+     */
+    pageForUnknownTabs?: boolean
     /**
      * Optional stub for `scripting.executeScript`. If undefined, executeScript
      * returns `[{ result: undefined }]` and tests can introspect via
      * {@link MockBrowserApi.executeScriptCalls}.
      */
-    executeScriptStub?: (details: ExecuteScriptDetailsLike) => unknown
+    executeScriptStub?:  (details: ExecuteScriptDetailsLike) => unknown
     /**
      * What `tabs.update` / `goBack` / `goForward` report through
      * `tabs.onUpdated` for the tab, synchronously inside the call. Defaults
      * to a normal load: `{ status: 'loading', url }` then
      * `{ status: 'complete' }`. `[]` models a navigation that starts no load.
      */
-    navigationEvents?:  (url: string | undefined) => MockTabChangeInfo[]
+    navigationEvents?:   (url: string | undefined) => MockTabChangeInfo[]
 }
 
 /** A `tabs.onUpdated` change record emitted by the mock. */
@@ -192,6 +200,18 @@ export interface MockBrowserApi {
     }
     /** Mutate the internal tabs list (e.g. simulate close). */
     _setTabs(tabs: MockTabRecord[]): void
+}
+
+/** The URL of the page `pageForUnknownTabs` gives every tab id the mock does not hold. */
+export const PAGE_TAB_URL = 'https://example.test/';
+
+/**
+ * {@link createMockBrowserApi} where every tab id the test does not seed has a
+ * loaded page (`pageForUnknownTabs`): for tests of calls that probe the tab
+ * before injecting. A test of a missing tab passes `pageForUnknownTabs: false`.
+ */
+export function createPageBrowserApi(options: MockBrowserApiOptions = {}): MockBrowserApi {
+    return createMockBrowserApi({ pageForUnknownTabs: true, ...options });
 }
 
 export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockBrowserApi {
@@ -268,7 +288,9 @@ export function createMockBrowserApi(options: MockBrowserApiOptions = {}): MockB
                 calls.get.push(tabId);
                 const tab = findTab(tabId);
                 if(tab === undefined) {
-                    return Promise.reject(missingTabError(tabId));
+                    return options.pageForUnknownTabs === true
+                        ? Promise.resolve({ id: tabId, windowId: 1, index: 0, url: PAGE_TAB_URL, title: '', active: true, status: 'complete' })
+                        : Promise.reject(missingTabError(tabId));
                 }
                 return Promise.resolve(tab);
             },

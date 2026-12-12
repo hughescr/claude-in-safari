@@ -340,15 +340,49 @@ async function runAllocating<T extends object, A>(
 }
 
 /**
+ * `data.reason` of the refusal of a tab with no page (see
+ * {@link requireScriptableTab}). Mirrored by `ToolDispatcher.noPageReason` in
+ * the app, which reads it to say so in `pageDiff`.
+ */
+const NO_PAGE_REASON = 'no_page';
+
+/**
+ * The ONE pre-check of every call that allocates refs (`read_page`, `find`,
+ * the page-diff snapshot hop), made before its `RefHwm.allocate` turn. The tab
+ * is read through the shared probe (`requireTab`): a tab that is gone is
+ * `tab_not_found`; a tab that reports no URL (a new tab or start page, or a
+ * real page of a site the extension has no access to: Safari omits `tab.url`
+ * without website access, and will not run a script in such a tab) is
+ * `invalid_state` with `data.reason` {@link NO_PAGE_REASON}. Neither injects
+ * anything or raises the ref mark: a rejected injection does raise it by the
+ * call's whole reserve, because the rejection does not prove the page
+ * numbered nothing.
+ *
+ * Only an empty or missing URL counts as no page: any URL, `about:blank`
+ * included, takes the normal path.
+ */
+async function requireScriptableTab(deps: Pick<DomHandlerDeps, 'browser'>, tool: string, tabId: number): Promise<void> {
+    const tab = await requireTab(deps.browser.tabs, tool, tabId);
+    if(loadStateOf(tab).tabUrl === '') {
+        throw new InvalidStateError(
+            `${tool}: tab ${tabId.toString()} reports no URL (a new tab, or a site the extension has no access to); navigate it to a page, or grant the extension access to the site, and retry`,
+            { reason: NO_PAGE_REASON, tabId }
+        );
+    }
+}
+
+/**
  * One `read_page` walk, with refs, up to the full-output size. The walk can
  * number elements, so it runs as an allocation: one at a time, and the new
- * mark is persisted before the result goes back.
+ * mark is persisted before the result goes back. A tab with no page is
+ * refused first ({@link requireScriptableTab}).
  */
 async function walkPage(
     deps: DomHandlerDeps,
     tabId: number,
     walk: Pick<InjectedReadPageArgs, 'depth' | 'filter' | 'rootRef'>
 ): Promise<InjectedReadPageResult> {
+    await requireScriptableTab(deps, 'read_page', tabId);
     return deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, hwm => walkInTurn(deps, tabId, walk, hwm));
 }
 
@@ -423,13 +457,6 @@ function loadStateOf(tab: object): TabLoadState {
 }
 
 /**
- * `data.reason` of the snapshot hop's refusal of a tab with no page (see
- * {@link readSnapshot}). Mirrored by `ToolDispatcher.noPageReason` in the app,
- * which reads it to say so in `pageDiff`.
- */
-const NO_PAGE_REASON = 'no_page';
-
-/**
  * The app's page-diff snapshot hop: the whole page (`filter: 'all'`, the
  * deepest walk the handler allows, never re-rooted) printed one node per line,
  * with refs, and the tab's `status` and `url` read right after the walk.
@@ -437,30 +464,16 @@ const NO_PAGE_REASON = 'no_page';
  * snapshot, and `unchanged: true` is returned instead of the lines.
  *
  * The tab is read twice through the one shared probe (`requireTab`): before
- * the allocation turn, for its existence and its URL, so a tab that is
- * already gone is `tab_not_found`, and a tab that reports no URL (a new tab
- * or start page, or a real page of a site the extension has no access to:
- * Safari omits `tab.url` without website access, and will not run a script in
- * such a tab) is `invalid_state`
- * with `data.reason` {@link NO_PAGE_REASON}, both without injecting anything
- * and without the turn raising the ref mark by `read_page`'s reserve (a walk
- * that fails in the page does raise it: Safari's rejection does not prove the
- * page numbered nothing); then inside the turn, right after the walk, for its
- * `status` and `url`, so the URL reported is never older than the document
- * walked. A tab that closes between the walk and the second read is
- * `tab_not_found` too, after the turn has folded in the walk's counter.
- *
- * Only an empty or missing URL counts as no page: any URL, `about:blank`
- * included, takes the normal path.
+ * the allocation turn, by {@link requireScriptableTab} (a gone tab is
+ * `tab_not_found`, a tab with no URL is `invalid_state` / `no_page`, both
+ * without injecting anything or raising the ref mark); then inside the turn,
+ * right after the walk, for its `status` and `url`, so the URL reported is
+ * never older than the document walked. A tab that closes between the walk
+ * and the second read is `tab_not_found` too, after the turn has folded in
+ * the walk's counter.
  */
 async function readSnapshot(deps: DomHandlerDeps, tabId: number, since: string | undefined): Promise<ReadPageSnapshot> {
-    const probed = await requireTab(deps.browser.tabs, 'read_page', tabId);
-    if(loadStateOf(probed).tabUrl === '') {
-        throw new InvalidStateError(
-            `read_page: tab ${tabId.toString()} reports no URL, so its page is not read (a new tab, or a site the extension has no access to)`,
-            { reason: NO_PAGE_REASON, tabId }
-        );
-    }
+    await requireScriptableTab(deps, 'read_page', tabId);
     const { walked, tab } = await deps.refHwm.allocate('read_page', READ_PAGE_REF_RESERVE, async (hwm) => {
         const result = await walkInTurn(deps, tabId, { depth: MAX_DEPTH, filter: 'all', rootRef: undefined }, hwm);
         return { walked: result, tab: await tabLoadState(deps, tabId), counter: result.counter };
@@ -659,6 +672,7 @@ function parseFindParams(raw: unknown): FindParams {
 export function buildFindHandler(deps: DomHandlerDeps): (params: unknown) => Promise<FindResult> {
     return async (rawParams: unknown): Promise<FindResult> => {
         const { query, tabId } = parseFindParams(rawParams);
+        await requireScriptableTab(deps, 'find', tabId);
         // An allocation: one at a time, the new mark persisted before the
         // result goes back. The page issues no new number above
         // `hwm + FIND_LIMIT`, its reserve.

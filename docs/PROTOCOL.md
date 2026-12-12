@@ -1116,15 +1116,11 @@ Each phase is timed and logged on one line (os_log subsystem
 `_snapshot: true` and, on the "after" hop, `_since: <hash>`; the app sends
 only `tabId` with them. Like every `_`-prefixed argument they are stripped
 from client arguments and batch steps (`MCPServer.sanitizeMCPArguments`).
-The extension first probes the tab for its existence and URL (`requireTab`,
-the one shared `tabs.get` probe; a missing tab is `tab_not_found` before
-anything is injected, and the ref mark is not raised; a tab that reports no
-URL, empty or absent, as a new tab or start page does, is `invalid_state`
-with `data.reason: "no_page"`, also before anything is injected and with the
-mark not raised: Safari will not run a script there, so the walk could only be
-rejected, and a rejected walk raises the mark by its whole reserve. Only an
-empty or missing URL counts; any URL, `about:blank` included, takes the normal
-path), then walks the whole page as an
+The extension first probes the tab for its existence and URL (the same
+pre-check as every `read_page` and `find`, see "No page" under
+[`ref_id` namespace](#ref_id-namespace): a missing tab is `tab_not_found` and
+a tab that reports no URL is `invalid_state` with `data.reason: "no_page"`,
+both before anything is injected and with the ref mark not raised), then walks the whole page as an
 allocation like any `read_page` (`RefHwm.allocate`, the same reserve, so the
 lines carry valid refs), with `filter: "all"` and the deepest depth the
 handler allows (100). Inside the same allocation turn, right after the walk,
@@ -1163,9 +1159,7 @@ not raised), and the "before" or "after" read is reported skipped. The write
 of the mark after a walk (normally milliseconds, bounded at 4 s) is not
 counted in those 8 s. A walk whose `executeScript` rejects raises the mark by
 the reserve, like any allocating call: a rejection does not show reliably
-whether the page ran the walk. An ordinary `read_page` (reserve 106,484) or
-`find` (reserve 20) on a tab that reports no URL has no early check, so its
-rejected walk raises the mark by that reserve.
+whether the page ran the walk.
 
 **`pageDiff` values.**
 
@@ -1403,6 +1397,27 @@ there installs a `v3` registry whose counter starts at the old registry's
 `counter` (when that is a positive finite number), so the page never issues a
 number the old registry issued, and that counter is folded into the ref mark
 like any other; refs issued by the older build are `ref_stale` in that page.
+
+**No page, no allocation.** `read_page` (with or without `ref_id`), `find` and
+the page-diff snapshot hop read the tab through the shared probe
+(`requireTab`; the one helper `requireScriptableTab` in
+`src/extension/dom/handlers.ts`) before they take their allocation turn. A
+tab that is gone is `tab_not_found`. A tab that reports no URL, empty or
+absent (a new tab or start page; a real page of a site the extension has no
+website access to, for which Safari omits `tab.url`), is `invalid_state` with
+`data: { reason: "no_page", tabId }` and the message `<tool>: tab N reports
+no URL (a new tab, or a site the extension has no access to); navigate it to
+a page, or grant the extension access to the site, and retry`. Nothing is
+injected and the mark does not move: Safari will not run a script in such a
+tab, so the call could only be rejected, and a rejected allocating call
+raises the mark by its whole reserve (106,484 for `read_page`, 20 for `find`)
+because a rejection does not prove the page numbered nothing. Only an empty or
+missing URL counts; any URL, `about:blank` included, takes the normal path.
+The other tools allocate no refs and are not pre-checked: on such a tab
+`get_page_text`, `form_input`, `javascript_tool` and the page work of
+`computer` run their injection as usual; when Safari rejects it, the one
+shared `executeScript` mapping makes it an `internal_error` (see "A page the
+extension cannot script" in the limitations table).
 
 **Allocation is serialised and committed before the reply.** The section
 "read the mark, run the injected call, observe the counter, persist the

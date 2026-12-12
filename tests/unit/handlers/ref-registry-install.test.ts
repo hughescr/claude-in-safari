@@ -15,7 +15,7 @@
  *     or below the mark, `ref_unknown` above it, and no registry is created.
  */
 import { describe, expect, it } from 'bun:test';
-import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
+import { createPageBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
 import { ErrorCode, InternalError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
 import { buildComputerHandler } from '@/extension/capture';
@@ -35,9 +35,10 @@ const FIND_RESERVE = 20;
 type Reply = (details: ExecuteScriptDetailsLike) => unknown;
 
 /** A browser (one open tab, id 1) whose n-th `executeScript` call is answered by `replies[n]`. */
-function scripted(replies: Reply[]): { browser: ReturnType<typeof createMockBrowserApi>, calls: ExecuteScriptDetailsLike[] } {
+function scripted(replies: Reply[], pageForUnknownTabs = true): { browser: ReturnType<typeof createPageBrowserApi>, calls: ExecuteScriptDetailsLike[] } {
     let n = 0;
-    const browser = createMockBrowserApi({
+    const browser = createPageBrowserApi({
+        pageForUnknownTabs,
         tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
         executeScriptStub: (details) => {
             const reply = replies[n];
@@ -127,10 +128,13 @@ describe('install-on-miss for allocating tools', () => {
         expect(refHwm.get()).toBe(5 + FIND_RESERVE);
     });
 
-    it('a failed first call still raises the mark by the reserve, tab-not-found included', async () => {
+    it('a failed first call still raises the mark by the reserve, tab-not-found (the tab closed after the probe) included', async () => {
         refHwm.observe(5);
-        const { browser } = scripted([reject(missingTabError(9).message)]);
-        expect(await failureOf(buildFindHandler({ browser, refHwm })({ query: 'go', tabId: 9 }))).toBeInstanceOf(TabNotFoundError);
+        const { browser } = scripted([() => {
+            browser._setTabs([]);
+            return Promise.reject(missingTabError(1));
+        }], false);
+        expect(await failureOf(buildFindHandler({ browser, refHwm })({ query: 'go', tabId: 1 }))).toBeInstanceOf(TabNotFoundError);
         expect(refHwm.get()).toBe(5 + FIND_RESERVE);
     });
 });

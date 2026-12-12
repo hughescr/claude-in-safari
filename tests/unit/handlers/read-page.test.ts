@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { createMockBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
+import { createPageBrowserApi, type ExecuteScriptDetailsLike, missingTabError } from '../../helpers/mock-browser';
 import { isolateRefState, REF_REGISTRY_KEY } from '../../helpers/ref-hwm';
 import { scrambleKeys } from '../../helpers/scramble-keys';
 import { ErrorCode, InternalError, InvalidParamsError, InvalidRefError, InvalidStateError, RefStaleError, RefUnknownError, TabNotFoundError } from '@/errors';
@@ -61,7 +61,7 @@ function sortedKeys(value: object): string[] {
 }
 
 function readerFor(root: TreeNode | null, extras: WalkExtras = {}): { handler: ReturnType<typeof buildReadPageHandler>, calls: ExecuteScriptDetailsLike[] } {
-    const browser = createMockBrowserApi({ executeScriptStub: () => walked(root, extras) });
+    const browser = createPageBrowserApi({ executeScriptStub: () => walked(root, extras) });
     return { handler: buildReadPageHandler({ browser, refHwm }), calls: browser.calls.executeScript };
 }
 
@@ -99,7 +99,7 @@ describe('read_page: params and what is sent to the page', () => {
     });
 
     it('passes the walkDeadlineMs seam through as deadlineMs (default 3000)', async () => {
-        const browser = createMockBrowserApi({ executeScriptStub: () => walked(node(1)) });
+        const browser = createPageBrowserApi({ executeScriptStub: () => walked(node(1)) });
         await buildReadPageHandler({ browser, refHwm, walkDeadlineMs: 1234 })({ tabId: 1 });
         await buildReadPageHandler({ browser, refHwm })({ tabId: 1 });
         expect((browser.calls.executeScript[0]?.args[0] as { deadlineMs: number }).deadlineMs).toBe(1234);
@@ -116,21 +116,38 @@ describe('read_page: params and what is sent to the page', () => {
     });
 
     it('takes only the params: there is no per-session context', () => {
-        const browser = createMockBrowserApi();
+        const browser = createPageBrowserApi();
         expect(buildReadPageHandler({ browser, refHwm }).length).toBe(1);
     });
 
-    it('is TabNotFoundError when injection rejects for a missing tab (Safari-worded rejection)', async () => {
-        const browser = createMockBrowserApi({
-            executeScriptStub: () => Promise.reject(missingTabError(99)),
+    it('is TabNotFoundError when injection rejects for a tab that closed after the probe (Safari-worded rejection)', async () => {
+        const browser = createPageBrowserApi({
+            pageForUnknownTabs: false,
+            tabs:               [{ id: 99, windowId: 1, index: 0, url: URL_OF_PAGE, title: '', active: true }],
+            executeScriptStub:  () => {
+                browser._setTabs([]);
+                return Promise.reject(missingTabError(99));
+            },
         });
         const handler = buildReadPageHandler({ browser, refHwm });
         await expect(handler({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
+        expect(browser.calls.executeScript).toHaveLength(1);
+    });
+
+    it('is TabNotFoundError for a missing tab, found by the tab probe before anything is injected, the ref mark untouched', async () => {
+        refHwm.observe(30);
+        const browser = createPageBrowserApi({
+            pageForUnknownTabs: false,
+            executeScriptStub:  () => Promise.reject(missingTabError(99)),
+        });
+        await expect(buildReadPageHandler({ browser, refHwm })({ tabId: 99 })).rejects.toBeInstanceOf(TabNotFoundError);
+        expect(browser.calls.executeScript).toHaveLength(0);
+        expect(refHwm.get()).toBe(30);
     });
 
     it('reports an injection rejection as internal_error, quoting it, when the tab still exists', async () => {
         const rejection = new Error('Extension context invalidated');
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://x.test/', title: '', active: true }],
             executeScriptStub: () => Promise.reject(rejection),
         });
@@ -140,7 +157,7 @@ describe('read_page: params and what is sent to the page', () => {
     });
 
     it('throws InvalidParamsError for missing or non-integer tabId', async () => {
-        const browser = createMockBrowserApi();
+        const browser = createPageBrowserApi();
         const handler = buildReadPageHandler({ browser, refHwm });
         await expect(handler({})).rejects.toBeInstanceOf(InvalidParamsError);
         await expect(handler({ tabId: 1.5 })).rejects.toBeInstanceOf(InvalidParamsError);
@@ -149,7 +166,7 @@ describe('read_page: params and what is sent to the page', () => {
     });
 
     it('rejects a bad depth or filter before injecting', async () => {
-        const browser = createMockBrowserApi();
+        const browser = createPageBrowserApi();
         const handler = buildReadPageHandler({ browser, refHwm });
         for(const params of [{ depth: -1 }, { depth: Number.NaN }, { depth: '3' }, { filter: 'some' }]) {
             await expect(handler({ tabId: 1, ...params })).rejects.toBeInstanceOf(InvalidParamsError);
@@ -292,7 +309,7 @@ describe('read_page: ref high-water mark', () => {
     it('a second read continues above the first: each call sends the mark the previous one left', async () => {
         // Emulates the page registry: new numbers start above max(counter, hwm).
         let counter = 0;
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             executeScriptStub: (details) => {
                 const { hwm } = details.args[0] as { hwm: number };
                 counter = Math.max(counter, hwm) + 2;
@@ -660,7 +677,7 @@ describe('read_page with the real page function and find (shared registry, no se
     }
 
     function handlers(): { read: ReturnType<typeof buildReadPageHandler>, find: ReturnType<typeof buildFindHandler>, calls: ExecuteScriptDetailsLike[] } {
-        const browser = createMockBrowserApi({ executeScriptStub: runInPage });
+        const browser = createPageBrowserApi({ executeScriptStub: runInPage });
         return {
             read:  buildReadPageHandler({ browser, refHwm }),
             find:  buildFindHandler({ browser, refHwm }),
@@ -797,7 +814,7 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         extras: WalkExtras = {},
         status: 'loading' | 'complete' = 'complete'
     ): { handler: ReturnType<typeof buildReadPageHandler>, calls: ExecuteScriptDetailsLike[] } {
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://example.com/next', title: 'T', active: true, status }],
             executeScriptStub: () => walked(root, { documentId: DOCUMENT_ID, ...extras }),
         });
@@ -855,7 +872,7 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
             value: 'v',
         } as TreeNode;
         let call = 0;
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             tabs:              [{ id: 1, windowId: 1, index: 0, url: 'https://example.com/next', title: 'T', active: true, status: 'complete' }],
             executeScriptStub: () => {
                 call += 1;
@@ -889,7 +906,7 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         // the tab state reported is the one after the walk, not before it.
         const before = { id: 1, windowId: 1, index: 0, url: 'https://example.com/a', title: 'T', active: true, status: 'complete' as const };
         const after = { ...before, url: 'https://example.com/b', status: 'loading' as const };
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             tabs:              [before],
             executeScriptStub: () => {
                 browser._setTabs([after]);
@@ -906,9 +923,10 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
 
     it('is TabNotFoundError when the tab closes during the walk, with the walk\'s counter folded in and no reserve taken', async () => {
         refHwm.observe(30);
-        const browser = createMockBrowserApi({
-            tabs:              [{ id: 1, windowId: 1, index: 0, url: URL_OF_PAGE, title: 'T', active: true, status: 'complete' }],
-            executeScriptStub: () => {
+        const browser = createPageBrowserApi({
+            pageForUnknownTabs: false,
+            tabs:               [{ id: 1, windowId: 1, index: 0, url: URL_OF_PAGE, title: 'T', active: true, status: 'complete' }],
+            executeScriptStub:  () => {
                 browser._setTabs([]);
                 return walked(tree, { documentId: DOCUMENT_ID, counter: 34 });
             },
@@ -953,56 +971,11 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
 
     it('is TabNotFoundError for a missing tab, found by the tab probe before anything is injected, the ref reserve untouched', async () => {
         refHwm.observe(30);
-        const browser = createMockBrowserApi({ executeScriptStub: () => Promise.reject(missingTabError(99)) });
+        const browser = createPageBrowserApi({ pageForUnknownTabs: false, executeScriptStub: () => Promise.reject(missingTabError(99)) });
         const handler = buildReadPageHandler({ browser, refHwm });
         await expect(handler({ tabId: 99, _snapshot: true })).rejects.toBeInstanceOf(TabNotFoundError);
         expect(browser.calls.executeScript).toHaveLength(0);
         expect(refHwm.get()).toBe(30);
-    });
-
-    describe('a tab that reports no URL (a new tab, a start page, or a site the extension has no access to)', () => {
-        // Safari reports `url: ''` for a fresh tab and will not run a script in
-        // it; a missing `url` (what it gives for a real page of a site the
-        // extension has no access to) is the same case.
-        const noUrlTabs = [
-            ['an empty url', ''],
-            ['a missing url', undefined],
-        ] as const;
-
-        it.each(noUrlTabs)('with %s is invalid_state with reason no_page, before anything is injected or the mark is touched', async (_label, url) => {
-            refHwm.observe(30);
-            const browser = createMockBrowserApi({
-                // boundary cast: a tab record with no `url`, as the probe may return it
-                tabs:              [{ id: 1, windowId: 1, index: 0, url: url as unknown as string, title: '', active: true }],
-                executeScriptStub: () => Promise.reject(new Error('Safari would not run the script')),
-            });
-            const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true }).catch((e: unknown) => e);
-            expect(err).toBeInstanceOf(InvalidStateError);
-            expect((err as InvalidStateError).code).toBe(ErrorCode.InvalidState);
-            expect((err as InvalidStateError).data).toEqual({ reason: 'no_page', tabId: 1 });
-            // The message does not say there is no page: a real page may be there.
-            expect((err as InvalidStateError).message).toBe('read_page: tab 1 reports no URL, so its page is not read (a new tab, or a site the extension has no access to)');
-            expect(browser.calls.executeScript).toHaveLength(0);
-            expect(browser.calls.get).toEqual([1]);
-            expect(refHwm.get()).toBe(30);
-        });
-
-        it('is the same refusal on the "after" hop (with _since)', async () => {
-            const browser = createMockBrowserApi({ tabs: [{ id: 1, windowId: 1, index: 0, url: '', title: '', active: true }] });
-            const err = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true, _since: 'abc' }).catch((e: unknown) => e);
-            expect((err as InvalidStateError).data).toEqual({ reason: 'no_page', tabId: 1 });
-            expect(browser.calls.executeScript).toHaveLength(0);
-        });
-
-        it('about:blank (and any other URL) takes the normal path', async () => {
-            const browser = createMockBrowserApi({
-                tabs:              [{ id: 1, windowId: 1, index: 0, url: 'about:blank', title: '', active: true, status: 'complete' }],
-                executeScriptStub: () => walked(null, { documentId: DOCUMENT_ID }),
-            });
-            const snap = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true });
-            expect(browser.calls.executeScript).toHaveLength(1);
-            expect(snap.tabUrl).toBe('about:blank');
-        });
     });
 
     it('refuses a non-boolean _snapshot or a non-string _since', async () => {
@@ -1015,5 +988,78 @@ describe('read_page: the app\'s page-diff snapshot hop (_snapshot)', () => {
         const { handler } = readerFor(tree);
         const result = await handler({ tabId: 1, _snapshot: false });
         expect(result.root).toEqual(tree);
+    });
+});
+
+// ───────────────── a tab with no page: every allocating entry point ─────────────────
+
+describe('a tab that reports no URL (a new tab, a start page, or a site the extension has no access to)', () => {
+    type Browser = ReturnType<typeof createPageBrowserApi>;
+    const DOCUMENT_ID = 1_700_000_000_123.25;
+
+    /** `read_page`, the snapshot hop (both hops) and `find`: the calls that probe the tab before `RefHwm.allocate`. */
+    const entryPoints = [
+        ['read_page', 'read_page', (browser: Browser): Promise<unknown> => buildReadPageHandler({ browser, refHwm })({ tabId: 1 })],
+        ['the read_page snapshot hop', 'read_page', (browser: Browser): Promise<unknown> => buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true })],
+        ['the read_page snapshot "after" hop (_since)', 'read_page', (browser: Browser): Promise<unknown> => buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true, _since: 'abc' })],
+        ['find', 'find', (browser: Browser): Promise<unknown> => buildFindHandler({ browser, refHwm })({ query: 'x', tabId: 1 })],
+    ] as const;
+
+    // Safari reports `url: ''` for a fresh tab and will not run a script in
+    // it; a missing `url` (what it gives for a real page of a site the
+    // extension has no access to) is the same case.
+    const noUrlTabs = [
+        ['an empty url', ''],
+        ['a missing url', undefined],
+    ] as const;
+
+    describe.each(entryPoints)('%s', (_label, tool, call) => {
+        it.each(noUrlTabs)('with %s is invalid_state with reason no_page, before anything is injected or the mark is touched', async (_urlLabel, url) => {
+            refHwm.observe(30);
+            const browser = createPageBrowserApi({
+                // boundary cast: a tab record with no `url`, as the probe may return it
+                tabs:              [{ id: 1, windowId: 1, index: 0, url: url as unknown as string, title: '', active: true }],
+                executeScriptStub: () => Promise.reject(new Error('Safari would not run the script')),
+            });
+            const err = await call(browser).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(InvalidStateError);
+            expect((err as InvalidStateError).code).toBe(ErrorCode.InvalidState);
+            expect((err as InvalidStateError).data).toEqual({ reason: 'no_page', tabId: 1 });
+            // The message does not say there is no page (a real page may be there) and says what to do.
+            expect((err as InvalidStateError).message).toBe(
+                `${tool}: tab 1 reports no URL (a new tab, or a site the extension has no access to); navigate it to a page, or grant the extension access to the site, and retry`
+            );
+            expect(browser.calls.executeScript).toHaveLength(0);
+            expect(browser.calls.get).toEqual([1]);
+            expect(refHwm.get()).toBe(30);
+        });
+
+        it('a missing tab is tab_not_found, before anything is injected or the mark is touched', async () => {
+            refHwm.observe(30);
+            const browser = createPageBrowserApi({ pageForUnknownTabs: false, executeScriptStub: () => Promise.reject(missingTabError(1)) });
+            const err = await call(browser).catch((e: unknown) => e);
+            expect(err).toBeInstanceOf(TabNotFoundError);
+            expect(browser.calls.executeScript).toHaveLength(0);
+            expect(refHwm.get()).toBe(30);
+        });
+
+        it('about:blank takes the normal path: the page is injected', async () => {
+            const browser = createPageBrowserApi({
+                tabs:              [{ id: 1, windowId: 1, index: 0, url: 'about:blank', title: '', active: true, status: 'complete' }],
+                // the reply of a page with no matches serves `find`; its `root: null` serves `read_page`
+                executeScriptStub: () => [{ result: { root: null, truncated: false, url: 'about:blank', title: '', counter: 1, documentId: DOCUMENT_ID, matches: [], total: 0 } }],
+            });
+            await call(browser);
+            expect(browser.calls.executeScript).toHaveLength(1);
+        });
+    });
+
+    it('the snapshot hop reports an about:blank tab\'s URL as its tabUrl', async () => {
+        const browser = createPageBrowserApi({
+            tabs:              [{ id: 1, windowId: 1, index: 0, url: 'about:blank', title: '', active: true, status: 'complete' }],
+            executeScriptStub: () => walked(null, { documentId: DOCUMENT_ID }),
+        });
+        const snap = await buildReadPageHandler({ browser, refHwm })({ tabId: 1, _snapshot: true });
+        expect(snap.tabUrl).toBe('about:blank');
     });
 });

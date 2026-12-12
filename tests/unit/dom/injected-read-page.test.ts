@@ -22,7 +22,7 @@
  *   5. Size budget, attribute cut and deadline apply to every walk.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { createMockBrowserApi } from '../../helpers/mock-browser';
+import { createPageBrowserApi } from '../../helpers/mock-browser';
 import { installedRefRegistry, installingRegistry, isolateRefState, numberElement, REF_REGISTRY_KEY, refRegistry } from '../../helpers/ref-hwm';
 import { RefStaleError, RefUnknownError } from '@/errors';
 import { buildReadPageHandler, refHwm } from '@/extension/dom';
@@ -3141,7 +3141,7 @@ describe('readPageInjected — element state: filter and budget', () => {
             undoControls();
             undoDoc();
         };
-        const browser = createMockBrowserApi({
+        const browser = createPageBrowserApi({
             executeScriptStub: details => [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }],
         });
 
@@ -3224,8 +3224,8 @@ describe('read_page handler — refs end to end against the real injected walk',
     });
 
     /** A mock browser that runs the injected functions for real against the fake DOM. */
-    function realBrowser(): ReturnType<typeof createMockBrowserApi> {
-        return createMockBrowserApi({
+    function realBrowser(): ReturnType<typeof createPageBrowserApi> {
+        return createPageBrowserApi({
             executeScriptStub: details => [{ result: (details.func as (...a: unknown[]) => unknown)(...details.args) }],
         });
     }
