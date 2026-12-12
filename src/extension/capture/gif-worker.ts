@@ -1,46 +1,47 @@
 /**
- * Dedicated Web Worker that encodes a `gif_creator` export: it runs the GIF
- * encoder's WebAssembly module (`gif-wasm.ts`) off the background page's
- * main thread and, when it can, decodes and scales the kept frames itself.
+ * Dedicated Web Worker that encodes a `gif_creator` recording while it runs:
+ * it runs the GIF encoder's WebAssembly module (`gif-wasm.ts`) off the
+ * background page's main thread and, when it can, decodes and scales the
+ * captures itself.
  *
  * ## Protocol
  *
- * One worker encodes one GIF. The background page (`gif-encoder.ts`) sends
- * one {@link GifWorkerRequest} at a time and waits for its one
+ * One worker encodes one recording. The background page (`gif-encoder.ts`)
+ * sends one {@link GifWorkerRequest} at a time and waits for its one
  * {@link GifWorkerReply} before sending the next:
  *
- *   1. `open` — the GIF's size, quality and number of palette samples; reply
- *      `opened` once the module (embedded in this bundle) runs, saying
- *      whether this worker can decode frames ({@link DecodeSupport}).
- *   2. Palette samples, before any frame, in one of two forms: `sampleImage`
- *      (a kept frame, `GifFrameImage`: the worker decodes it) or `sample`
- *      (RGBA the page decoded); reply `ok`.
- *   3. Frames, in one of two forms: `frameImage` or `frame` (RGBA and its
- *      delay); reply `ok`.
- *   4. `finish` — reply `done` with the GIF's bytes (transferred).
+ *   1. `open` — the recording's quality and GIF size limit; reply `opened`
+ *      once the module (embedded in this bundle) is compiled, saying whether
+ *      this worker can decode captures ({@link DecodeSupport}).
+ *   2. `start` — the GIF's size, once the recording's first capture fixed it;
+ *      reply `ok`.
+ *   3. Frames, as they are captured, in one of two forms: `frameImage` (a
+ *      capture, `GifFrameImage`: the worker decodes it) or `frame` (RGBA the
+ *      page decoded), each with its capture time; reply `added`, saying
+ *      whether the frame fit under the size limit and how the GIF has grown.
+ *   4. `finish`, at any point — reply `done` with the GIF's bytes as they
+ *      would be if the recording ended at the time given (transferred);
+ *      frames may follow.
  *
- * The page sends images when `opened` says the worker can decode them and
+ * The page sends captures when `opened` says the worker can decode them and
  * pixels when it cannot.
  *
- * Any failure is the reply `error` with a message; the page then terminates
- * the worker. Requests are handled in arrival order, each to its end.
+ * Any failure is the reply `error` with a message, and the GIF is dropped; the
+ * page then terminates the worker. Requests are handled in arrival order,
+ * each to its end.
  *
  * ## Decoding in the worker
  *
- * A frame is decoded and scaled to the size it is drawn at in one native call,
- * `createImageBitmap(png, { resizeWidth, resizeHeight, resizeQuality: 'high' })`
- * (no resize options when it is drawn at its own size), then drawn centred on
- * a black `OffscreenCanvas` of the GIF's size and read back once with
- * `getImageData` (`frameToRgba`, `gif-pixels.ts`, the same code the page runs
- * on the fallback path). A bitmap that comes back at its own size, because the
- * engine ignores resize options, is scaled by canvas draws instead; the worker
- * checks at `open` which of the two it has ({@link DecodeSupport}). Every
- * bitmap is closed.
- *
- * Each frame is decoded once. A palette sample's pixels are kept after they
- * go to the encoder, as many as fit in {@link MAX_RETAINED_SAMPLE_BYTES}, and
- * the frame request for the same frame uses them instead of decoding again;
- * a sample that did not fit is decoded a second time.
+ * A capture is decoded and scaled to the size it is drawn at in one native
+ * call, `createImageBitmap(png, { resizeWidth, resizeHeight, resizeQuality:
+ * 'high' })` (no resize options when it is drawn at its own size), then drawn
+ * centred on a black `OffscreenCanvas` of the GIF's size and read back once
+ * with `getImageData` (`frameToRgba`, `gif-pixels.ts`, the same code the page
+ * runs on the fallback path). A bitmap that comes back at its own size,
+ * because the engine ignores resize options, is scaled by canvas draws
+ * instead; the worker checks at `open` which of the two it has
+ * ({@link DecodeSupport}). Every bitmap is closed, and nothing of a capture is
+ * kept once its frame is added.
  *
  * ## Bundling
  *
@@ -54,7 +55,7 @@
 
 import { InternalError } from '../../errors';
 import { type GifFrameImage, frameToRgba, sameSize } from './gif-pixels';
-import { type WasmGifEncoder, decodeEmbeddedWasm, openWasmGifEncoder } from './gif-wasm';
+import { type GifEncoderStats, type WasmGifEncoder, type WasmGifModule, decodeEmbeddedWasm, loadWasmGifModule } from './gif-wasm';
 import { GIF_ENCODER_WASM_BASE64 } from './gif-wasm-bytes';
 import type { PixelSize } from './screenshot-scale';
 
@@ -67,28 +68,21 @@ export type DecodeSupport
     = | { available: true, resize: boolean }
       | { available: false, missing: string };
 
-/** A request from the background page. Pixel buffers hold exactly width × height × 4 bytes. */
+/** A request from the background page. Pixel buffers hold exactly width × height × 4 bytes; times are hundredths of a second on the recording's clock. */
 export type GifWorkerRequest
-    = | { type: 'open', width: number, height: number, quality: number, sampleFrames: number }
-      | { type: 'sample', rgba: ArrayBuffer }
-      | { type: 'frame', rgba: ArrayBuffer, delayCs: number }
-      | { type: 'sampleImage', index: number, image: GifFrameImage }
-      | { type: 'frameImage', index: number, image: GifFrameImage, delayCs: number }
-      | { type: 'finish' };
+    = | { type: 'open', quality: number, maxBytes: number }
+      | { type: 'start', width: number, height: number }
+      | { type: 'frame', rgba: ArrayBuffer, atCs: number }
+      | { type: 'frameImage', image: GifFrameImage, atCs: number }
+      | { type: 'finish', endCs: number };
 
-/** The worker's reply to one request. */
+/** The worker's reply to one request. `added`: `fits` is false for a frame the size limit refused. */
 export type GifWorkerReply
     = | { type: 'ok' }
       | { type: 'opened', decode: DecodeSupport }
+      | { type: 'added', fits: boolean, stats: GifEncoderStats }
       | { type: 'done', gif: ArrayBuffer }
       | { type: 'error', message: string };
-
-/**
- * The most bytes of decoded palette samples the worker keeps for the frame
- * requests that follow (200 MB: all 8 samples of a GIF up to 6.2 megapixels,
- * e.g. 2056 × 1238 is 2.5).
- */
-export const MAX_RETAINED_SAMPLE_BYTES = 200_000_000;
 
 /**
  * Narrow slice of the `DedicatedWorkerGlobalScope` the worker touches,
@@ -104,7 +98,7 @@ export interface InstalledGifWorker {
     whenIdle: () => Promise<void>
 }
 
-const REQUEST_TYPES: ReadonlySet<string> = new Set(['open', 'sample', 'frame', 'sampleImage', 'frameImage', 'finish']);
+const REQUEST_TYPES: ReadonlySet<string> = new Set(['open', 'start', 'frame', 'frameImage', 'finish']);
 
 function isRequest(value: unknown): value is GifWorkerRequest {
     if(typeof value !== 'object' || value === null) {
@@ -164,99 +158,77 @@ async function decodeImage(image: GifFrameImage, gif: PixelSize, resize: boolean
     }
 }
 
-/** Decoded palette samples kept for the frames that follow them, within a byte budget. */
-class RetainedSamples {
-    readonly #budget: number;
-    readonly #pixels = new Map<number, Uint8Array>();
-    #bytes = 0;
-
-    public constructor(budget: number) {
-        this.#budget = budget;
-    }
-
-    /** Keep `rgba` as frame `index`'s pixels if the budget holds it. */
-    public retain(index: number, rgba: Uint8Array): void {
-        if(!this.#pixels.has(index) && this.#bytes + rgba.byteLength <= this.#budget) {
-            this.#pixels.set(index, rgba);
-            this.#bytes += rgba.byteLength;
-        }
-    }
-
-    /** The kept pixels of frame `index`, released from the store, or `undefined`. */
-    public take(index: number): Uint8Array | undefined {
-        const rgba = this.#pixels.get(index);
-        if(rgba !== undefined) {
-            this.#pixels.delete(index);
-            this.#bytes -= rgba.byteLength;
-        }
-        return rgba;
-    }
-
-    public clear(): void {
-        this.#pixels.clear();
-        this.#bytes = 0;
-    }
+/** The recording being encoded: what `open` set up, and the GIF once `start` began it. */
+interface OpenRecording {
+    module:   WasmGifModule
+    quality:  number
+    maxBytes: number
+    decode:   DecodeSupport
+    gif?:     { encoder: WasmGifEncoder, size: PixelSize }
 }
 
-/** The GIF being encoded: its encoder and the settings the frame requests need. */
-interface OpenGif {
-    encoder: WasmGifEncoder
-    size:    PixelSize
-    resize:  boolean
+function workerError(message: string): InternalError {
+    return new InternalError(message, { tool: 'gif_creator' });
+}
+
+/** The reply to a frame the encoder was given: whether it fit, and how the GIF has grown. */
+function added(encoder: WasmGifEncoder, fits: boolean): GifWorkerReply {
+    return { type: 'added', fits, stats: encoder.stats() };
 }
 
 /**
  * Wire the worker scope's messages to the encoder. Exported and called with
  * the live scope at module load, so the unit tests can drive it through a
  * fake scope with the real module. `wasm` gives the encoder module's bytes
- * when a GIF is opened: the embedded ones, unless a test supplies its own.
- * `retainBytes` is the budget of {@link MAX_RETAINED_SAMPLE_BYTES}.
+ * when the recording opens: the embedded ones, unless a test supplies its own.
  */
 export function installGifWorker(
     scope: GifWorkerScope,
-    wasm: () => Uint8Array<ArrayBuffer> = () => decodeEmbeddedWasm(GIF_ENCODER_WASM_BASE64),
-    retainBytes: number = MAX_RETAINED_SAMPLE_BYTES
+    wasm: () => Uint8Array<ArrayBuffer> = () => decodeEmbeddedWasm(GIF_ENCODER_WASM_BASE64)
 ): InstalledGifWorker {
-    let gif: OpenGif | undefined;
-    let canDecode = false;
-    const retained = new RetainedSamples(retainBytes);
+    let recording: OpenRecording | undefined;
 
-    const openGif = (): OpenGif => {
+    const openRecording = (): OpenRecording => {
+        if(recording === undefined) {
+            throw workerError('gif_creator: the GIF worker has no open recording');
+        }
+        return recording;
+    };
+
+    const startedGif = (): { encoder: WasmGifEncoder, size: PixelSize } => {
+        const { gif } = openRecording();
         if(gif === undefined) {
-            throw new InternalError('gif_creator: the GIF worker has no open GIF', { tool: 'gif_creator', action: 'export' });
+            throw workerError('gif_creator: the GIF worker was given a frame before the GIF\'s size');
         }
         return gif;
     };
 
-    /** The pixels of frame `index`, decoded from `image` (`what` names the step for an error). */
-    const decode = async (open: OpenGif, index: number, what: string, image: GifFrameImage): Promise<Uint8Array> => {
-        if(!canDecode) {
-            throw new InternalError('gif_creator: the GIF worker cannot decode images', { tool: 'gif_creator', action: 'export' });
+    const handleOpen = async (request: Extract<GifWorkerRequest, { type: 'open' }>): Promise<GifWorkerReply> => {
+        const module = loadWasmGifModule(wasm());
+        const decode = await probeDecodeSupport();
+        recording = { module, quality: request.quality, maxBytes: request.maxBytes, decode };
+        return { type: 'opened', decode };
+    };
+
+    const handleStart = (request: Extract<GifWorkerRequest, { type: 'start' }>): GifWorkerReply => {
+        const open = openRecording();
+        const size = { width: request.width, height: request.height };
+        open.gif = { encoder: open.module.start({ ...size, quality: open.quality, maxBytes: open.maxBytes }), size };
+        return { type: 'ok' };
+    };
+
+    /** The pixels of `image`, decoded here at the GIF's size `size`. */
+    const decodeHere = async (image: GifFrameImage, size: PixelSize): Promise<Uint8Array> => {
+        const { decode } = openRecording();
+        if(!decode.available) {
+            throw workerError('gif_creator: the GIF worker cannot decode images');
         }
         try {
-            return await decodeImage(image, open.size, open.resize);
+            return await decodeImage(image, size, decode.resize);
         } catch (err) {
             const cause = err instanceof Error ? err.message : String(err);
-            throw new InternalError(
-                `gif_creator: could not decode ${what} (frame ${(index + 1).toString()} of the recording): ${cause}`,
-                { tool: 'gif_creator', action: 'export', phase: what, frameIndex: index }
-            );
+            throw workerError(`gif_creator: could not decode a capture: ${cause}`);
         }
-    };
-
-    const handleOpen = async (request: Extract<GifWorkerRequest, { type: 'open' }>): Promise<GifWorkerReply> => {
-        const encoder = openWasmGifEncoder(wasm(), request);
-        const decodeSupport = await probeDecodeSupport();
-        canDecode = decodeSupport.available;
-        gif = { encoder, size: { width: request.width, height: request.height }, resize: decodeSupport.available && decodeSupport.resize };
-        return { type: 'opened', decode: decodeSupport };
-    };
-
-    const handleFinish = (): Extract<GifWorkerReply, { type: 'done' }> => {
-        const bytes = openGif().encoder.finish();
-        gif = undefined;
-        retained.clear();
-        return { type: 'done', gif: bytes.buffer };
     };
 
     const handle = async (request: GifWorkerRequest): Promise<GifWorkerReply> => {
@@ -264,29 +236,20 @@ export function installGifWorker(
             case 'open': {
                 return handleOpen(request);
             }
-            case 'sample': {
-                openGif().encoder.addSample(new Uint8Array(request.rgba));
-                return { type: 'ok' };
+            case 'start': {
+                return handleStart(request);
             }
             case 'frame': {
-                openGif().encoder.addFrame(new Uint8Array(request.rgba), request.delayCs);
-                return { type: 'ok' };
-            }
-            case 'sampleImage': {
-                const open = openGif();
-                const rgba = await decode(open, request.index, 'a palette sample', request.image);
-                open.encoder.addSample(rgba);
-                retained.retain(request.index, rgba);
-                return { type: 'ok' };
+                const { encoder } = startedGif();
+                return added(encoder, encoder.addFrame(new Uint8Array(request.rgba), request.atCs));
             }
             case 'frameImage': {
-                const open = openGif();
-                const rgba = retained.take(request.index) ?? await decode(open, request.index, 'a frame', request.image);
-                open.encoder.addFrame(rgba, request.delayCs);
-                return { type: 'ok' };
+                const { encoder, size } = startedGif();
+                const rgba = await decodeHere(request.image, size);
+                return added(encoder, encoder.addFrame(rgba, request.atCs));
             }
             case 'finish': {
-                return handleFinish();
+                return { type: 'done', gif: startedGif().encoder.finish(request.endCs).buffer };
             }
         }
     };
@@ -300,8 +263,7 @@ export function installGifWorker(
             const reply = await handle(data);
             scope.postMessage(reply, reply.type === 'done' ? [reply.gif] : undefined);
         } catch (err) {
-            gif = undefined;
-            retained.clear();
+            recording = undefined;
             scope.postMessage({ type: 'error', message: err instanceof Error ? err.message : String(err) });
         }
     };

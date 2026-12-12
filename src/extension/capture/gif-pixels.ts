@@ -1,14 +1,14 @@
 /**
- * The pixel side of a `gif_creator` export, shared by the two places that turn
- * a kept frame into the RGBA the encoder takes: the GIF worker (the usual
+ * The pixel side of a `gif_creator` recording, shared by the two places that
+ * turn a capture into the RGBA the encoder takes: the GIF worker (the usual
  * path, `gif-worker.ts`) and the background page (the fallback for a worker
  * without the image APIs, `gif-frames.ts`). There is one copy of the fit and
  * centre maths and of the drawing, so both paths put the same pixels in the
  * same places.
  *
- * A kept frame is a PNG `Blob` at the capture's own size (`size`, device
- * pixels) with the size it is drawn at inside the GIF (`fit`, never larger
- * than the GIF), both fixed when it was captured (`gif-frames.ts`). Drawing it
+ * A capture is a PNG `Blob` at its own size (`size`, device pixels) with the
+ * size it is drawn at inside the GIF (`fit`, never larger than the GIF), both
+ * fixed when it was captured (`gif-frames.ts`). Drawing it
  * means: scale it to `fit`, then centre it on a black canvas of the GIF's
  * size ({@link frameToRgba}), so the pixels handed to the encoder are always
  * exactly the GIF's size.
@@ -16,7 +16,7 @@
 
 import { type PixelSize, newCanvas, resizeBitmapToCanvas } from './screenshot-scale';
 
-/** A kept frame without its time: a PNG of `size` device pixels, drawn at `fit` inside the GIF. */
+/** A capture waiting for the encoder: a PNG of `size` device pixels, drawn at `fit` inside the GIF. */
 export interface GifFrameImage {
     png:  Blob
     size: PixelSize
@@ -56,7 +56,7 @@ export function centredOrigin(drawn: PixelSize, gif: PixelSize): { x: number, y:
  */
 export function frameToRgba(bitmap: ImageBitmap, drawn: PixelSize, gif: PixelSize): Uint8Array {
     const source = sameSize(bitmap, drawn) ? bitmap : resizeBitmapToCanvas(bitmap, drawn.width, drawn.height);
-    const { ctx } = newCanvas(gif.width, gif.height, 'gif_creator.export');
+    const { ctx } = newCanvas(gif.width, gif.height, 'gif_creator.frame');
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, gif.width, gif.height);
     ctx.imageSmoothingEnabled = true;

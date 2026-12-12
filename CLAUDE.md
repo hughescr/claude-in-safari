@@ -22,7 +22,7 @@ connector's `upload_image`, `file_upload`, `switch_browser`,
 - `src/` — TypeScript. Builds the Safari Web Extension JavaScript
   bundle (non-persistent background page + content scripts).
 - `wasm/gif-encoder/` — Rust, compiled to WebAssembly: the `gif_creator`
-  export's GIF encoder. See "GIF encoder (Rust → WebAssembly)" below.
+  recording's streaming GIF encoder. See "GIF encoder (Rust → WebAssembly)" below.
 - `app/` — Swift / Xcode. Two targets:
   - `ClaudeSafariConnector` (`application`) — the main `.app`. Hosts
     the SwiftUI onboarding/settings/logs UI **and** the stdio MCP
@@ -285,11 +285,15 @@ output never gets packaged into the `.appex`.
 
 ## GIF encoder (Rust → WebAssembly)
 
-The `gif_creator` export encodes with a Rust crate compiled to WebAssembly
-(`wasm/gif-encoder/`: `gif` + `color_quant`, plain `extern "C"` over linear
-memory, no wasm-bindgen; `src/lib.rs` is the interface, `src/stream.rs` the
-encoder: one NeuQuant palette, changed-rectangle sub-frames with unchanged
-pixels transparent, identical frames folded into the previous delay).
+A `gif_creator` recording is encoded while it is captured, by a Rust crate
+compiled to WebAssembly (`wasm/gif-encoder/`: `gif` + `color_quant`, plain
+`extern "C"` over linear memory, no wasm-bindgen; `src/lib.rs` is the
+interface, `src/stream.rs` the encoder: a global NeuQuant palette from the
+first frame, a local palette for a changed frame it fits worse than
+`LOCAL_PALETTE_MSE`, changed-rectangle sub-frames with unchanged pixels
+transparent, frames timed by capture time with identical ones folded into the
+previous delay, a pending last frame, a refused frame (`ERR_FULL`) past the
+GIF's size limit, and a non-destructive `enc_finish(end_cs)`).
 
 - **Build.** `tools/build-wasm.ts` runs `cargo build --release --locked
   --target wasm32-unknown-unknown` in the crate (the toolchain and target are
@@ -311,41 +315,60 @@ pixels transparent, identical frames folded into the previous delay).
   `src/extension/capture/gif-worker.ts` as `gif-worker.js` (the page-world
   swap again; the build fails if the bytes are not in the bundle), so no
   `.wasm` file ships.
-- **Runtime.** The background page (`capture/gif-encoder.ts`) starts one
-  `gif-worker.js` Worker per export (resolved with `runtime.getURL`, listed in
-  `web_accessible_resources`; Safari refuses an unlisted Worker script from the
-  background page, proven for the regex worker, whose smoke test notes it). The
-  worker decodes its embedded bytes and compiles them with `new
+- **Runtime.** `start_recording` starts one `gif-worker.js` Worker for the
+  recording (`capture/gif-encoder.ts`; resolved with `runtime.getURL`, listed
+  in `web_accessible_resources`; Safari refuses an unlisted Worker script from
+  the background page, proven for the regex worker, whose smoke test notes it;
+  a broken bundle fails `start_recording` as `not_supported`). The worker
+  decodes its embedded bytes and compiles them with `new
   WebAssembly.Module(bytes)`, never `instantiateStreaming` (there is no served
-  file). Recording does no image work: a capture is kept as the PNG `Blob`
-  `captureVisibleTab` returned, with its size from the PNG header and the size
-  it is drawn at (`capture/gif-frames.ts`; a tick is guard, capture, store, and
-  the recording is capped by `MAX_FRAMES`, `MAX_RECORDING_BYTES` (2 GB of
-  PNGs), `MAX_TOTAL_RECORDING_BYTES` (4 GB over every tab) and
-  `MAX_RECORDING_MS`; a recording the connector stops by itself says which cap
-  in `stoppedBy` / `limit` on `stop_recording` and `export`). The GIF's size is fixed once, by the
-  recording's first capture (the viewport in CSS pixels, else the capture's own
-  size), the viewport is read again only when a capture's pixel size changes,
-  and a frame of another size is drawn scaled to fit inside the GIF's size and
-  centred over black, so no frame is ever drawn at another size. At export each
-  frame is decoded ONCE, in the worker: `createImageBitmap(png, { resizeWidth,
-  resizeHeight, resizeQuality: 'high' })` (decode and scale in one native
-  call), one `OffscreenCanvas` read-back, the pixels straight to the encoder
-  (`capture/gif-worker.ts`; the drawing and fit maths are `capture/gif-pixels.ts`,
-  the ONE copy, shared with the page's fallback). The palette samples' pixels
-  stay in the worker (`MAX_RETAINED_SAMPLE_BYTES`) for their frames, so a
-  recording of N frames costs N decodes. The worker's answer to `open` says
-  whether it has the image APIs; if not, the page decodes with the same code and
-  sends pixels. The path taken is logged once with `console.info` by the
-  background page and is in no result. Each request to the worker waits at most
-  `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request never per export) on an
-  injected `startTimeout` (tests advance it by hand); a silent worker fails the
-  export as an `internal_error` naming the phase and is terminated. A whole
-  export of a long recording takes minutes, so the app waits
-  `ToolDispatcher.gifExportTimeout` (30 min) for it, not 30 s, and a second
-  `export` of a tab while one encodes is `invalid_state` (`exportingTabs`). A
-  delay past what one GIF frame holds (65,535 hundredths of a second)
-  continues in 1 × 1 transparent frames (`stream.rs`), so no duration is lost.
+  file). Each capture is offered to the recording's stream
+  (`capture/gif-stream.ts`, the ONE pipeline): a capture byte-identical to the
+  last one that went to the worker (data URL string equality: length, then
+  content; exactly one previous capture's text is kept) is never decoded or
+  queued; any other waits as its PNG `Blob` (its size from the PNG header and
+  the size it is drawn at, `capture/gif-frames.ts`) in a queue bounded by
+  `MAX_QUEUED_CAPTURE_BYTES` (100 MB; a capture that does not fit is skipped
+  and counted as `skippedFrames`), and the worker takes them in capture order,
+  one at a time, through one promise chain that every worker call goes
+  through, so a finish comes after every capture offered before it. A frame's
+  delay comes from capture times (`atCs` on the recording's clock; the encoder
+  gives a frame the time until the next frame that changed something), so a
+  skipped or byte-identical capture keeps the timing true. The recording is
+  capped by `MAX_FRAMES`, `MAX_RECORDING_MS` and the GIF's size,
+  `GIF_EXPORT_MAX_BYTES` (the encoder refuses a frame that would take the
+  finished GIF past it, exactly, with room for continuation frames); a
+  recording the connector stops by itself says which cap in `stoppedBy` /
+  `limit` (`max_frames`, `max_duration`, `max_gif_bytes`) on
+  `stop_recording` and `export`. `stop_recording` (and an auto-stop) waits for
+  the queue, finishes the GIF, keeps its bytes for every later `export` (no
+  re-encoding) and releases the worker; an `export` of a running recording
+  gets the GIF as it would end after the captures queued before it, and the
+  recording goes on. `options.quality` is read from `start_recording`; an
+  `export` asking for another gets a `note`. The GIF's size is fixed once, by
+  the recording's first capture (the viewport in CSS pixels, else the
+  capture's own size), the viewport is read again only when a capture's pixel
+  size changes, and a frame of another size is drawn scaled to fit inside the
+  GIF's size and centred over black, so no frame is ever drawn at another
+  size. Each capture is decoded at most ONCE, in the worker:
+  `createImageBitmap(png, { resizeWidth, resizeHeight, resizeQuality: 'high'
+  })` (decode and scale in one native call), one `OffscreenCanvas` read-back,
+  the pixels straight to the encoder (`capture/gif-worker.ts`; the drawing and
+  fit maths are `capture/gif-pixels.ts`, the ONE copy, shared with the page's
+  fallback). The worker's answer to `open` says whether it has the image APIs;
+  if not, the page decodes with the same code and sends pixels. When a
+  recording is finished the background page logs one `console.info` line
+  (captures, decoded, byte-identical, folded, local palettes, skipped, GIF
+  bytes, decode path); no result carries it. Each request to the worker waits
+  at most `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request never per
+  recording) on an injected `startTimeout` (tests advance it by hand); a
+  silent or failed worker fails the recording, which stops, and the next
+  `stop_recording` and every `export` are an `internal_error` naming the phase
+  (`data.phase`). Draining a full queue takes about 15 s, so the app waits
+  `ToolDispatcher.gifDrainTimeout` (5 min) for `stop_recording` and `export`,
+  not 30 s. A delay past what one GIF frame holds (65,535 hundredths of a
+  second) continues in 1 × 1 transparent frames (`stream.rs`), so no duration
+  is lost.
 - **CSP rule.** The manifest's `content_security_policy.extension_pages` is
   exactly `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`: without
   `'wasm-unsafe-eval'` Safari refuses every way of compiling a module.
@@ -536,10 +559,13 @@ sandboxed-TCC permission model are documented in
 - **Debug the Safari side** — `src/extension/background/index.ts` is
   the background-page composition root; logs surface in Safari's
   Develop → Web Extension Background Pages inspector.
-- **GIF export / encoder** — recording and export in
-  `src/extension/capture/gif-creator.ts`; kept frames, delays and palette
-  sampling in `gif-frames.ts`; the Worker client in `gif-encoder.ts`, the
-  Worker in `gif-worker.ts`, the module glue in `gif-wasm.ts`; the encoder in
+- **GIF recording / encoder** — the actions, caps and lifecycle in
+  `src/extension/capture/gif-creator.ts`; the per-recording pipeline (the
+  byte-identical shortcut, the bounded queue, the one chain of worker calls,
+  full and failed endings) in `gif-stream.ts`; frame sizes and the page's
+  fallback decode in `gif-frames.ts`; the Worker client in `gif-encoder.ts`,
+  the Worker in `gif-worker.ts`, the module glue in `gif-wasm.ts`; the encoder
+  (palettes, pending frame, size limit, finish) in
   `wasm/gif-encoder/src/stream.rs`; the build step in `tools/build-wasm.ts`.
   See "GIF encoder (Rust → WebAssembly)".
 - **Storage persistence** — `src/extension/background/storage.ts`

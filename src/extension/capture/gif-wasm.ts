@@ -4,12 +4,13 @@
  * runs in the GIF worker (`gif-worker.ts`); the unit tests drive the same code
  * over the module the build produces.
  *
- * One instance encodes one GIF: {@link openWasmGifEncoder} compiles and
- * instantiates the module from its bytes and starts the GIF; each palette
- * sample and frame is copied into the module's input buffer;
- * {@link WasmGifEncoder.finish} copies the GIF out. The module's memory may
- * grow during any call, so a view of it is taken afresh for every copy, after
- * the last call into the module.
+ * {@link loadWasmGifModule} compiles and instantiates the module from its
+ * bytes; {@link WasmGifModule.start} starts the recording's GIF. Each frame is
+ * copied into the module's input buffer with its capture time as the
+ * recording goes on; {@link WasmGifEncoder.finish} copies out the GIF as it
+ * would end at a given time, and frames may follow. One instance encodes one
+ * GIF. The module's memory may grow during any call, so a view of it is taken
+ * afresh for every copy, after the last call into the module.
  *
  * The module is compiled from its bytes (`new WebAssembly.Module`, which is
  * small and runs in the worker), never with `instantiateStreaming`: the bytes
@@ -20,39 +21,56 @@
 import { InternalError } from '../../errors';
 
 /** What the encoder needs to start a GIF. */
-export interface GifEncodeOptions {
-    /** Frame width and height in pixels; every frame and sample is exactly this size. */
-    width:        number
-    height:       number
+export interface GifStartOptions {
+    /** Frame width and height in pixels; every frame is exactly this size. */
+    width:    number
+    height:   number
     /** `options.quality`, 1 (best, slowest) … 30 (fastest). */
-    quality:      number
-    /** How many palette samples precede the frames (0: the palette is learned from the first frame). */
-    sampleFrames: number
+    quality:  number
+    /** The finished GIF never passes this many bytes: a frame that would take it past is refused. */
+    maxBytes: number
+}
+
+/** How the GIF has grown, after a frame. */
+export interface GifEncoderStats {
+    /** The GIF's size if it ended just after the last frame. */
+    gifBytes:      number
+    /** Frames identical to the frame before, folded into its delay. */
+    folded:        number
+    /** Frames written with a colour table of their own. */
+    localPalettes: number
 }
 
 /** The module's exports (`wasm/gif-encoder/src/lib.rs`). */
 interface GifEncoderExports {
-    memory:         WebAssembly.Memory
-    enc_new:        (width: number, height: number, speed: number, sampleFrames: number) => number
-    enc_input_ptr:  () => number
-    enc_add_sample: () => number
-    enc_add_frame:  (delayCs: number) => number
-    enc_finish:     () => number
-    enc_output_ptr: () => number
-    enc_output_len: () => number
+    memory:             WebAssembly.Memory
+    enc_new:            (width: number, height: number, speed: number, maxBytes: number) => number
+    enc_input_ptr:      () => number
+    enc_add_frame:      (atCs: number) => number
+    enc_finish:         (endCs: number) => number
+    enc_output_ptr:     () => number
+    enc_output_len:     () => number
+    enc_gif_len:        () => number
+    enc_folded:         () => number
+    enc_local_palettes: () => number
 }
 
 const EXPORTED_FUNCTIONS = [
     'enc_new',
     'enc_input_ptr',
-    'enc_add_sample',
     'enc_add_frame',
     'enc_finish',
     'enc_output_ptr',
     'enc_output_len',
+    'enc_gif_len',
+    'enc_folded',
+    'enc_local_palettes',
 ] as const;
 
-/** The module's status codes other than `OK` (0), as `lib.rs` defines them. */
+/** The module's `ERR_FULL`: the frame would take the GIF past its size limit, and was not added. */
+const STATUS_FULL = 5;
+
+/** The module's status codes other than `OK` (0) and `ERR_FULL`, as `lib.rs` defines them. */
 const STATUS_MEANINGS: ReadonlyMap<number, string> = new Map([
     [1, 'the frame size is zero, over 65,535 pixels on a side, or too large for memory'],
     [2, 'a call came out of order'],
@@ -69,7 +87,7 @@ export function speedForQuality(quality: number): number {
 function checkStatus(status: number, what: string): void {
     if(status !== 0) {
         const meaning = STATUS_MEANINGS.get(status) ?? `status ${status.toString()}`;
-        throw new InternalError(`gif_creator: the GIF encoder could not ${what}: ${meaning}`, { tool: 'gif_creator', action: 'export', status });
+        throw new InternalError(`gif_creator: the GIF encoder could not ${what}: ${meaning}`, { tool: 'gif_creator', status });
     }
 }
 
@@ -88,21 +106,33 @@ export class WasmGifEncoder {
         this.#frameBytes = frameBytes;
     }
 
-    /** Add `rgba` (the frame size) to the pixels the palette is learned from. */
-    public addSample(rgba: Uint8Array): void {
+    /**
+     * Add `rgba` (the frame size) as a frame captured at `atCs` hundredths of a
+     * second on the recording's clock. `false`: the frame would take the GIF
+     * past its size limit, and was not added.
+     */
+    public addFrame(rgba: Uint8Array, atCs: number): boolean {
         this.#write(rgba);
-        checkStatus(this.#exports.enc_add_sample(), 'add a palette sample');
+        const status = this.#exports.enc_add_frame(atCs);
+        if(status === STATUS_FULL) {
+            return false;
+        }
+        checkStatus(status, 'add a frame');
+        return true;
     }
 
-    /** Add `rgba` (the frame size) as a frame shown for `delayCs` hundredths of a second. */
-    public addFrame(rgba: Uint8Array, delayCs: number): void {
-        this.#write(rgba);
-        checkStatus(this.#exports.enc_add_frame(delayCs), 'add a frame');
+    /** How the GIF has grown. */
+    public stats(): GifEncoderStats {
+        return {
+            gifBytes:      this.#exports.enc_gif_len(),
+            folded:        this.#exports.enc_folded(),
+            localPalettes: this.#exports.enc_local_palettes(),
+        };
     }
 
-    /** Finish the GIF and return its bytes (a copy; the module can then be dropped). */
-    public finish(): Uint8Array<ArrayBuffer> {
-        checkStatus(this.#exports.enc_finish(), 'finish the GIF');
+    /** The GIF as it would be if the recording ended at `endCs` (a copy); frames may follow. */
+    public finish(endCs: number): Uint8Array<ArrayBuffer> {
+        checkStatus(this.#exports.enc_finish(endCs), 'finish the GIF');
         const length = this.#exports.enc_output_len();
         const at = this.#exports.enc_output_ptr();
         // The view comes after the last call into the module, which may grow its memory.
@@ -113,14 +143,32 @@ export class WasmGifEncoder {
         if(rgba.byteLength !== this.#frameBytes) {
             throw new InternalError(
                 `gif_creator: a frame of ${rgba.byteLength.toString()} bytes was given to an encoder of ${this.#frameBytes.toString()}-byte frames`,
-                { tool: 'gif_creator', action: 'export' }
+                { tool: 'gif_creator' }
             );
         }
         const at = this.#exports.enc_input_ptr();
         if(at === 0) {
-            throw new InternalError('gif_creator: the GIF encoder has no open GIF', { tool: 'gif_creator', action: 'export' });
+            throw new InternalError('gif_creator: the GIF encoder has no open GIF', { tool: 'gif_creator' });
         }
         new Uint8Array(this.#exports.memory.buffer, at, rgba.byteLength).set(rgba);
+    }
+}
+
+/** The instantiated module, before its GIF starts. */
+export class WasmGifModule {
+    readonly #exports: GifEncoderExports;
+
+    public constructor(exports: GifEncoderExports) {
+        this.#exports = exports;
+    }
+
+    /** Start the GIF. Throws when the size is refused. */
+    public start(options: GifStartOptions): WasmGifEncoder {
+        checkStatus(
+            this.#exports.enc_new(options.width, options.height, speedForQuality(options.quality), options.maxBytes),
+            'start a GIF'
+        );
+        return new WasmGifEncoder(this.#exports, options.width * options.height * 4);
     }
 }
 
@@ -134,27 +182,23 @@ const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6D] as const;
  */
 export function decodeEmbeddedWasm(base64: string): Uint8Array<ArrayBuffer> {
     if(base64 === '') {
-        throw new InternalError('gif_creator: the GIF encoder module is not in this build of the worker', { tool: 'gif_creator', action: 'export' });
+        throw new InternalError('gif_creator: the GIF encoder module is not in this build of the worker', { tool: 'gif_creator' });
     }
     const bytes = Uint8Array.from(atob(base64), ch => ch.codePointAt(0) ?? 0);
     if(bytes.length < WASM_MAGIC.length || WASM_MAGIC.some((byte, i) => bytes[i] !== byte)) {
         throw new InternalError(
             `gif_creator: the embedded GIF encoder is not a WebAssembly module (${bytes.length.toString()} bytes)`,
-            { tool: 'gif_creator', action: 'export' }
+            { tool: 'gif_creator' }
         );
     }
     return bytes;
 }
 
-/**
- * Compile and instantiate the encoder module from `wasm` and start a GIF.
- * Throws when the bytes are not the encoder module, or the size is refused.
- */
-export function openWasmGifEncoder(wasm: ArrayBuffer | Uint8Array<ArrayBuffer>, options: GifEncodeOptions): WasmGifEncoder {
+/** Compile and instantiate the encoder module from `wasm`. Throws when the bytes are not the encoder module. */
+export function loadWasmGifModule(wasm: ArrayBuffer | Uint8Array<ArrayBuffer>): WasmGifModule {
     const { exports } = new WebAssembly.Instance(new WebAssembly.Module(wasm), {});
     if(!isEncoderExports(exports)) {
-        throw new InternalError('gif_creator: the WebAssembly module is not the GIF encoder', { tool: 'gif_creator', action: 'export' });
+        throw new InternalError('gif_creator: the WebAssembly module is not the GIF encoder', { tool: 'gif_creator' });
     }
-    checkStatus(exports.enc_new(options.width, options.height, speedForQuality(options.quality), options.sampleFrames), 'start a GIF');
-    return new WasmGifEncoder(exports, options.width * options.height * 4);
+    return new WasmGifModule(exports);
 }

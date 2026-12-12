@@ -1,40 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { withImageFakes } from '../../helpers/image-fakes';
-import {
-    type FrameGeometry,
-    type GifFrame,
-    MAX_PALETTE_SAMPLE_FRAMES,
-    defaultGifFramesApi,
-    frameDelaysCs,
-    insertFrame,
-    paletteSampleIndices,
-    planFrameSize
-} from '@/extension/capture/gif-frames';
-
-describe('frameDelaysCs', () => {
-    it('shows each frame until the next was captured, and the last for the given time', () => {
-        expect(frameDelaysCs([1000, 1200, 1400, 2400], 200)).toEqual([20, 20, 100, 20]);
-    });
-
-    it('rounds on one running clock, so rounding does not add up', () => {
-        // 0, 205, 410, 615 ms → 0, 21 (20.5), 41, 62 (61.5) hundredths.
-        expect(frameDelaysCs([0, 205, 410, 615], 200)).toEqual([21, 20, 21, 20]);
-    });
-
-    it('never writes a delay under 2 hundredths (browsers show those as 1/10 s)', () => {
-        expect(frameDelaysCs([0, 5, 10], 0)).toEqual([2, 2, 2]);
-    });
-
-    it('keeps a long gap whole: the encoder continues a delay past one GIF frame\'s limit', () => {
-        expect(frameDelaysCs([0, 1_000_000], 200)).toEqual([100_000, 20]);
-        expect(frameDelaysCs([0, 1_300_000_000], 200)).toEqual([130_000_000, 20]);
-    });
-
-    it('handles one frame and none', () => {
-        expect(frameDelaysCs([5000], 200)).toEqual([20]);
-        expect(frameDelaysCs([], 200)).toEqual([]);
-    });
-});
+import { type FrameGeometry, defaultGifFramesApi, planFrameSize } from '@/extension/capture/gif-frames';
 
 describe('planFrameSize', () => {
     const capture = { width: 2000, height: 1600 };
@@ -88,34 +54,6 @@ describe('planFrameSize', () => {
         expect(await planFrameSize(geometry, undefined, viewportReader.read)).toBeUndefined();
         expect(viewportReader.calls()).toBe(0);
         expect(geometry).toEqual({});
-    });
-});
-
-describe('paletteSampleIndices', () => {
-    it('is every frame up to the limit', () => {
-        expect(paletteSampleIndices(0)).toEqual([]);
-        expect(paletteSampleIndices(1)).toEqual([0]);
-        expect(paletteSampleIndices(3)).toEqual([0, 1, 2]);
-        expect(paletteSampleIndices(MAX_PALETTE_SAMPLE_FRAMES)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
-    });
-
-    it('spreads the limit evenly from the first frame to the last', () => {
-        expect(MAX_PALETTE_SAMPLE_FRAMES).toBe(8);
-        expect(paletteSampleIndices(25)).toEqual([0, 3, 7, 10, 14, 17, 21, 24]);
-        expect(paletteSampleIndices(6000)).toHaveLength(8);
-        expect(paletteSampleIndices(6000).at(-1)).toBe(5999);
-    });
-});
-
-describe('insertFrame', () => {
-    const frame = (at: number): GifFrame => ({ at, png: new Blob([]), size: { width: 1, height: 1 }, fit: { width: 1, height: 1 } });
-
-    it('appends in order and puts a frame that finished late back in its place', () => {
-        const frames: GifFrame[] = [];
-        for(const at of [100, 300, 200, 400, 50]) {
-            insertFrame(frames, frame(at));
-        }
-        expect(frames.map(f => f.at)).toEqual([50, 100, 200, 300, 400]);
     });
 });
 

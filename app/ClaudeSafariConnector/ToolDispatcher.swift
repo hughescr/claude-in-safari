@@ -359,25 +359,28 @@ final class ToolDispatcher: @unchecked Sendable {
         )
     }
 
-    /// How long a `gif_creator` `export` may take before the app stops
-    /// waiting for the extension's reply: 30 minutes. An export decodes and
-    /// encodes every frame of the recording, up to 6,000 (20 minutes at five
-    /// a second). The WebAssembly encoder takes 4 to 36 ms a frame as
-    /// measured (a 1028 × 619 or a 2056 × 1238 page, quality 10 or 1), under
-    /// 4 minutes for 6,000 frames at the slowest. The page's decode of each
-    /// frame runs while the encoder works on the one before and was not
-    /// measured, so the limit allows about eight times the encoding time. A
-    /// stuck encoder does not wait this long: the extension fails a worker
-    /// request that gets no reply in 20 s.
-    static let gifExportTimeout: TimeInterval = 1800
+    /// How long a `gif_creator` `stop_recording` or `export` may take before
+    /// the app stops waiting for the extension's reply: 5 minutes. The
+    /// recording is encoded as it is captured, so both only wait for the
+    /// captures still queued for the encoder (at most `MAX_QUEUED_CAPTURE_BYTES`,
+    /// 100 MB of PNGs: about 50 captures of a 2056 × 1238 page at 2×), then
+    /// finish the GIF, and `export` sends up to 50 MB of it. A capture takes
+    /// the encoder up to about 0.15 s (110 ms at quality 10, 140 ms at quality
+    /// 1, measured for a 2056 × 1238 page scrolling in new colours) plus its
+    /// decode (not measured on Safari; allow 0.15 s), so a full queue drains in
+    /// about 15 s; the limit allows twenty times that, which also covers a
+    /// queue of small PNGs (a few hundred captures of a simpler page) and the
+    /// transfer. A stuck encoder does not wait this long: the extension fails
+    /// a worker request that gets no reply in 20 s.
+    static let gifDrainTimeout: TimeInterval = 300
 
     /// How long to wait for the extension's reply to `tool` called with
-    /// `params`: `gifExportTimeout` for a `gif_creator` `export`, else `nil`
-    /// (the dispatcher's request timeout, 30 s).
+    /// `params`: `gifDrainTimeout` for a `gif_creator` `stop_recording` or
+    /// `export`, else `nil` (the dispatcher's request timeout, 30 s).
     static func responseTimeout(tool: String, params: JSONValue) -> TimeInterval? {
         guard tool == "gif_creator", case let .object(obj) = params, case let .string(action)? = obj["action"],
-              action == "export" else { return nil }
-        return gifExportTimeout
+              action == "export" || action == "stop_recording" else { return nil }
+        return gifDrainTimeout
     }
 
     // MARK: - browser_batch (the one batch loop)
@@ -1556,7 +1559,7 @@ final class ToolDispatcher: @unchecked Sendable {
     ///
     /// `timeout` bounds the wait for the response (default `requestTimeout`,
     /// 30 s); the page-diff snapshot hop passes `snapshotTimeout` and a
-    /// `gif_creator` `export` passes `gifExportTimeout`.
+    /// `gif_creator` `stop_recording` or `export` passes `gifDrainTimeout`.
     func dispatchViaSafari(name: String, params: JSONValue, timeout: TimeInterval? = nil) async throws -> JSONValue {
         let responseTimeout = timeout ?? requestTimeout
         // Test seam: the override replaces the entire IPC path.

@@ -2,23 +2,26 @@
 /**
  * A small GIF decoder for tests: enough of GIF89a to check what the
  * `gif_creator` encoder writes — the logical screen, the global palette, the
- * NETSCAPE2.0 loop count, and every frame's rectangle, delay, transparency and
- * disposal — and to composite the frames as a browser shows them (disposal
- * "keep": each frame is painted over the picture before it).
+ * NETSCAPE2.0 loop count, and every frame's rectangle, delay, transparency,
+ * disposal and local colour table — and to composite the frames as a browser
+ * shows them (disposal "keep": each frame is painted over the picture before
+ * it, in its own colour table when it has one).
  */
 
 /** One frame as written, and the picture after it is painted. */
 export interface DecodedGifFrame {
-    left:        number
-    top:         number
-    width:       number
-    height:      number
+    left:         number
+    top:          number
+    width:        number
+    height:       number
     /** Hundredths of a second. */
-    delayCs:     number
-    transparent: number | undefined
-    disposal:    number
+    delayCs:      number
+    transparent:  number | undefined
+    disposal:     number
+    /** Whether the frame carries a colour table of its own. */
+    localPalette: boolean
     /** The composited picture after this frame: RGB, logical-screen sized. */
-    picture:     Uint8Array
+    picture:      Uint8Array
 }
 
 export interface DecodedGif {
@@ -175,15 +178,18 @@ function readExtension(reader: Reader, gif: DecodedGif): Control | undefined {
     return undefined;
 }
 
-/** Read one image block and paint it over `picture`. */
-function readImage(reader: Reader, gif: DecodedGif, palette: Uint8Array, picture: Uint8Array, control: Control | undefined): DecodedGifFrame {
+/** Read one image block (with its local colour table, if it has one) and paint it over `picture`. */
+function readImage(reader: Reader, gif: DecodedGif, globalPalette: Uint8Array, picture: Uint8Array, control: Control | undefined): DecodedGifFrame {
     const left = reader.u16();
     const top = reader.u16();
     const width = reader.u16();
     const height = reader.u16();
-    if((reader.byte() & 0xC0) !== 0) {
-        throw new RangeError('local colour tables and interlacing are not expected');
+    const packed = reader.byte();
+    if((packed & 0x40) !== 0) {
+        throw new RangeError('interlacing is not expected');
     }
+    const localPalette = (packed & 0x80) !== 0;
+    const palette = localPalette ? reader.take((2 << (packed & 0x07)) * 3) : globalPalette;
     const minCodeSize = reader.byte();
     const indices = lzwDecode(reader.subBlocks(), minCodeSize, width * height);
     const transparent = control?.transparent;
@@ -202,6 +208,7 @@ function readImage(reader: Reader, gif: DecodedGif, palette: Uint8Array, picture
         delayCs:  control?.delayCs ?? 0,
         transparent,
         disposal: control?.disposal ?? 0,
+        localPalette,
         picture:  Uint8Array.from(picture),
     };
 }

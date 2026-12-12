@@ -1,18 +1,18 @@
 /**
- * `gif_creator` frames: what is kept of each capture while recording, and how
- * the export turns the kept frames into delays and pixels.
+ * `gif_creator` captures: what is kept of a capture until the GIF worker has
+ * added it, the size it is drawn at, and the page's own decoding for a worker
+ * without the image APIs.
  *
- * ## Kept per frame
+ * ## A capture until it is added
  *
  * A capture (`captureVisibleTab`, a PNG data URL at device resolution, e.g.
- * 4112 × 2476 for a 2056 × 1238 viewport on a 2× display) is kept untouched:
- * its bytes as a PNG `Blob` ({@link GifFramesApi.keep}: the data URL's base64
- * text turned into bytes, no pixel decoded, scaled or re-encoded), with its
- * capture time, its own pixel size (read from the PNG header) and the size
- * it is drawn at inside the GIF (`fit`, from {@link planFrameSize}). The
- * recording does no image work, so a capture costs the background page almost
- * nothing and the recorder keeps its frame rate; the export decodes and
- * scales each frame once ({@link GifFrameImage}, `gif-pixels.ts`).
+ * 4112 × 2476 for a 2056 × 1238 viewport on a 2× display) waits for the
+ * worker untouched: its bytes as a PNG `Blob` ({@link GifFramesApi.keep}: the
+ * data URL's base64 text turned into bytes, no pixel decoded, scaled or
+ * re-encoded), with its own pixel size (read from the PNG header) and the
+ * size it is drawn at inside the GIF (`fit`, from {@link planFrameSize}). The
+ * worker decodes and scales it once ({@link GifFrameImage}, `gif-pixels.ts`)
+ * and nothing of it is kept after that.
  *
  * ## One size for the whole recording
  *
@@ -26,31 +26,16 @@
  * does not have the GIF's size is drawn scaled to fit inside it, keeping its
  * aspect ratio ({@link fitWithin}), and the rest is black: a resized window
  * never changes the GIF's size or stretches a frame.
- *
- * ## Export
- *
- * Each frame is shown from its capture time to the next frame's
- * ({@link frameDelaysCs}), and the palette is learned from a sample of up to
- * {@link MAX_PALETTE_SAMPLE_FRAMES} frames spread over the recording
- * ({@link paletteSampleIndices}). The pixels come from the GIF worker, which
- * decodes and scales a frame in one native call (`gif-worker.ts`); a worker
- * without the image APIs makes the page do it ({@link defaultGifFramesApi}'s
- * `decode`, the same drawing code, `gif-pixels.ts`).
  */
 
 import { type GifFrameImage, fitWithin, frameToRgba, sameSize } from './gif-pixels';
 import { type PixelSize, screenshotResizeTarget } from './screenshot-scale';
 
-/** A kept frame and when it was captured (ms, the recorder's clock). */
-export interface GifFrame extends GifFrameImage {
-    at: number
-}
-
-/** Keeping captures and, when the worker cannot, turning kept frames into pixels. Production: {@link defaultGifFramesApi}; tests inject their own. */
+/** Keeping captures and, when the worker cannot, turning them into pixels. Production: {@link defaultGifFramesApi}; tests inject their own. */
 export interface GifFramesApi {
     /** The PNG `dataUrl`'s bytes as a `Blob`; no pixel is decoded. */
     keep:   (dataUrl: string) => Promise<Blob>
-    /** The frame's RGBA pixels at `width` × `height`, drawn on the page (the fallback path). */
+    /** The capture's RGBA pixels at `width` × `height`, drawn on the page (the fallback path). */
     decode: (frame: GifFrameImage, width: number, height: number) => Promise<Uint8Array>
 }
 
@@ -65,30 +50,6 @@ export interface FrameGeometry {
     capture?: PixelSize
     /** What captures of that size are drawn at; `undefined`: as captured. */
     target?:  PixelSize
-}
-
-/** The most frames the palette is learned from. */
-export const MAX_PALETTE_SAMPLE_FRAMES = 8;
-
-/** GIF delays below this many hundredths of a second are shown as 1/10 s by browsers, so none is shorter. */
-const MIN_DELAY_CS = 2;
-
-/**
- * Each frame's delay in hundredths of a second, from capture times `times`
- * (ms, ascending): frame i is shown until frame i + 1 was captured, the last
- * for `lastMs`. Times are rounded to the hundredth on one running clock, so
- * rounding does not accumulate; every delay is at least {@link MIN_DELAY_CS}.
- * There is no upper limit: the encoder continues a delay past what one GIF
- * frame holds in more frames.
- */
-export function frameDelaysCs(times: readonly number[], lastMs: number): number[] {
-    const start = times[0] ?? 0;
-    const centis = times.map(t => Math.round((t - start) / 10));
-    return centis.map((at, i) => {
-        const next = centis[i + 1];
-        const delay = next === undefined ? Math.round(lastMs / 10) : next - at;
-        return Math.max(MIN_DELAY_CS, delay);
-    });
 }
 
 /**
@@ -119,27 +80,6 @@ export async function planFrameSize(
     return geometry.target;
 }
 
-/**
- * The frames the palette is learned from: up to
- * {@link MAX_PALETTE_SAMPLE_FRAMES}, evenly spread from the first to the last.
- */
-export function paletteSampleIndices(count: number): number[] {
-    const samples = Math.min(count, MAX_PALETTE_SAMPLE_FRAMES);
-    if(samples <= 1) {
-        return samples === 1 ? [0] : [];
-    }
-    return Array.from({ length: samples }, (_, i) => Math.round(i * (count - 1) / (samples - 1)));
-}
-
-/** Insert `frame` into `frames` (ascending capture time); a frame finished out of order goes back to its place. */
-export function insertFrame(frames: GifFrame[], frame: GifFrame): void {
-    let at = frames.length;
-    while(at > 0 && (frames[at - 1]?.at ?? 0) > frame.at) {
-        at -= 1;
-    }
-    frames.splice(at, 0, frame);
-}
-
 /** {@link GifFramesApi.keep} in the background page: `fetch` of a data URL decodes its base64 text and nothing else. */
 async function keepCapture(dataUrl: string): Promise<Blob> {
     const response = await fetch(dataUrl);
@@ -147,9 +87,9 @@ async function keepCapture(dataUrl: string): Promise<Blob> {
 }
 
 /**
- * {@link GifFramesApi.decode} in the background page: the frame decoded, then
- * drawn at its `fit` size centred on a `width` × `height` canvas filled black,
- * as RGBA.
+ * {@link GifFramesApi.decode} in the background page: the capture decoded,
+ * then drawn at its `fit` size centred on a `width` × `height` canvas filled
+ * black, as RGBA.
  */
 async function decodeGifFrame(frame: GifFrameImage, width: number, height: number): Promise<Uint8Array> {
     const bitmap = await createImageBitmap(frame.png);

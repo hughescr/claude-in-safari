@@ -21,6 +21,7 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { flushMicrotasks } from '../helpers/microtasks';
 import { makeListenerSet, missingTabError, type MockListenerSet, type MockTabChangeInfo, normalLoadEvents } from '../helpers/mock-browser';
 import { isolateRefState } from '../helpers/ref-hwm';
 import { ErrorCode, InvalidStateError } from '@/errors';
@@ -33,6 +34,7 @@ import {
     buildComputerHandler,
     buildGifCreatorHandler,
     type GifEncoderApi,
+    type GifFrameOutcome,
     type GifFramesApi,
     resetGifStateForTesting
 } from '@/extension/capture';
@@ -324,6 +326,41 @@ function clickStub(args: { ref: number }): Record<string, unknown> {
     return miss === undefined ? { clicked: true, coordinate: [100, 200], counter: PAGE_COUNTER } : { clicked: false, ...miss };
 }
 
+/** How {@link contractGifEncoder} answers the frames it is given. */
+interface ContractGifEncoderOptions {
+    /** The bytes every finish gives (default: a 1 × 1 GIF). */
+    gif?:      Uint8Array
+    /** Refuse the nth frame (1-based) and every one after as over the GIF's size limit. */
+    fullFrom?: number
+    /** While it is unresolved, frames wait. */
+    hold?:     Promise<void>
+}
+
+/** A GIF encoder stub for the contract: no worker, no WebAssembly, the GIF it is given. */
+function contractGifEncoder(opts: ContractGifEncoderOptions = {}): GifEncoderApi {
+    const gif = opts.gif ?? Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+    return {
+        open: () => {
+            let given = 0;
+            const add = async (): Promise<GifFrameOutcome> => {
+                given += 1;
+                const n = given;
+                await opts.hold;
+                return { fits: opts.fullFrom === undefined || n < opts.fullFrom, stats: { gifBytes: gif.length, folded: 0, localPalettes: 0 } };
+            };
+            return Promise.resolve({
+                decodesImages: true,
+                decodePath:    'the contract stub decodes nothing',
+                start:         () => Promise.resolve(),
+                addFrame:      add,
+                addFrameImage: add,
+                finish:        () => Promise.resolve(new Uint8Array(gif)),
+                close:         () => undefined,
+            });
+        },
+    };
+}
+
 function buildContractRegistry(): { registry: ToolRegistry } {
     resetRefHwmForTesting();
 
@@ -423,7 +460,7 @@ function buildContractRegistry(): { registry: ToolRegistry } {
         form_input:            buildFormInputHandler({ browser, refHwm }),
         read_console_messages: buildReadConsoleMessagesHandler(drainSource),
         read_network_requests: buildReadNetworkRequestsHandler(drainSource),
-        gif_creator:           buildGifCreatorHandler({ browser, timerApi: gifTimerApi }),
+        gif_creator:           buildGifCreatorHandler({ browser, timerApi: gifTimerApi, encoder: contractGifEncoder(), log: () => undefined }),
         // cropImage seam stubbed for the contract path — OffscreenCanvas isn't
         // available in the test runtime; the wire contract only checks the
         // envelope shape, not pixels.
@@ -609,10 +646,10 @@ const CONTRACTS: ToolContract[] = [
                 expect:  { ok: true },
             },
             {
-                // export with no captured frames → invalid_state (the encoder
-                // is real now; zero frames is the only deterministic export
-                // outcome without a browser canvas/worker). The happy export
-                // path is unit-tested with an injected encoder stub.
+                // export with no captured frames → invalid_state (the
+                // contract browser's capture has no PNG header, so no frame is
+                // recorded). The happy export path is the fixture-example test
+                // below and the unit tests.
                 name:    'export-no-frames',
                 request: { tool: 'gif_creator', params: { action: 'export', tabId: 1 } },
                 expect:  { ok: false, errorCode: ErrorCode.InvalidState },
@@ -1060,67 +1097,112 @@ describe('wire-protocol contract', () => {
     });
 
     /**
-     * `gif_creator` `export`: the GIF's bytes travel to the app in the
+     * `gif_creator` results: the GIF's bytes travel to the app in the
      * reserved `_gifData` field (base64), round-tripping through the wire
-     * envelope unchanged; `download: false` sends only `gifSize`. Each result
-     * equals its example in `tests/contract/fixtures/gif_creator.json`
-     * ("export-ok", "export-size-only").
+     * envelope unchanged; `download: false` sends only `gifSize`; an export
+     * asking for another quality carries a `note`; a recording the connector
+     * stopped says why, and one whose captures were skipped says how many.
+     * Each result equals its example in `tests/contract/fixtures/gif_creator.json`.
      */
-    it('gif_creator export results round-trip as their fixture examples', async () => {
+    describe('gif_creator results round-trip as their fixture examples', () => {
         const fixture = JSON.parse(readFileSync(path.join(import.meta.dir, 'fixtures', 'gif_creator.json'), 'utf8')) as {
             examples: { name: string, request: ToolRequest, responseOk?: ToolResponseOk }[]
-        };
-        const gifBytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
-        const encoder: GifEncoderApi = {
-            open: () => Promise.resolve({
-                decodesImages:    true,
-                addPaletteSample: () => Promise.resolve(),
-                addFrame:         () => Promise.resolve(),
-                addPaletteImage:  () => Promise.resolve(),
-                addFrameImage:    () => Promise.resolve(),
-                finish:           () => Promise.resolve(new Uint8Array(gifBytes)),
-                close:            () => undefined,
-            }),
         };
         const frames: GifFramesApi = {
             keep:   () => Promise.resolve(new Blob([])),
             decode: () => Promise.resolve(new Uint8Array(4)),
         };
-        // A capture whose PNG header says 1 × 1 (all the recorder reads of it).
+        // A capture whose PNG header says 1 × 1 (all the recorder reads of it), tagged `n`.
         const header = new Uint8Array(24);
         header.set([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1]);
-        const screenshot = `data:image/png;base64,${Buffer.from(header).toString('base64')}`;
-        const { registry: baseRegistry } = buildContractRegistry();
-        const registry: ToolRegistry = {
-            ...baseRegistry,
-            gif_creator: buildGifCreatorHandler({
-                browser:  makeContractBrowser({ screenshot }),
-                timerApi: { setInterval: () => 0, clearInterval: () => undefined, now: () => SEED_TIMESTAMP },
-                encoder,
-                frames,
-            }),
-        };
-        const call = async (request: ToolRequest): Promise<ToolResponseOk> => {
-            const responses: ToolResponse[] = [];
-            await dispatch(parseEnvelope(structuredClone(request)), (r) => {
-                responses.push(r);
-            }, { registry });
-            const reparsed = parseEnvelope(structuredClone(responses[0]));
-            expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
-            return reparsed as ToolResponseOk;
-        };
+        const screenshot = (n: number): string => `data:image/png;base64,${Buffer.from(header).toString('base64')}frame${n.toString()}`;
         const base = { v: PROTOCOL_VERSION, kind: 'tool_request', mcpUuid: CONTRACT_MCP_UUID, tool: 'gif_creator' } as const;
-        // Two frames: the initial one and the final one.
-        await call({ ...base, id: 'gif-start', params: { action: 'start_recording', tabId: 1 } });
-        await call({ ...base, id: 'gif-stop', params: { action: 'stop_recording', tabId: 1 } });
-        for(const name of ['export-ok', 'export-size-only']) {
-            const example = fixture.examples.find(e => e.name === name);
-            if(example?.responseOk === undefined) {
+
+        /** A registry whose `gif_creator` records with `encoder`, every capture's bytes distinct; `ticks` runs its capture timer. */
+        function gifRegistry(encoder: GifEncoderApi, maxQueuedBytes?: number): { call: (request: ToolRequest) => Promise<ToolResponseOk>, ticks: (() => void)[] } {
+            const browser = makeContractBrowser();
+            let captures = 0;
+            browser.tabs.captureVisibleTab = () => {
+                captures += 1;
+                return Promise.resolve(screenshot(captures));
+            };
+            const ticks: (() => void)[] = [];
+            const { registry: baseRegistry } = buildContractRegistry();
+            const registry: ToolRegistry = {
+                ...baseRegistry,
+                gif_creator: buildGifCreatorHandler({
+                    browser,
+                    timerApi: {
+                        setInterval: (cb) => {
+                            ticks.push(cb);
+                            return 0;
+                        },
+                        clearInterval: () => undefined,
+                        now:           () => SEED_TIMESTAMP,
+                    },
+                    encoder,
+                    frames,
+                    maxQueuedBytes,
+                    log: () => undefined,
+                }),
+            };
+            const call = async (request: ToolRequest): Promise<ToolResponseOk> => {
+                const responses: ToolResponse[] = [];
+                await dispatch(parseEnvelope(structuredClone(request)), (r) => {
+                    responses.push(r);
+                }, { registry });
+                const reparsed = parseEnvelope(structuredClone(responses[0]));
+                expect(reparsed.kind === 'tool_response' && reparsed.ok === true).toBe(true);
+                return reparsed as ToolResponseOk;
+            };
+            return { call, ticks };
+        }
+
+        function example(name: string): { request: ToolRequest, result: unknown } {
+            const found = fixture.examples.find(e => e.name === name);
+            if(found?.responseOk === undefined) {
                 throw new Error(`fixture example ${name} missing`);
             }
-            const ok = await call(example.request);
-            expect(ok.result).toEqual(example.responseOk.result);
+            return { request: found.request, result: found.responseOk.result };
         }
+
+        it('export-ok, export-size-only and export-quality-note', async () => {
+            const { call } = gifRegistry(contractGifEncoder());
+            // Two frames: the initial one and the final one.
+            await call({ ...base, id: 'gif-start', params: { action: 'start_recording', tabId: 1 } });
+            await call({ ...base, id: 'gif-stop', params: { action: 'stop_recording', tabId: 1 } });
+            for(const name of ['export-ok', 'export-size-only', 'export-quality-note']) {
+                const { request, result } = example(name);
+                const response = await call(request);
+                expect(response.result).toEqual(result);
+            }
+        });
+
+        it('stop-recording-auto-stopped: the GIF reached its size cap', async () => {
+            const { call, ticks } = gifRegistry(contractGifEncoder({ fullFrom: 2 }));
+            await call({ ...base, id: 'gif-start', params: { action: 'start_recording', tabId: 1 } });
+            ticks[0]?.();
+            await flushMicrotasks();
+            const { request, result } = example('stop-recording-auto-stopped');
+            const response = await call(request);
+            expect(response.result).toEqual(result);
+        });
+
+        it('stop-recording-skipped: the final capture found the queue full', async () => {
+            let release: () => void = () => undefined;
+            const hold = new Promise<void>((resolve) => {
+                release = resolve;
+            });
+            // Room for one capture: the first waits for the encoder, the final one does not fit.
+            const { call } = gifRegistry(contractGifEncoder({ hold }), 40);
+            await call({ ...base, id: 'gif-start', params: { action: 'start_recording', tabId: 1 } });
+            const { request, result } = example('stop-recording-skipped');
+            const stopping = call(request);
+            await flushMicrotasks();
+            release();
+            const response = await stopping;
+            expect(response.result).toEqual(result);
+        });
     });
 
     /**

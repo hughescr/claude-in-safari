@@ -3,8 +3,8 @@
  *
  * Exposes:
  *   - `screenshot` — `captureVisibleTab` wrapper used by `computer.screenshot`.
- *   - `gif_creator` — periodic capture + GIF encode in a WebAssembly worker
- *     (the app saves the export).
+ *   - `gif_creator` — periodic capture, encoded into a GIF as it is captured
+ *     by a WebAssembly worker (the app saves the export).
  *   - `computer` — partial implementation of the kitchen-sink `computer` tool;
  *     real OS-level pointer/keyboard events are deferred to P11.
  *
@@ -22,7 +22,7 @@ export { bytesToBase64 } from './screenshot-scale';
 export { captureTabScreenshot } from './screenshot';
 
 export type { GifTimerApi } from './gif-creator';
-export type { GifEncodeSession, GifEncoderApi } from './gif-encoder';
+export type { GifEncodeSession, GifEncoderApi, GifFrameOutcome } from './gif-encoder';
 export type { GifFramesApi } from './gif-frames';
 export type { GifFrameImage } from './gif-pixels';
 export {
@@ -31,8 +31,6 @@ export {
     GIF_EXPORT_MAX_BYTES,
     MAX_FRAMES,
     MAX_GIF_TABS,
-    MAX_RECORDING_BYTES,
     MAX_RECORDING_MS,
-    MAX_TOTAL_RECORDING_BYTES,
     resetGifStateForTesting
 } from './gif-creator';

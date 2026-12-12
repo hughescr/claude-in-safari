@@ -4,6 +4,9 @@ use gif::{ColorOutput, DecodeOptions};
 const W: usize = 16;
 const H: usize = 8;
 
+/// Large enough that no test GIF reaches it unless the test means it to.
+const NO_LIMIT: usize = usize::MAX;
+
 fn solid(width: usize, height: usize, rgb: [u8; 3]) -> Vec<u8> {
     [rgb[0], rgb[1], rgb[2], 255].repeat(width * height)
 }
@@ -26,11 +29,13 @@ fn rect(left: usize, top: usize, width: usize, height: usize) -> Rect {
 }
 
 /// One decoded frame: where it was written, its delay, whether it has a
-/// transparent index, and the composited picture after it (RGB).
+/// transparent index or a colour table of its own, and the composited picture
+/// after it (RGB).
 struct Decoded {
     rect: Rect,
     delay: u16,
     transparent: Option<u8>,
+    local_palette: bool,
     picture: Vec<[u8; 3]>,
 }
 
@@ -48,7 +53,7 @@ fn decode(bytes: &[u8]) -> DecodedGif {
     let mut decoder = options.read_info(bytes).expect("a GIF header");
     let width = usize::from(decoder.width());
     let height = usize::from(decoder.height());
-    let palette = decoder.global_palette().expect("a global palette").to_vec();
+    let global = decoder.global_palette().expect("a global palette").to_vec();
     let mut canvas = vec![[0u8; 3]; width * height];
     let mut frames = Vec::new();
     while let Some(frame) = decoder.read_next_frame().expect("a frame") {
@@ -58,6 +63,7 @@ fn decode(bytes: &[u8]) -> DecodedGif {
             usize::from(frame.width),
             usize::from(frame.height),
         );
+        let palette = frame.palette.clone().unwrap_or_else(|| global.clone());
         for y in 0..r.height {
             for x in 0..r.width {
                 let index = frame.buffer[y * r.width + x];
@@ -73,6 +79,7 @@ fn decode(bytes: &[u8]) -> DecodedGif {
             rect: r,
             delay: frame.delay,
             transparent: frame.transparent,
+            local_palette: frame.palette.is_some(),
             picture: canvas.clone(),
         });
     }
@@ -80,20 +87,21 @@ fn decode(bytes: &[u8]) -> DecodedGif {
         width,
         height,
         repeat: decoder.repeat(),
-        palette_len: palette.len(),
+        palette_len: global.len(),
         frames,
     }
 }
 
-fn encode(frames: &[(&[u8], u32)], samples: &[&[u8]], speed: i32) -> Vec<u8> {
-    let mut stream = GifStream::new(W as u16, H as u16, speed, samples.len());
-    for sample in samples {
-        stream.add_sample(sample).unwrap();
+/// Frames to add: RGBA pixels and their capture time in hundredths of a second.
+type Timeline<'a> = Vec<(&'a [u8], u32)>;
+
+/// Encode `frames` and finish at `end`.
+fn encode(frames: &[(&[u8], u32)], end: u32, speed: i32) -> Vec<u8> {
+    let mut stream = GifStream::new(W as u16, H as u16, speed, NO_LIMIT);
+    for (pixels, at) in frames {
+        stream.add_frame(pixels, *at).unwrap();
     }
-    for (pixels, delay) in frames {
-        stream.add_frame(pixels, *delay).unwrap();
-    }
-    stream.finish().unwrap()
+    stream.finish(end).unwrap().to_vec()
 }
 
 /// The largest per-channel difference between a composited picture and the
@@ -141,19 +149,9 @@ fn changed_rect_at_the_corners() {
 }
 
 #[test]
-fn sample_stride_shares_no_factor_with_the_row_length() {
-    assert_eq!(sample_stride(0, 1280), 1);
-    assert_eq!(sample_stride(1, 1280), 1);
-    assert_eq!(sample_stride(8, 1280), 9);
-    assert_eq!(sample_stride(8, 1279), 8);
-    assert_eq!(sample_stride(3, 1238), 3);
-    assert_eq!(sample_stride(2, 1238), 3);
-}
-
-#[test]
 fn writes_a_looping_gif89a_of_the_frame_size_with_a_full_global_palette() {
     let a = solid(W, H, [250, 250, 250]);
-    let bytes = encode(&[(&a, 10)], &[], 10);
+    let bytes = encode(&[(&a, 0)], 10, 10);
     assert_eq!(&bytes[..6], b"GIF89a");
     assert_eq!(*bytes.last().unwrap(), 0x3B);
     let gif = decode(&bytes);
@@ -163,6 +161,7 @@ fn writes_a_looping_gif89a_of_the_frame_size_with_a_full_global_palette() {
     assert_eq!(gif.frames.len(), 1);
     assert_eq!(gif.frames[0].rect, rect(0, 0, W, H));
     assert_eq!(gif.frames[0].transparent, None);
+    assert!(!gif.frames[0].local_palette);
     assert_eq!(gif.frames[0].delay, 10);
 }
 
@@ -172,8 +171,7 @@ fn later_frames_hold_only_the_changed_rectangle_with_unchanged_pixels_transparen
     let mut b = a.clone();
     paint(&mut b, W, rect(4, 2, 3, 2), [20, 20, 20]);
     paint(&mut b, W, rect(10, 5, 1, 1), [20, 20, 20]);
-    let bytes = encode(&[(&a, 10), (&b, 20)], &[], 10);
-    let gif = decode(&bytes);
+    let gif = decode(&encode(&[(&a, 0), (&b, 10)], 30, 10));
     assert_eq!(gif.frames.len(), 2);
     let second = &gif.frames[1];
     assert_eq!(second.rect, rect(4, 2, 7, 4));
@@ -187,19 +185,34 @@ fn later_frames_hold_only_the_changed_rectangle_with_unchanged_pixels_transparen
     }
 }
 
+/// Each frame is shown from its capture to the next frame that changed
+/// something; an unchanged frame adds its time to the frame before it.
 #[test]
 fn an_unchanged_frame_extends_the_delay_of_the_frame_before() {
     let a = solid(W, H, [250, 250, 250]);
     let mut b = a.clone();
     paint(&mut b, W, rect(0, 0, 2, 2), [0, 0, 0]);
-    let bytes = encode(&[(&a, 10), (&a, 20), (&a, 5), (&b, 30), (&b, 7)], &[], 10);
-    let gif = decode(&bytes);
+    let mut stream = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+    for (pixels, at) in [(&a, 0), (&a, 10), (&a, 30), (&b, 35), (&b, 65)] {
+        stream.add_frame(pixels, at).unwrap();
+    }
+    assert_eq!(stream.stats().folded, 3);
+    let gif = decode(stream.finish(72).unwrap());
     let delays: Vec<u16> = gif.frames.iter().map(|f| f.delay).collect();
     assert_eq!(delays, vec![35, 37]);
 }
 
-/// Frames to add: RGBA pixels and a delay in hundredths of a second.
-type Timeline<'a> = Vec<(&'a [u8], u32)>;
+/// Frames given closer together than browsers show still count for 2
+/// hundredths each, so no delay is shorter.
+#[test]
+fn every_frame_counts_for_at_least_the_shortest_delay() {
+    let a = solid(W, H, [250, 250, 250]);
+    let mut b = a.clone();
+    paint(&mut b, W, rect(0, 0, 2, 2), [0, 0, 0]);
+    let gif = decode(&encode(&[(&a, 0), (&b, 1), (&a, 1)], 1, 10));
+    let delays: Vec<u16> = gif.frames.iter().map(|f| f.delay).collect();
+    assert_eq!(delays, vec![2, 2, 2]);
+}
 
 /// The sum of every frame's delay, in hundredths of a second.
 fn total_delay(gif: &DecodedGif) -> u32 {
@@ -207,25 +220,25 @@ fn total_delay(gif: &DecodedGif) -> u32 {
 }
 
 /// A still page held for 655.35 s (exactly what one frame holds), 700 s and
-/// 1,300 s, as one long delay and as many short ones: the GIF keeps the whole
-/// duration, and the picture stays the same.
+/// 1,300 s, ended at once and through unchanged frames: the GIF keeps the
+/// whole duration, and the picture stays the same.
 #[test]
 fn a_delay_past_one_frame_continues_in_transparent_frames_keeping_the_total() {
     let a = solid(W, H, [250, 250, 250]);
     let cases: [(&str, u32, Timeline); 6] = [
-        ("655.35 s in one call", 65_535, vec![(&a, 65_535)]),
-        ("700 s in one call", 70_000, vec![(&a, 70_000)]),
-        ("1,300 s in one call", 130_000, vec![(&a, 130_000)]),
-        ("655.35 s folded", 65_535, vec![(&a, 65_000), (&a, 535)]),
-        ("700 s folded", 70_000, vec![(&a, 35_000), (&a, 35_000)]),
+        ("655.35 s ended at once", 65_535, vec![(&a, 0)]),
+        ("700 s ended at once", 70_000, vec![(&a, 0)]),
+        ("1,300 s ended at once", 130_000, vec![(&a, 0)]),
+        ("655.35 s folded", 65_535, vec![(&a, 0), (&a, 65_000)]),
+        ("700 s folded", 70_000, vec![(&a, 0), (&a, 35_000)]),
         (
             "1,300 s folded",
             130_000,
-            vec![(&a, 10), (&a, 65_000), (&a, 64_990)],
+            vec![(&a, 0), (&a, 10), (&a, 65_010)],
         ),
     ];
     for (name, total, frames) in cases {
-        let gif = decode(&encode(&frames, &[], 10));
+        let gif = decode(&encode(&frames, total, 10));
         assert_eq!(total_delay(&gif), total, "{name}");
         assert_eq!(
             gif.frames.len(),
@@ -248,7 +261,7 @@ fn a_long_still_stretch_before_a_change_keeps_its_duration_and_the_change() {
     let a = solid(W, H, [250, 250, 250]);
     let mut b = a.clone();
     paint(&mut b, W, rect(3, 2, 4, 3), [20, 20, 20]);
-    let gif = decode(&encode(&[(&a, 100), (&a, 130_000), (&b, 25)], &[], 10));
+    let gif = decode(&encode(&[(&a, 0), (&a, 100), (&b, 130_100)], 130_125, 10));
     assert_eq!(total_delay(&gif), 130_125);
     let at_change = gif.frames.len() - 1;
     assert_eq!(gif.frames[at_change].rect, rect(3, 2, 4, 3));
@@ -258,53 +271,223 @@ fn a_long_still_stretch_before_a_change_keeps_its_duration_and_the_change() {
 }
 
 #[test]
-fn a_delay_sum_past_u32_saturates_rather_than_wraps() {
+fn a_delay_past_u32_saturates_rather_than_wraps() {
     let a = solid(W, H, [250, 250, 250]);
-    let mut stream = GifStream::new(W as u16, H as u16, 10, 0);
+    let mut stream = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+    stream.add_frame(&a, 0).unwrap();
     stream.add_frame(&a, u32::MAX).unwrap();
-    stream.add_frame(&a, 10).unwrap();
-    let gif = decode(&stream.finish().unwrap());
+    // Shown for u32::MAX, then 2 more at the finish: saturated.
+    let gif = decode(stream.finish(u32::MAX).unwrap());
+    let total: u64 = gif.frames.iter().map(|f| u64::from(f.delay)).sum();
+    assert_eq!(total, u64::from(u32::MAX));
     assert_eq!(gif.frames.len(), u32::MAX.div_ceil(65_535) as usize);
-    assert_eq!(
-        gif.frames.iter().map(|f| u64::from(f.delay)).sum::<u64>(),
-        u64::from(u32::MAX)
-    );
 }
 
-/// A page that gains a colour the first frame lacks: learning the palette
-/// from a sample across the frames keeps that colour; learning it from the
-/// first frame only does not.
+/// A page on which a colour the first frame lacked appears: the frame that
+/// brings it carries a colour table of its own, which has it, while the global
+/// palette (learned from the first frame) does not.
 #[test]
-fn a_palette_sampled_across_frames_covers_colours_the_first_frame_lacks() {
+fn a_colour_the_first_frame_lacks_comes_in_a_local_palette() {
     let mut first = solid(W, H, [255, 255, 255]);
     paint(&mut first, W, rect(0, 0, W, 2), [30, 30, 30]);
     let mut later = first.clone();
     paint(&mut later, W, rect(4, 3, 8, 4), [220, 30, 40]);
-    let sampled = decode(&encode(&[(&first, 10), (&later, 10)], &[&first, &later], 1));
-    let first_only = decode(&encode(&[(&first, 10), (&later, 10)], &[], 1));
-    let sampled_error = max_error(&sampled.frames[1].picture, &later);
-    let first_only_error = max_error(&first_only.frames[1].picture, &later);
-    assert!(sampled_error <= 16, "sampled palette error {sampled_error}");
-    assert!(
-        first_only_error > 64,
-        "first-frame palette error {first_only_error}"
-    );
+    let gif = decode(&encode(&[(&first, 0), (&later, 10)], 20, 1));
+    let panel = &gif.frames[1];
+    assert!(panel.local_palette);
+    assert_eq!(panel.transparent, Some(TRANSPARENT_INDEX));
+    assert_eq!(panel.rect, rect(4, 3, 8, 4));
+    assert!(max_error(&panel.picture, &later) <= 16);
+    assert!(!gif.frames[0].local_palette);
+}
+
+/// A changed frame in colours the global palette has keeps the global palette.
+#[test]
+fn a_frame_the_global_palette_fits_has_no_local_palette() {
+    let mut first = solid(W, H, [255, 255, 255]);
+    paint(&mut first, W, rect(0, 0, W, 2), [30, 30, 30]);
+    paint(&mut first, W, rect(0, 6, W, 2), [220, 30, 40]);
+    let mut later = first.clone();
+    paint(&mut later, W, rect(4, 3, 8, 2), [220, 30, 40]);
+    paint(&mut later, W, rect(4, 5, 8, 1), [30, 30, 30]);
+    let mut stream = GifStream::new(W as u16, H as u16, 1, NO_LIMIT);
+    stream.add_frame(&first, 0).unwrap();
+    stream.add_frame(&later, 10).unwrap();
+    assert_eq!(stream.stats().local_palettes, 0);
+    let gif = decode(stream.finish(20).unwrap());
+    assert!(!gif.frames[1].local_palette);
+    assert!(max_error(&gif.frames[1].picture, &later) <= 8);
+}
+
+/// The threshold: a sub-frame whose global-palette error is just under it
+/// keeps the global palette; one well over it gets its own.
+#[test]
+fn the_local_palette_threshold_separates_a_close_colour_from_a_new_one() {
+    let base = solid(W, H, [128, 128, 128]);
+    let at_error = |level: u8| {
+        let mut later = base.clone();
+        paint(
+            &mut later,
+            W,
+            rect(0, 0, W, 4),
+            [128 + level, 128 - level, 128],
+        );
+        let mut stream = GifStream::new(W as u16, H as u16, 1, NO_LIMIT);
+        stream.add_frame(&base, 0).unwrap();
+        stream.add_frame(&later, 10).unwrap();
+        stream.stats().local_palettes
+    };
+    // 5 levels off on two channels: a mean squared error of about 17 per channel.
+    assert_eq!(at_error(5), 0);
+    // 12 levels: about 96, well over the threshold; 40 levels: about 1,067.
+    assert_eq!(at_error(12), 1);
+    assert_eq!(at_error(40), 1);
 }
 
 #[test]
-fn refuses_pixels_of_the_wrong_size_and_samples_after_frames() {
+fn coprime_stride_shares_no_factor_with_the_row_length() {
+    assert_eq!(coprime_stride(0, 1280), 1);
+    assert_eq!(coprime_stride(1, 1280), 1);
+    assert_eq!(coprime_stride(8, 1280), 9);
+    assert_eq!(coprime_stride(8, 1279), 8);
+    assert_eq!(coprime_stride(2, 1238), 3);
+}
+
+/// A change larger than a local palette learns from whole: it learns from a
+/// spread of the changed pixels, and still holds the new colours.
+#[test]
+fn a_large_change_learns_its_palette_from_a_spread_of_its_pixels() {
+    let (width, height) = (512, 160);
+    assert!(width * height > LOCAL_PALETTE_SAMPLES);
+    let first = solid(width, height, [255, 255, 255]);
+    let mut later = first.clone();
+    let half = height / 2;
+    paint(&mut later, width, rect(0, 0, width, half), [220, 30, 40]);
+    paint(&mut later, width, rect(0, half, width, half), [20, 160, 60]);
+    let mut stream = GifStream::new(width as u16, height as u16, 1, NO_LIMIT);
+    stream.add_frame(&first, 0).unwrap();
+    stream.add_frame(&later, 10).unwrap();
+    assert_eq!(stream.stats().local_palettes, 1);
+    let gif = decode(stream.finish(20).unwrap());
+    assert!(max_error(&gif.frames[1].picture, &later) <= 8);
+}
+
+/// A local palette is the frame's alone: the global palette's colour cache
+/// still gives the global palette's own answer for every colour it holds, so
+/// a later frame in the global palette is right.
+#[test]
+fn a_local_palette_does_not_touch_the_global_palettes_cache() {
+    let first = solid(W, H, [255, 255, 255]);
+    let mut panel = first.clone();
+    paint(&mut panel, W, rect(0, 0, 8, 8), [220, 30, 40]);
+    paint(&mut panel, W, rect(8, 0, 8, 8), [20, 160, 60]);
+    let mut back = panel.clone();
+    paint(&mut back, W, rect(0, 0, 4, 8), [255, 255, 255]);
+    let mut stream = GifStream::new(W as u16, H as u16, 1, NO_LIMIT);
+    stream.add_frame(&first, 0).unwrap();
+    stream.add_frame(&panel, 10).unwrap();
+    stream.add_frame(&back, 20).unwrap();
+    assert_eq!(stream.stats().local_palettes, 1);
+    let global = stream.global.as_ref().unwrap();
+    for (key, index) in global.cache.iter().flatten() {
+        let pixel = key.to_le_bytes();
+        assert_eq!(*index as usize, global.quant.index_of(&pixel), "{pixel:?}");
+    }
+    let gif = decode(stream.finish(30).unwrap());
+    assert!(!gif.frames[2].local_palette);
+    assert!(max_error(&gif.frames[1].picture, &panel) <= 8);
+    assert!(max_error(&gif.frames[2].picture, &back) <= 8);
+}
+
+/// The GIF finished after every frame is a complete GIF of the frames so far;
+/// finishing changes nothing that follows, so the last finish gives the same
+/// bytes as a stream never finished before.
+#[test]
+fn a_finish_at_any_point_is_a_valid_gif_and_the_stream_goes_on() {
     let a = solid(W, H, [250, 250, 250]);
-    let mut stream = GifStream::new(W as u16, H as u16, 10, 1);
-    assert_eq!(stream.add_sample(&a[4..]), Err(StreamError::WrongLength));
-    assert_eq!(stream.add_frame(&a[4..], 10), Err(StreamError::WrongLength));
+    let frames: Vec<Vec<u8>> = (0..6)
+        .map(|i| {
+            let mut f = a.clone();
+            paint(&mut f, W, rect(i, i % H, 3, 2), [0, 0, 200]);
+            f
+        })
+        .collect();
+    let mut stream = GifStream::new(W as u16, H as u16, 1, NO_LIMIT);
+    let mut unfinished = GifStream::new(W as u16, H as u16, 1, NO_LIMIT);
+    for (i, frame) in frames.iter().enumerate() {
+        let at = 10 * i as u32;
+        stream.add_frame(frame, at).unwrap();
+        unfinished.add_frame(frame, at).unwrap();
+        let bytes = stream.finish(at + 20).unwrap().to_vec();
+        assert_eq!(stream.finished_len(), bytes.len());
+        let gif = decode(&bytes);
+        assert_eq!(gif.frames.len(), i + 1);
+        assert_eq!(gif.frames.last().unwrap().delay, 20);
+        assert!(max_error(&gif.frames.last().unwrap().picture, frame) <= 8);
+    }
+    let last = stream.finish(70).unwrap().to_vec();
+    assert_eq!(last, unfinished.finish(70).unwrap());
+}
+
+/// The size the stream projects for its finished GIF is the size finishing
+/// writes: with continuation frames and with a local palette.
+#[test]
+fn the_projected_size_is_the_finished_size() {
+    let mut first = solid(W, H, [255, 255, 255]);
+    paint(&mut first, W, rect(0, 0, W, 2), [30, 30, 30]);
+    let mut later = first.clone();
+    paint(&mut later, W, rect(4, 3, 8, 4), [220, 30, 40]);
+    let mut stream = GifStream::new(W as u16, H as u16, 1, NO_LIMIT);
+    stream.add_frame(&first, 0).unwrap();
+    let mark = stream.written();
+    stream.add_frame(&later, 200_000).unwrap();
+    // The first frame is written: with three continuation frames.
+    let pending = frame_block_len(stream.pending.as_ref().unwrap());
+    assert_eq!(stream.finished_len(), stream.written() + pending + 1);
+    assert!(stream.written() > mark + 3 * stream.continuation_len);
+    let finished = stream.finish(200_002).unwrap().len();
+    assert_eq!(finished, stream.written() + pending + 1);
+    assert_eq!(stream.finished_len(), finished);
+}
+
+/// A frame that would take the finished GIF past the limit is refused and
+/// changes nothing: the GIF ends with the frames before it, its delays intact.
+#[test]
+fn a_frame_past_the_size_limit_is_refused_and_changes_nothing() {
+    let a = solid(W, H, [250, 250, 250]);
+    let mut b = a.clone();
+    paint(&mut b, W, rect(0, 0, W, H / 2), [20, 20, 20]);
+    let mut probe = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+    probe.add_frame(&a, 0).unwrap();
+    let room = probe.finished_len() + RESERVED_CONTINUATIONS * probe.continuation_len;
+    let mut stream = GifStream::new(W as u16, H as u16, 10, room);
+    stream.add_frame(&a, 0).unwrap();
     stream.add_frame(&a, 10).unwrap();
-    assert_eq!(stream.add_sample(&a), Err(StreamError::SampleAfterFrames));
+    assert_eq!(stream.add_frame(&b, 20), Err(StreamError::Full));
+    let gif = decode(stream.finish(30).unwrap());
+    assert_eq!(gif.frames.len(), 1);
+    assert_eq!(gif.frames[0].delay, 30);
+    assert!(max_error(&gif.frames[0].picture, &a) <= 8);
+
+    let mut tiny = GifStream::new(W as u16, H as u16, 10, room - 1);
+    assert_eq!(tiny.add_frame(&a, 0), Err(StreamError::Full));
+    assert!(matches!(tiny.finish(10), Err(StreamError::NoFrames)));
+    assert_eq!(tiny.finished_len(), 0);
+}
+
+#[test]
+fn refuses_pixels_of_the_wrong_size() {
+    let a = solid(W, H, [250, 250, 250]);
+    let mut stream = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+    assert_eq!(stream.add_frame(&a[4..], 0), Err(StreamError::WrongLength));
+    stream.add_frame(&a, 0).unwrap();
+    assert_eq!(stream.add_frame(&a[4..], 10), Err(StreamError::WrongLength));
 }
 
 #[test]
 fn finishing_without_a_frame_is_refused() {
-    let stream = GifStream::new(W as u16, H as u16, 10, 0);
-    assert!(matches!(stream.finish(), Err(StreamError::NoFrames)));
+    let mut stream = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+    assert!(matches!(stream.finish(10), Err(StreamError::NoFrames)));
 }
 
 /// NeuQuant learns from one pixel in `speed`, so the image is big enough for
@@ -316,9 +499,9 @@ fn every_quality_produces_a_valid_gif() {
     paint(&mut a, width, rect(10, 10, 100, 60), [10, 120, 200]);
     paint(&mut a, width, rect(150, 70, 80, 40), [200, 40, 10]);
     for speed in [1, 10, 30] {
-        let mut stream = GifStream::new(width as u16, height as u16, speed, 0);
-        stream.add_frame(&a, 10).unwrap();
-        let gif = decode(&stream.finish().unwrap());
+        let mut stream = GifStream::new(width as u16, height as u16, speed, NO_LIMIT);
+        stream.add_frame(&a, 0).unwrap();
+        let gif = decode(stream.finish(10).unwrap());
         assert!(max_error(&gif.frames[0].picture, &a) <= 16, "speed {speed}");
     }
 }

@@ -1,19 +1,34 @@
-//! The encoder core: one animated GIF, built a frame at a time.
+//! The encoder core: one animated GIF, built a frame at a time while the
+//! recording runs.
 //!
-//! - **One global palette.** NeuQuant (`color_quant`) learns 255 colours from
-//!   the palette sample (pixels taken from frames handed to
-//!   [`GifStream::add_sample`] before the first frame), or from the first
-//!   frame when no sample was given. Index 255 is the transparent index.
+//! - **Palettes without the future.** NeuQuant (`color_quant`) learns the
+//!   global palette, 255 colours, from the first frame. Every later frame that
+//!   changed is matched against it, and the fit is measured over the pixels
+//!   the frame writes (the mean squared error per channel). When the fit is
+//!   worse than [`LOCAL_PALETTE_MSE`], a palette learned from those pixels alone
+//!   (an even spread of them past [`LOCAL_PALETTE_SAMPLES`]) is tried, and the
+//!   frame carries it as its own (local) colour table if it fits them better.
+//!   Index 255 is the transparent index in every table, and each palette has
+//!   its own colour cache.
 //! - **Only what changed is written.** Every frame after the first is the
 //!   bounding rectangle of the pixels that differ from the frame before it
 //!   (a sub-frame at that offset, disposal "keep"), and inside it a pixel
 //!   that did not change is transparent, so the frame before shows through.
-//! - **An unchanged frame adds its delay to the frame before it** instead of
-//!   being written.
+//! - **Delays are capture times.** Each frame comes with the time it was
+//!   captured (hundredths of a second on the recording's clock). A frame is
+//!   shown until the next frame that changed something was captured, so an
+//!   unchanged frame adds its time to the frame before it instead of being
+//!   written; each frame given counts for at least [`MIN_DELAY_CS`]. The
+//!   last frame is held back (it is "pending") until that is known.
 //! - **A delay past what one GIF frame holds (65,535 hundredths of a second)
 //!   continues in more frames.** Each is a 1 × 1 fully transparent pixel at the
 //!   top left that carries the rest of the delay, so a still page keeps its
 //!   whole duration however long it lasts.
+//! - **A size limit.** A frame that would take the finished GIF past the
+//!   stream's `max_bytes` is refused and changes nothing ([`StreamError::Full`]).
+//! - **Finishing leaves the stream open.** [`GifStream::finish`] writes the
+//!   GIF as it would be if the recording ended at a given time; the next frame
+//!   or finish takes that ending back off first.
 //! - The GIF loops forever.
 
 use color_quant::NeuQuant;
@@ -34,15 +49,56 @@ const CACHE_BITS: u32 = 12;
 
 const RGBA: usize = 4;
 
+/// The shortest time a frame given to the stream counts for, in hundredths of
+/// a second: browsers show shorter GIF delays as 1/10 s.
+pub const MIN_DELAY_CS: u32 = 2;
+
+/// A changed frame whose written pixels the global palette matches with a mean
+/// squared error per colour channel above this (an RMS error of 6 levels)
+/// tries a palette of its own. Measured on the test page (`pageFrame` in
+/// `tests/helpers/gif-wasm.ts`) at 64 × 40, 320 × 200 and 1028 × 619 pixels:
+/// a later frame in the page's own colours fits at 0.1 to 30 at quality 1 and
+/// 10 (up to 40 at quality 30), and the frame that adds a two-colour panel the
+/// first frame lacks at 42 to 2,100 (the panel is diluted by the rest of the
+/// changed rectangle on the larger pages).
+pub const LOCAL_PALETTE_MSE: f64 = 36.0;
+
+/// The most pixels a local palette learns from (NeuQuant's learning steps,
+/// one per pixel it samples): it is given every changed pixel of a smaller
+/// change, and an even spread of a larger one, so that after its sampling
+/// factor it samples at most this many. Learning costs in proportion to the
+/// pixels sampled, so the cap keeps the palette of a frame that changed
+/// everywhere (a scroll) to 65,536 steps at every quality. Measured on a
+/// scrolling page in new colours at 2056 × 1238, quality 10: the GIF's mean
+/// error per channel is 3.3 with this cap (a palette sampled over 8 frames of
+/// the whole recording: 3.7); a quarter of it gave 4.2, and most of its
+/// palettes fitted worse than the global one.
+pub const LOCAL_PALETTE_SAMPLES: usize = 1 << 16;
+
+/// The GIF trailer byte.
+const TRAILER: u8 = 0x3B;
+
+/// Bytes of a graphic control extension (written before every frame).
+const CONTROL_EXTENSION_BYTES: usize = 8;
+
+/// Bytes of an image descriptor.
+const IMAGE_DESCRIPTOR_BYTES: usize = 10;
+
+/// How many continuation frames the size check keeps room for beyond the
+/// pending frame's present delay: its delay may grow by up to 2 × 65,535
+/// hundredths of a second (21.8 minutes) after the frame was accepted and the
+/// finished GIF still fits. A `gif_creator` recording lasts at most 20 minutes.
+const RESERVED_CONTINUATIONS: usize = 2;
+
 /// Why a call was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {
     /// The pixels are not `width × height` RGBA.
     WrongLength,
-    /// A palette sample after the first frame.
-    SampleAfterFrames,
     /// `finish` with no frame added.
     NoFrames,
+    /// The frame would take the finished GIF past the size limit; nothing changed.
+    Full,
     /// The GIF writer failed.
     Encoding,
 }
@@ -62,19 +118,24 @@ pub struct Rect {
     pub height: usize,
 }
 
-/// The learned palette with a direct-mapped cache in front of NeuQuant's
+/// A learned palette with a direct-mapped cache in front of NeuQuant's
 /// nearest-colour search (a page has few distinct colours, and a screenshot is
 /// long runs of one, so most look-ups hit it). The cache never changes the
-/// answer. A one-entry "previous pixel" check ahead of it measured no faster.
+/// answer, and belongs to this palette alone. A one-entry "previous pixel"
+/// check ahead of it measured no faster.
 struct Palette {
     quant: NeuQuant,
+    colors: Vec<[u8; 3]>,
     cache: Vec<Option<(u32, u8)>>,
 }
 
 impl Palette {
     fn learn(speed: i32, pixels: &[u8]) -> Self {
+        let quant = NeuQuant::new(speed, PALETTE_COLORS, pixels);
+        let colors = quant.color_map_rgb().as_chunks::<3>().0.to_vec();
         Palette {
-            quant: NeuQuant::new(speed, PALETTE_COLORS, pixels),
+            quant,
+            colors,
             cache: vec![None; 1 << CACHE_BITS],
         }
     }
@@ -98,6 +159,16 @@ impl Palette {
         let index = self.quant.index_of(pixel.as_slice()) as u8;
         self.cache[slot] = Some((key, index));
         index
+    }
+
+    /// The index of `pixel` and the squared error of its colour in this palette.
+    fn match_pixel(&mut self, pixel: &[u8; RGBA]) -> (u8, u64) {
+        let index = self.index_of(pixel);
+        let color = self.colors[usize::from(index)];
+        let error = (0..3)
+            .map(|c| u64::from(pixel[c].abs_diff(color[c])).pow(2))
+            .sum();
+        (index, error)
     }
 }
 
@@ -152,20 +223,15 @@ fn take_delay(remaining: &mut u32) -> u16 {
     share
 }
 
-/// A frame that changes nothing and only holds the picture on screen: one
-/// transparent pixel at the top left.
-fn continuation_frame(delay: u16) -> Frame<'static> {
-    Frame {
-        left: 0,
-        top: 0,
-        width: 1,
-        height: 1,
-        buffer: Cow::Owned(vec![TRANSPARENT_INDEX]),
-        transparent: Some(TRANSPARENT_INDEX),
-        delay,
-        dispose: DisposalMethod::Keep,
-        ..Frame::default()
-    }
+/// How many continuation frames a frame shown for `delay` needs after itself.
+fn continuations(delay: u32) -> usize {
+    (delay.saturating_sub(1) / u32::from(u16::MAX)) as usize
+}
+
+/// The time between two capture times, as a frame's delay: at least
+/// [`MIN_DELAY_CS`].
+fn gap(from: u32, to: u32) -> u32 {
+    to.saturating_sub(from).max(MIN_DELAY_CS)
 }
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -175,17 +241,74 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-/// The pixel step a palette sample takes through each of `sample_frames`
-/// frames of `width` pixels a row, so the whole sample holds about one frame's
-/// pixels: `sample_frames`, raised until it shares no factor with `width` (a
-/// step that divides the row length would sample the same columns on every
-/// row).
-pub fn sample_stride(sample_frames: usize, width: usize) -> usize {
-    let mut stride = sample_frames.max(1);
+/// A step of at least `stride` through the pixels of rows `width` wide that
+/// shares no factor with `width`, so a spread of them does not take the same
+/// columns on every row.
+pub fn coprime_stride(stride: usize, width: usize) -> usize {
+    let mut stride = stride.max(1);
     while stride > 1 && gcd(stride, width) != 1 {
         stride += 1;
     }
     stride
+}
+
+/// A frame that changes nothing and only holds the picture on screen: one
+/// transparent pixel at the top left, LZW-encoded.
+fn continuation_frame(delay: u16) -> Frame<'static> {
+    let mut frame = Frame {
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        buffer: Cow::Owned(vec![TRANSPARENT_INDEX]),
+        transparent: Some(TRANSPARENT_INDEX),
+        delay,
+        dispose: DisposalMethod::Keep,
+        ..Frame::default()
+    };
+    frame.make_lzw_pre_encoded();
+    frame
+}
+
+/// The bytes an LZW-encoded `frame` takes in the GIF: its control extension,
+/// image descriptor, local colour table and image data in sub-blocks of at most
+/// 255 bytes with a terminator.
+pub fn frame_block_len(frame: &Frame<'_>) -> usize {
+    let data = frame.buffer.len().saturating_sub(1);
+    CONTROL_EXTENSION_BYTES
+        + IMAGE_DESCRIPTOR_BYTES
+        + frame.palette.as_ref().map_or(0, Vec::len)
+        + 1
+        + data
+        + data.div_ceil(0xFF)
+        + 1
+}
+
+/// A sub-frame's palette indices, and the squared error of their colours
+/// summed over the pixels written (the transparent ones are not).
+struct Indexed {
+    indices: Vec<u8>,
+    error: u64,
+    written: usize,
+}
+
+impl Indexed {
+    /// The mean squared error per colour channel over the pixels written.
+    fn mse(&self) -> f64 {
+        if self.written == 0 {
+            return 0.0;
+        }
+        self.error as f64 / (self.written * 3) as f64
+    }
+}
+
+/// What the encoder did with the frames given so far.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Frames identical to the frame before, folded into its delay.
+    pub folded: u32,
+    /// Frames written with a colour table of their own.
+    pub local_palettes: u32,
 }
 
 /// An animated GIF being encoded. See the module documentation.
@@ -193,34 +316,43 @@ pub struct GifStream {
     width: usize,
     height: usize,
     speed: i32,
-    sample_stride: usize,
-    sample: Vec<u8>,
-    palette: Option<Palette>,
+    max_bytes: usize,
+    global: Option<Palette>,
     encoder: Option<Encoder<Vec<u8>>>,
+    /// The picture as the frames given so far leave it (RGBA).
     previous: Vec<u8>,
-    /// The frame held back for a possible delay extension, and the delay it
-    /// is to be shown for in all (hundredths of a second; its own `delay`
-    /// field is not used until it is written).
+    /// The last frame that changed something, LZW-encoded, held back until
+    /// its delay is known.
     pending: Option<Frame<'static>>,
+    /// How long the pending frame has been shown up to `last_at`.
     pending_delay: u32,
+    /// The capture time of the last frame given.
+    last_at: u32,
+    /// Where the ending [`GifStream::finish`] last wrote begins.
+    tail: Option<usize>,
+    continuation_len: usize,
+    stats: Stats,
 }
 
 impl GifStream {
-    /// A GIF of `width × height` whose palette NeuQuant learns with sampling
-    /// factor `speed` (1 best and slowest, 30 fastest), from a sample of
-    /// `sample_frames` frames (0: from the first frame).
-    pub fn new(width: u16, height: u16, speed: i32, sample_frames: usize) -> Self {
+    /// A GIF of `width × height` whose palettes NeuQuant learns with sampling
+    /// factor `speed` (1 best and slowest, 30 fastest), and which never grows
+    /// past `max_bytes` when finished.
+    pub fn new(width: u16, height: u16, speed: i32, max_bytes: usize) -> Self {
         GifStream {
             width: usize::from(width),
             height: usize::from(height),
             speed: speed.clamp(1, 30),
-            sample_stride: sample_stride(sample_frames, usize::from(width)),
-            sample: Vec::new(),
-            palette: None,
+            max_bytes,
+            global: None,
             encoder: None,
             previous: Vec::new(),
             pending: None,
             pending_delay: 0,
+            last_at: 0,
+            tail: None,
+            continuation_len: frame_block_len(&continuation_frame(0)),
+            stats: Stats::default(),
         }
     }
 
@@ -228,56 +360,79 @@ impl GifStream {
         self.width * self.height * RGBA
     }
 
-    /// Add every `sample_stride`-th pixel of `rgba` to the palette sample.
-    pub fn add_sample(&mut self, rgba: &[u8]) -> Result<(), StreamError> {
-        if rgba.len() != self.frame_bytes() {
-            return Err(StreamError::WrongLength);
-        }
-        if self.encoder.is_some() {
-            return Err(StreamError::SampleAfterFrames);
-        }
-        let pixels = rgba.as_chunks::<RGBA>().0;
-        for pixel in pixels.iter().step_by(self.sample_stride) {
-            self.sample.extend_from_slice(pixel);
-        }
-        Ok(())
+    /// What the encoder did with the frames given so far.
+    pub fn stats(&self) -> Stats {
+        self.stats
     }
 
-    /// Add a frame of RGBA pixels, shown for `delay` hundredths of a second
-    /// (any number: past 65,535 the rest continues in more frames).
-    pub fn add_frame(&mut self, rgba: &[u8], delay: u32) -> Result<(), StreamError> {
+    /// Add a frame of RGBA pixels captured at `at` (hundredths of a second on
+    /// the recording's clock). Refused with [`StreamError::Full`], changing
+    /// nothing, when it would take the finished GIF past the size limit.
+    pub fn add_frame(&mut self, rgba: &[u8], at: u32) -> Result<(), StreamError> {
         if rgba.len() != self.frame_bytes() {
             return Err(StreamError::WrongLength);
         }
+        self.retract_tail();
         if self.encoder.is_none() {
-            return self.start(rgba, delay);
+            return self.start(rgba, at);
         }
+        let shown = self.pending_delay.saturating_add(gap(self.last_at, at));
         let Some(rect) = changed_rect(rgba, &self.previous, self.width, self.height) else {
-            self.pending_delay = self.pending_delay.saturating_add(delay);
+            self.pending_delay = shown;
+            self.last_at = at;
+            self.stats.folded += 1;
             return Ok(());
         };
-        self.flush()?;
         let frame = self.sub_frame(rgba, rect);
+        let finished =
+            self.written() + self.pending_len(shown) + frame_block_len(&frame) + self.reserve();
+        if finished > self.max_bytes {
+            return Err(StreamError::Full);
+        }
+        self.write_pending(shown)?;
+        if frame.palette.is_some() {
+            self.stats.local_palettes += 1;
+        }
+        self.pending = Some(frame);
+        self.pending_delay = 0;
+        self.last_at = at;
         for y in rect.top..rect.top + rect.height {
             let span = row_span(self.width, rect, y);
             self.previous[span.clone()].copy_from_slice(&rgba[span]);
         }
-        self.pending = Some(frame);
-        self.pending_delay = delay;
         Ok(())
     }
 
-    /// The GIF's bytes.
-    pub fn finish(mut self) -> Result<Vec<u8>, StreamError> {
-        self.flush()?;
-        let encoder = self.encoder.take().ok_or(StreamError::NoFrames)?;
-        Ok(encoder.into_inner()?)
+    /// The GIF as it would be if the recording ended at `end` (the last frame
+    /// is shown until then): its bytes, valid until the next call. The stream
+    /// stays open.
+    pub fn finish(&mut self, end: u32) -> Result<&[u8], StreamError> {
+        self.retract_tail();
+        let shown = self.pending_delay.saturating_add(gap(self.last_at, end));
+        let Some(encoder) = self.encoder.as_mut() else {
+            return Err(StreamError::NoFrames);
+        };
+        let mark = encoder.get_ref().len();
+        if let Some(frame) = self.pending.as_mut() {
+            write_frame(encoder, frame, shown)?;
+        }
+        encoder.get_mut().push(TRAILER);
+        self.tail = Some(mark);
+        Ok(encoder.get_ref().as_slice())
     }
 
-    /// Learn the palette, write the header and hold the first frame.
-    fn start(&mut self, rgba: &[u8], delay: u32) -> Result<(), StreamError> {
-        let sample = std::mem::take(&mut self.sample);
-        let palette = Palette::learn(self.speed, if sample.is_empty() { rgba } else { &sample });
+    /// The size of the GIF finished just after the last frame given (0 before
+    /// the first).
+    pub fn finished_len(&self) -> usize {
+        if self.encoder.is_none() {
+            return 0;
+        }
+        self.written() + self.pending_len(self.pending_delay + MIN_DELAY_CS) + 1
+    }
+
+    /// Learn the global palette, write the header and hold the first frame.
+    fn start(&mut self, rgba: &[u8], at: u32) -> Result<(), StreamError> {
+        let palette = Palette::learn(self.speed, rgba);
         let mut encoder = Encoder::new(
             Vec::new(),
             self.width as u16,
@@ -285,71 +440,171 @@ impl GifStream {
             &palette.color_table(),
         )?;
         encoder.set_repeat(Repeat::Infinite)?;
-        self.encoder = Some(encoder);
-        self.palette = Some(palette);
+        self.global = Some(palette);
         let all = Rect {
             left: 0,
             top: 0,
             width: self.width,
             height: self.height,
         };
-        self.pending = Some(self.sub_frame(rgba, all));
-        self.pending_delay = delay;
+        let frame = self.sub_frame(rgba, all);
+        let finished = encoder.get_ref().len() + frame_block_len(&frame) + self.reserve();
+        if finished > self.max_bytes {
+            self.global = None;
+            return Err(StreamError::Full);
+        }
+        self.encoder = Some(encoder);
+        self.pending = Some(frame);
+        self.pending_delay = 0;
+        self.last_at = at;
         self.previous = rgba.to_vec();
         Ok(())
     }
 
-    /// The pixels of `rect` as palette indices; once there is a frame before
-    /// it, a pixel unchanged from that frame is transparent. The delay is set
-    /// when the frame is written ([`Self::flush`]).
-    fn sub_frame(&mut self, rgba: &[u8], rect: Rect) -> Frame<'static> {
+    /// The bytes [`GifStream::finish`] last wrote, until the next call.
+    pub fn finish_bytes(&self) -> Option<&[u8]> {
+        self.tail?;
+        self.encoder.as_ref().map(|e| e.get_ref().as_slice())
+    }
+
+    /// Bytes written so far, not counting an ending [`GifStream::finish`] wrote.
+    fn written(&self) -> usize {
+        self.tail
+            .unwrap_or_else(|| self.encoder.as_ref().map_or(0, |e| e.get_ref().len()))
+    }
+
+    /// The bytes the pending frame takes when written with `delay`, its
+    /// continuation frames included.
+    fn pending_len(&self, delay: u32) -> usize {
+        self.pending.as_ref().map_or(0, |frame| {
+            frame_block_len(frame) + continuations(delay) * self.continuation_len
+        })
+    }
+
+    /// Room kept for the trailer and the pending frame's continuation frames.
+    fn reserve(&self) -> usize {
+        1 + RESERVED_CONTINUATIONS * self.continuation_len
+    }
+
+    /// Take off the ending [`GifStream::finish`] wrote.
+    fn retract_tail(&mut self) {
+        if let (Some(mark), Some(encoder)) = (self.tail.take(), self.encoder.as_mut()) {
+            encoder.get_mut().truncate(mark);
+        }
+    }
+
+    /// Index the pixels of `rect` with `palette`; once there is a frame before
+    /// it, a pixel unchanged from that frame is transparent.
+    fn index_rect(&self, palette: &mut Palette, rgba: &[u8], rect: Rect) -> Indexed {
         let first = self.previous.is_empty();
-        let palette = self
-            .palette
-            .as_mut()
-            .expect("the palette is learned before any frame");
-        let mut indices = Vec::with_capacity(rect.width * rect.height);
+        let mut out = Indexed {
+            indices: Vec::with_capacity(rect.width * rect.height),
+            error: 0,
+            written: 0,
+        };
         for y in rect.top..rect.top + rect.height {
             let span = row_span(self.width, rect, y);
             let row = rgba[span.clone()].as_chunks::<RGBA>().0;
-            if first {
-                indices.extend(row.iter().map(|pixel| palette.index_of(pixel)));
-                continue;
-            }
-            let before = self.previous[span].as_chunks::<RGBA>().0;
-            indices.extend(row.iter().zip(before).map(|(pixel, old)| {
-                if pixel == old {
-                    TRANSPARENT_INDEX
-                } else {
-                    palette.index_of(pixel)
+            let before = if first {
+                None
+            } else {
+                Some(self.previous[span].as_chunks::<RGBA>().0)
+            };
+            for (x, pixel) in row.iter().enumerate() {
+                if before.is_some_and(|old| old[x] == *pixel) {
+                    out.indices.push(TRANSPARENT_INDEX);
+                    continue;
                 }
-            }));
+                let (index, error) = palette.match_pixel(pixel);
+                out.indices.push(index);
+                out.error += error;
+                out.written += 1;
+            }
         }
-        Frame {
+        out
+    }
+
+    /// The pixels of `rect` that differ from the frame before, as RGBA.
+    fn changed_pixels(&self, rgba: &[u8], rect: Rect, stride: usize) -> Vec<u8> {
+        let mut pixels = Vec::new();
+        let mut seen = 0usize;
+        for y in rect.top..rect.top + rect.height {
+            let span = row_span(self.width, rect, y);
+            let row = rgba[span.clone()].as_chunks::<RGBA>().0;
+            let before = self.previous[span].as_chunks::<RGBA>().0;
+            for (pixel, old) in row.iter().zip(before) {
+                if pixel != old {
+                    if seen.is_multiple_of(stride) {
+                        pixels.extend_from_slice(pixel);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        pixels
+    }
+
+    /// The pixels of `rect` as an LZW-encoded frame: indices in the global
+    /// palette, or, for a later frame the global palette fits poorly, in a
+    /// palette of its own when that fits better. The delay is set when the
+    /// frame is written.
+    fn sub_frame(&mut self, rgba: &[u8], rect: Rect) -> Frame<'static> {
+        let mut global = self
+            .global
+            .take()
+            .expect("the palette is learned before any frame");
+        let mut indexed = self.index_rect(&mut global, rgba, rect);
+        self.global = Some(global);
+        let first = self.previous.is_empty();
+        let mut palette = None;
+        if !first && indexed.mse() > LOCAL_PALETTE_MSE {
+            let sampled = LOCAL_PALETTE_SAMPLES * self.speed.unsigned_abs() as usize;
+            let stride = coprime_stride(indexed.written.div_ceil(sampled), rect.width);
+            let mut local = Palette::learn(self.speed, &self.changed_pixels(rgba, rect, stride));
+            let own = self.index_rect(&mut local, rgba, rect);
+            if own.error < indexed.error {
+                indexed = own;
+                palette = Some(local.color_table());
+            }
+        }
+        let mut frame = Frame {
             left: rect.left as u16,
             top: rect.top as u16,
             width: rect.width as u16,
             height: rect.height as u16,
-            buffer: Cow::Owned(indices),
+            buffer: Cow::Owned(indexed.indices),
+            palette,
             transparent: if first { None } else { Some(TRANSPARENT_INDEX) },
             dispose: DisposalMethod::Keep,
             ..Frame::default()
-        }
+        };
+        frame.make_lzw_pre_encoded();
+        frame
     }
 
-    /// Write the frame held back for a possible delay extension, then as many
-    /// continuation frames as the rest of its delay needs.
-    fn flush(&mut self) -> Result<(), StreamError> {
-        let mut remaining = std::mem::take(&mut self.pending_delay);
+    /// Write the pending frame, shown for `delay`, with its continuation frames.
+    fn write_pending(&mut self, delay: u32) -> Result<(), StreamError> {
         if let (Some(mut frame), Some(encoder)) = (self.pending.take(), self.encoder.as_mut()) {
-            frame.delay = take_delay(&mut remaining);
-            encoder.write_frame(&frame)?;
-            while remaining > 0 {
-                encoder.write_frame(&continuation_frame(take_delay(&mut remaining)))?;
-            }
+            write_frame(encoder, &mut frame, delay)?;
         }
         Ok(())
     }
+}
+
+/// Write the LZW-encoded `frame` shown for `delay` hundredths of a second, then
+/// as many continuation frames as the rest of the delay needs.
+fn write_frame(
+    encoder: &mut Encoder<Vec<u8>>,
+    frame: &mut Frame<'static>,
+    delay: u32,
+) -> Result<(), StreamError> {
+    let mut remaining = delay;
+    frame.delay = take_delay(&mut remaining);
+    encoder.write_lzw_pre_encoded_frame(frame)?;
+    while remaining > 0 {
+        encoder.write_lzw_pre_encoded_frame(&continuation_frame(take_delay(&mut remaining)))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -199,7 +199,7 @@ Defined values for `requires`:
 | Value                            | Meaning                                                                                                                                                                                                                                              |
 |----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `"native_bridge"`                | The tool needs the Swift host's native bridge (e.g. `CGEventBridge` for OS-level input synthesis, `AppleScriptBridge` for Apple-Events-driven Safari control). Available when the .app is signed and the bridge classes are wired in; not present in some build configurations. |
-| `"gif_encoder_bundle"`           | The tool needs the bundled GIF encoder — its worker `gif-worker.js`, found with `runtime.getURL`, which holds the WebAssembly module embedded in it — and the worker is missing or cannot be started, the module is missing from it or is not WebAssembly, or the module cannot be compiled (the manifest lacks `'wasm-unsafe-eval'`): a misbuilt or misinstalled extension. Frame collection works; export does not. |
+| `"gif_encoder_bundle"`           | The tool needs the bundled GIF encoder — its worker `gif-worker.js`, found with `runtime.getURL`, which holds the WebAssembly module embedded in it — and the worker is missing or cannot be started, the module is missing from it or is not WebAssembly, or the module cannot be compiled (the manifest lacks `'wasm-unsafe-eval'`): a misbuilt or misinstalled extension. The GIF is encoded while the recording runs, so `start_recording` fails and nothing is recorded. |
 | `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by keyboard actions (`type`, `key`) in the `computer` tool whose native CGEvent path was rejected by the Post-Event-access check (`CGPreflightPostEventAccess`). For mouse actions (`left_click`, `right_click`, etc.), Accessibility is checked as part of the trusted fast-path predicate (key-window gate); a missing grant causes the fast-path to skip silently to the JS synthetic-DOM fallback — no `accessibility_grant` error is emitted on the mouse path. The accompanying `hint` field carries a one-line user-facing instruction. |
 | `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation). Used by the AppleScript bridge for `resize_window` and for the window ordering behind `type` / `key`. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
 | `"regex_worker"`                 | The off-thread regex match worker could not be constructed in this runtime (no `Worker` / no `runtime.getURL`), or it errored at runtime (its `error` event fired, e.g. the worker script failed to load). Emitted by `read_console_messages` when a `pattern` filter is requested; re-call `read_console_messages` without `pattern` to read logs unfiltered (then filter the returned messages yourself). The off-thread worker exists to bound catastrophic-backtracking patterns, so the handler refuses to fall back to a same-thread match. |
@@ -208,7 +208,7 @@ Stub and partial handlers that emit `requires`:
 
 | Tool / action                                               | `requires` value                |
 |-------------------------------------------------------------|---------------------------------|
-| `gif_creator` (action: `export`, encoder missing)           | `gif_encoder_bundle`            |
+| `gif_creator` (action: `start_recording`, encoder missing)  | `gif_encoder_bundle`            |
 | `computer` (action: `key`)                                  | `native_bridge`                 |
 | `computer` (action: `type`, fallback failure)               | `native_bridge`                 |
 | `computer` (action: `left_click_drag` with `ref` endpoint)  | *(no requires tag — `invalid_params` error; supply `start_coordinate` + `coordinate` instead)* |
@@ -545,16 +545,18 @@ Safari has no `downloads` WebExtension API (`browser.downloads` is
 undefined), so the extension does not ask for the `downloads` permission and
 an `export` GIF is saved by the app instead:
 
-1. The extension encodes the retained frames with its WebAssembly GIF
-   encoder in a Web Worker (see "How the GIF is made" below). Unless
+1. The extension encodes the recording with its WebAssembly GIF encoder in a
+   Web Worker while it is captured (see "How the GIF is made" below), and
+   `export` hands over the GIF: the one `stop_recording` finished, or, for a
+   recording still running, the GIF of the captures so far. Unless
    `download` is `false`, it
    puts the GIF's bytes, standard padded base64, in the reserved result field
    `_gifData` (a string) beside `tabId`, `action`, `frameCount`, `durationMs`
-   and `gifSize`. A GIF over `GIF_EXPORT_MAX_BYTES` = **50,000,000 bytes** is
-   not sent: `export` fails with `invalid_state` (`data.gifSize`,
-   `data.limit`) and the frames are kept. The fragment layer carries the
-   bytes like any other result (no message size limit; the base64 of a GIF
-   at the cap is about 67 MB).
+   and `gifSize`. A recording's GIF never grows past `GIF_EXPORT_MAX_BYTES` =
+   **50,000,000 bytes** (the recording stops first, see below); a GIF over it
+   would not be sent (`invalid_state`, `data.gifSize`, `data.limit`). The
+   fragment layer carries the bytes like any other result (no message size
+   limit; the base64 of a GIF at the cap is about 67 MB).
 2. The Swift `ToolDispatcher` always removes `_gifData` before a result goes
    to the MCP client — at the top level of every tool result and inside every
    `browser_batch` step result (`persistGifExport`, in `postProcessStep`). On
@@ -590,43 +592,83 @@ an `export` GIF is saved by the app instead:
 ```
 
 There is no `downloadId`. An export of a recording the connector stopped by
-itself (a frame, byte or duration cap) also carries `stoppedBy` and `limit`
-(see "Recording does no image work" below). `download: false` returns only the
-first five fields (and those two when they apply) and saves nothing (the size of a GIF over the cap is still reported).
-It costs the same encoding as a delivered export: the size is known only once
-the GIF is encoded.
+itself also carries `stoppedBy` and `limit`, and one of a recording with
+skipped captures `skippedFrames` (see "The GIF is encoded while recording"
+below). `download: false` returns the same fields without `_gifData` and saves
+nothing (the size of a GIF over the cap is still reported). Every export of a
+stopped recording hands over the same finished GIF without encoding again, so
+a second export, or one with `download: false`, costs no encoding.
+
+**`options.quality` is the recording's.** The encoder starts with
+`start_recording`'s `options.quality`, so an `export` cannot change it. An
+`export` whose `options.quality` is another quality (after rounding to a whole
+number) still succeeds, with the GIF as recorded and a `note`:
+
+```json
+{"tabId": 1, "action": "export", "frameCount": 2, "durationMs": 0, "gifSize": 42,
+ "note": "options.quality is fixed when the recording starts (start_recording's options); this GIF was encoded at quality 10."}
+```
 
 **How the GIF is made** (`src/extension/capture/gif-creator.ts`,
-`gif-frames.ts`, `gif-encoder.ts`, `gif-worker.ts`; the encoder is the Rust
-crate `wasm/gif-encoder/`):
+`gif-stream.ts`, `gif-frames.ts`, `gif-encoder.ts`, `gif-worker.ts`; the
+encoder is the Rust crate `wasm/gif-encoder/`):
 
-- **Recording does no image work.** A capture tick checks the tab, calls
-  `captureVisibleTab` (a PNG at device resolution), reads the PNG's size from
-  its header and keeps the capture's bytes as a `Blob` with its capture time;
-  nothing is decoded, scaled or re-encoded until `export`. A capture whose
-  header cannot be read is skipped like a capture that failed. The memory is
-  the PNG's bytes: a recording keeps at most `MAX_RECORDING_BYTES` =
-  2,000,000,000 bytes of them (the frame that crosses it is kept), all
-  recordings together at most `MAX_TOTAL_RECORDING_BYTES` = 4,000,000,000
-  (stopped recordings that still hold their frames count), and a recording at
-  most 6,000 frames. A capture is about 2 MB at device resolution, so at ~5
-  captures a second the 2 GB cap is reached after about 1,000 captures
-  (~3.3 minutes). The next tick after any of those limits, or after 20 minutes,
-  ends the recording like `stop_recording` without its final frame, and the
-  frames so far are kept. The results of `stop_recording` and `export` then
-  say why, with two more fields, present only for a recording the connector
-  stopped (a fresh `start_recording` forgets it; the second `stop_recording`,
-  which is `notStarted`, has neither):
+- **The GIF is encoded while recording.** `start_recording` starts the
+  recording's encoder worker (a broken or missing encoder bundle fails it as
+  `not_supported`, see `requires` above). A capture tick checks the tab, calls
+  `captureVisibleTab` (a PNG at device resolution) and offers the capture to
+  the recording: a capture byte-identical to the last one that went to the
+  encoder (the same PNG data, compared length first, then content) is not
+  decoded or queued at all, and the frame before it stays on screen; any other
+  capture waits, as its PNG bytes, in a queue bounded by
+  `MAX_QUEUED_CAPTURE_BYTES` = 100,000,000 bytes (about 50 captures of a
+  2056 × 1238 page at 2×) until the worker decodes it and adds it to the
+  growing GIF; its bytes are released then. A capture that does not fit in the
+  queue (the encoder is behind) is skipped and counted; a capture whose PNG
+  header cannot be read is skipped like a capture that failed. A recording's
+  memory is that queue, one capture's PNG data for the byte-identical check,
+  and its GIF.
+- **Limits.** A recording stops by itself at 6,000 frames
+  (`max_frames`; ~20 minutes at ~5 captures a second), after 20 minutes
+  (`max_duration`), or when the encoder refuses a frame because it would take
+  the finished GIF past 50,000,000 bytes (`max_gif_bytes`; the GIF ends at the
+  time of that frame, and the results say so also when that frame was still
+  queued when the caller stopped). The first two are checked at the start of
+  each tick.
+  The recording then ends like `stop_recording` without its final frame, its
+  GIF is finished, and the results of `stop_recording` and `export` say why,
+  with two more fields, present only for a recording the connector stopped (a
+  fresh `start_recording` forgets it; the second `stop_recording`, which is
+  `notStarted`, has neither):
 
   | Field       | Type   | Meaning |
   |-------------|--------|---------|
-  | `stoppedBy` | string | `max_frames`, `max_bytes` (this recording's), `max_total_bytes` (every recording's together: the recording whose tick found the total reached stops, and so does every other recording on its next tick) or `max_duration`. |
-  | `limit`     | number | The cap's value, in the unit of its reason: frames, bytes, bytes, milliseconds. |
+  | `stoppedBy` | string | `max_frames`, `max_duration` or `max_gif_bytes`. |
+  | `limit`     | number | The cap's value, in the unit of its reason: frames, milliseconds, bytes. |
 
   ```json
-  {"tabId": 1, "action": "stop_recording", "frameCount": 1004, "durationMs": 200312,
-   "stoppedBy": "max_bytes", "limit": 2000000000}
+  {"tabId": 1, "action": "stop_recording", "frameCount": 1, "durationMs": 0,
+   "stoppedBy": "max_gif_bytes", "limit": 50000000}
   ```
+
+  A recording whose queue skipped captures says how many in `skippedFrames`
+  (a number, present only when it is not 0) on `stop_recording` and `export`;
+  each time the frame before stayed on screen longer:
+
+  ```json
+  {"tabId": 1, "action": "stop_recording", "frameCount": 1, "durationMs": 0, "skippedFrames": 1}
+  ```
+
+  `frameCount` is the captures in the recording: those encoded and the
+  byte-identical ones, not skipped ones.
+- **`stop_recording` and `export` wait for the queue.** `stop_recording` stops
+  the timer, takes the final frame, waits until the worker has added every
+  queued capture, finishes the GIF (the trailer is written then) and keeps it
+  until `clear`, a new `start_recording` of the tab, navigation or tab close;
+  the worker is released. An `export` of a recording still running waits for
+  the captures queued before it and hands over the GIF as it would end after
+  them; the recording goes on, and later exports include later frames. Two
+  exports at once are served one after the other.
 - **One size for the whole GIF, at the page's size.** The first capture of a
   recording fixes the GIF's size: the viewport's size in CSS pixels, by the
   same rule as `computer`'s `screenshot`, or, when the viewport's size cannot
@@ -640,70 +682,76 @@ crate `wasm/gif-encoder/`):
   GIF's size or stretches a frame. A change of the page's zoom that leaves the
   capture's pixel size as it was is not noticed; its frames keep the first
   frame's scale.
-- **Each frame is decoded once, at export, in the GIF worker.** The page sends
-  the worker the frame's PNG `Blob` with its drawn size; the worker decodes and
-  scales it in one native call (`createImageBitmap` with `resizeWidth`,
+- **Each capture is decoded at most once, in the GIF worker.** The page sends
+  the worker the capture's PNG `Blob` with its drawn size; the worker decodes
+  and scales it in one native call (`createImageBitmap` with `resizeWidth`,
   `resizeHeight` and `resizeQuality: "high"`; none when the frame is drawn at
   its own size), draws it centred on a black `OffscreenCanvas` of the GIF's
   size, reads the pixels back once with `getImageData` and gives them to the
-  encoder in the same thread; every bitmap is closed. Palette samples are
-  decoded in the same way before any frame and their pixels are kept in the
-  worker (up to 200,000,000 bytes: all 8 samples of a GIF up to 6.2
-  megapixels) for the frame requests that follow, so a recording of N frames
-  costs N decodes when they fit, and N plus the samples that did not fit
-  otherwise. Which API does the work is decided at run time: the worker's
-  answer to `open` says whether it has `createImageBitmap` and
-  `OffscreenCanvas` (else the page decodes each frame on a canvas, scaling by
-  repeated halving then a final draw, and transfers the pixel buffer: N plus
-  up to 8 decodes) and whether `createImageBitmap` honours the resize options
-  (else the worker scales its decoded bitmap with the same halving draws). The
-  background page's console logs which one it is, once per page
-  (`console.info`); no result says.
+  encoder in the same thread; every bitmap is closed. Which API does the work
+  is decided at run time: the worker's answer to `open` says whether it has
+  `createImageBitmap` and `OffscreenCanvas` (else the page decodes each
+  capture on a canvas, scaling by repeated halving then a final draw, and
+  transfers the pixel buffer) and whether `createImageBitmap` honours the
+  resize options (else the worker scales its decoded bitmap with the same
+  halving draws). No result says which; when a recording is finished, the
+  background page's console logs one line (`console.info`) with its captures,
+  how many were decoded, byte-identical (not decoded), identical after
+  decoding (folded by the encoder) and skipped, the local palettes written,
+  the GIF's bytes and the decode path.
 - **Delays are the recorded times.** Each frame is shown from its capture to
-  the next frame's (rounded to hundredths of a second on one running clock,
-  at least 0.02 s); the last for 0.2 s (one capture interval). A stretch with
-  no frames (the tab was not active) lasts as long in the GIF as it did, and
-  so does a still page however long it lasts: a delay past what one GIF frame
-  holds (65,535 hundredths of a second, 655.35 s) continues in 1 × 1 fully
-  transparent frames at the top left, each carrying the rest of it. The GIF
-  loops forever.
-- **One palette, only what changed.** One 255-colour palette is learned with
-  NeuQuant from a sample of up to 8 frames spread over the recording, so a
-  colour that appears only later (a dialog, a new page) is in it. Each frame
-  after the first is written as the rectangle of pixels that changed, with the
+  the capture of the next frame that changed something (rounded to hundredths
+  of a second on one running clock, at least 0.02 s per capture); the last
+  until 0.2 s (one capture interval) after the last capture. A stretch with
+  no frames (the tab was not active, captures were skipped or byte-identical)
+  lasts as long in the GIF as it did, and so does a still page however long it
+  lasts: a delay past what one GIF frame holds (65,535 hundredths of a second,
+  655.35 s) continues in 1 × 1 fully transparent frames at the top left, each
+  carrying the rest of it. The GIF loops forever.
+- **Palettes, only what changed.** The global 255-colour palette is learned
+  with NeuQuant from the first frame (the encoder cannot see later ones). Each
+  later frame is written as the rectangle of pixels that changed, with the
   unchanged ones inside it transparent; a frame identical to the one before
-  adds its delay to that frame instead of being written.
-- **`options.quality`** (1–30, default 10) is NeuQuant's sampling factor:
-  the palette is learned from one pixel in `quality` of the sample, so 1 is
-  the most faithful palette and the slowest, 30 the fastest.
+  adds its time to that frame instead of being written. While a changed frame
+  is matched to the global palette, the fit is measured (the mean squared
+  error per colour channel over the pixels it writes); when it is worse than
+  36 (an RMS error of 6 levels, `LOCAL_PALETTE_MSE`), a palette is learned
+  from those pixels (an even spread of at most 65,536 NeuQuant samples) and
+  the frame carries it as its own local colour table, with the same
+  transparent index, if it fits them better. So a colour that appears only
+  later (a dialog, a new page, a scroll into a photo) is drawn in its own
+  colours.
+- **`options.quality`** (1–30, default 10, from `start_recording`) is
+  NeuQuant's sampling factor: a palette is learned from one pixel in
+  `quality`, so 1 is the most faithful palette and the slowest, 30 the
+  fastest.
 - The encoder runs in a dedicated Worker (`gif-worker.js`, started with
   `runtime.getURL` and listed in `web_accessible_resources`) that holds the
   WebAssembly module embedded in its bundle as base64 at build time; no
   `.wasm` file ships. The manifest's extension-page policy allows
-  `'wasm-unsafe-eval'` (compiling WebAssembly, nothing else). Frames are
-  fed to it one at a time; the worker is terminated when the export ends. A
-  failure to start it, or a module missing from or not WebAssembly in the
-  bundle, is `not_supported` with `requires: "gif_encoder_bundle"`; a failure
-  while encoding, a frame that cannot be decoded included (the message names
-  the step and the frame's place in the recording), is `internal_error`. In
-  both cases the frames are kept. Each request to the worker (start, decoding
-  and adding a palette sample or a frame, finish) waits at most 20 s for its
-  reply; a worker that stays silent fails the export with an `internal_error`
-  naming what it was asked to do (`data.phase`, `data.timeoutMs`) and is
-  terminated. The limit is per request, so the length of a recording never
-  reaches it.
-- **An `export` waits up to 30 minutes for its reply** (`ToolDispatcher.gifExportTimeout`,
-  not the 30 s of every other call), because it decodes and encodes every
-  frame of the recording, up to 6,000. The module takes 4 to 36 ms a frame
-  (measured on 1028 × 619 and 2056 × 1238 pages, quality 10 and 1), under 4
-  minutes for 6,000 frames at the slowest; the decode of each frame, in the
-  worker before that frame is encoded, adds to it and was not measured on
-  Safari, so the limit leaves about eight times the encoding time alone for
-  both. A second `export` of a tab while
-  one is still encoding (its caller may have given up) fails with
-  `invalid_state` (`gif_creator: an export of this tab is still encoding …`,
-  `data.tabId`) and starts no second worker; exports of different tabs run
-  side by side.
+  `'wasm-unsafe-eval'` (compiling WebAssembly, nothing else). One worker
+  serves one recording, from `start_recording` until the recording is
+  finished, cleared or its tab closes; captures are fed to it one at a time,
+  in capture order. A failure to start it, or a module missing from or not
+  WebAssembly in the bundle, is `not_supported` with
+  `requires: "gif_encoder_bundle"` from `start_recording`. A failure while
+  recording (the worker fails, or a capture cannot be decoded) stops the
+  recording and releases the worker; the next `stop_recording` and every
+  `export` then fail with `internal_error` naming what was being done
+  (`data.phase`, e.g. `decode and add a frame`). Each request to the worker
+  (start, adding a frame, finish) waits at most 20 s for its reply; a worker
+  that stays silent fails the recording the same way (`data.phase`,
+  `data.timeoutMs`) and is terminated. The limit is per request, so the
+  length of a recording never reaches it.
+- **`stop_recording` and `export` wait up to 5 minutes for their reply**
+  (`ToolDispatcher.gifDrainTimeout`, not the 30 s of every other call),
+  because they first wait for the queued captures. A full queue (about 50
+  captures of a 2056 × 1238 page) drains in about 15 s: the encoder takes up
+  to about 110 ms a capture at quality 10 and 140 ms at quality 1 (measured
+  for a 2056 × 1238 page scrolling in new colours, the costliest case: every
+  frame changes everywhere and gets its own palette; 8 ms for an unchanged
+  frame), and the worker's decode was not measured on Safari. The limit allows
+  twenty times that.
 - The module needs WebAssembly SIMD (Safari 16.4 and later).
 
 **No frames.** `export` with no frames to encode fails with `invalid_state`
@@ -1552,12 +1600,12 @@ graceful failures or partial results rather than wire-level errors.
 | **`read_network_requests` saturation on ad-heavy sites** | `read_network_requests` | Pages that issue dozens of tracker/analytics requests per page-load can saturate both the per-tab buffer (`maxNetworkBufferPerTab`, default 2000) and the per-call `limit` (default 250). Mitigations baked in: (1) the FIFO buffer cap is 2000, which extends the visible window; (2) the default per-call `limit` is 250 (upstream: 100); (3) `read_network_requests` accepts an `excludeHosts: string[]` param to drop noisy hosts at filter time (BEFORE the limit slice) so the visible budget is spent on requests the caller actually wants. Entries are case-insensitive literal hostnames (`"foo.com"`) or left-anchored wildcards (`"*.foo.com"`). Match cost is bounded by `MAX_EXCLUDE_HOSTS = 64` entries of ≤253 chars each. Composes with `urlPattern` (intersection — both must allow the entry through). |
 | **`read_network_requests` entry `captureError`**    | `read_network_requests`                                 | Optional string on a returned entry, **additive to the upstream entry shape** (absent on the normal path). It means the fetch shim skipped or failed an observation of that request; the page's request, result, error and timing were NOT affected, but fields the skipped stage would have filled may be missing or partial. It is distinct from `error`, which is the request's own failure (network error / abort). **`error` text:** built without running page code: `name: message`, where `message` is an own data string property (or a native `DOMException`'s message) and `name` is an own data property or a data property a few prototypes up; a string rejection reason is used as is; capped at 256 characters; any other reason is the literal `<non-error rejection>`. **Format:** `<stage>: <reason>`, multiple items joined with `; `, capped at 256 characters (whole items only). Both parts come from a fixed vocabulary and never contain page text (no error messages, header values, URLs or bodies). **Stages:** `request-meta` (URL / method / `init` members), `request-headers`, `request-body`, `response` (the value the page's `fetch` returned), `response-headers`, `response-body`, `dispatch` (the full entry could not be posted; the entry that arrived is a slim retry without headers or bodies), `capture` (an internal failure). **Reasons:** `threw`, `natives unavailable`, `input not a native Request or URL` (the URL is then the literal `<unreadable>`), `init.<method\|headers\|body> skipped (not an own data property)`, `init.<method\|headers\|body> skipped (unsupported value)` (a skipped `init.method` makes the entry's `method` the literal `<unknown>`; `GET` is reported only when neither `init` nor the input supplies a method), `unsupported value skipped` (also: `init.headers` that is a Map or another non-array iterable, which is never iterated, and header lists or records over 256 entries, which are truncated), `already used`, `no readable stream`, `clone unavailable` (the clone was not a separate object with a separate body stream, so it was neither read nor cancelled), `timed out`, `non-native promise`, `not a native Response`. `response: natives unavailable` means the `Response` natives were missing at install, so no response is observed; `response: not a native Response` means the fulfilment value failed the brand check and was handed back untouched; `response: non-native promise` means the page's `fetch` did not return a native promise, so its outcome was not observed at all. **How the shim observes:** only through natives captured from the page realm at install (`Request`/`Response`/`URL`/`Headers`/`Promise`/`DOMException` prototype getters and methods, stream reader methods, `Date.now`, timers), invoked as brand checks, and through own data properties; it never runs a page getter, `toString`, an iterator, an overridden `clone`, or `.then` on the page's result. Exception: a Proxy passed as `init`, as `init.headers` or as a rejection reason sees its `getOwnPropertyDescriptor`, `ownKeys` and `getPrototypeOf` traps (descriptor reads cannot avoid them); a Proxy returned as the result sees `getPrototypeOf` / `ownKeys`. The size and time bounds rely on the natives captured at install: if the page replaced them before the shim was installed, the alias checks catch the detectable cases only. If the page's `fetch` returns anything other than an undecorated native promise, the page gets that same object back and the entry carries `response: non-native promise` with no response fields. On the normal path the page gets a promise derived with the native `then`: one extra microtask, the very same fulfilment value / rejection reason, and a fulfilment value with its own `then` member is re-assimilated as the Promise spec requires. **Redaction type:** the effective content type is derived as Fetch does: an explicit `content-type` in the effective (replacement) headers, trimmed of HTTP whitespace; else, for an own-data `init.body`, the body kind's type (`URLSearchParams` → form, string → `text/plain`). Replacement headers that are present but unreadable make the type unknown (the Request's old type is never used), and an unknown type is redacted conservatively, on both the request and the response side. **Bodies:** a native `Request` with a body is cloned with the native `clone` before the call, and a native `Response` likewise after it; the body is read from the clone only through the captured stream-reader natives (capped at 64 KiB and 5 s), only when the clone is a different object whose body stream differs from the original's, and not at all when the body is already used or the reader / cancel natives are missing. Side effects: the clone tees the body, so afterwards `request.body` / `response.body` is a new stream object (still unlocked, `bodyUsed` still `false`, every request byte still sent), a stream object the page obtained earlier is locked to the tee, and a later cancellation reaches the underlying source with the tee's combined reasons and timing (after both branches cancel). With N stacked shim wrappers a Request is teed N times; the outer wrappers cancel their branches immediately. **Fail-open:** the whole capture setup is one outer `try`/`catch` that only disables capture for that call; the page's `fetch` is called exactly once with the original receiver and arguments. **Layered wrappers:** when the page re-wraps `window.fetch` (e.g. zone.js / Angular), the innermost shim wrapper a call reaches synchronously produces the one entry for that request and every enclosing shim wrapper discards its own (cancelling its request-body clone), so the entry reflects the arguments actually sent and, when that wrapper sits on native `fetch`, the native response even if an outer page layer returns a non-native promise. Limits: a page wrapper that forwards to an earlier shim wrapper asynchronously (after its own synchronous body returned) yields two entries, one from each shim wrapper; a page wrapper that synchronously issues a different `fetch` through an earlier shim wrapper and forwards the main call elsewhere or later loses the entry for the main call; and when no earlier shim wrapper is reached and the page's `fetch` returns a non-native promise (e.g. the shim was injected after a Promise-replacing library had already wrapped `fetch`), the entry has no response fields and carries `response: non-native promise`. **Delivery:** a synchronous delivery failure triggers the slim retry; an asynchronous `runtime.sendMessage` rejection cannot be reported and the entry is lost. Kept by every `details` mode. Safari-side only; the wire envelope is unchanged (results are opaque to it). |
 | **Synthetic events are not `isTrusted`** (fallback path only) | `form_input`, `computer` (mouse fallback path) | `computer` mouse actions (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`, `hover`, `scroll`) use a dual-path strategy. **Fast-path**: when Safari is the key window AND the front window's tab URL matches the target tab, events are dispatched as trusted CGEvents via the HID event tap (`isTrusted: true`); the response carries `method: "native"`. **Fallback**: any predicate miss silently falls back to synthetic DOM events injected into the page via the JS handler (`isTrusted: false`). `form_input` is always synthetic. Sites that gate on `event.isTrusted` (anti-bot protections, native-menu triggers, browser-gated dialogs) may not respond on the fallback path. Keyboard input (`type`, `key`) is always native CGEvent (`isTrusted: true`); typing and plain (unmodified) keys reach Safari whether or not it is the active app, but a chord with the command key (e.g. `cmd+a`) takes effect only while Safari is the active app (the page still receives it as a trusted key event; the connector never activates Safari, so bring Safari forward first or use `triple_click` / `javascript_tool`). For `type` and `key` the dispatcher makes a `_resolveOnly` JS hop to look up the target tab's URL, then calls `AppleScriptBridge.setSafariWindowFront(matchingTabURL:)`, which iterates Safari's windows via AppleScript and matches on `URL of current tab of window N` to reorder the window stack WITHOUT activating Safari at the macOS app level. The mouse path never reorders windows or activates Safari. The following actions cannot be performed at all: native file picker dialogs, WebAuthn/passkey prompts, `beforeunload` dialogs, autoplay/fullscreen/clipboard-paste user-activation gates, and native OS drag-and-drop targets. |
-| **`gif_creator` viewport-only, active tab only, export to a file** | `gif_creator`                              | Frames are the visible viewport at its size in CSS pixels, captured only while the tab is the active tab of its window (others are skipped; the recorder never activates the tab); no click / label / progress overlays. `export` saves the GIF (at most 50,000,000 bytes, else `invalid_state`) to `Caches/recordings/` and returns `path` — there is no browser download or `downloadId`. See [Result data: `gif_creator` export](#result-data-gif_creator-export). |
-| **`gif_creator` bounded buffer (auto-stop)**        | `gif_creator`                                           | Recording sessions are capped at `MAX_FRAMES = 6000` (~20 minutes at the ~5 fps capture rate), `MAX_RECORDING_MS = 20 * 60 * 1000` (20-minute wall-clock ceiling), `MAX_RECORDING_BYTES = 2,000,000,000` (kept PNG bytes of one recording) and `MAX_TOTAL_RECORDING_BYTES = 4,000,000,000` (every tab's recordings together). When any cap is reached the next interval tick clears the timer and flips `recording = false`; existing frames are retained. A subsequent `stop_recording` returns them (the already-stopped state short-circuits the final-frame capture), and its result, like `export`'s, carries `stoppedBy` (`max_frames`, `max_bytes`, `max_total_bytes`, `max_duration`) and `limit` (the cap's value) so the caller can tell the recording ended early; both are absent for a recording the caller stopped. See `src/extension/capture/gif-creator.ts`. |
-| **`gif_creator` lifecycle quirks**                  | `gif_creator`                                           | Two idempotency flags surface in the result envelope so callers can disambiguate the lifecycle without pre-checking state: (1) `start_recording` against a tab that's *already* recording returns `{ok: true, alreadyRecording: true, ...counts}` with counts reflecting the pre-existing session (no new interval is scheduled); (2) `stop_recording` against a tab with no *active* recording returns `{ok: true, notStarted: true, frameCount: 0, durationMs: 0}` (no timer was scheduled or cleared). The `notStarted` case covers BOTH stop-without-start AND **stop-after-stop**: a second `stop_recording` after a normal stop sees state that still exists in the map (frames retained for a potential `export`) but with `recording === false` — it returns the zeroed `notStarted` envelope, NOT the prior session's cached `frameCount` / `durationMs`. Callers wanting the just-stopped session's frame count must read it from the FIRST `stop_recording` response or via `export`. Both flags are absent on the "normal" path — present `=== true` only on the edge case. **`durationMs` semantics:** wall-clock-at-stop minus wall-clock-at-start, accumulated across previous start→stop cycles via `pausedMs`. The timer uses real wall-clock (`Date.now()`) so it INCLUDES service-worker suspension intervals — if Safari unloaded the bg page for 30s mid-recording, that 30s is counted toward `durationMs`. There is no pause/resume API; consecutive `start_recording` → `stop_recording` cycles on the same tab accumulate, but a fresh `start_recording` after `stop_recording` is a clean slate (frames + pausedMs reset). |
+| **`gif_creator` viewport-only, active tab only, export to a file** | `gif_creator`                              | Frames are the visible viewport at its size in CSS pixels, captured only while the tab is the active tab of its window (others are skipped; the recorder never activates the tab); no click / label / progress overlays. The GIF is encoded while recording, and `export` saves it (at most 50,000,000 bytes: the recording stops before it grows past that) to `Caches/recordings/` and returns `path` — there is no browser download or `downloadId`. `options.quality` is read from `start_recording`. See [Result data: `gif_creator` export](#result-data-gif_creator-export). |
+| **`gif_creator` bounded recording (auto-stop, skipped captures)** | `gif_creator`                                           | Recording sessions are capped at `MAX_FRAMES = 6000` (~20 minutes at the ~5 fps capture rate), `MAX_RECORDING_MS = 20 * 60 * 1000` (20-minute wall-clock ceiling) and a GIF of `GIF_EXPORT_MAX_BYTES = 50,000,000` (the encoder refuses the frame that would pass it). When a cap is reached the timer is cleared, `recording` flips to `false` and the GIF so far is finished. A subsequent `stop_recording` returns its counts (the already-stopped state short-circuits the final-frame capture), and its result, like `export`'s, carries `stoppedBy` (`max_frames`, `max_duration`, `max_gif_bytes`) and `limit` (the cap's value) so the caller can tell the recording ended early; both are absent for a recording the caller stopped. Captures waiting for the encoder are bounded by `MAX_QUEUED_CAPTURE_BYTES = 100,000,000`; a capture that does not fit is skipped, the frame before stays on screen longer, and `skippedFrames` (present only when not 0) counts them. See `src/extension/capture/gif-creator.ts` and `gif-stream.ts`. |
+| **`gif_creator` lifecycle quirks**                  | `gif_creator`                                           | Two idempotency flags surface in the result envelope so callers can disambiguate the lifecycle without pre-checking state: (1) `start_recording` against a tab that's *already* recording returns `{ok: true, alreadyRecording: true, ...counts}` with counts reflecting the pre-existing session (no new interval is scheduled); (2) `stop_recording` against a tab with no *active* recording returns `{ok: true, notStarted: true, frameCount: 0, durationMs: 0}` (no timer was scheduled or cleared). The `notStarted` case covers BOTH stop-without-start AND **stop-after-stop**: a second `stop_recording` after a normal stop sees state that still exists in the map (the finished GIF kept for a potential `export`) but with `recording === false` — it returns the zeroed `notStarted` envelope, NOT the prior session's cached `frameCount` / `durationMs`. Callers wanting the just-stopped session's frame count must read it from the FIRST `stop_recording` response or via `export`. Both flags are absent on the "normal" path — present `=== true` only on the edge case. **`durationMs` semantics:** wall-clock-at-stop minus wall-clock-at-start, accumulated across previous start→stop cycles via `pausedMs`. The timer uses real wall-clock (`Date.now()`) so it INCLUDES service-worker suspension intervals — if Safari unloaded the bg page for 30s mid-recording, that 30s is counted toward `durationMs`. There is no pause/resume API; consecutive `start_recording` → `stop_recording` cycles on the same tab accumulate, but a fresh `start_recording` after `stop_recording` is a clean slate (the previous GIF is dropped and pausedMs reset). |
 | **Trusted Types CSP blocks `javascript_tool` entirely** | `javascript_tool` | Distinct from the strict-CSP `unsafe-eval` block (which `javascript_tool` recovers from via the `<script>`-tag fallback): pages that enforce `require-trusted-types-for 'script'` (notably **YouTube** and **YouTube Music**) block BOTH `javascript_tool` paths. The primary `(0, eval)(text)` path is rejected by CSP as before, but the `<script>`-tag fallback ALSO fails — assigning a plain string to `scriptEl.textContent` throws `TypeError: This assignment requires a TrustedScript`. The extension's MAIN-world bootstrap cannot escape this: per the [WHATWG Trusted Types spec](https://w3c.github.io/trusted-types/dist/spec/) and MDN's `trusted-types` directive docs, `trustedTypes.createPolicy()` for a name NOT on the page's `trusted-types` allowlist throws and dispatches a `SecurityPolicyViolationEvent` — and MAIN-world `executeScript` runs subject to the *page's* CSP (only ISOLATED-world content scripts are exempt; confirmed on the chromium-extensions list and applicable to WebKit/Safari 26, which ships full Trusted Types enforcement). YouTube publicly states that non-compliant browser extensions stop working under its Trusted Types rollout — there is no extension carve-out. **Behavior:** when the page refuses the inline script itself, `javascript_tool` returns an error `{name, message}` whose `name` is the thrown error's name (e.g. `TypeError`) and whose `message` is `javascript_tool cannot run code on this page: it blocks eval and refused the inline script (<browser message>). Use read_page, find or get_page_text instead.` When the script is accepted but never reports back (the page's CSP blocked it, or the code is not a single expression: statements and declarations need eval), the result is an `EvalError` (a result, not a tool error): `This page blocks eval, so the code ran as an inline script, and it never reported back: either the page's CSP blocked it, or the code is not a single expression (statements and declarations need eval). Retry with one expression, e.g. (() => { …; return x; })(); if that also fails, use read_page, find or get_page_text.` **Workaround:** use `read_page`, `find`, `get_page_text`, or `read_console_messages` instead — those tools run their DOM walk in the **ISOLATED** content-script world, which is governed by the extension's CSP, not the page's, so Trusted Types enforcement does not reach them. This is a fundamental platform limit, parallel to the strict-CSP eval limit. |
 | **A page the extension cannot script (e.g. a bare-host redirect step)** | `navigate` (and the next DOM-reading or page-acting call on that tab) | Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the top-level frame loaded — but the *next* call that runs the extension's script in that tab (`read_page`, `find`, `get_page_text`, `javascript_tool`, `form_input`, `computer` page work) fails. Every such failure for a tab that still exists is one `internal_error`, built in one place (`callExecuteScript`, `src/shared/execute-script.ts`; a missing tab is still `tab_not_found`): `<tool>: Safari would not run the extension's script in tab N (<Safari's message>). The tab may show a page extensions cannot script (a browser page, an error page or a redirect step); navigate it to an ordinary page (for a bare host, a path under it, e.g. /login) and retry.` The connector does NOT auto-detect-and-retry: the failure surfaces only on the follow-up call, not at `navigate` time, and `navigate` only waits for the load (see "`navigate` load wait"), it does not probe the frame. **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host — or re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry. |
-| **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the raw frame buffers would immediately exceed the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
+| **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the encoder worker and a GIF of up to 50 MB do not fit the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
 | **Element adopted into a same-origin iframe keeps its ref** | All `ref`-based tools | The registry is per document and walks only the top frame, but a ref names the element object. An element moved into a same-origin iframe with `adoptNode` still resolves by its ref (it is connected, in another document); its coordinates are then relative to the iframe, not the top-frame viewport. |
 | **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). Safari counts as running while the running-application list has it; when the list is empty, while the Safari process the app saw last is alive (`kill(pid, 0)`) and the kernel names it `Safari` (a live pid whose name the kernel does not give counts as gone or not Safari, as does one named otherwise; only when the kernel refuses to name processes at all, the lookup's `errno` logged once, does a live pid count by itself); and otherwise while the kernel's process table (`sysctl` `KERN_PROC`) has a process named `Safari` (`RunningApplicationProbe`). The list alone can leave a running Safari out for a moment while another process checks out of Launch Services (such as an `osascript` that sent an Apple Event, as it exits). If the process table cannot be read, an empty list with no live remembered pid reads as not running. The first answer from each source is logged once at `notice` (subsystem `com.rungie.claude-in-safari`, category `RunningApplicationProbe`). The native input paths read Safari's pid through the same probe. A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
 | **Viewport coordinates assume page zoom = 100%**    | `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | The viewport pixel coordinates the model supplies (and the ones it reads back from `read_page` / `find` element rects) are CSS pixels at the page's native zoom level. Mouse actions use `document.elementFromPoint(x, y)` and dispatch at the client coordinate, so the coordinate space is always the viewport (CSS pixels). Zoom level affects element positions but `elementFromPoint` operates in CSS pixels, so the coordinate supplied must match what `getBoundingClientRect()` returns (i.e. coordinates at the page's current zoom level). |

@@ -17,9 +17,10 @@ extension ToolDispatcher {
 
     /// The largest GIF the app saves, in bytes. Mirrors
     /// `GIF_EXPORT_MAX_BYTES` in `src/extension/capture/gif-creator.ts`, which
-    /// the extension already applies (it fails `export` instead of sending a
-    /// larger GIF); re-applied here only as a defensive bound, so a forged
-    /// side channel cannot make the app write more.
+    /// the extension already applies (a recording stops before its GIF would
+    /// grow past it, and `export` never sends a larger GIF); re-applied here
+    /// only as a defensive bound, so a forged side channel cannot make the app
+    /// write more.
     static let gifExportMaxBytes = 50_000_000
 
     /// Longest saved-file stem taken from the caller's `filename`, in UTF-8

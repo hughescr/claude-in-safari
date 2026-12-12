@@ -441,8 +441,9 @@ describe('build pipeline smoke', () => {
 
     /**
      * The SHIPPED `gif-worker.js` as a real dedicated Worker, with the module
-     * embedded in it, driven the way the background page drives it: open, two
-     * frames, finish; the reply is a GIF of those frames.
+     * embedded in it, driven the way the background page drives a recording:
+     * open, start, two frames as they are captured, finish; the reply is a GIF
+     * of those frames.
      */
     it('runs the built gif-worker.js in a real Worker, with its embedded encoder module, and gets a GIF back', async () => {
         const worker = new Worker(path.resolve(RESOURCES_DIR, 'gif-worker.js'));
@@ -462,13 +463,15 @@ describe('build pipeline smoke', () => {
                     reject(new Error(`gif-worker.js errored: ${ev.message}`));
                 });
             });
-            worker.postMessage({ type: 'open', width: 40, height: 30, quality: 10, sampleFrames: 0 });
-            worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 0).buffer, delayCs: 20 });
-            worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 1).buffer, delayCs: 30 });
-            worker.postMessage({ type: 'finish' });
+            worker.postMessage({ type: 'open', quality: 10, maxBytes: 50_000_000 });
+            worker.postMessage({ type: 'start', width: 40, height: 30 });
+            worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 0).buffer, atCs: 0 });
+            worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 1).buffer, atCs: 20 });
+            worker.postMessage({ type: 'finish', endCs: 50 });
             const gif = decodeGif(new Uint8Array(await done));
             // Bun's Worker has no image APIs, so the worker says the page must decode.
-            expect(replies.slice(0, 3)).toEqual([{ type: 'opened', decode: { available: false, missing: 'createImageBitmap' } }, { type: 'ok' }, { type: 'ok' }]);
+            expect(replies.slice(0, 2)).toEqual([{ type: 'opened', decode: { available: false, missing: 'createImageBitmap' } }, { type: 'ok' }]);
+            expect(replies.slice(2, 4)).toMatchObject([{ type: 'added', fits: true }, { type: 'added', fits: true }]);
             expect([gif.width, gif.height]).toEqual([40, 30]);
             expect(gif.frames.map(f => f.delayCs)).toEqual([20, 30]);
         } finally {

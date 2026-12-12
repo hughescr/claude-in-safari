@@ -116,6 +116,96 @@
       }
     },
     {
+      "name": "export-quality-note",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000126",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": {
+          "action": "export",
+          "tabId": 1,
+          "download": false,
+          "options": {
+            "quality": 1
+          }
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000126",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabId": 1,
+          "action": "export",
+          "frameCount": 2,
+          "durationMs": 0,
+          "gifSize": 42,
+          "note": "options.quality is fixed when the recording starts (start_recording's options); this GIF was encoded at quality 10."
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "stop-recording-auto-stopped",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000127",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": {
+          "action": "stop_recording",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000127",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabId": 1,
+          "action": "stop_recording",
+          "frameCount": 1,
+          "durationMs": 0,
+          "stoppedBy": "max_gif_bytes",
+          "limit": 50000000
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
+      "name": "stop-recording-skipped",
+      "request": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000128",
+        "kind": "tool_request",
+        "tool": "gif_creator",
+        "params": {
+          "action": "stop_recording",
+          "tabId": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      },
+      "responseOk": {
+        "v": 2,
+        "id": "00000000-0000-4000-8000-000000000128",
+        "kind": "tool_response",
+        "ok": true,
+        "result": {
+          "tabId": 1,
+          "action": "stop_recording",
+          "frameCount": 1,
+          "durationMs": 0,
+          "skippedFrames": 1
+        },
+        "mcpUuid": "A1B2C3D4E5F6"
+      }
+    },
+    {
       "name": "export-no-frames",
       "request": {
         "v": 2,

@@ -5,11 +5,16 @@
  * shim → worker → extension path: start a recording, bring the tab to the
  * front, stop, export, then clear. The export contract on Safari (the
  * `gif_creator` section of `docs/PROTOCOL.md`):
- * the extension encodes the frames, drawn at the viewport's size in CSS pixels,
- * with its WebAssembly encoder, and the app saves the GIF to a file, so the
- * result has `path` (an existing GIF file of the viewport's size), `filename`
- * (the requested name) and `gifSize` (its byte count), and never the reserved
- * `_gifData` side channel or a `downloadId`.
+ * the extension encodes the frames as they are captured, drawn at the
+ * viewport's size in CSS pixels, with its WebAssembly encoder, and finishes
+ * the GIF at `stop_recording`; the app saves it to a file, so the result has
+ * `path` (an existing GIF file of the viewport's size), `filename` (the
+ * requested name) and `gifSize` (its byte count), and never the reserved
+ * `_gifData` side channel or a `downloadId`. Every export of a stopped
+ * recording hands over the same GIF; one asking for another
+ * `options.quality` than the recording's says so in a `note`. A recording the
+ * caller stopped has no `stoppedBy`, and `skippedFrames` is present only when
+ * captures were skipped.
  *
  * Frames are captured only while the tab is the active tab of its window.
  * `computer` `screenshot` brings the tab to the front (and can return the
@@ -27,18 +32,20 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { expect } from 'bun:test';
-import { expectOk, readBackNumber } from '../harness/assertions';
+import { expectOk, expectToolError, readBackNumber } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
 
 /** Shape of a `gif_creator` success result we assert against. */
 interface GifResult {
-    tabId:      number
-    action:     string
-    frameCount: number
-    durationMs: number
-    gifSize?:   number
-    path?:      string
-    filename?:  string
+    tabId:          number
+    action:         string
+    frameCount:     number
+    durationMs:     number
+    gifSize?:       number
+    path?:          string
+    filename?:      string
+    skippedFrames?: number
+    note?:          string
 }
 
 /** Narrow an `expectOk` payload to {@link GifResult} (throws on mismatch). */
@@ -116,6 +123,9 @@ async function recordFrames(tabId: number): Promise<GifResult> {
         expect(stopped.tabId).toBe(tabId);
         expect(stopped.action).toBe('stop_recording');
         expect(stopped.durationMs).toBeGreaterThan(0);
+        // The caller stopped it: no cap is named. A skipped-capture count is never 0.
+        expect(stopped).not.toHaveProperty('stoppedBy');
+        expect(stopped.skippedFrames ?? 1).toBeGreaterThan(0);
         if(stopped.frameCount > 0 || attempt >= RECORD_ATTEMPTS) {
             expect(stopped.frameCount).toBeGreaterThan(0);
             return stopped;
@@ -148,6 +158,15 @@ function gifLifecycleTest(): void {
             expect(sized.gifSize ?? 0).toBeGreaterThan(0);
             expect(sized).not.toHaveProperty('path');
             expect(sized).not.toHaveProperty('_gifData');
+            expect(sized).not.toHaveProperty('note');
+
+            // Another quality than the recording's (10, the default): the same
+            // GIF, and a note saying the quality is fixed when recording starts.
+            const otherQuality = asGifResult(expectOk(await client.callTool(
+                'gif_creator', { action: 'export', tabId, download: false, options: { quality: 1 } }
+            )));
+            expect(otherQuality.gifSize).toBe(sized.gifSize);
+            expect(otherQuality.note).toContain('quality');
 
             // export (download: true, custom filename) → the app saves the GIF.
             // A unique name, so an earlier run's file (kept 24 h) does not
@@ -167,7 +186,8 @@ function gifLifecycleTest(): void {
             expect(saved).toMatch(/\/Caches\/recordings\/[^/]+\.gif$/);
             expect(path.basename(saved)).toBe(wantFilename);
             const gifSize = exported.gifSize ?? 0;
-            expect(gifSize).toBeGreaterThan(0);
+            // The same finished GIF the size-only export measured.
+            expect(gifSize).toBe(sized.gifSize ?? -1);
             expect(statSync(saved).size).toBe(gifSize);
             const gif = readFileSync(saved);
             expect(['GIF87a', 'GIF89a']).toContain(gif.subarray(0, 6).toString('latin1'));
@@ -184,6 +204,8 @@ function gifLifecycleTest(): void {
             expect(cleared.action).toBe('clear');
             expect(cleared.frameCount).toBe(0);
             expect(cleared.durationMs).toBe(0);
+            // The GIF went with it.
+            expectToolError(await client.callTool('gif_creator', { action: 'export', tabId, download: false }), 'invalid_state');
         }, recordUrl());
     });
 }
