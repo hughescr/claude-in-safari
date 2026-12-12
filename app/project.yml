@@ -259,7 +259,10 @@ targets:
       #
       # PATH detection: Xcode Run-Script phases do NOT source .zshrc /
       # .bash_profile, so bun may not be on PATH. We probe the standard
-      # install locations before giving up with a clear error.
+      # install locations before giving up with a clear error. The build also
+      # compiles the gif_creator encoder with cargo (a no-op when unchanged);
+      # tools/build-wasm.ts finds cargo the same way (~/.cargo/bin, Homebrew's
+      # rustup) and names what to install when it is missing.
       - script: |
           if ! command -v bun >/dev/null 2>&1; then
               for candidate in "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun" "/usr/local/bin/bun"; do
@@ -284,6 +287,8 @@ targets:
           - $(SRCROOT)/Extension/Resources/content.js
           - $(SRCROOT)/Extension/Resources/page-world.js
           - $(SRCROOT)/Extension/Resources/regex-worker.js
+          - $(SRCROOT)/Extension/Resources/gif-worker.js
+          - $(SRCROOT)/Extension/Resources/gif-encoder.wasm
           - $(SRCROOT)/Extension/Resources/manifest.json
           - $(SRCROOT)/Extension/Resources/icons/icon-16.png
           - $(SRCROOT)/Extension/Resources/icons/icon-32.png

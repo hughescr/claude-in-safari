@@ -82,7 +82,17 @@ export interface Manifest {
     permissions:                readonly ManifestPermission[]
     host_permissions:           readonly string[]
     web_accessible_resources:   readonly ManifestWebAccessibleResource[]
+    content_security_policy:    ManifestContentSecurityPolicy
     browser_specific_settings?: ManifestBrowserSpecificSettings
+}
+
+/**
+ * The Manifest V3 content security policy of the extension's own pages (the
+ * background page and the Workers it starts). Content scripts are not
+ * affected.
+ */
+export interface ManifestContentSecurityPolicy {
+    extension_pages: string
 }
 
 /**
@@ -253,34 +263,39 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
                 resources: ['page-world.js'],
                 matches:   ['<all_urls>'],
             },
-            // The two dedicated Web Workers the background page spawns with
-            // `new Worker(runtime.getURL(...))`:
-            //   - `gif.worker.js`, the `gif_creator` `export` encoder
-            //     (`new GIF({ workerScript: runtime.getURL('gif.worker.js') })`);
+            // What the background page loads with `runtime.getURL`: Safari
+            // refuses a packaged file that is not listed here even to the
+            // extension's own background page (the build smoke test checks
+            // every `getURL` name is listed).
             //   - `regex-worker.js`, the off-thread `read_console_messages`
-            //     `pattern` match (`drains/handlers.ts` `spawnRegexWorker`).
-            // Both are listed with every other resource the extension
-            // resolves with `runtime.getURL` (the build smoke test checks it),
-            // although only the extension's own background page loads them.
+            //     `pattern` match (`drains/handlers.ts` `spawnRegexWorker`);
+            //   - `gif-worker.js`, the `gif_creator` `export` encoder's
+            //     Worker, and `gif-encoder.wasm`, the WebAssembly module it
+            //     runs, which the background page fetches and hands to it
+            //     (`capture/gif-encoder.ts`).
             // The scripts load from the extension's own origin, which the
-            // default MV3 extension CSP (`worker-src 'self'`) permits.
-            // Listed against `<all_urls>` to mirror `page-world.js`;
-            // both run only in the privileged background page, never in a
-            // content script, and a page cannot start a Worker from another
-            // origin, so exposing the URLs does not widen the page-world
-            // attack surface.
-            //
-            // `gif.js` itself is NOT listed here: it is BUNDLED into
-            // `background.js` (its constructor pinned onto `globalThis.GIF` by
-            // the build's background wrapper) and is never resolved via
-            // `runtime.getURL`, so a WAR entry for it would point at a file
-            // that does not ship — misleading config. See
-            // `tools/build-extension.ts` judgment call #4.
+            // extension-page CSP below (`script-src 'self'`, which
+            // `worker-src` falls back to) permits. Listed against
+            // `<all_urls>` to mirror `page-world.js`; they run only in the
+            // privileged background page and its Workers, never in a content
+            // script, and a page cannot start a Worker from another origin,
+            // so exposing the URLs does not widen the page-world attack
+            // surface (a page that fetches the module gets public bytes).
             {
-                resources: ['gif.worker.js', 'regex-worker.js'],
+                resources: ['regex-worker.js', 'gif-worker.js', 'gif-encoder.wasm'],
                 matches:   ['<all_urls>'],
             },
         ],
+        // The extension pages' CSP (the background page and its Workers):
+        // scripts only from the extension's own files (`script-src 'self'`),
+        // plus `'wasm-unsafe-eval'`, which allows compiling WebAssembly (the
+        // GIF worker's encoder) and nothing else: no `eval` of JavaScript, no
+        // remote script. Without it Safari 27.2 refuses every way of compiling
+        // a module. Content scripts and the pages they run in are not
+        // affected.
+        content_security_policy: {
+            extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+        },
         browser_specific_settings: {
             safari: {
                 strict_min_version: '16.0',

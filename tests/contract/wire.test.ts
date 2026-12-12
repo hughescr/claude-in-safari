@@ -33,6 +33,7 @@ import {
     buildComputerHandler,
     buildGifCreatorHandler,
     type GifEncoderApi,
+    type GifFramesApi,
     resetGifStateForTesting
 } from '@/extension/capture';
 import {
@@ -1070,16 +1071,16 @@ describe('wire-protocol contract', () => {
         };
         const gifBytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
         const encoder: GifEncoderApi = {
-            create: () => {
-                let finished: ((blob: Blob) => void) | undefined;
-                return {
-                    addFrame: () => undefined,
-                    on:       (_event, cb) => {
-                        finished = cb;
-                    },
-                    render: () => finished?.(new Blob([gifBytes], { type: 'image/gif' })),
-                };
-            },
+            open: () => Promise.resolve({
+                addPaletteSample: () => Promise.resolve(),
+                addFrame:         () => Promise.resolve(),
+                finish:           () => Promise.resolve(new Uint8Array(gifBytes)),
+                close:            () => undefined,
+            }),
+        };
+        const frames: GifFramesApi = {
+            keep:   () => Promise.resolve({ png: new Blob([]), width: 1, height: 1 }),
+            decode: () => Promise.resolve(new Uint8Array(4)),
         };
         const { registry: baseRegistry } = buildContractRegistry();
         const registry: ToolRegistry = {
@@ -1088,11 +1089,7 @@ describe('wire-protocol contract', () => {
                 browser:  makeContractBrowser(),
                 timerApi: { setInterval: () => 0, clearInterval: () => undefined, now: () => SEED_TIMESTAMP },
                 encoder,
-                platform: {
-                    getResourceUrl: p => p,
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- stub drawable; the encoder stub never reads it
-                    decodeFrame:    () => Promise.resolve({ frame: {} as any, width: 1, height: 1 }),
-                },
+                frames,
             }),
         };
         const call = async (request: ToolRequest): Promise<ToolResponseOk> => {

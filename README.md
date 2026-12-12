@@ -54,6 +54,10 @@ Prerequisites:
 
 - **Xcode 15+** with the macOS 13 SDK.
 - **Bun ≥ 1.3.12.**
+- **Rust through rustup** (https://rustup.rs, or `brew install rustup`): the
+  `gif_creator` encoder is Rust compiled to WebAssembly. The toolchain and the
+  `wasm32-unknown-unknown` target that `wasm/gif-encoder/rust-toolchain.toml`
+  pins install on the first build.
 - **Homebrew tools:**
 
   ```bash
@@ -66,7 +70,7 @@ Build and install:
 git clone https://github.com/hughescr/claude-safari-connector.git
 cd claude-safari-connector
 bun install
-bun run build                    # builds the TS bundle into app/Extension/Resources/
+bun run build                    # builds the TS bundle and the GIF encoder into app/Extension/Resources/
 cd app
 xcodegen generate                # regenerates ClaudeSafariConnector.xcodeproj
 open ClaudeSafariConnector.xcodeproj
@@ -157,7 +161,7 @@ descriptions are this project's own, kept short (see
 | `resize_window` | Misc | implemented | Served by the app through AppleScript; needs the Automation (Apple Events) grant. Resizes only the window whose selected tab is the target tab and returns the size measured afterwards. |
 | `read_console_messages` | Drains | implemented | Drained from per-tab buffer populated by the content-script shim. The `pattern` filter is a regex matched in an off-thread worker. |
 | `read_network_requests` | Drains | degraded | Only sees requests made via `fetch` / `XHR` from page JS — not browser-initiated requests (image, CSS, navigation). |
-| `gif_creator` | Capture | degraded | Captures the visible viewport, only while the tab is the active tab of its window; no click/label overlays. `export` saves the GIF to a file in the app's Caches (up to 50 MB) and returns its `path`; Safari has no browser download. |
+| `gif_creator` | Capture | degraded | Captures the visible viewport at its size in CSS pixels, only while the tab is the active tab of its window; no click/label overlays. `export` saves the GIF to a file in the app's Caches (up to 50 MB) and returns its `path`; Safari has no browser download. |
 | `computer` | Capture/Input | mouse fast-path: requires Accessibility; keyboard: requires Accessibility | Mouse actions (click/drag/scroll/hover) use a dual-path strategy: trusted CGEvent via HID tap (`isTrusted: true`, `method: "native"`) when Safari is the key window and the tab URL matches; synthetic DOM events (`isTrusted: false`) otherwise. `left_click_drag` uses the same dual-path strategy as the click family. Keyboard (`type`, `key`) always uses native CGEvent (`isTrusted: true`) and requires Accessibility grant; typing and plain keys reach Safari whether or not it is the active app, but a `cmd` chord (e.g. `cmd+a`) takes effect only while Safari is the active app. Input actions run one at a time, so concurrent sessions never interleave events. |
 | `browser_batch` | Misc | implemented | Runs in the app: each step, in order, goes through the same path as that tool called alone (native bridge included); stops at the first error; refuses nested calls and unknown tool names before any step runs. |
 
@@ -233,14 +237,16 @@ bun run build                     # one-shot build
 bun run test                      # TS unit + integration tests
 bun run test:contract             # wire-protocol contract tests
 bun run validate:swift-fixtures   # cross-language fixture validator
-bun run test:full                 # ast-grep + lint + installer script tests + typecheck + tests + validator + dead-code + dup
+bun run test:rust                 # GIF encoder crate: cargo fmt --check, clippy -D warnings, cargo test
+bun run test:full                 # ast-grep + lint + installer script tests + typecheck + test:rust + tests + validator + dead-code + dup
 bun run test:e2e                  # manual end-to-end suite against installed app and real Safari (see e2e/README.md)
 cd app && xcodebuild test         # Swift unit tests (flags and derived-data path: app/README.md, "Testing")
 ```
 
-`bun run test:full` is the all-green TS gate; a clean run means every
-TS-side check passes (lint runs with `--max-warnings 0` — any warning is a
-failure). The Swift unit tests and the e2e suite run separately.
+`bun run test:full` is the all-green TS and Rust gate; a clean run means
+every TS-side and Rust-side check passes (lint runs with `--max-warnings 0` —
+any warning is a failure). The Swift unit tests and the e2e suite run
+separately.
 
 ## Architecture overview
 
@@ -289,4 +295,6 @@ for the technical leak surface.
 
 ## License
 
-MIT. See [`package.json`](package.json).
+MIT. See [`package.json`](package.json). The `gif_creator` encoder compiles in
+third-party Rust crates; their licences are in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

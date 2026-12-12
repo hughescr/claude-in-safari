@@ -7,14 +7,28 @@
  *   - `start_recording` — begin a periodic capture timer for the tab. No-op
  *     if already recording.
  *   - `stop_recording`  — clear the timer; keep the captured frames.
- *   - `export`          — encode the retained PNG frames into an animated GIF
- *     (via the bundled `gif.js` + `gif.worker.js`). The result reports
- *     `gifSize` (bytes). Unless `download` is explicitly `false`, the GIF's
- *     bytes go to the app in the reserved `_gifData` result field (base64);
- *     the app saves them to a file and replaces the field with `path` and
- *     `filename` (`ToolDispatcher.persistGifExport`), so the bytes never
- *     reach the MCP client. Safari has no `downloads` WebExtension API.
+ *   - `export`          — encode the kept frames into an animated GIF with
+ *     the WebAssembly encoder in a Web Worker (`gif-encoder.ts`,
+ *     `gif-worker.ts`, `wasm/gif-encoder/`). The result reports `gifSize`
+ *     (bytes). Unless `download` is explicitly `false`, the GIF's bytes go to
+ *     the app in the reserved `_gifData` result field (base64); the app saves
+ *     them to a file and replaces the field with `path` and `filename`
+ *     (`ToolDispatcher.persistGifExport`), so the bytes never reach the MCP
+ *     client. Safari has no `downloads` WebExtension API. `download: false`
+ *     encodes the whole GIF too: the size is only known once it is encoded.
  *   - `clear`           — drop captured frames and any timer state.
+ *
+ * ## Frames are at the page's size, and timed as captured
+ *
+ * Each capture is scaled to the viewport's size in CSS pixels as it is taken
+ * and kept as a PNG `Blob` with its capture time (`gif-frames.ts`). The GIF is
+ * the first frame's size; each frame is shown until the next one was
+ * captured, so a stretch with no frames (the tab was not active) lasts as long
+ * in the GIF as it did. The encoder learns one palette from frames spread over
+ * the recording, writes only the part of each frame that changed, and folds a
+ * frame identical to the one before into its delay. `options.quality` (1–30,
+ * default 10) is the palette learner's sampling factor: 1 learns from every
+ * pixel of the sample (best, slowest), 30 from one in thirty.
  *
  * ## Frames are of the recorded tab only
  *
@@ -39,9 +53,6 @@
  *
  * - **Viewport only**: `captureVisibleTab` cannot scroll-stitch. Long pages
  *   are cropped at the visible region.
- * - **Approximately half resolution** on Retina displays — `captureVisibleTab`
- *   honors `devicePixelRatio` but the polyfill in some Safari versions caps
- *   at 1× under throttled capture.
  * - **No click overlays** — the Chrome upstream uses Chrome DevTools Protocol
  *   to draw click indicators on each frame, plus drag-path arrows, action
  *   labels, a progress bar, and a watermark (the `options.show*` schema
@@ -53,13 +64,15 @@
  *
  * ## Bounded buffer (Pass #9 fix)
  *
- * Recording is capped along two axes to prevent the service-worker heap from
- * growing without bound:
+ * Recording is capped along two axes to prevent the background page's memory
+ * from growing without bound:
  *
  * - **{@link MAX_FRAMES} = 6000** frames (~20 minutes at the ~5fps capture
- *   rate). At ~500 KB per PNG `dataURL` this still bounds the per-tab heap
- *   contribution to a few GB worst-case, but the wall-clock cap typically
- *   fires first.
+ *   rate). A kept frame is a PNG of the viewport at its CSS size (a quarter
+ *   of the pixels of a 2× capture), so this still allows several GB for one
+ *   tab worst-case, but the wall-clock cap typically fires first.
+ * - A capture tick that comes while the previous tick's frame is still being
+ *   captured and scaled is skipped, so a slow capture never piles up work.
  * - **{@link MAX_RECORDING_MS} = 20 minutes**. Hard ceiling on session
  *   duration regardless of capture rate.
  *
@@ -88,57 +101,23 @@
  * unrelated frames.
  */
 
-import {
-    InternalError,
-    InvalidParamsError,
-    InvalidStateError,
-    NotSupportedError
-} from '../../errors';
-import { encodeBase64, requireTab } from '../../shared';
+import { InvalidParamsError, InvalidStateError, InvariantViolationError } from '../../errors';
+import { type ExecuteScriptBrowserApi, encodeBase64, requireTab } from '../../shared';
 import { isObject } from '../../utils';
-import type { CaptureBrowserApi } from './screenshot';
+import { type GifEncoderApi, buildWorkerGifEncoder } from './gif-encoder';
+import {
+    type GifFrame,
+    type GifFramesApi,
+    defaultGifFramesApi,
+    frameDelaysCs,
+    insertFrame,
+    paletteSampleIndices
+} from './gif-frames';
+import { type CaptureBrowserApi, readTabViewportSize } from './screenshot';
+import { pngDataUrlSize, screenshotResizeTarget } from './screenshot-scale';
 
-/**
- * Minimal slice of `gif.js`'s `GIF` encoder we depend on. `gif.js` is a
- * vendored UMD bundle (`web_accessible_resource`); the background page
- * constructs `new GIF({ workerScript, quality })`, pushes each decoded frame
- * with {@link GifEncoder.addFrame}, listens for the `'finished'` event, and
- * calls {@link GifEncoder.render}.
- *
- * Typed structurally (not via `@types/gif.js`, which doesn't exist) and
- * injected through {@link GifEncoderApi} so unit tests can swap a deterministic
- * stub for the real worker-backed encoder.
- */
-export interface GifEncoder {
-    addFrame: (
-        frame: CanvasImageSource | CanvasRenderingContext2D,
-        opts?: { delay?: number, copy?: boolean }
-    ) => void
-    on:     (event: 'finished', cb: (blob: Blob) => void) => void
-    render: () => void
-}
-
-/** Factory for a {@link GifEncoder}; production wraps the `gif.js` global. */
-export interface GifEncoderApi {
-    create: (opts: { workerScript: string, quality: number }) => GifEncoder
-}
-
-/**
- * Frame-decode helpers the export path needs from the background page's DOM
- * globals (`runtime.getURL` and a data-URL → drawable decoder). Injected so
- * the handler is unit-testable without a real browser/canvas.
- */
-export interface GifPlatformApi {
-    /** Resolve a packaged resource (e.g. `gif.worker.js`) to a loadable URL. */
-    getResourceUrl: (path: string) => string
-    /**
-     * Decode a PNG data URL into something `GifEncoder.addFrame` accepts
-     * (an `ImageBitmap`, `HTMLCanvasElement`, or 2D context). Returns the
-     * drawable plus its pixel dimensions so the encoder/canvas can be sized to
-     * the first frame.
-     */
-    decodeFrame:    (dataUrl: string) => Promise<{ frame: CanvasImageSource, width: number, height: number }>
-}
+/** The browser APIs `gif_creator` uses: tab checks and captures, and the viewport-size script. */
+type GifBrowserApi = CaptureBrowserApi & ExecuteScriptBrowserApi;
 
 /**
  * The largest GIF `export` sends to the app, in bytes (50 MB). The base64
@@ -204,7 +183,10 @@ const defaultGifTimerApi: GifTimerApi = {
 };
 
 interface GifTabState {
-    frames:          string[]
+    /** The kept frames, in capture order. */
+    frames:          GifFrame[]
+    /** An interval tick's frame is being captured; the next tick is skipped until it is done. */
+    tickInFlight:    boolean
     /**
      * Authoritative recording flag. Decoupled from `timer` so the start/stop
      * guard doesn't depend on the timer-handle truthiness (e.g. tests that
@@ -338,17 +320,18 @@ interface GifCreatorParams {
     download?: boolean
     /**
      * Parsed from the schema's `options` object. Only `quality` is honored by
-     * the Safari encoder (1-30, lower = better/slower; default 10). The visual
-     * overlay flags (`showClickIndicators` etc.) are accepted at the schema
-     * level for parity but ignored — WebExtensions has no CDP frame-compositing
-     * path. See the file header "No click overlays" limitation.
+     * the Safari encoder (1-30, lower = better/slower; default 10: the palette
+     * learner's sampling factor, see the file header). The visual overlay
+     * flags (`showClickIndicators` etc.) are accepted at the schema level for
+     * parity but ignored — WebExtensions has no CDP frame-compositing path.
+     * See the file header "No click overlays" limitation.
      */
     quality?:  number
 }
 
 /**
- * `gif.js` clamps quality to 1-30 (lower = better, slower). Default 10 matches
- * the upstream schema's documented default.
+ * Quality bounds 1-30 (lower = better, slower). Default 10 matches the
+ * upstream schema's documented default.
  */
 const DEFAULT_GIF_QUALITY = 10;
 const MIN_GIF_QUALITY = 1;
@@ -485,6 +468,7 @@ function getOrCreateState(tabId: number, timerApi: GifTimerApi): GifTabState {
         }
         state = {
             frames:          [],
+            tickInFlight:    false,
             recording:       false,
             stoppedConsumed: false,
             session:         0,
@@ -505,119 +489,49 @@ function elapsedMs(state: GifTabState, timerApi: GifTimerApi): number {
 }
 
 interface GifCreatorDeps {
-    browser:      CaptureBrowserApi
+    browser:      GifBrowserApi
     timerApi?:    GifTimerApi
     /**
-     * GIF encoder factory. Defaults to {@link defaultGifEncoderApi}, which
-     * wraps the `gif.js` UMD global packaged in the background page. Tests
-     * inject a deterministic stub.
+     * GIF encoder. Defaults to {@link buildWorkerGifEncoder} (the WebAssembly
+     * encoder in a `gif-worker.js` Worker). Tests inject their own.
      */
     encoder?:     GifEncoderApi
     /**
-     * Frame-decode helpers. Defaults to {@link defaultGifPlatformApi}, which
-     * uses the background page's DOM globals. Tests inject deterministic stubs.
+     * Keeping captures and decoding them for the export. Defaults to
+     * {@link defaultGifFramesApi} (the background page's image APIs). Tests
+     * inject their own.
      */
-    platform?:    GifPlatformApi
+    frames?:      GifFramesApi
     /** Export size cap. Defaults to {@link GIF_EXPORT_MAX_BYTES}; test seam. */
     maxGifBytes?: number
 }
 
-/**
- * Production {@link GifEncoderApi}: wraps the `gif.js` UMD global. `gif.js`
- * installs `globalThis.GIF` when its bundle evaluates (the build copies it into
- * the extension Resources and the background page loads it). Constructed lazily
- * at `create()` time so a missing global surfaces as a clear runtime error from
- * the export path rather than a module-load crash.
- */
-const defaultGifEncoderApi: GifEncoderApi = {
-    create: (opts) => {
-        // boundary cast: `gif.js` is a vendored UMD bundle with no @types; it
-        // installs a `GIF` constructor on the global. We read it through an
-        // `unknown` cast and trust the structural `GifEncoder` shape.
-        const ctor = (globalThis as Record<string, unknown>).GIF as
-            (new (o: { workers?: number, quality: number, workerScript: string }) => GifEncoder) | undefined;
-        if(ctor === undefined) {
-            throw new NotSupportedError(
-                'gif_creator: the GIF encoder (gif.js) is not available in this background page.',
-                { tool: 'gif_creator', action: 'export', requires: 'gif_encoder_bundle' }
-            );
-        }
-        return new ctor({ quality: opts.quality, workerScript: opts.workerScript });
-    },
-};
-
-/**
- * Production {@link GifPlatformApi}: uses the background page's DOM globals.
- * The background is a classic background PAGE (not an MV3 service worker — see
- * `manifest.ts`), so `Image`, `document`/`<canvas>` and `runtime.getURL` are
- * all available here.
- */
-const defaultGifPlatformApi: GifPlatformApi = {
-    getResourceUrl: (path) => {
-        // boundary cast: `chrome.runtime.getURL` is present in the background
-        // page; typed loosely to avoid a hard @types/chrome dependency.
-        const runtime = (globalThis as { chrome?: { runtime?: { getURL?: (p: string) => string } } }).chrome?.runtime;
-        if(runtime?.getURL === undefined) {
-            throw new NotSupportedError(
-                'gif_creator: runtime.getURL is unavailable; cannot locate the GIF worker.',
-                { tool: 'gif_creator', action: 'export', requires: 'gif_encoder_bundle' }
-            );
-        }
-        return runtime.getURL(path);
-    },
-    decodeFrame: decodeFrameViaImage,
-};
-
-/**
- * Decode a PNG data URL into a drawable, sized canvas using the background
- * page's `Image` + `<canvas>`. Returns the canvas (a valid `CanvasImageSource`
- * for `GifEncoder.addFrame`) and its dimensions.
- *
- * Uses `Image` + `onload` rather than `createImageBitmap` because the latter is
- * not uniformly available on Safari's background page across versions; an
- * `<img>` decode is the lowest-common-denominator path.
- */
-async function decodeFrameViaImage(dataUrl: string): Promise<{ frame: CanvasImageSource, width: number, height: number }> {
-    const img = new Image();
-    await new Promise<void>((resolve, reject) => {
-        img.addEventListener('load', () => {
-            resolve();
-        });
-        img.addEventListener('error', () => {
-            reject(new Error('gif_creator: failed to decode a captured frame'));
-        });
-        img.src = dataUrl;
-    });
-    const width = img.naturalWidth;
-    const height = img.naturalHeight;
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if(ctx === null) {
-        throw new InternalError('gif_creator: could not acquire a 2D canvas context for frame encoding', { tool: 'gif_creator', action: 'export' });
-    }
-    ctx.drawImage(img, 0, 0);
-    return { frame: canvas, width, height };
+/** What capturing a frame needs. */
+interface CaptureDeps {
+    browser: GifBrowserApi
+    frames:  GifFramesApi
+    timer:   GifTimerApi
 }
 
 export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) => Promise<GifCreatorResult> {
     const timerApi = deps.timerApi ?? defaultGifTimerApi;
+    const capture: CaptureDeps = { browser: deps.browser, frames: deps.frames ?? defaultGifFramesApi, timer: timerApi };
+    const exportDeps: ExportDeps = {
+        encoder:     deps.encoder ?? buildWorkerGifEncoder(),
+        frames:      capture.frames,
+        maxGifBytes: deps.maxGifBytes ?? GIF_EXPORT_MAX_BYTES,
+    };
     return async (rawParams: unknown): Promise<GifCreatorResult> => {
         const parsed = parseParams(rawParams);
         switch(parsed.action) {
             case 'start_recording': {
-                return startRecording(parsed, deps.browser, timerApi);
+                return startRecording(parsed, capture);
             }
             case 'stop_recording': {
-                return stopRecording(parsed, deps.browser, timerApi);
+                return stopRecording(parsed, capture);
             }
             case 'export': {
-                return exportRecording(parsed, timerApi, {
-                    encoder:     deps.encoder ?? defaultGifEncoderApi,
-                    platform:    deps.platform ?? defaultGifPlatformApi,
-                    maxGifBytes: deps.maxGifBytes ?? GIF_EXPORT_MAX_BYTES,
-                });
+                return exportRecording(parsed, timerApi, exportDeps);
             }
             case 'clear': {
                 return clearRecording(parsed, timerApi);
@@ -721,11 +635,8 @@ function autoStopRecording(state: GifTabState, timerApi: GifTimerApi, info: Auto
     const _info = info;
 }
 
-async function startRecording(
-    params: GifCreatorParams,
-    browser: CaptureBrowserApi,
-    timerApi: GifTimerApi
-): Promise<GifCreatorResult> {
+async function startRecording(params: GifCreatorParams, capture: CaptureDeps): Promise<GifCreatorResult> {
+    const timerApi = capture.timer;
     const state = getOrCreateState(params.tabId, timerApi);
     if(state.recording) {
         // Pass #7 race fix: if the slot was claimed but setup is still
@@ -781,7 +692,7 @@ async function startRecording(
     // reading `state.recording` directly, so a `tabs.get` rejection that
     // releases the slot also propagates the rejection (or the
     // recovery-path return value) to every caller.
-    const startPromise = startRecordingInner(params, browser, timerApi, state, session);
+    const startPromise = startRecordingInner(params, capture, state, session);
     state.inFlightStart = startPromise;
     try {
         return await startPromise;
@@ -799,15 +710,15 @@ async function startRecording(
 
 async function startRecordingInner(
     params: GifCreatorParams,
-    browser: CaptureBrowserApi,
-    timerApi: GifTimerApi,
+    capture: CaptureDeps,
     state: GifTabState,
     session: number
 ): Promise<GifCreatorResult> {
+    const timerApi = capture.timer;
     // Check the tab exists before claiming success: a missing tab is a
     // `tab_not_found` error, not a recording that never captures a frame.
     try {
-        await requireTab(browser.tabs, 'gif_creator', params.tabId);
+        await requireTab(capture.browser.tabs, 'gif_creator', params.tabId);
     } catch (err) {
         // Release the slot we claimed pre-await before propagating, but only
         // if we still own it (a concurrent clear/stop may have already torn
@@ -840,12 +751,12 @@ async function startRecordingInner(
     // the frame counter will simply skip frame 0. We swallow the error per
     // the same best-effort policy used by the periodic capture below.
     try {
-        const initial = await captureTabFrame(browser, params.tabId);
+        const initial = await captureFrame(capture, params.tabId);
         // Concurrent stop/clear during this await would have re-bumped the
-        // session OR replaced/deleted the map entry; only push if we still
+        // session OR replaced/deleted the map entry; only keep it if we still
         // own the slot.
         if(initial !== undefined && !isStateSuperseded(params.tabId, state, session)) {
-            state.frames.push(initial);
+            insertFrame(state.frames, initial);
         }
     } catch (error) {
         // Best-effort: don't fail the start_recording call on a single
@@ -866,55 +777,7 @@ async function startRecordingInner(
         throw startRecordingCanceledError(params.tabId);
     }
     state.timer = timerApi.setInterval(() => {
-        // Pass #9 bounded-buffer guard: stop the recording before issuing
-        // another capture if either cap has been reached. Done at the top
-        // of the tick (not after the capture resolves) so we don't waste a
-        // round-trip to the browser when we're already going to drop the
-        // result. The post-capture push below also re-checks via
-        // `isStateSuperseded` so any in-flight tick that started before the
-        // auto-stop ran will safely no-op when it resolves.
-        if(stateByTab.get(params.tabId) === state && state.session === session && state.recording) {
-            const reachedFrameCap = state.frames.length >= MAX_FRAMES;
-            const reachedDurationCap = timerApi.now() - state.startTime >= MAX_RECORDING_MS;
-            if(reachedFrameCap || reachedDurationCap) {
-                autoStopRecording(state, timerApi, {
-                    reason:     reachedFrameCap ? 'max_frames' : 'max_duration',
-                    tabId:      params.tabId,
-                    frames:     state.frames.length,
-                    durationMs: timerApi.now() - state.startTime,
-                });
-                return;
-            }
-        }
-        // A frame only while the tab is active in its window (see
-        // `captureTabFrame`). This is the captured `state` reference — if
-        // `clear` deleted the map entry, the in-callback ownership check
-        // below rejects the push (and ideally we'd also short-circuit the
-        // capture call, but the only authoritative answer comes from the map
-        // and the capture is already in flight by the time we re-check).
-        captureTabFrame(browser, params.tabId)
-            .then((dataUrl) => {
-                // Skip a frame of a tab that was not active, and reject
-                // late-arriving frames whose session has been superseded by a
-                // stop/clear/restart, OR whose `state` reference is no longer
-                // the live entry in the map (clear deletes the entry
-                // entirely).
-                if(dataUrl === undefined || isStateSuperseded(params.tabId, state, session)) {
-                    return undefined;
-                }
-                state.frames.push(dataUrl);
-                return undefined;
-            })
-            .catch((err: unknown) => {
-                // Best-effort recorder: a single captureVisibleTab failure
-                // must not kill the loop. There is no structured logger
-                // wired at this layer (planned: P5/P6); surface the failure
-                // through the per-frame counter that the caller already
-                // sees via `frameCount`. Rebind into a discard variable so
-                // the body is non-empty per the `no-empty` rule without
-                // invoking `void` (banned by `sonarjs/void-use`).
-                const _swallow = err;
-            });
+        captureTick(params.tabId, capture, state, session);
     }, CAPTURE_INTERVAL_MS);
     return {
         tabId:      params.tabId,
@@ -922,6 +785,69 @@ async function startRecordingInner(
         frameCount: state.frames.length,
         durationMs: elapsedMs(state, timerApi),
     };
+}
+
+/**
+ * One interval tick of the recording `session` of `tabId`: auto-stop at a
+ * cap, else capture a frame, unless the previous tick's frame is still being
+ * captured (then this tick is skipped).
+ */
+function captureTick(tabId: number, capture: CaptureDeps, state: GifTabState, session: number): void {
+    const timerApi = capture.timer;
+    // Pass #9 bounded-buffer guard: stop the recording before issuing
+    // another capture if either cap has been reached. Done at the top
+    // of the tick (not after the capture resolves) so we don't waste a
+    // round-trip to the browser when we're already going to drop the
+    // result. The post-capture insert below also re-checks via
+    // `isStateSuperseded` so any in-flight tick that started before the
+    // auto-stop ran will safely no-op when it resolves.
+    if(stateByTab.get(tabId) === state && state.session === session && state.recording) {
+        const reachedFrameCap = state.frames.length >= MAX_FRAMES;
+        const reachedDurationCap = timerApi.now() - state.startTime >= MAX_RECORDING_MS;
+        if(reachedFrameCap || reachedDurationCap) {
+            autoStopRecording(state, timerApi, {
+                reason:     reachedFrameCap ? 'max_frames' : 'max_duration',
+                tabId,
+                frames:     state.frames.length,
+                durationMs: timerApi.now() - state.startTime,
+            });
+            return;
+        }
+    }
+    if(state.tickInFlight) {
+        return;
+    }
+    state.tickInFlight = true;
+    // A frame only while the tab is active in its window (see
+    // `captureTabFrame`). This is the captured `state` reference — if
+    // `clear` deleted the map entry, the ownership check below rejects the
+    // frame (and ideally we'd also short-circuit the capture call, but the
+    // only authoritative answer comes from the map and the capture is
+    // already in flight by the time we re-check).
+    captureFrame(capture, tabId)
+        .then((frame) => {
+            // Skip a frame of a tab that was not active, and reject
+            // late-arriving frames whose session has been superseded by a
+            // stop/clear/restart, OR whose `state` reference is no longer
+            // the live entry in the map (clear deletes the entry entirely).
+            if(frame !== undefined && !isStateSuperseded(tabId, state, session)) {
+                insertFrame(state.frames, frame);
+            }
+            return undefined;
+        })
+        .finally(() => {
+            state.tickInFlight = false;
+        })
+        .catch((err: unknown) => {
+            // Best-effort recorder: a single capture failure must not kill
+            // the loop. There is no structured logger wired at this layer
+            // (planned: P5/P6); surface the failure through the per-frame
+            // counter that the caller already sees via `frameCount`. Rebind
+            // into a discard variable so the body is non-empty per the
+            // `no-empty` rule without invoking `void` (banned by
+            // `sonarjs/void-use`).
+            const _swallow = err;
+        });
 }
 
 /**
@@ -935,26 +861,44 @@ async function activeWindowOf(browser: CaptureBrowserApi, tabId: number): Promis
 }
 
 /**
- * Capture one frame of `tabId`, or `undefined` when the frame must be skipped
- * because the tab is not the active tab of its window. `captureVisibleTab`
- * captures whichever tab is active in the window, so the tab is checked just
- * before the capture and again just after it (same window, still active):
- * a frame of another tab is never returned. Never activates the tab. Rejects
- * when `tabs.get` or the capture rejects (the callers treat that as a skipped
- * frame too).
+ * Capture one frame of `tabId` (a PNG data URL) and the time it was taken, or
+ * `undefined` when the frame must be skipped because the tab is not the
+ * active tab of its window. `captureVisibleTab` captures whichever tab is
+ * active in the window, so the tab is checked just before the capture and
+ * again just after it (same window, still active): a frame of another tab is
+ * never returned. Never activates the tab. Rejects when `tabs.get` or the
+ * capture rejects (the callers treat that as a skipped frame too).
  */
-async function captureTabFrame(browser: CaptureBrowserApi, tabId: number): Promise<string | undefined> {
-    const windowId = await activeWindowOf(browser, tabId);
+async function captureTabFrame(capture: CaptureDeps, tabId: number): Promise<{ dataUrl: string, at: number } | undefined> {
+    const windowId = await activeWindowOf(capture.browser, tabId);
     if(windowId === undefined) {
         return undefined;
     }
-    const dataUrl = await browser.tabs.captureVisibleTab(windowId, { format: 'png' });
-    return await activeWindowOf(browser, tabId) === windowId ? dataUrl : undefined;
+    const dataUrl = await capture.browser.tabs.captureVisibleTab(windowId, { format: 'png' });
+    const at = capture.timer.now();
+    return await activeWindowOf(capture.browser, tabId) === windowId ? { dataUrl, at } : undefined;
+}
+
+/**
+ * Capture one frame of `tabId` ({@link captureTabFrame}) and keep it at the
+ * viewport's size in CSS pixels: the same rule as `computer`'s `screenshot`
+ * ({@link screenshotResizeTarget}), so a capture is kept as it is when the
+ * viewport's size cannot be read or its aspect is not the capture's.
+ */
+async function captureFrame(capture: CaptureDeps, tabId: number): Promise<GifFrame | undefined> {
+    const shot = await captureTabFrame(capture, tabId);
+    if(shot === undefined) {
+        return undefined;
+    }
+    const viewport = await readTabViewportSize(capture.browser, tabId, 'gif_creator');
+    const target = screenshotResizeTarget(pngDataUrlSize(shot.dataUrl), viewport);
+    const kept = await capture.frames.keep(shot.dataUrl, target);
+    return { ...kept, at: shot.at };
 }
 
 /**
  * Capture the final frame for `stopRecording` and (if we still own the slot
- * after the await) push it onto the just-stopped session's frames array.
+ * after the await) add it to the just-stopped session's frames.
  * Best-effort: a failed or skipped capture (see {@link captureTabFrame}) is
  * swallowed so a network blip doesn't prevent `stop_recording` from
  * completing.
@@ -962,24 +906,21 @@ async function captureTabFrame(browser: CaptureBrowserApi, tabId: number): Promi
 async function captureFinalFrame(
     params: GifCreatorParams,
     state: GifTabState,
-    browser: CaptureBrowserApi
+    capture: CaptureDeps
 ): Promise<void> {
     const session = state.session;
     try {
-        const final = await captureTabFrame(browser, params.tabId);
+        const final = await captureFrame(capture, params.tabId);
         if(final !== undefined && stateByTab.get(params.tabId) === state && state.session === session) {
-            state.frames.push(final);
+            insertFrame(state.frames, final);
         }
     } catch (error) {
         const _swallow = error;
     }
 }
 
-async function stopRecording(
-    params: GifCreatorParams,
-    browser: CaptureBrowserApi,
-    timerApi: GifTimerApi
-): Promise<GifCreatorResult> {
+async function stopRecording(params: GifCreatorParams, capture: CaptureDeps): Promise<GifCreatorResult> {
+    const timerApi = capture.timer;
     const state = stateByTab.get(params.tabId);
     // L-05 stop-without-start: no recording state at all for this tabId.
     // L-EB stop-after-stop: state exists, isn't recording, AND a prior
@@ -1016,7 +957,7 @@ async function stopRecording(
         // frames array. The schema description for `gif_creator` documents
         // this contract: "When stopping recording, take a screenshot
         // immediately before to capture the final state as the last frame."
-        await captureFinalFrame(params, state, browser);
+        await captureFinalFrame(params, state, capture);
         // If a concurrent clear/start replaced or deleted our slot during
         // the final capture, our work is already done — return what the
         // replacement (if any) reports. We must NOT bump session/flip
@@ -1048,25 +989,23 @@ async function stopRecording(
 
 interface ExportDeps {
     encoder:     GifEncoderApi
-    platform:    GifPlatformApi
+    frames:      GifFramesApi
     maxGifBytes: number
 }
 
-/** Frame inter-delay in the encoded GIF, matching the ~5fps capture cadence. */
-const GIF_FRAME_DELAY_MS = CAPTURE_INTERVAL_MS;
-
 /**
- * Encode the retained PNG frames into an animated GIF and (unless
+ * Encode the kept frames into an animated GIF and (unless
  * `download === false`) hand its bytes to the app in `_gifData` (base64) for
  * the app to save.
  *
  * Failure modes, all typed:
  *   - zero retained frames → `InvalidStateError` (nothing to encode; the
  *     retained frames are untouched so the caller can record more first).
- *   - encoder/worker unavailable (gif.js not packaged, runtime.getURL missing)
- *     → `NotSupportedError(requires: 'gif_encoder_bundle')` — surfaced from the
- *     default encoder/platform deps so a misbuilt bundle degrades cleanly
- *     rather than throwing an opaque internal error.
+ *   - encoder unavailable (no `runtime.getURL` or `Worker`, `gif-encoder.wasm`
+ *     or `gif-worker.js` missing or refused) → `NotSupportedError(requires:
+ *     'gif_encoder_bundle')` (`gif-encoder.ts`), so a misbuilt bundle degrades
+ *     cleanly rather than throwing an opaque internal error.
+ *   - a failure while encoding → `InternalError` (frames kept).
  *   - a GIF to deliver over `maxGifBytes` → `InvalidStateError` (frames kept).
  *
  * On success the result carries `gifSize` (bytes) and, when delivering,
@@ -1078,7 +1017,8 @@ async function exportRecording(
     deps: ExportDeps
 ): Promise<GifCreatorResult> {
     const state = stateByTab.get(params.tabId);
-    const frames = state?.frames ?? [];
+    // The frames as they are now: a recording still running adds to its own list.
+    const frames = [...state?.frames ?? []];
     if(frames.length === 0) {
         // Nothing to encode. Distinct from a missing tab: the recorder slot may
         // exist but hold no frames (export before any capture, after clear, or
@@ -1090,64 +1030,76 @@ async function exportRecording(
             { tool: 'gif_creator', action: 'export', tabId: params.tabId, frameCount: 0 }
         );
     }
-    const blob = await encodeFramesToGif(frames, params.quality ?? DEFAULT_GIF_QUALITY, deps);
+    const gif = await encodeFrames(frames, params.quality ?? DEFAULT_GIF_QUALITY, deps);
     const durationMs = state === undefined ? 0 : elapsedMs(state, timerApi);
     const out: GifCreatorResult = {
         tabId:      params.tabId,
         action:     'export',
         frameCount: frames.length,
         durationMs,
-        gifSize:    blob.size,
+        gifSize:    gif.byteLength,
     };
     // `download` defaults to true for export; only an explicit `false` skips
     // delivery (no `_gifData`, so the app saves no file) — useful for callers
     // that just want the encoded size.
     if(params.download !== false) {
-        if(blob.size > deps.maxGifBytes) {
+        if(gif.byteLength > deps.maxGifBytes) {
             throw new InvalidStateError(
-                `gif_creator: the GIF is ${blob.size.toString()} bytes, over the ${deps.maxGifBytes.toString()}-byte `
+                `gif_creator: the GIF is ${gif.byteLength.toString()} bytes, over the ${deps.maxGifBytes.toString()}-byte `
                 + 'export limit. Clear and record a shorter clip.',
-                { tool: 'gif_creator', action: 'export', tabId: params.tabId, gifSize: blob.size, limit: deps.maxGifBytes }
+                { tool: 'gif_creator', action: 'export', tabId: params.tabId, gifSize: gif.byteLength, limit: deps.maxGifBytes }
             );
         }
-        out._gifData = encodeBase64(new Uint8Array(await blob.arrayBuffer()));
+        out._gifData = encodeBase64(gif);
     }
     return out;
 }
 
 /**
- * Drive the `gif.js` encoder: size it to the first frame, draw + add every
- * frame, then resolve with the finished Blob. Frames whose dimensions differ
- * from frame 0 are drawn onto the same-sized first-frame canvas (top-left), so
- * a mid-recording viewport resize doesn't desync the GIF — `captureVisibleTab`
- * already yields uniform viewport dimensions in practice.
+ * Encode `frames` (in capture order) at the first frame's size: the palette
+ * samples ({@link paletteSampleIndices}), then every frame with its delay
+ * ({@link frameDelaysCs}; the last is shown for one capture interval). Frames
+ * are decoded one at a time; the next is decoded while the encoder works on
+ * the one before, so at most two decoded frames exist at once. The encoder is
+ * closed however this ends.
  */
-async function encodeFramesToGif(
-    frames: readonly string[],
-    quality: number,
-    deps: ExportDeps
-): Promise<Blob> {
-    const workerScript = deps.platform.getResourceUrl('gif.worker.js');
-    const gif = deps.encoder.create({ workerScript, quality });
-    const finished = new Promise<Blob>((resolve, reject) => {
-        gif.on('finished', (blob) => {
-            if(blob.size === 0) {
-                reject(new Error('gif_creator: encoder produced an empty GIF'));
-                return;
-            }
-            resolve(blob);
-        });
-    });
-    // Decode + add frames sequentially. The decode is async (image load); doing
-    // it in order keeps frame ordering deterministic and bounds peak memory to
-    // one decoded canvas at a time on top of the retained PNG strings.
-    for(const dataUrl of frames) {
-        // eslint-disable-next-line no-await-in-loop -- frames must be decoded and added in capture order; parallel decode would scramble ordering
-        const { frame } = await deps.platform.decodeFrame(dataUrl);
-        gif.addFrame(frame, { delay: GIF_FRAME_DELAY_MS, copy: true });
+async function encodeFrames(frames: readonly GifFrame[], quality: number, deps: ExportDeps): Promise<Uint8Array> {
+    const first = frames[0];
+    if(first === undefined) {
+        throw new InvariantViolationError('gif_creator.export', 'no frames to encode', {});
     }
-    gif.render();
-    return finished;
+    const { width, height } = first;
+    const decode = (frame: GifFrame): Promise<Uint8Array> => deps.frames.decode(frame, width, height);
+    const delays = frameDelaysCs(frames.map(frame => frame.at), CAPTURE_INTERVAL_MS);
+    const samples = paletteSampleIndices(frames.length).map(i => frames[i]).filter(frame => frame !== undefined);
+    const session = await deps.encoder.open({ width, height, quality, sampleFrames: samples.length });
+    try {
+        for(const sample of samples) {
+            // eslint-disable-next-line no-await-in-loop -- one decoded frame at a time bounds memory; the encoder takes samples in order
+            await session.addPaletteSample(await decode(sample));
+        }
+        let pending = decode(first);
+        for(const [i, delay] of delays.entries()) {
+            const current = pending;
+            const following = frames[i + 1];
+            if(following !== undefined) {
+                pending = decode(following);
+                // A decode that fails while the frame before is being added
+                // is reported when it is awaited, not as an unhandled rejection.
+                pending.catch(ignoreUntilAwaited);
+            }
+            // eslint-disable-next-line no-await-in-loop -- frames go to the encoder in capture order, one at a time
+            await session.addFrame(await current, delay);
+        }
+        return await session.finish();
+    } finally {
+        session.close();
+    }
+}
+
+/** A rejection handler that leaves the rejection to whoever awaits the promise. */
+function ignoreUntilAwaited(err: unknown): void {
+    const _awaitedLater = err;
 }
 
 function clearRecording(params: GifCreatorParams, timerApi: GifTimerApi): GifCreatorResult {

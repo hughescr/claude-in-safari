@@ -153,4 +153,24 @@ describe('buildManifest', () => {
             });
         });
     });
+
+    describe('content_security_policy', () => {
+        /**
+         * The GIF encoder is WebAssembly; Safari compiles a module in an
+         * extension page only with `'wasm-unsafe-eval'`. The policy is exactly
+         * this, nothing looser: no `'unsafe-eval'`, no remote source.
+         */
+        it('lets the extension pages compile WebAssembly and nothing more', () => {
+            expect(buildManifest().content_security_policy).toEqual({
+                extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+            });
+        });
+    });
+
+    describe('web_accessible_resources', () => {
+        it('lists the workers and the GIF encoder module the background page loads with runtime.getURL', () => {
+            const listed = buildManifest().web_accessible_resources.flatMap(entry => entry.resources);
+            expect(listed.toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-encoder.wasm', 'gif-worker.js', 'page-world.js', 'regex-worker.js']);
+        });
+    });
 });

@@ -91,11 +91,7 @@ import {
     validateRefId
 } from '../../shared';
 import { isObject } from '../../utils';
-import {
-    refCoordinateInjected,
-    viewportSizeInjected,
-    windowScreenOriginInjected
-} from './injected-coordinates';
+import { refCoordinateInjected, windowScreenOriginInjected } from './injected-coordinates';
 import {
     type InjectedClickArgs,
     type InjectedClickDefaults,
@@ -113,7 +109,7 @@ import {
     scrollToInjected,
     typeInjected
 } from './injected-scroll';
-import { type CaptureBrowserApi, captureTabScreenshot } from './screenshot';
+import { type CaptureBrowserApi, captureTabScreenshot, readTabViewportSize } from './screenshot';
 import {
     type PixelSize,
     canvasToPngDataUrl,
@@ -1362,29 +1358,13 @@ async function injectWindowScreenOrigin(
 }
 
 /**
- * Read the target tab's viewport size (`innerWidth` × `innerHeight`, CSS
- * pixels), the space every coordinate is in, to compare a capture against.
- *
- * Read in the ISOLATED world: a page script cannot overwrite `innerWidth`
- * there, and it is available on pages whose own world is locked down.
- *
- * Best-effort: ANY failure (injection error, a reading that is not a size)
- * resolves to `undefined` rather than throwing, and the capture is then used
- * as it is (`screenshot` says so in `imageScale`). A genuinely-missing tab
- * still surfaces because `captureTabScreenshot` runs first and raises
- * `TabNotFoundError` before this is called.
+ * The target tab's viewport size ({@link readTabViewportSize}); with none,
+ * the capture is used as it is (`screenshot` says so in `imageScale`). A
+ * genuinely-missing tab still surfaces because `captureTabScreenshot` runs
+ * first and raises `TabNotFoundError` before this is called.
  */
-async function readViewportSize(
-    params: ComputerParams,
-    deps: ComputerHandlerDeps
-): Promise<PixelSize | undefined> {
-    try {
-        const frames = await executeInTab(deps, params.action, params.tabId, viewportSizeInjected, [], 'ISOLATED');
-        return frames[0]?.result?.viewport;
-    } catch{
-        // Best-effort — no viewport size means the capture is used as it is.
-        return undefined;
-    }
+function readViewportSize(params: ComputerParams, deps: ComputerHandlerDeps): Promise<PixelSize | undefined> {
+    return readTabViewportSize(deps.browser, params.tabId, `computer.${params.action}`);
 }
 
 /**

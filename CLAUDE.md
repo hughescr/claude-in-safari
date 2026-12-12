@@ -17,10 +17,12 @@ descriptions are the project's own, minimal and budget-tested. The Chrome
 connector's `upload_image`, `file_upload`, `switch_browser`,
 `shortcuts_list` and `shortcuts_execute` are not served.
 
-## Two-language layout
+## Language layout
 
 - `src/` — TypeScript. Builds the Safari Web Extension JavaScript
   bundle (non-persistent background page + content scripts).
+- `wasm/gif-encoder/` — Rust, compiled to WebAssembly: the `gif_creator`
+  export's GIF encoder. See "GIF encoder (Rust → WebAssembly)" below.
 - `app/` — Swift / Xcode. Two targets:
   - `ClaudeSafariConnector` (`application`) — the main `.app`. Hosts
     the SwiftUI onboarding/settings/logs UI **and** the stdio MCP
@@ -50,8 +52,9 @@ connector's `upload_image`, `file_upload`, `switch_browser`,
   - [`docs/MANUAL_SMOKE.md`](docs/MANUAL_SMOKE.md) — manual end-to-end
     smoke procedure for release sign-off.
 
-The TS bundle landing zone (`app/Extension/Resources/`) is the only
-cross-language coupling at build time. `tools/build-extension.ts` fills it.
+The extension landing zone (`app/Extension/Resources/`) is the only
+cross-language coupling at build time. `tools/build-extension.ts` fills it
+with the TS bundles and the encoder module `gif-encoder.wasm`.
 
 ## Wire protocol contract
 
@@ -163,9 +166,13 @@ public entry-point per module; deeper paths are private.
    for the per-suite breakdown, and the top-of-file comment in
    `app/Tests/ExtensionTests/SafariWebExtensionHandlerTests.swift` for the
    deferred-suite rationale and wiring instructions.
+5. **Rust tests** (`bun run test:rust`) — the GIF encoder crate's own unit
+   tests (`cargo test` on the host), plus `cargo fmt --check` and
+   `cargo clippy -- -D warnings`. The TS tests also drive the built module
+   (see "GIF encoder" below).
 
-`bun run test:full` runs everything on the TS side; the Swift XCTest
-suites run separately via `cd app && xcodebuild test …`.
+`bun run test:full` runs everything on the TS and Rust side; the Swift
+XCTest suites run separately via `cd app && xcodebuild test …`.
 
 Swift tests must not wait for wall-clock deadlines. Inject schedulers/sleepers
 (`IPCMailbox.TimeoutScheduler`, `WorkerSessionManager.IdleScheduler`,
@@ -267,7 +274,49 @@ stub survives. The inline-injected-helpers transform rewrites injected
 modules in memory only. Never write generated text into `src/`.
 `CFBundleShortVersionString` comes from `git describe --tags --dirty`; a
 dirty tree must stay visibly `-dirty`. `CFBundleVersion` is intentionally a
-monotonic build-time stamp and differs per build.
+monotonic build-time stamp and differs per build. Cargo builds into
+`node_modules/.cache/csc-build/cargo-target/` (never `wasm/gif-encoder/target/`,
+which is ignored for a bare `cargo` run), and the module is byte-identical
+wherever the checkout, cargo home or toolchain lives (path remapping in
+`tools/build-wasm.ts`).
+
+## GIF encoder (Rust → WebAssembly)
+
+The `gif_creator` export encodes with a Rust crate compiled to WebAssembly
+(`wasm/gif-encoder/`: `gif` + `color_quant`, plain `extern "C"` over linear
+memory, no wasm-bindgen; `src/lib.rs` is the interface, `src/stream.rs` the
+encoder: one NeuQuant palette, changed-rectangle sub-frames with unchanged
+pixels transparent, identical frames folded into the previous delay).
+
+- **Build.** `tools/build-wasm.ts` runs `cargo build --release --locked
+  --target wasm32-unknown-unknown` in the crate (the toolchain and target are
+  pinned in its `rust-toolchain.toml`; `Cargo.lock` is tracked) with
+  path-remapping `CARGO_ENCODED_RUSTFLAGS`; `tools/build-extension.ts` copies
+  the module to `Resources/gif-encoder.wasm` and bundles
+  `src/extension/capture/gif-worker.ts` as `gif-worker.js`. Xcode's pre-build
+  phase has a minimal `PATH`, so cargo is looked up in `~/.cargo/bin` and
+  Homebrew's rustup too; no Rust toolchain fails the build naming what to
+  install.
+- **Runtime.** The background page (`capture/gif-encoder.ts`) fetches the
+  module with `runtime.getURL` and starts one `gif-worker.js` Worker per
+  export, which compiles it with `new WebAssembly.Module(bytes)` (never
+  `instantiateStreaming`: Safari serves the file without the `application/wasm`
+  type). Both files are `web_accessible_resources` (Safari requires it even
+  for the background page). Frames are scaled to CSS pixels at capture and
+  kept as PNG `Blob`s (`capture/gif-frames.ts`), then decoded and fed one at a
+  time.
+- **CSP rule.** The manifest's `content_security_policy.extension_pages` is
+  exactly `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`: without
+  `'wasm-unsafe-eval'` Safari refuses every way of compiling a module.
+  Nothing looser (no `'unsafe-eval'`, no remote source); the build manifest
+  test pins it.
+- **Tests.** `cargo test` covers the encoder core; the TS tests load the
+  module the build produces (`tests/helpers/gif-wasm.ts` runs the same cargo
+  step, a no-op when current) and decode its output with the in-test parser
+  `tests/helpers/gif-decode.ts`; `tests/helpers/gif-worker-fake.ts` runs the
+  real worker body in-process; the build smoke test runs the shipped
+  `gif-worker.js` in a real Worker. Running the build or tests needs the Rust
+  toolchain.
 
 ## Build & run quickstart
 
@@ -446,6 +495,12 @@ sandboxed-TCC permission model are documented in
 - **Debug the Safari side** — `src/extension/background/index.ts` is
   the background-page composition root; logs surface in Safari's
   Develop → Web Extension Background Pages inspector.
+- **GIF export / encoder** — recording and export in
+  `src/extension/capture/gif-creator.ts`; kept frames, delays and palette
+  sampling in `gif-frames.ts`; the Worker client in `gif-encoder.ts`, the
+  Worker in `gif-worker.ts`, the module glue in `gif-wasm.ts`; the encoder in
+  `wasm/gif-encoder/src/stream.rs`; the build step in `tools/build-wasm.ts`.
+  See "GIF encoder (Rust → WebAssembly)".
 - **Storage persistence** — `src/extension/background/storage.ts`
   (`BackgroundStorage`, `DebouncedFlusher`, key constants) and
   `src/extension/background/hydrate.ts` (`hydrateBackgroundState`).

@@ -251,13 +251,13 @@ function drawScaled(source: CanvasImageSource, width: number, height: number): O
 }
 
 /**
- * Resample the PNG `dataUrl` to `width` × `height` and return it as a PNG
- * data URL. A reduction by more than 2× on either axis halves repeatedly
- * first, so every source pixel contributes (one bilinear step from 3× or more
- * skips pixels and shreds text), then makes the final step to the exact size,
- * unless a halving step already landed on it.
+ * Resample the image at `dataUrl` to `width` × `height` on a canvas. A
+ * reduction by more than 2× on either axis halves repeatedly first, so every
+ * source pixel contributes (one bilinear step from 3× or more skips pixels and
+ * shreds text), then makes the final step to the exact size, unless a halving
+ * step already landed on it.
  */
-export async function resizeToPng(dataUrl: string, width: number, height: number): Promise<{ dataUrl: string }> {
+export async function resizeToCanvas(dataUrl: string, width: number, height: number): Promise<OffscreenCanvas> {
     const bitmap = await decodeDataUrl(dataUrl);
     let source: CanvasImageSource = bitmap;
     let drawn: OffscreenCanvas | undefined;
@@ -270,5 +270,12 @@ export async function resizeToPng(dataUrl: string, width: number, height: number
         source = drawn;
     }
     const exact = drawn !== undefined && currentW === width && currentH === height ? drawn : undefined;
-    return { dataUrl: await canvasToPngDataUrl(exact ?? drawScaled(source, width, height)) };
+    const resized = exact ?? drawScaled(source, width, height);
+    bitmap.close();
+    return resized;
+}
+
+/** Resample the PNG `dataUrl` to `width` × `height` ({@link resizeToCanvas}) and return it as a PNG data URL. */
+export async function resizeToPng(dataUrl: string, width: number, height: number): Promise<{ dataUrl: string }> {
+    return { dataUrl: await canvasToPngDataUrl(await resizeToCanvas(dataUrl, width, height)) };
 }

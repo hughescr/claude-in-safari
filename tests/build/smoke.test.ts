@@ -1,8 +1,9 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
 import path from 'node:path';
-import vm from 'node:vm';
 import { PAGE_WORLD_FN_STUB_SENTINEL } from '../../src/extension/background/page-world-fn';
 import { assertBundleClosed } from '../../tools/inline-injected-helpers';
+import { decodeGif } from '../helpers/gif-decode';
+import { pageFrame } from '../helpers/gif-wasm';
 
 /**
  * End-to-end smoke test for the P7 build pipeline.
@@ -47,6 +48,7 @@ interface ManifestShape {
     background:               { scripts: readonly string[], service_worker?: string }
     content_scripts:          readonly { js: readonly string[] }[]
     web_accessible_resources: readonly { resources: readonly string[] }[]
+    content_security_policy:  { extension_pages: string }
 }
 
 /**
@@ -64,72 +66,6 @@ const EXPECTED_ICONS: ManifestIconMap = {
     '48':  'icons/icon-48.png',
     '128': 'icons/icon-128.png',
 };
-
-/**
- * Evaluate the built `background.js` bundle in a minimal sandbox and return
- * the value of `globalThis.GIF` it installs.
- *
- * Why this gate exists: `gif.js` is a UMD module, and Bun bundles it under
- * `__commonJS((exports, module) => …)`. That interop hands the UMD a real
- * `exports`/`module`, so the UMD takes its `module.exports = f()` branch and
- * NEVER reaches its own `g.GIF = f()` global-install branch. A bare
- * `import 'gif.js'` would therefore leave `globalThis.GIF` undefined and the
- * gif_creator export encoder (which reads `globalThis.GIF`) would always throw
- * NotSupported — a runtime break invisible to typecheck/lint and the byte-size
- * checks above. The build wrapper fixes this with an explicit
- * `globalThis.GIF = GIF` default-import assignment; this gate proves it landed
- * in the actual shipped bundle rather than deferring the catch to the manual
- * on-device e2e.
- *
- * The sandbox stubs the WebExtension/DOM globals the bundle touches at module
- * eval time. The `globalThis.GIF = GIF` assignment runs at the very top of the
- * bundle's IIFE body, so even if a later bootstrap statement throws on a
- * missing API, the GIF global is already set — we swallow such a throw and
- * inspect the global regardless.
- */
-function evalBundleGifGlobal(source: string): unknown {
-    const sandbox: Record<string, unknown> = {};
-    sandbox.globalThis = sandbox;
-    sandbox.self = sandbox;
-    sandbox.window = undefined;
-    // gif.js feature-detects via `navigator.userAgent` / `navigator.platform`
-    // (`.toLowerCase()`), so both must be present strings or its module body
-    // throws before the `globalThis.GIF = …` assignment we are probing.
-    sandbox.navigator = { userAgent: 'node', platform: 'node' };
-    const noop = (): void => {};
-    // A self-returning proxy stands in for `chrome`/`browser` so any property
-    // access or call during the polyfill/bridge bootstrap is inert.
-    const apiStub: unknown = new Proxy(noop, {
-        get:       () => apiStub,
-        apply:     () => apiStub,
-        construct: () => ({}),
-    });
-    sandbox.chrome = apiStub;
-    sandbox.browser = apiStub;
-    sandbox.addEventListener = noop;
-    sandbox.removeEventListener = noop;
-    sandbox.setTimeout = noop;
-    sandbox.clearTimeout = noop;
-    sandbox.setInterval = noop;
-    sandbox.clearInterval = noop;
-    sandbox.queueMicrotask = noop;
-    sandbox.Worker = function Worker(): void {};
-    sandbox.URL = URL;
-    sandbox.console = console;
-    sandbox.document = { createElement: () => ({ getContext: () => null }), addEventListener: noop };
-    sandbox.location = { href: 'about:blank' };
-
-    vm.createContext(sandbox);
-    try {
-        // eslint-disable-next-line sonarjs/code-eval -- intentional: this gate's whole purpose is to evaluate our OWN just-built bundle in an isolated vm sandbox and assert it installs globalThis.GIF; the input is a build artifact, not untrusted data
-        vm.runInContext(source, sandbox, { filename: 'background.js' });
-    } catch{
-        // Bootstrap side effects may throw on a missing bg-page API AFTER the
-        // top-of-IIFE `globalThis.GIF = GIF` assignment ran. We only care about
-        // the GIF global, which is already set by then.
-    }
-    return sandbox.GIF;
-}
 
 interface CommandResult {
     exitCode: number
@@ -321,6 +257,8 @@ describe('build pipeline smoke', () => {
         expect(parsed.background.service_worker).toBeUndefined();
         expect(parsed.content_scripts[0]?.js).toContain('content.js');
         expect(parsed.web_accessible_resources[0]?.resources).toContain('page-world.js');
+        // The GIF worker compiles WebAssembly: nothing looser than that.
+        expect(parsed.content_security_policy).toEqual({ extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" });
     });
 
     /**
@@ -423,57 +361,25 @@ describe('build pipeline smoke', () => {
     });
 
     /**
-     * gif_creator export gate. `gif.js` is bundled into `background.js` and its
-     * constructor MUST reach `globalThis.GIF` for the export encoder to work.
-     * Because gif.js is a UMD bundled under Bun's `__commonJS`, the UMD's own
-     * global-install branch is unreachable; the build wrapper assigns
-     * `globalThis.GIF = GIF` explicitly. This evaluates the actual built bundle
-     * and asserts the constructor landed — catching the Bun CJS-interop break
-     * that the byte-size check (`background.js` is non-empty) cannot.
+     * The GIF encoder ships as `gif-encoder.wasm`, a WebAssembly module built
+     * from `wasm/gif-encoder/` (it starts with the `\0asm` magic), and the
+     * background page no longer carries a JavaScript encoder.
      */
-    it('installs the gif.js GIF constructor onto globalThis in background.js', async () => {
-        const backgroundPath = path.resolve(RESOURCES_DIR, 'background.js');
-        const source = await Bun.file(backgroundPath).text();
-        const gif = evalBundleGifGlobal(source);
-        expect(typeof gif,
-            'globalThis.GIF must be a constructor function in the built background bundle '
-            + '(gif_creator export reads globalThis.GIF; a bundler-interop regression here '
-            + 'silently makes every export throw NotSupported)'
-        ).toBe('function');
-    });
-
-    /**
-     * gif.worker.js is the only gif.js artifact that ships standalone (the
-     * encoder spawns it via `runtime.getURL`). gif.js itself is bundled into
-     * background.js, NOT copied — so the WAR list must reference gif.worker.js
-     * and MUST NOT reference gif.js (a WAR entry pointing at a non-existent
-     * packaged file is misleading config).
-     */
-    it('ships gif.worker.js and lists it as a web_accessible_resource, but not gif.js', async () => {
-        const workerFile = Bun.file(path.resolve(RESOURCES_DIR, 'gif.worker.js'));
-        expect(await workerFile.exists(), 'gif.worker.js should be copied into Resources').toBe(true);
-        expect(workerFile.size, 'gif.worker.js should be non-empty').toBeGreaterThan(0);
-
-        // gif.js must NOT ship as a standalone file (it is bundled).
-        const standaloneGifJs = Bun.file(path.resolve(RESOURCES_DIR, 'gif.js'));
-        expect(await standaloneGifJs.exists(), 'gif.js must NOT ship standalone (it is bundled into background.js)').toBe(false);
-
-        const manifestPath = path.resolve(RESOURCES_DIR, 'manifest.json');
-        const parsed = JSON.parse(await Bun.file(manifestPath).text()) as ManifestShape;
-        const allWarResources = parsed.web_accessible_resources.flatMap(w => w.resources);
-        expect(allWarResources).toContain('gif.worker.js');
-        // A WAR entry for gif.js would point at a file that does not exist.
-        expect(allWarResources).not.toContain('gif.js');
+    it('ships the GIF encoder as a WebAssembly module, and no JavaScript encoder in background.js', async () => {
+        const wasm = new Uint8Array(await Bun.file(path.resolve(RESOURCES_DIR, 'gif-encoder.wasm')).arrayBuffer());
+        expect([...wasm.subarray(0, 4)]).toEqual([0x00, 0x61, 0x73, 0x6D]);
+        const background = await Bun.file(path.resolve(RESOURCES_DIR, 'background.js')).text();
+        expect(background).not.toContain('gif.worker.js');
     });
 
     /**
      * Safari loads a packaged file the extension resolves with
-     * `runtime.getURL` (a Worker script, the page-world shim) only when it is
-     * in `web_accessible_resources`, even from the background page: the regex
-     * worker shipped unlisted and fired `error` on every `pattern` call on
-     * device, while the listed GIF worker ran. Every name passed as a literal
-     * to `getURL` / `getResourceUrl` anywhere in `src/extension/` must ship and
-     * be listed.
+     * `runtime.getURL` (a Worker script, the encoder module, the page-world
+     * shim) only when it is in `web_accessible_resources`, even from the
+     * background page: the regex worker shipped unlisted and fired `error` on
+     * every `pattern` call on device. Every name passed as a literal to
+     * `getURL` / `getResourceUrl` anywhere in `src/extension/` must ship and be
+     * listed.
      */
     it('ships and lists as web_accessible every resource resolved by runtime.getURL', async () => {
         const resolved = new Set<string>();
@@ -485,7 +391,7 @@ describe('build pipeline smoke', () => {
                 resolved.add(match[1]!);
             }
         }
-        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif.worker.js', 'page-world.js', 'regex-worker.js']);
+        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-encoder.wasm', 'gif-worker.js', 'page-world.js', 'regex-worker.js']);
 
         const parsed = JSON.parse(await Bun.file(path.resolve(RESOURCES_DIR, 'manifest.json')).text()) as ManifestShape;
         const allWarResources = new Set(parsed.web_accessible_resources.flatMap(w => w.resources));
@@ -520,6 +426,43 @@ describe('build pipeline smoke', () => {
                 });
             });
             expect(reply).toEqual({ id: 7, ok: true, indices: [1, 2] });
+        } finally {
+            worker.terminate();
+        }
+    });
+
+    /**
+     * The SHIPPED `gif-worker.js` as a real dedicated Worker, fed the SHIPPED
+     * `gif-encoder.wasm` the way the background page feeds it: open, two
+     * frames, finish; the reply is a GIF of those frames.
+     */
+    it('runs the built gif-worker.js in a real Worker with the built gif-encoder.wasm and gets a GIF back', async () => {
+        const wasm = await Bun.file(path.resolve(RESOURCES_DIR, 'gif-encoder.wasm')).arrayBuffer();
+        const worker = new Worker(path.resolve(RESOURCES_DIR, 'gif-worker.js'));
+        try {
+            const replies: unknown[] = [];
+            const done = new Promise<ArrayBuffer>((resolve, reject) => {
+                worker.addEventListener('message', (ev: MessageEvent) => {
+                    replies.push(ev.data);
+                    const reply = ev.data as { type: string, gif?: ArrayBuffer, message?: string };
+                    if(reply.type === 'done' && reply.gif !== undefined) {
+                        resolve(reply.gif);
+                    } else if(reply.type === 'error') {
+                        reject(new Error(`gif-worker.js replied error: ${reply.message ?? ''}`));
+                    }
+                });
+                worker.addEventListener('error', (ev: ErrorEvent) => {
+                    reject(new Error(`gif-worker.js errored: ${ev.message}`));
+                });
+            });
+            worker.postMessage({ type: 'open', wasm, width: 40, height: 30, quality: 10, sampleFrames: 0 });
+            worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 0).buffer, delayCs: 20 });
+            worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 1).buffer, delayCs: 30 });
+            worker.postMessage({ type: 'finish' });
+            const gif = decodeGif(new Uint8Array(await done));
+            expect(replies.slice(0, 3)).toEqual([{ type: 'ok' }, { type: 'ok' }, { type: 'ok' }]);
+            expect([gif.width, gif.height]).toEqual([40, 30]);
+            expect(gif.frames.map(f => f.delayCs)).toEqual([20, 30]);
         } finally {
             worker.terminate();
         }

@@ -5,9 +5,10 @@
  * shim → worker → extension path: start a recording, bring the tab to the
  * front, stop, export, then clear. The export contract on Safari (the
  * `gif_creator` section of `docs/PROTOCOL.md`):
- * the extension encodes the frames with `gif.js` and the app saves the GIF to
- * a file, so the result has `path` (an existing GIF file), `filename` (the
- * requested name) and `gifSize` (its byte count), and never the reserved
+ * the extension encodes the frames, kept at the viewport's size in CSS pixels,
+ * with its WebAssembly encoder, and the app saves the GIF to a file, so the
+ * result has `path` (an existing GIF file of the viewport's size), `filename`
+ * (the requested name) and `gifSize` (its byte count), and never the reserved
  * `_gifData` side channel or a `downloadId`.
  *
  * Frames are captured only while the tab is the active tab of its window.
@@ -26,7 +27,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { expect } from 'bun:test';
-import { expectOk } from '../harness/assertions';
+import { expectOk, readBackNumber } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
 
 /** Shape of a `gif_creator` success result we assert against. */
@@ -168,8 +169,14 @@ function gifLifecycleTest(): void {
             const gifSize = exported.gifSize ?? 0;
             expect(gifSize).toBeGreaterThan(0);
             expect(statSync(saved).size).toBe(gifSize);
-            const magic = readFileSync(saved).subarray(0, 6).toString('latin1');
-            expect(['GIF87a', 'GIF89a']).toContain(magic);
+            const gif = readFileSync(saved);
+            expect(['GIF87a', 'GIF89a']).toContain(gif.subarray(0, 6).toString('latin1'));
+            // Frames are kept at the viewport's size in CSS pixels, so the
+            // GIF's logical screen is the viewport.
+            expect({ width: gif.readUInt16LE(6), height: gif.readUInt16LE(8) }).toEqual({
+                width:  await readBackNumber(tabId, 'window.innerWidth'),
+                height: await readBackNumber(tabId, 'window.innerHeight'),
+            });
 
             // clear → ok; drops frames. clear always reports zeroed counts.
             const cleared = asGifResult(expectOk(await client.callTool('gif_creator', { action: 'clear', tabId })));

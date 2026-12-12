@@ -1,0 +1,269 @@
+/**
+ * The background page's side of the GIF encoder: each `gif_creator` export
+ * starts a dedicated `gif-worker.js` Worker, hands it the encoder's
+ * WebAssembly module (`gif-encoder.wasm`, fetched once per page load) and
+ * feeds it one frame at a time (`gif-worker.ts` has the protocol). The worker
+ * is terminated when the export ends, however it ends.
+ *
+ * Both files are resolved with `runtime.getURL`, called as a method of
+ * `runtime` (a detached `getURL` returns a wrong URL on Safari), and both are
+ * in the manifest's `web_accessible_resources`, which Safari requires even for
+ * the background page's own loads. Compiling the module needs the manifest's
+ * `'wasm-unsafe-eval'`.
+ *
+ * Failures: anything that stops the encoder from starting — no
+ * `runtime.getURL` or `Worker`, a module that cannot be fetched or is not
+ * WebAssembly, a worker that fails to load, a module that cannot be compiled
+ * (no `'wasm-unsafe-eval'`) or will not start the GIF — is `not_supported`
+ * with `requires: 'gif_encoder_bundle'` (a misbuilt or misinstalled
+ * extension); a failure once it runs is `internal_error`. There is no time
+ * limit on a reply: a worker that never answers leaves the export waiting.
+ */
+
+import { InternalError, NotSupportedError } from '../../errors';
+import type { GifEncodeOptions } from './gif-wasm';
+import type { GifWorkerReply, GifWorkerRequest } from './gif-worker';
+
+/** One GIF being encoded: palette samples first, then frames, then `finish`. */
+export interface GifEncodeSession {
+    /** Add one frame's RGBA pixels to the palette sample (before any frame). */
+    addPaletteSample: (rgba: Uint8Array) => Promise<void>
+    /** Add a frame of RGBA pixels shown for `delayCs` hundredths of a second. */
+    addFrame:         (rgba: Uint8Array, delayCs: number) => Promise<void>
+    /** The GIF's bytes. */
+    finish:           () => Promise<Uint8Array>
+    /** Release the encoder; idempotent, and safe after a failure. */
+    close:            () => void
+}
+
+/** Starts GIF encodings. Production: {@link buildWorkerGifEncoder}; tests inject their own. */
+export interface GifEncoderApi {
+    open: (options: GifEncodeOptions) => Promise<GifEncodeSession>
+}
+
+/** The slice of a `Worker` the session uses. */
+export interface GifWorkerLike {
+    postMessage:      (message: GifWorkerRequest, transfer?: ArrayBuffer[]) => void
+    terminate:        () => void
+    addEventListener: (type: 'message' | 'error' | 'messageerror', handler: (ev: { data?: unknown, message?: unknown }) => void) => void
+}
+
+/** What the encoder needs from the background page; tests inject their own. */
+export interface GifWorkerHost {
+    /** The extension URL of a packaged file. */
+    getResourceUrl: (path: string) => string
+    /** Start a dedicated Worker running the script at `url`. */
+    createWorker:   (url: string) => GifWorkerLike
+    /** The bytes at `url`. */
+    fetchBytes:     (url: string) => Promise<ArrayBuffer>
+}
+
+/** `\0asm`: the first four bytes of every WebAssembly module. */
+const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6D] as const;
+
+function bundleError(detail: string): NotSupportedError {
+    return new NotSupportedError(
+        `gif_creator: the GIF encoder is not available in this extension (${detail}).`,
+        { tool: 'gif_creator', action: 'export', requires: 'gif_encoder_bundle' }
+    );
+}
+
+/** A failure of the encoder, keeping the bare detail for {@link bundleError} during `open`. */
+class EncoderFailure extends InternalError {
+    public readonly detail: string;
+
+    public constructor(detail: string) {
+        super(`gif_creator: the GIF encoder failed: ${detail}`, { tool: 'gif_creator', action: 'export' });
+        this.detail = detail;
+    }
+}
+
+function encoderError(detail: string): EncoderFailure {
+    return new EncoderFailure(detail);
+}
+
+interface RuntimeLike {
+    getURL: (path: string) => string
+}
+
+/** `runtime` of whichever extension global the page has. */
+function extensionRuntime(): RuntimeLike | undefined {
+    const root = globalThis as { browser?: { runtime?: RuntimeLike }, chrome?: { runtime?: RuntimeLike } };
+    const runtime = root.browser?.runtime ?? root.chrome?.runtime;
+    return typeof runtime?.getURL === 'function' ? runtime : undefined;
+}
+
+/** Production {@link GifWorkerHost}: the background page's globals. */
+const defaultGifWorkerHost: GifWorkerHost = {
+    getResourceUrl: (path) => {
+        const runtime = extensionRuntime();
+        if(runtime === undefined) {
+            throw bundleError('runtime.getURL is unavailable');
+        }
+        return runtime.getURL(path);
+    },
+    createWorker: (url) => {
+        const WorkerCtor = (globalThis as { Worker?: new (scriptUrl: string) => GifWorkerLike }).Worker;
+        if(typeof WorkerCtor !== 'function') {
+            throw bundleError('Worker is unavailable');
+        }
+        return new WorkerCtor(url);
+    },
+    fetchBytes: async (url) => {
+        const response = await fetch(url);
+        return response.arrayBuffer();
+    },
+};
+
+/** The bytes of `rgba` as a buffer of their own, so they can be transferred. */
+function ownBuffer(rgba: Uint8Array): ArrayBuffer {
+    const { buffer } = rgba;
+    if(buffer instanceof ArrayBuffer && rgba.byteOffset === 0 && rgba.byteLength === buffer.byteLength) {
+        return buffer;
+    }
+    return new Uint8Array(rgba).buffer;
+}
+
+function isReply(value: unknown): value is GifWorkerReply {
+    const type = (value as { type?: unknown } | null)?.type;
+    return type === 'ok' || type === 'done' || type === 'error';
+}
+
+/**
+ * One worker, one request in flight at a time. A worker `error` or
+ * `messageerror` event fails the request in flight and every later one.
+ */
+class WorkerSession implements GifEncodeSession {
+    readonly #worker: GifWorkerLike;
+
+    #pending: { resolve: (reply: GifWorkerReply) => void, reject: (err: Error) => void } | undefined;
+    #failure: string | undefined;
+    #closed = false;
+
+    public constructor(worker: GifWorkerLike) {
+        this.#worker = worker;
+        worker.addEventListener('message', (ev) => {
+            const pending = this.#pending;
+            this.#pending = undefined;
+            if(isReply(ev.data)) {
+                pending?.resolve(ev.data);
+            } else {
+                pending?.reject(encoderError('the GIF worker sent a malformed reply'));
+            }
+        });
+        const fail = (detail: string): void => {
+            this.#failure = detail;
+            const pending = this.#pending;
+            this.#pending = undefined;
+            pending?.reject(encoderError(detail));
+        };
+        worker.addEventListener('error', (ev) => {
+            fail(typeof ev.message === 'string' && ev.message !== '' ? `the GIF worker failed (${ev.message})` : 'the GIF worker failed');
+        });
+        worker.addEventListener('messageerror', () => {
+            fail('a reply from the GIF worker could not be read');
+        });
+    }
+
+    /** Send `request` and wait for its reply; an `error` reply rejects. */
+    public async request(request: GifWorkerRequest, transfer: ArrayBuffer[] = []): Promise<GifWorkerReply> {
+        if(this.#closed) {
+            throw encoderError('the export was already ended');
+        }
+        if(this.#failure !== undefined) {
+            throw encoderError(this.#failure);
+        }
+        const reply = await new Promise<GifWorkerReply>((resolve, reject) => {
+            this.#pending = { resolve, reject };
+            this.#worker.postMessage(request, transfer);
+        });
+        if(reply.type === 'error') {
+            throw encoderError(reply.message);
+        }
+        return reply;
+    }
+
+    public async addPaletteSample(rgba: Uint8Array): Promise<void> {
+        const buffer = ownBuffer(rgba);
+        await this.request({ type: 'sample', rgba: buffer }, [buffer]);
+    }
+
+    public async addFrame(rgba: Uint8Array, delayCs: number): Promise<void> {
+        const buffer = ownBuffer(rgba);
+        await this.request({ type: 'frame', rgba: buffer, delayCs }, [buffer]);
+    }
+
+    public async finish(): Promise<Uint8Array> {
+        const reply = await this.request({ type: 'finish' });
+        if(reply.type !== 'done') {
+            throw encoderError('the GIF worker finished without the GIF');
+        }
+        return new Uint8Array(reply.gif);
+    }
+
+    public close(): void {
+        if(this.#closed) {
+            return;
+        }
+        this.#closed = true;
+        this.#pending?.reject(encoderError('the export was ended'));
+        this.#pending = undefined;
+        this.#worker.terminate();
+    }
+}
+
+/**
+ * The production {@link GifEncoderApi}: a `gif-worker.js` Worker per export.
+ * The module's bytes are fetched on the first export and kept for the next
+ * (a failed fetch is retried next time).
+ */
+export function buildWorkerGifEncoder(host: GifWorkerHost = defaultGifWorkerHost): GifEncoderApi {
+    let wasm: Promise<ArrayBuffer> | undefined;
+
+    const loadWasm = async (): Promise<ArrayBuffer> => {
+        const bytes = await host.fetchBytes(host.getResourceUrl('gif-encoder.wasm'));
+        const head = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, WASM_MAGIC.length));
+        if(head.length < WASM_MAGIC.length || WASM_MAGIC.some((byte, i) => head[i] !== byte)) {
+            throw bundleError(`gif-encoder.wasm is not a WebAssembly module (${bytes.byteLength.toString()} bytes)`);
+        }
+        return bytes;
+    };
+
+    const wasmBytes = async (): Promise<ArrayBuffer> => {
+        wasm ??= loadWasm();
+        try {
+            return await wasm;
+        } catch (err) {
+            wasm = undefined;
+            if(err instanceof NotSupportedError) {
+                throw err;
+            }
+            throw bundleError(`gif-encoder.wasm could not be loaded: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    };
+
+    return {
+        open: async (options) => {
+            const workerUrl = host.getResourceUrl('gif-worker.js');
+            const bytes = await wasmBytes();
+            let worker: GifWorkerLike;
+            try {
+                worker = host.createWorker(workerUrl);
+            } catch (err) {
+                if(err instanceof NotSupportedError) {
+                    throw err;
+                }
+                throw bundleError(`gif-worker.js could not be started: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            const session = new WorkerSession(worker);
+            try {
+                // Not transferred: the posted copy leaves the cached bytes intact.
+                await session.request({ type: 'open', wasm: bytes, ...options });
+            } catch (err) {
+                session.close();
+                throw err instanceof EncoderFailure ? bundleError(`the GIF worker could not start: ${err.detail}`) : err;
+            }
+            return session;
+        },
+    };
+}

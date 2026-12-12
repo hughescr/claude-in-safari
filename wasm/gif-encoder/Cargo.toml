@@ -1,0 +1,21 @@
+[package]
+name = "gif-encoder"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Streaming animated-GIF encoder for the gif_creator export, built to WebAssembly"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+color_quant = "1.1.0"
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

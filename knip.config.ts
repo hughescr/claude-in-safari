@@ -14,6 +14,8 @@ const config: KnipConfig = {
         // P5 page-world entry: bundled separately by P7 and injected as a
         // <script> tag from the content script.
         'src/extension/shims/page-world/index.ts',
+        // The gif_creator encoder's Worker, bundled on its own as gif-worker.js.
+        'src/extension/capture/gif-worker.ts',
         '*.config.mjs',
         'tools/**/*.ts!',
         'tests/**/*.test.ts',
@@ -45,7 +47,6 @@ const config: KnipConfig = {
         // (P3 onward). knip would otherwise flag them as unused on the empty src/.
         '@types/lodash-es',
         '@types/webextension-polyfill',
-        'gif.js',
         'lodash-es',
         'picomatch',
         'webextension-polyfill',

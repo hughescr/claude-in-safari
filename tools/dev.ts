@@ -4,11 +4,12 @@
  *
  * Bun.build doesn't expose a first-class watch API today, so we shell-watch
  * the source tree using Node's `fs.watch` (Bun ships the same API). On any
- * change under `src/extension/**` or to `package.json` we re-run the
- * production build (`tools/build.ts`). The manifest step is cheap; the
- * bundle step is a few tens of milliseconds — fast enough that a debounce
- * of 50 ms keeps the UX snappy while collapsing burst saves into a single
- * rebuild.
+ * change under `src/extension/**`, to the GIF encoder crate
+ * (`wasm/gif-encoder/src/**`, `Cargo.toml`) or to `package.json` we re-run
+ * the production build (`tools/build.ts`). The manifest step is cheap; the
+ * bundle step is a few tens of milliseconds, and cargo does nothing when the
+ * crate is unchanged — fast enough that a debounce of 50 ms keeps the UX
+ * snappy while collapsing burst saves into a single rebuild.
  *
  * For interactive development this is sufficient: re-run, reload the
  * extension in Safari (Develop → Web Extension Background Pages, or Reload
@@ -22,6 +23,8 @@ import path from 'node:path';
 const REPO_ROOT = path.resolve(import.meta.dir, '..');
 const WATCH_TARGETS = [
     path.resolve(REPO_ROOT, 'src/extension'),
+    path.resolve(REPO_ROOT, 'wasm/gif-encoder/src'),
+    path.resolve(REPO_ROOT, 'wasm/gif-encoder/Cargo.toml'),
     path.resolve(REPO_ROOT, 'package.json'),
 ];
 

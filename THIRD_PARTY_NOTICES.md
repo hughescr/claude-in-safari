@@ -1,0 +1,41 @@
+# Third-party notices
+
+The `gif_creator` encoder, `gif-encoder.wasm` in the Safari extension, is
+built from `wasm/gif-encoder/` and compiles in these Rust crates (versions as
+`wasm/gif-encoder/Cargo.lock` pins them). `gif` and `weezl` are offered under
+MIT OR Apache-2.0; they are used here under the MIT licence.
+
+| Crate | Version | Licence | Copyright |
+| --- | --- | --- | --- |
+| [`gif`](https://crates.io/crates/gif) | 0.14.2 | MIT (of MIT OR Apache-2.0) | Copyright (c) 2015 nwin |
+| [`weezl`](https://crates.io/crates/weezl) | 0.1.12 | MIT (of MIT OR Apache-2.0) | Copyright (c) HeroicKatora 2020 |
+| [`color_quant`](https://crates.io/crates/color_quant) | 1.1.0 | MIT | Copyright (c) 2016 PistonDevelopers |
+
+The module also contains parts of the Rust standard library and of
+`dlmalloc`, the allocator the standard library uses on this target, both
+offered under MIT OR Apache-2.0 and used under MIT; copyrights in the Rust
+project are retained by its contributors.
+
+Each of the copyright notices above is given with this licence:
+
+```text
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

@@ -145,9 +145,16 @@ describe('resizeToPng', () => {
     interface FakeSize { width: number, height: number }
 
     /** Canvases drawn and encoded, as `[width, height]` in order, with fakes standing for the browser's image APIs. */
-    async function resizeWithFakes(from: FakeSize, to: FakeSize): Promise<{ drawn: [number, number][], dataUrl: string, converted: [number, number][] }> {
+    async function resizeWithFakes(from: FakeSize, to: FakeSize): Promise<{ drawn: [number, number][], dataUrl: string, converted: [number, number][], closed: number }> {
         const drawn: [number, number][] = [];
         const converted: [number, number][] = [];
+        const bitmap = {
+            ...from,
+            closed: 0,
+            close:  () => {
+                bitmap.closed += 1;
+            },
+        };
         class FakeCanvas {
             public constructor(public readonly width: number, public readonly height: number) {}
 
@@ -172,11 +179,11 @@ describe('resizeToPng', () => {
         Object.assign(root, {
             OffscreenCanvas:   FakeCanvas,
             fetch:             () => Promise.resolve({ blob: () => Promise.resolve({}) }),
-            createImageBitmap: () => Promise.resolve(from),
+            createImageBitmap: () => Promise.resolve(bitmap),
         });
         try {
             const { dataUrl } = await resizeToPng('data:image/png;base64,AAAA', to.width, to.height);
-            return { drawn, dataUrl, converted };
+            return { drawn, dataUrl, converted, closed: bitmap.closed };
         } finally {
             for(const [key, descriptor] of saved) {
                 if(descriptor === undefined) {
@@ -189,11 +196,13 @@ describe('resizeToPng', () => {
     }
 
     it('draws once for a reduction under 2×, and encodes that canvas', async () => {
-        const { drawn, dataUrl, converted } = await resizeWithFakes({ width: 1500, height: 1200 }, { width: 1000, height: 800 });
+        const { drawn, dataUrl, converted, closed } = await resizeWithFakes({ width: 1500, height: 1200 }, { width: 1000, height: 800 });
 
         expect(drawn).toEqual([[1000, 800]]);
         expect(converted).toEqual([[1000, 800]]);
         expect(dataUrl).toBe('data:image/png;base64,AQIDBA==');
+        // The decoded capture is released once drawn.
+        expect(closed).toBe(1);
     });
 
     it('halves repeatedly and encodes the canvas a halving reached the exact size with, with no further draw', async () => {

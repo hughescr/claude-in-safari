@@ -1,10 +1,10 @@
 /**
  * Screenshot primitive — wraps `browser.tabs.captureVisibleTab`.
  *
- * Used by:
- *   - `computer { action: 'screenshot' }` — single capture, returned as a data
- *     URL with an `imageId`.
- *   - `gif_creator` — periodic captures while recording.
+ * Used by `computer { action: 'screenshot' }` — single capture, returned as a
+ * data URL with an `imageId`. Also home of {@link readTabViewportSize}, which
+ * `computer` and `gif_creator` (whose frames take their own captures) compare
+ * a capture against.
  *
  * The capture is **viewport-only** (Safari's WebExtension API exposes no
  * "fullpage" mode), and the resulting PNG is the device-pixel snapshot of the
@@ -17,7 +17,9 @@
  */
 
 import { TabActivationLostError } from '../../errors';
-import { requireTab } from '../../shared';
+import { type ExecuteScriptBrowserApi, callExecuteScript, requireTab } from '../../shared';
+import { viewportSizeInjected } from './injected-coordinates';
+import type { PixelSize } from './screenshot-scale';
 
 /**
  * Slice of `browser.tabs` the screenshot primitive uses. Mirrors the
@@ -39,6 +41,32 @@ export interface CaptureBrowserApi {
         ) => Promise<string>
         /** `active`: whether the tab is the active tab of its window (`gif_creator` frame check). */
         get: (tabId: number) => Promise<{ windowId?: number, active?: boolean } | null | undefined>
+    }
+}
+
+/**
+ * The viewport size of `tabId` (`innerWidth` × `innerHeight`, CSS pixels),
+ * the space every coordinate is in, to compare a capture against
+ * (`screenshot-scale.ts`). `tool` names the caller in a script error.
+ *
+ * Read in the ISOLATED world: a page script cannot overwrite `innerWidth`
+ * there, and it is available on pages whose own world is locked down.
+ *
+ * Best-effort: ANY failure (injection error, a reading that is not a size)
+ * resolves to `undefined` rather than throwing; the caller then uses the
+ * capture as it is.
+ */
+export async function readTabViewportSize(
+    browser: ExecuteScriptBrowserApi,
+    tabId: number,
+    tool: string
+): Promise<PixelSize | undefined> {
+    try {
+        const frames = await callExecuteScript({ browser }, tabId, viewportSizeInjected, [], 'ISOLATED', tool);
+        return frames[0]?.result?.viewport;
+    } catch{
+        // Best-effort — no viewport size means the capture is used as it is.
+        return undefined;
     }
 }
 

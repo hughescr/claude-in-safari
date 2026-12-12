@@ -1,14 +1,19 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import { decodeGif } from '../../helpers/gif-decode';
+import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../helpers/gif-wasm';
+import { inProcessGifWorker } from '../../helpers/gif-worker-fake';
 import { flushMicrotasks } from '../../helpers/microtasks';
 import {
+    InternalError,
     InvalidParamsError,
     InvalidStateError,
     TabNotFoundError
 } from '@/errors';
 import {
-    type GifEncoder,
+    type GifEncodeSession,
     type GifEncoderApi,
-    type GifPlatformApi,
+    type GifFrameImage,
+    type GifFramesApi,
     type GifTimerApi,
     buildGifCreatorHandler,
     dropTabFromGifState,
@@ -18,6 +23,8 @@ import {
     MAX_RECORDING_MS,
     resetGifStateForTesting
 } from '@/extension/capture';
+import { buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
+import type { GifEncodeOptions } from '@/extension/capture/gif-wasm';
 
 interface CaptureCall {
     windowId: number | undefined
@@ -31,14 +38,41 @@ interface FakeTab {
     active?:  boolean
 }
 
+type Viewport = { width: number, height: number } | undefined;
+
+/** A `scripting` whose viewport-size script reports `viewport` (none: the page gave no size). */
+function viewportScripting(viewport: () => Viewport = () => ({ width: 1000, height: 800 })): {
+    executeScript: <T>(details: { target: { tabId: number } }) => Promise<{ result?: T }[]>
+} {
+    return {
+        executeScript: <T>() => {
+            const size = viewport();
+            // boundary cast: the only script gif_creator runs is the viewport-size one
+            return Promise.resolve([{ result: (size === undefined ? {} : { viewport: size }) as T }]);
+        },
+    };
+}
+
+/** A `data:image/png;base64,` URL whose header says `width` × `height` (all `pngDataUrlSize` reads), tagged `tag`. */
+function pngDataUrl(width: number, height: number, tag: string): string {
+    const header = new Uint8Array(24);
+    header.set([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+    new DataView(header.buffer).setUint32(16, width);
+    new DataView(header.buffer).setUint32(20, height);
+    return `data:image/png;base64,${Buffer.from(header).toString('base64')}${tag}`;
+}
+
 interface FakeBrowser {
     tabs: {
         get:               (tabId: number) => Promise<{ windowId?: number, active?: boolean }>
         captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
     }
+    scripting:    ReturnType<typeof viewportScripting>
     captureCalls: CaptureCall[]
     /** The browser's tabs; tests flip `active` / `windowId` to move them. */
     tabList:      FakeTab[]
+    /** What the page reports as its viewport size; tests change it. */
+    viewport:     Viewport
 }
 
 interface MakeBrowserOpts {
@@ -51,14 +85,19 @@ interface MakeBrowserOpts {
     captureFailsOnNthCall?: number
     /** Runs inside each captureVisibleTab call (e.g. switch tabs mid-capture). */
     duringCapture?:         () => void
+    /** The capture's size in device pixels (default 2000 × 1600, a 2× capture of the default viewport). */
+    captureSize?:           { width: number, height: number }
 }
 
 function makeBrowser(opts: MakeBrowserOpts = {}): FakeBrowser {
     const tabList = opts.tabs ?? [{ id: 1, windowId: 100 }];
     const captureCalls: CaptureCall[] = [];
-    return {
+    const capture = opts.captureSize ?? { width: 2000, height: 1600 };
+    const browser: FakeBrowser = {
         tabList,
-        tabs: {
+        viewport:  { width: 1000, height: 800 },
+        scripting: viewportScripting(() => browser.viewport),
+        tabs:      {
             get(tabId) {
                 const tab = tabList.find(t => t.id === tabId);
                 if(tab === undefined) {
@@ -78,11 +117,12 @@ function makeBrowser(opts: MakeBrowserOpts = {}): FakeBrowser {
                 if(typeof opts.captureFailsOnNthCall === 'number' && captureCalls.length === opts.captureFailsOnNthCall) {
                     return Promise.reject(new Error(`nth capture failed (call ${captureCalls.length.toString()})`));
                 }
-                return Promise.resolve(`data:image/png;base64,frame${captureCalls.length.toString()}`);
+                return Promise.resolve(pngDataUrl(capture.width, capture.height, `frame${captureCalls.length.toString()}`));
             },
         },
         captureCalls,
     };
+    return browser;
 }
 
 interface FakeTimer extends GifTimerApi {
@@ -127,6 +167,11 @@ function makeTimer(): FakeTimer {
     };
 }
 
+/** Set the fake clock (the recorder reads it at each capture). */
+function setClock(timer: FakeTimer, at: number): void {
+    timer.nowValue = at;
+}
+
 /** The fake encoder's output: a GIF header and then `size - 6` bytes 0..255. */
 function fakeGifBytes(size: number): Uint8Array<ArrayBuffer> {
     const bytes = new Uint8Array(size);
@@ -137,47 +182,93 @@ function fakeGifBytes(size: number): Uint8Array<ArrayBuffer> {
     return bytes;
 }
 
-/**
- * Deterministic {@link GifEncoderApi} stub: records added-frame count and
- * resolves the `finished` callback with a fake GIF Blob of `size` bytes on
- * `render()`.
- */
-function makeEncoderStub(size = 20_480): { api: GifEncoderApi, addedFrames: () => number } {
-    const state = { count: 0 };
-    const api: GifEncoderApi = {
-        create: () => {
-            let finishedCb: ((blob: Blob) => void) | undefined;
-            const encoder: GifEncoder = {
-                addFrame: () => {
-                    state.count += 1;
-                },
-                on: (_event, cb) => {
-                    finishedCb = cb;
-                },
-                render: () => {
-                    // Non-empty blob so the handler's empty-blob guard passes.
-                    const blob = new Blob([fakeGifBytes(size)], { type: 'image/gif' });
-                    finishedCb?.(blob);
-                },
-            };
-            return encoder;
-        },
-    };
-    return { api, addedFrames: () => state.count };
+interface EncoderStub {
+    api:     GifEncoderApi
+    /** The options of every `open`, in order. */
+    opened:  GifEncodeOptions[]
+    /** The first pixel byte of each palette sample (the decode stub writes the frame's tag there). */
+    samples: number[]
+    /** Each frame's first pixel byte and delay. */
+    frames:  [number, number][]
+    closed:  number
 }
 
-/** {@link GifPlatformApi} stub: synchronous decode. */
-function makePlatformStub(): GifPlatformApi {
-    return {
-        getResourceUrl: path => `chrome-extension://test/${path}`,
-        // Return a minimal drawable; the encoder stub ignores the frame value.
-        decodeFrame:    () => Promise.resolve({
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any -- stub drawable; the encoder stub never reads it
-            frame:  {} as any,
-            width:  10,
-            height: 10,
-        }),
+interface EncoderStubOpts {
+    size?:      number
+    /** Reject the nth `addFrame` (1-based). */
+    failFrame?: number
+}
+
+/** Deterministic {@link GifEncoderApi} stub: records what it is fed and finishes with {@link fakeGifBytes}. */
+function makeEncoderStub(opts: EncoderStubOpts = {}): EncoderStub {
+    const stub: EncoderStub = {
+        opened:  [],
+        samples: [],
+        frames:  [],
+        closed:  0,
+        api:     {
+            open: (options) => {
+                stub.opened.push(options);
+                const session: GifEncodeSession = {
+                    addPaletteSample: (rgba) => {
+                        stub.samples.push(rgba[0] ?? -1);
+                        return Promise.resolve();
+                    },
+                    addFrame: (rgba, delayCs) => {
+                        stub.frames.push([rgba[0] ?? -1, delayCs]);
+                        return stub.frames.length === opts.failFrame
+                            ? Promise.reject(new InternalError('gif_creator: the GIF encoder failed: boom'))
+                            : Promise.resolve();
+                    },
+                    finish: () => Promise.resolve(fakeGifBytes(opts.size ?? 20_480)),
+                    close:  () => {
+                        stub.closed += 1;
+                    },
+                };
+                return Promise.resolve(session);
+            },
+        },
     };
+    return stub;
+}
+
+interface FramesStub {
+    api:     GifFramesApi
+    /** Each `keep`: the capture's tag and the target size it was given. */
+    kept:    [string, Viewport][]
+    /** Each `decode`: the frame's tag and the size asked for. */
+    decoded: [string, number, number][]
+}
+
+/**
+ * {@link GifFramesApi} stub: `keep` keeps the capture's tag (the text after
+ * the PNG header) at the target size (else the capture's); `decode` returns
+ * pixels whose first byte is the number in the tag, or `rgbaFor`'s pixels.
+ */
+function makeFramesStub(rgbaFor?: (tag: string, width: number, height: number) => Uint8Array): FramesStub {
+    const tags = new WeakMap<Blob, string>();
+    const stub: FramesStub = {
+        kept:    [],
+        decoded: [],
+        api:     {
+            keep: (dataUrl, target) => {
+                const tag = /frame\d+$/.exec(dataUrl)?.[0] ?? dataUrl;
+                stub.kept.push([tag, target]);
+                const png = new Blob([tag]);
+                tags.set(png, tag);
+                return Promise.resolve({ png, width: target?.width ?? 2000, height: target?.height ?? 1600 });
+            },
+            decode: (frame: GifFrameImage, width, height) => {
+                const tag = tags.get(frame.png) ?? '';
+                stub.decoded.push([tag, width, height]);
+                if(rgbaFor !== undefined) {
+                    return Promise.resolve(rgbaFor(tag, width, height));
+                }
+                return Promise.resolve(new Uint8Array([Number(/\d+/.exec(tag)?.[0] ?? -1)]));
+            },
+        },
+    };
+    return stub;
 }
 
 /** Base64 of `bytes`, by Node's encoder (independent of the one under test). */
@@ -193,7 +284,7 @@ describe('gif_creator', () => {
     it('start_recording schedules a periodic capture', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         const result = await handler({ action: 'start_recording', tabId: 1 });
         expect(result.action).toBe('start_recording');
         expect(timer.callbacks).toHaveLength(1);
@@ -202,7 +293,7 @@ describe('gif_creator', () => {
     it('stop_recording clears the timer and reports frameCount', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Advance the clock so durationMs is non-zero.
         timer.nowValue = 1500;
@@ -215,12 +306,12 @@ describe('gif_creator', () => {
     it('export encodes the captured frames and hands the GIF bytes to the app in _gifData', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const enc = makeEncoderStub(20_480);
+        const enc = makeEncoderStub({ size: 20_480 });
         const handler = buildGifCreatorHandler({
             browser,
             timerApi: timer,
             encoder:  enc.api,
-            platform: makePlatformStub(),
+            frames:   makeFramesStub().api,
         });
         await handler({ action: 'start_recording', tabId: 1 });
         await handler({ action: 'stop_recording', tabId: 1 });
@@ -231,16 +322,17 @@ describe('gif_creator', () => {
         expect(result._gifData).toBe(referenceBase64(fakeGifBytes(20_480)));
         // The filename is the app's to apply (it reads it from the params).
         expect(Object.keys(result).toSorted((a, b) => a.localeCompare(b))).toEqual(['_gifData', 'action', 'durationMs', 'frameCount', 'gifSize', 'tabId']);
-        // Every retained frame was fed to the encoder (frameCount === addFrame count).
-        expect(enc.addedFrames()).toBe(result.frameCount);
-        expect(enc.addedFrames()).toBeGreaterThan(0);
+        // Every retained frame was fed to the encoder, in capture order, and the encoder was released.
+        expect(enc.frames.map(([tag]) => tag)).toEqual([1, 2]);
+        expect(result.frameCount).toBe(2);
+        expect(enc.closed).toBe(1);
     });
 
     it('export without download delivers the GIF too (download defaults to true)', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({
-            browser, timerApi: timer, encoder: makeEncoderStub(7).api, platform: makePlatformStub(),
+            browser, timerApi: timer, encoder: makeEncoderStub({ size: 7 }).api, frames: makeFramesStub().api,
         });
         await handler({ action: 'start_recording', tabId: 1 });
         const result = await handler({ action: 'export', tabId: 1 });
@@ -254,7 +346,7 @@ describe('gif_creator', () => {
             browser,
             timerApi: timer,
             encoder:  makeEncoderStub().api,
-            platform: makePlatformStub(),
+            frames:   makeFramesStub().api,
         });
         // No start_recording → no frames retained.
         await expect(handler({ action: 'export', tabId: 1, download: true }))
@@ -268,7 +360,7 @@ describe('gif_creator', () => {
             browser,
             timerApi: timer,
             encoder:  makeEncoderStub().api,
-            platform: makePlatformStub(),
+            frames:   makeFramesStub().api,
         });
         await handler({ action: 'start_recording', tabId: 1 });
         await handler({ action: 'stop_recording', tabId: 1 });
@@ -287,8 +379,8 @@ describe('gif_creator', () => {
         const handler = buildGifCreatorHandler({
             browser,
             timerApi:    timer,
-            encoder:     makeEncoderStub(101).api,
-            platform:    makePlatformStub(),
+            encoder:     makeEncoderStub({ size: 101 }).api,
+            frames:      makeFramesStub().api,
             maxGifBytes: 100,
         });
         await handler({ action: 'start_recording', tabId: 1 });
@@ -306,17 +398,238 @@ describe('gif_creator', () => {
         const browser = makeBrowser();
         const timer = makeTimer();
         const handler = buildGifCreatorHandler({
-            browser, timerApi: timer, encoder: makeEncoderStub(100).api, platform: makePlatformStub(), maxGifBytes: 100,
+            browser, timerApi: timer, encoder: makeEncoderStub({ size: 100 }).api, frames: makeFramesStub().api, maxGifBytes: 100,
         });
         await handler({ action: 'start_recording', tabId: 1 });
         const result = await handler({ action: 'export', tabId: 1 });
         expect(result._gifData).toBe(referenceBase64(fakeGifBytes(100)));
     });
 
+    describe('frames are kept at the page\'s size', () => {
+        /** Record one frame (the initial one) and return what `keep` was given. */
+        async function keptTarget(browser: FakeBrowser): Promise<Viewport> {
+            const frames = makeFramesStub();
+            const handler = buildGifCreatorHandler({ browser, timerApi: makeTimer(), frames: frames.api });
+            await handler({ action: 'start_recording', tabId: 1 });
+            expect(frames.kept).toHaveLength(1);
+            return frames.kept[0]?.[1];
+        }
+
+        it('scales a 2× capture to the viewport\'s size in CSS pixels', async () => {
+            expect(await keptTarget(makeBrowser())).toEqual({ width: 1000, height: 800 });
+        });
+
+        it('keeps a capture already at the viewport\'s size as it is', async () => {
+            expect(await keptTarget(makeBrowser({ captureSize: { width: 1000, height: 800 } }))).toBeUndefined();
+        });
+
+        it('keeps the capture as it is when the viewport\'s size cannot be read', async () => {
+            const browser = makeBrowser();
+            browser.viewport = undefined;
+            expect(await keptTarget(browser)).toBeUndefined();
+        });
+
+        it('keeps the capture as it is when its aspect is not the viewport\'s', async () => {
+            const browser = makeBrowser({ captureSize: { width: 2000, height: 1200 } });
+            expect(await keptTarget(browser)).toBeUndefined();
+        });
+
+        it('reads the viewport again for every frame', async () => {
+            const browser = makeBrowser();
+            const frames = makeFramesStub();
+            const timer = makeTimer();
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: frames.api });
+            await handler({ action: 'start_recording', tabId: 1 });
+            browser.viewport = { width: 2000, height: 1600 };
+            await handler({ action: 'stop_recording', tabId: 1 });
+            expect(frames.kept.map(([, target]) => target)).toEqual([{ width: 1000, height: 800 }, undefined]);
+        });
+    });
+
+    describe('export', () => {
+        /** A handler over `browser` with stub frames and encoder, and a timer at 1000 ms. */
+        function exporter(enc: EncoderStub, frames = makeFramesStub(), browser = makeBrowser()): {
+            handler: ReturnType<typeof buildGifCreatorHandler>
+            timer:   FakeTimer
+            frames:  FramesStub
+        } {
+            const timer = makeTimer();
+            return { handler: buildGifCreatorHandler({ browser, timerApi: timer, encoder: enc.api, frames: frames.api }), timer, frames };
+        }
+
+        /** Initial frame at 1000 ms, ticks at the given times, final frame at `stopAt`. */
+        async function record(handler: ReturnType<typeof buildGifCreatorHandler>, timer: FakeTimer, ticks: readonly number[], stopAt: number): Promise<void> {
+            await handler({ action: 'start_recording', tabId: 1 });
+            for(const at of ticks) {
+                setClock(timer, at);
+                timer.fireOnce();
+                await flushMicrotasks();
+            }
+            setClock(timer, stopAt);
+            await handler({ action: 'stop_recording', tabId: 1 });
+        }
+
+        it('times each frame from its capture to the next, the last for one capture interval', async () => {
+            const enc = makeEncoderStub();
+            const { handler, timer } = exporter(enc);
+            // A gap from 1400 to 2400 ms (the tab was not active, say) lasts as long in the GIF.
+            await record(handler, timer, [1200, 1400, 2400], 2550);
+            await handler({ action: 'export', tabId: 1 });
+            expect(enc.frames).toEqual([[1, 20], [2, 20], [3, 100], [4, 15], [5, 20]]);
+        });
+
+        it('encodes at the first frame\'s size, decoding every frame at that size', async () => {
+            const enc = makeEncoderStub();
+            const browser = makeBrowser();
+            const { handler, timer, frames } = exporter(enc, makeFramesStub(), browser);
+            await handler({ action: 'start_recording', tabId: 1 });
+            browser.viewport = { width: 500, height: 400 };
+            timer.fireOnce();
+            await flushMicrotasks();
+            await handler({ action: 'stop_recording', tabId: 1 });
+            await handler({ action: 'export', tabId: 1 });
+            expect(enc.opened[0]).toMatchObject({ width: 1000, height: 800 });
+            expect(frames.decoded.every(([, w, h]) => w === 1000 && h === 800)).toBe(true);
+        });
+
+        it('learns the palette from every frame of a short recording, before any frame', async () => {
+            const enc = makeEncoderStub();
+            const { handler, timer } = exporter(enc);
+            await record(handler, timer, [1200], 1400);
+            await handler({ action: 'export', tabId: 1 });
+            expect(enc.opened[0]?.sampleFrames).toBe(3);
+            expect(enc.samples).toEqual([1, 2, 3]);
+        });
+
+        it('learns the palette from 8 frames spread over a long recording', async () => {
+            const enc = makeEncoderStub();
+            const { handler, timer } = exporter(enc);
+            await record(handler, timer, Array.from({ length: 23 }, (_, i) => 1200 + i * 200), 6000);
+            await handler({ action: 'export', tabId: 1 });
+            expect(enc.opened[0]?.sampleFrames).toBe(8);
+            expect(enc.samples).toEqual([1, 4, 8, 11, 15, 18, 22, 25]);
+            expect(enc.frames).toHaveLength(25);
+        });
+
+        it('passes options.quality to the encoder, 10 by default', async () => {
+            const enc = makeEncoderStub();
+            const { handler } = exporter(enc);
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'export', tabId: 1, download: false });
+            await handler({ action: 'export', tabId: 1, download: false, options: { quality: 1 } });
+            await handler({ action: 'export', tabId: 1, download: false, options: { quality: 30 } });
+            expect(enc.opened.map(o => o.quality)).toEqual([10, 1, 30]);
+        });
+
+        it('rejects a quality outside 1-30 before encoding', async () => {
+            const enc = makeEncoderStub();
+            const { handler } = exporter(enc);
+            await handler({ action: 'start_recording', tabId: 1 });
+            await expect(handler({ action: 'export', tabId: 1, options: { quality: 0 } })).rejects.toBeInstanceOf(InvalidParamsError);
+            await expect(handler({ action: 'export', tabId: 1, options: { quality: 31 } })).rejects.toBeInstanceOf(InvalidParamsError);
+            expect(enc.opened).toEqual([]);
+        });
+
+        it('fails with the encoder\'s error and releases it, keeping the frames', async () => {
+            const enc = makeEncoderStub({ failFrame: 2 });
+            const { handler } = exporter(enc);
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'stop_recording', tabId: 1 });
+            await expect(handler({ action: 'export', tabId: 1 })).rejects.toThrow('the GIF encoder failed: boom');
+            expect(enc.closed).toBe(1);
+            const again = await handler({ action: 'export', tabId: 1, download: false });
+            expect(again.frameCount).toBe(2);
+        });
+
+        it('fails when a frame cannot be decoded, and releases the encoder', async () => {
+            const enc = makeEncoderStub();
+            const frames = makeFramesStub((tag) => {
+                if(tag === 'frame2') {
+                    throw new InternalError('decode failed');
+                }
+                return new Uint8Array([1]);
+            });
+            const { handler } = exporter(enc, frames);
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'stop_recording', tabId: 1 });
+            await expect(handler({ action: 'export', tabId: 1 })).rejects.toThrow('decode failed');
+            expect(enc.closed).toBe(1);
+        });
+
+        it('fails when the encoder cannot start', async () => {
+            const enc = makeEncoderStub();
+            enc.api.open = () => Promise.reject(new InternalError('no encoder'));
+            const { handler } = exporter(enc);
+            await handler({ action: 'start_recording', tabId: 1 });
+            await expect(handler({ action: 'export', tabId: 1 })).rejects.toThrow('no encoder');
+        });
+
+        it('encodes the frames there are when it was called, while the recording goes on', async () => {
+            const enc = makeEncoderStub();
+            const { handler, timer } = exporter(enc);
+            await handler({ action: 'start_recording', tabId: 1 });
+            const exporting = handler({ action: 'export', tabId: 1, download: false });
+            timer.fireOnce();
+            const result = await exporting;
+            expect(result.frameCount).toBe(1);
+            expect(enc.frames).toHaveLength(1);
+        });
+
+        it('encodes with the real encoder (WebAssembly in an in-process worker) to the GIF the frames make', async () => {
+            const wasm = await gifEncoderWasm();
+            const host = {
+                getResourceUrl: (path: string) => path,
+                fetchBytes:     () => Promise.resolve(new Uint8Array(wasm).buffer),
+                createWorker:   () => inProcessGifWorker(),
+            };
+            const frames = makeFramesStub((tag, width, height) => pageFrame(width, height, Number(/\d+/.exec(tag)?.[0] ?? 0)));
+            const browser = makeBrowser({ captureSize: { width: 320, height: 200 } });
+            browser.viewport = { width: 160, height: 100 };
+            const timer = makeTimer();
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, encoder: buildWorkerGifEncoder(host), frames: frames.api });
+            await record(handler, timer, [1200, 1400], 1550);
+            const result = await handler({ action: 'export', tabId: 1 });
+            const gif = decodeGif(Buffer.from(result._gifData ?? '', 'base64'));
+            expect([gif.width, gif.height]).toEqual([160, 100]);
+            expect(gif.loopCount).toBe(0);
+            expect(gif.frames.map(f => f.delayCs)).toEqual([20, 20, 15, 20]);
+            expect(result.gifSize).toBe(Buffer.from(result._gifData ?? '', 'base64').length);
+        }, GIF_WASM_BUILD_TIMEOUT_MS);
+    });
+
+    it('skips an interval tick while the previous tick\'s frame is still being captured', async () => {
+        const browser = makeBrowser();
+        let release: (() => void) | undefined;
+        const frames = makeFramesStub();
+        const keep = frames.api.keep;
+        frames.api.keep = async (dataUrl, target) => {
+            if(dataUrl.endsWith('frame2')) {
+                await new Promise<void>((resolve) => {
+                    release = resolve;
+                });
+            }
+            return keep(dataUrl, target);
+        };
+        const timer = makeTimer();
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: frames.api });
+        await handler({ action: 'start_recording', tabId: 1 });
+        timer.fireOnce();
+        await flushMicrotasks();
+        timer.fireOnce();
+        await flushMicrotasks();
+        // The second tick found the first still in flight and captured nothing.
+        expect(browser.captureCalls).toHaveLength(2);
+        release?.();
+        await flushMicrotasks();
+        timer.fireOnce();
+        await flushMicrotasks();
+        expect(browser.captureCalls).toHaveLength(3);
+    });
+
     it('clear drops the per-tab state', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         const cleared = await handler({ action: 'clear', tabId: 1 });
         expect(cleared.action).toBe('clear');
@@ -330,7 +643,7 @@ describe('gif_creator', () => {
         // monotonic — makeTimer's default is 1000, which makes a follow-up
         // `nowValue = …` look like a clock rewind unless we anchor it.
         timer.nowValue = 0;
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         const first = await handler({ action: 'start_recording', tabId: 1 });
         // First call kicks off the recording; alreadyRecording is absent.
         expect(first.alreadyRecording).toBeUndefined();
@@ -351,7 +664,7 @@ describe('gif_creator', () => {
     it('L-05: stop_recording without a prior start returns notStarted:true', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         // No start_recording yet — straight to stop.
         const stopped = await handler({ action: 'stop_recording', tabId: 999 });
         expect(stopped.notStarted).toBe(true);
@@ -374,7 +687,7 @@ describe('gif_creator', () => {
         // redundant one.
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Fire one tick so the first stop reports a non-zero, non-cacheable
         // frameCount/durationMs.
@@ -404,7 +717,7 @@ describe('gif_creator', () => {
     it('throws TabNotFoundError when start_recording targets a missing tab', async () => {
         const browser = makeBrowser({ tabs: [{ id: 5, windowId: 50 }] });
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await expect(handler({ action: 'start_recording', tabId: 99 }))
             .rejects.toBeInstanceOf(TabNotFoundError);
     });
@@ -412,7 +725,7 @@ describe('gif_creator', () => {
     it('throws InvalidParamsError for an unknown action', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await expect(handler({ action: 'bogus', tabId: 1 }))
             .rejects.toBeInstanceOf(InvalidParamsError);
     });
@@ -420,7 +733,7 @@ describe('gif_creator', () => {
     it('start_recording captures the initial frame immediately AND schedules the interval', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         const result = await handler({ action: 'start_recording', tabId: 1 });
         expect(result.action).toBe('start_recording');
         // The initial capture fires synchronously between tabs.get and
@@ -437,7 +750,7 @@ describe('gif_creator', () => {
     it('stop_recording captures the final frame immediately before clearing the interval', async () => {
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Capture count after start: 1 (initial frame).
         expect(browser.captureCalls).toHaveLength(1);
@@ -456,7 +769,7 @@ describe('gif_creator', () => {
     it('start_recording still starts when the initial captureVisibleTab fails', async () => {
         const browser = makeBrowser({ captureFailsFirstOnly: true });
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         const result = await handler({ action: 'start_recording', tabId: 1 });
         expect(result.action).toBe('start_recording');
         // The capture was attempted but failed; the loop is still scheduled
@@ -470,7 +783,7 @@ describe('gif_creator', () => {
         // Capture call 2 (the final one) fails.
         const browser = makeBrowser({ captureFailsOnNthCall: 2 });
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Initial capture succeeded (call 1).
         expect(browser.captureCalls).toHaveLength(1);
@@ -496,7 +809,8 @@ describe('gif_creator', () => {
         let resolveTabsGet: ((value: { windowId?: number }) => void) | undefined;
         const captureCalls: { windowId: number | undefined, format: string | undefined }[] = [];
         const browser = {
-            tabs: {
+            scripting: viewportScripting(),
+            tabs:      {
                 get(_tabId: number) {
                     return new Promise<{ windowId?: number }>((resolve) => {
                         resolveTabsGet = resolve;
@@ -509,7 +823,7 @@ describe('gif_creator', () => {
             },
         };
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         // Kick off start_recording; it will block on tabs.get. Attach the
         // catch handler immediately so an unhandled-rejection isn't flagged
         // before our assertions resolve.
@@ -548,7 +862,8 @@ describe('gif_creator', () => {
         let resolveCapture: ((value: string) => void) | undefined;
         let captureInvoked = 0;
         const browser = {
-            tabs: {
+            scripting: viewportScripting(),
+            tabs:      {
                 get(_tabId: number) {
                     return Promise.resolve({ windowId: 100, active: true });
                 },
@@ -561,7 +876,7 @@ describe('gif_creator', () => {
             },
         };
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         type Settlement = { ok: true, value: unknown } | { ok: false, err: unknown };
         const startSettled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 })
             .then((value): Settlement => ({ ok: true, value }))
@@ -604,7 +919,8 @@ describe('gif_creator', () => {
         let resolveCapture: ((value: string) => void) | undefined;
         const captureWindowIds: (number | undefined)[] = [];
         const browser = {
-            tabs: {
+            scripting: viewportScripting(),
+            tabs:      {
                 get(_tabId: number) {
                     return Promise.resolve({ windowId: 100, active: true });
                 },
@@ -620,7 +936,7 @@ describe('gif_creator', () => {
             },
         };
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         type Settlement = { ok: true, value: unknown } | { ok: false, err: unknown };
         const start1Settled: Promise<Settlement> = handler({ action: 'start_recording', tabId: 1 })
             .then((value): Settlement => ({ ok: true, value }))
@@ -664,7 +980,8 @@ describe('gif_creator', () => {
         // rejection and the caller knows nothing was actually started.
         let rejectTabsGet: ((reason: unknown) => void) | undefined;
         const browser = {
-            tabs: {
+            scripting: viewportScripting(),
+            tabs:      {
                 get(_tabId: number) {
                     return new Promise<{ windowId?: number }>((_resolve, reject) => {
                         rejectTabsGet = reject;
@@ -676,7 +993,7 @@ describe('gif_creator', () => {
             },
         };
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         // Capture both call settlements as { ok, value | err } records.
         // We attach handlers IMMEDIATELY (not via `await expect(...).rejects`
         // later) so Bun's unhandled-rejection detector doesn't flag the
@@ -721,7 +1038,8 @@ describe('gif_creator', () => {
         let resolveTabsGet: ((value: { windowId?: number, active?: boolean }) => void) | undefined;
         let getCalls = 0;
         const browser = {
-            tabs: {
+            scripting: viewportScripting(),
+            tabs:      {
                 // Only the existence check (the first call) is deferred; the
                 // frame checks after it answer at once.
                 get(_tabId: number) {
@@ -739,7 +1057,7 @@ describe('gif_creator', () => {
             },
         };
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         const call1 = handler({ action: 'start_recording', tabId: 1 });
         await Promise.resolve();
         const call2 = handler({ action: 'start_recording', tabId: 1 });
@@ -767,7 +1085,7 @@ describe('gif_creator', () => {
         // proves the guard runs at the top of the callback as designed.
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Drain the post-start microtasks so the initial frame push lands.
         await flushMicrotasks();
@@ -811,7 +1129,7 @@ describe('gif_creator', () => {
         // MAX_RECORDING_MS`.
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         // start_recording sets `state.startTime = timer.now()` to 1000.
         await handler({ action: 'start_recording', tabId: 1 });
         // Drain microtasks to let the initial-frame push land.
@@ -846,7 +1164,7 @@ describe('gif_creator', () => {
         // first.
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         // Drive the recording to its frame cap so the auto-stop fires.
         await handler({ action: 'start_recording', tabId: 1 });
         await flushMicrotasks();
@@ -882,7 +1200,7 @@ describe('gif_creator', () => {
         // the prior session ended.
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Fire one interval tick to add a second frame on top of the
         // initial-frame capture.
@@ -907,7 +1225,7 @@ describe('gif_creator', () => {
         // the service worker until process restart.
         const browser = makeBrowser();
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         await handler({ action: 'start_recording', tabId: 1 });
         // Sanity: state exists, timer registered.
         expect(timer.callbacks).toHaveLength(1);
@@ -939,7 +1257,7 @@ describe('gif_creator', () => {
         const tabs = Array.from({ length: MAX_GIF_TABS }, (_, i) => ({ id: i + 1, windowId: 100 + i }));
         const browser = makeBrowser({ tabs });
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         for(const tab of tabs) {
             await handler({ action: 'start_recording', tabId: tab.id });
         }
@@ -947,7 +1265,7 @@ describe('gif_creator', () => {
         // The (MAX_GIF_TABS + 1)th start has nowhere to go — every slot is
         // actively recording, so eviction can't help.
         const overflowBrowser = makeBrowser({ tabs: [{ id: MAX_GIF_TABS + 1, windowId: 999 }] });
-        const overflowHandler = buildGifCreatorHandler({ browser: overflowBrowser, timerApi: timer });
+        const overflowHandler = buildGifCreatorHandler({ browser: overflowBrowser, timerApi: timer, frames: makeFramesStub().api });
         await expect(overflowHandler({ action: 'start_recording', tabId: MAX_GIF_TABS + 1 }))
             .rejects.toBeInstanceOf(InvalidStateError);
     });
@@ -959,7 +1277,7 @@ describe('gif_creator', () => {
         const tabs = Array.from({ length: MAX_GIF_TABS + 1 }, (_, i) => ({ id: i + 1, windowId: 100 + i }));
         const browser = makeBrowser({ tabs });
         const timer = makeTimer();
-        const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+        const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
         // Fill MAX_GIF_TABS slots, then stop the first one so it becomes
         // an evictable non-recording entry.
         for(let i = 1; i <= MAX_GIF_TABS; i++) {
@@ -985,7 +1303,7 @@ describe('gif_creator', () => {
         it('no frame is captured while the tab is not active in its window, and the tab is never activated', async () => {
             const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100, active: false }] });
             const timer = makeTimer();
-            const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
             const started = await handler({ action: 'start_recording', tabId: 1 });
             // The recording starts, without its initial frame.
             expect(started.frameCount).toBe(0);
@@ -1004,7 +1322,7 @@ describe('gif_creator', () => {
         it('frames resume once the tab is active again', async () => {
             const browser = makeBrowser();
             const timer = makeTimer();
-            const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
             await handler({ action: 'start_recording', tabId: 1 });
             recordedTab(browser).active = false;
             timer.fireOnce();
@@ -1028,7 +1346,7 @@ describe('gif_creator', () => {
                 },
             });
             const timer = makeTimer();
-            const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
             await handler({ action: 'start_recording', tabId: 1 });
             state.switchDuringCapture = true;
             timer.fireOnce();
@@ -1042,7 +1360,7 @@ describe('gif_creator', () => {
         it('the final frame is skipped when the tab is not active at stop', async () => {
             const browser = makeBrowser();
             const timer = makeTimer();
-            const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
             await handler({ action: 'start_recording', tabId: 1 });
             recordedTab(browser).active = false;
             const stopped = await handler({ action: 'stop_recording', tabId: 1 });
@@ -1053,7 +1371,7 @@ describe('gif_creator', () => {
         it('a tab moved to another window is captured in the window it is now active in', async () => {
             const browser = makeBrowser();
             const timer = makeTimer();
-            const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
             await handler({ action: 'start_recording', tabId: 1 });
             expect(browser.captureCalls[0]?.windowId).toBe(100);
             // The user drags the tab into window 200, where it is active.
@@ -1074,7 +1392,7 @@ describe('gif_creator', () => {
                 },
             });
             const timer = makeTimer();
-            const handler = buildGifCreatorHandler({ browser, timerApi: timer });
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: makeFramesStub().api });
             await handler({ action: 'start_recording', tabId: 1 });
             state.moveDuringCapture = true;
             timer.fireOnce();

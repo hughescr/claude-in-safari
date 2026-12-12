@@ -13,6 +13,10 @@
 #          --apple-id <email> --team-id GVYZ6YPF25 \
 #          --password <app-specific-password>
 #   3. bun on PATH (https://bun.sh).
+#   4. Rust through rustup (https://rustup.rs or `brew install rustup`), for
+#      the gif_creator encoder that `bun run build` compiles to WebAssembly;
+#      the build finds cargo in ~/.cargo/bin or Homebrew's rustup when it is
+#      not on PATH.
 #
 # Usage (from any directory):
 #   app/scripts/build-and-install.sh [--skip-clean] [--reset-tcc] [--allow-dirty] [--yes]
