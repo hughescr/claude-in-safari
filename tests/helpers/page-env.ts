@@ -217,6 +217,15 @@ export interface FakeWindow {
      */
     _emitRejection:        (event: { reason?: unknown }) => void
     /**
+     * Test introspection: deliver a `pagehide` / `pageshow` to the window's
+     * listeners. Defaults are what the browser fires (measured in Safari
+     * 27.2): trusted, at-target phase (2); `isTrusted: false` is a page
+     * script's synthetic event, `eventPhase: 1` one seen from a descendant.
+     */
+    _emitPageTransition:   (type: 'pagehide' | 'pageshow', event?: { isTrusted?: boolean, eventPhase?: number }) => void
+    /** Test introspection: number of currently-attached `pagehide` and `pageshow` listeners. */
+    _pageListenerCount:    () => number
+    /**
      * Test introspection: emit a synthetic 'message' event.
      *
      * Defaults `source` to the window itself (matches a same-window
@@ -246,6 +255,7 @@ export function makeFakeWindow(): FakeWindow {
     // synthetic ErrorEvent / PromiseRejectionEvent-shaped objects).
     const errorListeners = new Set<(ev: unknown) => void>();
     const rejectionListeners = new Set<(ev: unknown) => void>();
+    const pageTransitionListeners = new Map<string, Set<(ev: unknown) => void>>([['pagehide', new Set()], ['pageshow', new Set()]]);
     const posted: { data: unknown, target: string, transfer?: unknown[] }[] = [];
     const win: FakeWindow = {
         postMessage: (data, target, transfer?) => {
@@ -278,7 +288,9 @@ export function makeFakeWindow(): FakeWindow {
 
                     break;
                 }
-            // No default
+                default: {
+                    pageTransitionListeners.get(type)?.add(handler as (ev: unknown) => void);
+                }
             }
         },
         removeEventListener: (type, handler) => {
@@ -298,7 +310,9 @@ export function makeFakeWindow(): FakeWindow {
 
                     break;
                 }
-            // No default
+                default: {
+                    pageTransitionListeners.get(type)?.delete(handler as (ev: unknown) => void);
+                }
             }
         },
         _emitError: (event) => {
@@ -311,6 +325,12 @@ export function makeFakeWindow(): FakeWindow {
                 h(event);
             }
         },
+        _emitPageTransition: (type, event) => {
+            const ev = { type, isTrusted: event?.isTrusted ?? true, eventPhase: event?.eventPhase ?? 2 };
+            for(const h of pageTransitionListeners.get(type) ?? []) {
+                h(ev);
+            }
+        },
         _emitMessage: (data, override) => {
             messageListeners.emit({
                 data,
@@ -321,6 +341,7 @@ export function makeFakeWindow(): FakeWindow {
         },
         _posted:               posted,
         _messageListenerCount: () => messageListeners.size(),
+        _pageListenerCount:    () => [...pageTransitionListeners.values()].reduce((sum, set) => sum + set.size, 0),
         location:              { origin: 'https://example.test' },
     };
     return win;

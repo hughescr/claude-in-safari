@@ -24,13 +24,25 @@
  * the listener resilient to misbehaving page scripts.
  */
 
+import { endedLikeUnloadCancel, unloadCancelledError } from '../../shared';
 import {
     type CapturedConsoleMessage,
     type CapturedNetworkRequest,
     type CapturedPayload,
-    isCapturedPayload
+    isCapturedPayload,
+    isPageHiddenNotice
 } from '../shims';
 import { prune } from './storage';
+
+/**
+ * How long before its page was hidden a request may have ended and still be
+ * taken as cancelled by the unloading ({@link BufferStore.markUnloadCancelled}).
+ * The browser cancels the old page's requests when the navigation starts and
+ * hides the page only when the new one commits, which waits for the new
+ * page's server: measured 1 to 26 ms, and 1.5 s with a server that took
+ * 1.5 s to answer (Safari 27.2).
+ */
+export const UNLOAD_CANCEL_WINDOW_MS = 10_000;
 
 /**
  * Capacity bounds. The defaults match `Config.maxConsoleBufferPerTab` /
@@ -112,6 +124,9 @@ export class BufferStore {
     /** Each received entry's number ({@link arrivalOf}); restored entries have none. */
     private readonly arrivals = new WeakMap<object, number>();
 
+    /** When each tab's page was last hidden ({@link markUnloadCancelled}). */
+    private readonly hiddenAt = new Map<number, number>();
+
     public constructor(opts: BufferStoreOptions = DEFAULT_CAPACITIES) {
         this.capacities = {
             console: clampCap(opts.console, DEFAULT_CAPACITIES.console),
@@ -177,6 +192,10 @@ export class BufferStore {
         if(!isNetworkEntry(entry)) {
             return false;
         }
+        const hiddenAt = this.hiddenAt.get(tabId);
+        if(hiddenAt !== undefined) {
+            markIfCancelledByUnload(entry, hiddenAt);
+        }
         pushBounded(this.networkByTab, tabId, entry, this.capacities.network);
         return true;
     }
@@ -198,11 +217,36 @@ export class BufferStore {
         return result;
     }
 
+    /**
+     * The tab's page was hidden at `hiddenAt` (the content script's
+     * page-hidden notice): re-record as cancelled by the unloading every
+     * request of `tabId` received so far that {@link cancelledByUnload}
+     * says its unloading cancelled, and remember `hiddenAt` so that such a
+     * request whose entry arrives later is re-recorded as it is received
+     * ({@link push}). An entry keeps its arrival number; entries restored
+     * from storage are left as they are. Returns how many were re-recorded
+     * now.
+     */
+    public markUnloadCancelled(tabId: number, hiddenAt: number): number {
+        this.hiddenAt.set(tabId, hiddenAt);
+        let marked = 0;
+        for(const entry of this.networkByTab.get(tabId) ?? []) {
+            if(this.arrivals.has(entry) && markIfCancelledByUnload(entry, hiddenAt)) {
+                marked += 1;
+            }
+        }
+        if(marked > 0) {
+            this.onMutate?.();
+        }
+        return marked;
+    }
+
     /** Drop all buffered state for `tabId`. Used by the background's `tabs.onRemoved` hook. */
     public dropTab(tabId: number): void {
         const had = this.consoleByTab.has(tabId) || this.networkByTab.has(tabId);
         this.consoleByTab.delete(tabId);
         this.networkByTab.delete(tabId);
+        this.hiddenAt.delete(tabId);
         if(had) {
             this.onMutate?.();
         }
@@ -318,14 +362,26 @@ export interface SenderLike {
 
 /**
  * Wire-shape-tolerant message handler. Returns `true` if the inbound message
- * was a shim payload (so the caller can short-circuit other dispatch paths),
- * `false` otherwise.
+ * was a shim payload or a content script's page-hidden notice (so the caller
+ * can short-circuit other dispatch paths), `false` otherwise. A notice
+ * re-records the tab's requests its page's unloading cancelled, as of `now()`
+ * ({@link BufferStore.markUnloadCancelled}). Either is dropped without a
+ * sender tab (a page script's message, through the `browser.runtime` Safari
+ * leaks into the page world, has none).
  */
 export function handleShimMessage(
     store: BufferStore,
     message: unknown,
-    sender: SenderLike
+    sender: SenderLike,
+    now: () => number = Date.now
 ): boolean {
+    if(isPageHiddenNotice(message)) {
+        const tabId = sender.tab?.id;
+        if(typeof tabId === 'number') {
+            store.markUnloadCancelled(tabId, now());
+        }
+        return true;
+    }
     if(!isCapturedPayload(message)) {
         return false;
     }
@@ -365,6 +421,33 @@ export function attachShimListener(store: BufferStore, onMessage: RuntimeOnMessa
 }
 
 // ─────────────────────────── helpers ─────────────────────────────────────
+
+/**
+ * Whether a page hidden at `hiddenAt` had `entry` cancelled by its
+ * unloading: the request ended like an unload cancel
+ * (`endedLikeUnloadCancel`: no response, not the page's own abort or
+ * timeout) at most {@link UNLOAD_CANCEL_WINDOW_MS} before `hiddenAt`, and
+ * not after it (a request that ended later belongs to a page shown since).
+ * Decided by when it ended, never by its message.
+ */
+function cancelledByUnload(entry: CapturedNetworkRequest, hiddenAt: number): boolean {
+    const ended = entry.t + (entry.durationMs ?? 0);
+    return ended <= hiddenAt && ended >= hiddenAt - UNLOAD_CANCEL_WINDOW_MS && endedLikeUnloadCancel(entry);
+}
+
+/**
+ * Re-record `entry` as cancelled by the unloading when
+ * {@link cancelledByUnload}: its `error` becomes `AbortError: the page was
+ * unloading: <its own error>` (`unloadCancelledError`), which no activity
+ * report counts as a failure. Returns whether it did.
+ */
+function markIfCancelledByUnload(entry: CapturedNetworkRequest, hiddenAt: number): boolean {
+    if(entry.error === undefined || !cancelledByUnload(entry, hiddenAt)) {
+        return false;
+    }
+    entry.error = unloadCancelledError(entry.error);
+    return true;
+}
 
 function clampCap(value: number, fallback: number): number {
     if(!Number.isFinite(value) || !Number.isInteger(value) || value <= 0) {

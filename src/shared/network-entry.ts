@@ -34,12 +34,12 @@ export interface NetworkEntry<TType extends string = string> {
     responseTruncated?: boolean
     /**
      * Why the request never produced a response. A fetch: its rejection,
-     * `<name>: <message>` (a page abort is `AbortError: …`; a request that
-     * ended while its page was unloading is `AbortError: the page was
-     * unloading: <its own error>`). An XHR that
+     * `<name>: <message>` (a page abort is `AbortError: …`). An XHR that
      * ended with status 0: `AbortError: the request was aborted`,
      * `TimeoutError: the request timed out` or `network error`, by the event
-     * that ended it.
+     * that ended it. Either, when its page's unloading cancelled it, is
+     * re-recorded as `AbortError: the page was unloading: <its own error>`
+     * ({@link unloadCancelledError}).
      */
     error?:             string
     /**
@@ -59,10 +59,50 @@ export interface NetworkEntry<TType extends string = string> {
  * Whether a request's `error` says the page aborted it: the `AbortError`
  * DOMException name, which a fetch rejected by `AbortController.abort()`
  * carries (`AbortError: <message>`) and an XHR whose `abort` event fired is
- * given (`XHR_ABORT_ERROR` in the network shim); a request that ended while
- * its page was unloading is recorded under the same name. A page abort with a
- * reason of its own rejects with that reason instead, and is not recognised.
+ * given (`XHR_ABORT_ERROR` in the network shim); a request cancelled by its
+ * page unloading is re-recorded under the same name ({@link unloadCancelledError}).
+ * A page abort with a reason of its own rejects with that reason instead, and
+ * is not recognised.
  */
 export function isPageAbortError(error: string): boolean {
     return error.startsWith('AbortError');
+}
+
+/** `error` prefix of a request cancelled by its page unloading. */
+const PAGE_UNLOADING_ERROR = 'AbortError: the page was unloading';
+
+/** Cap on a request's `error`, in UTF-16 code units, as the network shim caps it. */
+const MAX_ERROR_CHARS = 256;
+
+/**
+ * Whether `entry` ended the way a request its page's unloading cancelled
+ * ends: with no response (no status, or an XHR's status 0) and an `error`
+ * that is neither the page's own abort (`AbortError`, already not a failure)
+ * nor its own timer's `TimeoutError` (a real failure), read from the error's
+ * name. Whether the unloading did cancel it is decided by when it ended (the
+ * background's `BufferStore.markUnloadCancelled`), never by its message.
+ */
+export function endedLikeUnloadCancel(entry: Pick<NetworkEntry, 'status' | 'error'>): boolean {
+    const error = entry.error;
+    if(error === undefined || (entry.status !== undefined && entry.status !== 0)) {
+        return false;
+    }
+    return !isPageAbortError(error) && !error.startsWith('TimeoutError');
+}
+
+/**
+ * The `error` a request cancelled by its page unloading is recorded with:
+ * `AbortError: the page was unloading: <its own error>`, at most 256 UTF-16
+ * code units (never ending on the high half of a surrogate pair). The
+ * `AbortError` name makes {@link isPageAbortError} true, so it is not a
+ * failure.
+ */
+export function unloadCancelledError(error: string): string {
+    const text = `${PAGE_UNLOADING_ERROR}: ${error}`;
+    if(text.length <= MAX_ERROR_CHARS) {
+        return text;
+    }
+    // A code point above U+FFFF starting at the last kept unit is a pair the cut would split.
+    const splitsPair = (text.codePointAt(MAX_ERROR_CHARS - 1) ?? 0) > 0xFF_FF;
+    return text.slice(0, splitsPair ? MAX_ERROR_CHARS - 1 : MAX_ERROR_CHARS);
 }

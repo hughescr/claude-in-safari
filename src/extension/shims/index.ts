@@ -76,6 +76,7 @@ export {
     installPageWorldPortReceiver,
     installPostMessageTrampoline,
     isCapturedPayload,
+    isPageHiddenNotice,
     PORT_SETUP_MARKER,
     POSTMESSAGE_MARKER
 } from './dispatch';

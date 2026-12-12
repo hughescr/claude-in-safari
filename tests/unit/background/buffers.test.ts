@@ -5,7 +5,8 @@ import {
     handleShimMessage,
     persistableBuffers,
     type RuntimeOnMessageLike,
-    type SenderLike
+    type SenderLike,
+    UNLOAD_CANCEL_WINDOW_MS
 } from '@/extension/background/buffers';
 import {
     type CapturedConsoleMessage,
@@ -230,6 +231,172 @@ describe('handleShimMessage', () => {
         const accepted = handleShimMessage(store, bad, { tab: { id: 1 } });
         expect(accepted).toBe(true);
         expect(store.sizes(1).console).toBe(0);
+    });
+});
+
+// ─── requests cancelled by the page unloading ─────────────────────────────────
+//
+// Measured in Safari 27.2 (macOS 27.2): a page's pending request fails (fetch
+// `TypeError: Load failed`, XHR `network error` with status 0) when the
+// navigation starts, its entry reaches the background, and the page is hidden
+// (trusted `pagehide`, the content script's notice) 1 to 26 ms later, or as
+// late as the next page's server takes to answer (1.5 s measured with a slow
+// one). Times below are the page's / background's `Date.now()`.
+
+describe('BufferStore.markUnloadCancelled / the page-hidden notice', () => {
+    const TAB = 7;
+    const HIDDEN_AT = 1_000_000;
+
+    function request(fields: Partial<CapturedNetworkRequest>): CapturedPayload {
+        const entry: CapturedNetworkRequest = { t: HIDDEN_AT - 500, durationMs: 498, type: 'fetch', method: 'GET', url: '/hang', ...fields };
+        return { kind: 'captured', channel: 'network', entry };
+    }
+
+    /** Push `payloads` into `TAB`'s buffers, in order, as the content script relays them. */
+    function receive(store: BufferStore, ...payloads: CapturedPayload[]): void {
+        for(const payload of payloads) {
+            store.push(TAB, payload);
+        }
+    }
+
+    function errors(store: BufferStore): (string | undefined)[] {
+        return store.drainNetwork(TAB).map(e => e.error);
+    }
+
+    function hide(store: BufferStore, at = HIDDEN_AT): boolean {
+        return handleShimMessage(store, { kind: 'page-hidden' }, { tab: { id: TAB } }, () => at);
+    }
+
+    it('re-records a failure that arrived just before the notice (the measured order) as cancelled by the unloading', () => {
+        const store = new BufferStore();
+        receive(
+            store,
+            request({ error: 'TypeError: Load failed', durationMs: 1198 }),
+            request({ type: 'xhr', status: 0, error: 'network error' })
+        );
+        expect(hide(store, HIDDEN_AT + 700)).toBe(true);
+        expect(errors(store)).toEqual([
+            'AbortError: the page was unloading: TypeError: Load failed',
+            'AbortError: the page was unloading: network error',
+        ]);
+    });
+
+    it('re-records a failure whose entry arrives only after the notice, as it is received', () => {
+        const store = new BufferStore();
+        hide(store);
+        store.push(TAB, request({ error: 'TypeError: Load failed' }));
+        expect(errors(store)).toEqual(['AbortError: the page was unloading: TypeError: Load failed']);
+    });
+
+    it('keeps a failure that ended after the page was hidden (a page shown since, or the next one)', () => {
+        const store = new BufferStore();
+        hide(store);
+        store.push(TAB, request({ t: HIDDEN_AT + 100, durationMs: 5, error: 'TypeError: Load failed' }));
+        hide(store, HIDDEN_AT + 50);
+        expect(errors(store)).toEqual(['TypeError: Load failed']);
+    });
+
+    it('forgets the hidden time with the tab', () => {
+        const store = new BufferStore();
+        hide(store);
+        store.dropTab(TAB);
+        store.push(TAB, request({ error: 'TypeError: Load failed' }));
+        expect(errors(store)).toEqual(['TypeError: Load failed']);
+    });
+
+    it('keeps the arrival number, so an activity cursor taken before still covers the entry', () => {
+        const store = new BufferStore();
+        store.push(TAB, request({ error: 'TypeError: Load failed' }));
+        const [before] = store.drainNetwork(TAB);
+        hide(store);
+        const [after] = store.drainNetwork(TAB);
+        expect(after).toBe(before);
+        expect(after === undefined ? undefined : store.arrivalOf(after)).toBe(1);
+    });
+
+    it(`counts a failure that ended exactly ${UNLOAD_CANCEL_WINDOW_MS} ms before the page was hidden, not one a millisecond earlier`, () => {
+        const store = new BufferStore();
+        receive(
+            store,
+            request({ t: HIDDEN_AT - UNLOAD_CANCEL_WINDOW_MS - 10, durationMs: 10, error: 'TypeError: Load failed' }),
+            request({ t: HIDDEN_AT - UNLOAD_CANCEL_WINDOW_MS - 11, durationMs: 10, error: 'TypeError: Load failed' })
+        );
+        hide(store);
+        expect(errors(store)).toEqual(['AbortError: the page was unloading: TypeError: Load failed', 'TypeError: Load failed']);
+    });
+
+    it('keeps a response, the page\'s own abort and a timeout as they are', () => {
+        const store = new BufferStore();
+        receive(
+            store,
+            request({ status: 404 }),
+            request({ status: 200 }),
+            request({ error: 'AbortError: The operation was aborted.' }),
+            request({ error: 'TimeoutError: The operation timed out.' }),
+            request({ type: 'xhr', status: 0, error: 'TimeoutError: the request timed out' })
+        );
+        hide(store);
+        expect(errors(store)).toEqual([
+            undefined,
+            undefined,
+            'AbortError: The operation was aborted.',
+            'TimeoutError: The operation timed out.',
+            'TimeoutError: the request timed out',
+        ]);
+    });
+
+    it('re-records an entry once: a second notice leaves it as it is', () => {
+        const store = new BufferStore();
+        store.push(TAB, request({ error: 'TypeError: Load failed' }));
+        hide(store);
+        hide(store);
+        expect(errors(store)).toEqual(['AbortError: the page was unloading: TypeError: Load failed']);
+    });
+
+    it('touches only the notifying tab, and only entries it received (not ones restored from storage)', () => {
+        const store = new BufferStore();
+        store.restoreSnapshot({ console: {}, network: { [TAB]: [request({ error: 'TypeError: Load failed' }).entry as CapturedNetworkRequest] } });
+        store.push(TAB + 1, request({ error: 'TypeError: Load failed' }));
+        hide(store);
+        expect(errors(store)).toEqual(['TypeError: Load failed']);
+        expect(store.drainNetwork(TAB + 1).map(e => e.error)).toEqual(['TypeError: Load failed']);
+    });
+
+    it('drops a notice with no sender tab (a page script cannot send one through the leaked browser.runtime)', () => {
+        const store = new BufferStore();
+        store.push(TAB, request({ error: 'TypeError: Load failed' }));
+        expect(handleShimMessage(store, { kind: 'page-hidden' }, {}, () => HIDDEN_AT)).toBe(true);
+        expect(errors(store)).toEqual(['TypeError: Load failed']);
+    });
+
+    it('cuts the re-recorded error at 256 characters, never inside a surrogate pair', () => {
+        const store = new BufferStore();
+        const prefix = 'AbortError: the page was unloading: ';
+        const own = `${'x'.repeat(255 - prefix.length)}😀tail`;
+        store.push(TAB, request({ error: own }));
+        hide(store);
+        expect(errors(store)).toEqual([`${prefix}${'x'.repeat(255 - prefix.length)}`]);
+    });
+
+    it('calls onMutate only when it re-recorded something', () => {
+        let mutations = 0;
+        const counted = (): BufferStore => new BufferStore({
+            console:  10,
+            network:  10,
+            onMutate: () => {
+                mutations += 1;
+            },
+        });
+        const quiet = counted();
+        quiet.push(TAB, request({ status: 404 }));
+        mutations = 0;
+        hide(quiet);
+        expect(mutations).toBe(0);
+        const failed = counted();
+        failed.push(TAB, request({ error: 'TypeError: Load failed' }));
+        mutations = 0;
+        hide(failed);
+        expect(mutations).toBe(1);
     });
 });
 

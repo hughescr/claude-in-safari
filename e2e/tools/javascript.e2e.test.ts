@@ -82,6 +82,30 @@ async function evalOk(tabId: number, expr: string): Promise<JavascriptOkData> {
     return expectOk(res) as JavascriptOkData;
 }
 
+/** The most UTF-8 bytes of text one reply carries (`docs/PROTOCOL.md` "Result data: inline result limit"). */
+const INLINE_TEXT_LIMIT = 50_000;
+
+/**
+ * Run `expr` like {@link evalOk}, and also return the UTF-8 bytes of the
+ * reply's text: every text content block, the dispatcher's fields
+ * (`pageDiff`, an activity report) included.
+ */
+async function evalWithReply(tabId: number, expr: string): Promise<{ data: JavascriptOkData & Record<string, unknown>, replyBytes: number }> {
+    const res = await getClient().callTool('javascript_tool', {
+        action: 'javascript_exec',
+        text:   expr,
+        tabId,
+    });
+    const data = expectOk(res) as JavascriptOkData & Record<string, unknown>;
+    let replyBytes = 0;
+    for(const block of res.raw as { type?: unknown, text?: unknown }[]) {
+        if(block.type === 'text' && typeof block.text === 'string') {
+            replyBytes += Buffer.byteLength(block.text, 'utf8');
+        }
+    }
+    return { data, replyBytes };
+}
+
 gatedDescribe('javascript_tool (page-world eval)', () => {
     const page = sharedPage({ path: '/basic?group=javascript', title: 'E2E Basic Page' });
 
@@ -191,21 +215,41 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
         });
     });
 
-    gatedIt('keeps a result of exactly the inline limit inline and files one a byte larger', async () => {
+    gatedIt('keeps a result that fills the reply\'s 50,000 bytes of text beside its page diff inline, and files one a byte larger', async () => {
         await page.run(async (tabId) => {
-            // The limit is on the whole result sent,
-            // `{"result":"xx…","method":"eval"}`: n characters cost n + 29
-            // bytes. So 49,971 characters is exactly 50,000 bytes (inline)
-            // and 49,972 is 50,001 (filed as text, though the value's own
-            // JSON, 49,974 bytes, fits).
-            const atLimit = await evalOk(tabId, '"x".repeat(49971)') as JavascriptOkData & Record<string, unknown>;
-            expect(atLimit.result).toBe('x'.repeat(49_971));
-            expect(atLimit).not.toHaveProperty('fullOutputPath');
-            const over = await evalOk(tabId, '"x".repeat(49972)') as JavascriptOkData & Record<string, unknown>;
-            expect(over.result).toEqual({ _truncated: true, originalSize: 49_974 });
-            expect(String(over.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-javascript_tool-\d+(-\d+)?\.txt$/);
-            expect(over.fullOutputBytes).toBe(49_972);
-            expect(over.fullOutputTruncated).toBe(false);
+            // The limit is on the reply's whole text: the result
+            // (`{"result":"xx…","method":"eval"}`, n + 29 bytes for n
+            // characters) plus what the dispatcher adds beside it (here the
+            // `pageDiff`; an activity report too when there is one). Those
+            // are reserved first, so a result is filed when it does not fit
+            // beside them. The boundary is computed from what a reply for
+            // this page actually holds: every byte of a probe reply that is
+            // not one of its n characters. Every call here only evaluates,
+            // so each reply's diff is the same.
+            const probe = await evalWithReply(tabId, '"x".repeat(1000)');
+            expect(probe.data.result).toBe('x'.repeat(1000));
+            expect(typeof probe.data.pageDiff).toBe('string');
+            const overhead = probe.replyBytes - 1000;
+            expect(overhead).toBeGreaterThan(29);
+            const fits = INLINE_TEXT_LIMIT - overhead;
+
+            const atLimit = await evalWithReply(tabId, `"x".repeat(${fits.toString()})`);
+            expect(atLimit.data.result).toBe('x'.repeat(fits));
+            expect(atLimit.data).not.toHaveProperty('fullOutputPath');
+            expect(atLimit.data.pageDiff).toBe(probe.data.pageDiff);
+            expect(atLimit.replyBytes).toBe(INLINE_TEXT_LIMIT);
+
+            // One more character: the result no longer fits beside the diff.
+            // The extension's own check (the result alone, 50,000 bytes at
+            // most) let it through, so the app files the result's own JSON.
+            const over = await evalWithReply(tabId, `"x".repeat(${(fits + 1).toString()})`);
+            expect(over.data).not.toHaveProperty('result');
+            expect(over.data.method).toBe('eval');
+            expect(String(over.data.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-javascript_tool-\d+(-\d+)?\.json$/);
+            expect(over.data.fullOutputBytes).toBe(fits + 1 + 29);
+            expect(over.data.fullOutputTruncated).toBe(false);
+            expect(over.data.pageDiff).toBe(probe.data.pageDiff);
+            expect(over.replyBytes).toBeLessThanOrEqual(INLINE_TEXT_LIMIT);
         });
     });
 });

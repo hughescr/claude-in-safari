@@ -895,10 +895,12 @@ unchanged. The saved file is named after the screenshot's `imageId`.
 
 MCP clients refuse a tool reply of more than about 25,000 tokens, so every
 reply carries at most `ToolDispatcher.maxInlineTextBytes` = **50,000 bytes of
-result text**: the UTF-8 bytes of the result's JSON exactly as `MCPServer`
-encodes it into the reply's text block(s) (`MCPServer.jsonData`, the one reply
-encoder), without an image `dataUrl` that the lifter moves into an image block
-(images have their own budget; see
+result text in total**: the UTF-8 bytes of the reply's JSON exactly as
+`MCPServer` encodes it into the reply's text block(s) (`MCPServer.jsonData`,
+the one reply encoder) — the result's own fields together with the
+dispatcher's [activity report](#result-data-console-and-request-activity) and
+[page diff](#result-data-page-diff) — without an image `dataUrl` that the
+lifter moves into an image block (images have their own budget; see
 [Result data: inline image limit](#result-data-inline-image-limit)). The limit
 applies to all 15 tools, to single calls and `browser_batch` steps alike, and
 to native-bridge results too: every successful result goes through
@@ -908,10 +910,11 @@ mirrors the constant for the extension, which uses it only to decide when to
 attach the side channel below; `tests/contract/inline-limits-parity.test.ts`
 fails if the two (or the two copies of `FULL_OUTPUT_MAX`) differ.
 
-A result at or under the limit is sent byte for byte unchanged. A result over
-it is not sent, not even in part: it is saved to a file, and the reply
-carries in its place only the **retained fields** of the result plus the
-fields below. The one exception: before filing, the dispatcher costs that
+A result that fits beside the call's activity report and page diff (what
+they leave of the 50,000 bytes; see below) is sent byte for byte unchanged.
+A result that does not is not sent, not even in part: it is saved to a file,
+and the reply carries in its place only the **retained fields** of the result
+plus the fields below. The one exception: before filing, the dispatcher costs that
 stand-in with a worst-case `fullOutputPath` (the store's directory and the
 longest name a save can get) and no file; a result that costs no more than
 its stand-in is sent unchanged, since filing it would save nothing, and no
@@ -928,7 +931,12 @@ and the diff then always has room for one of its forms. That one exception
 above is the only way a reply's text can run past 50,000 bytes. So a result
 that fits the limit on its own, such as a `javascript_tool` value the
 extension did not file, can still be filed by the app when the report and
-the diff take room.
+the diff take room. For example, a `javascript_tool` call that changes
+nothing has the `pageDiff` `(no changes when the call returned)`, 49 bytes
+with its key (`,"pageDiff":"…"`); its result `{"result":"…","method":"eval"}`
+is a string value's characters plus 29 bytes, so with no activity report a
+value of up to 49,922 ASCII characters stays inline and one of 49,923 is
+filed.
 
 | Field                 | Type    | Meaning |
 |-----------------------|---------|---------|
@@ -1512,18 +1520,53 @@ ran:
   timeout). A request the page aborted (`AbortError`: `AbortController.abort()`
   on a fetch, `abort()` on an XHR) is not a failure; a fetch aborted with a
   reason of the page's own rejects with that reason and is counted. Nor is a
-  request that ended while its page was unloading (a link followed or a reload
-  cancels the old document's pending requests): such a request's `error` is
-  recorded as `AbortError: the page was unloading: <its own error>`, which
-  `read_network_requests` also shows. The page counts as unloading from a
-  trusted `pagehide` fired at the window until a trusted `pageshow` (a page
-  restored from the back/forward cache); a synthetic event dispatched by page
-  script, or one fired at an element, never marks it. Only a request that
-  ended with no response is rewritten: an XHR that ended by `error` with
-  status 0, or a fetch rejected with a network failure. A request that timed
-  out by its own timer (an XHR `timeout`, a `TimeoutError` such as from
-  `AbortSignal.timeout`), one the page aborted, and a fetch that threw
-  synchronously keep their own error, and a timeout is reported.
+  request its page's unloading cancelled (a link followed, a reload or a
+  `navigate` cancels the old document's pending requests): such a request's
+  `error` is re-recorded as `AbortError: the page was unloading: <its own
+  error>`, which `read_network_requests` also shows. Only a request that
+  ended with no response is re-recorded: an XHR that ended by `error` with
+  status 0, or a fetch that failed with no response. A request that timed out
+  by its own timer (an XHR `timeout`, a `TimeoutError` such as from
+  `AbortSignal.timeout`) and one the page aborted keep their own error, and a
+  timeout is reported.
+
+  **How a cancelled request is told apart.** Safari (measured in 27.2) fails
+  the old page's pending requests when the navigation starts (a fetch rejects
+  `TypeError: Load failed`, an XHR fires `error` with status 0, the same as a
+  network failure) and hides the page only when the new page commits: a
+  trusted `pagehide` 1 to 26 ms later, or as long after as the new page's
+  server takes to answer. A same-site navigation fires `beforeunload` about
+  1 ms before the failure; a cross-site one fires none. So when the request
+  fails nothing yet says why, and the decision is made when the page is
+  hidden, never from the error's text. The content script (in its isolated
+  world, where a page cannot forge `isTrusted` or wrap the listener) sends
+  the background a notice on each trusted `pagehide` fired at the window (the
+  at-target phase; Safari fires it with the document as `target`), and the
+  background re-records every request of that tab that ended with no
+  response in the 10 s (`UNLOAD_CANCEL_WINDOW_MS`) up to the notice
+  (`BufferStore.markUnloadCancelled`), by the times the entries carry (the
+  request's start plus its duration, on the same clock); one whose entry
+  arrives after the notice is re-recorded as it is received, and one that
+  ended after the notice (a page shown since, or the next page) is not
+  touched. A synthetic `pagehide` dispatched by page script, or one seen
+  from a descendant, changes nothing, and a page script cannot send the
+  notice (the trampoline relays only captured entries, and a message from
+  the page world has no sender tab).
+
+  What this cannot tell apart:
+
+  - a request that really failed with no response (a network error, a CORS
+    refusal, a fetch a page wrapper made throw synchronously) in the 10 s
+    before its page was hidden is re-recorded as cancelled, so it is not
+    reported;
+  - a request cancelled by a navigation whose new page commits more than 10 s
+    later is reported as failed;
+  - a report read between the failure and the `pagehide` includes the
+    cancelled request: an acting call whose "after" read comes before the old
+    page is hidden (a click on a link with no `wait` after it, when the new
+    page is slow to answer);
+  - a navigation that does not replace the page (a download, a `204`
+    answer) fires no `pagehide`, so any request it cancelled is reported.
 
 Each field appears only when it has an entry; with nothing to report there
 is no field. A tab's value is `{entries, total?, note?}`: `entries` are the

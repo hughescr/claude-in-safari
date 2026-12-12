@@ -193,9 +193,11 @@ hermetic:
   `navigate` returns (the page logs it from a script in its `<head>`). The
   unload case follows a link while the page's fetch of a path the fixture
   server never answers is pending, and asserts the cancelled request is not
-  reported as failed; it depends on Safari rejecting that fetch after
-  `pagehide` (the network shim then records `AbortError: the page was
-  unloading: …`), or never delivering the rejection.
+  reported as failed. Safari rejects that fetch when the navigation starts and
+  hides the page (`pagehide`) a few milliseconds later; it depends on the
+  content script's page-hidden notice reaching the background after the
+  failed entry and within the 1 s `wait` (the background then re-records it
+  as `AbortError: the page was unloading: …`).
 
 ## Layout
 

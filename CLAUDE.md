@@ -750,6 +750,19 @@ sandboxed-TCC permission model are documented in
   `failureActivitySleep`), and none at all after `browser_unavailable` /
   `mailbox_timeout` (`isTransportFailure`).
   The interval is per tab, not per MCP session. Reading changes no buffer.
+  A request its page's unloading cancelled is not a failure: Safari fails it
+  BEFORE the page's `pagehide`, so the page-world shim records its own error
+  and the content script decides, on a trusted at-target `pagehide`
+  (`watchUnload` in `src/extension/shims/dispatch.ts`, isolated world): it
+  sends the background a `{ kind: 'page-hidden' }` notice, and
+  `BufferStore.markUnloadCancelled` re-records the tab's no-response failures
+  that ended in the `UNLOAD_CANCEL_WINDOW_MS` (10 s) up to it, and any such
+  entry that arrives later, as `AbortError: the page was unloading: …`
+  (`endedLikeUnloadCancel` / `unloadCancelledError` in
+  `src/shared/network-entry.ts`, the ONE rule); never decide from the error
+  text. `shims/dispatch.ts` is in the page-world bundle too, so it must not
+  import a value from `shared` (the barrel pulls zod into the page world and
+  fails the build's injected-globals check).
   See `docs/PROTOCOL.md` "Result data: console and request activity".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,
   `ToolDispatcher.swift`, `IPCMailbox.swift`. The transport is now an

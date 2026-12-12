@@ -68,6 +68,23 @@ export interface CapturedPayload {
     entry:   CapturedConsoleMessage | CapturedNetworkRequest
 }
 
+/**
+ * What the content script sends the background when its page is hidden (a
+ * trusted `pagehide`): the background then re-records the requests the
+ * unloading cancelled (`BufferStore.markUnloadCancelled`). Only the content
+ * script sends it, and the trampoline never relays it, so a page cannot.
+ */
+export interface PageHiddenNotice {
+    kind: 'page-hidden'
+}
+
+const PAGE_HIDDEN_NOTICE: PageHiddenNotice = { kind: 'page-hidden' };
+
+/** Type guard for {@link PageHiddenNotice}. */
+export function isPageHiddenNotice(value: unknown): value is PageHiddenNotice {
+    return typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === PAGE_HIDDEN_NOTICE.kind;
+}
+
 /** Marker-wrapped postMessage envelope used by the page-world fallback. */
 interface MarkerEnvelope {
     [POSTMESSAGE_MARKER]: true
@@ -171,7 +188,7 @@ function findRuntime(): RuntimeLike | undefined {
  * rejection arrives after the caller has moved on, so it is swallowed here
  * and cannot be reported in-band.
  */
-function sendAndSwallow(runtime: RuntimeLike, payload: CapturedPayload): boolean {
+function sendAndSwallow(runtime: RuntimeLike, payload: CapturedPayload | PageHiddenNotice): boolean {
     try {
         const result = runtime.sendMessage(payload);
         if(isPromiseLike(result)) {
@@ -303,9 +320,18 @@ interface MessageChannelLike {
     port2: MessagePortLike
 }
 
+/** Slice of a `pagehide` event that {@link watchUnload} reads. */
+interface PageTransitionEventLike {
+    isTrusted?:  unknown
+    eventPhase?: unknown
+}
+
+/** A listener on the window: `message` or `pagehide`. */
+type WindowListener = (ev: MessageEventLike & PageTransitionEventLike) => void;
+
 interface WindowLike {
-    addEventListener:     (type: string, handler: (ev: MessageEventLike) => void) => void
-    removeEventListener?: (type: string, handler: (ev: MessageEventLike) => void) => void
+    addEventListener:     (type: string, handler: WindowListener, capture?: boolean) => void
+    removeEventListener?: (type: string, handler: WindowListener, capture?: boolean) => void
     postMessage?:         (msg: unknown, target: string, transfer?: unknown[]) => void
     location?:            { origin?: unknown }
     MessageChannel?:      new () => MessageChannelLike
@@ -414,6 +440,9 @@ export function installPageWorldPortReceiver(
  *      that arrive before the port handshake or on environments without
  *      `MessageChannel`.
  *
+ * It also watches the page being hidden ({@link watchUnload}), so that the
+ * requests its unloading cancels are not recorded as failures.
+ *
  * Returns a teardown function (mostly for tests; in production the listener
  * lives for the content script's lifetime).
  */
@@ -431,6 +460,7 @@ export function installPostMessageTrampoline(
         // skip silently rather than re-broadcasting.
         return noop;
     }
+    const unwatchUnload = watchUnload(target, runtime);
 
     // M3: if MessageChannel is available, create a channel and send port1 to
     // the page world. The page world's installPageWorldPortReceiver() will
@@ -527,6 +557,7 @@ export function installPostMessageTrampoline(
     return () => {
         removed = true;
         portTeardown?.();
+        unwatchUnload();
         // Actually detach from the underlying event target. In production
         // (the SW's content-script lifetime) this is largely cosmetic —
         // listeners get reaped when the world tears down — but in tests
@@ -535,6 +566,62 @@ export function installPostMessageTrampoline(
         if(typeof target.removeEventListener === 'function') {
             target.removeEventListener('message', handler);
         }
+    };
+}
+
+/** `Event.AT_TARGET`: the phase of a `pagehide` seen by a listener on the window. */
+const AT_TARGET = 2;
+
+/**
+ * True for a `pagehide` the browser fired at the window: trusted (a page
+ * script's synthetic event is not) and in the at-target phase. The browser
+ * fires it at the window with the document as `target` (the HTML "legacy
+ * target override"), so `target` is never the window; an event a listener on
+ * the window sees from a descendant is in the capture or bubble phase
+ * instead. Read in the content script's isolated world, where a page cannot
+ * redefine `isTrusted` or wrap the listener.
+ */
+function firedAtWindow(ev: PageTransitionEventLike): boolean {
+    return ev.isTrusted === true && ev.eventPhase === AT_TARGET;
+}
+
+/**
+ * Tell the background when the page is hidden, so the requests its
+ * unloading cancelled are not recorded as failures.
+ *
+ * Measured in Safari 27.2 (macOS 27.2) with a pending `fetch` and a pending
+ * XHR, for `location.href`, a scripted link `click()`, a native click on the
+ * link, and `tabs.update` (the `navigate` tool), same-site and cross-site:
+ * the request fails FIRST (fetch rejects `TypeError: Load failed`, XHR fires
+ * `error` with status 0), then, 1 to 26 ms later (1.5 s when the next page's
+ * server was slow to answer), a trusted `pagehide` (`persisted: true`) and
+ * `visibilitychange`; no `unload`. A same-site navigation fires a trusted
+ * `beforeunload` about 1 ms before the failure; a cross-site one fires none.
+ * So nothing in the page says "unloading" when the request fails, and its
+ * entry has normally been relayed by the time `pagehide` fires.
+ *
+ * So on each trusted `pagehide` fired at the window ({@link firedAtWindow})
+ * the content script sends the background a {@link PageHiddenNotice},
+ * synchronously in the handler, and the background re-records the tab's
+ * requests that ended like an unload cancel shortly before it
+ * (`BufferStore.markUnloadCancelled`), including any whose entry arrives
+ * after the notice. A page cannot wrap or forge this: the isolated world has
+ * its own `addEventListener` and `isTrusted`. A window whose
+ * `addEventListener` throws anyway is not watched. Returns the teardown.
+ */
+function watchUnload(target: WindowLike, runtime: RuntimeLike): () => void {
+    const onHide: WindowListener = (ev) => {
+        if(firedAtWindow(ev)) {
+            sendAndSwallow(runtime, PAGE_HIDDEN_NOTICE);
+        }
+    };
+    try {
+        target.addEventListener('pagehide', onHide, true);
+    } catch{
+        return noop;
+    }
+    return () => {
+        target.removeEventListener?.('pagehide', onHide, true);
     };
 }
 

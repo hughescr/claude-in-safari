@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { type PageEnv, setupPageEnv } from '../../helpers/page-env';
 import {
     type CapturedConsoleMessage,
+    type CapturedNetworkRequest,
     type CapturedPayload,
     dispatchCaptured,
     installPageWorldPortReceiver,
     installPostMessageTrampoline,
+    isCapturedPayload,
+    isPageHiddenNotice,
     PORT_SETUP_MARKER,
     POSTMESSAGE_MARKER
 } from '@/extension/shims';
@@ -249,6 +252,116 @@ describe('installPostMessageTrampoline', () => {
         };
         env.window._emitMessage({ [POSTMESSAGE_MARKER]: true, payload });
         expect(env.runtime?._sent).toHaveLength(0);
+    });
+});
+
+// ─── the page unloading ───────────────────────────────────────────────────────
+//
+// Measured in Safari 27.2 (macOS 27.2), a page with a pending fetch / XHR that
+// navigates away (`location.href`, a link click, a native click, `tabs.update`):
+// the request fails first (fetch `TypeError: Load failed`, XHR `error` with
+// status 0), then 1 to 26 ms later (1.5 s with a slow next page) a trusted
+// `pagehide`, fired at the window with the document as `target`, so a window
+// listener sees it in the at-target phase (2). So the entry normally reaches
+// the trampoline (and the background) before `pagehide`; the trampoline relays
+// it as it is, and the notice it sends on `pagehide` has the background
+// re-record it (`tests/unit/background/buffers.test.ts`, "markUnloadCancelled").
+
+describe('installPostMessageTrampoline — the page unloading', () => {
+    let env: PageEnv;
+    let teardown: () => void;
+
+    beforeEach(() => {
+        env = setupPageEnv({ withRuntime: true });
+        teardown = installPostMessageTrampoline();
+    });
+
+    afterEach(() => {
+        teardown();
+        env.restore();
+        _resetPageWorldPortForTest();
+    });
+
+    function relayRequest(entry: Partial<CapturedNetworkRequest>): void {
+        const payload: CapturedPayload = {
+            kind:    'captured',
+            channel: 'network',
+            entry:   { t: 1000, durationMs: 5, type: 'fetch', method: 'GET', url: '/hang', ...entry },
+        };
+        env.window._emitMessage({ [POSTMESSAGE_MARKER]: true, payload });
+    }
+
+    function relayedErrors(): (string | undefined)[] {
+        return (env.runtime?._sent ?? [])
+            .filter(isCapturedPayload)
+            .map(p => (p.entry as CapturedNetworkRequest).error);
+    }
+
+    function notices(): number {
+        return (env.runtime?._sent ?? []).filter(isPageHiddenNotice).length;
+    }
+
+    it('relays the failure as it is, then sends the page-hidden notice on the trusted pagehide (the measured order)', () => {
+        relayRequest({ error: 'TypeError: Load failed' });
+        env.window._emitPageTransition('pagehide');
+        expect(env.runtime?._sent).toEqual([
+            expect.objectContaining({ kind: 'captured', entry: expect.objectContaining({ error: 'TypeError: Load failed' }) }),
+            { kind: 'page-hidden' },
+        ]);
+    });
+
+    it('relays every entry as it is: the trampoline never rewrites an error', () => {
+        env.window._emitPageTransition('pagehide');
+        relayRequest({ error: 'TypeError: Load failed' });
+        relayRequest({ type: 'xhr', status: 0, error: 'network error' });
+        expect(relayedErrors()).toEqual(['TypeError: Load failed', 'network error']);
+    });
+
+    it('sends a notice for each trusted pagehide (a page restored from the back/forward cache can be hidden again)', () => {
+        env.window._emitPageTransition('pagehide');
+        env.window._emitPageTransition('pageshow');
+        env.window._emitPageTransition('pagehide');
+        expect(notices()).toBe(2);
+    });
+
+    it('ignores a pagehide a page script dispatched (not trusted): no notice', () => {
+        env.window._emitPageTransition('pagehide', { isTrusted: false });
+        relayRequest({ error: 'TypeError: Load failed' });
+        expect(notices()).toBe(0);
+        expect(relayedErrors()).toEqual(['TypeError: Load failed']);
+    });
+
+    it('ignores a pagehide seen from a descendant (capture phase)', () => {
+        env.window._emitPageTransition('pagehide', { eventPhase: 1 });
+        expect(notices()).toBe(0);
+    });
+
+    it('never relays a page-hidden notice a page posts as a marker-tagged message', () => {
+        env.window._emitMessage({ [POSTMESSAGE_MARKER]: true, payload: { kind: 'page-hidden' } });
+        expect(env.runtime?._sent).toEqual([]);
+    });
+
+    it('is no longer watched after the teardown', () => {
+        expect(env.window._pageListenerCount()).toBe(1);
+        teardown();
+        expect(env.window._pageListenerCount()).toBe(0);
+        env.window._emitPageTransition('pagehide');
+        expect(notices()).toBe(0);
+    });
+
+    it('still relays captures when addEventListener throws for pagehide', () => {
+        teardown();
+        const add = env.window.addEventListener;
+        env.window.addEventListener = (type, handler) => {
+            if(type === 'pagehide') {
+                throw new Error('refused');
+            }
+            add(type, handler);
+        };
+        teardown = installPostMessageTrampoline();
+        expect(env.window._pageListenerCount()).toBe(0);
+        relayRequest({ error: 'TypeError: Load failed' });
+        expect(relayedErrors()).toEqual(['TypeError: Load failed']);
     });
 });
 

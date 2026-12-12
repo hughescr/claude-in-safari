@@ -12,7 +12,6 @@ import {
     redactUrl,
     REDACTED_PLACEHOLDER
 } from '@/extension/shims';
-import { isPageAbortError } from '@/shared';
 // `findCleanCutPoint` (the network shim's and `get_page_text`'s UTF-8 cut)
 // lives in `src/utils`; tested directly here for the capture-path cases.
 import { findCleanCutPoint } from '@/utils';
@@ -2108,12 +2107,12 @@ describe('H5 — XHR retry does not double-dispatch via stale loadend listener',
 
 // ─── a request that ends while the page is unloading ─────────────────────────
 //
-// The shim watches `pagehide` / `pageshow` on the window it is installed on.
-// A real, browser-dispatched event cannot be built in a test, so these tests
-// install over a fake window that carries its own `Event` class, the way the
-// shim reads every other native: from the target realm. The fake class has an
-// own `isTrusted` and a prototype `target` getter that rejects anything that
-// is not one of its instances, as the real ones do.
+// The page-world shim records a request's own error and nothing else: the
+// content script's trampoline and the background decide that the page's
+// unloading cancelled it (`tests/unit/shims/dispatch.test.ts`,
+// `tests/unit/background/buffers.test.ts`). These tests install over a fake
+// window that delivers `pagehide` as the browser does (trusted, at-target
+// phase; measured in Safari 27.2) and refuses listeners as a page wrapper can.
 
 const WINDOW_REALM_NATIVES = [
     'Request', 'Response', 'Headers', 'URL', 'Promise', 'ReadableStream', 'ReadableStreamDefaultReader',
@@ -2124,29 +2123,10 @@ type Listener = (event: unknown) => void;
 
 interface FakeWindow {
     target:        Record<string, unknown>
-    /** Deliver a `type` event to the window's capture listeners, as the browser (`trusted`) or a page script (not) would. */
-    fire:          (type: string, options?: { trusted?: boolean, at?: unknown }) => void
+    /** Deliver a trusted `type` event to the window's listeners, as the browser would. */
+    fire:          (type: string) => void
     /** Number of listeners currently registered. */
     listenerCount: () => number
-}
-
-/** What each fake event's `target` getter returns; a key is what makes an object a genuine fake `Event`. */
-const fakeEventTargets = new WeakMap<object, unknown>();
-
-class FakeEvent {
-    public readonly isTrusted: boolean;
-
-    public constructor(trusted: boolean, at: unknown) {
-        this.isTrusted = trusted;
-        fakeEventTargets.set(this, at);
-    }
-
-    public get target(): unknown {
-        if(!fakeEventTargets.has(this)) {
-            throw new TypeError('Illegal invocation');
-        }
-        return fakeEventTargets.get(this);
-    }
 }
 
 function makeFakeWindow(options: { throwOnAdd?: string } = {}): FakeWindow {
@@ -2155,7 +2135,6 @@ function makeFakeWindow(options: { throwOnAdd?: string } = {}): FakeWindow {
     for(const name of WINDOW_REALM_NATIVES) {
         target[name] = (globalThis as Record<string, unknown>)[name];
     }
-    target.Event = FakeEvent;
     target.addEventListener = (type: string, listener: Listener): void => {
         if(type === options.throwOnAdd) {
             throw new Error('page wrapper refuses');
@@ -2167,10 +2146,9 @@ function makeFakeWindow(options: { throwOnAdd?: string } = {}): FakeWindow {
     };
     return {
         target,
-        fire: (type, { trusted = true, at = target } = {}) => {
-            const event = new FakeEvent(trusted, at);
+        fire: (type) => {
             for(const listener of listeners.get(type) ?? []) {
-                listener(event);
+                listener({ type, isTrusted: true, eventPhase: 2 });
             }
         },
         listenerCount: () => [...listeners.values()].reduce((sum, list) => sum + list.length, 0),
@@ -2197,38 +2175,30 @@ describe('installNetworkShim — a request that ends while the page is unloading
         fetch: (input: unknown, init?: unknown) => Promise<unknown>
     }
 
-    /** Install over `win` with a `fetch` that does `inner`, run `events`, call it, and return the recorded `error`. */
-    async function fetchError(
-        inner: () => Promise<unknown>,
-        events: readonly (() => void)[]
-    ): Promise<string | undefined> {
+    /** Install over `win` with a `fetch` that does `inner`, fire `events`, call it, and return the recorded `error`. */
+    async function fetchError(inner: () => Promise<unknown>, events: readonly string[]): Promise<string | undefined> {
         win.target.fetch = inner;
         teardown = installNetworkShim(win.target);
-        for(const event of events) {
-            event();
+        for(const type of events) {
+            win.fire(type);
         }
         const slot = win.target as unknown as FetchSlot;
         try {
             await slot.fetch('https://api.example.com/pending');
         } catch{
-            // expected: the page sees the rejection or synchronous throw unchanged
+            // expected: the page sees the rejection unchanged
         }
         await flushUntilPosted(env, 1);
         return readPosted(env).at(-1)?.entry.error;
     }
 
-    const rejectWith = (reason: Error) => () => Promise.reject(reason);
-    const hide = (): void => {
-        win.fire('pagehide');
-    };
-
-    /** Install over `win` with a fake XHR that ends with status 0 by `endEvent`, run `events`, send, and return the recorded `error`. */
-    function xhrError(endEvent: string | undefined, events: readonly (() => void)[]): string | undefined {
+    /** Install over `win` with a fake XHR that ends with status 0 by `endEvent`, fire `events`, send, and return the recorded `error`. */
+    function xhrError(endEvent: string | undefined, events: readonly string[]): string | undefined {
         const fake = makeFakeXhrCtor();
         win.target.XMLHttpRequest = fake.ctor;
         teardown = installNetworkShim(win.target);
-        for(const event of events) {
-            event();
+        for(const type of events) {
+            win.fire(type);
         }
         const xhr = new (win.target as unknown as { XMLHttpRequest: new() => FakeXhr }).XMLHttpRequest();
         xhr.status = 0;
@@ -2238,94 +2208,17 @@ describe('installNetworkShim — a request that ends while the page is unloading
         return readPosted(env).at(-1)?.entry.error;
     }
 
-    it('is recorded as an abort that says why, keeping the original error', async () => {
-        const error = await fetchError(rejectWith(new TypeError('Load failed')), [hide]);
-        expect(error).toBe('AbortError: the page was unloading: TypeError: Load failed');
-        expect(isPageAbortError(error ?? '')).toBe(true);
+    it('records a rejected fetch with its own error, also after a trusted pagehide', async () => {
+        expect(await fetchError(() => Promise.reject(new TypeError('Load failed')), ['pagehide'])).toBe('TypeError: Load failed');
     });
 
-    it('keeps its own error when the page had not been hidden', async () => {
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [])).toBe('TypeError: Load failed');
+    it('records an XHR that ended by error with status 0 with its own error, also after a trusted pagehide', () => {
+        expect(xhrError(undefined, ['pagehide'])).toBe('network error');
     });
 
-    it('keeps its own error once the page is shown again (restored from the back/forward cache)', async () => {
-        const show = (): void => {
-            win.fire('pageshow');
-        };
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [hide, show])).toBe('TypeError: Load failed');
-    });
-
-    it('does not rewrite an abort the page made itself', async () => {
-        const error = await fetchError(rejectWith(new DOMException('The operation was aborted.', 'AbortError')), [hide]);
-        expect(error).toBe('AbortError: The operation was aborted.');
-    });
-
-    it('keeps a TimeoutError (an AbortSignal.timeout) as the request failure it is', async () => {
-        const error = await fetchError(rejectWith(new DOMException('The operation timed out.', 'TimeoutError')), [hide]);
-        expect(error).toBe('TimeoutError: The operation timed out.');
-    });
-
-    it('keeps the error of a fetch that threw synchronously', async () => {
-        const error = await fetchError(() => {
-            throw new TypeError('Invalid value');
-        }, [hide]);
-        expect(error).toBe('TypeError: Invalid value');
-    });
-
-    it('records an XHR that ended by error with status 0 as an abort that says why', () => {
-        expect(xhrError(undefined, [hide])).toBe('AbortError: the page was unloading: network error');
-    });
-
-    it('keeps the timeout error of an XHR that timed out by its own timer', () => {
-        expect(xhrError('timeout', [hide])).toBe('TimeoutError: the request timed out');
-    });
-
-    it('keeps the abort error of an XHR the page aborted', () => {
-        expect(xhrError('abort', [hide])).toBe('AbortError: the request was aborted');
-    });
-
-    it('ignores a pagehide a page script dispatched (not trusted)', async () => {
-        const forged = (): void => {
-            win.fire('pagehide', { trusted: false });
-        };
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [forged])).toBe('TypeError: Load failed');
-    });
-
-    it('ignores a pagehide fired at a descendant and seen in the capture phase', async () => {
-        const fromDescendant = (): void => {
-            win.fire('pagehide', { at: {} });
-        };
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [fromDescendant])).toBe('TypeError: Load failed');
-    });
-
-    it('ignores an untrusted pageshow, so it cannot clear a real unload', async () => {
-        const forgedShow = (): void => {
-            win.fire('pageshow', { trusted: false });
-        };
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [hide, forgedShow]))
-            .toBe('AbortError: the page was unloading: TypeError: Load failed');
-    });
-
-    it('ignores every event when the realm has no Event to read a target through', async () => {
-        Reflect.deleteProperty(win.target, 'Event');
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [hide])).toBe('TypeError: Load failed');
-    });
-
-    it('still installs fetch and XHR capture when addEventListener throws for pagehide', async () => {
+    it('adds no listener to the window, so a page wrapping addEventListener cannot stop it installing', async () => {
         win = makeFakeWindow({ throwOnAdd: 'pagehide' });
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [])).toBe('TypeError: Load failed');
-        teardown?.();
+        expect(await fetchError(() => Promise.reject(new TypeError('Load failed')), [])).toBe('TypeError: Load failed');
         expect(win.listenerCount()).toBe(0);
-        expect(xhrError(undefined, [])).toBe('network error');
-    });
-
-    it('is no longer watched after the teardown', async () => {
-        teardown = installNetworkShim(win.target);
-        expect(win.listenerCount()).toBe(2);
-        hide();
-        teardown();
-        teardown = undefined;
-        expect(win.listenerCount()).toBe(0);
-        expect(await fetchError(rejectWith(new TypeError('Load failed')), [])).toBe('TypeError: Load failed');
     });
 });
