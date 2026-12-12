@@ -91,6 +91,16 @@ BUN_CONFIG_PATH=./e2e/bunfig.toml bun test ./e2e \
 pass them explicitly. `--seed 1` gives the deterministic order that the
 bunfig's `randomize = false` declares. See `e2e/bunfig.toml`.)
 
+### Reading the log
+
+Each test prints `▶ <name>` when it starts and `✓`/`✗ <name> (<ms>ms)` when it
+ends. Indented `↳` lines between them say what the harness did: a tab
+opened, reused or closed; a page load, with the milliseconds from `navigate`
+until the page was ready; a front-app switch, with its milliseconds. At the end
+of a run the preload prints a timing summary: the time in tests, in front-app
+switches (and how many foreground probes needed no switch), in page loads, and
+the 10 slowest tests.
+
 ### Pointing at a non-default binary
 
 By default the suite spawns
@@ -125,10 +135,16 @@ hermetic:
   foreground themselves (Safari, then Finder) and prove delivery, and which
   path delivered it, via a **page side-effect** read-back (the event logs and
   counters the fixtures record, including `isTrusted`), never the tool return
-  value alone. A foreground switch counts only once the frontmost process AND
-  the owner of the topmost on-screen window (what the product's mouse
-  predicate reads) agree on two reads in a row; otherwise the test fails as a
-  "foreground switch failed", never as a wrong-path assertion. Keyboard cases
+  value alone. Before acting, every such test proves its foreground with one
+  probe (one `osascript` that reads both the frontmost process and the owner of
+  the topmost on-screen window, what the product's mouse predicate reads); only
+  when the probe does not already show the wanted state does it switch the app,
+  and a switch counts only once both facts agree on two reads in a row;
+  otherwise the test fails as a "foreground switch failed", never as a
+  wrong-path assertion. The tests of each foreground state are registered in a
+  `describe` of their own (nested in their shared page's `describe`, where they
+  have one), so one state's tests run together and the app switches about once
+  per block, not once per test. Keyboard cases
   click the field with Safari frontmost first (a script `focus()` sets
   `document.activeElement` but need not give the page the OS keyboard focus), then switch, and on failure print
   the page's focus state and key log.
@@ -184,7 +200,8 @@ e2e/
                            with a window.__e2eReset() on the pages tests share
     preflight.ts           preflight stages + failure categories + remediation
     context.ts             getClient/getBaseUrl/withTab + gatedDescribe/gatedIt/
-                           gatedItUnless + foreground control
+                           gatedItUnless + foreground control (ensureForeground)
+    timing.ts              the ↳ timing lines and the end-of-run timing summary
     assertions.ts          expectOk/expectToolError/pollUntil/readBack* helpers
     page.ts                waitForTitle/refByElementId/NEVER_ISSUED_REF + shared
                            poll budgets

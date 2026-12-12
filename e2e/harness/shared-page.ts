@@ -10,7 +10,8 @@
  * How a test gets its tab ({@link SharedPage.run}):
  *   - The FIRST test of the group (whichever the seeded shuffle runs first)
  *     opens a tab, navigates it to the page and waits until the page is
- *     loaded ({@link pageCheck}).
+ *     loaded ({@link pageCheck}); the time from `navigate` until then is
+ *     logged and counted (`harness/timing.ts`).
  *   - Every later test checks, in one `javascript_tool` call, that the tab
  *     still shows that loaded page (`readyState` complete, the title, the
  *     path, and the group's own `ready` expression), and, for a page that
@@ -43,12 +44,19 @@
  *   - Tests that navigate the tab, depend on how a load starts (console /
  *     network buffers, load state, refs of a new document), or open other
  *     tabs keep their own tab (`withTab`).
+ *   - Tests that need a particular front app (Safari or Finder) go in a
+ *     nested `describe` per front app inside the group's block (the nested
+ *     blocks share the group's page). Bun runs each `describe` contiguously,
+ *     so the front app changes about once per nested block instead of once
+ *     per test; each test still proves its foreground first
+ *     (`ensureForeground` in `harness/context.ts`).
  */
 
 import { afterAll, expect } from 'bun:test';
 import { pollUntil, readBackString } from './assertions';
-import { closeTab, getBaseUrl, openTab, topLevelSkipReason, ts } from './context';
+import { closeTab, getBaseUrl, navigateTab, openTab, topLevelSkipReason } from './context';
 import { READY_POLL } from './page';
+import { breadcrumb, elapsedMs, recordPageLoad } from './timing';
 
 /** What a group loads, and how it knows the page is ready. */
 export interface SharedPageSpec {
@@ -113,22 +121,24 @@ export function sharedPage(spec: SharedPageSpec): SharedPage {
         }
     }
 
-    /** Open a new tab on the page and wait until it is loaded. */
+    /** Open a new tab on the page and wait until it is loaded; log the time from `navigate` until ready. */
     async function load(): Promise<number> {
         await close();
-        const opened = await openTab(url());
+        const opened = await openTab();
         tabId = opened;
+        const started = performance.now();
+        await navigateTab(opened, url());
         await pollUntil(
             async () => (await readBackString(opened, `(${check}) ? "ready" : ""`)) === 'ready',
             READY_POLL
         );
+        recordPageLoad(opened, spec.path, elapsedMs(started));
         return opened;
     }
 
     /** Check the tab still shows the loaded page, and reset it. */
     async function reuse(open: number): Promise<void> {
-        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
-        console.error(`[${ts()}]   ↳ tab ${open.toString()} reused (${spec.path})`);
+        breadcrumb(`tab ${open.toString()} reused (${spec.path})`);
         const state = await readBackString(open, `(${check}) ? ${prepare} : "not the loaded page: " + ${PAGE_STATE}`);
         expect(state, `shared page ${spec.path}: the earlier tests left it in this state`).toBe('reset');
     }

@@ -470,45 +470,66 @@ function swatchHtml(url: URL): string {
     );
 }
 
-/** `count` paragraphs of 88 ASCII characters each (`innerText` adds a blank line between them). */
-function bigParagraphs(count: number): string {
-    return Array.from(
-        { length: count },
-        (_, i) => `<p>Paragraph ${i.toString().padStart(5, '0')}: the quick brown fox jumps over the lazy dog, again and again and again.</p>`
-    ).join('\n');
+/** The words the big pages' paragraphs repeat. */
+const BIG_FILLER = ' the quick brown fox jumps over the lazy dog, again and again and again.';
+
+/**
+ * `count` paragraphs of exactly `chars` ASCII characters each, numbered
+ * ("Paragraph 00000: the quick brown fox …", ending in "."). `innerText` adds a
+ * blank line between them, so each adds `chars + 2` bytes of page text. A
+ * `read_page` node's name is its first 80 characters plus "…" (`chars` is
+ * always more than 80 here), so each paragraph adds about 168 characters of
+ * tree JSON, whatever `chars` is: the tree grows with the paragraph COUNT, the
+ * text with count × chars.
+ */
+function bigParagraphs(count: number, chars: number): string {
+    const filler = BIG_FILLER.repeat(Math.ceil(chars / BIG_FILLER.length));
+    return Array.from({ length: count }, (_, i) => {
+        const text = `Paragraph ${i.toString().padStart(5, '0')}:${filler}`.slice(0, chars - 1);
+        return `<p>${text}.</p>`;
+    }).join('\n');
+}
+
+/** A big page: the title, an `<h1>` holding `marker` (first in document order), then {@link bigParagraphs}. */
+function bigPageHtml(title: string, marker: string, count: number, chars: number): string {
+    return htmlDoc(title, '', `<h1>${marker}</h1>\n${bigParagraphs(count, chars)}`);
 }
 
 /**
- * /bigpage — about 4.5 MB of visible text: 50,000 paragraphs of 88 ASCII
- * characters each. Big enough that a `read_page` / `get_page_text` full output
- * is several MB, so the multi-MB response really crosses Safari native
- * messaging and the extension → app transport. The text fits the 5,000,000-byte
- * `get_page_text` file cap; the `read_page` tree (50,000 nodes, well over
- * 5,000,000 characters of JSON) does not. The stable on-page marker is the
- * literal text "BIGPAGE_MARKER" in the heading (first in document order).
+ * /bigpage — about 4.5 MB of visible text in 12,000 paragraphs of 373 ASCII
+ * characters (12,000 × 375 bytes of text). The text is big enough that a
+ * `get_page_text` full output is several MB (and fits the 5,000,000-byte file
+ * cap), so the multi-MB response really crosses Safari native messaging and the
+ * extension → app transport; the `read_page` tree (12,000 nodes, about
+ * 2,000,000 characters of JSON: twice the 1,000,000 bytes the tests ask of it)
+ * is multi-MB too, and under the 5,000,000-character tree cap. Few elements,
+ * so it loads, lays out and walks quickly. Used by the `get_page_text` and
+ * `read_page` file tests (`dom-read`) and the batch of two large reads
+ * (`batch`). Marker: "BIGPAGE_MARKER".
  */
-const BIGPAGE_MARKER = 'BIGPAGE_MARKER';
-const BIGPAGE_PARAGRAPHS = 50_000;
-const BIGPAGE_HTML = htmlDoc(
-    'E2E Big Page',
-    '',
-    `<h1>${BIGPAGE_MARKER}</h1>
-${bigParagraphs(BIGPAGE_PARAGRAPHS)}`
-);
+export const BIGPAGE_PARAGRAPHS = 12_000;
+const BIGPAGE_HTML = bigPageHtml('E2E Big Page', 'BIGPAGE_MARKER', BIGPAGE_PARAGRAPHS, 373);
 
 /**
- * /hugepage — more than 5,000,000 bytes of visible ASCII text: 60,000
- * paragraphs of 88 characters each (≥ 5.28 MB), so a `get_page_text` file is
- * cut at exactly the 5,000,000-byte cap. Marker: "HUGEPAGE_MARKER".
+ * /bigtreepage — the same ~4.5 MB of visible text as /bigpage (36,000
+ * paragraphs of 123 ASCII characters: 36,000 × 125 bytes), so a
+ * `get_page_text` file fits its 5,000,000-byte cap, but a `read_page` tree that
+ * does NOT fit its 5,000,000-character cap: 36,000 nodes of about 168
+ * characters, about 6,050,000 (the cap is reached at about 29,700). For the
+ * batch whose response exceeds 16 MiB, which needs both. Marker:
+ * "BIGTREEPAGE_MARKER".
  */
-const HUGEPAGE_MARKER = 'HUGEPAGE_MARKER';
-const HUGEPAGE_PARAGRAPHS = 60_000;
-const HUGEPAGE_HTML = htmlDoc(
-    'E2E Huge Page',
-    '',
-    `<h1>${HUGEPAGE_MARKER}</h1>
-${bigParagraphs(HUGEPAGE_PARAGRAPHS)}`
-);
+export const BIGTREEPAGE_PARAGRAPHS = 36_000;
+const BIGTREEPAGE_HTML = bigPageHtml('E2E Big Tree Page', 'BIGTREEPAGE_MARKER', BIGTREEPAGE_PARAGRAPHS, 123);
+
+/**
+ * /hugepage — more than 5,000,000 bytes of visible ASCII text: 36,000
+ * paragraphs of 148 characters (36,000 × 150 = 5,400,000 bytes), so a
+ * `get_page_text` file is cut at exactly the 5,000,000-byte cap; and, like
+ * /bigtreepage, a `read_page` tree over its 5,000,000-character cap (36,000
+ * nodes). Marker: "HUGEPAGE_MARKER".
+ */
+const HUGEPAGE_HTML = bigPageHtml('E2E Huge Page', 'HUGEPAGE_MARKER', 36_000, 148);
 
 /** JSON body for `/echo`, echoing the `tag` query param. */
 function echoBody(tag: string): string {
@@ -535,6 +556,7 @@ const STATIC_HTML_ROUTES: ReadonlyMap<string, string> = new Map([
     ['/manyrefs', MANYREFS_HTML],
     ['/modkeys', MODKEYS_HTML],
     ['/bigpage', BIGPAGE_HTML],
+    ['/bigtreepage', BIGTREEPAGE_HTML],
     ['/hugepage', HUGEPAGE_HTML],
 ]);
 

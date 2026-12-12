@@ -15,6 +15,17 @@
 
 import { describe, it } from 'bun:test';
 import type { E2EClient, ToolResult } from './mcp-client';
+import {
+    breadcrumb,
+    elapsedMs,
+    recordActivation,
+    recordForegroundAlreadyRight,
+    recordPageLoad,
+    recordTest,
+    ts
+} from './timing';
+
+export { ts } from './timing';
 
 /** Live suite context, populated by the preload after a PASS preflight. */
 interface SuiteContext {
@@ -103,9 +114,18 @@ export function getExercisedToolNames(): Set<string> {
     return requireContext().client.exercisedToolNames();
 }
 
-/** Return the current time as a compact ISO-8601 string (millisecond precision), for breadcrumbs. */
-export function ts(): string {
-    return new Date().toISOString();
+/**
+ * Navigate `tabId` to `url` with the `navigate` tool; throws if it errors.
+ * `navigate` returns once the page has loaded, or after its 10 s load wait
+ * (`waitedForLoad: false`).
+ */
+export async function navigateTab(tabId: number, url: string): Promise<void> {
+    const navRes = await getClient().callTool('navigate', { url, tabId });
+    if(navRes.isError) {
+        throw new Error(
+            `navigate after tabs_create failed: [${navRes.errorCode ?? 'unknown'}] ${navRes.text}`
+        );
+    }
 }
 
 /**
@@ -117,7 +137,8 @@ export function ts(): string {
  * (`src/extension/tabs/tabs.ts` `buildTabsCreateHandler`), so a `url` passed to
  * `tabs_create` would be silently dropped. `navigate` returns once the page has
  * loaded, or after its 10 s load wait (`waitedForLoad: false`); callers still
- * poll a readback (`waitForTitle` / `waitForPageText`) for that slow case.
+ * poll a readback (`waitForTitle` / `waitForPageText`) for that slow case. The
+ * `navigate` call's time is logged and counted as a page load.
  *
  * Throws if `tabs_create` errors or does not return a numeric tabId, or if the
  * follow-up `navigate` errors.
@@ -134,15 +155,11 @@ export async function openTab(url?: string): Promise<number> {
     if(typeof tabId !== 'number') {
         throw new TypeError(`tabs_create returned no numeric tabId: ${res.text}`);
     }
-    // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
-    console.error(`[${ts()}]   ↳ tab ${tabId} opened`);
+    breadcrumb(`tab ${tabId.toString()} opened`);
     if(url !== undefined) {
-        const navRes = await getClient().callTool('navigate', { url, tabId });
-        if(navRes.isError) {
-            throw new Error(
-                `navigate after tabs_create failed: [${navRes.errorCode ?? 'unknown'}] ${navRes.text}`
-            );
-        }
+        const started = performance.now();
+        await navigateTab(tabId, url);
+        recordPageLoad(tabId, url, elapsedMs(started));
     }
     return tabId;
 }
@@ -155,12 +172,10 @@ export async function openTab(url?: string): Promise<number> {
 export async function closeTab(tabId: number): Promise<void> {
     try {
         await getClient().callTool('tabs_close', { tabId });
-        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
-        console.error(`[${ts()}]   ↳ tab ${tabId} closed`);
+        breadcrumb(`tab ${tabId.toString()} closed`);
     } catch (err) {
         // Transport fault during teardown — best-effort, swallow.
-        // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
-        console.error(`[${ts()}]   ↳ tab ${tabId} close error: ${err instanceof Error ? err.message : String(err)}`);
+        breadcrumb(`tab ${tabId.toString()} close error: ${err instanceof Error ? err.message : String(err)}`);
     }
 }
 
@@ -237,21 +252,25 @@ export function gatedDescribe(name: string, body: () => void): void {
  *   [<ISO-8601>] ▶ <name>
  *   [<ISO-8601>] ✓ <name> (<elapsed>ms)   — on success
  *   [<ISO-8601>] ✗ <name> (<elapsed>ms) — <error message>   — on failure (then re-throws)
+ * and records the test's duration for the end-of-run timing summary
+ * (`harness/timing.ts`).
  */
 export function gatedIt(name: string, body: () => Promise<void> | void): void {
     it(name, async () => {
         // Throws with the preflight failure (or a missing-context error).
         requireContext();
-        const start = Date.now();
+        const start = performance.now();
         // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
         console.error(`[${ts()}] ▶ ${name}`);
         try {
             await body();
-            const elapsed = Date.now() - start;
+            const elapsed = elapsedMs(start);
+            recordTest(name, elapsed, true);
             // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
             console.error(`[${ts()}] ✓ ${name} (${elapsed}ms)`);
         } catch (err) {
-            const elapsed = Date.now() - start;
+            const elapsed = elapsedMs(start);
+            recordTest(name, elapsed, false);
             const msg = err instanceof Error ? err.message : String(err);
             // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
             console.error(`[${ts()}] ✗ ${name} (${elapsed}ms) — ${msg}`);
@@ -300,14 +319,14 @@ export function gatedItUnless(
 // architectural rule — passive gating only). The TEST HARNESS legitimately may,
 // because it is not on the tool's hot path; it is setting up the environment a
 // real user's foreground would otherwise determine. Nothing here runs inside
-// the connector — it is pure local AppleScript via `osascript`.
+// the connector — it is pure local `open -a` and `osascript` (JXA).
 
 /** The two foreground states the dual-path tests exercise. */
 export type ForegroundApp = 'safari' | 'finder';
 
 /**
  * macOS process names (as `System Events` reports them via
- * `name of first process whose frontmost is true`). These are the literal
+ * the name of the process whose `frontmost` is true). These are the literal
  * strings the poll compares against — they are NOT the bundle display names.
  */
 const APP_PROCESS_NAME: Readonly<Record<ForegroundApp, string>> = {
@@ -374,56 +393,43 @@ function failureReason(
 }
 
 /**
- * The process name macOS currently reports as frontmost, or `undefined` if the
- * `System Events` probe failed (treated as "unknown, keep polling").
+ * JXA: both foreground facts in ONE `osascript` process, as JSON
+ * `{ frontmost, topWindowOwner }` (each `null` when its half failed):
  *
- * Reading this needs the SAME Automation grant the suite already relies on to
- * drive Safari, so on a machine where the e2e suite can run at all, this probe
- * is already permitted.
+ *   - `frontmost`: the name of the frontmost process, from `System Events`
+ *     (`processes whose frontmost is true`). Reading it needs the SAME
+ *     Automation grant (terminal → System Events) the suite already relies on,
+ *     so on a machine where the e2e suite can run at all, it is permitted.
+ *   - `topWindowOwner`: the owner name of the topmost on-screen layer-0
+ *     window, desktop elements excluded (`kCGWindowListOptionOnScreenOnly |
+ *     kCGWindowListExcludeDesktopElements` = 17), `""` when there is none. This
+ *     is exactly the window the product's mouse predicate inspects
+ *     (`SafariUIQueries.isSafariFrontmost`: "Safari owns the topmost layer-0
+ *     window"), which is NOT the same as the frontmost process: an app that is
+ *     frontmost but has no window on screen (or whose window is not ordered in
+ *     yet) leaves Safari's window on top. Plain CoreGraphics, no Apple Events.
  */
-function currentFrontmostApp(): string | undefined {
-    try {
-        return runOsascript(
-            'tell application "System Events" to get name of first process whose frontmost is true',
-            2000
-        );
-    } catch{
-        return undefined;
-    }
-}
-
-/**
- * JXA: the owner name of the topmost on-screen layer-0 window, desktop
- * elements excluded (`kCGWindowListOptionOnScreenOnly |
- * kCGWindowListExcludeDesktopElements` = 17). This is exactly the window the
- * product's mouse predicate inspects (`SafariUIQueries.isSafariFrontmost`:
- * "Safari owns the topmost layer-0 window"), which is NOT the same as the
- * frontmost process: an app that is frontmost but has no window on screen
- * (or whose window is not ordered in yet) leaves Safari's window on top.
- * Plain CoreGraphics, no Apple Events.
- */
-const TOP_WINDOW_OWNER_JXA = [
+const FOREGROUND_PROBE_JXA = [
     'ObjC.import("CoreGraphics"); (function () {',
+    'var out = { frontmost: null, topWindowOwner: null };',
+    'try {',
+    'var names = Application("System Events").processes.whose({ frontmost: true }).name();',
+    'if (names.length > 0) { out.frontmost = String(names[0]); }',
+    '} catch (e) {}',
+    'try {',
     'var list = ObjC.castRefToObject($.CGWindowListCopyWindowInfo(17, 0));',
+    'var owner = "";',
     'for (var i = 0; i < list.count; i++) {',
     'var w = ObjC.deepUnwrap(list.objectAtIndex(i));',
-    'if (w.kCGWindowLayer === 0) { return String(w.kCGWindowOwnerName); }',
+    'if (w.kCGWindowLayer === 0) { owner = String(w.kCGWindowOwnerName); break; }',
     '}',
-    'return ""; })()',
+    'out.topWindowOwner = owner;',
+    '} catch (e) {}',
+    'return JSON.stringify(out); })()',
 ].join(' ');
 
-/**
- * The owner process name of the topmost on-screen layer-0 window (see
- * {@link TOP_WINDOW_OWNER_JXA}), `''` when there is none, or `undefined` if the
- * probe failed.
- */
-function topWindowOwner(): string | undefined {
-    try {
-        return runOsascript(TOP_WINDOW_OWNER_JXA, 2000, 'JavaScript');
-    } catch{
-        return undefined;
-    }
-}
+/** Kill timeout for one {@link FOREGROUND_PROBE_JXA} run (the two separate probes it replaces had 2000 ms each). */
+const FOREGROUND_PROBE_TIMEOUT_MS = 4000;
 
 /**
  * What the harness saw of the foreground: the frontmost process (System
@@ -435,9 +441,23 @@ export interface ForegroundState {
     topWindowOwner: string | undefined
 }
 
-/** Read the current {@link ForegroundState}. */
+/** A probe field: the string, or `undefined` for a failed half (`null`) or anything else. */
+function probeField(value: unknown): string | undefined {
+    return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * Read the current {@link ForegroundState} with ONE `osascript` process
+ * ({@link FOREGROUND_PROBE_JXA}). A failed run (timeout, non-zero exit,
+ * unparsable output) reads as both probes failed.
+ */
 export function foregroundState(): ForegroundState {
-    return { frontmost: currentFrontmostApp(), topWindowOwner: topWindowOwner() };
+    try {
+        const seen = JSON.parse(runOsascript(FOREGROUND_PROBE_JXA, FOREGROUND_PROBE_TIMEOUT_MS, 'JavaScript')) as Record<string, unknown>;
+        return { frontmost: probeField(seen.frontmost), topWindowOwner: probeField(seen.topWindowOwner) };
+    } catch{
+        return { frontmost: undefined, topWindowOwner: undefined };
+    }
 }
 
 /** One-line rendering of a {@link ForegroundState} for failure messages. */
@@ -489,11 +509,12 @@ function foregroundSwitchError(app: ForegroundApp, seen: ForegroundState): Error
  * Activation uses `open -a` (a Launch-Services request, which does NOT itself
  * trigger an Apple-Events Automation prompt the way `tell <app> to activate`
  * can); frontmost detection uses `System Events` (the already-granted channel)
- * and the window order uses CoreGraphics (no permission needed).
+ * and the window order uses CoreGraphics (no permission needed), both read by
+ * one `osascript` per poll ({@link foregroundState}).
  *
  * @throws if the foreground cannot be established in time.
  */
-export function activateAppFront(app: ForegroundApp): ForegroundState {
+function activateAppFront(app: ForegroundApp): ForegroundState {
     const want = APP_PROCESS_NAME[app];
     // Activate via Launch Services (no extra Automation prompt).
     const open = Bun.spawnSync({
@@ -529,7 +550,38 @@ export function activateAppFront(app: ForegroundApp): ForegroundState {
 }
 
 /**
- * Bring `app` frontmost (fail-fast), then run `fn` while it is frontmost.
+ * PROVE the foreground is what `app` means for the product
+ * ({@link foregroundMatches}) before a test acts, and return what was seen.
+ *
+ * One probe first ({@link foregroundState}: one `osascript`). When it already
+ * shows that state, nothing is activated: the state was established by an
+ * earlier activation (two consecutive matching reads) and this read shows it
+ * still holds. Otherwise {@link activateAppFront} brings `app` frontmost and
+ * polls until two consecutive reads match, or FAILS the test as a
+ * "foreground switch failed". Every real activation is logged with its time;
+ * the probes that needed none are counted for the end-of-run summary
+ * (`harness/timing.ts`).
+ *
+ * Tests that need the same foreground are grouped in one `describe` per front
+ * app, so most calls find the state already there.
+ *
+ * @throws if the foreground cannot be established in time.
+ */
+export function ensureForeground(app: ForegroundApp): ForegroundState {
+    const seen = foregroundState();
+    if(foregroundMatches(app, seen)) {
+        recordForegroundAlreadyRight();
+        return seen;
+    }
+    const started = performance.now();
+    const established = activateAppFront(app);
+    recordActivation(APP_PROCESS_NAME[app], elapsedMs(started));
+    return established;
+}
+
+/**
+ * Establish `app` as the foreground ({@link ensureForeground}: probe, activate
+ * only if needed, fail-fast), then run `fn`.
  *
  * `'safari'` puts Safari in key-window position so the trusted native
  * fast-path predicate can be satisfied; `'finder'` (always present, reliable,
@@ -537,15 +589,15 @@ export function activateAppFront(app: ForegroundApp): ForegroundState {
  * call falls through to the synthetic DOM path. Running each affected tool
  * under BOTH is what regression-guards the dual-path result-shape identity.
  *
- * The activation happens up front and is NOT reverted by this wrapper — the
- * caller drives several cases under the same foreground and the suite's
- * `afterAll` best-effort-restores the originally-frontmost app.
+ * The foreground is NOT reverted by this wrapper — the caller drives several
+ * cases under the same foreground and the suite's `afterAll`
+ * best-effort-restores the originally-frontmost app.
  */
 export async function withForeground<T>(
     app: ForegroundApp,
     fn: () => Promise<T>
 ): Promise<T> {
-    activateAppFront(app);
+    ensureForeground(app);
     return fn();
 }
 
@@ -554,7 +606,7 @@ export async function withForeground<T>(
  * restore it. Returns `undefined` if the probe fails (restore is then skipped).
  */
 export function captureFrontmostApp(): string | undefined {
-    return currentFrontmostApp();
+    return foregroundState().frontmost;
 }
 
 /**

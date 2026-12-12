@@ -13,7 +13,8 @@
  *      `beforeAll` throws, and every `gatedIt` fails with the reason and its
  *      remediation.
  *   4. Install SIGINT/SIGTERM + exit handlers that tear down the spawned binary.
- *   5. `afterAll`: close client + transport + fixture server, remove handlers.
+ *   5. `afterAll`: close client + transport + fixture server, remove handlers,
+ *      and print the run's timing summary (`harness/timing.ts`).
  *
  * The TTY gate is the only skip path: it sets a module-global skip reason
  * (read by the tool-test files through `context.topLevelSkipReason()`), and
@@ -35,14 +36,15 @@ import {
 import { FixtureServer } from './harness/fixture-server';
 import type { E2EClient } from './harness/mcp-client';
 import { PreflightError, runPreflight } from './harness/preflight';
+import { printTimingSummary } from './harness/timing';
 
 let fixture: FixtureServer | undefined;
 let client: E2EClient | undefined;
 let signalHandlersInstalled = false;
 /**
  * The process that was frontmost when the run started. The dual-path mouse
- * tests bring Safari and Finder to the foreground during the run (see the
- * `withForeground` helper in `harness/context.ts`); `afterAll` best-effort
+ * tests bring Safari and Finder to the foreground during the run (see
+ * `ensureForeground` in `harness/context.ts`); `afterAll` best-effort
  * restores this so the run leaves the desktop as it found it.
  */
 let originalFrontmost: string | undefined;
@@ -271,6 +273,8 @@ afterAll(async () => {
     restoreFrontmostApp(originalFrontmost);
     originalFrontmost = undefined;
     clearContext();
+    // Where the run's time went (nothing when no test ran).
+    printTimingSummary();
     // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb
     console.error(`[${ts()}] ── afterAll done`);
 });

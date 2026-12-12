@@ -441,10 +441,10 @@ gatedDescribe('dom-read tools on one /names page', () => {
 
 /**
  * Multi-MB full outputs over the REAL native-messaging path. /bigpage has
- * ~4.5 MB of visible text (50,000 paragraphs), so the full output crosses
- * Safari native messaging and the appex → worker transport as a multi-MB
- * response. The saved file is checked on disk (stat of the absolute path
- * the result names, in the app's sandbox Caches).
+ * ~4.5 MB of visible text in 12,000 paragraphs (a `read_page` tree of about
+ * 2 MB), so each full output crosses Safari native messaging and the appex →
+ * worker transport as a multi-MB response. The saved file is checked on disk
+ * (stat of the absolute path the result names, in the app's sandbox Caches).
  */
 gatedDescribe('dom-read tools on one /bigpage page', () => {
     const page = sharedPage({ path: '/bigpage', title: 'E2E Big Page' });

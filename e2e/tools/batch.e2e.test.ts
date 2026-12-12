@@ -50,6 +50,7 @@ import {
     withForeground,
     withTab
 } from '../harness/context';
+import { BIGPAGE_PARAGRAPHS, BIGTREEPAGE_PARAGRAPHS } from '../harness/fixture-server';
 import { NEVER_ISSUED_REF, refByElementId, waitForTitle } from '../harness/page';
 import { sharedPage } from '../harness/shared-page';
 
@@ -158,6 +159,50 @@ async function driveExampleCom(): Promise<void> {
         expect(pageText).toContain('This domain is for use in documentation examples');
         expect(pageText).toContain('Learn more');
     });
+}
+
+/**
+ * Batch steps run through the same path as single calls, so a batched
+ * `computer` click with Safari frontmost takes the trusted native path:
+ * `method: "native"`, and the page's click is `isTrusted`.
+ */
+async function batchedNativeClick(): Promise<void> {
+    await withTab(async (tabId) => {
+        await waitForTitle(tabId, 'E2E Click');
+        const ref = await refByElementId(tabId, 'clickme');
+        const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
+            actions: [{ name: 'computer', input: { action: 'left_click', ref, tabId } }],
+        }));
+        const batch = asBatch(expectOk(res));
+        expect(batch.stoppedAt).toBeUndefined();
+        const click = okResult(batch.results[0]) as { clicked?: unknown, method?: unknown };
+        expect(click).toMatchObject({ clicked: true, method: 'native' });
+        await pollUntil(async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1, POLL);
+        const mouse = await readBackJson<{ type: string, isTrusted: boolean }[]>(tabId, 'window.__e2eMouse');
+        const clicks = mouse.filter(rec => rec.type === 'click');
+        expect(clicks).toEqual([expect.objectContaining({ type: 'click', isTrusted: true })]);
+    }, `${getBaseUrl()}/click?case=batch-native`);
+}
+
+/** Batched `type` and `key` deliver real keystrokes to the focused field. */
+async function batchedTypeAndKey(): Promise<void> {
+    await withTab(async (tabId) => {
+        await waitForTitle(tabId, 'E2E Mod Keys');
+        expect(await readBackString(tabId, 'document.getElementById("k1").focus(), document.activeElement.id')).toBe('k1');
+        const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
+            actions: [
+                { name: 'computer', input: { action: 'type', text: 'abc', tabId } },
+                { name: 'computer', input: { action: 'key', text: 'Backspace', tabId } },
+            ],
+        }));
+        const batch = asBatch(expectOk(res));
+        expect(batch.results.map(r => [r.name, r.ok])).toEqual([['computer', true], ['computer', true]]);
+        await pollUntil(async () => (await readBackString(tabId, 'document.getElementById("k1").value')) === 'ab', POLL);
+        const keys = await readBackJson<{ type: string, key: string, isTrusted: boolean }[]>(tabId, 'window.__e2eKeys');
+        expect(keys.filter(rec => rec.type === 'keydown').map(rec => [rec.key, rec.isTrusted])).toEqual([
+            ['a', true], ['b', true], ['c', true], ['Backspace', true],
+        ]);
+    }, `${getBaseUrl()}/modkeys?case=batch-keys`);
 }
 
 /**
@@ -373,7 +418,7 @@ gatedDescribe('browser_batch + real-network', () => {
             const client = getClient();
             expectOk(await client.callTool('navigate', { url, tabId }));
             await pollUntil(
-                () => readBackString(tabId, "document.querySelectorAll('p').length >= 50000 ? 'ready' : ''"),
+                () => readBackString(tabId, `document.querySelectorAll('p').length >= ${BIGPAGE_PARAGRAPHS.toString()} ? 'ready' : ''`),
                 POLL
             );
 
@@ -430,26 +475,27 @@ gatedDescribe('browser_batch + real-network', () => {
 
     /**
      * ONE batch whose response is far larger than 16 MiB: four `get_page_text`
-     * files (3 × ~4.5 MB from /bigpage + one cut at the cap from /hugepage),
-     * two `read_page` files, and three saved screenshots. However large the
-     * response, every over-limit read keeps its own full file (and sends no
-     * text or tree) and every screenshot is saved. The published caps
+     * files (3 × ~4.5 MB from /bigtreepage + one cut at the cap from
+     * /hugepage), two `read_page` files, and three saved screenshots. However
+     * large the response, every over-limit read keeps its own full file (and
+     * sends no text or tree) and every screenshot is saved. The published caps
      * (docs/PROTOCOL.md "Result data: inline result limit"):
      *   - `get_page_text` file: at most 5,000,000 bytes of UTF-8
      *     (`fullOutputTruncated: true` only when the page text is longer);
      *   - `read_page` file: at most 5,000,000 characters of JSON, no refs
      *     (`fullOutputTruncated: true` only when the tree is longer).
-     * /bigpage's text (~4.5 MB) fits its cap while its 50,000-node tree does
-     * not; /hugepage's text (≥ 5.28 MB) does not fit.
+     * /bigtreepage's text (~4.5 MB) fits its cap while its 36,000-node tree
+     * (~6 MB of JSON) does not; /hugepage's text (5.4 MB) does not fit, nor
+     * does its 36,000-node tree.
      */
     gatedIt('a batch whose response exceeds 16 MiB keeps every read\'s full file and every screenshot', async () => {
-        const bigUrl = `${getBaseUrl()}/bigpage`;
+        const bigUrl = `${getBaseUrl()}/bigtreepage`;
         const hugeUrl = `${getBaseUrl()}/hugepage`;
         await withTab(async (tabId) => {
             const client = getClient();
             expectOk(await client.callTool('navigate', { url: bigUrl, tabId }));
             await pollUntil(
-                () => readBackString(tabId, "document.querySelectorAll('p').length >= 50000 ? 'ready' : ''"),
+                () => readBackString(tabId, `document.querySelectorAll('p').length >= ${BIGTREEPAGE_PARAGRAPHS.toString()} ? 'ready' : ''`),
                 POLL
             );
 
@@ -518,7 +564,7 @@ gatedDescribe('browser_batch + real-network', () => {
                     expect(bytes).toBe(5_000_000);
                     expect(result.fullOutputTruncated).toBe(true);
                 } else {
-                    // /bigpage: the whole text fits.
+                    // /bigtreepage: the whole text fits.
                     expect(bytes).toBeGreaterThan(4_000_000);
                     expect(result.fullOutputTruncated).toBe(false);
                 }
@@ -565,48 +611,11 @@ gatedDescribe('browser_batch + real-network', () => {
         });
     });
 
-    /**
-     * Batch steps run through the same path as single calls, so a batched
-     * `computer` click with Safari frontmost takes the trusted native path:
-     * `method: "native"`, and the page's click is `isTrusted`.
-     */
-    gatedIt('a batched left_click with Safari frontmost is native and trusted', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
-            const ref = await refByElementId(tabId, 'clickme');
-            const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
-                actions: [{ name: 'computer', input: { action: 'left_click', ref, tabId } }],
-            }));
-            const batch = asBatch(expectOk(res));
-            expect(batch.stoppedAt).toBeUndefined();
-            const click = okResult(batch.results[0]) as { clicked?: unknown, method?: unknown };
-            expect(click).toMatchObject({ clicked: true, method: 'native' });
-            await pollUntil(async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1, POLL);
-            const mouse = await readBackJson<{ type: string, isTrusted: boolean }[]>(tabId, 'window.__e2eMouse');
-            const clicks = mouse.filter(rec => rec.type === 'click');
-            expect(clicks).toEqual([expect.objectContaining({ type: 'click', isTrusted: true })]);
-        }, `${getBaseUrl()}/click?case=batch-native`);
-    });
-
-    /** Batched `type` and `key` deliver real keystrokes to the focused field. */
-    gatedIt('batched type + key edit the focused field with trusted keystrokes', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Mod Keys');
-            expect(await readBackString(tabId, 'document.getElementById("k1").focus(), document.activeElement.id')).toBe('k1');
-            const res = await withForeground('safari', () => getClient().callTool('browser_batch', {
-                actions: [
-                    { name: 'computer', input: { action: 'type', text: 'abc', tabId } },
-                    { name: 'computer', input: { action: 'key', text: 'Backspace', tabId } },
-                ],
-            }));
-            const batch = asBatch(expectOk(res));
-            expect(batch.results.map(r => [r.name, r.ok])).toEqual([['computer', true], ['computer', true]]);
-            await pollUntil(async () => (await readBackString(tabId, 'document.getElementById("k1").value')) === 'ab', POLL);
-            const keys = await readBackJson<{ type: string, key: string, isTrusted: boolean }[]>(tabId, 'window.__e2eKeys');
-            expect(keys.filter(rec => rec.type === 'keydown').map(rec => [rec.key, rec.isTrusted])).toEqual([
-                ['a', true], ['b', true], ['c', true], ['Backspace', true],
-            ]);
-        }, `${getBaseUrl()}/modkeys?case=batch-keys`);
+    // The two cases that need Safari frontmost, together, so the front app
+    // changes at most once for both (`withForeground` proves it before each).
+    gatedDescribe('Safari frontmost', () => {
+        gatedIt('a batched left_click with Safari frontmost is native and trusted', batchedNativeClick);
+        gatedIt('batched type + key edit the focused field with trusted keystrokes', batchedTypeAndKey);
     });
 
     /**
