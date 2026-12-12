@@ -18,21 +18,25 @@
  *     encodes the whole GIF too: the size is only known once it is encoded.
  *   - `clear`           — drop captured frames and any timer state.
  *
- * ## Frames are at the page's size, and timed as captured
+ * ## Captures are kept untouched, and timed as captured
  *
- * Each capture is scaled as it is taken and kept as a PNG `Blob` with its
- * capture time (`gif-frames.ts`). The GIF's size is fixed by the recording's
- * first capture: the viewport's size in CSS pixels, or the capture's own size
- * when the viewport's cannot be read. Every frame is scaled to it; the
- * viewport is read for the first capture, and again only when a capture's
- * pixel size differs from the one before it (the window was resized or moved
- * to another display). A capture then of another aspect is scaled to fit
- * inside the GIF's size, centred over black, so a mid-recording resize never
- * changes the GIF's size or distorts a frame. Each frame is shown until the
- * next one was captured, so a stretch with no frames (the tab was not active)
- * lasts as long in the GIF as it did. The encoder learns one palette from
- * frames spread over the recording, writes only the part of each frame that
- * changed, and folds a frame identical to the one before into its delay.
+ * Recording does no image work: a tick checks the tab, calls
+ * `captureVisibleTab`, reads the PNG's size from its header and keeps the
+ * capture's bytes as a `Blob` with its capture time (`gif-frames.ts`); nothing
+ * is decoded, scaled or re-encoded until the export, so the capture rate is
+ * limited by `captureVisibleTab` alone. The GIF's size is fixed by the
+ * recording's first capture: the viewport's size in CSS pixels, or the
+ * capture's own size when the viewport's cannot be read. The viewport is read
+ * for the first capture, and again only when a capture's pixel size differs
+ * from the one before it (the window was resized or moved to another display).
+ * A capture then of another aspect is drawn scaled to fit inside the GIF's
+ * size, centred over black, so a mid-recording resize never changes the GIF's
+ * size or distorts a frame. The export decodes and scales each frame once, in
+ * the GIF worker (`gif-worker.ts`). Each frame is shown until the next one was
+ * captured, so a stretch with no frames (the tab was not active) lasts as long
+ * in the GIF as it did. The encoder learns one palette from frames spread over
+ * the recording, writes only the part of each frame that changed, and folds a
+ * frame identical to the one before into its delay.
  * `options.quality` (1–30, default 10) is the palette learner's sampling
  * factor: 1 learns from every pixel of the sample (best, slowest), 30 from one
  * in thirty.
@@ -71,19 +75,22 @@
  *
  * ## Bounded buffer (Pass #9 fix)
  *
- * Recording is capped along two axes to prevent the background page's memory
+ * Recording is capped along three axes to prevent the background page's memory
  * from growing without bound:
  *
  * - **{@link MAX_FRAMES} = 6000** frames (~20 minutes at the ~5fps capture
- *   rate). A kept frame is a PNG of the viewport at its CSS size (a quarter
- *   of the pixels of a 2× capture), so this still allows several GB for one
- *   tab worst-case, but the wall-clock cap typically fires first.
+ *   rate).
+ * - **{@link MAX_RECORDING_BYTES} = 1,000,000,000** bytes of kept PNGs. A kept
+ *   frame is the capture as `captureVisibleTab` returned it (device
+ *   resolution: a 2× capture has four times the pixels of the page's size), so
+ *   6000 of them could hold gigabytes; the byte cap fires first on a busy
+ *   page.
  * - A capture tick that comes while the previous tick's frame is still being
- *   captured and scaled is skipped, so a slow capture never piles up work.
+ *   captured is skipped, so a slow capture never piles up work.
  * - **{@link MAX_RECORDING_MS} = 20 minutes**. Hard ceiling on session
  *   duration regardless of capture rate.
  *
- * When either limit is reached the next interval tick auto-stops the
+ * When a limit is reached the next interval tick auto-stops the
  * recording: the timer is cleared and the `recording` flag is flipped to
  * false. The frames captured so far are retained — a subsequent
  * `stop_recording` call returns them with a normal success envelope (it
@@ -108,10 +115,10 @@
  * unrelated frames.
  */
 
-import { InvalidParamsError, InvalidStateError, InvariantViolationError } from '../../errors';
+import { InternalError, InvalidParamsError, InvalidStateError, InvariantViolationError } from '../../errors';
 import { type ExecuteScriptBrowserApi, encodeBase64, requireTab } from '../../shared';
 import { isObject } from '../../utils';
-import { type GifEncoderApi, buildWorkerGifEncoder } from './gif-encoder';
+import { type GifEncodeSession, type GifEncoderApi, buildWorkerGifEncoder } from './gif-encoder';
 import {
     type FrameGeometry,
     type GifFrame,
@@ -157,6 +164,15 @@ const CAPTURE_INTERVAL_MS = 200;
 export const MAX_FRAMES = 6000;
 
 /**
+ * Hard cap on the bytes of the PNGs a single recording keeps (1 GB). Frames
+ * are kept as captured, at device resolution, so the frame count alone does not
+ * bound memory. Checked at the top of each tick, before a capture: the frame
+ * that crosses it is kept, so a recording holds at most one frame more.
+ * Reaching it auto-stops the recording like the other caps.
+ */
+export const MAX_RECORDING_BYTES = 1_000_000_000;
+
+/**
  * Hard cap on recording wall-clock duration in milliseconds (20 minutes).
  * Distinct from {@link MAX_FRAMES} because dropped/throttled captures (e.g.
  * the service worker is suspended) yield fewer frames than the rate would
@@ -194,6 +210,8 @@ const defaultGifTimerApi: GifTimerApi = {
 interface GifTabState {
     /** The kept frames, in capture order. */
     frames:          GifFrame[]
+    /** The total bytes of the kept frames' PNGs ({@link MAX_RECORDING_BYTES}). */
+    keptBytes:       number
     /** The recording's frame sizes: the GIF's, fixed by its first capture, and the last capture's. */
     geometry:        FrameGeometry
     /** An interval tick's frame is being captured; the next tick is skipped until it is done. */
@@ -269,8 +287,8 @@ const exportingTabs = new Set<number>();
 
 /**
  * Hard cap on the number of distinct tabs that may have `gif_creator` state
- * resident at once. Each entry can hold up to {@link MAX_FRAMES} frames at
- * ~500 KB each, so even with the per-tab cap the outer map has to be bounded
+ * resident at once. Each entry can hold up to {@link MAX_RECORDING_BYTES}
+ * of frames, so even with the per-tab cap the outer map has to be bounded
  * — otherwise a model that loops `start_recording` against synthetic /
  * already-closed tab IDs (a buggy or adversarial caller) accretes state
  * indefinitely.
@@ -489,6 +507,7 @@ function getOrCreateState(tabId: number, timerApi: GifTimerApi): GifTabState {
         }
         state = {
             frames:          [],
+            keptBytes:       0,
             geometry:        {},
             tickInFlight:    false,
             recording:       false,
@@ -511,33 +530,41 @@ function elapsedMs(state: GifTabState, timerApi: GifTimerApi): number {
 }
 
 interface GifCreatorDeps {
-    browser:      GifBrowserApi
-    timerApi?:    GifTimerApi
+    browser:            GifBrowserApi
+    timerApi?:          GifTimerApi
     /**
      * GIF encoder. Defaults to {@link buildWorkerGifEncoder} (the WebAssembly
      * encoder in a `gif-worker.js` Worker). Tests inject their own.
      */
-    encoder?:     GifEncoderApi
+    encoder?:           GifEncoderApi
     /**
-     * Keeping captures and decoding them for the export. Defaults to
-     * {@link defaultGifFramesApi} (the background page's image APIs). Tests
-     * inject their own.
+     * Keeping captures and, when the worker cannot, decoding them for the
+     * export. Defaults to {@link defaultGifFramesApi} (the background page's
+     * APIs). Tests inject their own.
      */
-    frames?:      GifFramesApi
+    frames?:            GifFramesApi
     /** Export size cap. Defaults to {@link GIF_EXPORT_MAX_BYTES}; test seam. */
-    maxGifBytes?: number
+    maxGifBytes?:       number
+    /** Recording size cap. Defaults to {@link MAX_RECORDING_BYTES}; test seam. */
+    maxRecordingBytes?: number
 }
 
 /** What capturing a frame needs. */
 interface CaptureDeps {
-    browser: GifBrowserApi
-    frames:  GifFramesApi
-    timer:   GifTimerApi
+    browser:           GifBrowserApi
+    frames:            GifFramesApi
+    timer:             GifTimerApi
+    maxRecordingBytes: number
 }
 
 export function buildGifCreatorHandler(deps: GifCreatorDeps): (params: unknown) => Promise<GifCreatorResult> {
     const timerApi = deps.timerApi ?? defaultGifTimerApi;
-    const capture: CaptureDeps = { browser: deps.browser, frames: deps.frames ?? defaultGifFramesApi, timer: timerApi };
+    const capture: CaptureDeps = {
+        browser:           deps.browser,
+        frames:            deps.frames ?? defaultGifFramesApi,
+        timer:             timerApi,
+        maxRecordingBytes: deps.maxRecordingBytes ?? MAX_RECORDING_BYTES,
+    };
     const exportDeps: ExportDeps = {
         encoder:     deps.encoder ?? buildWorkerGifEncoder(),
         frames:      capture.frames,
@@ -616,7 +643,7 @@ function startRecordingCanceledError(tabId: number): InvalidStateError {
 }
 
 interface AutoStopReason {
-    reason:     'max_frames' | 'max_duration'
+    reason:     'max_frames' | 'max_bytes' | 'max_duration'
     tabId:      number
     frames:     number
     durationMs: number
@@ -695,6 +722,7 @@ async function startRecording(params: GifCreatorParams, capture: CaptureDeps): P
     // (idempotent; returns the retained frame count) or `export` BEFORE
     // calling `start_recording` again.
     state.frames = [];
+    state.keptBytes = 0;
     state.geometry = {};
     state.pausedMs = 0;
     // L-EB: a fresh session has not yet been stopped-and-consumed, so clear
@@ -779,7 +807,7 @@ async function startRecordingInner(
         // session OR replaced/deleted the map entry; only keep it if we still
         // own the slot.
         if(initial !== undefined && !isStateSuperseded(params.tabId, state, session)) {
-            insertFrame(state.frames, initial);
+            keepFrame(state, initial);
         }
     } catch (error) {
         // Best-effort: don't fail the start_recording call on a single
@@ -810,10 +838,28 @@ async function startRecordingInner(
     };
 }
 
+/** Which cap the recording of `state` has reached ({@link MAX_FRAMES}, {@link MAX_RECORDING_BYTES}, {@link MAX_RECORDING_MS}), if any. */
+function reachedCap(state: GifTabState, capture: CaptureDeps): AutoStopReason['reason'] | undefined {
+    if(state.frames.length >= MAX_FRAMES) {
+        return 'max_frames';
+    }
+    if(state.keptBytes >= capture.maxRecordingBytes) {
+        return 'max_bytes';
+    }
+    return capture.timer.now() - state.startTime >= MAX_RECORDING_MS ? 'max_duration' : undefined;
+}
+
+/** Keep `frame` in its place in `state`'s frames and count its bytes. */
+function keepFrame(state: GifTabState, frame: GifFrame): void {
+    insertFrame(state.frames, frame);
+    state.keptBytes += frame.png.size;
+}
+
 /**
  * One interval tick of the recording `session` of `tabId`: auto-stop at a
  * cap, else capture a frame, unless the previous tick's frame is still being
- * captured (then this tick is skipped).
+ * captured (then this tick is skipped). A tick does no image work: it checks
+ * the tab, captures, and keeps the capture's bytes ({@link captureFrame}).
  */
 function captureTick(tabId: number, capture: CaptureDeps, state: GifTabState, session: number): void {
     const timerApi = capture.timer;
@@ -825,11 +871,10 @@ function captureTick(tabId: number, capture: CaptureDeps, state: GifTabState, se
     // `isStateSuperseded` so any in-flight tick that started before the
     // auto-stop ran will safely no-op when it resolves.
     if(stateByTab.get(tabId) === state && state.session === session && state.recording) {
-        const reachedFrameCap = state.frames.length >= MAX_FRAMES;
-        const reachedDurationCap = timerApi.now() - state.startTime >= MAX_RECORDING_MS;
-        if(reachedFrameCap || reachedDurationCap) {
+        const reason = reachedCap(state, capture);
+        if(reason !== undefined) {
             autoStopRecording(state, timerApi, {
-                reason:     reachedFrameCap ? 'max_frames' : 'max_duration',
+                reason,
                 tabId,
                 frames:     state.frames.length,
                 durationMs: timerApi.now() - state.startTime,
@@ -854,7 +899,7 @@ function captureTick(tabId: number, capture: CaptureDeps, state: GifTabState, se
             // stop/clear/restart, OR whose `state` reference is no longer
             // the live entry in the map (clear deletes the entry entirely).
             if(frame !== undefined && !isStateSuperseded(tabId, state, session)) {
-                insertFrame(state.frames, frame);
+                keepFrame(state, frame);
             }
             return undefined;
         })
@@ -903,26 +948,25 @@ async function captureTabFrame(capture: CaptureDeps, tabId: number): Promise<{ d
 }
 
 /**
- * Capture one frame of `tabId` ({@link captureTabFrame}) and keep it at the
- * size the recording's `geometry` gives it ({@link planFrameSize}): the
- * viewport's size is read only for the recording's first capture and when a
- * capture's pixel size differs from the one before it. A capture of a size
- * that cannot be read from its header is kept as it is, and, if it is the
- * first, fixes the GIF's size.
+ * Capture one frame of `tabId` ({@link captureTabFrame}) and keep it as
+ * captured, with the size it is drawn at in the GIF ({@link planFrameSize}):
+ * the viewport's size is read only for the recording's first capture and when
+ * a capture's pixel size differs from the one before it. A capture whose size
+ * cannot be read from its PNG header is no frame (the callers treat the
+ * rejection as a skipped frame).
  */
 async function captureFrame(capture: CaptureDeps, tabId: number, geometry: FrameGeometry): Promise<GifFrame | undefined> {
     const shot = await captureTabFrame(capture, tabId);
     if(shot === undefined) {
         return undefined;
     }
-    const target = await planFrameSize(
-        geometry,
-        pngDataUrlSize(shot.dataUrl),
-        () => readTabViewportSize(capture.browser, tabId, 'gif_creator')
-    );
-    const kept = await capture.frames.keep(shot.dataUrl, target);
-    geometry.gif ??= { width: kept.width, height: kept.height };
-    return { ...kept, at: shot.at };
+    const size = pngDataUrlSize(shot.dataUrl);
+    if(size === undefined) {
+        throw new InternalError('gif_creator: a capture is not a PNG whose size can be read', { tool: 'gif_creator', action: 'capture' });
+    }
+    const target = await planFrameSize(geometry, size, () => readTabViewportSize(capture.browser, tabId, 'gif_creator'));
+    const png = await capture.frames.keep(shot.dataUrl);
+    return { png, size, fit: target ?? size, at: shot.at };
 }
 
 /**
@@ -941,7 +985,7 @@ async function captureFinalFrame(
     try {
         const final = await captureFrame(capture, params.tabId, state.geometry);
         if(final !== undefined && stateByTab.get(params.tabId) === state && state.session === session) {
-            insertFrame(state.frames, final);
+            keepFrame(state, final);
         }
     } catch (error) {
         const _swallow = error;
@@ -1102,14 +1146,87 @@ async function exportRecording(
 }
 
 /**
+ * How the frames of an export reach the encoder. `prepare` is the page's
+ * share of one frame's work (T is what it produces), then the prepared frame
+ * is added as a palette sample or as a frame; `index` is the frame's place in
+ * the recording.
+ */
+interface FrameFeed<T> {
+    prepare: (frame: GifFrame, index: number) => Promise<T>
+    sample:  (prepared: T, index: number) => Promise<void>
+    frame:   (prepared: T, index: number, delayCs: number) => Promise<void>
+}
+
+/** The GIF worker decodes and scales: the page sends each kept frame as it is, and does no image work. */
+function workerDecodedFeed(session: GifEncodeSession): FrameFeed<GifFrame> {
+    return {
+        prepare: frame => Promise.resolve(frame),
+        sample:  async (frame, index) => session.addPaletteImage(frame, index),
+        frame:   async (frame, index, delayCs) => session.addFrameImage(frame, index, delayCs),
+    };
+}
+
+/** The worker cannot decode: the page decodes each frame at the GIF's size `size` and sends its pixels. */
+function pageDecodedFeed(session: GifEncodeSession, frames: GifFramesApi, size: PixelSize): FrameFeed<Uint8Array> {
+    return {
+        prepare: async frame => frames.decode(frame, size.width, size.height),
+        sample:  async rgba => session.addPaletteSample(rgba),
+        frame:   async (rgba, _index, delayCs) => session.addFrame(rgba, delayCs),
+    };
+}
+
+/** The frames the palette is learned from ({@link paletteSampleIndices}), with their places in `frames`. */
+function paletteSamples(frames: readonly GifFrame[]): { index: number, frame: GifFrame }[] {
+    return paletteSampleIndices(frames.length).flatMap((index) => {
+        const frame = frames[index];
+        return frame === undefined ? [] : [{ index, frame }];
+    });
+}
+
+/**
+ * Give `feed` the palette `samples`, one at a time, then every frame of
+ * `frames` in capture order with its delay from `delays`. Frames are prepared
+ * one at a time; the next is prepared while the encoder works on the one
+ * before, so at most two prepared frames exist at once.
+ */
+async function feedFrames<T>(
+    feed: FrameFeed<T>,
+    frames: readonly GifFrame[],
+    samples: readonly { index: number, frame: GifFrame }[],
+    delays: readonly number[]
+): Promise<void> {
+    for(const { index, frame } of samples) {
+        // eslint-disable-next-line no-await-in-loop -- one prepared frame at a time bounds memory; the encoder takes samples in order
+        await feed.sample(await feed.prepare(frame, index), index);
+    }
+    const first = frames[0];
+    if(first === undefined) {
+        return;
+    }
+    let pending = feed.prepare(first, 0);
+    for(const [i, delay] of delays.entries()) {
+        const current = pending;
+        const following = frames[i + 1];
+        if(following !== undefined) {
+            pending = feed.prepare(following, i + 1);
+            // A frame that fails to prepare while the frame before is being
+            // added is reported when it is awaited, not as an unhandled rejection.
+            pending.catch(ignoreUntilAwaited);
+        }
+        // eslint-disable-next-line no-await-in-loop -- frames go to the encoder in capture order, one at a time
+        await feed.frame(await current, i, delay);
+    }
+}
+
+/**
  * Encode `frames` (in capture order) at the GIF's size `size` (fixed by the
- * recording's first capture; the first kept frame's size when none was
+ * recording's first capture; the first kept frame's drawn size when none was
  * recorded): the palette samples ({@link paletteSampleIndices}), then every
  * frame with its delay ({@link frameDelaysCs}; the last is shown for one
- * capture interval). Frames are decoded one at a time, each at exactly the
- * GIF's size; the next is decoded while the encoder works on the one before,
- * so at most two decoded frames exist at once. The encoder is closed however
- * this ends.
+ * capture interval). Each frame is decoded once, at the GIF's size: by the
+ * GIF worker when it can ({@link workerDecodedFeed}; a palette sample's
+ * pixels are kept there for its frame request), else on this page
+ * ({@link pageDecodedFeed}). The encoder is closed however this ends.
  */
 async function encodeFrames(
     frames: readonly GifFrame[],
@@ -1121,29 +1238,14 @@ async function encodeFrames(
     if(first === undefined) {
         throw new InvariantViolationError('gif_creator.export', 'no frames to encode', {});
     }
-    const { width, height } = size ?? first;
-    const decode = (frame: GifFrame): Promise<Uint8Array> => deps.frames.decode(frame, width, height);
+    const { width, height } = size ?? first.fit;
     const delays = frameDelaysCs(frames.map(frame => frame.at), CAPTURE_INTERVAL_MS);
-    const samples = paletteSampleIndices(frames.length).map(i => frames[i]).filter(frame => frame !== undefined);
+    const samples = paletteSamples(frames);
     const session = await deps.encoder.open({ width, height, quality, sampleFrames: samples.length });
     try {
-        for(const sample of samples) {
-            // eslint-disable-next-line no-await-in-loop -- one decoded frame at a time bounds memory; the encoder takes samples in order
-            await session.addPaletteSample(await decode(sample));
-        }
-        let pending = decode(first);
-        for(const [i, delay] of delays.entries()) {
-            const current = pending;
-            const following = frames[i + 1];
-            if(following !== undefined) {
-                pending = decode(following);
-                // A decode that fails while the frame before is being added
-                // is reported when it is awaited, not as an unhandled rejection.
-                pending.catch(ignoreUntilAwaited);
-            }
-            // eslint-disable-next-line no-await-in-loop -- frames go to the encoder in capture order, one at a time
-            await session.addFrame(await current, delay);
-        }
+        await (session.decodesImages
+            ? feedFrames(workerDecodedFeed(session), frames, samples, delays)
+            : feedFrames(pageDecodedFeed(session, deps.frames, { width, height }), frames, samples, delays));
         return await session.finish();
     } finally {
         session.close();

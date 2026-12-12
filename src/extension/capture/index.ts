@@ -23,13 +23,15 @@ export { captureTabScreenshot } from './screenshot';
 
 export type { GifTimerApi } from './gif-creator';
 export type { GifEncodeSession, GifEncoderApi } from './gif-encoder';
-export type { GifFrameImage, GifFramesApi } from './gif-frames';
+export type { GifFramesApi } from './gif-frames';
+export type { GifFrameImage } from './gif-pixels';
 export {
     buildGifCreatorHandler,
     dropTabFromGifState,
     GIF_EXPORT_MAX_BYTES,
     MAX_FRAMES,
     MAX_GIF_TABS,
+    MAX_RECORDING_BYTES,
     MAX_RECORDING_MS,
     resetGifStateForTesting
 } from './gif-creator';

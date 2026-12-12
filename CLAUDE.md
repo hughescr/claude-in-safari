@@ -317,13 +317,25 @@ pixels transparent, identical frames folded into the previous delay).
   background page, proven for the regex worker, whose smoke test notes it). The
   worker decodes its embedded bytes and compiles them with `new
   WebAssembly.Module(bytes)`, never `instantiateStreaming` (there is no served
-  file). Frames are scaled at capture and kept as PNG `Blob`s
-  (`capture/gif-frames.ts`): the GIF's size is fixed once, by the recording's
-  first capture (the viewport in CSS pixels, else the capture's own size), the
-  viewport is read again only when a capture's pixel size changes, and a frame
-  of another size is scaled to fit inside the GIF's size and centred over
-  black, so no frame is ever drawn at another size. Frames are decoded and fed
-  one at a time. Each request to the worker waits at most
+  file). Recording does no image work: a capture is kept as the PNG `Blob`
+  `captureVisibleTab` returned, with its size from the PNG header and the size
+  it is drawn at (`capture/gif-frames.ts`; a tick is guard, capture, store, and
+  the recording is capped by `MAX_FRAMES`, `MAX_RECORDING_BYTES` (1 GB of
+  PNGs) and `MAX_RECORDING_MS`). The GIF's size is fixed once, by the
+  recording's first capture (the viewport in CSS pixels, else the capture's own
+  size), the viewport is read again only when a capture's pixel size changes,
+  and a frame of another size is drawn scaled to fit inside the GIF's size and
+  centred over black, so no frame is ever drawn at another size. At export each
+  frame is decoded ONCE, in the worker: `createImageBitmap(png, { resizeWidth,
+  resizeHeight, resizeQuality: 'high' })` (decode and scale in one native
+  call), one `OffscreenCanvas` read-back, the pixels straight to the encoder
+  (`capture/gif-worker.ts`; the drawing and fit maths are `capture/gif-pixels.ts`,
+  the ONE copy, shared with the page's fallback). The palette samples' pixels
+  stay in the worker (`MAX_RETAINED_SAMPLE_BYTES`) for their frames, so a
+  recording of N frames costs N decodes. The worker's answer to `open` says
+  whether it has the image APIs; if not, the page decodes with the same code and
+  sends pixels. The path taken is logged once with `console.info` by the
+  background page and is in no result. Each request to the worker waits at most
   `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request never per export) on an
   injected `startTimeout` (tests advance it by hand); a silent worker fails the
   export as an `internal_error` naming the phase and is terminated. A whole

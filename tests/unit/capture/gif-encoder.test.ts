@@ -2,9 +2,11 @@ import { beforeAll, describe, expect, it } from 'bun:test';
 import { decodeGif } from '../../helpers/gif-decode';
 import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../helpers/gif-wasm';
 import { type FakeGifWorker, type FakeTimeouts, fakeTimeouts, inProcessGifWorker } from '../../helpers/gif-worker-fake';
+import { type ImageFakeOptions, withImageFakes } from '../../helpers/image-fakes';
 import { flushMicrotasks } from '../../helpers/microtasks';
 import { InternalError, NotSupportedError } from '@/errors';
 import { GIF_WORKER_REQUEST_TIMEOUT_MS, type GifWorkerHost, type GifWorkerLike, buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
+import type { GifFrameImage } from '@/extension/capture/gif-pixels';
 import { decodeEmbeddedWasm } from '@/extension/capture/gif-wasm';
 import type { GifWorkerReply } from '@/extension/capture/gif-worker';
 
@@ -27,6 +29,8 @@ interface FakeHost extends GifWorkerHost {
     urls:     string[]
     workers:  FakeGifWorker[]
     timeouts: FakeTimeouts
+    /** Everything the encoder logged. */
+    logs:     string[]
 }
 
 interface HostOptions {
@@ -41,10 +45,14 @@ interface HostOptions {
 function makeHost(opts: HostOptions = {}): FakeHost {
     const timeouts = fakeTimeouts();
     const host: FakeHost = {
-        urls:           [],
-        workers:        [],
+        urls:         [],
+        workers:      [],
+        logs:         [],
         timeouts,
-        startTimeout:   timeouts.startTimeout,
+        startTimeout: timeouts.startTimeout,
+        log:          (message) => {
+            host.logs.push(message);
+        },
         getResourceUrl: (path) => {
             host.urls.push(path);
             return `safari-web-extension://test/${path}`;
@@ -183,6 +191,110 @@ describe('buildWorkerGifEncoder', () => {
         expect((err as Error).message).toBe('gif_creator: the GIF encoder failed: the GIF worker failed');
         await expect(session.finish()).rejects.toThrow('the GIF worker failed');
         session.close();
+    });
+
+    describe('frames decoded by the worker', () => {
+        const IMAGES: ImageFakeOptions = { bitmap: { width: 2 * W, height: 2 * H } };
+        const image: GifFrameImage = { png: new Blob([new Uint8Array([1])]), size: { width: 2 * W, height: 2 * H }, fit: { width: W, height: H } };
+
+        it('sends each kept frame as it is, with its place in the recording, and the GIF is made from what the worker decoded', async () => {
+            await withImageFakes(IMAGES, async () => {
+                const host = makeHost();
+                const session = await buildWorkerGifEncoder(host).open({ ...OPTIONS, sampleFrames: 1 });
+                expect(session.decodesImages).toBe(true);
+                await session.addPaletteImage(image, 0);
+                await session.addFrameImage(image, 0, 15);
+                await session.addFrameImage(image, 1, 25);
+                const gif = decodeGif(await session.finish());
+                session.close();
+                // The fakes draw every frame alike, so the encoder folds the second into the first's delay.
+                expect(gif.frames.map(f => f.delayCs)).toEqual([40]);
+                const worker = onlyWorker(host);
+                expect(worker.posted.map(r => r.type)).toEqual(['open', 'sampleImage', 'frameImage', 'frameImage', 'finish']);
+                expect(worker.posted[1]).toEqual({ type: 'sampleImage', index: 0, image });
+                expect(worker.posted[3]).toEqual({ type: 'frameImage', index: 1, image, delayCs: 25 });
+                // The PNG travels as a Blob: nothing to transfer.
+                expect(worker.transfers[1]).toEqual([]);
+            });
+        });
+
+        it('says once, in the log, that the worker decodes and scales in one call', async () => {
+            await withImageFakes(IMAGES, async () => {
+                const host = makeHost();
+                const encoder = buildWorkerGifEncoder(host);
+                const first = await encoder.open(OPTIONS);
+                first.close();
+                const second = await encoder.open(OPTIONS);
+                second.close();
+                expect(host.logs).toEqual(['gif_creator: the GIF worker decodes and scales each frame in one createImageBitmap call']);
+            });
+        });
+
+        it('logs that scaling is by canvas draws when createImageBitmap ignores resize options', async () => {
+            await withImageFakes({ ...IMAGES, honoursResize: false }, async () => {
+                const host = makeHost();
+                const session = await buildWorkerGifEncoder(host).open(OPTIONS);
+                expect(session.decodesImages).toBe(true);
+                session.close();
+                expect(host.logs).toEqual([
+                    'gif_creator: the GIF worker decodes the frames; createImageBitmap ignores resize options there, so it scales them with canvas draws',
+                ]);
+            });
+        });
+
+        it('has the page decode when the worker lacks an image API, and logs which', async () => {
+            await withImageFakes({ ...IMAGES, without: ['OffscreenCanvas'] }, async () => {
+                const host = makeHost();
+                const session = await buildWorkerGifEncoder(host).open(OPTIONS);
+                expect(session.decodesImages).toBe(false);
+                await session.addFrame(pageFrame(W, H, 0), 10);
+                expect(decodeGif(await session.finish()).frames).toHaveLength(1);
+                session.close();
+                expect(host.logs).toEqual([
+                    'gif_creator: the GIF worker has no OffscreenCanvas, so the background page decodes the frames and sends the worker their pixels',
+                ]);
+            });
+        });
+
+        it('fails a decode with an internal_error naming the step and the frame', async () => {
+            await withImageFakes({ ...IMAGES, decodeFails: true }, async () => {
+                const session = await buildWorkerGifEncoder(makeHost()).open(OPTIONS);
+                const err = await session.addFrameImage(image, 2, 10).catch((error: unknown) => error);
+                expect(err).toBeInstanceOf(InternalError);
+                expect((err as Error).message).toBe(
+                    'gif_creator: the GIF encoder failed: gif_creator: could not decode a frame (frame 3 of the recording): the image could not be decoded'
+                );
+                session.close();
+            });
+        });
+
+        it('waits at most the limit for a decode, and names the step when the worker never answers', async () => {
+            await withImageFakes(IMAGES, async () => {
+                const silence = { on: false };
+                const host = makeHost({ silence });
+                const session = await buildWorkerGifEncoder(host).open({ ...OPTIONS, sampleFrames: 1 });
+                silence.on = true;
+                const sample = session.addPaletteImage(image, 0).catch((error: unknown) => error);
+                await flushMicrotasks();
+                const waiting = host.timeouts.started.at(-1);
+                expect(waiting?.ms).toBe(GIF_WORKER_REQUEST_TIMEOUT_MS);
+                host.timeouts.advancePastLimit();
+                const err = await sample;
+                expect(err).toBeInstanceOf(InternalError);
+                expect((err as InternalError).data).toMatchObject({ phase: 'decode a palette sample', timeoutMs: 20_000 });
+                await expect(session.addFrameImage(image, 0, 10)).rejects.toThrow('while trying to decode a palette sample');
+                session.close();
+
+                silence.on = false;
+                const second = await buildWorkerGifEncoder(host).open(OPTIONS);
+                silence.on = true;
+                const frame = second.addFrameImage(image, 0, 10).catch((error: unknown) => error);
+                await flushMicrotasks();
+                host.timeouts.advancePastLimit();
+                expect(((await frame) as Error).message).toContain('while trying to decode and add a frame');
+                second.close();
+            });
+        });
     });
 
     describe('reply timeout', () => {

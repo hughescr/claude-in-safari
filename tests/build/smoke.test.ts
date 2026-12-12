@@ -467,7 +467,8 @@ describe('build pipeline smoke', () => {
             worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 1).buffer, delayCs: 30 });
             worker.postMessage({ type: 'finish' });
             const gif = decodeGif(new Uint8Array(await done));
-            expect(replies.slice(0, 3)).toEqual([{ type: 'ok' }, { type: 'ok' }, { type: 'ok' }]);
+            // Bun's Worker has no image APIs, so the worker says the page must decode.
+            expect(replies.slice(0, 3)).toEqual([{ type: 'opened', decode: { available: false, missing: 'createImageBitmap' } }, { type: 'ok' }, { type: 'ok' }]);
             expect([gif.width, gif.height]).toEqual([40, 30]);
             expect(gif.frames.map(f => f.delayCs)).toEqual([20, 30]);
         } finally {

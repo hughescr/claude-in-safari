@@ -598,20 +598,48 @@ the GIF is encoded.
 `gif-frames.ts`, `gif-encoder.ts`, `gif-worker.ts`; the encoder is the Rust
 crate `wasm/gif-encoder/`):
 
+- **Recording does no image work.** A capture tick checks the tab, calls
+  `captureVisibleTab` (a PNG at device resolution), reads the PNG's size from
+  its header and keeps the capture's bytes as a `Blob` with its capture time;
+  nothing is decoded, scaled or re-encoded until `export`. A capture whose
+  header cannot be read is skipped like a capture that failed. The memory is
+  the PNG's bytes: a recording keeps at most `MAX_RECORDING_BYTES` =
+  1,000,000,000 bytes of them (the frame that crosses it is kept) and at most
+  6,000 frames; the next tick after either limit, or after 20 minutes, ends the
+  recording like `stop_recording` without its final frame, and the frames so far
+  are kept (`frameCount` and `durationMs` show it; no other signal).
 - **One size for the whole GIF, at the page's size.** The first capture of a
-  recording (`captureVisibleTab`, at device resolution) fixes the GIF's size:
-  the viewport's size in CSS pixels, by the same rule as `computer`'s
-  `screenshot`, or, when the viewport's size cannot be read or its aspect is
-  not the capture's, the capture's own size. Every frame is scaled to that
-  size as it is taken and kept as a PNG with its capture time. The viewport is
-  read for the first capture and again only when a capture's pixel size
-  differs from the one before it (the window was resized or moved to another
-  display), not for every frame. A capture of another size is scaled to fit
-  inside the GIF's size, keeping its aspect ratio (up or down), and is centred
-  over black: a window resized mid-recording never changes the GIF's size or
-  stretches a frame. A change of the page's zoom that leaves the capture's
-  pixel size as it was is not noticed; its frames keep the first frame's
-  scale. Every frame is decoded at exactly the GIF's size for the encoder.
+  recording fixes the GIF's size: the viewport's size in CSS pixels, by the
+  same rule as `computer`'s `screenshot`, or, when the viewport's size cannot
+  be read or its aspect is not the capture's, the capture's own size. The
+  viewport is read for the first capture and again only when a capture's
+  pixel size (from its PNG header) differs from the one before it (the window
+  was resized or moved to another display), not for every frame. Each frame
+  records the size it is drawn at: the GIF's size, or, for a capture of another
+  size, the largest size inside the GIF's that keeps its aspect ratio (up or
+  down), centred over black: a window resized mid-recording never changes the
+  GIF's size or stretches a frame. A change of the page's zoom that leaves the
+  capture's pixel size as it was is not noticed; its frames keep the first
+  frame's scale.
+- **Each frame is decoded once, at export, in the GIF worker.** The page sends
+  the worker the frame's PNG `Blob` with its drawn size; the worker decodes and
+  scales it in one native call (`createImageBitmap` with `resizeWidth`,
+  `resizeHeight` and `resizeQuality: "high"`; none when the frame is drawn at
+  its own size), draws it centred on a black `OffscreenCanvas` of the GIF's
+  size, reads the pixels back once with `getImageData` and gives them to the
+  encoder in the same thread; every bitmap is closed. Palette samples are
+  decoded in the same way before any frame and their pixels are kept in the
+  worker (up to 200,000,000 bytes: all 8 samples of a GIF up to 6.2
+  megapixels) for the frame requests that follow, so a recording of N frames
+  costs N decodes when they fit, and N plus the samples that did not fit
+  otherwise. Which API does the work is decided at run time: the worker's
+  answer to `open` says whether it has `createImageBitmap` and
+  `OffscreenCanvas` (else the page decodes each frame on a canvas, scaling by
+  repeated halving then a final draw, and transfers the pixel buffer: N plus
+  up to 8 decodes) and whether `createImageBitmap` honours the resize options
+  (else the worker scales its decoded bitmap with the same halving draws). The
+  background page's console logs which one it is, once per page
+  (`console.info`); no result says.
 - **Delays are the recorded times.** Each frame is shown from its capture to
   the next frame's (rounded to hundredths of a second on one running clock,
   at least 0.02 s); the last for 0.2 s (one capture interval). A stretch with
@@ -634,12 +662,13 @@ crate `wasm/gif-encoder/`):
   WebAssembly module embedded in its bundle as base64 at build time; no
   `.wasm` file ships. The manifest's extension-page policy allows
   `'wasm-unsafe-eval'` (compiling WebAssembly, nothing else). Frames are
-  decoded and fed to it one at a time; the worker is terminated when the
-  export ends. A failure to start it, or a module missing from or not
-  WebAssembly in the bundle, is `not_supported` with
-  `requires: "gif_encoder_bundle"`; a failure while encoding is
-  `internal_error`. In both cases the frames are kept. Each request to the
-  worker (start, a palette sample, a frame, finish) waits at most 20 s for its
+  fed to it one at a time; the worker is terminated when the export ends. A
+  failure to start it, or a module missing from or not WebAssembly in the
+  bundle, is `not_supported` with `requires: "gif_encoder_bundle"`; a failure
+  while encoding, a frame that cannot be decoded included (the message names
+  the step and the frame's place in the recording), is `internal_error`. In
+  both cases the frames are kept. Each request to the worker (start, decoding
+  and adding a palette sample or a frame, finish) waits at most 20 s for its
   reply; a worker that stays silent fails the export with an `internal_error`
   naming what it was asked to do (`data.phase`, `data.timeoutMs`) and is
   terminated. The limit is per request, so the length of a recording never
@@ -648,9 +677,10 @@ crate `wasm/gif-encoder/`):
   not the 30 s of every other call), because it decodes and encodes every
   frame of the recording, up to 6,000. The module takes 4 to 36 ms a frame
   (measured on 1028 × 619 and 2056 × 1238 pages, quality 10 and 1), under 4
-  minutes for 6,000 frames at the slowest; the page's decode of each frame
-  overlaps that and was not measured, so the limit leaves about eight times
-  the encoding time. A second `export` of a tab while
+  minutes for 6,000 frames at the slowest; the decode of each frame, in the
+  worker before that frame is encoded, adds to it and was not measured on
+  Safari, so the limit leaves about eight times the encoding time alone for
+  both. A second `export` of a tab while
   one is still encoding (its caller may have given up) fails with
   `invalid_state` (`gif_creator: an export of this tab is still encoding …`,
   `data.tabId`) and starts no second worker; exports of different tabs run

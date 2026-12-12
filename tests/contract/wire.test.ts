@@ -1072,21 +1072,28 @@ describe('wire-protocol contract', () => {
         const gifBytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
         const encoder: GifEncoderApi = {
             open: () => Promise.resolve({
+                decodesImages:    true,
                 addPaletteSample: () => Promise.resolve(),
                 addFrame:         () => Promise.resolve(),
+                addPaletteImage:  () => Promise.resolve(),
+                addFrameImage:    () => Promise.resolve(),
                 finish:           () => Promise.resolve(new Uint8Array(gifBytes)),
                 close:            () => undefined,
             }),
         };
         const frames: GifFramesApi = {
-            keep:   () => Promise.resolve({ png: new Blob([]), width: 1, height: 1 }),
+            keep:   () => Promise.resolve(new Blob([])),
             decode: () => Promise.resolve(new Uint8Array(4)),
         };
+        // A capture whose PNG header says 1 × 1 (all the recorder reads of it).
+        const header = new Uint8Array(24);
+        header.set([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1]);
+        const screenshot = `data:image/png;base64,${Buffer.from(header).toString('base64')}`;
         const { registry: baseRegistry } = buildContractRegistry();
         const registry: ToolRegistry = {
             ...baseRegistry,
             gif_creator: buildGifCreatorHandler({
-                browser:  makeContractBrowser(),
+                browser:  makeContractBrowser({ screenshot }),
                 timerApi: { setInterval: () => 0, clearInterval: () => undefined, now: () => SEED_TIMESTAMP },
                 encoder,
                 frames,

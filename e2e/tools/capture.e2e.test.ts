@@ -5,7 +5,7 @@
  * shim → worker → extension path: start a recording, bring the tab to the
  * front, stop, export, then clear. The export contract on Safari (the
  * `gif_creator` section of `docs/PROTOCOL.md`):
- * the extension encodes the frames, kept at the viewport's size in CSS pixels,
+ * the extension encodes the frames, drawn at the viewport's size in CSS pixels,
  * with its WebAssembly encoder, and the app saves the GIF to a file, so the
  * result has `path` (an existing GIF file of the viewport's size), `filename`
  * (the requested name) and `gifSize` (its byte count), and never the reserved

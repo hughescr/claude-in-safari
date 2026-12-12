@@ -251,27 +251,32 @@ function drawScaled(source: CanvasImageSource, width: number, height: number): O
 }
 
 /**
- * Resample the image at `dataUrl` to `width` × `height` on a canvas. A
- * reduction by more than 2× on either axis halves repeatedly first, so every
- * source pixel contributes (one bilinear step from 3× or more skips pixels and
- * shreds text), then makes the final step to the exact size, unless a halving
- * step already landed on it.
+ * Resample `bitmap` to `width` × `height` on a canvas. A reduction by more
+ * than 2× on either axis halves repeatedly first, so every source pixel
+ * contributes (one bilinear step from 3× or more skips pixels and shreds
+ * text), then makes the final step to the exact size, unless a halving step
+ * already landed on it. The caller closes `bitmap`.
  */
-export async function resizeToCanvas(dataUrl: string, width: number, height: number): Promise<OffscreenCanvas> {
+export function resizeBitmapToCanvas(bitmap: ImageBitmap, width: number, height: number): OffscreenCanvas {
+    let source: CanvasImageSource = bitmap;
+    let drawn: OffscreenCanvas | undefined;
+    let currentW = bitmap.width;
+    let currentH = bitmap.height;
+    while(currentW >= 2 * width || currentH >= 2 * height) {
+        currentW = Math.max(width, Math.ceil(currentW / 2));
+        currentH = Math.max(height, Math.ceil(currentH / 2));
+        drawn = drawScaled(source, currentW, currentH);
+        source = drawn;
+    }
+    const exact = drawn !== undefined && currentW === width && currentH === height ? drawn : undefined;
+    return exact ?? drawScaled(source, width, height);
+}
+
+/** Resample the image at `dataUrl` to `width` × `height` on a canvas ({@link resizeBitmapToCanvas}). */
+async function resizeToCanvas(dataUrl: string, width: number, height: number): Promise<OffscreenCanvas> {
     const bitmap = await decodeDataUrl(dataUrl);
     try {
-        let source: CanvasImageSource = bitmap;
-        let drawn: OffscreenCanvas | undefined;
-        let currentW = bitmap.width;
-        let currentH = bitmap.height;
-        while(currentW >= 2 * width || currentH >= 2 * height) {
-            currentW = Math.max(width, Math.ceil(currentW / 2));
-            currentH = Math.max(height, Math.ceil(currentH / 2));
-            drawn = drawScaled(source, currentW, currentH);
-            source = drawn;
-        }
-        const exact = drawn !== undefined && currentW === width && currentH === height ? drawn : undefined;
-        return exact ?? drawScaled(source, width, height);
+        return resizeBitmapToCanvas(bitmap, width, height);
     } finally {
         bitmap.close();
     }
