@@ -20,8 +20,9 @@
  *      page decoded), each with its capture time; reply `added`, saying
  *      whether the frame fit under the size limit and how the GIF has grown.
  *   4. `finish`, at any point — reply `done` with the GIF's bytes as they
- *      would be if the recording ended at the time given (transferred);
- *      frames may follow.
+ *      would be if the recording ended at the time given (transferred) and
+ *      how long that GIF plays (`durationCs`, the sum of its delays); frames
+ *      may follow.
  *
  * The page sends captures when `opened` says the worker can decode them and
  * pixels when it cannot.
@@ -81,7 +82,7 @@ export type GifWorkerReply
     = | { type: 'ok' }
       | { type: 'opened', decode: DecodeSupport }
       | { type: 'added', fits: boolean, stats: GifEncoderStats }
-      | { type: 'done', gif: ArrayBuffer }
+      | { type: 'done', gif: ArrayBuffer, durationCs: number }
       | { type: 'error', message: string };
 
 /**
@@ -249,7 +250,8 @@ export function installGifWorker(
                 return added(encoder, encoder.addFrame(rgba, request.atCs));
             }
             case 'finish': {
-                return { type: 'done', gif: startedGif().encoder.finish(request.endCs).buffer };
+                const { gif, durationCs } = startedGif().encoder.finish(request.endCs);
+                return { type: 'done', gif: gif.buffer, durationCs };
             }
         }
     };

@@ -41,7 +41,7 @@ function encode(steps: readonly number[], times: readonly number[], end: number,
     for(const [i, input] of inputs.entries()) {
         expect(encoder.addFrame(input, times[i] ?? 0)).toBe(true);
     }
-    return { bytes: encoder.finish(end), inputs };
+    return { bytes: encoder.finish(end).gif, inputs };
 }
 
 /**
@@ -100,7 +100,9 @@ describe('the GIF encoder module', () => {
             encoder.addFrame(pageFrame(W, H, step), at);
         }
         expect(encoder.stats().folded).toBe(3);
-        expect(decodeGif(encoder.finish(72)).frames.map(f => f.delayCs)).toEqual([35, 37]);
+        const finished = encoder.finish(72);
+        expect(decodeGif(finished.gif).frames.map(f => f.delayCs)).toEqual([35, 37]);
+        expect(finished.durationCs).toBe(72);
     });
 
     it('keeps a delay past what one GIF frame holds, in transparent continuation frames', () => {
@@ -112,12 +114,25 @@ describe('the GIF encoder module', () => {
     it('finishes as often as asked, each time a whole GIF, and goes on adding frames', () => {
         const encoder = start();
         encoder.addFrame(pageFrame(W, H, 0), 0);
-        const early = decodeGif(encoder.finish(20));
-        expect(early.frames.map(f => f.delayCs)).toEqual([20]);
+        const early = encoder.finish(20);
+        expect(decodeGif(early.gif).frames.map(f => f.delayCs)).toEqual([20]);
+        expect(early.durationCs).toBe(20);
         encoder.addFrame(pageFrame(W, H, 1), 20);
         const later = encoder.finish(40);
-        expect(decodeGif(later).frames.map(f => f.delayCs)).toEqual([20, 20]);
-        expect(encoder.stats().gifBytes).toBe(later.length);
+        expect(decodeGif(later.gif).frames.map(f => f.delayCs)).toEqual([20, 20]);
+        expect(later.durationCs).toBe(40);
+        expect(encoder.stats().gifBytes).toBe(later.gif.length);
+    });
+
+    it('says how long the finished GIF plays: the sum of its delays, a frame closer than the shortest delay counting for it', () => {
+        const encoder = start();
+        encoder.addFrame(pageFrame(W, H, 0), 0);
+        encoder.addFrame(pageFrame(W, H, 1), 30);
+        // Ended where the last frame was captured: that frame still shows for the shortest delay.
+        const finished = encoder.finish(30);
+        const delays = decodeGif(finished.gif).frames.map(f => f.delayCs);
+        expect(delays).toEqual([30, 2]);
+        expect(finished.durationCs).toBe(32);
     });
 
     it('refuses a frame that would take the GIF past its size limit, and keeps the GIF it has', () => {
@@ -127,7 +142,7 @@ describe('the GIF encoder module', () => {
         const encoder = start({ maxBytes: limit });
         expect(encoder.addFrame(pageFrame(W, H, 0), 0)).toBe(true);
         expect(encoder.addFrame(pageFrame(W, H, 3), 10)).toBe(false);
-        const gif = encoder.finish(30);
+        const { gif } = encoder.finish(30);
         expect(gif.length).toBeLessThanOrEqual(limit);
         expect(decodeGif(gif).frames.map(f => f.delayCs)).toEqual([30]);
     });
@@ -135,17 +150,19 @@ describe('the GIF encoder module', () => {
     it('refuses a finish whose ending would take the GIF past its size limit, and finishes a shorter one', () => {
         const probe = start();
         probe.addFrame(pageFrame(W, H, 0), 0);
-        const limit = probe.finish(196_605).length;
+        const limit = probe.finish(196_605).gif.length;
         const encoder = start({ maxBytes: limit });
         expect(encoder.addFrame(pageFrame(W, H, 0), 0)).toBe(true);
         expect(() => encoder.finish(196_606)).toThrow('it would pass its size limit');
-        expect(encoder.finish(196_605).length).toBe(limit);
+        expect(encoder.finish(196_605)).toMatchObject({ gif: { length: limit }, durationCs: 196_605 });
     });
 
     it('never ends a delay with a continuation frame shorter than browsers show: 65,536 is 65,534 + 2', () => {
         const encoder = start();
         encoder.addFrame(pageFrame(W, H, 0), 0);
-        expect(decodeGif(encoder.finish(65_536)).frames.map(f => f.delayCs)).toEqual([65_534, 2]);
+        const finished = encoder.finish(65_536);
+        expect(decodeGif(finished.gif).frames.map(f => f.delayCs)).toEqual([65_534, 2]);
+        expect(finished.durationCs).toBe(65_536);
     });
 
     it('gives a frame in colours the first frame lacks a colour table of its own, and counts it', () => {
@@ -160,7 +177,7 @@ describe('the GIF encoder module', () => {
         encoder.addFrame(first, 0);
         encoder.addFrame(later, 10);
         expect(encoder.stats().localPalettes).toBe(1);
-        const gif = decodeGif(encoder.finish(20));
+        const gif = decodeGif(encoder.finish(20).gif);
         expect(gif.frames[1]?.localPalette).toBe(true);
         expect(meanChannelError(gif.frames[1]?.picture ?? new Uint8Array(0), later)).toBeLessThan(MAX_MEAN_ERROR);
     });

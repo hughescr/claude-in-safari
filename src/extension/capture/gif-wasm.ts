@@ -8,7 +8,7 @@
  * bytes; {@link WasmGifModule.start} starts the recording's GIF. Each frame is
  * copied into the module's input buffer with its capture time as the
  * recording goes on; {@link WasmGifEncoder.finish} copies out the GIF as it
- * would end at a given time, and frames may follow. One instance encodes one
+ * would end at a given time, with how long it plays, and frames may follow. One instance encodes one
  * GIF. The module's memory may grow during any call, so a view of it is taken
  * afresh for every copy, after the last call into the module.
  *
@@ -41,6 +41,12 @@ export interface GifEncoderStats {
     localPalettes: number
 }
 
+/** A finished GIF: its bytes and how long it plays (the sum of its delays, hundredths of a second). */
+export interface FinishedGifBytes {
+    gif:        Uint8Array<ArrayBuffer>
+    durationCs: number
+}
+
 /** The module's exports (`wasm/gif-encoder/src/lib.rs`). */
 interface GifEncoderExports {
     memory:             WebAssembly.Memory
@@ -50,6 +56,7 @@ interface GifEncoderExports {
     enc_finish:         (endCs: number) => number
     enc_output_ptr:     () => number
     enc_output_len:     () => number
+    enc_output_cs:      () => number
     enc_gif_len:        () => number
     enc_folded:         () => number
     enc_local_palettes: () => number
@@ -62,6 +69,7 @@ const EXPORTED_FUNCTIONS = [
     'enc_finish',
     'enc_output_ptr',
     'enc_output_len',
+    'enc_output_cs',
     'enc_gif_len',
     'enc_folded',
     'enc_local_palettes',
@@ -131,11 +139,11 @@ export class WasmGifEncoder {
     }
 
     /**
-     * The GIF as it would be if the recording ended at `endCs` (a copy);
-     * frames may follow. Throws when that GIF would pass its size limit (the
-     * stream is unchanged).
+     * The GIF as it would be if the recording ended at `endCs` (a copy), and
+     * how long it plays; frames may follow. Throws when that GIF would pass
+     * its size limit (the stream is unchanged).
      */
-    public finish(endCs: number): Uint8Array<ArrayBuffer> {
+    public finish(endCs: number): FinishedGifBytes {
         const status = this.#exports.enc_finish(endCs);
         if(status === STATUS_FULL) {
             throw new InternalError('gif_creator: the GIF encoder could not finish the GIF: it would pass its size limit', { tool: 'gif_creator', status });
@@ -143,8 +151,9 @@ export class WasmGifEncoder {
         checkStatus(status, 'finish the GIF');
         const length = this.#exports.enc_output_len();
         const at = this.#exports.enc_output_ptr();
+        const durationCs = this.#exports.enc_output_cs();
         // The view comes after the last call into the module, which may grow its memory.
-        return new Uint8Array(this.#exports.memory.buffer, at, length).slice();
+        return { gif: new Uint8Array(this.#exports.memory.buffer, at, length).slice(), durationCs };
     }
 
     #write(rgba: Uint8Array): void {

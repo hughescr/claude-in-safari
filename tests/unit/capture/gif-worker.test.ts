@@ -106,6 +106,7 @@ describe('the GIF worker', () => {
         const decoded = decodeGif(gif);
         expect([decoded.width, decoded.height]).toEqual([W, H]);
         expect(decoded.frames.map(f => f.delayCs)).toEqual([12, 34]);
+        expect(scope.replies.at(-1)).toMatchObject({ type: 'done', durationCs: 46 });
     });
 
     it('finishes as often as asked, and adds frames after a finish', async () => {

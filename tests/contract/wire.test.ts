@@ -354,7 +354,8 @@ function contractGifEncoder(opts: ContractGifEncoderOptions = {}): GifEncoderApi
                 start:         () => Promise.resolve(),
                 addFrame:      add,
                 addFrameImage: add,
-                finish:        () => Promise.resolve(new Uint8Array(gif)),
+                // Plays from the recording's start to the end asked for, as the real encoder's GIF does.
+                finish:        (endCs: number) => Promise.resolve({ gif: new Uint8Array(gif), durationCs: endCs }),
                 close:         () => undefined,
                 onFailure:     () => undefined,
             });

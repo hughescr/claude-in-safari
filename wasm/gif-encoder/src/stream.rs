@@ -38,7 +38,10 @@
 //!   would, past it.
 //! - **Finishing leaves the stream open.** [`GifStream::finish`] writes the
 //!   GIF as it would be if the recording ended at a given time; the next frame
-//!   or finish takes that ending back off first.
+//!   or finish takes that ending back off first. It also says how long that
+//!   GIF plays ([`GifStream::finished_delay`]): the sum of every delay in it,
+//!   which is the end time less the first frame's time unless a frame was
+//!   given its shortest delay.
 //! - The GIF loops forever.
 
 use color_quant::NeuQuant;
@@ -453,6 +456,11 @@ pub struct GifStream {
     pending_delay: u32,
     /// The capture time of the last frame given.
     last_at: u32,
+    /// The delays of the frames written so far (not counting an ending
+    /// [`GifStream::finish`] wrote), summed: how long they play.
+    played: u32,
+    /// How long the GIF [`GifStream::finish`] last wrote plays.
+    finished_delay: u32,
     /// Where the ending [`GifStream::finish`] last wrote begins.
     tail: Option<usize>,
     continuation_len: usize,
@@ -475,6 +483,8 @@ impl GifStream {
             pending: None,
             pending_delay: 0,
             last_at: 0,
+            played: 0,
+            finished_delay: 0,
             tail: None,
             continuation_len: frame_block_len(&continuation_frame(0)),
             stats: Stats::default(),
@@ -546,12 +556,22 @@ impl GifStream {
             return Err(StreamError::NoFrames);
         };
         let mark = encoder.get_ref().len();
+        let mut delay = self.played;
         if let Some(frame) = self.pending.as_mut() {
             write_frame(encoder, frame, shown)?;
+            delay = delay.saturating_add(shown);
         }
         encoder.get_mut().push(TRAILER);
         self.tail = Some(mark);
+        self.finished_delay = delay;
         Ok(encoder.get_ref().as_slice())
+    }
+
+    /// How long the GIF [`GifStream::finish`] last wrote plays: the sum of its
+    /// delays, in hundredths of a second (saturating). `None` unless `finish`
+    /// was the last call that changed the stream.
+    pub fn finished_delay(&self) -> Option<u32> {
+        self.tail.map(|_| self.finished_delay)
     }
 
     /// The size of the GIF finished just after the last frame given (0 before
@@ -746,6 +766,7 @@ impl GifStream {
     fn write_pending(&mut self, delay: u32) -> Result<(), StreamError> {
         if let (Some(mut frame), Some(encoder)) = (self.pending.take(), self.encoder.as_mut()) {
             write_frame(encoder, &mut frame, delay)?;
+            self.played = self.played.saturating_add(delay);
         }
         Ok(())
     }

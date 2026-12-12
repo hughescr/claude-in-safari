@@ -219,6 +219,60 @@ fn total_delay(gif: &DecodedGif) -> u32 {
     gif.frames.iter().map(|f| u32::from(f.delay)).sum()
 }
 
+/// The playing time a finish reports is the sum of the delays it wrote: with
+/// changed, folded and refolded frames, frames closer than the shortest delay,
+/// an end at the last frame, continuations, and after earlier finishes.
+#[test]
+fn a_finish_reports_the_playing_time_it_wrote() {
+    let a = solid(W, H, [250, 250, 250]);
+    let mut b = a.clone();
+    paint(&mut b, W, rect(0, 0, 2, 2), [0, 0, 0]);
+    let cases: [(&str, Timeline, u32); 5] = [
+        ("one frame", vec![(&a, 0)], 20),
+        (
+            "changes and folds",
+            vec![(&a, 0), (&b, 20), (&b, 40), (&a, 60)],
+            80,
+        ),
+        (
+            "closer than the shortest delay",
+            vec![(&a, 0), (&b, 1), (&a, 1)],
+            1,
+        ),
+        ("ended at the last frame", vec![(&a, 0), (&b, 30)], 30),
+        (
+            "past one frame's delay",
+            vec![(&a, 0), (&b, 70_000)],
+            140_000,
+        ),
+    ];
+    for (name, frames, end) in cases {
+        let mut stream = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+        for (pixels, at) in &frames {
+            stream.add_frame(pixels, *at).unwrap();
+            stream.finish(*at + 5).unwrap();
+            let early = total_delay(&decode(stream.finish_bytes().unwrap()));
+            assert_eq!(
+                stream.finished_delay(),
+                Some(early),
+                "{name}: after a frame"
+            );
+        }
+        let gif = decode(stream.finish(end).unwrap());
+        assert_eq!(stream.finished_delay(), Some(total_delay(&gif)), "{name}");
+    }
+    let mut stream = GifStream::new(W as u16, H as u16, 10, NO_LIMIT);
+    assert_eq!(stream.finished_delay(), None);
+    stream.add_frame(&a, 0).unwrap();
+    stream.finish(10).unwrap();
+    stream.add_frame(&b, 20).unwrap();
+    assert_eq!(
+        stream.finished_delay(),
+        None,
+        "a frame after a finish takes it back"
+    );
+}
+
 /// A still page held for 655.35 s (exactly what one frame holds), 700 s and
 /// 1,300 s, ended at once and through unchanged frames: the GIF keeps the
 /// whole duration, and the picture stays the same.

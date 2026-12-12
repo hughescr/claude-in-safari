@@ -104,10 +104,12 @@ describe('buildWorkerGifEncoder', () => {
         const second = await session.addFrame(pageFrame(W, H, 1), 15);
         expect(first.fits).toBe(true);
         expect(second.stats.gifBytes).toBeGreaterThan(first.stats.gifBytes);
-        const gif = decodeGif(await session.finish(40));
+        const finished = await session.finish(40);
+        const gif = decodeGif(finished.gif);
         session.close();
         session.close();
         expect(gif.frames.map(f => f.delayCs)).toEqual([15, 25]);
+        expect(finished.durationCs).toBe(40);
         // Only the worker script is resolved: the module is embedded in it.
         expect(host.urls).toEqual(['gif-worker.js']);
         const worker = onlyWorker(host);
@@ -120,9 +122,11 @@ describe('buildWorkerGifEncoder', () => {
     it('finishes as often as asked, and goes on adding frames', async () => {
         const session = await started(makeHost());
         await session.addFrame(pageFrame(W, H, 0), 0);
-        expect(decodeGif(await session.finish(20)).frames).toHaveLength(1);
+        const early = await session.finish(20);
+        expect(decodeGif(early.gif).frames).toHaveLength(1);
         await session.addFrame(pageFrame(W, H, 1), 20);
-        expect(decodeGif(await session.finish(40)).frames).toHaveLength(2);
+        const later = await session.finish(40);
+        expect(decodeGif(later.gif).frames).toHaveLength(2);
         session.close();
     });
 
@@ -282,7 +286,8 @@ describe('buildWorkerGifEncoder', () => {
                 expect(session.decodesImages).toBe(true);
                 await session.addFrameImage(image, 0);
                 const second = await session.addFrameImage(image, 15);
-                const gif = decodeGif(await session.finish(40));
+                const finished = await session.finish(40);
+                const gif = decodeGif(finished.gif);
                 session.close();
                 // The fakes draw every capture alike, so the encoder folds the second into the first's delay.
                 expect(gif.frames.map(f => f.delayCs)).toEqual([40]);
@@ -318,7 +323,8 @@ describe('buildWorkerGifEncoder', () => {
                 expect(session.decodesImages).toBe(false);
                 expect(session.decodePath).toBe('the GIF worker has no OffscreenCanvas, so the background page decodes the captures and sends the worker their pixels');
                 await session.addFrame(pageFrame(W, H, 0), 0);
-                expect(decodeGif(await session.finish(10)).frames).toHaveLength(1);
+                const finished = await session.finish(10);
+                expect(decodeGif(finished.gif).frames).toHaveLength(1);
                 session.close();
             });
         });

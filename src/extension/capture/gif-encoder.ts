@@ -37,7 +37,7 @@
 
 import { InternalError, NotSupportedError } from '../../errors';
 import type { GifFrameImage } from './gif-pixels';
-import type { GifEncoderStats } from './gif-wasm';
+import type { FinishedGifBytes, GifEncoderStats } from './gif-wasm';
 import type { DecodeSupport, GifWorkerReply, GifWorkerRequest } from './gif-worker';
 import type { PixelSize } from './screenshot-scale';
 
@@ -70,8 +70,8 @@ export interface GifEncodeSession {
     addFrame:               (rgba: Uint8Array, atCs: number) => Promise<GifFrameOutcome>
     /** Worker decodes: add a capture taken at `atCs`. */
     addFrameImage:          (image: GifFrameImage, atCs: number) => Promise<GifFrameOutcome>
-    /** The GIF's bytes as they would be if the recording ended at `endCs`; frames may follow. */
-    finish:                 (endCs: number) => Promise<Uint8Array>
+    /** The GIF's bytes as they would be if the recording ended at `endCs`, and how long it plays; frames may follow. */
+    finish:                 (endCs: number) => Promise<FinishedGifBytes>
     /** Release the encoder; idempotent, and safe after a failure. Releasing it is not a failure. */
     close:                  () => void
     /**
@@ -332,9 +332,10 @@ class WorkerSession implements GifEncodeSession {
         return expectReply(await this.request({ type: 'frame', rgba: buffer, atCs }, phase, [buffer]), 'added', phase);
     }
 
-    public async finish(endCs: number): Promise<Uint8Array> {
+    public async finish(endCs: number): Promise<FinishedGifBytes> {
         const phase = 'finish the GIF';
-        return new Uint8Array(expectReply(await this.request({ type: 'finish', endCs }, phase), 'done', phase).gif);
+        const reply = expectReply(await this.request({ type: 'finish', endCs }, phase), 'done', phase);
+        return { gif: new Uint8Array(reply.gif), durationCs: reply.durationCs };
     }
 
     public close(): void {

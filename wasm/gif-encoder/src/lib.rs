@@ -13,7 +13,8 @@
 //!    (an unchanged frame included: it lengthens the delay of the frame before).
 //! 3. At any point, `enc_finish(end_cs)`: the GIF as it would be if the
 //!    recording ended at `end_cs` is `enc_output_len()` bytes at
-//!    `enc_output_ptr()`, until the next call. Frames may follow.
+//!    `enc_output_ptr()`, and it plays for `enc_output_cs()` hundredths of a
+//!    second (the sum of its delays), until the next call. Frames may follow.
 //!    [`ERR_FULL`] refuses an `end_cs` that would take the GIF past
 //!    `max_bytes`; a smaller one may still succeed.
 //!
@@ -155,6 +156,18 @@ pub extern "C" fn enc_output_len() -> u32 {
     })
 }
 
+/// How long the finished GIF plays: the sum of its delays, in hundredths of a
+/// second (0 unless `enc_finish` was the last call).
+#[no_mangle]
+pub extern "C" fn enc_output_cs() -> u32 {
+    with_session(0, |session| {
+        if session.output_len == 0 {
+            return 0;
+        }
+        session.stream.finished_delay().unwrap_or(0)
+    })
+}
+
 /// The size of the GIF finished just after the last frame added (0 before the
 /// first).
 #[no_mangle]
@@ -224,10 +237,12 @@ mod tests {
         write_input(&[0, 255, 0, 255, 0, 0, 255, 255]);
         assert_eq!(enc_add_frame(20), OK);
         assert!(enc_output_ptr().is_null());
+        assert_eq!(enc_output_cs(), 0);
         assert_eq!(enc_finish(40), OK);
         let second = output();
         assert_eq!(second.last(), Some(&0x3B));
         assert_eq!(enc_gif_len() as usize, second.len());
+        assert_eq!(enc_output_cs(), 40);
         assert_eq!(enc_folded(), 0);
     }
 
@@ -253,7 +268,9 @@ mod tests {
         assert_eq!(enc_finish(196_606), ERR_FULL);
         assert_eq!(enc_output_len(), 0);
         assert!(enc_output_ptr().is_null());
+        assert_eq!(enc_output_cs(), 0);
         assert_eq!(enc_finish(196_605), OK);
         assert_eq!(enc_output_len(), limit);
+        assert_eq!(enc_output_cs(), 196_605);
     }
 }

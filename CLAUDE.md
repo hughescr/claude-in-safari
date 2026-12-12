@@ -295,7 +295,8 @@ first frame, a local palette for a changed frame it fits worse than
 changed-rectangle sub-frames with unchanged pixels transparent, frames timed
 by capture time with identical ones folded into the previous delay, a pending
 last frame, a refused frame, fold or finish (`ERR_FULL`) past the GIF's size
-limit, and a non-destructive `enc_finish(end_cs)`).
+limit, and a non-destructive `enc_finish(end_cs)` that also reports the
+finished GIF's playing time, the sum of its delays, `enc_output_cs`).
 
 - **Build.** `tools/build-wasm.ts` runs `cargo build --release --locked
   --target wasm32-unknown-unknown` in the crate (the toolchain and target are
@@ -338,9 +339,21 @@ limit, and a non-destructive `enc_finish(end_cs)`).
   `performance.now()` via the injected `GifTimerApi.now`, never read as going
   backwards, clamped to `MAX_RECORDING_MS` and, during a stop, to the stop's
   time; the encoder gives a frame the time until the next frame that changed
-  something, and the last frame lasts until one interval after the last
-  capture seen, skipped ones included), so a skipped or byte-identical capture
-  keeps the timing true. Each `start_recording` makes a new `Recording`
+  something), so a skipped or byte-identical capture keeps the timing true.
+  The GIF covers the WHOLE recording: the first frame queued is given time 0,
+  and `finish(terminal, endMs)` ends the GIF at the time it is given (the
+  stop, fixed in `beginStop` and clamped to `MAX_RECORDING_MS`; an export's
+  moment), the last frame held until then, never "one interval after the
+  last capture"; a refused frame (`max_gif_bytes`) ends it at that capture's
+  time instead. `durationMs` on `stop_recording` / `export` is the encoder's
+  sum of the delays (`FinishedGif.durationMs`, from `enc_output_cs`), so it
+  is the file's playing time by construction. A capture attempt that takes
+  nothing (tab not active, a capture rejected, timed out or unreadable)
+  reports `GifRecordingStream.missed(attempt.startedAt)`; the stretch runs to
+  the next capture offered (queued, byte-identical or skipped) or the GIF's
+  end, and the stretches up to the end are `uncapturedMs` (present only when
+  not 0; `skippedFrames` stays the separate count of captures the full queue
+  dropped). Each `start_recording` makes a new `Recording`
   object (`gif-creator.ts`) with phases `starting` → `recording` → `stopping`
   → `stopped`; everything it does acts on that object alone, so late work
   never touches the recording that replaced it. It stops ONCE (`beginStop`,
@@ -370,11 +383,12 @@ limit, and a non-destructive `enc_finish(end_cs)`).
   and the cap that decided where the GIF ends (a refused frame over any other)
   is in `stoppedBy` / `limit` (`max_frames`, `max_duration`, `max_gif_bytes`)
   on `stop_recording` and `export`. `stop_recording` (and an auto-stop) waits
-  for the queue, seals the stream (`finish(true)`: a capture prepared after it
-  is neither added nor counted), finishes the GIF, keeps its bytes for every
-  later `export` (no re-encoding) and releases the worker; an `export` of a
-  running recording is a snapshot (`finish(false)`: the GIF, counts and
-  duration of the captures offered before it), and the recording goes on.
+  for the queue, seals the stream (`finish(true, stop)`: a capture prepared
+  after it is neither added nor counted), finishes the GIF, keeps its bytes
+  for every later `export` (no re-encoding) and releases the worker; an
+  `export` of a running recording is a snapshot (`finish(false, now)`: the
+  GIF, counts and stretches with nothing captured of the captures offered
+  before it, ending then), and the recording goes on.
   The stream keeps no capture once it is added, and drops the one capture
   text it keeps for the byte-identical check when it is sealed, closed or
   failed. `options.quality` is read from `start_recording`; an

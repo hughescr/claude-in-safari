@@ -11,17 +11,16 @@
  *      capture that went to the worker — length first, then content, which is
  *      what string equality does. Identical: nothing is decoded or queued; the
  *      frame before simply stays on screen, because a frame's delay runs until
- *      the next frame's capture time. Exactly one capture's text is kept for
- *      this, and none once the stream is sealed, closed or failed. A screen
- *      that did not change but whose PNG differs is decoded, and the encoder
- *      folds the identical pixels into the delay instead
+ *      the next frame's capture time (or the GIF's end). Exactly one capture's
+ *      text is kept for this, and none once the stream is sealed, closed or
+ *      failed. A screen that did not change but whose PNG differs is decoded,
+ *      and the encoder folds the identical pixels into the delay instead
  *      (`wasm/gif-encoder/src/stream.rs`); the shortcut only saves the work.
  *   2. **Room in the queue?** Captures waiting for the worker are bounded by
  *      their PNG bytes ({@link MAX_QUEUED_CAPTURE_BYTES}). A capture that does
  *      not fit is skipped and counted ({@link GifStreamStats.skipped}); the
- *      frame before it stays on screen until the next capture that is added,
- *      or, when none is, until the skipped capture's time plus one capture
- *      interval, so the GIF's timing stays true.
+ *      frame before it stays on screen until the next capture that is added
+ *      (or the GIF's end), so the GIF's timing stays true.
  *   3. **Queued**, as a PNG `Blob` with its sizes ({@link GifFrameImage}),
  *      then handed to the worker in capture order, one at a time: the worker
  *      decodes and scales it and adds it to the growing GIF (or, for a worker
@@ -30,8 +29,21 @@
  *      once the worker has added it.
  *
  * Every time is on the recording's clock (ms since it started) and is
- * clamped to {@link GifStreamDeps.maxEndMs}, the recording's duration cap; so
- * is the GIF's end, one capture interval after the last capture.
+ * clamped to {@link GifStreamDeps.maxEndMs}, the recording's duration cap.
+ *
+ * ## The GIF's time is the recording's
+ *
+ * The GIF starts when the recording started: the first frame queued is given
+ * time 0, so it is also shown for any time before its capture. It ends at the
+ * time {@link GifRecordingStream.finish} is given (the stop, or an export's
+ * moment), the last frame held until then, however long ago it was captured.
+ * So time in which nothing was captured holds the frame before it on screen
+ * and the GIF never ends early. The recorder reports each capture attempt
+ * that took nothing ({@link GifRecordingStream.missed}): from it until the
+ * next capture offered, nothing was captured, and a finish adds those
+ * stretches up to the GIF's end ({@link FinishedGif.uncapturedMs}). A
+ * finished GIF's duration is the encoder's sum of its delays
+ * ({@link FinishedGif.durationMs}), so it is the GIF's playing time exactly.
  *
  * Every call to the worker — the start of the GIF, each capture, each finish —
  * goes through one chain, in the order it was asked for, so a finish comes
@@ -40,18 +52,19 @@
  * ## Finishing
  *
  * {@link GifRecordingStream.finish} is a snapshot: the frame count, the
- * identical and skipped counts and the end time are the ones that stood when
- * it was asked for, and the GIF holds exactly those captures. Only what
- * happened to those captures on their way to the worker can change it (a
- * refusal for the GIF's size, a failure). A terminal finish (the recording
- * stopped) also seals the stream: a capture offered after it, or still being
- * prepared when it was asked for, is left out and not counted.
+ * identical and skipped counts and the stretches with nothing captured are
+ * the ones that stood when it was asked for, and the GIF holds exactly those
+ * captures. Only what happened to those captures on their way to the worker
+ * can change it (a refusal for the GIF's size, a failure). A terminal finish
+ * (the recording stopped) also seals the stream: a capture offered after it,
+ * or still being prepared when it was asked for, is left out and not counted.
  *
  * ## Ending
  *
  * A frame the encoder refuses because the finished GIF would pass its size
  * limit ends the stream as full ({@link GifStreamDeps.onFull}): it and every
- * capture after it are left out, and the GIF ends at that capture's time. A
+ * capture after it are left out, and the GIF ends at that capture's time
+ * whatever end a finish is given. A
  * failure of the worker (whether or not a request was in flight) or of a
  * decode ends it as failed ({@link GifStreamDeps.onFailure}); the stream
  * releases the worker, and {@link GifRecordingStream.finish} throws the
@@ -63,7 +76,7 @@ import { InternalError } from '../../errors';
 import type { GifEncodeSession } from './gif-encoder';
 import type { GifFramesApi } from './gif-frames';
 import type { GifFrameImage } from './gif-pixels';
-import type { GifEncoderStats } from './gif-wasm';
+import type { FinishedGifBytes, GifEncoderStats } from './gif-wasm';
 import type { PixelSize } from './screenshot-scale';
 
 /**
@@ -106,24 +119,29 @@ export interface PreparedCapture {
 /** A GIF finished from the stream, with the counts of the captures in it as they stood when it was asked for. */
 export interface FinishedGif {
     /** The GIF's bytes; `undefined` when no frame was added (or the stream was closed). */
-    gif:        Uint8Array | undefined
+    gif:          Uint8Array | undefined
     /** Captures in the GIF: added, and byte-identical ones; not skipped or refused ones. */
-    frameCount: number
-    /** When the GIF ends, ms on the recording's clock. */
-    endMs:      number
+    frameCount:   number
+    /**
+     * How long the GIF plays, ms: the sum of its delays as the encoder wrote
+     * them, which is its end less its start (the recording's start), except
+     * that a frame shown for less than the encoder's shortest delay counts for
+     * that. With no GIF, the time it was to end at.
+     */
+    durationMs:   number
+    /** Ms of the GIF, up to its end, during which nothing was captured (the frame before was held). */
+    uncapturedMs: number
     /** Captures byte-identical to the one before. */
-    identical:  number
+    identical:    number
     /** Captures left out because the queue was full. */
-    skipped:    number
+    skipped:      number
     /** The encoder refused one of its captures for the GIF's size: the GIF ends at that capture's time. */
-    full:       boolean
+    full:         boolean
 }
 
 export interface GifStreamDeps {
     session:        GifEncodeSession
     frames:         GifFramesApi
-    /** How long the last frame is shown after it was captured (ms). */
-    lastFrameMs:    number
     /** The latest time a frame or the GIF's end may have (ms on the recording's clock): the recording's duration cap. */
     maxEndMs:       number
     /** {@link MAX_QUEUED_CAPTURE_BYTES}; a test seam. */
@@ -154,6 +172,24 @@ interface Cut {
     atCs: number
 }
 
+/** A stretch of the recording in which nothing was captured, ms on its clock. */
+interface Gap {
+    from: number
+    to:   number
+}
+
+/** What a finish snapshots when it is asked for (see the file comment). */
+interface FinishSnapshot {
+    counted:   number
+    identical: number
+    skipped:   number
+    endCs:     number
+    /** How many of the closed gaps it counts. */
+    gaps:      number
+    /** Where the open gap began, if one is open. */
+    gapSince:  number | undefined
+}
+
 /** The bytes a base64 `data:` URL holds. */
 export function dataUrlByteLength(dataUrl: string): number {
     const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
@@ -179,28 +215,29 @@ export class GifRecordingStream {
     readonly stats: GifStreamStats = { captures: 0, identical: 0, skipped: 0, decoded: 0, gifBytes: 0, folded: 0, localPalettes: 0 };
 
     readonly #deps:     GifStreamDeps;
-    /** How long the last frame is shown, in hundredths of a second. */
-    readonly #lastCs:   number;
     /** The latest time, in hundredths of a second. */
     readonly #maxEndCs: number;
     #chain:             Promise<unknown> = Promise.resolve();
     /** The text of the last capture that was queued, for the byte-identical comparison. */
     #previous:          string | undefined;
+    /** The GIF's size, set when the first capture is queued. */
     #gif:               PixelSize | undefined;
     #queuedBytes = 0;
     /** Captures counted: queued and byte-identical ones. */
     #counted = 0;
     #added = 0;
     #started = false;
-    #endCs = 0;
     #cut:               Cut | undefined;
+    /** The stretches with nothing captured that have ended, in order. */
+    readonly #gaps:     Gap[] = [];
+    /** Where the stretch with nothing captured that is still going on began. */
+    #gapSince:          number | undefined;
     #sealed = false;
     #closed = false;
     #failure:           InternalError | undefined;
 
     public constructor(deps: GifStreamDeps) {
         this.#deps = deps;
-        this.#lastCs = Math.round(deps.lastFrameMs / 10);
         this.#maxEndCs = Math.round(deps.maxEndMs / 10);
         deps.session.onFailure((failure) => {
             this.#fail(failure, 'wait for the next frame');
@@ -248,18 +285,16 @@ export class GifRecordingStream {
             return 'ended';
         }
         this.stats.captures += 1;
-        const atCs = this.#centis(capture.at);
-        const endCs = Math.min(atCs + this.#lastCs, this.#maxEndCs);
         if(capture.dataUrl === this.#previous) {
             this.stats.identical += 1;
             this.#counted += 1;
-            this.#endCs = endCs;
+            this.#captured(capture.at);
             return 'identical';
         }
         const bytes = dataUrlByteLength(capture.dataUrl);
         if(this.#queuedBytes + bytes > this.#deps.maxQueuedBytes) {
             this.stats.skipped += 1;
-            this.#endCs = endCs;
+            this.#captured(capture.at);
             return 'skipped';
         }
         this.#queuedBytes += bytes;
@@ -274,9 +309,11 @@ export class GifRecordingStream {
             this.#queuedBytes -= bytes;
             return 'ended';
         }
+        // The first frame queued starts the GIF, at the recording's start (see the file comment).
+        const atCs = this.#gif === undefined ? 0 : this.#centis(capture.at);
         this.#previous = capture.dataUrl;
         this.#gif ??= prepared.gif;
-        this.#endCs = endCs;
+        this.#captured(capture.at);
         const item: Queued = { image: prepared.image, atCs, bytes, seq: this.#counted };
         this.#counted += 1;
         this.#enqueue(async () => this.#add(item)).catch((err: unknown) => {
@@ -287,47 +324,40 @@ export class GifRecordingStream {
     }
 
     /**
-     * The GIF of the captures offered so far, once the worker has added every
-     * one of them, with their counts as they stand now (see the file comment).
-     * `terminal`: the recording stopped; the stream is sealed first, and takes
-     * no capture after. Throws the recording's failure. Otherwise the stream
-     * goes on.
+     * A capture attempt that began at `at` (ms on the recording's clock) took
+     * nothing: the tab was not the one shown, the capture failed or did not
+     * come in time, or it could not be read. From then until the next capture
+     * offered, nothing was captured (see the file comment). Ignored once the
+     * stream takes no more captures.
      */
-    public async finish(terminal: boolean): Promise<FinishedGif> {
+    public missed(at: number): void {
+        if(!this.#ended()) {
+            this.#gapSince ??= Math.min(at, this.#deps.maxEndMs);
+        }
+    }
+
+    /**
+     * The GIF of the captures offered so far, ending at `endMs` on the
+     * recording's clock (the last frame is held until then), once the worker
+     * has added every one of them, with their counts as they stand now (see
+     * the file comment). `terminal`: the recording stopped; the stream is
+     * sealed first, and takes no capture after. Throws the recording's
+     * failure. Otherwise the stream goes on.
+     */
+    public async finish(terminal: boolean, endMs: number): Promise<FinishedGif> {
         if(terminal) {
             this.#sealed = true;
             this.#previous = undefined;
         }
-        const snapshot = { counted: this.#counted, endCs: this.#endCs, identical: this.stats.identical, skipped: this.stats.skipped };
-        return this.#enqueue(async () => {
-            if(this.#failure !== undefined) {
-                throw this.#failure;
-            }
-            // Every capture before this finish has been handled, and none after it yet: a cut is in its captures.
-            const cut = this.#cut;
-            const endCs = cut === undefined ? snapshot.endCs : cut.atCs;
-            const finished: FinishedGif = {
-                gif:        undefined,
-                frameCount: Math.min(snapshot.counted, cut?.seq ?? Number.POSITIVE_INFINITY),
-                endMs:      endCs * 10,
-                identical:  snapshot.identical,
-                skipped:    snapshot.skipped,
-                full:       cut !== undefined,
-            };
-            if(this.#added === 0 || this.#closed) {
-                return finished;
-            }
-            try {
-                finished.gif = await this.#deps.session.finish(endCs);
-            } catch (err) {
-                // Closed while it finished: the worker was released on purpose.
-                if(this.#isClosed()) {
-                    return finished;
-                }
-                throw this.#fail(err, 'finish the GIF');
-            }
-            return finished;
-        });
+        const snapshot: FinishSnapshot = {
+            counted:   this.#counted,
+            identical: this.stats.identical,
+            skipped:   this.stats.skipped,
+            endCs:     this.#centis(endMs),
+            gaps:      this.#gaps.length,
+            gapSince:  this.#gapSince,
+        };
+        return this.#enqueue(async () => this.#finishNow(snapshot));
     }
 
     /** Release the worker; captures still queued are dropped, and a finish has no GIF. Idempotent. */
@@ -335,6 +365,62 @@ export class GifRecordingStream {
         this.#closed = true;
         this.#previous = undefined;
         this.#deps.session.close();
+    }
+
+    /** A finish's work, in its turn on the chain: every capture before it has been handled, and none after it yet, so a cut is in its captures. */
+    async #finishNow(snapshot: FinishSnapshot): Promise<FinishedGif> {
+        if(this.#failure !== undefined) {
+            throw this.#failure;
+        }
+        const cut = this.#cut;
+        const endCs = cut === undefined ? snapshot.endCs : cut.atCs;
+        const finished: FinishedGif = {
+            gif:          undefined,
+            frameCount:   Math.min(snapshot.counted, cut?.seq ?? Number.POSITIVE_INFINITY),
+            durationMs:   endCs * 10,
+            uncapturedMs: this.#uncapturedUntil(snapshot, endCs * 10),
+            identical:    snapshot.identical,
+            skipped:      snapshot.skipped,
+            full:         cut !== undefined,
+        };
+        if(this.#added === 0 || this.#closed) {
+            return finished;
+        }
+        let bytes: FinishedGifBytes;
+        try {
+            bytes = await this.#deps.session.finish(endCs);
+        } catch (err) {
+            // Closed while it finished: the worker was released on purpose.
+            if(this.#isClosed()) {
+                return finished;
+            }
+            throw this.#fail(err, 'finish the GIF');
+        }
+        finished.gif = bytes.gif;
+        finished.durationMs = bytes.durationCs * 10;
+        return finished;
+    }
+
+    /** Ms with nothing captured from the recording's start to `endMs`, as `snapshot` saw the gaps. */
+    #uncapturedUntil(snapshot: FinishSnapshot, endMs: number): number {
+        const until = (at: number): number => Math.min(at, endMs);
+        let total = 0;
+        for(const gap of this.#gaps.slice(0, snapshot.gaps)) {
+            total += until(gap.to) - until(gap.from);
+        }
+        if(snapshot.gapSince !== undefined) {
+            total += Math.max(0, endMs - snapshot.gapSince);
+        }
+        return Math.round(total);
+    }
+
+    /** A capture taken at `at` was offered: a stretch with nothing captured, if one was going on, ends there. */
+    #captured(at: number): void {
+        const from = this.#gapSince;
+        if(from !== undefined) {
+            this.#gaps.push({ from, to: Math.max(from, Math.min(at, this.#deps.maxEndMs)) });
+            this.#gapSince = undefined;
+        }
     }
 
     /** Whether the stream was closed (read afresh after a wait). */

@@ -48,14 +48,15 @@
  * its first frame and a stop's wait for the capture in progress and for its
  * final capture — lasts at most {@link GIF_BROWSER_WAIT_TIMEOUT_MS}; requests
  * to the GIF worker have their own limit (`GIF_WORKER_REQUEST_TIMEOUT_MS`). A
- * capture that does not answer in time is a skipped frame; a page-side decode
+ * capture that does not answer in time takes nothing; a page-side decode
  * that does not is the recording's failure, naming the phase; so a stop always
  * ends. A deadline ends the wait, not the browser's work: a recording has at
  * most one capture at a time, and a `captureVisibleTab` call the browser has
  * not answered still counts as one, past its deadline too, so until it
  * settles no tick of that recording captures and its stop takes no final
- * frame. A capture whose wait ran out is discarded whenever it comes (never
- * offered to the stream, never counted). The rule is per recording: a call
+ * frame (that time counts toward `uncapturedMs`). A capture whose wait ran out
+ * is discarded whenever it comes (never offered to the stream, never counted).
+ * The rule is per recording: a call
  * that never settles holds back only its own recording, not a later one of
  * the tab.
  *
@@ -75,8 +76,21 @@
  * fit inside the GIF's size, centred over black, so a mid-recording resize
  * never changes the GIF's size or distorts a frame. Each frame is shown until
  * the next frame that changed something was captured, so a stretch with no
- * frames (the tab was not active, a capture was skipped) lasts as long in the
- * GIF as it did. Capture times come from a clock that never goes backwards
+ * frames lasts as long in the GIF as it did.
+ *
+ * ## The GIF covers the whole recording
+ *
+ * The GIF plays from `start_recording` to the stop (the `stop_recording`, or
+ * the cap that ended it; an `export` of a running recording: the moment it was
+ * asked for), and `durationMs` is its playing time, the encoder's sum of its
+ * delays. Its first frame is shown from the start, even when it was captured
+ * later; its last frame is held to the end, however long before it was
+ * captured. A capture attempt that takes nothing (the tab was not the active
+ * tab of its window, the capture failed or did not answer in time, or could
+ * not be read) begins a stretch with nothing captured, which lasts until the
+ * next capture: the GIF holds the frame before through it, and the result's
+ * `uncapturedMs` adds those stretches up (absent when there were none).
+ * Capture times come from a clock that never goes backwards
  * (`performance.now()`, and a reading never earlier than the one before),
  * clamped to {@link MAX_RECORDING_MS} and, for a capture that finishes while
  * the recording stops, to the stop's time. The encoder learns its palette from
@@ -93,8 +107,9 @@
  * Every frame (the initial one, each interval tick, the final one) is taken
  * only while `tabId` is the active tab of its window, checked with
  * `tabs.get` just before AND just after `captureVisibleTab` (which captures
- * whatever tab is active in the window). A frame is skipped when either check
- * fails; the recorder never activates the tab itself. The two checks cannot
+ * whatever tab is active in the window). An attempt takes nothing when either
+ * check fails (it counts toward `uncapturedMs`); the recorder never activates
+ * the tab itself. The two checks cannot
  * see the window switch to another tab and back between them: a capture taken
  * in that moment would hold the other tab's pixels. A tab moved to another
  * window is captured in the window it is now in.
@@ -279,9 +294,11 @@ type Phase = 'recording' | 'starting' | 'stopped' | 'stopping';
  * that is no longer valid is discarded whenever it comes.
  */
 interface CaptureAttempt {
-    valid: boolean
+    valid:     boolean
+    /** When it began, ms on the recording's clock: where a stretch with nothing captured begins if it takes nothing. */
+    startedAt: number
     /** Settles (never rejects) when the capture is done. */
-    done:  Promise<void>
+    done:      Promise<void>
 }
 
 /** One `start_recording`'s recording of a tab. See the file comment. */
@@ -313,7 +330,7 @@ interface Recording {
     setup?:           Promise<GifCreatorResult>
     /** The recording's one stop, however it stopped: its finished GIF, or its failure. */
     stop?:            Promise<FinishedGif>
-    /** The recording's duration, fixed when it stopped. */
+    /** When the recording stopped, ms on its clock (at most {@link MAX_RECORDING_MS}), fixed as it began to stop: where its GIF ends. */
     durationMs?:      number
     /** The cap that stopped the recording, or kept `stop_recording` from taking its final frame. */
     autoStop?:        AutoStop
@@ -433,7 +450,20 @@ const MAX_GIF_QUALITY = 30;
 interface GifCreatorResult {
     tabId:             number
     action:            GifCreatorParams['action']
+    /**
+     * Captures taken into the recording: those added to the GIF and those
+     * byte-identical to the capture before (shown by holding it); not skipped
+     * or refused ones. Not the number of images in the GIF, which writes an
+     * unchanged screen as one image.
+     */
     frameCount:        number
+    /**
+     * On `stop_recording` and `export`: how long the GIF plays, ms (the sum of
+     * its delays), which is the recording's time from `start_recording` to the
+     * stop, the cap that ended it, or (an `export` of a running recording) the
+     * export. With no GIF, the recording's time. On `start_recording`: the
+     * recording's time so far.
+     */
     durationMs:        number
     gifSize?:          number
     /**
@@ -476,6 +506,13 @@ interface GifCreatorResult {
      * was.
      */
     skippedFrames?:    number
+    /**
+     * On a `stop_recording` or `export` result: ms of the GIF during which
+     * nothing could be captured (the tab was not the active tab of its window,
+     * or captures failed or did not answer), held as the frame captured
+     * before. Absent when there was none.
+     */
+    uncapturedMs?:     number
     /** On an `export` that asked for another `options.quality` than the recording's: why the GIF has the recording's. */
     note?:             string
 }
@@ -490,19 +527,23 @@ interface AutoStop {
 }
 
 /**
- * The result fields of a GIF that are present only when they apply:
- * `stoppedBy` / `limit` (the cap that decided where the GIF ends: a frame
- * refused for its size over `autoStop`) and `skippedFrames`.
+ * The result fields of a finished GIF: its counts and duration, and the
+ * fields present only when they apply: `stoppedBy` / `limit` (the cap that
+ * decided where the GIF ends: a frame refused for its size over `autoStop`),
+ * `skippedFrames` and `uncapturedMs`.
  */
 function recordingFields(
     finished: FinishedGif,
     autoStop: AutoStop | undefined,
     maxGifBytes: number
-): Pick<GifCreatorResult, 'limit' | 'skippedFrames' | 'stoppedBy'> {
+): Pick<GifCreatorResult, 'durationMs' | 'frameCount' | 'limit' | 'skippedFrames' | 'stoppedBy' | 'uncapturedMs'> {
     const stop: AutoStop | undefined = finished.full ? { reason: 'max_gif_bytes', limit: maxGifBytes } : autoStop;
     return {
+        frameCount: finished.frameCount,
+        durationMs: finished.durationMs,
         ...stop === undefined ? {} : { stoppedBy: stop.reason, limit: stop.limit },
         ...finished.skipped === 0 ? {} : { skippedFrames: finished.skipped },
+        ...finished.uncapturedMs === 0 ? {} : { uncapturedMs: finished.uncapturedMs },
     };
 }
 
@@ -718,7 +759,7 @@ function logFinished(stream: GifRecordingStream, tabId: number, outcome: string,
     );
 }
 
-/** A rejection handler for best-effort waits: a failed or late capture is a skipped frame. */
+/** A rejection handler for best-effort waits whose failure is accounted for elsewhere (a capture that took nothing is `missed`). */
 function swallow(err: unknown): void {
     const _skipped = err;
 }
@@ -759,25 +800,28 @@ async function beginStop(rec: Recording, record: RecordDeps, cap: AutoStop | und
     return stop;
 }
 
-/** What a stop of a recording with no encoder finishes with: nothing. */
-const NOTHING_FINISHED: FinishedGif = { gif: undefined, frameCount: 0, endMs: 0, identical: 0, skipped: 0, full: false };
+/** What a stop of a recording with no encoder finishes with: nothing, after `durationMs`. */
+function nothingFinished(durationMs: number): FinishedGif {
+    return { gif: undefined, frameCount: 0, durationMs, uncapturedMs: 0, identical: 0, skipped: 0, full: false };
+}
 
 /** The rest of {@link beginStop}, after the recording left `recording`. */
 async function finishStop(rec: Recording, record: RecordDeps, final: boolean): Promise<FinishedGif> {
     const { stream } = rec;
+    const endMs = rec.durationMs ?? 0;
     if(stream === undefined) {
         rec.phase = 'stopped';
-        return NOTHING_FINISHED;
+        return nothingFinished(endMs);
     }
     if(rec.inFlight !== undefined) {
-        await awaitCapture(record, rec.inFlight, 'finish the capture in progress');
+        await awaitCapture(rec, record, rec.inFlight, 'finish the capture in progress');
     }
     // A capture still in progress, or still outstanding in the browser, past its deadline is one too many: no final frame beside it.
     if(final && !rec.released && !captureOutstanding(rec)) {
         // The final frame is a frame like any other: not past a cap.
         const cap = reachedCap(rec, record.maxGifBytes);
         if(cap === undefined) {
-            await awaitCapture(record, startCapture(rec, record), 'capture the final frame');
+            await awaitCapture(rec, record, startCapture(rec, record), 'capture the final frame');
         } else {
             rec.autoStop ??= cap;
         }
@@ -785,7 +829,8 @@ async function finishStop(rec: Recording, record: RecordDeps, final: boolean): P
     let outcome = 'ended with no frames';
     let gifBytes = 0;
     try {
-        const finished = await stream.finish(true);
+        // The GIF ends at the stop (or the cap that stopped it), the last frame held until then.
+        const finished = await stream.finish(true, endMs);
         if(finished.gif !== undefined) {
             outcome = 'is finished';
             gifBytes = finished.gif.byteLength;
@@ -906,7 +951,6 @@ async function openStream(rec: Recording, record: RecordDeps): Promise<GifRecord
     return new GifRecordingStream({
         session,
         frames:         record.frames,
-        lastFrameMs:    CAPTURE_INTERVAL_MS,
         maxEndMs:       MAX_RECORDING_MS,
         maxQueuedBytes: record.maxQueuedBytes,
         within:         async (work, phase) => within(record.timer, work, phase),
@@ -941,7 +985,7 @@ async function setUp(rec: Recording, record: RecordDeps): Promise<GifCreatorResu
         }
         rec.stream = stream;
         rec.clock = new ElapsedClock(() => record.timer.now());
-        await awaitCapture(record, startCapture(rec, record), 'capture the first frame');
+        await awaitCapture(rec, record, startCapture(rec, record), 'capture the first frame');
         ensureLive(rec);
         if(stream.failure !== undefined) {
             throw stream.failure;
@@ -998,8 +1042,11 @@ function captureOutstanding(rec: Recording): boolean {
  * (`inFlight`, cleared when it is done), so captures never overlap.
  */
 function startCapture(rec: Recording, record: RecordDeps): CaptureAttempt {
-    const attempt: CaptureAttempt = { valid: true, done: Promise.resolve() };
-    attempt.done = captureFrame(rec, record, attempt).catch(swallow).finally(() => {
+    const attempt: CaptureAttempt = { valid: true, startedAt: captureTime(rec), done: Promise.resolve() };
+    attempt.done = captureFrame(rec, record, attempt).catch(() => {
+        // A failed or late capture took nothing.
+        missedCapture(rec, attempt);
+    }).finally(() => {
         if(rec.inFlight === attempt) {
             rec.inFlight = undefined;
         }
@@ -1008,14 +1055,23 @@ function startCapture(rec: Recording, record: RecordDeps): CaptureAttempt {
     return attempt;
 }
 
+/** `attempt` took nothing: the recording's stream learns that nothing was captured from when it began. */
+function missedCapture(rec: Recording, attempt: CaptureAttempt): void {
+    if(!rec.released) {
+        rec.stream?.missed(attempt.startedAt);
+    }
+}
+
 /**
  * Wait for `attempt` at most {@link GIF_BROWSER_WAIT_TIMEOUT_MS}; past it the
- * capture is no longer valid, so its frame, should it come, is discarded.
+ * capture is no longer valid, so its frame, should it come, is discarded, and
+ * it took nothing.
  */
-async function awaitCapture(record: RecordDeps, attempt: CaptureAttempt, phase: string): Promise<void> {
+async function awaitCapture(rec: Recording, record: RecordDeps, attempt: CaptureAttempt, phase: string): Promise<void> {
     // `attempt.done` never rejects: only the deadline lands here.
     return within(record.timer, attempt.done, phase).catch(() => {
         attempt.valid = false;
+        missedCapture(rec, attempt);
     });
 }
 
@@ -1042,12 +1098,12 @@ async function activeWindowOf(record: RecordDeps, tabId: number): Promise<number
 
 /**
  * Capture one frame of `rec`'s tab (a PNG data URL) and the time it was taken,
- * or `undefined` when the frame must be skipped because the tab is not the
- * active tab of its window. `captureVisibleTab` captures whichever tab is
- * active in the window, so the tab is checked just before the capture and
- * again just after it (same window, still active). Never activates the tab.
- * Rejects when a check or the capture rejects or does not answer in time (the
- * callers treat that as a skipped frame too).
+ * or `undefined` when it takes nothing because the tab is not the active tab
+ * of its window. `captureVisibleTab` captures whichever tab is active in the
+ * window, so the tab is checked just before the capture and again just after
+ * it (same window, still active). Never activates the tab. Rejects when a
+ * check or the capture rejects or does not answer in time (the callers treat
+ * that as taking nothing too).
  */
 async function captureTabFrame(rec: Recording, record: RecordDeps): Promise<Capture | undefined> {
     const windowId = await activeWindowOf(record, rec.tabId);
@@ -1088,12 +1144,17 @@ async function prepareCapture(rec: Recording, record: RecordDeps, capture: Captu
 /**
  * Capture one frame of `rec`'s tab ({@link captureTabFrame}) and offer it to
  * its stream, unless `rec` was released or `attempt` stopped being valid
- * meanwhile (then the frame is discarded).
+ * meanwhile (then the frame is discarded). Rejects, or reports the miss
+ * itself, when it took nothing.
  */
 async function captureFrame(rec: Recording, record: RecordDeps, attempt: CaptureAttempt): Promise<void> {
     const capture = await captureTabFrame(rec, record);
     const { stream } = rec;
-    if(capture === undefined || stream === undefined || rec.released || !attempt.valid) {
+    if(stream === undefined || rec.released) {
+        return;
+    }
+    if(capture === undefined || !attempt.valid) {
+        missedCapture(rec, attempt);
         return;
     }
     await stream.offer(capture, async () => {
@@ -1127,10 +1188,8 @@ async function stopRecording(params: GifCreatorParams, record: RecordDeps): Prom
     try {
         const finished = await beginStop(rec, record, undefined, true);
         return {
-            tabId:      params.tabId,
-            action:     'stop_recording',
-            frameCount: finished.frameCount,
-            durationMs: rec.durationMs ?? 0,
+            tabId:  params.tabId,
+            action: 'stop_recording',
             ...recordingFields(finished, rec.autoStop, record.maxGifBytes),
         };
     } finally {
@@ -1161,15 +1220,13 @@ function noFramesError(tabId: number): InvalidStateError {
     );
 }
 
-/** `rec`'s GIF for `export`, its duration, and the cap to report: the finished one of a stopped recording, else a snapshot of the running one. */
-async function gifToExport(rec: Recording, stream: GifRecordingStream): Promise<{ finished: FinishedGif, durationMs: number, autoStop: AutoStop | undefined }> {
+/** `rec`'s GIF for `export` and the cap to report: the finished one of a stopped recording, else a snapshot of the running one. */
+async function gifToExport(rec: Recording, stream: GifRecordingStream): Promise<{ finished: FinishedGif, autoStop: AutoStop | undefined }> {
     if(rec.stop === undefined) {
-        // The counts and the duration are those of the moment the GIF is asked for, as the GIF is.
-        const durationMs = recordingTime(rec);
-        return { finished: await stream.finish(false), durationMs, autoStop: undefined };
+        // The GIF and its counts are those of the moment it is asked for: it ends then.
+        return { finished: await stream.finish(false, recordingTime(rec)), autoStop: undefined };
     }
-    const finished = await rec.stop;
-    return { finished, durationMs: rec.durationMs ?? 0, autoStop: rec.autoStop };
+    return { finished: await rec.stop, autoStop: rec.autoStop };
 }
 
 /**
@@ -1195,17 +1252,15 @@ async function exportRecording(params: GifCreatorParams, record: RecordDeps): Pr
     if(rec === undefined || stream === undefined) {
         throw noFramesError(params.tabId);
     }
-    const { finished, durationMs, autoStop } = await gifToExport(rec, stream);
+    const { finished, autoStop } = await gifToExport(rec, stream);
     const { gif } = finished;
     if(gif === undefined) {
         throw noFramesError(params.tabId);
     }
     const out: GifCreatorResult = {
-        tabId:      params.tabId,
-        action:     'export',
-        frameCount: finished.frameCount,
-        durationMs,
-        gifSize:    gif.byteLength,
+        tabId:   params.tabId,
+        action:  'export',
+        gifSize: gif.byteLength,
         ...recordingFields(finished, autoStop, record.maxGifBytes),
         ...qualityNote(params, rec),
     };

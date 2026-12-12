@@ -40,6 +40,8 @@ interface FakeSession extends GifEncodeSession {
     added:      { tag: number, atCs: number }[]
     started:    number
     finishes:   number[]
+    /** How much longer than from 0 to its end the GIF a finish returns plays (as the encoder's shortest delay can make it). */
+    extraCs:    number
     closed:     number
     /** Captures whose frame is still waiting for the test to release it. */
     waiting:    number
@@ -90,6 +92,7 @@ function fakeSession(decodesImages = true): FakeSession {
         added:      [],
         started:    0,
         finishes:   [],
+        extraCs:    0,
         closed:     0,
         waiting:    0,
         start:      () => {
@@ -100,7 +103,7 @@ function fakeSession(decodesImages = true): FakeSession {
         addFrame:      async (rgba, atCs) => answerFrame(session, gates, rgba[0] ?? -1, atCs),
         finish:        (endCs) => {
             session.finishes.push(endCs);
-            return Promise.resolve(new Uint8Array([0x47, 0x49, 0x46]));
+            return Promise.resolve({ gif: new Uint8Array([0x47, 0x49, 0x46]), durationCs: endCs + session.extraCs });
         },
         close: () => {
             session.closed += 1;
@@ -173,7 +176,6 @@ function harness(opts: { decodesImages?: boolean, maxQueuedBytes?: number } = {}
     const deps: GifStreamDeps = {
         session,
         frames,
-        lastFrameMs:    200,
         maxEndMs:       MAX_END_MS,
         maxQueuedBytes: opts.maxQueuedBytes ?? MAX_QUEUED_CAPTURE_BYTES,
         within:         async (work, phase) => {
@@ -216,11 +218,12 @@ describe('GifRecordingStream', () => {
         await flushMicrotasks();
         expect(h.session.added).toEqual([{ tag: 1, atCs: 0 }]);
         h.session.releaseAll();
-        const finished = await h.stream.finish(false);
+        const finished = await h.stream.finish(false, 610);
         expect(finished.gif).toBeInstanceOf(Uint8Array);
-        // 0, 205, 410 ms → 0, 21 (20.5 rounds up), 41 hundredths; the last frame is shown one capture interval more.
+        // 0, 205, 410 ms → 0, 21 (20.5 rounds up), 41 hundredths; the last frame is shown until the end asked for.
         expect(h.session.added).toEqual([{ tag: 1, atCs: 0 }, { tag: 2, atCs: 21 }, { tag: 3, atCs: 41 }]);
         expect(h.session.finishes).toEqual([61]);
+        expect(finished.durationMs).toBe(610);
         expect(h.stream.frameCount).toBe(3);
         expect(h.stream.stats).toMatchObject({ captures: 3, decoded: 3, identical: 0, skipped: 0 });
     });
@@ -229,7 +232,7 @@ describe('GifRecordingStream', () => {
         const h = harness();
         await h.offer(10, 1, 0);
         await h.offer(10, 2, 200);
-        const finished = h.stream.finish(false);
+        const finished = h.stream.finish(false, 400);
         await flushMicrotasks();
         expect(h.session.finishes).toEqual([]);
         h.session.release();
@@ -245,21 +248,117 @@ describe('GifRecordingStream', () => {
         const h = harness();
         h.session.releaseAll();
         await h.offer(10, 1, MAX_END_MS - 100);
-        await h.offer(10, 2, MAX_END_MS + 5000);
-        const finished = await h.stream.finish(false);
-        expect(h.session.added).toEqual([{ tag: 1, atCs: 990 }, { tag: 2, atCs: 1000 }]);
+        await h.offer(10, 2, MAX_END_MS - 100);
+        await h.offer(10, 3, MAX_END_MS + 5000);
+        const finished = await h.stream.finish(false, MAX_END_MS + 6000);
+        expect(h.session.added).toEqual([{ tag: 1, atCs: 0 }, { tag: 2, atCs: 990 }, { tag: 3, atCs: 1000 }]);
         expect(h.session.finishes).toEqual([1000]);
-        expect(finished.endMs).toBe(MAX_END_MS);
+        expect(finished.durationMs).toBe(MAX_END_MS);
+    });
+
+    describe('the GIF\'s time is the recording\'s', () => {
+        it('starts the GIF at the recording\'s start: the first frame queued is given time 0, whenever it was captured', async () => {
+            const h = harness();
+            h.session.releaseAll();
+            await h.offer(10, 1, 3000);
+            await h.offer(10, 2, 3200);
+            const finished = await h.stream.finish(false, 4000);
+            expect(h.session.added).toEqual([{ tag: 1, atCs: 0 }, { tag: 2, atCs: 320 }]);
+            expect(h.session.finishes).toEqual([400]);
+            expect(finished.durationMs).toBe(4000);
+        });
+
+        it('holds the last frame to the end asked for, however long before it was captured', async () => {
+            const h = harness();
+            h.session.releaseAll();
+            await h.offer(10, 1, 0);
+            const finished = await h.stream.finish(true, 9000);
+            expect(h.session.finishes).toEqual([900]);
+            expect(finished.durationMs).toBe(9000);
+        });
+
+        it('reports the GIF\'s duration as the encoder played it, not as the end asked for', async () => {
+            const h = harness();
+            h.session.releaseAll();
+            h.session.extraCs = 2;
+            await h.offer(10, 1, 0);
+            await h.offer(10, 2, 500);
+            const finished = await h.stream.finish(false, 500);
+            expect(finished.durationMs).toBe(520);
+        });
+
+        it('with no GIF, reports the time it was to end at', async () => {
+            const h = harness();
+            const finished = await h.stream.finish(true, 1230);
+            expect(finished).toMatchObject({ gif: undefined, durationMs: 1230, uncapturedMs: 0 });
+        });
+
+        it('adds up the stretches with nothing captured: from a missed attempt to the next capture offered, an open one to the end', async () => {
+            const h = harness({ maxQueuedBytes: 15 });
+            // Nothing captured from the start (the tab was hidden) until 3000 ms.
+            h.stream.missed(0);
+            h.stream.missed(200);
+            await h.offer(10, 1, 3000);
+            // A skipped or identical capture was captured all the same.
+            h.stream.missed(3200);
+            expect(await h.offer(10, 2, 3400)).toBe('skipped');
+            h.stream.missed(3600);
+            h.session.releaseAll();
+            await flushMicrotasks();
+            expect(await h.offer(10, 1, 4000)).toBe('identical');
+            // Then nothing until the end.
+            h.stream.missed(5000);
+            const finished = await h.stream.finish(true, 8000);
+            expect(finished.uncapturedMs).toBe(3000 + 200 + 400 + 3000);
+            expect(finished.durationMs).toBe(8000);
+        });
+
+        it('a finish counts the stretches as they stood when it was asked for, up to its own end', async () => {
+            const h = harness();
+            await h.offer(10, 1, 0);
+            h.stream.missed(1000);
+            const snapshot = h.stream.finish(false, 1500);
+            await h.offer(10, 2, 2000);
+            h.stream.missed(2500);
+            h.session.releaseAll();
+            const early = await snapshot;
+            expect(early.uncapturedMs).toBe(500);
+            const later = await h.stream.finish(false, 3000);
+            expect(later.uncapturedMs).toBe(1000 + 500);
+        });
+
+        it('counts no stretch past the capture the encoder refused, where the GIF ends', async () => {
+            const h = harness();
+            h.session.fullFrom = 2;
+            await h.offer(10, 1, 0);
+            h.stream.missed(100);
+            await h.offer(10, 2, 300);
+            h.stream.missed(400);
+            await h.offer(10, 3, 900);
+            h.session.releaseAll();
+            const finished = await h.stream.finish(true, 2000);
+            expect(finished).toMatchObject({ full: true, durationMs: 300, uncapturedMs: 200 });
+        });
+
+        it('ignores a missed attempt once the stream takes no more captures', async () => {
+            const h = harness();
+            h.session.releaseAll();
+            await h.offer(10, 1, 0);
+            const finishing = h.stream.finish(true, 1000);
+            h.stream.missed(500);
+            const finished = await finishing;
+            expect(finished.uncapturedMs).toBe(0);
+        });
     });
 
     describe('a finish is a snapshot', () => {
-        it('reports the counts and the end of the moment it was asked for, not of captures offered while it waited', async () => {
+        it('reports the counts of the moment it was asked for, not of captures offered while it waited', async () => {
             const h = harness({ maxQueuedBytes: 25 });
             await h.offer(10, 1, 0);
             await h.offer(10, 1, 200);
             await h.offer(10, 2, 400);
             expect(await h.offer(10, 3, 600)).toBe('skipped');
-            const snapshot = h.stream.finish(false);
+            const snapshot = h.stream.finish(false, 800);
             // While the worker is still busy, the recording goes on.
             expect(await h.offer(10, 2, 800)).toBe('identical');
             h.session.release();
@@ -268,7 +367,7 @@ describe('GifRecordingStream', () => {
             expect(await h.offer(10, 5, 1200)).toBe('skipped');
             h.session.release();
             const finished = await snapshot;
-            expect(finished).toMatchObject({ frameCount: 3, identical: 1, skipped: 1, endMs: 800, full: false });
+            expect(finished).toMatchObject({ frameCount: 3, identical: 1, skipped: 1, durationMs: 800, full: false });
             expect(h.session.finishes).toEqual([80]);
             expect(h.stream.frameCount).toBe(5);
         });
@@ -279,10 +378,10 @@ describe('GifRecordingStream', () => {
             await h.offer(10, 1, 0);
             await h.offer(10, 2, 200);
             await h.offer(10, 2, 400);
-            const snapshot = h.stream.finish(false);
+            const snapshot = h.stream.finish(false, 600);
             h.session.releaseAll();
             const finished = await snapshot;
-            expect(finished).toMatchObject({ frameCount: 1, endMs: 200, full: true });
+            expect(finished).toMatchObject({ frameCount: 1, durationMs: 200, full: true });
             expect(h.session.finishes).toEqual([20]);
         });
     });
@@ -299,10 +398,10 @@ describe('GifRecordingStream', () => {
                 });
                 return prepared({ dataUrl: dataUrl(10, 2), at: 200 });
             });
-            const finished = h.stream.finish(true);
+            const finished = h.stream.finish(true, 200);
             keep();
             expect(await late).toBe('ended');
-            expect(await finished).toMatchObject({ frameCount: 1, endMs: 200 });
+            expect(await finished).toMatchObject({ frameCount: 1, durationMs: 200 });
             expect(h.session.added.map(a => a.tag)).toEqual([1]);
             expect(h.stream.frameCount).toBe(1);
             expect(h.stream.queuedBytes).toBe(0);
@@ -314,7 +413,7 @@ describe('GifRecordingStream', () => {
             const h = harness();
             h.session.releaseAll();
             await h.offer(10, 1, 0);
-            await h.stream.finish(false);
+            await h.stream.finish(false, 0);
             expect(h.stream.holdsCaptureText).toBe(true);
             expect(await h.offer(10, 2, 200)).toBe('queued');
         });
@@ -327,12 +426,13 @@ describe('GifRecordingStream', () => {
             expect(await h.offer(10, 1, 0)).toBe('queued');
             expect(await h.offer(10, 1, 200)).toBe('identical');
             expect(await h.offer(10, 1, 400)).toBe('identical');
-            await h.stream.finish(false);
+            const finished = await h.stream.finish(false, 600);
             expect(h.prepared).toBe(1);
             expect(h.frames.decodes).toBe(1);
             expect(h.session.added).toEqual([{ tag: 1, atCs: 0 }]);
-            // The one frame is shown from 0 until the last identical capture, plus one interval.
+            // The one frame is shown from 0 to the end.
             expect(h.session.finishes).toEqual([60]);
+            expect(finished.durationMs).toBe(600);
             expect(h.stream.frameCount).toBe(3);
             expect(h.stream.stats).toMatchObject({ captures: 3, identical: 2, decoded: 1 });
         });
@@ -342,7 +442,7 @@ describe('GifRecordingStream', () => {
             h.session.releaseAll();
             await h.offer(10, 1, 0);
             expect(await h.offer(10, 2, 200)).toBe('queued');
-            await h.stream.finish(false);
+            await h.stream.finish(false, 400);
             expect(h.frames.decodes).toBe(2);
             expect(h.stream.stats.identical).toBe(0);
         });
@@ -357,7 +457,7 @@ describe('GifRecordingStream', () => {
             await h.offer(10, 1, 0);
             expect(await h.offer(10, 2, 200)).toBe('skipped');
             h.session.releaseAll();
-            await h.stream.finish(false);
+            await h.stream.finish(false, 400);
             expect(await h.offer(10, 2, 400)).toBe('queued');
         });
     });
@@ -375,7 +475,7 @@ describe('GifRecordingStream', () => {
             expect(h.stream.queuedBytes).toBe(10);
             expect(await h.offer(10, 4, 600)).toBe('queued');
             h.session.releaseAll();
-            await h.stream.finish(false);
+            await h.stream.finish(false, 800);
             // Capture 2 is shown until capture 4 (400 ms later), across the skipped one.
             expect(h.session.added).toEqual([{ tag: 1, atCs: 0 }, { tag: 2, atCs: 20 }, { tag: 4, atCs: 60 }]);
             expect(h.session.finishes).toEqual([80]);
@@ -383,13 +483,13 @@ describe('GifRecordingStream', () => {
             expect(h.stream.frameCount).toBe(3);
         });
 
-        it('a skipped capture with no frame after it still extends the last frame to its time', async () => {
+        it('a skipped capture with no frame after it leaves the last frame shown to the end, and is not a stretch with nothing captured', async () => {
             const h = harness({ maxQueuedBytes: 15 });
             await h.offer(10, 1, 0);
             expect(await h.offer(10, 2, 5000)).toBe('skipped');
-            const finished = h.stream.finish(true);
+            const finished = h.stream.finish(true, 5200);
             h.session.releaseAll();
-            expect(await finished).toMatchObject({ frameCount: 1, skipped: 1, endMs: 5200 });
+            expect(await finished).toMatchObject({ frameCount: 1, skipped: 1, durationMs: 5200, uncapturedMs: 0 });
             expect(h.session.finishes).toEqual([520]);
         });
 
@@ -399,7 +499,7 @@ describe('GifRecordingStream', () => {
             for(let i = 0; i < 20; i++) {
                 await h.offer(1000, i, 200 * i);
             }
-            await h.stream.finish(false);
+            await h.stream.finish(false, 4000);
             expect(h.stream.queuedBytes).toBe(0);
             expect(h.session.added).toHaveLength(20);
         });
@@ -418,7 +518,7 @@ describe('GifRecordingStream', () => {
         const h = harness({ decodesImages: false });
         h.session.releaseAll();
         await h.offer(10, 7, 0);
-        await h.stream.finish(false);
+        await h.stream.finish(false, 200);
         expect(h.frames.decodes).toBe(1);
         expect(h.bounded).toEqual(['decode a capture on the background page']);
         expect(h.session.added).toEqual([{ tag: 7, atCs: 0 }]);
@@ -436,7 +536,7 @@ describe('GifRecordingStream', () => {
             await h.offer(10, 4, 600);
             expect(h.stream.frameCount).toBe(6);
             h.session.releaseAll();
-            const finished = await h.stream.finish(false);
+            const finished = await h.stream.finish(false, 800);
             expect(h.full).toBe(1);
             expect(h.stream.full).toBe(true);
             expect(h.session.added.map(a => a.tag)).toEqual([1, 2]);
@@ -457,13 +557,13 @@ describe('GifRecordingStream', () => {
             await h.offer(10, 1, 0);
             await h.offer(10, 2, 200);
             h.session.releaseAll();
-            await expect(h.stream.finish(false)).rejects.toBe(failure);
+            await expect(h.stream.finish(false, 400)).rejects.toBe(failure);
             expect(h.failures).toEqual([failure]);
             expect(h.session.closed).toBe(1);
             expect(h.stream.queuedBytes).toBe(0);
             expect(h.stream.holdsCaptureText).toBe(false);
             expect(await h.offer(10, 3, 400)).toBe('ended');
-            await expect(h.stream.finish(false)).rejects.toBe(failure);
+            await expect(h.stream.finish(false, 400)).rejects.toBe(failure);
         });
 
         it('ends as failed at once when the worker dies with no request in flight, before any frame', async () => {
@@ -476,7 +576,7 @@ describe('GifRecordingStream', () => {
             expect(h.stream.failure).toBe(failure);
             expect(h.session.closed).toBe(1);
             expect(await h.offer(10, 1, 0)).toBe('ended');
-            await expect(h.stream.finish(true)).rejects.toBe(failure);
+            await expect(h.stream.finish(true, 0)).rejects.toBe(failure);
         });
 
         it('names the phase of a page-side decode that fails', async () => {
@@ -484,7 +584,7 @@ describe('GifRecordingStream', () => {
             h.frames.decode = () => Promise.reject(new Error('2d context unavailable'));
             h.session.releaseAll();
             await h.offer(10, 1, 0);
-            const err = await h.stream.finish(false).catch((error: unknown) => error);
+            const err = await h.stream.finish(false, 200).catch((error: unknown) => error);
             expect(err).toBeInstanceOf(InternalError);
             expect((err as Error).message).toBe('gif_creator: the recording failed while trying to decode a capture on the background page: 2d context unavailable');
             expect((err as InternalError).data).toMatchObject({ phase: 'decode a capture on the background page' });
@@ -492,7 +592,7 @@ describe('GifRecordingStream', () => {
 
         it('has no GIF when no frame was added', async () => {
             const h = harness();
-            const finished = await h.stream.finish(false);
+            const finished = await h.stream.finish(false, 0);
             expect(finished.gif).toBeUndefined();
             expect(h.session.finishes).toEqual([]);
         });
@@ -510,7 +610,7 @@ describe('GifRecordingStream', () => {
             expect(h.stream.queuedBytes).toBe(0);
             expect(h.stream.holdsCaptureText).toBe(false);
             expect(await h.offer(10, 3, 400)).toBe('ended');
-            const finished = await h.stream.finish(true);
+            const finished = await h.stream.finish(true, 400);
             expect(finished.gif).toBeUndefined();
             expect(h.failures).toEqual([]);
         });
