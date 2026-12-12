@@ -259,20 +259,22 @@ function drawScaled(source: CanvasImageSource, width: number, height: number): O
  */
 export async function resizeToCanvas(dataUrl: string, width: number, height: number): Promise<OffscreenCanvas> {
     const bitmap = await decodeDataUrl(dataUrl);
-    let source: CanvasImageSource = bitmap;
-    let drawn: OffscreenCanvas | undefined;
-    let currentW = bitmap.width;
-    let currentH = bitmap.height;
-    while(currentW >= 2 * width || currentH >= 2 * height) {
-        currentW = Math.max(width, Math.ceil(currentW / 2));
-        currentH = Math.max(height, Math.ceil(currentH / 2));
-        drawn = drawScaled(source, currentW, currentH);
-        source = drawn;
+    try {
+        let source: CanvasImageSource = bitmap;
+        let drawn: OffscreenCanvas | undefined;
+        let currentW = bitmap.width;
+        let currentH = bitmap.height;
+        while(currentW >= 2 * width || currentH >= 2 * height) {
+            currentW = Math.max(width, Math.ceil(currentW / 2));
+            currentH = Math.max(height, Math.ceil(currentH / 2));
+            drawn = drawScaled(source, currentW, currentH);
+            source = drawn;
+        }
+        const exact = drawn !== undefined && currentW === width && currentH === height ? drawn : undefined;
+        return exact ?? drawScaled(source, width, height);
+    } finally {
+        bitmap.close();
     }
-    const exact = drawn !== undefined && currentW === width && currentH === height ? drawn : undefined;
-    const resized = exact ?? drawScaled(source, width, height);
-    bitmap.close();
-    return resized;
 }
 
 /** Resample the PNG `dataUrl` to `width` × `height` ({@link resizeToCanvas}) and return it as a PNG data URL. */

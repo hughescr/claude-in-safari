@@ -3,8 +3,9 @@
  *
  * Used by `computer { action: 'screenshot' }` — single capture, returned as a
  * data URL with an `imageId`. Also home of {@link readTabViewportSize}, which
- * `computer` and `gif_creator` (whose frames take their own captures) compare
- * a capture against.
+ * `computer` compares each capture against, and `gif_creator` (whose frames
+ * take their own captures) reads for the first capture of a recording and
+ * whenever a capture's pixel size changes.
  *
  * The capture is **viewport-only** (Safari's WebExtension API exposes no
  * "fullpage" mode), and the resulting PNG is the device-pixel snapshot of the

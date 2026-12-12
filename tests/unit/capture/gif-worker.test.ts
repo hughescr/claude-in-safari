@@ -23,7 +23,8 @@ interface Scope {
     transfers: (ArrayBuffer[] | undefined)[]
 }
 
-function workerScope(): Scope {
+/** A scope with the worker installed; `moduleBytes` stands for the module embedded in the shipped bundle (none: the worker's own, which the source tree's stub leaves empty). */
+function workerScope(moduleBytes?: () => Uint8Array<ArrayBuffer>): Scope {
     let handler: ((ev: { data?: unknown }) => void) | undefined;
     const scope: Scope = {
         replies:   [],
@@ -32,25 +33,30 @@ function workerScope(): Scope {
             handler?.({ data });
         },
     };
-    installGifWorker({
-        addEventListener: (_type, h) => {
+    const host = {
+        addEventListener: (_type: 'message', h: (ev: { data?: unknown }) => void) => {
             handler = h;
         },
-        postMessage: (reply, transfer) => {
+        postMessage: (reply: GifWorkerReply, transfer?: ArrayBuffer[]) => {
             scope.replies.push(reply);
             scope.transfers.push(transfer);
         },
-    });
+    };
+    if(moduleBytes === undefined) {
+        installGifWorker(host);
+    } else {
+        installGifWorker(host, moduleBytes);
+    }
     return scope;
 }
 
 function openRequest(sampleFrames = 0): GifWorkerRequest {
-    return { type: 'open', wasm: new Uint8Array(wasm).buffer, width: W, height: H, quality: 10, sampleFrames };
+    return { type: 'open', width: W, height: H, quality: 10, sampleFrames };
 }
 
 describe('the GIF worker', () => {
     it('encodes a GIF: ok for open, each sample and each frame, then done with the GIF transferred', () => {
-        const scope = workerScope();
+        const scope = workerScope(() => wasm);
         scope.send(openRequest(1));
         scope.send({ type: 'sample', rgba: pageFrame(W, H, 0).buffer });
         scope.send({ type: 'frame', rgba: pageFrame(W, H, 0).buffer, delayCs: 12 });
@@ -68,7 +74,7 @@ describe('the GIF worker', () => {
     });
 
     it('replies error to a frame before open, and to a malformed request', () => {
-        const scope = workerScope();
+        const scope = workerScope(() => wasm);
         scope.send({ type: 'frame', rgba: pageFrame(W, H).buffer, delayCs: 10 });
         scope.send({ type: 'bogus' });
         scope.send('not a request');
@@ -80,7 +86,7 @@ describe('the GIF worker', () => {
     });
 
     it('replies error to a failed call and drops the GIF', () => {
-        const scope = workerScope();
+        const scope = workerScope(() => wasm);
         scope.send(openRequest());
         scope.send({ type: 'frame', rgba: new ArrayBuffer(8), delayCs: 10 });
         scope.send({ type: 'finish' });
@@ -90,8 +96,18 @@ describe('the GIF worker', () => {
     });
 
     it('replies error when the module cannot start the GIF', () => {
-        const scope = workerScope();
+        const scope = workerScope(() => wasm);
         scope.send({ ...openRequest(), width: 0 });
         expect(scope.replies).toEqual([{ type: 'error', message: expect.stringContaining('could not start a GIF') }]);
+    });
+
+    it('replies error to open when its bundle holds no module (the source tree\'s stub), then to every frame', () => {
+        const scope = workerScope();
+        scope.send(openRequest());
+        scope.send({ type: 'frame', rgba: pageFrame(W, H).buffer, delayCs: 10 });
+        expect(scope.replies).toEqual([
+            { type: 'error', message: 'gif_creator: the GIF encoder module is not in this build of the worker' },
+            { type: 'error', message: 'gif_creator: the GIF worker has no open GIF' },
+        ]);
     });
 });

@@ -344,7 +344,30 @@ final class ToolDispatcher: @unchecked Sendable {
         if let nativeResult = try await tryNativeDispatch(name: name, params: params) {
             return nativeResult
         }
-        return try await dispatchViaSafari(name: name, params: params)
+        return try await dispatchViaSafari(
+            name: name, params: params, timeout: Self.responseTimeout(tool: name, params: params)
+        )
+    }
+
+    /// How long a `gif_creator` `export` may take before the app stops
+    /// waiting for the extension's reply: 30 minutes. An export decodes and
+    /// encodes every frame of the recording, up to 6,000 (20 minutes at five
+    /// a second). The WebAssembly encoder takes 4 to 36 ms a frame as
+    /// measured (a 1028 × 619 or a 2056 × 1238 page, quality 10 or 1), under
+    /// 4 minutes for 6,000 frames at the slowest. The page's decode of each
+    /// frame runs while the encoder works on the one before and was not
+    /// measured, so the limit allows about eight times the encoding time. A
+    /// stuck encoder does not wait this long: the extension fails a worker
+    /// request that gets no reply in 20 s.
+    static let gifExportTimeout: TimeInterval = 1800
+
+    /// How long to wait for the extension's reply to `tool` called with
+    /// `params`: `gifExportTimeout` for a `gif_creator` `export`, else `nil`
+    /// (the dispatcher's request timeout, 30 s).
+    static func responseTimeout(tool: String, params: JSONValue) -> TimeInterval? {
+        guard tool == "gif_creator", case let .object(obj) = params, case let .string(action)? = obj["action"],
+              action == "export" else { return nil }
+        return gifExportTimeout
     }
 
     // MARK: - browser_batch (the one batch loop)
@@ -1508,7 +1531,8 @@ final class ToolDispatcher: @unchecked Sendable {
     /// replacement for the real IPC path, not just the `resolveOnly` hop.
     ///
     /// `timeout` bounds the wait for the response (default `requestTimeout`,
-    /// 30 s); the page-diff snapshot hop passes `snapshotTimeout`.
+    /// 30 s); the page-diff snapshot hop passes `snapshotTimeout` and a
+    /// `gif_creator` `export` passes `gifExportTimeout`.
     func dispatchViaSafari(name: String, params: JSONValue, timeout: TimeInterval? = nil) async throws -> JSONValue {
         let responseTimeout = timeout ?? requestTimeout
         // Test seam: the override replaces the entire IPC path.

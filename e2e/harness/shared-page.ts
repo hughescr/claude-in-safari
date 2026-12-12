@@ -24,7 +24,9 @@
  *   - A test that FAILED, or did not finish (a timeout leaves its body
  *     running), leaves the page dirty: the next test closes that tab and
  *     opens and loads a new one, so one failure never becomes the next
- *     test's starting state.
+ *     test's starting state. Each run has a number and only the latest run
+ *     may mark the page clean, so a body that finishes after the next test
+ *     began cannot.
  *   - The group's `afterAll` closes the tab.
  *
  * Bun shuffles the tests inside a `describe` (the run uses `--seed 1`: a
@@ -107,8 +109,15 @@ export function sharedPage(spec: SharedPageSpec): SharedPage {
     const check = pageCheck(spec);
     const prepare = spec.reset === true ? 'window.__e2eReset()' : '"reset"';
     let tabId: number | undefined;
-    /** True once a test on the current tab has finished and passed. */
+    /** True once the latest test on the current tab has finished and passed. */
     let clean = false;
+    /**
+     * The number of the latest run. A run that finishes after a later one
+     * started (a test that timed out leaves its body running) is not the
+     * latest and must not mark the page clean: the later run has already
+     * reloaded or reset it.
+     */
+    let latestRun = 0;
 
     const url = (): string => `${getBaseUrl()}${spec.path}`;
 
@@ -154,6 +163,8 @@ export function sharedPage(spec: SharedPageSpec): SharedPage {
         async run<T>(body: (tabId: number) => Promise<T>): Promise<T> {
             const current = tabId;
             const wasClean = clean;
+            latestRun += 1;
+            const thisRun = latestRun;
             // Dirty until this test passes: a failure or a timeout makes the
             // next test load the page in a new tab.
             clean = false;
@@ -165,7 +176,9 @@ export function sharedPage(spec: SharedPageSpec): SharedPage {
                 open = await load();
             }
             const result = await body(open);
-            clean = true;
+            if(thisRun === latestRun) {
+                clean = true;
+            }
             return result;
         },
     };

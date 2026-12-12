@@ -1,3 +1,9 @@
+# The one place the compiler is pinned. `tools/build-wasm.ts` reads `channel`
+# and the commit hash below, and fails the build unless the `rustc` it is about
+# to run, asked in this directory, reports exactly this release and commit.
+# The commit hash is a comment because it is not a rustup setting; change it
+# with the channel (`rustc -vV` prints it).
+# rustc-commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67
 [toolchain]
 channel = "1.99.1"
 profile = "minimal"

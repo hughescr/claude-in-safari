@@ -168,6 +168,55 @@ final class GifExportTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: recordingsDir.path))
     }
 
+    // MARK: - Reply time limit
+
+    /// The delays of the response timeouts a real-mailbox call to `params`
+    /// schedules (the injected scheduler runs each at once, so the call
+    /// times out without a wait), and the error it ends with.
+    private func timeoutsScheduled(for params: [String: JSONValue]) throws -> (delays: [TimeInterval], message: String) {
+        let delays = LockedBox<[TimeInterval]>([])
+        let mailbox = IPCMailbox(socketURL: tmpDir.appendingPathComponent("m.sock"), timeoutScheduler: { delay, work in
+            delays.mutate { $0.append(delay) }
+            work.perform()
+        })
+        let d = ToolDispatcher(mailbox: mailbox, registry: try ToolRegistry(bundle: .main), mcpUuid: "MCPUUID00002")
+        d.isSafariRunning = { true }
+        d.dispatchMessageOverride = { _, completion in completion(nil) }
+        var message = ""
+        XCTAssertThrowsError(try awaitCall(d, name: "gif_creator", params: params)) { error in
+            guard let dispatchError = error as? ToolDispatcher.DispatchError else { return XCTFail("\(error)") }
+            XCTAssertEqual(dispatchError.code, .mailboxTimeout)
+            message = dispatchError.message
+        }
+        return (delays.value, message)
+    }
+
+    /// An export of a long recording takes minutes, so the app waits for its
+    /// reply far longer than the 30 s of every other call.
+    func testExport_waitsThirtyMinutesForTheExtensionsReply() throws {
+        XCTAssertEqual(ToolDispatcher.gifExportTimeout, 1800)
+        let outcome = try timeoutsScheduled(for: exportParams())
+        XCTAssertEqual(outcome.delays, [1800])
+        XCTAssertEqual(outcome.message, "Tool gif_creator did not respond within 1800s")
+    }
+
+    func testOtherGifCreatorActionsKeepTheThirtySecondLimit() throws {
+        for action in ["start_recording", "stop_recording", "clear"] {
+            let outcome = try timeoutsScheduled(for: ["action": .string(action), "tabId": .int(1)])
+            XCTAssertEqual(outcome.delays.last, 30, action)
+            XCTAssertFalse(outcome.delays.contains(1800), action)
+        }
+    }
+
+    func testResponseTimeout_isLongOnlyForAGifCreatorExport() {
+        let export: JSONValue = .object(["action": .string("export"), "tabId": .int(1)])
+        XCTAssertEqual(ToolDispatcher.responseTimeout(tool: "gif_creator", params: export), 1800)
+        XCTAssertNil(ToolDispatcher.responseTimeout(tool: "computer", params: export))
+        XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object(["action": .string("clear")])))
+        XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .object([:])))
+        XCTAssertNil(ToolDispatcher.responseTimeout(tool: "gif_creator", params: .null))
+    }
+
     // MARK: - Failures
 
     func testExport_malformedGifDataFailsAndWritesNothing() throws {

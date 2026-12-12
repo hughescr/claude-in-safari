@@ -9,8 +9,8 @@
  * one {@link GifWorkerRequest} at a time and waits for its one
  * {@link GifWorkerReply} before sending the next:
  *
- *   1. `open` — the module's bytes and the GIF's size, quality and number of
- *      palette samples; reply `ok` once the module runs.
+ *   1. `open` — the GIF's size, quality and number of palette samples; reply
+ *      `ok` once the module (embedded in this bundle) runs.
  *   2. `sample` — one frame's RGBA pixels for the palette, before any frame;
  *      reply `ok`.
  *   3. `frame` — one frame's RGBA pixels and its delay; reply `ok`.
@@ -25,16 +25,17 @@
  * and spawned by the background page with
  * `new Worker(runtime.getURL('gif-worker.js'))` (listed in
  * `web_accessible_resources`, like every resource resolved that way). The
- * module's bytes come from the page (it fetches `gif-encoder.wasm`), so the
- * worker loads nothing itself.
+ * encoder module's bytes are embedded in the bundle at build time
+ * (`gif-wasm-bytes.ts`), so the worker, and the page, load no other file.
  */
 
 import { InternalError } from '../../errors';
-import { type WasmGifEncoder, openWasmGifEncoder } from './gif-wasm';
+import { type WasmGifEncoder, decodeEmbeddedWasm, openWasmGifEncoder } from './gif-wasm';
+import { GIF_ENCODER_WASM_BASE64 } from './gif-wasm-bytes';
 
 /** A request from the background page. Pixel buffers hold exactly width × height × 4 bytes. */
 export type GifWorkerRequest
-    = | { type: 'open', wasm: ArrayBuffer, width: number, height: number, quality: number, sampleFrames: number }
+    = | { type: 'open', width: number, height: number, quality: number, sampleFrames: number }
       | { type: 'sample', rgba: ArrayBuffer }
       | { type: 'frame', rgba: ArrayBuffer, delayCs: number }
       | { type: 'finish' };
@@ -65,9 +66,13 @@ function isRequest(value: unknown): value is GifWorkerRequest {
 /**
  * Wire the worker scope's messages to the encoder. Exported and called with
  * the live scope at module load, so the unit tests can drive it through a
- * fake scope with the real module.
+ * fake scope with the real module. `wasm` gives the encoder module's bytes
+ * when a GIF is opened: the embedded ones, unless a test supplies its own.
  */
-export function installGifWorker(scope: GifWorkerScope): void {
+export function installGifWorker(
+    scope: GifWorkerScope,
+    wasm: () => Uint8Array<ArrayBuffer> = () => decodeEmbeddedWasm(GIF_ENCODER_WASM_BASE64)
+): void {
     let encoder: WasmGifEncoder | undefined;
 
     const encoderOrThrow = (): WasmGifEncoder => {
@@ -80,7 +85,7 @@ export function installGifWorker(scope: GifWorkerScope): void {
     const handle = (request: GifWorkerRequest): void => {
         switch(request.type) {
             case 'open': {
-                encoder = openWasmGifEncoder(request.wasm, request);
+                encoder = openWasmGifEncoder(wasm(), request);
                 scope.postMessage({ type: 'ok' });
                 return;
             }

@@ -10,6 +10,10 @@
 //!   that did not change is transparent, so the frame before shows through.
 //! - **An unchanged frame adds its delay to the frame before it** instead of
 //!   being written.
+//! - **A delay past what one GIF frame holds (65,535 hundredths of a second)
+//!   continues in more frames.** Each is a 1 × 1 fully transparent pixel at the
+//!   top left that carries the rest of the delay, so a still page keeps its
+//!   whole duration however long it lasts.
 //! - The GIF loops forever.
 
 use color_quant::NeuQuant;
@@ -140,6 +144,30 @@ fn row_span(width: usize, rect: Rect, y: usize) -> std::ops::Range<usize> {
     start..start + rect.width * RGBA
 }
 
+/// Take the next frame's share off `remaining`: at most `u16::MAX`, the longest
+/// delay one GIF frame holds (hundredths of a second).
+fn take_delay(remaining: &mut u32) -> u16 {
+    let share = u16::try_from(*remaining).unwrap_or(u16::MAX);
+    *remaining -= u32::from(share);
+    share
+}
+
+/// A frame that changes nothing and only holds the picture on screen: one
+/// transparent pixel at the top left.
+fn continuation_frame(delay: u16) -> Frame<'static> {
+    Frame {
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+        buffer: Cow::Owned(vec![TRANSPARENT_INDEX]),
+        transparent: Some(TRANSPARENT_INDEX),
+        delay,
+        dispose: DisposalMethod::Keep,
+        ..Frame::default()
+    }
+}
+
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -170,7 +198,11 @@ pub struct GifStream {
     palette: Option<Palette>,
     encoder: Option<Encoder<Vec<u8>>>,
     previous: Vec<u8>,
+    /// The frame held back for a possible delay extension, and the delay it
+    /// is to be shown for in all (hundredths of a second; its own `delay`
+    /// field is not used until it is written).
     pending: Option<Frame<'static>>,
+    pending_delay: u32,
 }
 
 impl GifStream {
@@ -188,6 +220,7 @@ impl GifStream {
             encoder: None,
             previous: Vec::new(),
             pending: None,
+            pending_delay: 0,
         }
     }
 
@@ -210,8 +243,9 @@ impl GifStream {
         Ok(())
     }
 
-    /// Add a frame of RGBA pixels, shown for `delay` hundredths of a second.
-    pub fn add_frame(&mut self, rgba: &[u8], delay: u16) -> Result<(), StreamError> {
+    /// Add a frame of RGBA pixels, shown for `delay` hundredths of a second
+    /// (any number: past 65,535 the rest continues in more frames).
+    pub fn add_frame(&mut self, rgba: &[u8], delay: u32) -> Result<(), StreamError> {
         if rgba.len() != self.frame_bytes() {
             return Err(StreamError::WrongLength);
         }
@@ -219,18 +253,17 @@ impl GifStream {
             return self.start(rgba, delay);
         }
         let Some(rect) = changed_rect(rgba, &self.previous, self.width, self.height) else {
-            if let Some(pending) = self.pending.as_mut() {
-                pending.delay = pending.delay.saturating_add(delay);
-            }
+            self.pending_delay = self.pending_delay.saturating_add(delay);
             return Ok(());
         };
         self.flush()?;
-        let frame = self.sub_frame(rgba, rect, delay);
+        let frame = self.sub_frame(rgba, rect);
         for y in rect.top..rect.top + rect.height {
             let span = row_span(self.width, rect, y);
             self.previous[span.clone()].copy_from_slice(&rgba[span]);
         }
         self.pending = Some(frame);
+        self.pending_delay = delay;
         Ok(())
     }
 
@@ -242,7 +275,7 @@ impl GifStream {
     }
 
     /// Learn the palette, write the header and hold the first frame.
-    fn start(&mut self, rgba: &[u8], delay: u16) -> Result<(), StreamError> {
+    fn start(&mut self, rgba: &[u8], delay: u32) -> Result<(), StreamError> {
         let sample = std::mem::take(&mut self.sample);
         let palette = Palette::learn(self.speed, if sample.is_empty() { rgba } else { &sample });
         let mut encoder = Encoder::new(
@@ -260,14 +293,16 @@ impl GifStream {
             width: self.width,
             height: self.height,
         };
-        self.pending = Some(self.sub_frame(rgba, all, delay));
+        self.pending = Some(self.sub_frame(rgba, all));
+        self.pending_delay = delay;
         self.previous = rgba.to_vec();
         Ok(())
     }
 
     /// The pixels of `rect` as palette indices; once there is a frame before
-    /// it, a pixel unchanged from that frame is transparent.
-    fn sub_frame(&mut self, rgba: &[u8], rect: Rect, delay: u16) -> Frame<'static> {
+    /// it, a pixel unchanged from that frame is transparent. The delay is set
+    /// when the frame is written ([`Self::flush`]).
+    fn sub_frame(&mut self, rgba: &[u8], rect: Rect) -> Frame<'static> {
         let first = self.previous.is_empty();
         let palette = self
             .palette
@@ -297,16 +332,21 @@ impl GifStream {
             height: rect.height as u16,
             buffer: Cow::Owned(indices),
             transparent: if first { None } else { Some(TRANSPARENT_INDEX) },
-            delay,
             dispose: DisposalMethod::Keep,
             ..Frame::default()
         }
     }
 
-    /// Write the frame held back for a possible delay extension.
+    /// Write the frame held back for a possible delay extension, then as many
+    /// continuation frames as the rest of its delay needs.
     fn flush(&mut self) -> Result<(), StreamError> {
-        if let (Some(frame), Some(encoder)) = (self.pending.take(), self.encoder.as_mut()) {
+        let mut remaining = std::mem::take(&mut self.pending_delay);
+        if let (Some(mut frame), Some(encoder)) = (self.pending.take(), self.encoder.as_mut()) {
+            frame.delay = take_delay(&mut remaining);
             encoder.write_frame(&frame)?;
+            while remaining > 0 {
+                encoder.write_frame(&continuation_frame(take_delay(&mut remaining)))?;
+            }
         }
         Ok(())
     }

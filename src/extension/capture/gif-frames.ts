@@ -13,17 +13,29 @@
  * that needs no work to keep: a quarter of the pixels of the capture, binary
  * rather than base64 text, and never decoded until the export.
  *
+ * ## One size for the whole recording
+ *
+ * The GIF's size is fixed once, by the first capture of the recording
+ * ({@link planFrameSize}): the viewport's size in CSS pixels, or, when the
+ * viewport's size cannot be read, the capture's own size. Every frame is kept
+ * at that size. The viewport is read only for the first capture and for a
+ * capture whose pixel size differs from the one before it (the window was
+ * resized or moved to another display), never for each frame. A capture that
+ * does not have the GIF's size is scaled to fit inside it, keeping its aspect
+ * ratio ({@link fitWithin}), and the rest is black: a resized window never
+ * changes the GIF's size or stretches a frame.
+ *
  * ## Export
  *
- * The GIF is the first frame's size; a frame of another size (the window was
- * resized) is drawn at the top left over black ({@link decodeGifFrame}). Each
- * frame is shown from its capture time to the next frame's
- * ({@link frameDelaysCs}), and the palette is learned from a sample of up to
- * {@link MAX_PALETTE_SAMPLE_FRAMES} frames spread over the recording
- * ({@link paletteSampleIndices}).
+ * Each frame is drawn centred on a black canvas of the GIF's size
+ * ({@link decodeGifFrame}), scaled down first if it does not fit, so the pixels
+ * handed to the encoder are always exactly the GIF's size. Each frame is shown
+ * from its capture time to the next frame's ({@link frameDelaysCs}), and the
+ * palette is learned from a sample of up to {@link MAX_PALETTE_SAMPLE_FRAMES}
+ * frames spread over the recording ({@link paletteSampleIndices}).
  */
 
-import { type PixelSize, newCanvas, pngDataUrlSize, resizeToCanvas } from './screenshot-scale';
+import { type PixelSize, newCanvas, pngDataUrlSize, resizeToCanvas, screenshotResizeTarget } from './screenshot-scale';
 
 /** A kept frame: a PNG of `width` × `height` pixels. */
 export interface GifFrameImage {
@@ -45,20 +57,32 @@ export interface GifFramesApi {
     decode: (frame: GifFrameImage, width: number, height: number) => Promise<Uint8Array>
 }
 
+/**
+ * What a recording has worked out about its frames' sizes
+ * ({@link planFrameSize}); a new recording starts with `{}`.
+ */
+export interface FrameGeometry {
+    /** The GIF's size, fixed by the first frame. */
+    gif?:     PixelSize
+    /** The size, in device pixels, of the capture before. */
+    capture?: PixelSize
+    /** What captures of that size are scaled to; `undefined`: kept as captured. */
+    target?:  PixelSize
+}
+
 /** The most frames the palette is learned from. */
 export const MAX_PALETTE_SAMPLE_FRAMES = 8;
 
 /** GIF delays below this many hundredths of a second are shown as 1/10 s by browsers, so none is shorter. */
 const MIN_DELAY_CS = 2;
 
-/** The longest delay a GIF can hold, in hundredths of a second. */
-const MAX_DELAY_CS = 65_535;
-
 /**
  * Each frame's delay in hundredths of a second, from capture times `times`
  * (ms, ascending): frame i is shown until frame i + 1 was captured, the last
  * for `lastMs`. Times are rounded to the hundredth on one running clock, so
  * rounding does not accumulate; every delay is at least {@link MIN_DELAY_CS}.
+ * There is no upper limit: the encoder continues a delay past what one GIF
+ * frame holds in more frames.
  */
 export function frameDelaysCs(times: readonly number[], lastMs: number): number[] {
     const start = times[0] ?? 0;
@@ -66,8 +90,52 @@ export function frameDelaysCs(times: readonly number[], lastMs: number): number[
     return centis.map((at, i) => {
         const next = centis[i + 1];
         const delay = next === undefined ? Math.round(lastMs / 10) : next - at;
-        return Math.min(MAX_DELAY_CS, Math.max(MIN_DELAY_CS, delay));
+        return Math.max(MIN_DELAY_CS, delay);
     });
+}
+
+function sameSize(a: PixelSize, b: PixelSize): boolean {
+    return a.width === b.width && a.height === b.height;
+}
+
+/**
+ * `size` scaled, keeping its aspect ratio, to the largest size that fits
+ * inside `box` (up or down; `box` itself when the aspects match).
+ */
+export function fitWithin(size: PixelSize, box: PixelSize): PixelSize {
+    const scale = Math.min(box.width / size.width, box.height / size.height);
+    return {
+        width:  Math.min(box.width, Math.max(1, Math.round(size.width * scale))),
+        height: Math.min(box.height, Math.max(1, Math.round(size.height * scale))),
+    };
+}
+
+/**
+ * The size to keep a capture of `capture` device pixels at (`undefined`: as
+ * captured), fixing the GIF's size when this is the recording's first capture
+ * (see the file comment). `readViewport` reads the page's viewport size in CSS
+ * pixels; it is called only for the first capture and for a capture whose size
+ * differs from the previous one's, and a capture of unknown size is kept as it
+ * is without reading it. Records what it found in `geometry`.
+ */
+export async function planFrameSize(
+    geometry: FrameGeometry,
+    capture: PixelSize | undefined,
+    readViewport: () => Promise<PixelSize | undefined>
+): Promise<PixelSize | undefined> {
+    if(capture === undefined) {
+        return undefined;
+    }
+    if(geometry.capture !== undefined && sameSize(geometry.capture, capture)) {
+        return geometry.target;
+    }
+    const viewport = await readViewport();
+    const logical = screenshotResizeTarget(capture, viewport) ?? capture;
+    geometry.gif ??= logical;
+    const fitted = fitWithin(logical, geometry.gif);
+    geometry.capture = capture;
+    geometry.target = sameSize(fitted, capture) ? undefined : fitted;
+    return geometry.target;
 }
 
 /**
@@ -112,18 +180,27 @@ async function keepCapture(dataUrl: string, target: PixelSize | undefined): Prom
 }
 
 /**
- * {@link GifFramesApi.decode} in the background page: the frame drawn at the
- * top left of a `width` × `height` canvas filled black, as RGBA.
+ * {@link GifFramesApi.decode} in the background page: the frame drawn centred
+ * on a `width` × `height` canvas filled black, as RGBA. A frame that does not
+ * fit is first scaled down to fit ({@link fitWithin}); one that does is drawn
+ * as it is, so the result is always exactly `width` × `height`.
  */
 async function decodeGifFrame(frame: GifFrameImage, width: number, height: number): Promise<Uint8Array> {
     const bitmap = await createImageBitmap(frame.png);
-    const { ctx } = newCanvas(width, height, 'gif_creator.export');
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(bitmap, 0, 0);
-    bitmap.close();
-    const { data } = ctx.getImageData(0, 0, width, height);
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    try {
+        const { ctx } = newCanvas(width, height, 'gif_creator.export');
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, width, height);
+        const own = { width: bitmap.width, height: bitmap.height };
+        const drawn = own.width <= width && own.height <= height ? own : fitWithin(own, { width, height });
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(bitmap, Math.floor((width - drawn.width) / 2), Math.floor((height - drawn.height) / 2), drawn.width, drawn.height);
+        const { data } = ctx.getImageData(0, 0, width, height);
+        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    } finally {
+        bitmap.close();
+    }
 }
 
 /** Production {@link GifFramesApi}: the background page's image APIs. */

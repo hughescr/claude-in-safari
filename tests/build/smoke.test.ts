@@ -3,7 +3,7 @@ import path from 'node:path';
 import { PAGE_WORLD_FN_STUB_SENTINEL } from '../../src/extension/background/page-world-fn';
 import { assertBundleClosed } from '../../tools/inline-injected-helpers';
 import { decodeGif } from '../helpers/gif-decode';
-import { pageFrame } from '../helpers/gif-wasm';
+import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../helpers/gif-wasm';
 
 /**
  * End-to-end smoke test for the P7 build pipeline.
@@ -361,25 +361,33 @@ describe('build pipeline smoke', () => {
     });
 
     /**
-     * The GIF encoder ships as `gif-encoder.wasm`, a WebAssembly module built
-     * from `wasm/gif-encoder/` (it starts with the `\0asm` magic), and the
-     * background page no longer carries a JavaScript encoder.
+     * The GIF encoder is a WebAssembly module built from `wasm/gif-encoder/`
+     * and embedded in `gif-worker.js` as base64 (`gif-wasm-bytes.ts`): the
+     * bytes in the bundle are the module cargo built, they start with the
+     * `\0asm` magic, and no `gif-encoder.wasm` file ships or is listed in the
+     * manifest. The background page carries no encoder of its own.
      */
-    it('ships the GIF encoder as a WebAssembly module, and no JavaScript encoder in background.js', async () => {
-        const wasm = new Uint8Array(await Bun.file(path.resolve(RESOURCES_DIR, 'gif-encoder.wasm')).arrayBuffer());
-        expect([...wasm.subarray(0, 4)]).toEqual([0x00, 0x61, 0x73, 0x6D]);
+    it('embeds the GIF encoder module in gif-worker.js and ships no .wasm file', async () => {
+        const worker = await Bun.file(path.resolve(RESOURCES_DIR, 'gif-worker.js')).text();
+        const base64 = /GIF_ENCODER_WASM_BASE64 = "([A-Za-z0-9+/=]+)"/.exec(worker)?.[1];
+        expect(base64, 'gif-worker.js should hold the module as a base64 string literal').toBeDefined();
+        const embedded = Buffer.from(base64 ?? '', 'base64');
+        expect([...embedded.subarray(0, 4)]).toEqual([0x00, 0x61, 0x73, 0x6D]);
+        expect(embedded.equals(await gifEncoderWasm())).toBe(true);
+        expect(await Bun.file(path.resolve(RESOURCES_DIR, 'gif-encoder.wasm')).exists()).toBe(false);
+        const manifest = await Bun.file(path.resolve(RESOURCES_DIR, 'manifest.json')).text();
+        expect(manifest).not.toContain('.wasm');
         const background = await Bun.file(path.resolve(RESOURCES_DIR, 'background.js')).text();
         expect(background).not.toContain('gif.worker.js');
-    });
+    }, GIF_WASM_BUILD_TIMEOUT_MS);
 
     /**
-     * Safari loads a packaged file the extension resolves with
-     * `runtime.getURL` (a Worker script, the encoder module, the page-world
-     * shim) only when it is in `web_accessible_resources`, even from the
-     * background page: the regex worker shipped unlisted and fired `error` on
-     * every `pattern` call on device. Every name passed as a literal to
-     * `getURL` / `getResourceUrl` anywhere in `src/extension/` must ship and be
-     * listed.
+     * Safari refuses a Worker script the background page starts from a
+     * packaged file unless the file is in `web_accessible_resources`: the
+     * regex worker shipped unlisted and fired `error` on every `pattern` call
+     * on device. The page-world shim is listed for the same reason. Every
+     * name passed as a literal to `getURL` / `getResourceUrl` anywhere in
+     * `src/extension/` must ship and be listed.
      */
     it('ships and lists as web_accessible every resource resolved by runtime.getURL', async () => {
         const resolved = new Set<string>();
@@ -391,7 +399,7 @@ describe('build pipeline smoke', () => {
                 resolved.add(match[1]!);
             }
         }
-        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-encoder.wasm', 'gif-worker.js', 'page-world.js', 'regex-worker.js']);
+        expect([...resolved].toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-worker.js', 'page-world.js', 'regex-worker.js']);
 
         const parsed = JSON.parse(await Bun.file(path.resolve(RESOURCES_DIR, 'manifest.json')).text()) as ManifestShape;
         const allWarResources = new Set(parsed.web_accessible_resources.flatMap(w => w.resources));
@@ -432,12 +440,11 @@ describe('build pipeline smoke', () => {
     });
 
     /**
-     * The SHIPPED `gif-worker.js` as a real dedicated Worker, fed the SHIPPED
-     * `gif-encoder.wasm` the way the background page feeds it: open, two
+     * The SHIPPED `gif-worker.js` as a real dedicated Worker, with the module
+     * embedded in it, driven the way the background page drives it: open, two
      * frames, finish; the reply is a GIF of those frames.
      */
-    it('runs the built gif-worker.js in a real Worker with the built gif-encoder.wasm and gets a GIF back', async () => {
-        const wasm = await Bun.file(path.resolve(RESOURCES_DIR, 'gif-encoder.wasm')).arrayBuffer();
+    it('runs the built gif-worker.js in a real Worker, with its embedded encoder module, and gets a GIF back', async () => {
         const worker = new Worker(path.resolve(RESOURCES_DIR, 'gif-worker.js'));
         try {
             const replies: unknown[] = [];
@@ -455,7 +462,7 @@ describe('build pipeline smoke', () => {
                     reject(new Error(`gif-worker.js errored: ${ev.message}`));
                 });
             });
-            worker.postMessage({ type: 'open', wasm, width: 40, height: 30, quality: 10, sampleFrames: 0 });
+            worker.postMessage({ type: 'open', width: 40, height: 30, quality: 10, sampleFrames: 0 });
             worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 0).buffer, delayCs: 20 });
             worker.postMessage({ type: 'frame', rgba: pageFrame(40, 30, 1).buffer, delayCs: 30 });
             worker.postMessage({ type: 'finish' });

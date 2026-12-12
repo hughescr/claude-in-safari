@@ -31,8 +31,15 @@ function later(fn: () => void): void {
     });
 }
 
-/** A fake worker running the real worker body. `replyFilter` may drop or rewrite replies. */
-export function inProcessGifWorker(replyFilter: (reply: GifWorkerReply) => unknown = reply => reply): FakeGifWorker {
+/**
+ * A fake worker running the real worker body over the module bytes `wasm`
+ * gives (the shipped worker embeds them). `replyFilter` may drop or rewrite
+ * replies.
+ */
+export function inProcessGifWorker(
+    wasm: () => Uint8Array<ArrayBuffer>,
+    replyFilter: (reply: GifWorkerReply) => unknown = reply => reply
+): FakeGifWorker {
     const pageHandlers: Record<PageEvent, PageHandler[]> = { message: [], error: [], messageerror: [] };
     const workerHandlers: ((ev: { data?: unknown }) => void)[] = [];
     const fake: FakeGifWorker = {
@@ -78,7 +85,7 @@ export function inProcessGifWorker(replyFilter: (reply: GifWorkerReply) => unkno
                 }
             });
         },
-    });
+    }, wasm);
     return fake;
 }
 

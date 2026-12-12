@@ -168,9 +168,9 @@ describe('buildManifest', () => {
     });
 
     describe('web_accessible_resources', () => {
-        it('lists the workers and the GIF encoder module the background page loads with runtime.getURL', () => {
+        it('lists the page-world shim and the two Worker scripts, and no .wasm file (the encoder module is embedded in gif-worker.js)', () => {
             const listed = buildManifest().web_accessible_resources.flatMap(entry => entry.resources);
-            expect(listed.toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-encoder.wasm', 'gif-worker.js', 'page-world.js', 'regex-worker.js']);
+            expect(listed.toSorted((a, b) => a.localeCompare(b))).toEqual(['gif-worker.js', 'page-world.js', 'regex-worker.js']);
         });
     });
 });

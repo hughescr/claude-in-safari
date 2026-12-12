@@ -288,7 +288,6 @@ targets:
           - $(SRCROOT)/Extension/Resources/page-world.js
           - $(SRCROOT)/Extension/Resources/regex-worker.js
           - $(SRCROOT)/Extension/Resources/gif-worker.js
-          - $(SRCROOT)/Extension/Resources/gif-encoder.wasm
           - $(SRCROOT)/Extension/Resources/manifest.json
           - $(SRCROOT)/Extension/Resources/icons/icon-16.png
           - $(SRCROOT)/Extension/Resources/icons/icon-32.png

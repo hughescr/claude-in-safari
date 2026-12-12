@@ -23,7 +23,9 @@ export interface PageNode {
  * issued in any tab, and it can never reach the largest exact integer. A
  * fixed number, not one derived from a page's own refs: on a page shared by
  * several tests the page's refs can be far below the mark (other tabs, and a
- * timed-out walk's whole reserve, raise it).
+ * timed-out walk's whole reserve, raise it). For the same reason a live test
+ * cannot name "mark + 1" without another allocation raising the mark in
+ * between; that boundary is pinned in `tests/unit/shared/refs.test.ts`.
  */
 export const NEVER_ISSUED_REF = `ref_${Number.MAX_SAFE_INTEGER.toString()}`;
 

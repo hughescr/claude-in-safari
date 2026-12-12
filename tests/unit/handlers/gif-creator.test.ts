@@ -67,12 +67,16 @@ interface FakeBrowser {
         get:               (tabId: number) => Promise<{ windowId?: number, active?: boolean }>
         captureVisibleTab: (windowId: number | undefined, options: { format?: 'png' | 'jpeg' }) => Promise<string>
     }
-    scripting:    ReturnType<typeof viewportScripting>
-    captureCalls: CaptureCall[]
+    scripting:     ReturnType<typeof viewportScripting>
+    captureCalls:  CaptureCall[]
     /** The browser's tabs; tests flip `active` / `windowId` to move them. */
-    tabList:      FakeTab[]
+    tabList:       FakeTab[]
     /** What the page reports as its viewport size; tests change it. */
-    viewport:     Viewport
+    viewport:      Viewport
+    /** How many times the viewport-size script ran. */
+    viewportReads: number
+    /** The capture's size in device pixels; tests change it (the window was resized). */
+    captureSize:   { width: number, height: number }
 }
 
 interface MakeBrowserOpts {
@@ -92,12 +96,16 @@ interface MakeBrowserOpts {
 function makeBrowser(opts: MakeBrowserOpts = {}): FakeBrowser {
     const tabList = opts.tabs ?? [{ id: 1, windowId: 100 }];
     const captureCalls: CaptureCall[] = [];
-    const capture = opts.captureSize ?? { width: 2000, height: 1600 };
     const browser: FakeBrowser = {
         tabList,
-        viewport:  { width: 1000, height: 800 },
-        scripting: viewportScripting(() => browser.viewport),
-        tabs:      {
+        viewport:      { width: 1000, height: 800 },
+        viewportReads: 0,
+        captureSize:   opts.captureSize ?? { width: 2000, height: 1600 },
+        scripting:     viewportScripting(() => {
+            browser.viewportReads += 1;
+            return browser.viewport;
+        }),
+        tabs: {
             get(tabId) {
                 const tab = tabList.find(t => t.id === tabId);
                 if(tab === undefined) {
@@ -117,7 +125,7 @@ function makeBrowser(opts: MakeBrowserOpts = {}): FakeBrowser {
                 if(typeof opts.captureFailsOnNthCall === 'number' && captureCalls.length === opts.captureFailsOnNthCall) {
                     return Promise.reject(new Error(`nth capture failed (call ${captureCalls.length.toString()})`));
                 }
-                return Promise.resolve(pngDataUrl(capture.width, capture.height, `frame${captureCalls.length.toString()}`));
+                return Promise.resolve(pngDataUrl(browser.captureSize.width, browser.captureSize.height, `frame${captureCalls.length.toString()}`));
             },
         },
         captureCalls,
@@ -434,15 +442,109 @@ describe('gif_creator', () => {
             expect(await keptTarget(browser)).toBeUndefined();
         });
 
-        it('reads the viewport again for every frame', async () => {
-            const browser = makeBrowser();
+        /** Record the first frame, then one frame per entry of `after` at its capture size (viewport as given), then stop. */
+        async function recordResizing(
+            browser: FakeBrowser,
+            after: readonly { capture: { width: number, height: number }, viewport: Viewport }[]
+        ): Promise<FramesStub> {
             const frames = makeFramesStub();
             const timer = makeTimer();
             const handler = buildGifCreatorHandler({ browser, timerApi: timer, frames: frames.api });
             await handler({ action: 'start_recording', tabId: 1 });
-            browser.viewport = { width: 2000, height: 1600 };
+            for(const step of after) {
+                browser.captureSize = step.capture;
+                browser.viewport = step.viewport;
+                timer.fireOnce();
+                await flushMicrotasks();
+            }
             await handler({ action: 'stop_recording', tabId: 1 });
-            expect(frames.kept.map(([, target]) => target)).toEqual([{ width: 1000, height: 800 }, undefined]);
+            return frames;
+        }
+
+        it('reads the viewport once for a recording whose capture size does not change', async () => {
+            const browser = makeBrowser();
+            const frames = await recordResizing(browser, Array.from({ length: 5 }, () => ({ capture: { width: 2000, height: 1600 }, viewport: { width: 1000, height: 800 } })));
+            // The first frame, five ticks and the final frame.
+            expect(frames.kept).toHaveLength(7);
+            expect(browser.viewportReads).toBe(1);
+            expect(frames.kept.every(([, target]) => target?.width === 1000 && target.height === 800)).toBe(true);
+        });
+
+        it('does not read the viewport for a stable capture size even when the page\'s size changes (a zoom)', async () => {
+            const browser = makeBrowser();
+            const frames = await recordResizing(browser, [{ capture: { width: 2000, height: 1600 }, viewport: { width: 500, height: 400 } }]);
+            expect(browser.viewportReads).toBe(1);
+            expect(frames.kept.map(([, target]) => target)).toEqual(Array.from({ length: 3 }, () => ({ width: 1000, height: 800 })));
+        });
+
+        it('reads the viewport again, once, when the capture\'s size changes, and scales the frame to fit the GIF\'s size', async () => {
+            const browser = makeBrowser();
+            // The window was resized to a taller one (500 × 600 CSS pixels at 2×) and stays so.
+            const resized = { capture: { width: 1000, height: 1200 }, viewport: { width: 500, height: 600 } };
+            const frames = await recordResizing(browser, [resized, resized]);
+            expect(browser.viewportReads).toBe(2);
+            // 1000 × 800 is the GIF's size; 500 × 600 fits it, aspect kept, at 667 × 800.
+            expect(frames.kept.map(([, target]) => target)).toEqual([
+                { width: 1000, height: 800 },
+                { width: 667, height: 800 },
+                { width: 667, height: 800 },
+                { width: 667, height: 800 },
+            ]);
+        });
+
+        it('fits a frame of another size inside the GIF\'s size whether it is larger or smaller', async () => {
+            const browser = makeBrowser();
+            const frames = await recordResizing(browser, [
+                { capture: { width: 4000, height: 3200 }, viewport: { width: 2000, height: 1600 } },
+                { capture: { width: 600, height: 400 }, viewport: { width: 300, height: 200 } },
+            ]);
+            expect(frames.kept.map(([, target]) => target)).toEqual([
+                { width: 1000, height: 800 },
+                { width: 1000, height: 800 },
+                { width: 1000, height: 667 },
+                { width: 1000, height: 667 },
+            ]);
+            expect(frames.kept.every(([, target]) => target !== undefined && target.width <= 1000 && target.height <= 800)).toBe(true);
+        });
+
+        it('takes the capture\'s own size as the GIF\'s when the first frame\'s viewport cannot be read, and fits every later frame to it', async () => {
+            const browser = makeBrowser();
+            browser.viewport = undefined;
+            const frames = await recordResizing(browser, [{ capture: { width: 1000, height: 800 }, viewport: { width: 500, height: 400 } }]);
+            // The first capture (2000 × 1600) is kept as captured; the next is smaller and is scaled up to it.
+            expect(frames.kept.map(([, target]) => target)).toEqual([undefined, { width: 2000, height: 1600 }, { width: 2000, height: 1600 }]);
+        });
+
+        it('opens the encoder at the recording\'s fixed size, and decodes every frame at that size, however the window was resized', async () => {
+            const enc = makeEncoderStub();
+            const browser = makeBrowser();
+            const frames = makeFramesStub();
+            const timer = makeTimer();
+            const handler = buildGifCreatorHandler({ browser, timerApi: timer, encoder: enc.api, frames: frames.api });
+            await handler({ action: 'start_recording', tabId: 1 });
+            browser.captureSize = { width: 1000, height: 1200 };
+            browser.viewport = { width: 500, height: 600 };
+            timer.fireOnce();
+            await flushMicrotasks();
+            await handler({ action: 'stop_recording', tabId: 1 });
+            await handler({ action: 'export', tabId: 1 });
+            expect(enc.opened[0]).toMatchObject({ width: 1000, height: 800 });
+            expect(frames.decoded.every(([, w, h]) => w === 1000 && h === 800)).toBe(true);
+            expect(frames.decoded.length).toBeGreaterThan(0);
+        });
+
+        it('starts a new recording with a new size', async () => {
+            const enc = makeEncoderStub();
+            const browser = makeBrowser();
+            const frames = makeFramesStub();
+            const handler = buildGifCreatorHandler({ browser, timerApi: makeTimer(), encoder: enc.api, frames: frames.api });
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'stop_recording', tabId: 1 });
+            browser.captureSize = { width: 1000, height: 1200 };
+            browser.viewport = { width: 500, height: 600 };
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'export', tabId: 1, download: false });
+            expect(enc.opened[0]).toMatchObject({ width: 500, height: 600 });
         });
     });
 
@@ -575,12 +677,57 @@ describe('gif_creator', () => {
             expect(enc.frames).toHaveLength(1);
         });
 
+        it('refuses a second export of a tab while one is still encoding, and allows one when it has ended', async () => {
+            const enc = makeEncoderStub();
+            let release: (() => void) | undefined;
+            const open = enc.api.open;
+            let held = false;
+            enc.api.open = async (options) => {
+                if(!held) {
+                    held = true;
+                    await new Promise<void>((resolve) => {
+                        release = resolve;
+                    });
+                }
+                return open(options);
+            };
+            const { handler } = exporter(enc);
+            await handler({ action: 'start_recording', tabId: 1 });
+            const first = handler({ action: 'export', tabId: 1, download: false });
+            await flushMicrotasks();
+            const err = await handler({ action: 'export', tabId: 1, download: false }).catch((error: unknown) => error);
+            expect(err).toBeInstanceOf(InvalidStateError);
+            expect((err as Error).message).toContain('an export of this tab is still encoding');
+            expect((err as InvalidStateError).data).toMatchObject({ tool: 'gif_creator', action: 'export', tabId: 1 });
+            expect(enc.opened).toEqual([]);
+            release?.();
+            const firstResult = await first;
+            expect(firstResult.frameCount).toBe(1);
+            const again = await handler({ action: 'export', tabId: 1, download: false });
+            expect(again.frameCount).toBe(1);
+            expect(enc.opened).toHaveLength(2);
+        });
+
+        it('lets a failed export be followed by another, and exports of different tabs run side by side', async () => {
+            const enc = makeEncoderStub({ failFrame: 1 });
+            const browser = makeBrowser({ tabs: [{ id: 1, windowId: 100 }, { id: 2, windowId: 200 }] });
+            const { handler } = exporter(enc, makeFramesStub(), browser);
+            await handler({ action: 'start_recording', tabId: 1 });
+            await handler({ action: 'start_recording', tabId: 2 });
+            await expect(handler({ action: 'export', tabId: 1, download: false })).rejects.toThrow('boom');
+            const [again, other] = await Promise.all([
+                handler({ action: 'export', tabId: 1, download: false }).catch((error: unknown) => error),
+                handler({ action: 'export', tabId: 2, download: false }).catch((error: unknown) => error),
+            ]);
+            expect(again).not.toBeInstanceOf(InvalidStateError);
+            expect(other).not.toBeInstanceOf(InvalidStateError);
+        });
+
         it('encodes with the real encoder (WebAssembly in an in-process worker) to the GIF the frames make', async () => {
             const wasm = await gifEncoderWasm();
             const host = {
                 getResourceUrl: (path: string) => path,
-                fetchBytes:     () => Promise.resolve(new Uint8Array(wasm).buffer),
-                createWorker:   () => inProcessGifWorker(),
+                createWorker:   () => inProcessGifWorker(() => wasm),
                 startTimeout:   fakeTimeouts().startTimeout,
             };
             const frames = makeFramesStub((tag, width, height) => pageFrame(width, height, Number(/\d+/.exec(tag)?.[0] ?? 0)));

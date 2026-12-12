@@ -54,7 +54,7 @@ connector's `upload_image`, `file_upload`, `switch_browser`,
 
 The extension landing zone (`app/Extension/Resources/`) is the only
 cross-language coupling at build time. `tools/build-extension.ts` fills it
-with the TS bundles and the encoder module `gif-encoder.wasm`.
+with the TS bundles; the GIF encoder module is embedded in `gif-worker.js`.
 
 ## Wire protocol contract
 
@@ -156,7 +156,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 761 tests across 39 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 764 tests across 39 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -297,23 +297,41 @@ pixels transparent, identical frames folded into the previous delay).
   path-remapping and `+simd128` `CARGO_ENCODED_RUSTFLAGS` (the one place the
   build flags live: `bun run build`, Xcode and the tests all call it, so a bare
   `cargo build` is not the shipped module; `cargo test` runs on the host and
-  needs none); `tools/build-extension.ts` copies
-  the module to `Resources/gif-encoder.wasm` and bundles
-  `src/extension/capture/gif-worker.ts` as `gif-worker.js`. Xcode's pre-build
-  phase has a minimal `PATH`, so cargo is looked up in `~/.cargo/bin` and
-  Homebrew's rustup too; no Rust toolchain fails the build naming what to
-  install.
-- **Runtime.** The background page (`capture/gif-encoder.ts`) fetches the
-  module with `runtime.getURL` and starts one `gif-worker.js` Worker per
-  export, which compiles it with `new WebAssembly.Module(bytes)` (never
-  `instantiateStreaming`: Safari serves the file without the `application/wasm`
-  type). Both files are `web_accessible_resources` (Safari requires it even
-  for the background page). Frames are scaled to CSS pixels at capture and
-  kept as PNG `Blob`s (`capture/gif-frames.ts`), then decoded and fed one at a
-  time. Each request to the worker waits at most
+  needs none). The compiler is checked, not trusted: the build asks the
+  `rustc` beside the chosen `cargo` for `rustc -vV` in the crate directory and
+  fails unless the release and commit hash are the pin's (`channel` and the
+  `# rustc-commit-hash:` comment of `rust-toolchain.toml`, the one place both
+  live; a `cargo` that is not rustup's ignores that file). rustup's `cargo`
+  (`$CARGO_HOME/bin`, `~/.cargo/bin`, Homebrew's rustup) is preferred over a
+  bare one on `PATH`, because Xcode's pre-build phase has a minimal `PATH`; no
+  Rust toolchain fails the build naming what to install.
+  `tools/build-extension.ts` embeds the module in the worker: it writes a
+  module exporting the bytes as base64 under `node_modules/.cache/csc-build/`,
+  swaps it in for the tracked stub `capture/gif-wasm-bytes.ts` while bundling
+  `src/extension/capture/gif-worker.ts` as `gif-worker.js` (the page-world
+  swap again; the build fails if the bytes are not in the bundle), so no
+  `.wasm` file ships.
+- **Runtime.** The background page (`capture/gif-encoder.ts`) starts one
+  `gif-worker.js` Worker per export (resolved with `runtime.getURL`, listed in
+  `web_accessible_resources`; Safari refuses an unlisted Worker script from the
+  background page, proven for the regex worker, whose smoke test notes it). The
+  worker decodes its embedded bytes and compiles them with `new
+  WebAssembly.Module(bytes)`, never `instantiateStreaming` (there is no served
+  file). Frames are scaled at capture and kept as PNG `Blob`s
+  (`capture/gif-frames.ts`): the GIF's size is fixed once, by the recording's
+  first capture (the viewport in CSS pixels, else the capture's own size), the
+  viewport is read again only when a capture's pixel size changes, and a frame
+  of another size is scaled to fit inside the GIF's size and centred over
+  black, so no frame is ever drawn at another size. Frames are decoded and fed
+  one at a time. Each request to the worker waits at most
   `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request never per export) on an
   injected `startTimeout` (tests advance it by hand); a silent worker fails the
-  export as an `internal_error` naming the phase and is terminated.
+  export as an `internal_error` naming the phase and is terminated. A whole
+  export of a long recording takes minutes, so the app waits
+  `ToolDispatcher.gifExportTimeout` (30 min) for it, not 30 s, and a second
+  `export` of a tab while one encodes is `invalid_state` (`exportingTabs`). A
+  delay past what one GIF frame holds (65,535 hundredths of a second)
+  continues in 1 × 1 transparent frames (`stream.rs`), so no duration is lost.
 - **CSP rule.** The manifest's `content_security_policy.extension_pages` is
   exactly `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`: without
   `'wasm-unsafe-eval'` Safari refuses every way of compiling a module.

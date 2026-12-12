@@ -5,6 +5,7 @@ import { type FakeGifWorker, type FakeTimeouts, fakeTimeouts, inProcessGifWorker
 import { flushMicrotasks } from '../../helpers/microtasks';
 import { InternalError, NotSupportedError } from '@/errors';
 import { GIF_WORKER_REQUEST_TIMEOUT_MS, type GifWorkerHost, type GifWorkerLike, buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
+import { decodeEmbeddedWasm } from '@/extension/capture/gif-wasm';
 import type { GifWorkerReply } from '@/extension/capture/gif-worker';
 
 /**
@@ -24,13 +25,13 @@ beforeAll(async () => {
 
 interface FakeHost extends GifWorkerHost {
     urls:     string[]
-    fetches:  string[]
     workers:  FakeGifWorker[]
     timeouts: FakeTimeouts
 }
 
 interface HostOptions {
-    bytes?:        () => Promise<ArrayBuffer>
+    /** The module bytes the in-process worker holds (default: the built module). */
+    wasm?:         () => Uint8Array<ArrayBuffer>
     createWorker?: () => GifWorkerLike
     replyFilter?:  (reply: GifWorkerReply) => unknown
     /** While `on`, the in-process worker is sent requests and never answers them. */
@@ -41,7 +42,6 @@ function makeHost(opts: HostOptions = {}): FakeHost {
     const timeouts = fakeTimeouts();
     const host: FakeHost = {
         urls:           [],
-        fetches:        [],
         workers:        [],
         timeouts,
         startTimeout:   timeouts.startTimeout,
@@ -49,15 +49,11 @@ function makeHost(opts: HostOptions = {}): FakeHost {
             host.urls.push(path);
             return `safari-web-extension://test/${path}`;
         },
-        fetchBytes: (url) => {
-            host.fetches.push(url);
-            return opts.bytes?.() ?? Promise.resolve(new Uint8Array(wasm).buffer);
-        },
         createWorker: () => {
             if(opts.createWorker !== undefined) {
                 return opts.createWorker();
             }
-            const worker = inProcessGifWorker(opts.replyFilter);
+            const worker = inProcessGifWorker(opts.wasm ?? (() => wasm), opts.replyFilter);
             const { silence } = opts;
             if(silence !== undefined) {
                 const post = worker.postMessage.bind(worker);
@@ -95,10 +91,11 @@ describe('buildWorkerGifEncoder', () => {
         session.close();
         session.close();
         expect(gif.frames.map(f => f.delayCs)).toEqual([15, 25]);
-        expect(host.urls).toEqual(['gif-worker.js', 'gif-encoder.wasm']);
-        expect(host.fetches).toEqual(['safari-web-extension://test/gif-encoder.wasm']);
+        // Only the worker script is resolved: the module is embedded in it.
+        expect(host.urls).toEqual(['gif-worker.js']);
         const worker = onlyWorker(host);
         expect(worker.posted.map(r => r.type)).toEqual(['open', 'sample', 'frame', 'frame', 'finish']);
+        expect(worker.posted[0]).toEqual({ type: 'open', ...OPTIONS, sampleFrames: 1 });
         expect(worker.terminated).toBe(true);
     });
 
@@ -118,40 +115,31 @@ describe('buildWorkerGifEncoder', () => {
         expect(second?.[0]).not.toBe(inLarger.buffer);
     });
 
-    it('fetches the module once for every export after the first', async () => {
+    it('starts a worker of its own for each export', async () => {
         const host = makeHost();
         const encoder = buildWorkerGifEncoder(host);
         const first = await encoder.open(OPTIONS);
         first.close();
         const second = await encoder.open(OPTIONS);
         second.close();
-        expect(host.fetches).toHaveLength(1);
         expect(host.workers).toHaveLength(2);
+        expect(host.workers.every(worker => worker.terminated)).toBe(true);
     });
 
-    it('is not_supported (gif_encoder_bundle) when the fetched bytes are not a WebAssembly module, and fetches again next time', async () => {
-        let calls = 0;
-        const host = makeHost({
-            bytes: () => {
-                calls += 1;
-                return Promise.resolve(calls === 1 ? new TextEncoder().encode('<html>404</html>').buffer : new Uint8Array(wasm).buffer);
-            },
-        });
-        const encoder = buildWorkerGifEncoder(host);
-        const err = await encoder.open(OPTIONS).catch((error: unknown) => error);
-        expect(err).toBeInstanceOf(NotSupportedError);
-        expect((err as NotSupportedError).data).toMatchObject({ requires: 'gif_encoder_bundle' });
-        expect((err as Error).message).toContain('gif-encoder.wasm is not a WebAssembly module');
-        const session = await encoder.open(OPTIONS);
-        session.close();
-        expect(calls).toBe(2);
-    });
-
-    it('is not_supported when the module cannot be fetched', async () => {
-        const host = makeHost({ bytes: () => Promise.reject(new TypeError('Load failed')) });
+    it('is not_supported (gif_encoder_bundle) when the worker\'s bundle holds no module', async () => {
+        const host = makeHost({ wasm: () => decodeEmbeddedWasm('') });
         const err = await buildWorkerGifEncoder(host).open(OPTIONS).catch((error: unknown) => error);
         expect(err).toBeInstanceOf(NotSupportedError);
-        expect((err as Error).message).toContain('gif-encoder.wasm could not be loaded: Load failed');
+        expect((err as NotSupportedError).data).toMatchObject({ requires: 'gif_encoder_bundle' });
+        expect((err as Error).message).toContain('the GIF worker could not start: gif_creator: the GIF encoder module is not in this build of the worker');
+        expect(host.workers[0]?.terminated).toBe(true);
+    });
+
+    it('is not_supported when the bytes in the worker\'s bundle are not a WebAssembly module', async () => {
+        const host = makeHost({ wasm: () => decodeEmbeddedWasm(Buffer.from('<html>404</html>').toString('base64')) });
+        const err = await buildWorkerGifEncoder(host).open(OPTIONS).catch((error: unknown) => error);
+        expect(err).toBeInstanceOf(NotSupportedError);
+        expect((err as Error).message).toContain('the embedded GIF encoder is not a WebAssembly module');
     });
 
     it('is not_supported when the worker cannot be started', async () => {
@@ -166,7 +154,7 @@ describe('buildWorkerGifEncoder', () => {
     });
 
     it('is not_supported when the worker fails while starting, and terminates it', async () => {
-        const failing = inProcessGifWorker();
+        const failing = inProcessGifWorker(() => wasm);
         const original = failing.postMessage.bind(failing);
         failing.postMessage = (message, transfer) => {
             original(message, transfer);

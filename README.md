@@ -57,7 +57,9 @@ Prerequisites:
 - **Rust through rustup** (https://rustup.rs, or `brew install rustup`): the
   `gif_creator` encoder is Rust compiled to WebAssembly. The toolchain and the
   `wasm32-unknown-unknown` target that `wasm/gif-encoder/rust-toolchain.toml`
-  pins install on the first build.
+  pins install on the first build. The build fails unless the compiler it
+  would use is that exact release and commit, so a `cargo` that is not
+  rustup's (a Homebrew `rust` formula's) is refused.
 - **Homebrew tools:**
 
   ```bash

@@ -85,7 +85,7 @@ fn decode(bytes: &[u8]) -> DecodedGif {
     }
 }
 
-fn encode(frames: &[(&[u8], u16)], samples: &[&[u8]], speed: i32) -> Vec<u8> {
+fn encode(frames: &[(&[u8], u32)], samples: &[&[u8]], speed: i32) -> Vec<u8> {
     let mut stream = GifStream::new(W as u16, H as u16, speed, samples.len());
     for sample in samples {
         stream.add_sample(sample).unwrap();
@@ -198,11 +198,77 @@ fn an_unchanged_frame_extends_the_delay_of_the_frame_before() {
     assert_eq!(delays, vec![35, 37]);
 }
 
+/// Frames to add: RGBA pixels and a delay in hundredths of a second.
+type Timeline<'a> = Vec<(&'a [u8], u32)>;
+
+/// The sum of every frame's delay, in hundredths of a second.
+fn total_delay(gif: &DecodedGif) -> u32 {
+    gif.frames.iter().map(|f| u32::from(f.delay)).sum()
+}
+
+/// A still page held for 655.35 s (exactly what one frame holds), 700 s and
+/// 1,300 s, as one long delay and as many short ones: the GIF keeps the whole
+/// duration, and the picture stays the same.
 #[test]
-fn delays_saturate_rather_than_wrap() {
+fn a_delay_past_one_frame_continues_in_transparent_frames_keeping_the_total() {
     let a = solid(W, H, [250, 250, 250]);
-    let bytes = encode(&[(&a, 65_000), (&a, 65_000)], &[], 10);
-    assert_eq!(decode(&bytes).frames[0].delay, u16::MAX);
+    let cases: [(&str, u32, Timeline); 6] = [
+        ("655.35 s in one call", 65_535, vec![(&a, 65_535)]),
+        ("700 s in one call", 70_000, vec![(&a, 70_000)]),
+        ("1,300 s in one call", 130_000, vec![(&a, 130_000)]),
+        ("655.35 s folded", 65_535, vec![(&a, 65_000), (&a, 535)]),
+        ("700 s folded", 70_000, vec![(&a, 35_000), (&a, 35_000)]),
+        (
+            "1,300 s folded",
+            130_000,
+            vec![(&a, 10), (&a, 65_000), (&a, 64_990)],
+        ),
+    ];
+    for (name, total, frames) in cases {
+        let gif = decode(&encode(&frames, &[], 10));
+        assert_eq!(total_delay(&gif), total, "{name}");
+        assert_eq!(
+            gif.frames.len(),
+            1 + usize::try_from(total.div_ceil(65_535) - 1).unwrap(),
+            "{name}: one frame, then one continuation per further 65,535"
+        );
+        for frame in &gif.frames[1..] {
+            assert_eq!(frame.rect, rect(0, 0, 1, 1), "{name}");
+            assert_eq!(frame.transparent, Some(TRANSPARENT_INDEX), "{name}");
+        }
+        let last = gif.frames.last().unwrap();
+        assert!(max_error(&last.picture, &a) <= 8, "{name}");
+    }
+}
+
+/// A long still stretch followed by a change: the change comes after the whole
+/// delay, and every frame after it is right.
+#[test]
+fn a_long_still_stretch_before_a_change_keeps_its_duration_and_the_change() {
+    let a = solid(W, H, [250, 250, 250]);
+    let mut b = a.clone();
+    paint(&mut b, W, rect(3, 2, 4, 3), [20, 20, 20]);
+    let gif = decode(&encode(&[(&a, 100), (&a, 130_000), (&b, 25)], &[], 10));
+    assert_eq!(total_delay(&gif), 130_125);
+    let at_change = gif.frames.len() - 1;
+    assert_eq!(gif.frames[at_change].rect, rect(3, 2, 4, 3));
+    assert_eq!(gif.frames[at_change].delay, 25);
+    assert!(max_error(&gif.frames[at_change - 1].picture, &a) <= 8);
+    assert!(max_error(&gif.frames[at_change].picture, &b) <= 8);
+}
+
+#[test]
+fn a_delay_sum_past_u32_saturates_rather_than_wraps() {
+    let a = solid(W, H, [250, 250, 250]);
+    let mut stream = GifStream::new(W as u16, H as u16, 10, 0);
+    stream.add_frame(&a, u32::MAX).unwrap();
+    stream.add_frame(&a, 10).unwrap();
+    let gif = decode(&stream.finish().unwrap());
+    assert_eq!(gif.frames.len(), u32::MAX.div_ceil(65_535) as usize);
+    assert_eq!(
+        gif.frames.iter().map(|f| u64::from(f.delay)).sum::<u64>(),
+        u64::from(u32::MAX)
+    );
 }
 
 /// A page that gains a colour the first frame lacks: learning the palette

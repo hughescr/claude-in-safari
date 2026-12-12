@@ -428,7 +428,7 @@ const FOREGROUND_PROBE_JXA = [
     'return JSON.stringify(out); })()',
 ].join(' ');
 
-/** Kill timeout for one {@link FOREGROUND_PROBE_JXA} run (the two separate probes it replaces had 2000 ms each). */
+/** Kill timeout for one {@link FOREGROUND_PROBE_JXA} run, which makes both probes: the frontmost process and the topmost window. */
 const FOREGROUND_PROBE_TIMEOUT_MS = 4000;
 
 /**

@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from 'bun:test';
 import { decodeGif, meanChannelError } from '../../helpers/gif-decode';
 import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../helpers/gif-wasm';
 import { InternalError } from '@/errors';
-import { openWasmGifEncoder, speedForQuality } from '@/extension/capture/gif-wasm';
+import { decodeEmbeddedWasm, openWasmGifEncoder, speedForQuality } from '@/extension/capture/gif-wasm';
 
 /**
  * The GIF encoder's WebAssembly module as built (`wasm/gif-encoder/`), driven
@@ -94,6 +94,12 @@ describe('the GIF encoder module', () => {
         expect(gif.frames.map(f => f.delayCs)).toEqual([35, 37]);
     });
 
+    it('keeps a delay past what one GIF frame holds, in transparent continuation frames', () => {
+        const gif = decodeGif(encode([0, 0, 1], [60_000, 70_000, 20]).bytes);
+        expect(gif.frames.map(f => f.delayCs)).toEqual([65_535, 64_465, 20]);
+        expect(gif.frames[1]).toMatchObject({ width: 1, height: 1, transparent: 255 });
+    });
+
     it('learns the palette from the first frame when no sample is given', () => {
         const gif = decodeGif(encode([0, 1], [10, 10], 0).bytes);
         expect(gif.frames).toHaveLength(2);
@@ -131,6 +137,19 @@ describe('the GIF encoder module', () => {
         const empty = new Uint8Array([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
         expect(() => openWasmGifEncoder(empty, { width: W, height: H, quality: 10, sampleFrames: 0 }))
             .toThrow(/not the GIF encoder/);
+    });
+});
+
+describe('decodeEmbeddedWasm', () => {
+    it('gives back the bytes of a module from its base64 text', () => {
+        expect(decodeEmbeddedWasm(Buffer.from(wasm).toString('base64'))).toEqual(wasm);
+    });
+
+    it('refuses no text (a worker built without the module) and bytes that are not a WebAssembly module', () => {
+        expect(() => decodeEmbeddedWasm('')).toThrow('the GIF encoder module is not in this build of the worker');
+        expect(() => decodeEmbeddedWasm(Buffer.from('<html>404</html>').toString('base64')))
+            .toThrow('the embedded GIF encoder is not a WebAssembly module (16 bytes)');
+        expect(() => decodeEmbeddedWasm(Buffer.from([0, 0x61]).toString('base64'))).toThrow(/not a WebAssembly module \(2 bytes\)/);
     });
 });
 

@@ -109,11 +109,12 @@ pub extern "C" fn enc_add_sample() -> i32 {
     with_stream(|stream, input| stream.add_sample(input))
 }
 
-/// Add the input's pixels as a frame shown for `delay_cs` hundredths of a second.
+/// Add the input's pixels as a frame shown for `delay_cs` hundredths of a
+/// second. A delay past 65,535 (what one GIF frame holds) continues in
+/// transparent frames of its own, so the whole delay is kept.
 #[no_mangle]
 pub extern "C" fn enc_add_frame(delay_cs: u32) -> i32 {
-    let delay = u16::try_from(delay_cs).unwrap_or(u16::MAX);
-    with_stream(|stream, input| stream.add_frame(input, delay))
+    with_stream(|stream, input| stream.add_frame(input, delay_cs))
 }
 
 /// Finish the GIF; its bytes are then at `enc_output_ptr()`.
@@ -190,7 +191,7 @@ mod tests {
         assert_eq!(enc_new(2, 1, 10, 1), OK);
         write_input(&[255, 0, 0, 255, 0, 0, 255, 255]);
         assert_eq!(enc_add_sample(), OK);
-        assert_eq!(enc_add_frame(10), OK);
+        assert_eq!(enc_add_frame(70_000), OK);
         assert_eq!(enc_add_sample(), ERR_STATE);
         assert_eq!(enc_finish(), OK);
         let len = enc_output_len() as usize;

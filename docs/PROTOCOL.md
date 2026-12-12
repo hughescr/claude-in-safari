@@ -199,7 +199,7 @@ Defined values for `requires`:
 | Value                            | Meaning                                                                                                                                                                                                                                              |
 |----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `"native_bridge"`                | The tool needs the Swift host's native bridge (e.g. `CGEventBridge` for OS-level input synthesis, `AppleScriptBridge` for Apple-Events-driven Safari control). Available when the .app is signed and the bridge classes are wired in; not present in some build configurations. |
-| `"gif_encoder_bundle"`           | The tool needs the bundled GIF encoder — its worker `gif-worker.js` and its WebAssembly module `gif-encoder.wasm`, found with `runtime.getURL` — and it is missing, cannot be fetched or started, or the module cannot be compiled (the manifest lacks `'wasm-unsafe-eval'`): a misbuilt or misinstalled extension. Frame collection works; export does not. |
+| `"gif_encoder_bundle"`           | The tool needs the bundled GIF encoder — its worker `gif-worker.js`, found with `runtime.getURL`, which holds the WebAssembly module embedded in it — and the worker is missing or cannot be started, the module is missing from it or is not WebAssembly, or the module cannot be compiled (the manifest lacks `'wasm-unsafe-eval'`): a misbuilt or misinstalled extension. Frame collection works; export does not. |
 | `"accessibility_grant"`          | The tool requires the user to grant Accessibility permission via System Settings → Privacy & Security → Accessibility. Used by keyboard actions (`type`, `key`) in the `computer` tool whose native CGEvent path was rejected by the Post-Event-access check (`CGPreflightPostEventAccess`). For mouse actions (`left_click`, `right_click`, etc.), Accessibility is checked as part of the trusted fast-path predicate (key-window gate); a missing grant causes the fast-path to skip silently to the JS synthetic-DOM fallback — no `accessibility_grant` error is emitted on the mouse path. The accompanying `hint` field carries a one-line user-facing instruction. |
 | `"apple_events_grant"`           | The tool requires the user to grant Apple Events / Automation permission for Safari (System Settings → Privacy & Security → Automation). Used by the AppleScript bridge for `resize_window` and for the window ordering behind `type` / `key`. The `data` payload carries `bundleId` (typically `com.apple.Safari`) alongside `hint`. |
 | `"regex_worker"`                 | The off-thread regex match worker could not be constructed in this runtime (no `Worker` / no `runtime.getURL`), or it errored at runtime (its `error` event fired, e.g. the worker script failed to load). Emitted by `read_console_messages` when a `pattern` filter is requested; re-call `read_console_messages` without `pattern` to read logs unfiltered (then filter the returned messages yourself). The off-thread worker exists to bound catastrophic-backtracking patterns, so the handler refuses to fall back to a same-thread match. |
@@ -598,18 +598,28 @@ the GIF is encoded.
 `gif-frames.ts`, `gif-encoder.ts`, `gif-worker.ts`; the encoder is the Rust
 crate `wasm/gif-encoder/`):
 
-- **Frames are at the page's size.** Each capture (`captureVisibleTab`, at
-  device resolution) is scaled to the viewport's size in CSS pixels as it is
-  taken, by the same rule as `computer`'s `screenshot`: a capture whose
-  viewport size cannot be read, or whose aspect is not the viewport's, is kept
-  as captured. A frame is kept as a PNG with its capture time. The GIF is the
-  first frame's size; a later frame of another size (the window was resized)
-  is drawn at its top left over black.
+- **One size for the whole GIF, at the page's size.** The first capture of a
+  recording (`captureVisibleTab`, at device resolution) fixes the GIF's size:
+  the viewport's size in CSS pixels, by the same rule as `computer`'s
+  `screenshot`, or, when the viewport's size cannot be read or its aspect is
+  not the capture's, the capture's own size. Every frame is scaled to that
+  size as it is taken and kept as a PNG with its capture time. The viewport is
+  read for the first capture and again only when a capture's pixel size
+  differs from the one before it (the window was resized or moved to another
+  display), not for every frame. A capture of another size is scaled to fit
+  inside the GIF's size, keeping its aspect ratio (up or down), and is centred
+  over black: a window resized mid-recording never changes the GIF's size or
+  stretches a frame. A change of the page's zoom that leaves the capture's
+  pixel size as it was is not noticed; its frames keep the first frame's
+  scale. Every frame is decoded at exactly the GIF's size for the encoder.
 - **Delays are the recorded times.** Each frame is shown from its capture to
   the next frame's (rounded to hundredths of a second on one running clock,
   at least 0.02 s); the last for 0.2 s (one capture interval). A stretch with
-  no frames (the tab was not active) lasts as long in the GIF as it did. The
-  GIF loops forever.
+  no frames (the tab was not active) lasts as long in the GIF as it did, and
+  so does a still page however long it lasts: a delay past what one GIF frame
+  holds (65,535 hundredths of a second, 655.35 s) continues in 1 × 1 fully
+  transparent frames at the top left, each carrying the rest of it. The GIF
+  loops forever.
 - **One palette, only what changed.** One 255-colour palette is learned with
   NeuQuant from a sample of up to 8 frames spread over the recording, so a
   colour that appears only later (a dialog, a new page) is in it. Each frame
@@ -619,19 +629,32 @@ crate `wasm/gif-encoder/`):
 - **`options.quality`** (1–30, default 10) is NeuQuant's sampling factor:
   the palette is learned from one pixel in `quality` of the sample, so 1 is
   the most faithful palette and the slowest, 30 the fastest.
-- The encoder runs in a dedicated Worker (`gif-worker.js`) that compiles the
-  module `gif-encoder.wasm`, which the background page fetches with
-  `runtime.getURL`; both are `web_accessible_resources`, and the manifest's
-  extension-page policy allows `'wasm-unsafe-eval'` (compiling WebAssembly,
-  nothing else). Frames are decoded and fed to it one at a time; the worker is
-  terminated when the export ends. A failure to start it is `not_supported`
-  with `requires: "gif_encoder_bundle"`; a failure while encoding is
+- The encoder runs in a dedicated Worker (`gif-worker.js`, started with
+  `runtime.getURL` and listed in `web_accessible_resources`) that holds the
+  WebAssembly module embedded in its bundle as base64 at build time; no
+  `.wasm` file ships. The manifest's extension-page policy allows
+  `'wasm-unsafe-eval'` (compiling WebAssembly, nothing else). Frames are
+  decoded and fed to it one at a time; the worker is terminated when the
+  export ends. A failure to start it, or a module missing from or not
+  WebAssembly in the bundle, is `not_supported` with
+  `requires: "gif_encoder_bundle"`; a failure while encoding is
   `internal_error`. In both cases the frames are kept. Each request to the
   worker (start, a palette sample, a frame, finish) waits at most 20 s for its
   reply; a worker that stays silent fails the export with an `internal_error`
   naming what it was asked to do (`data.phase`, `data.timeoutMs`) and is
   terminated. The limit is per request, so the length of a recording never
-  reaches it; the 30 s limit on the whole call still applies.
+  reaches it.
+- **An `export` waits up to 30 minutes for its reply** (`ToolDispatcher.gifExportTimeout`,
+  not the 30 s of every other call), because it decodes and encodes every
+  frame of the recording, up to 6,000. The module takes 4 to 36 ms a frame
+  (measured on 1028 × 619 and 2056 × 1238 pages, quality 10 and 1), under 4
+  minutes for 6,000 frames at the slowest; the page's decode of each frame
+  overlaps that and was not measured, so the limit leaves about eight times
+  the encoding time. A second `export` of a tab while
+  one is still encoding (its caller may have given up) fails with
+  `invalid_state` (`gif_creator: an export of this tab is still encoding …`,
+  `data.tabId`) and starts no second worker; exports of different tabs run
+  side by side.
 - The module needs WebAssembly SIMD (Safari 16.4 and later).
 
 **No frames.** `export` with no frames to encode fails with `invalid_state`

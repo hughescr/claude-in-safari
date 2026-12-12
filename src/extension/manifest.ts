@@ -263,16 +263,18 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
                 resources: ['page-world.js'],
                 matches:   ['<all_urls>'],
             },
-            // What the background page loads with `runtime.getURL`: Safari
-            // refuses a packaged file that is not listed here even to the
-            // extension's own background page (the build smoke test checks
-            // every `getURL` name is listed).
+            // The Worker scripts the background page starts with
+            // `runtime.getURL`: Safari refuses a Worker script that is not
+            // listed here even from the extension's own background page (the
+            // regex worker shipped unlisted and fired `error` on every call
+            // on device; the build smoke test checks every `getURL` name is
+            // listed).
             //   - `regex-worker.js`, the off-thread `read_console_messages`
             //     `pattern` match (`drains/handlers.ts` `spawnRegexWorker`);
             //   - `gif-worker.js`, the `gif_creator` `export` encoder's
-            //     Worker, and `gif-encoder.wasm`, the WebAssembly module it
-            //     runs, which the background page fetches and hands to it
-            //     (`capture/gif-encoder.ts`).
+            //     Worker (`capture/gif-encoder.ts`). The encoder's
+            //     WebAssembly module is embedded in it, so no `.wasm` file
+            //     ships or is listed.
             // The scripts load from the extension's own origin, which the
             // extension-page CSP below (`script-src 'self'`, which
             // `worker-src` falls back to) permits. Listed against
@@ -280,9 +282,9 @@ export function buildManifest(options: BuildManifestOptions = {}): Manifest {
             // privileged background page and its Workers, never in a content
             // script, and a page cannot start a Worker from another origin,
             // so exposing the URLs does not widen the page-world attack
-            // surface (a page that fetches the module gets public bytes).
+            // surface (a page that fetches a script gets public bytes).
             {
-                resources: ['regex-worker.js', 'gif-worker.js', 'gif-encoder.wasm'],
+                resources: ['regex-worker.js', 'gif-worker.js'],
                 matches:   ['<all_urls>'],
             },
         ],
