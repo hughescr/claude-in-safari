@@ -626,7 +626,13 @@ crate `wasm/gif-encoder/`):
   nothing else). Frames are decoded and fed to it one at a time; the worker is
   terminated when the export ends. A failure to start it is `not_supported`
   with `requires: "gif_encoder_bundle"`; a failure while encoding is
-  `internal_error`. In both cases the frames are kept.
+  `internal_error`. In both cases the frames are kept. Each request to the
+  worker (start, a palette sample, a frame, finish) waits at most 20 s for its
+  reply; a worker that stays silent fails the export with an `internal_error`
+  naming what it was asked to do (`data.phase`, `data.timeoutMs`) and is
+  terminated. The limit is per request, so the length of a recording never
+  reaches it; the 30 s limit on the whole call still applies.
+- The module needs WebAssembly SIMD (Safari 16.4 and later).
 
 **No frames.** `export` with no frames to encode fails with `invalid_state`
 (`data.frameCount: 0`): `gif_creator: export has no frames to encode —

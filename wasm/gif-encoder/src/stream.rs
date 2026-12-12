@@ -59,8 +59,9 @@ pub struct Rect {
 }
 
 /// The learned palette with a direct-mapped cache in front of NeuQuant's
-/// nearest-colour search (a page has few distinct colours, so most look-ups
-/// hit it).
+/// nearest-colour search (a page has few distinct colours, and a screenshot is
+/// long runs of one, so most look-ups hit it). The cache never changes the
+/// answer. A one-entry "previous pixel" check ahead of it measured no faster.
 struct Palette {
     quant: NeuQuant,
     cache: Vec<Option<(u32, u8)>>,

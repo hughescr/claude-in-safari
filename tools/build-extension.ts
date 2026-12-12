@@ -239,6 +239,10 @@ async function copyTree(srcDir: string, dstDir: string): Promise<readonly BuiltA
     }
     await mkdir(dstDir, { recursive: true });
     for(const entry of entries) {
+        if(entry.name === '.DS_Store') {
+            // Finder's folder metadata is not an asset (it would be packaged into the .appex).
+            continue;
+        }
         const srcPath = path.resolve(srcDir, entry.name);
         const dstPath = path.resolve(dstDir, entry.name);
         if(entry.isDirectory()) {

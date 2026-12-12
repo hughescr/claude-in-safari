@@ -6,7 +6,7 @@
  * module and no real Worker.
  */
 
-import type { GifWorkerLike } from '@/extension/capture/gif-encoder';
+import type { GifWorkerHost, GifWorkerLike } from '@/extension/capture/gif-encoder';
 import { type GifWorkerReply, type GifWorkerRequest, installGifWorker } from '@/extension/capture/gif-worker';
 
 type PageEvent = 'message' | 'error' | 'messageerror';
@@ -80,4 +80,45 @@ export function inProcessGifWorker(replyFilter: (reply: GifWorkerReply) => unkno
         },
     });
     return fake;
+}
+
+/** One timeout the encoder started through the fake {@link GifWorkerHost.startTimeout}. */
+export interface FakeTimeout {
+    readonly ms: number
+    cancelled:   boolean
+    fired:       boolean
+}
+
+export interface FakeTimeouts {
+    /** The host's `startTimeout`. Nothing fires by itself. */
+    readonly startTimeout: GifWorkerHost['startTimeout']
+    /** Every timeout started, in order. */
+    readonly started:      FakeTimeout[]
+    /** Run the callback of every timeout that is neither cancelled nor fired: time passes the limit. */
+    advancePastLimit:      () => void
+}
+
+/** A hand-advanced clock for the encoder's reply timeouts: tests never wait on a real one. */
+export function fakeTimeouts(): FakeTimeouts {
+    const callbacks: (() => void)[] = [];
+    const started: FakeTimeout[] = [];
+    return {
+        started,
+        startTimeout: (callback, ms) => {
+            const timeout: FakeTimeout = { ms, cancelled: false, fired: false };
+            started.push(timeout);
+            callbacks.push(callback);
+            return () => {
+                timeout.cancelled = true;
+            };
+        },
+        advancePastLimit: () => {
+            for(const [i, timeout] of started.entries()) {
+                if(!timeout.cancelled && !timeout.fired) {
+                    timeout.fired = true;
+                    callbacks[i]?.();
+                }
+            }
+        },
+    };
 }

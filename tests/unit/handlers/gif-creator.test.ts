@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { decodeGif } from '../../helpers/gif-decode';
 import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../helpers/gif-wasm';
-import { inProcessGifWorker } from '../../helpers/gif-worker-fake';
+import { fakeTimeouts, inProcessGifWorker } from '../../helpers/gif-worker-fake';
 import { flushMicrotasks } from '../../helpers/microtasks';
 import {
     InternalError,
@@ -581,6 +581,7 @@ describe('gif_creator', () => {
                 getResourceUrl: (path: string) => path,
                 fetchBytes:     () => Promise.resolve(new Uint8Array(wasm).buffer),
                 createWorker:   () => inProcessGifWorker(),
+                startTimeout:   fakeTimeouts().startTimeout,
             };
             const frames = makeFramesStub((tag, width, height) => pageFrame(width, height, Number(/\d+/.exec(tag)?.[0] ?? 0)));
             const browser = makeBrowser({ captureSize: { width: 320, height: 200 } });

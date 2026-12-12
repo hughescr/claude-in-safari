@@ -278,7 +278,10 @@ monotonic build-time stamp and differs per build. Cargo builds into
 `node_modules/.cache/csc-build/cargo-target/` (never `wasm/gif-encoder/target/`,
 which is ignored for a bare `cargo` run), and the module is byte-identical
 wherever the checkout, cargo home or toolchain lives (path remapping in
-`tools/build-wasm.ts`).
+`tools/build-wasm.ts`). `app/Extension/Resources/` is purely generated
+(everything but `.gitkeep` is ignored), and `bun run build` ends by removing
+what it did not write that run (`tools/prune-outputs.ts`), so a retired
+output never gets packaged into the `.appex`.
 
 ## GIF encoder (Rust → WebAssembly)
 
@@ -291,7 +294,10 @@ pixels transparent, identical frames folded into the previous delay).
 - **Build.** `tools/build-wasm.ts` runs `cargo build --release --locked
   --target wasm32-unknown-unknown` in the crate (the toolchain and target are
   pinned in its `rust-toolchain.toml`; `Cargo.lock` is tracked) with
-  path-remapping `CARGO_ENCODED_RUSTFLAGS`; `tools/build-extension.ts` copies
+  path-remapping and `+simd128` `CARGO_ENCODED_RUSTFLAGS` (the one place the
+  build flags live: `bun run build`, Xcode and the tests all call it, so a bare
+  `cargo build` is not the shipped module; `cargo test` runs on the host and
+  needs none); `tools/build-extension.ts` copies
   the module to `Resources/gif-encoder.wasm` and bundles
   `src/extension/capture/gif-worker.ts` as `gif-worker.js`. Xcode's pre-build
   phase has a minimal `PATH`, so cargo is looked up in `~/.cargo/bin` and
@@ -304,7 +310,10 @@ pixels transparent, identical frames folded into the previous delay).
   type). Both files are `web_accessible_resources` (Safari requires it even
   for the background page). Frames are scaled to CSS pixels at capture and
   kept as PNG `Blob`s (`capture/gif-frames.ts`), then decoded and fed one at a
-  time.
+  time. Each request to the worker waits at most
+  `GIF_WORKER_REQUEST_TIMEOUT_MS` (20 s, per request never per export) on an
+  injected `startTimeout` (tests advance it by hand); a silent worker fails the
+  export as an `internal_error` naming the phase and is terminated.
 - **CSP rule.** The manifest's `content_security_policy.extension_pages` is
   exactly `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'`: without
   `'wasm-unsafe-eval'` Safari refuses every way of compiling a module.

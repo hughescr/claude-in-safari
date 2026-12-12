@@ -256,3 +256,73 @@ fn every_quality_produces_a_valid_gif() {
         assert!(max_error(&gif.frames[0].picture, &a) <= 16, "speed {speed}");
     }
 }
+
+/// A small deterministic generator (xorshift64*), so the tests need no crate.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn pixel(&mut self) -> [u8; RGBA] {
+        let bits = self.next().to_le_bytes();
+        [bits[0], bits[1], bits[2], bits[3]]
+    }
+}
+
+/// Every pixel's index through the caches equals NeuQuant's own answer.
+fn assert_cached_indices_match_quantizer(pixels: &[[u8; RGBA]]) {
+    let mut rng = Xorshift(7);
+    let sample: Vec<u8> = (0..4096).flat_map(|_| rng.pixel()).collect();
+    let mut palette = Palette::learn(10, &sample);
+    for pixel in pixels {
+        let direct = palette.quant.index_of(pixel.as_slice()) as u8;
+        assert_eq!(palette.index_of(pixel), direct, "pixel {pixel:?}");
+    }
+}
+
+#[test]
+fn cached_palette_indices_equal_the_uncached_search_on_random_pixels() {
+    let mut rng = Xorshift(1);
+    let pixels: Vec<[u8; RGBA]> = (0..50_000).map(|_| rng.pixel()).collect();
+    assert_cached_indices_match_quantizer(&pixels);
+}
+
+/// Long runs of a colour, drawn from a few hundred colours so the
+/// direct-mapped table evicts and refills as well as hits.
+#[test]
+fn cached_palette_indices_equal_the_uncached_search_on_run_heavy_pixels() {
+    let mut rng = Xorshift(2);
+    let colors: Vec<[u8; RGBA]> = (0..600).map(|_| rng.pixel()).collect();
+    let mut pixels = Vec::new();
+    while pixels.len() < 100_000 {
+        let color = colors[(rng.next() % colors.len() as u64) as usize];
+        let run = 1 + (rng.next() % 200) as usize;
+        pixels.extend(std::iter::repeat_n(color, run));
+    }
+    assert_cached_indices_match_quantizer(&pixels);
+}
+
+#[test]
+fn cached_palette_indices_equal_the_uncached_search_when_two_colors_share_a_slot() {
+    // Find two distinct colours whose keys hash to the same table slot.
+    let slot_of = |pixel: &[u8; RGBA]| {
+        u32::from_le_bytes(*pixel).wrapping_mul(0x9E37_79B1) >> (32 - CACHE_BITS)
+    };
+    let a = [10, 20, 30, 255];
+    let b = (0..=u8::MAX)
+        .map(|r| [r, 99, 7, 255])
+        .find(|pixel| pixel != &a && slot_of(pixel) == slot_of(&a))
+        .or_else(|| {
+            (0..=u8::MAX)
+                .flat_map(|g| (0..=u8::MAX).map(move |r| [r, g, 7, 255]))
+                .find(|pixel| pixel != &a && slot_of(pixel) == slot_of(&a))
+        })
+        .expect("a colliding colour");
+    let pixels: Vec<[u8; RGBA]> = [a, a, b, b, a, b, a, a, b].to_vec();
+    assert_cached_indices_match_quantizer(&pixels);
+}

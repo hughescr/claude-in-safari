@@ -16,8 +16,16 @@
  * WebAssembly, a worker that fails to load, a module that cannot be compiled
  * (no `'wasm-unsafe-eval'`) or will not start the GIF — is `not_supported`
  * with `requires: 'gif_encoder_bundle'` (a misbuilt or misinstalled
- * extension); a failure once it runs is `internal_error`. There is no time
- * limit on a reply: a worker that never answers leaves the export waiting.
+ * extension); a failure once it runs is `internal_error`.
+ *
+ * Every request waits at most {@link GIF_WORKER_REQUEST_TIMEOUT_MS} for its
+ * reply. A worker that never answers fails the export with an `internal_error`
+ * naming what it was asked to do, and the worker is terminated. The limit is
+ * per request (one frame's work), never per export, so a long recording cannot
+ * reach it. It is far above the slowest legitimate request, the first frame
+ * (it learns the palette: about 1 s at the best quality for a 2056 × 1238
+ * page, 5 s for a 4112 × 2476 one), and is still inside the app's 30 s limit
+ * on the whole call.
  */
 
 import { InternalError, NotSupportedError } from '../../errors';
@@ -56,10 +64,15 @@ export interface GifWorkerHost {
     createWorker:   (url: string) => GifWorkerLike
     /** The bytes at `url`. */
     fetchBytes:     (url: string) => Promise<ArrayBuffer>
+    /** Call `callback` once after `ms` milliseconds; the returned function cancels it. */
+    startTimeout:   (callback: () => void, ms: number) => () => void
 }
 
 /** `\0asm`: the first four bytes of every WebAssembly module. */
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6D] as const;
+
+/** How long one request to the worker may wait for its reply (20 s); see the file comment. */
+export const GIF_WORKER_REQUEST_TIMEOUT_MS = 20_000;
 
 function bundleError(detail: string): NotSupportedError {
     return new NotSupportedError(
@@ -80,6 +93,22 @@ class EncoderFailure extends InternalError {
 
 function encoderError(detail: string): EncoderFailure {
     return new EncoderFailure(detail);
+}
+
+/**
+ * The worker did not answer within {@link GIF_WORKER_REQUEST_TIMEOUT_MS}.
+ * Not an {@link EncoderFailure}: `open` keeps it an `internal_error` rather
+ * than turning it into a bundle error.
+ */
+class EncoderTimeout extends InternalError {
+    /** What went wrong, without the `gif_creator:` prefix (what later requests report). */
+    public readonly detail: string;
+
+    public constructor(phase: string) {
+        const detail = `the GIF worker did not reply within ${(GIF_WORKER_REQUEST_TIMEOUT_MS / 1000).toString()} s while trying to ${phase}`;
+        super(`gif_creator: ${detail}`, { tool: 'gif_creator', action: 'export', phase, timeoutMs: GIF_WORKER_REQUEST_TIMEOUT_MS });
+        this.detail = detail;
+    }
 }
 
 interface RuntimeLike {
@@ -113,6 +142,12 @@ const defaultGifWorkerHost: GifWorkerHost = {
         const response = await fetch(url);
         return response.arrayBuffer();
     },
+    startTimeout: (callback, ms) => {
+        const handle = globalThis.setTimeout(callback, ms);
+        return () => {
+            globalThis.clearTimeout(handle);
+        };
+    },
 };
 
 /** The bytes of `rgba` as a buffer of their own, so they can be transferred. */
@@ -129,19 +164,30 @@ function isReply(value: unknown): value is GifWorkerReply {
     return type === 'ok' || type === 'done' || type === 'error';
 }
 
+/** The request in flight: how its reply, or its failure, settles the caller's promise. */
+interface PendingRequest {
+    resolve: (reply: GifWorkerReply) => void
+    reject:  (err: Error) => void
+}
+
 /**
- * One worker, one request in flight at a time. A worker `error` or
- * `messageerror` event fails the request in flight and every later one.
+ * One worker, one request in flight at a time, each waiting at most
+ * {@link GIF_WORKER_REQUEST_TIMEOUT_MS}. A worker `error` or `messageerror`
+ * event, or a request that gets no reply in time, fails the request in flight
+ * and every later one, and terminates the worker.
  */
 class WorkerSession implements GifEncodeSession {
-    readonly #worker: GifWorkerLike;
+    readonly #worker:       GifWorkerLike;
+    readonly #startTimeout: GifWorkerHost['startTimeout'];
 
-    #pending: { resolve: (reply: GifWorkerReply) => void, reject: (err: Error) => void } | undefined;
+    #pending: PendingRequest | undefined;
     #failure: string | undefined;
     #closed = false;
+    #terminated = false;
 
-    public constructor(worker: GifWorkerLike) {
+    public constructor(worker: GifWorkerLike, startTimeout: GifWorkerHost['startTimeout']) {
         this.#worker = worker;
+        this.#startTimeout = startTimeout;
         worker.addEventListener('message', (ev) => {
             const pending = this.#pending;
             this.#pending = undefined;
@@ -151,22 +197,19 @@ class WorkerSession implements GifEncodeSession {
                 pending?.reject(encoderError('the GIF worker sent a malformed reply'));
             }
         });
-        const fail = (detail: string): void => {
-            this.#failure = detail;
-            const pending = this.#pending;
-            this.#pending = undefined;
-            pending?.reject(encoderError(detail));
-        };
         worker.addEventListener('error', (ev) => {
-            fail(typeof ev.message === 'string' && ev.message !== '' ? `the GIF worker failed (${ev.message})` : 'the GIF worker failed');
+            this.#fail(typeof ev.message === 'string' && ev.message !== '' ? `the GIF worker failed (${ev.message})` : 'the GIF worker failed');
         });
         worker.addEventListener('messageerror', () => {
-            fail('a reply from the GIF worker could not be read');
+            this.#fail('a reply from the GIF worker could not be read');
         });
     }
 
-    /** Send `request` and wait for its reply; an `error` reply rejects. */
-    public async request(request: GifWorkerRequest, transfer: ArrayBuffer[] = []): Promise<GifWorkerReply> {
+    /**
+     * Send `request` (`phase` says what it asks for, for the timeout's message)
+     * and wait for its reply; an `error` reply rejects.
+     */
+    public async request(request: GifWorkerRequest, phase: string, transfer: ArrayBuffer[] = []): Promise<GifWorkerReply> {
         if(this.#closed) {
             throw encoderError('the export was already ended');
         }
@@ -174,8 +217,27 @@ class WorkerSession implements GifEncodeSession {
             throw encoderError(this.#failure);
         }
         const reply = await new Promise<GifWorkerReply>((resolve, reject) => {
-            this.#pending = { resolve, reject };
-            this.#worker.postMessage(request, transfer);
+            const cancelTimeout = this.#startTimeout(() => {
+                const timeout = new EncoderTimeout(phase);
+                this.#fail(timeout.detail, timeout);
+            }, GIF_WORKER_REQUEST_TIMEOUT_MS);
+            this.#pending = {
+                resolve: (answer) => {
+                    cancelTimeout();
+                    resolve(answer);
+                },
+                reject: (err) => {
+                    cancelTimeout();
+                    reject(err);
+                },
+            };
+            try {
+                this.#worker.postMessage(request, transfer);
+            } catch (err) {
+                this.#pending = undefined;
+                cancelTimeout();
+                throw err;
+            }
         });
         if(reply.type === 'error') {
             throw encoderError(reply.message);
@@ -185,16 +247,16 @@ class WorkerSession implements GifEncodeSession {
 
     public async addPaletteSample(rgba: Uint8Array): Promise<void> {
         const buffer = ownBuffer(rgba);
-        await this.request({ type: 'sample', rgba: buffer }, [buffer]);
+        await this.request({ type: 'sample', rgba: buffer }, 'add a palette sample', [buffer]);
     }
 
     public async addFrame(rgba: Uint8Array, delayCs: number): Promise<void> {
         const buffer = ownBuffer(rgba);
-        await this.request({ type: 'frame', rgba: buffer, delayCs }, [buffer]);
+        await this.request({ type: 'frame', rgba: buffer, delayCs }, 'add a frame', [buffer]);
     }
 
     public async finish(): Promise<Uint8Array> {
-        const reply = await this.request({ type: 'finish' });
+        const reply = await this.request({ type: 'finish' }, 'finish the GIF');
         if(reply.type !== 'done') {
             throw encoderError('the GIF worker finished without the GIF');
         }
@@ -208,7 +270,23 @@ class WorkerSession implements GifEncodeSession {
         this.#closed = true;
         this.#pending?.reject(encoderError('the export was ended'));
         this.#pending = undefined;
-        this.#worker.terminate();
+        this.#terminate();
+    }
+
+    /** Record `detail` as why every later request fails, fail the one in flight with `error`, and stop the worker. */
+    #fail(detail: string, error: Error = encoderError(detail)): void {
+        this.#failure = detail;
+        const pending = this.#pending;
+        this.#pending = undefined;
+        pending?.reject(error);
+        this.#terminate();
+    }
+
+    #terminate(): void {
+        if(!this.#terminated) {
+            this.#terminated = true;
+            this.#worker.terminate();
+        }
     }
 }
 
@@ -255,10 +333,10 @@ export function buildWorkerGifEncoder(host: GifWorkerHost = defaultGifWorkerHost
                 }
                 throw bundleError(`gif-worker.js could not be started: ${err instanceof Error ? err.message : String(err)}`);
             }
-            const session = new WorkerSession(worker);
+            const session = new WorkerSession(worker, host.startTimeout);
             try {
                 // Not transferred: the posted copy leaves the cached bytes intact.
-                await session.request({ type: 'open', wasm: bytes, ...options });
+                await session.request({ type: 'open', wasm: bytes, ...options }, 'start the GIF');
             } catch (err) {
                 session.close();
                 throw err instanceof EncoderFailure ? bundleError(`the GIF worker could not start: ${err.detail}`) : err;

@@ -11,10 +11,22 @@ MIT OR Apache-2.0; they are used here under the MIT licence.
 | [`weezl`](https://crates.io/crates/weezl) | 0.1.12 | MIT (of MIT OR Apache-2.0) | Copyright (c) HeroicKatora 2020 |
 | [`color_quant`](https://crates.io/crates/color_quant) | 1.1.0 | MIT | Copyright (c) 2016 PistonDevelopers |
 
-The module also contains parts of the Rust standard library and of
-`dlmalloc`, the allocator the standard library uses on this target, both
-offered under MIT OR Apache-2.0 and used under MIT; copyrights in the Rust
-project are retained by its contributors.
+The module also contains parts of the Rust standard library that the pinned
+toolchain (`wasm/gif-encoder/rust-toolchain.toml`) builds against (`core`,
+`alloc`, `std`, `panic_abort` and `compiler_builtins`) and of `dlmalloc`, the
+allocator the standard library uses on this target. The standard library is
+offered under Apache-2.0 OR MIT, and `dlmalloc` under MIT/Apache-2.0; both are
+used here under the MIT licence. Their copyright notices, as the toolchain's
+`share/doc/rust/COPYRIGHT-library.html` and the `dlmalloc` licence file give
+them:
+
+| Component | Version | Licence | Copyright |
+| --- | --- | --- | --- |
+| Rust standard library | 1.99.1 | MIT (of Apache-2.0 OR MIT) | The Rust Project Developers (see https://thanks.rust-lang.org) |
+| [`dlmalloc`](https://crates.io/crates/dlmalloc) | 0.2.14 | MIT (of MIT/Apache-2.0) | Copyright (c) 2014 Alex Crichton |
+
+`dlmalloc` is a port of Doug Lea's allocator, whose source he released to the
+public domain.
 
 Each of the copyright notices above is given with this licence:
 

@@ -1,9 +1,10 @@
 import { beforeAll, describe, expect, it } from 'bun:test';
 import { decodeGif } from '../../helpers/gif-decode';
 import { GIF_WASM_BUILD_TIMEOUT_MS, gifEncoderWasm, pageFrame } from '../../helpers/gif-wasm';
-import { type FakeGifWorker, inProcessGifWorker } from '../../helpers/gif-worker-fake';
+import { type FakeGifWorker, type FakeTimeouts, fakeTimeouts, inProcessGifWorker } from '../../helpers/gif-worker-fake';
+import { flushMicrotasks } from '../../helpers/microtasks';
 import { InternalError, NotSupportedError } from '@/errors';
-import { type GifWorkerHost, type GifWorkerLike, buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
+import { GIF_WORKER_REQUEST_TIMEOUT_MS, type GifWorkerHost, type GifWorkerLike, buildWorkerGifEncoder } from '@/extension/capture/gif-encoder';
 import type { GifWorkerReply } from '@/extension/capture/gif-worker';
 
 /**
@@ -22,22 +23,28 @@ beforeAll(async () => {
 }, GIF_WASM_BUILD_TIMEOUT_MS);
 
 interface FakeHost extends GifWorkerHost {
-    urls:    string[]
-    fetches: string[]
-    workers: FakeGifWorker[]
+    urls:     string[]
+    fetches:  string[]
+    workers:  FakeGifWorker[]
+    timeouts: FakeTimeouts
 }
 
 interface HostOptions {
     bytes?:        () => Promise<ArrayBuffer>
     createWorker?: () => GifWorkerLike
     replyFilter?:  (reply: GifWorkerReply) => unknown
+    /** While `on`, the in-process worker is sent requests and never answers them. */
+    silence?:      { on: boolean }
 }
 
 function makeHost(opts: HostOptions = {}): FakeHost {
+    const timeouts = fakeTimeouts();
     const host: FakeHost = {
         urls:           [],
         fetches:        [],
         workers:        [],
+        timeouts,
+        startTimeout:   timeouts.startTimeout,
         getResourceUrl: (path) => {
             host.urls.push(path);
             return `safari-web-extension://test/${path}`;
@@ -51,6 +58,17 @@ function makeHost(opts: HostOptions = {}): FakeHost {
                 return opts.createWorker();
             }
             const worker = inProcessGifWorker(opts.replyFilter);
+            const { silence } = opts;
+            if(silence !== undefined) {
+                const post = worker.postMessage.bind(worker);
+                worker.postMessage = (message, transfer) => {
+                    if(silence.on) {
+                        worker.posted.push(message);
+                        return;
+                    }
+                    post(message, transfer);
+                };
+            }
             host.workers.push(worker);
             return worker;
         },
@@ -171,11 +189,85 @@ describe('buildWorkerGifEncoder', () => {
         const host = makeHost();
         const session = await buildWorkerGifEncoder(host).open(OPTIONS);
         onlyWorker(host).fail();
+        expect(onlyWorker(host).terminated).toBe(true);
         const err = await session.addFrame(pageFrame(W, H), 10).catch((error: unknown) => error);
         expect(err).toBeInstanceOf(InternalError);
         expect((err as Error).message).toBe('gif_creator: the GIF encoder failed: the GIF worker failed');
         await expect(session.finish()).rejects.toThrow('the GIF worker failed');
         session.close();
+    });
+
+    describe('reply timeout', () => {
+        it('starts one timeout of the limit per request and cancels it on the reply, so a long export never reaches it', async () => {
+            const host = makeHost();
+            const session = await buildWorkerGifEncoder(host).open({ ...OPTIONS, sampleFrames: 1 });
+            await session.addPaletteSample(pageFrame(W, H, 0));
+            for(let i = 0; i < 40; i++) {
+                await session.addFrame(pageFrame(W, H, i), 10);
+            }
+            await session.finish();
+            session.close();
+            expect(host.timeouts.started).toHaveLength(1 + 1 + 40 + 1);
+            expect(host.timeouts.started.every(t => t.ms === GIF_WORKER_REQUEST_TIMEOUT_MS && t.cancelled && !t.fired)).toBe(true);
+            host.timeouts.advancePastLimit();
+            expect(onlyWorker(host).terminated).toBe(true);
+            expect(host.timeouts.started.some(t => t.fired)).toBe(false);
+        });
+
+        it('fails a frame the worker never answers with an internal_error naming it, and terminates the worker', async () => {
+            const silence = { on: false };
+            const host = makeHost({ silence });
+            const session = await buildWorkerGifEncoder(host).open(OPTIONS);
+            silence.on = true;
+            const frame = session.addFrame(pageFrame(W, H), 10);
+            const outcome = frame.catch((error: unknown) => error);
+            await flushMicrotasks();
+            host.timeouts.advancePastLimit();
+            const err = await outcome;
+            expect(err).toBeInstanceOf(InternalError);
+            expect((err as Error).message).toBe('gif_creator: the GIF worker did not reply within 20 s while trying to add a frame');
+            expect((err as InternalError).data).toMatchObject({ tool: 'gif_creator', action: 'export', phase: 'add a frame', timeoutMs: 20_000 });
+            expect(host.workers).toHaveLength(1);
+            expect(host.workers[0]?.terminated).toBe(true);
+            await expect(session.finish()).rejects.toThrow(
+                'gif_creator: the GIF encoder failed: the GIF worker did not reply within 20 s while trying to add a frame'
+            );
+            session.close();
+        });
+
+        it('names the phase for a palette sample and for finish', async () => {
+            const silence = { on: false };
+            const host = makeHost({ silence });
+            const sampling = await buildWorkerGifEncoder(host).open({ ...OPTIONS, sampleFrames: 1 });
+            silence.on = true;
+            const sample = sampling.addPaletteSample(pageFrame(W, H)).catch((error: unknown) => error);
+            await flushMicrotasks();
+            host.timeouts.advancePastLimit();
+            expect(((await sample) as Error).message).toContain('while trying to add a palette sample');
+
+            silence.on = false;
+            const finishing = await buildWorkerGifEncoder(host).open(OPTIONS);
+            silence.on = true;
+            const finish = finishing.finish().catch((error: unknown) => error);
+            await flushMicrotasks();
+            host.timeouts.advancePastLimit();
+            expect(((await finish) as Error).message).toContain('while trying to finish the GIF');
+            sampling.close();
+            finishing.close();
+        });
+
+        it('keeps an open the worker never answers an internal_error (not a bundle error), and terminates the worker', async () => {
+            const silence = { on: true };
+            const host = makeHost({ silence });
+            const opening = buildWorkerGifEncoder(host).open(OPTIONS).catch((error: unknown) => error);
+            await flushMicrotasks();
+            host.timeouts.advancePastLimit();
+            const err = await opening;
+            expect(err).toBeInstanceOf(InternalError);
+            expect(err).not.toBeInstanceOf(NotSupportedError);
+            expect((err as Error).message).toBe('gif_creator: the GIF worker did not reply within 20 s while trying to start the GIF');
+            expect(host.workers[0]?.terminated).toBe(true);
+        });
     });
 
     it('is internal_error for an error reply, a malformed reply, and a finish without the GIF', async () => {

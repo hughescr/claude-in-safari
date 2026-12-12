@@ -24,6 +24,15 @@
  * The flags go in `CARGO_ENCODED_RUSTFLAGS`, which takes precedence over any
  * `RUSTFLAGS` or cargo config the environment sets.
  *
+ * ## Flags live here only
+ *
+ * This file is the one place the build flags are set: `bun run build`, the
+ * Xcode pre-build phase and the unit tests (`tests/helpers/gif-wasm.ts`) all
+ * call {@link buildGifEncoderWasm}, so they produce the same module. A bare
+ * `cargo build` skips them (no path remapping, no SIMD) and does not. The
+ * module is built with WebAssembly SIMD (`+simd128`, Safari 16.4 and later; the
+ * app targets Safari 27); `cargo test`, which runs on the host, is unaffected.
+ *
  * ## Finding cargo
  *
  * Xcode runs the build from a Run Script phase with a minimal `PATH` (no shell
@@ -138,6 +147,7 @@ export async function buildGifEncoderWasm(env: NodeJS.ProcessEnv = process.env):
     const childEnv = { ...env, PATH: [binDir, env.PATH].filter(Boolean).join(path.delimiter) };
     const { sysroot, commit } = await toolchainInfo(await isExecutable(rustc) ? rustc : 'rustc', childEnv);
     const rustflags = [
+        '-Ctarget-feature=+simd128',
         `--remap-path-prefix=${REPO_ROOT}=/csc`,
         `--remap-path-prefix=${cargoHome(env)}=/cargo`,
         `--remap-path-prefix=${path.join(sysroot, 'lib/rustlib/src/rust')}=/rustc/${commit}`,
