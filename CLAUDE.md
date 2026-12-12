@@ -770,7 +770,7 @@ sandboxed-TCC permission model are documented in
   (`watchUnload` in `src/extension/shims/dispatch.ts`, isolated world): it
   sends the background a `{ kind: 'page-hidden' }` notice, and
   `BufferStore.markUnloadCancelled` re-records the tab's no-response failures
-  that ended in the `UNLOAD_CANCEL_WINDOW_MS` (10 s) up to it, and any such
+  that ended in the `UNLOAD_CANCEL_WINDOW_MS` (3 s) up to it, and any such
   entry that arrives later, as `AbortError: the page was unloading: …`
   (`endedLikeUnloadCancel` / `unloadCancelledError` in
   `src/shared/network-entry.ts`, the ONE rule); never decide from the error

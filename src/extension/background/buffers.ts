@@ -39,10 +39,11 @@ import { prune } from './storage';
  * taken as cancelled by the unloading ({@link BufferStore.markUnloadCancelled}).
  * The browser cancels the old page's requests when the navigation starts and
  * hides the page only when the new one commits, which waits for the new
- * page's server: measured 1 to 26 ms, and 1.5 s with a server that took
- * 1.5 s to answer (Safari 27.2).
+ * page's server. Measured on Safari 27.2: the failure comes 1 to 26 ms before
+ * `pagehide`, and up to about 1.5 s before it when the next page is slow.
+ * 3 s is twice that slow case.
  */
-export const UNLOAD_CANCEL_WINDOW_MS = 10_000;
+export const UNLOAD_CANCEL_WINDOW_MS = 3000;
 
 /**
  * Capacity bounds. The defaults match `Config.maxConsoleBufferPerTab` /

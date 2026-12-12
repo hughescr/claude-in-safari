@@ -1570,7 +1570,7 @@ ran:
   the background a notice on each trusted `pagehide` fired at the window (the
   at-target phase; Safari fires it with the document as `target`), and the
   background re-records every request of that tab that ended with no
-  response in the 10 s (`UNLOAD_CANCEL_WINDOW_MS`) up to the notice
+  response in the 3 s (`UNLOAD_CANCEL_WINDOW_MS`) up to the notice
   (`BufferStore.markUnloadCancelled`), by the times the entries carry (the
   request's start plus its duration, on the same clock); one whose entry
   arrives after the notice is re-recorded as it is received, and one that
@@ -1583,10 +1583,10 @@ ran:
   What this cannot tell apart:
 
   - a request that really failed with no response (a network error, a CORS
-    refusal, a fetch a page wrapper made throw synchronously) in the 10 s
+    refusal, a fetch a page wrapper made throw synchronously) in the 3 s
     before its page was hidden is re-recorded as cancelled, so it is not
     reported;
-  - a request cancelled by a navigation whose new page commits more than 10 s
+  - a request cancelled by a navigation whose new page commits more than 3 s
     later is reported as failed;
   - a report read between the failure and the `pagehide` includes the
     cancelled request: an acting call whose "after" read comes before the old
