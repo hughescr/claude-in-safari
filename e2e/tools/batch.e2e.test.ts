@@ -22,6 +22,12 @@
  *     in the SAME post-navigation tab immediately before it is consumed.
  *   - the multi-step batch is proven by a PAGE side-effect read-back
  *     (`#bresult` mirror), never by the batch return value.
+ *
+ * The four cases on /batch share one loaded page (`harness/shared-page.ts`);
+ * its `__e2eReset()` empties #bi and its mirror before each case after the
+ * first, so each starts from the state a new load gives. The rest keep their
+ * own tab: the two large-read cases (one navigates its tab to /hugepage), and
+ * the single cases on /click, /modkeys and example.com.
  */
 
 import { readFileSync, statSync } from 'node:fs';
@@ -44,7 +50,8 @@ import {
     withForeground,
     withTab
 } from '../harness/context';
-import { refByElementId, waitForTitle } from '../harness/page';
+import { NEVER_ISSUED_REF, refByElementId, waitForTitle } from '../harness/page';
+import { sharedPage } from '../harness/shared-page';
 
 /** Per-call poll budget. navigate's 10 s load wait can expire, so reads must ride it out. */
 const POLL = { timeoutMs: 20_000, intervalMs: 400 } as const;
@@ -94,11 +101,6 @@ async function biState(tabId: number): Promise<{ value: string, mirror: string }
         value:  await readBackString(tabId, "document.getElementById('bi').value"),
         mirror: await readBackString(tabId, "document.getElementById('bresult').textContent"),
     };
-}
-
-/** Every refId in a `read_page` tree. */
-function allRefs(node: ReadPageNode): string[] {
-    return [node.refId, ...node.children.flatMap(child => allRefs(child))];
 }
 
 const EXAMPLE_URL = 'https://example.com';
@@ -207,23 +209,18 @@ function refIdForDomId(readPageData: unknown, domId: string): string {
     return refId;
 }
 
-gatedDescribe('browser_batch + real-network', () => {
+gatedDescribe('browser_batch on one /batch page', () => {
+    const page = sharedPage({ path: '/batch?group=batch', title: 'E2E Batch', reset: true });
+
     /**
      * Multi-READ batch on `/batch`: three independent read sub-actions execute
      * in order and all come back `ok:true`. Proves the batch shares the real
      * handler registry and returns one ordered `results` entry per action.
      */
     gatedIt('runs a multi-read batch (tabs_context, find, get_page_text) in order, each with its own result', async () => {
-        await withTab(async (tabId) => {
+        await page.run(async (tabId) => {
             const client = getClient();
-            const url = `${getBaseUrl()}/batch`;
-
-            // Poll until the marker input exists (covers a load slower than navigate's wait).
-            expectOk(await client.callTool('navigate', { url, tabId }));
-            await pollUntil(
-                () => readBackString(tabId, "document.getElementById('bi') ? 'ready' : ''"),
-                POLL
-            );
+            const url = page.url();
 
             const res = await client.callTool('browser_batch', {
                 actions: [
@@ -271,16 +268,9 @@ gatedDescribe('browser_batch + real-network', () => {
      * between, so it is never cached across a navigation.
      */
     gatedIt('runs a multi-step batch whose form_input lands a page side-effect', async () => {
-        await withTab(async (tabId) => {
+        await page.run(async (tabId) => {
             const client = getClient();
-            const url = `${getBaseUrl()}/batch`;
             const typed = 'E2E_BATCH_VALUE';
-
-            expectOk(await client.callTool('navigate', { url, tabId }));
-            await pollUntil(
-                () => readBackString(tabId, "document.getElementById('bi') ? 'ready' : ''"),
-                POLL
-            );
 
             // Mint the ref via read_page (its own step), then consume it in the
             // very next batch step — no navigation in between.
@@ -312,6 +302,63 @@ gatedDescribe('browser_batch + real-network', () => {
         });
     });
 
+    /**
+     * Unknown sub-tool fails the WHOLE batch at the top level, BEFORE any step
+     * runs: a top-level `unknown_tool` error envelope (NOT a per-item
+     * `results` entry), with `errorData = { tool, actionIndex }`, and the
+     * valid step ahead of it never ran (the page is untouched).
+     */
+    gatedIt('refuses a batch naming an unknown sub-tool before any step runs (unknown_tool)', async () => {
+        await page.run(async (tabId) => {
+            const ref = await refByElementId(tabId, 'bi');
+            const res = await getClient().callTool('browser_batch', {
+                actions: [
+                    setBi(ref, 'SHOULD_NOT_APPEAR', tabId),
+                    { name: 'definitely_not_a_tool', input: {} },
+                ],
+            });
+            const errData = expectToolError(res, 'unknown_tool') as {
+                tool?:        unknown
+                actionIndex?: unknown
+            };
+            expect(errData.tool).toBe('definitely_not_a_tool');
+            expect(errData.actionIndex).toBe(1);
+            expect(await biState(tabId)).toEqual({ value: '', mirror: '' });
+        });
+    });
+
+    /**
+     * A step that fails stops the batch: its entry is `ok: false` with the
+     * error's code, `stoppedAt` is its index, the earlier step's result is
+     * kept (and its effect happened), and the later step never ran.
+     */
+    gatedIt('stops at a failing step: ok:false entry + stoppedAt, earlier results kept, later steps not run', async () => {
+        await page.run(async (tabId) => {
+            const tree = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as { root: ReadPageNode | null };
+            const ref = refIdForDomId(tree, 'bi');
+
+            const res = await getClient().callTool('browser_batch', {
+                actions: [
+                    setBi(ref, 'FIRST', tabId),
+                    // Never issued in any tab → ref_unknown.
+                    { name: 'computer', input: { action: 'scroll_to', ref: NEVER_ISSUED_REF, tabId } },
+                    setBi(ref, 'THIRD', tabId),
+                ],
+            });
+            const batch = asBatch(expectOk(res));
+            expect(batch.stoppedAt).toBe(1);
+            expect(batch.results).toHaveLength(2);
+            expect((okResult(batch.results[0]) as { applied?: unknown }).applied).toBe(true);
+            const failed = batch.results[1];
+            expect(failed?.ok).toBe(false);
+            expect(failed?.name).toBe('computer');
+            expect((failed as BatchSubErr).error.code).toBe('ref_unknown');
+            expect(await biState(tabId)).toEqual({ value: 'FIRST', mirror: 'FIRST' });
+        });
+    });
+});
+
+gatedDescribe('browser_batch + real-network', () => {
     /**
      * Two multi-MB page reads plus a `save_to_disk` screenshot in ONE batch on
      * /bigpage (~4.5 MB of text). Asserts the published batch contract:
@@ -516,67 +563,6 @@ gatedDescribe('browser_batch + real-network', () => {
                 expect(statSync(String(result.path)).size).toBeGreaterThan(1000);
             }
         });
-    });
-
-    /**
-     * Unknown sub-tool fails the WHOLE batch at the top level, BEFORE any step
-     * runs: a top-level `unknown_tool` error envelope (NOT a per-item
-     * `results` entry), with `errorData = { tool, actionIndex }`, and the
-     * valid step ahead of it never ran (the page is untouched).
-     */
-    gatedIt('refuses a batch naming an unknown sub-tool before any step runs (unknown_tool)', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Batch');
-            const ref = await refByElementId(tabId, 'bi');
-            const res = await getClient().callTool('browser_batch', {
-                actions: [
-                    setBi(ref, 'SHOULD_NOT_APPEAR', tabId),
-                    { name: 'definitely_not_a_tool', input: {} },
-                ],
-            });
-            const errData = expectToolError(res, 'unknown_tool') as {
-                tool?:        unknown
-                actionIndex?: unknown
-            };
-            expect(errData.tool).toBe('definitely_not_a_tool');
-            expect(errData.actionIndex).toBe(1);
-            expect(await biState(tabId)).toEqual({ value: '', mirror: '' });
-        }, `${getBaseUrl()}/batch?case=unknown-tool`);
-    });
-
-    /**
-     * A step that fails stops the batch: its entry is `ok: false` with the
-     * error's code, `stoppedAt` is its index, the earlier step's result is
-     * kept (and its effect happened), and the later step never ran.
-     */
-    gatedIt('stops at a failing step: ok:false entry + stoppedAt, earlier results kept, later steps not run', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Batch');
-            const tree = expectOk(await getClient().callTool('read_page', { tabId, filter: 'all' })) as { root: ReadPageNode | null };
-            const ref = refIdForDomId(tree, 'bi');
-            if(tree.root === null) {
-                throw new Error('read_page returned a null root');
-            }
-            // Above every number issued so far: never issued → ref_unknown.
-            const neverIssued = `ref_${(Math.max(...allRefs(tree.root).map(r => Number(r.slice('ref_'.length)))) * 1000).toString()}`;
-
-            const res = await getClient().callTool('browser_batch', {
-                actions: [
-                    setBi(ref, 'FIRST', tabId),
-                    { name: 'computer', input: { action: 'scroll_to', ref: neverIssued, tabId } },
-                    setBi(ref, 'THIRD', tabId),
-                ],
-            });
-            const batch = asBatch(expectOk(res));
-            expect(batch.stoppedAt).toBe(1);
-            expect(batch.results).toHaveLength(2);
-            expect((okResult(batch.results[0]) as { applied?: unknown }).applied).toBe(true);
-            const failed = batch.results[1];
-            expect(failed?.ok).toBe(false);
-            expect(failed?.name).toBe('computer');
-            expect((failed as BatchSubErr).error.code).toBe('ref_unknown');
-            expect(await biState(tabId)).toEqual({ value: 'FIRST', mirror: 'FIRST' });
-        }, `${getBaseUrl()}/batch?case=stop`);
     });
 
     /**

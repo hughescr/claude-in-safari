@@ -103,8 +103,8 @@ export function getExercisedToolNames(): Set<string> {
     return requireContext().client.exercisedToolNames();
 }
 
-/** Return the current time as a compact ISO-8601 string (millisecond precision). */
-function ts(): string {
+/** Return the current time as a compact ISO-8601 string (millisecond precision), for breadcrumbs. */
+export function ts(): string {
     return new Date().toISOString();
 }
 
@@ -169,8 +169,10 @@ export async function closeTab(tabId: number): Promise<void> {
  * (swallowing `tab_not_found` on the close). The body's resolved value is
  * returned; the body's rejection propagates after the tab is closed.
  *
- * Each test should drive its own work inside `withTab` so cases never share a
- * tab (per-tab console/network/ref state bleeds between cases otherwise).
+ * For a test that needs a tab of its own (it navigates, opens other tabs, or
+ * depends on a buffer or state that only a new load gives). Tests that can
+ * share one loaded fixture page use `harness/shared-page.ts` instead, which
+ * puts the page back as it loaded between them.
  */
 export async function withTab<T>(
     body: (tabId: number) => Promise<T>,

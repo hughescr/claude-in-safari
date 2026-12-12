@@ -15,14 +15,21 @@
  * An effect that lands after the call returned is not in its diff.
  * Calls that do not act on a page (`navigate`, …) have no `pageDiff`.
  *
- * Every case opens its own tab on a CSP-free fixture route
- * (`e2e/harness/fixture-server.ts`) and waits for its title first.
+ * The cases that only add to a /basic page (a `wait` on it, a `javascript_tool`
+ * insertion, a same-document URL change) share one loaded page
+ * (`harness/shared-page.ts`): each asserts only the diff of its own call, of
+ * elements only it adds, and no case navigates it. Every other case opens its
+ * own tab on a CSP-free fixture route (`e2e/harness/fixture-server.ts`) and
+ * waits for its title first: the link click and the timer navigation load a
+ * new page, `navigate` is the call under test, the new-tab case needs a new
+ * tab, and the checkbox case is the only one on /form.
  */
 
 import { expect } from 'bun:test';
 import { expectOk, readBackString } from '../harness/assertions';
 import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
 import { refByElementId, waitForTitle } from '../harness/page';
+import { sharedPage } from '../harness/shared-page';
 
 /** A result carrying `pageDiff` (and, when it was saved, its file fields). */
 interface DiffData {
@@ -41,35 +48,18 @@ function changedLines(diff: string): { sign: '-' | '+', node: Record<string, unk
     });
 }
 
-gatedDescribe('pageDiff', () => {
-    gatedIt('ticking a checkbox (form_input) shows its line removed and re-added with state.checked', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
-            const ref = await refByElementId(tabId, 'agree');
-            const data = expectOk(await getClient().callTool('form_input', { ref, value: true, tabId })) as DiffData;
-            expect(data.pageDiff).toBeDefined();
-            const diff = data.pageDiff ?? '';
-            expect(diff).toMatch(/^\[diff — \d+% changed\]\n/);
-            const lines = changedLines(diff).filter(l => l.node.refId === ref);
-            expect(lines.map(l => l.sign)).toEqual(['-', '+']);
-            // `checked` is always written for a checkbox: false before, true after.
-            expect((lines[0]?.node.state as Record<string, unknown> | undefined)?.checked).toBe(false);
-            expect((lines[1]?.node.state as Record<string, unknown> | undefined)?.checked).toBe(true);
-            expect(await readBackString(tabId, 'String(document.getElementById("agree").checked)')).toBe('true');
-        }, `${getBaseUrl()}/form`);
-    });
+gatedDescribe('pageDiff on one /basic page', () => {
+    const page = sharedPage({ path: '/basic?group=page-diff', title: 'E2E Basic Page' });
 
     gatedIt('wait on a static page gives (no changes when the call returned)', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Basic Page');
+        await page.run(async (tabId) => {
             const data = expectOk(await getClient().callTool('computer', { action: 'wait', duration: 1, tabId })) as DiffData;
             expect(data.pageDiff).toBe('(no changes when the call returned)');
-        }, `${getBaseUrl()}/basic`);
+        });
     });
 
     gatedIt('a javascript_tool insertion is a + line whose ref then resolves', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Basic Page');
+        await page.run(async (tabId) => {
             const insert = [
                 'const b = document.createElement("button");',
                 'b.id = "diffAdded";',
@@ -91,7 +81,55 @@ gatedDescribe('pageDiff', () => {
             const sub = expectOk(await getClient().callTool('read_page', { tabId, ref_id: ref })) as { root: { refId: string, tagName: string } | null };
             expect(sub.root?.refId).toBe(ref);
             expect(sub.root?.tagName).toBe('BUTTON');
-        }, `${getBaseUrl()}/basic`);
+        });
+    });
+
+    // A same-document URL change keeps the document, so the call is diffed
+    // as usual: the tab's URL and the document's agree again by the time the
+    // "after" read is taken, and the added element shows as a `+` line.
+    for(const [label, change, id] of [
+        ['history.pushState', 'history.pushState({}, "", "/basic?route=2");', 'diffPushState'],
+        ['a location.hash change', 'location.hash = "section2";', 'diffHash'],
+    ] as const) {
+        gatedIt(`${label} during the call is diffed normally, not reported as a new page`, async () => {
+            await page.run(async (tabId) => {
+                const data = expectOk(await getClient().callTool('javascript_tool', {
+                    action: 'javascript_exec',
+                    text:   [
+                        change,
+                        'const b = document.createElement("button");',
+                        `b.id = "${id}";`,
+                        'b.textContent = "Added after a route change";',
+                        'document.body.appendChild(b);',
+                        '"changed"',
+                    ].join(' '),
+                    tabId,
+                })) as DiffData;
+                expect(data.pageDiff).toMatch(/^\[diff — (?:<1|\d+)% changed\]\n/);
+                const added = changedLines(data.pageDiff ?? '').filter(l => l.sign === '+');
+                const button = added.find(l => (l.node.attributes as Record<string, unknown> | undefined)?.id === id);
+                expect(button?.node.tagName).toBe('BUTTON');
+            });
+        });
+    }
+});
+
+gatedDescribe('pageDiff', () => {
+    gatedIt('ticking a checkbox (form_input) shows its line removed and re-added with state.checked', async () => {
+        await withTab(async (tabId) => {
+            await waitForTitle(tabId, 'E2E Form');
+            const ref = await refByElementId(tabId, 'agree');
+            const data = expectOk(await getClient().callTool('form_input', { ref, value: true, tabId })) as DiffData;
+            expect(data.pageDiff).toBeDefined();
+            const diff = data.pageDiff ?? '';
+            expect(diff).toMatch(/^\[diff — \d+% changed\]\n/);
+            const lines = changedLines(diff).filter(l => l.node.refId === ref);
+            expect(lines.map(l => l.sign)).toEqual(['-', '+']);
+            // `checked` is always written for a checkbox: false before, true after.
+            expect((lines[0]?.node.state as Record<string, unknown> | undefined)?.checked).toBe(false);
+            expect((lines[1]?.node.state as Record<string, unknown> | undefined)?.checked).toBe(true);
+            expect(await readBackString(tabId, 'String(document.getElementById("agree").checked)')).toBe('true');
+        }, `${getBaseUrl()}/form`);
     });
 
     // A click on a link returns as soon as the click is delivered, and the
@@ -127,36 +165,6 @@ gatedDescribe('pageDiff', () => {
             expect(data.pageDiff).toContain('E2E Basic Page 2');
         }, `${getBaseUrl()}/basic`);
     });
-
-    // A same-document URL change keeps the document, so the call is diffed
-    // as usual: the tab's URL and the document's agree again by the time the
-    // "after" read is taken, and the added element shows as a `+` line.
-    for(const [label, change, id] of [
-        ['history.pushState', 'history.pushState({}, "", "/basic?route=2");', 'diffPushState'],
-        ['a location.hash change', 'location.hash = "section2";', 'diffHash'],
-    ] as const) {
-        gatedIt(`${label} during the call is diffed normally, not reported as a new page`, async () => {
-            await withTab(async (tabId) => {
-                await waitForTitle(tabId, 'E2E Basic Page');
-                const data = expectOk(await getClient().callTool('javascript_tool', {
-                    action: 'javascript_exec',
-                    text:   [
-                        change,
-                        'const b = document.createElement("button");',
-                        `b.id = "${id}";`,
-                        'b.textContent = "Added after a route change";',
-                        'document.body.appendChild(b);',
-                        '"changed"',
-                    ].join(' '),
-                    tabId,
-                })) as DiffData;
-                expect(data.pageDiff).toMatch(/^\[diff — (?:<1|\d+)% changed\]\n/);
-                const added = changedLines(data.pageDiff ?? '').filter(l => l.sign === '+');
-                const button = added.find(l => (l.node.attributes as Record<string, unknown> | undefined)?.id === id);
-                expect(button?.node.tagName).toBe('BUTTON');
-            }, `${getBaseUrl()}/basic`);
-        });
-    }
 
     // A new tab (`tabs_create`) reports no URL and Safari will not script it,
     // so a batch that starts on one (navigate first) has nothing to read

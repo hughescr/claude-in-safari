@@ -7,9 +7,10 @@
  * with NO CSP header, so the primary `eval` path always succeeds here — the
  * `<script>`-tag CSP fallback (`injected-javascript.ts` `runScriptTagFallback`)
  * is NOT exercised by this suite and the strict-CSP H-04 limit is documented,
- * not tested. Each case opens its own tab via `withTab`, navigates to a
- * CSP-free fixture route, and crosses the load barrier (a poll covering a load
- * that outlasted navigate's 10 s load wait) before evaluating.
+ * not tested. Every case only evaluates (none changes the page), so they all
+ * share one loaded /basic page (`harness/shared-page.ts`, which waits until
+ * the page has loaded, through `javascript_tool` itself, before the first
+ * case and checks it before each later one).
  *
  * WIRE-SHAPE facts confirmed against `src/extension/input/handlers.ts`
  * (`parseJavascriptParams` / `buildJavascriptHandler`),
@@ -40,18 +41,14 @@
  *     `result: { error: { name: 'Error', message: 'boom' } }`.
  *
  * REF discipline: this tool allocates no refs; nothing is cached across
- * navigation. Imports are restricted to the two frozen harness modules
- * (`context`, `assertions`) plus `expect`, per the suite contract.
+ * navigation. Imports the harness modules (`context`, `assertions`,
+ * `shared-page`) plus `expect`.
  */
 
 import { expect } from 'bun:test';
-import { expectOk, pollUntil } from '../harness/assertions';
-import { gatedDescribe, gatedIt, getBaseUrl, getClient, withTab } from '../harness/context';
-
-/** Per-call timeout budget — worker cold-launch + accept backoff headroom. */
-const CALL_TIMEOUT_MS = 45_000;
-/** Poll interval while waiting for a page that outlasted navigate's load wait. */
-const POLL_INTERVAL_MS = 300;
+import { expectOk } from '../harness/assertions';
+import { gatedDescribe, gatedIt, getClient } from '../harness/context';
+import { sharedPage } from '../harness/shared-page';
 
 /** Wire shape of a `javascript_tool` SUCCESS payload. */
 interface JavascriptOkData {
@@ -85,42 +82,11 @@ async function evalOk(tabId: number, expr: string): Promise<JavascriptOkData> {
     return expectOk(res) as JavascriptOkData;
 }
 
-/**
- * Navigate `tabId` to `url`, then poll `javascript_tool` (evaluating
- * `document.title`) until the title equals `expectedTitle`. Crossing the load
- * barrier through the SAME tool under test means a green result here is itself
- * partial proof the eval path is live before the case's real assertions run.
- */
-async function navigateAndAwaitTitle(
-    tabId: number,
-    url: string,
-    expectedTitle: string
-): Promise<void> {
-    const nav = await getClient().callTool('navigate', { url, tabId });
-    expectOk(nav);
-    await pollUntil(
-        async () => {
-            const res = await getClient().callTool('javascript_tool', {
-                action: 'javascript_exec',
-                text:   'document.title',
-                tabId,
-            });
-            if(res.isError) {
-                return false;
-            }
-            const data = res.data as JavascriptOkData;
-            return data.result === expectedTitle;
-        },
-        { timeoutMs: CALL_TIMEOUT_MS, intervalMs: POLL_INTERVAL_MS }
-    );
-}
-
 gatedDescribe('javascript_tool (page-world eval)', () => {
-    gatedIt('evaluates an arithmetic expression to its numeric value', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
+    const page = sharedPage({ path: '/basic?group=javascript', title: 'E2E Basic Page' });
 
+    gatedIt('evaluates an arithmetic expression to its numeric value', async () => {
+        await page.run(async (tabId) => {
             // Primary eval path on a CSP-free page: `1 + 1` → last-expression
             // completion value 2. Mirrors the `happy-path` contract fixture
             // (`result: { result: 2 }`) — assert `data.result`, not `data.ok`.
@@ -131,27 +97,21 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             // discriminator. A CSP-free page always takes the primary eval
             // path, so a successful eval MUST report `method: "eval"`.
             expect(data.method).toBe('eval');
-        }, url);
+        });
     });
 
     gatedIt('reads document.title from the page global scope', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // MAIN-world execution sees the page's real `document`, so the
             // evaluated title matches the fixture's <title>.
             const data = await evalOk(tabId, 'document.title');
             expect(data.error).toBeUndefined();
             expect(data.result).toBe('E2E Basic Page');
-        }, url);
+        });
     });
 
     gatedIt('reads a DOM node textContent via document.getElementById', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // /basic renders `<h1 id="hdr">Hello E2E</h1>` (fixture-server.ts
             // BASIC_HTML). The eval reaches into the live DOM and returns the
             // header text — the canonical "JS-driven DOM read" round-trip.
@@ -161,14 +121,11 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             );
             expect(data.error).toBeUndefined();
             expect(data.result).toBe('Hello E2E');
-        }, url);
+        });
     });
 
     gatedIt('surfaces a thrown expression as data.error (NOT a tool error)', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // `throw new Error('boom')` is caught inside `javascriptInjected`
             // and returned as `{ ok: false, error: { name, message } }`, which
             // the handler maps to `{ error: { name, message } }`. CRITICAL: this
@@ -182,14 +139,11 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             const err = data.error!;
             expect(err.name).toBe('Error');
             expect(err.message).toBe('boom');
-        }, url);
+        });
     });
 
     gatedIt('serialises arrays and objects to their first 50 items / keys, marking the cut', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // Arrays and objects are cut to their first 50 items or keys,
             // and the cut is marked in the value (docs/PROTOCOL.md).
             const array = await evalOk(tabId, 'Array.from({ length: 120 }, (_, i) => i)');
@@ -200,14 +154,11 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
                 ...Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`k${i.toString()}`, i])),
                 '[Truncated]': '30 more keys',
             });
-        }, url);
+        });
     });
 
     gatedIt('serialises 6 levels of nesting; deeper values become "[Truncated]"', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // Ten objects nested under `n`: the value itself is level 0, and
             // the levels below it are serialised down to level 6; the object
             // at level 7 is replaced by "[Truncated]".
@@ -218,14 +169,11 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
                 node = (node as { n?: unknown }).n;
             }
             expect(node).toBe('[Truncated]');
-        }, url);
+        });
     });
 
     gatedIt('returns no part of the value and saves it to a file when the result is over the inline limit', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // docs/PROTOCOL.md: a value whose JSON is over the 50,000-byte
             // inline result limit comes back as `{ _truncated, originalSize }`
             // with no preview, and the value is saved to a file of up to
@@ -240,14 +188,11 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             expect(data.fullOutputBytes).toBe(5_000_000);
             expect(data.fullOutputTruncated).toBe(true);
             expect(String(data.fullOutputNote)).toContain('exceeded the inline size limit and was saved to fullOutputPath, a temporary file');
-        }, url);
+        });
     });
 
     gatedIt('keeps a result of exactly the inline limit inline and files one a byte larger', async () => {
-        const url = `${getBaseUrl()}/basic`;
-        await withTab(async (tabId) => {
-            await navigateAndAwaitTitle(tabId, url, 'E2E Basic Page');
-
+        await page.run(async (tabId) => {
             // The limit is on the whole result sent,
             // `{"result":"xx…","method":"eval"}`: n characters cost n + 29
             // bytes. So 49,971 characters is exactly 50,000 bytes (inline)
@@ -261,6 +206,6 @@ gatedDescribe('javascript_tool (page-world eval)', () => {
             expect(String(over.fullOutputPath)).toMatch(/\/Caches\/page-reads\/[^/]+-javascript_tool-\d+(-\d+)?\.txt$/);
             expect(over.fullOutputBytes).toBe(49_972);
             expect(over.fullOutputTruncated).toBe(false);
-        }, url);
+        });
     });
 });

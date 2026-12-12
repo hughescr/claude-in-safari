@@ -29,7 +29,8 @@ import {
     installContext,
     restoreFrontmostApp,
     setPreflightFailure,
-    setSkipReason
+    setSkipReason,
+    ts
 } from './harness/context';
 import { FixtureServer } from './harness/fixture-server';
 import type { E2EClient } from './harness/mcp-client';
@@ -191,11 +192,6 @@ function installSignalHandlers(): void {
 // preflight, which cannot run synchronously, stays in `beforeAll` below; its
 // failure is recorded for the per-test guard (`gatedIt`), which then fails.
 const ttyGatePassed = passesTtyGate();
-
-/** Return the current time as a compact ISO-8601 string (millisecond precision). */
-function ts(): string {
-    return new Date().toISOString();
-}
 
 beforeAll(async () => {
     // eslint-disable-next-line no-console -- e2e hang-diagnosis breadcrumb

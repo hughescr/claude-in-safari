@@ -45,6 +45,23 @@
  * Fixtures: `e2e/harness/fixture-server.ts` (`/click` records mouse events with
  * coordinates and modifier flags; `/modkeys` records key events; `/swatch`
  * paints known colours for the capture tests; `/form` records input/change).
+ *
+ * ## Shared pages
+ *
+ * The cases on `/form`, `/scroll`, `/click` and `/modkeys` share one loaded
+ * page per `describe` (`harness/shared-page.ts`), both foreground variants
+ * included: before each case after the first, the page's `__e2eReset()` puts
+ * it back as it loaded (counters, event logs, field values, scroll), so every
+ * case starts from the state a new load gives and its assertions are the ones
+ * it made on a tab of its own. A case that fails leaves the next one a newly
+ * loaded tab.
+ * Kept on their own tab: the screenshot of two tabs and the refused click on a
+ * background tab (they need two tabs), `hover` (the native hover must see the
+ * pointer ENTER the element, but after a native click on the same page WebKit
+ * can still place the pointer over #clickme: the cursor's return is a warp,
+ * which sends the page no event; and a synthetic hover there could record a
+ * trusted mousemove WebKit sends for that stale position), and the single
+ * cases on `/swatch` and `/basic`.
  */
 
 import { readFileSync } from 'node:fs';
@@ -70,40 +87,11 @@ import {
     withTab
 } from '../harness/context';
 import type { ToolResult } from '../harness/mcp-client';
-import { EFFECT_POLL, type PageNode, refByElementId, waitForTitle } from '../harness/page';
+import { EFFECT_POLL, NEVER_ISSUED_REF, refByElementId, waitForTitle } from '../harness/page';
 import { classifySwatch, type DecodedPng, decodePng, hasPngSignature, type SwatchColour } from '../harness/png';
+import { type SharedPage, sharedPage } from '../harness/shared-page';
 
 // ─── shared helpers ──────────────────────────────────────────────────────────
-
-/** The numeric part of a `ref_<N>` wire ref. */
-function refNumber(refId: string): number {
-    return Number(refId.slice('ref_'.length));
-}
-
-/**
- * A well-formed `ref_<N>` that was never issued in ANY tab, so it is
- * `ref_unknown` rather than `ref_stale`. Refs use one global high-water mark
- * (the highest number ever issued across all tabs), so a fixed literal can fall
- * at or below it as the session grows. Instead, take the highest number in a
- * fresh `read_page` of this tab: that walk has just issued the newest numbers,
- * so the mark is at that value, and scaling it well past the mark is above
- * anything issued.
- */
-async function neverIssuedRef(tabId: number): Promise<string> {
-    const data = expectOk(
-        await getClient().callTool('read_page', { tabId, filter: 'all' })
-    ) as { root: PageNode | null };
-    if(data.root === null) {
-        throw new Error(`read_page returned a null root for tab ${tabId.toString()}`);
-    }
-    const highest = Math.max(...flattenRefs(data.root).map(refId => refNumber(refId)));
-    return `ref_${(highest * 1000).toString()}`;
-}
-
-/** Depth-first list of every `refId` in a `read_page` tree. */
-function flattenRefs(node: PageNode): string[] {
-    return [node.refId, ...node.children.flatMap(child => flattenRefs(child))];
-}
 
 /** Promise-based delay — only for the backoff between retries of a retryable error. */
 function delay(ms: number): Promise<void> {
@@ -236,11 +224,12 @@ async function expectMouseLog(
 // ─── form_input ──────────────────────────────────────────────────────────────
 
 gatedDescribe('form_input (e2e)', () => {
-    formInputTextTest();
-    formInputCheckboxTest();
-    formInputSelectTest();
-    formInputSelectMultipleTest();
-    formInputInvalidRefTest();
+    const page = sharedPage({ path: '/form?group=form-input', title: 'E2E Form', reset: true });
+    formInputTextTest(page);
+    formInputCheckboxTest(page);
+    formInputSelectTest(page);
+    formInputSelectMultipleTest(page);
+    formInputInvalidRefTest(page);
 });
 
 /** The /form fixture's input/change log ("<id>:<type>", in arrival order). */
@@ -258,10 +247,9 @@ async function expectFormEvents(tabId: number, want: readonly string[]): Promise
 }
 
 /** Set a text input's value and read it back off the live element. */
-function formInputTextTest(): void {
+function formInputTextTest(page: SharedPage): void {
     gatedIt('sets a text input value (read back from the element) and fires input + change', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
+        await page.run(async (tabId) => {
             const ref = await refByElementId(tabId, 'name');
             const res = await getClient().callTool('form_input', { ref, value: 'Ada', tabId });
             const data = expectOk(res) as { applied?: unknown, value?: unknown };
@@ -273,35 +261,33 @@ function formInputTextTest(): void {
             const mirror = await readBackString(tabId, 'document.getElementById("nameMirror").textContent');
             expect(mirror).toBe('Ada');
             await expectFormEvents(tabId, ['name:input', 'name:change']);
-        }, `${getBaseUrl()}/form`);
+        });
     });
 }
 
 /** Toggle a checkbox via boolean value; read back `.checked` and the change event. */
-function formInputCheckboxTest(): void {
+function formInputCheckboxTest(page: SharedPage): void {
     gatedIt('checks a checkbox (boolean value → .checked) and fires change', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
+        await page.run(async (tabId) => {
             const ref = await refByElementId(tabId, 'agree');
             expectOk(await getClient().callTool('form_input', { ref, value: true, tabId }));
             const checked = await readBackString(tabId, 'String(document.getElementById("agree").checked)');
             expect(checked).toBe('true');
             await expectFormEvents(tabId, ['agree:change']);
-        }, `${getBaseUrl()}/form`);
+        });
     });
 }
 
 /** Select a single-select option by value; read back `.value` and the change event. */
-function formInputSelectTest(): void {
+function formInputSelectTest(page: SharedPage): void {
     gatedIt('selects a <select> option (value → .value) and fires change', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
+        await page.run(async (tabId) => {
             const ref = await refByElementId(tabId, 'color');
             expectOk(await getClient().callTool('form_input', { ref, value: 'green', tabId }));
             const value = await readBackString(tabId, 'document.getElementById("color").value');
             expect(value).toBe('green');
             await expectFormEvents(tabId, ['color:change']);
-        }, `${getBaseUrl()}/form`);
+        });
     });
 }
 
@@ -312,10 +298,9 @@ function formInputSelectTest(): void {
  * the served schema (`tests/fixtures/tool-schemas.snapshot.json`) declares it
  * and `handlers.ts` accepts `string[]` at the boundary.
  */
-function formInputSelectMultipleTest(): void {
+function formInputSelectMultipleTest(page: SharedPage): void {
     gatedIt('selects multiple options on <select multiple> (string[] arm) and fires change', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
+        await page.run(async (tabId) => {
             const ref = await refByElementId(tabId, 'colors');
             const res = await getClient().callTool('form_input', {
                 ref, value: ['red', 'blue'], tabId,
@@ -328,7 +313,7 @@ function formInputSelectMultipleTest(): void {
             );
             expect(selected).toEqual(['red', 'blue']);
             await expectFormEvents(tabId, ['colors:change']);
-        }, `${getBaseUrl()}/form`);
+        });
     });
 }
 
@@ -337,15 +322,14 @@ function formInputSelectMultipleTest(): void {
  * (`ref_<digits>`); the number is above the global high-water mark →
  * `ref_unknown`.
  */
-function formInputInvalidRefTest(): void {
+function formInputInvalidRefTest(page: SharedPage): void {
     gatedIt('rejects a never-issued ref with ref_unknown', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Form');
+        await page.run(async (tabId) => {
             const res = await getClient().callTool('form_input', {
-                ref: await neverIssuedRef(tabId), value: 'x', tabId,
+                ref: NEVER_ISSUED_REF, value: 'x', tabId,
             });
             expectToolError(res, 'ref_unknown');
-        }, `${getBaseUrl()}/form`);
+        });
     });
 }
 
@@ -439,7 +423,6 @@ async function viewportOf(tabId: number): Promise<{ width: number, height: numbe
 gatedDescribe('computer screenshot / zoom (e2e)', () => {
     computerScreenshotTest();
     computerScreenshotSaveToDiskTest();
-    computerScreenshotCoordinatesTest();
     computerZoomTest();
 });
 
@@ -496,10 +479,9 @@ function computerScreenshotSaveToDiskTest(): void {
  * a valid coordinate: a screenshot of the page is exactly the viewport's size,
  * and a click at the button's centre lands on the button.
  */
-function computerScreenshotCoordinatesTest(): void {
+function computerScreenshotCoordinatesTest(page: SharedPage): void {
     gatedIt('a coordinate read from the page in CSS pixels clicks the element, and the screenshot is that coordinate space', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
+        await page.run(async (tabId) => {
             const view = await viewportOf(tabId);
             expectImageSize(decodeImageBlock(await captureOk({ action: 'screenshot', tabId })), view.width, view.height);
 
@@ -512,7 +494,7 @@ function computerScreenshotCoordinatesTest(): void {
                 async () => (await readBackNumber(tabId, 'window.__e2eClicks')) === 1,
                 EFFECT_POLL
             );
-        }, `${getBaseUrl()}/click?case=coordinates`);
+        });
     });
 }
 
@@ -545,12 +527,17 @@ function computerZoomTest(): void {
 
 // ─── computer: wait / scroll / scroll_to / hover ─────────────────────────────
 
-gatedDescribe('computer wait/scroll/hover (e2e)', () => {
+gatedDescribe('computer wait/hover (e2e)', () => {
     computerWaitTest();
-    computerScrollVerticalTests();
-    computerScrollHorizontalTests();
-    computerScrollToTest();
     computerHoverTests();
+});
+
+gatedDescribe('computer scroll/scroll_to on one /scroll page (e2e)', () => {
+    const page = sharedPage({ path: '/scroll?group=scroll', title: 'E2E Scroll', reset: true });
+    computerScrollVerticalTests(page);
+    computerScrollHorizontalTests(page);
+    computerScrollToTest(page);
+    computerBadRefTest(page);
 });
 
 /** Slack over the requested wait allowed for the round trip (ms). */
@@ -646,12 +633,13 @@ async function scrollOnce(
 }
 
 /**
- * The scroll contract on one axis, under one foreground state: scrolling
- * forward moves the page forward, a larger `scroll_amount` moves it farther
- * (from the same start), and scrolling back moves it back.
+ * The scroll contract on one axis, under one foreground state, from the
+ * origin: scrolling forward moves the page forward, a larger `scroll_amount`
+ * moves it farther (from the same start), and scrolling back moves it back.
  */
 async function runScrollCase(pathCase: PathCase, axisCase: AxisCase, tabId: number): Promise<void> {
-    await waitForTitle(tabId, 'E2E Scroll');
+    // The shared page starts each case at the origin (a new load, or its reset).
+    expect(await settledScroll(tabId, axisCase.axis)).toBe(0);
     const small = await scrollOnce(pathCase, tabId, axisCase, axisCase.forward, 1);
     expect(small).toBeGreaterThan(0);
 
@@ -666,33 +654,26 @@ async function runScrollCase(pathCase: PathCase, axisCase: AxisCase, tabId: numb
     expect(back).toBeLessThan(large);
 }
 
-function computerScrollVerticalTests(): void {
+function computerScrollVerticalTests(page: SharedPage): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`scroll down/up moves the page vertically, farther for a larger scroll_amount — ${pathCase.label}`, async () => {
-            await withTab(
-                tabId => runScrollCase(pathCase, VERTICAL, tabId),
-                `${getBaseUrl()}/scroll?case=vertical-${pathCase.app}`
-            );
+            await page.run(tabId => runScrollCase(pathCase, VERTICAL, tabId));
         });
     }
 }
 
-function computerScrollHorizontalTests(): void {
+function computerScrollHorizontalTests(page: SharedPage): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`scroll right/left moves the page horizontally, farther for a larger scroll_amount — ${pathCase.label}`, async () => {
-            await withTab(
-                tabId => runScrollCase(pathCase, HORIZONTAL, tabId),
-                `${getBaseUrl()}/scroll?case=horizontal-${pathCase.app}`
-            );
+            await page.run(tabId => runScrollCase(pathCase, HORIZONTAL, tabId));
         });
     }
 }
 
 /** scroll_to(ref) → scrolled:true, and the bottom marker enters the viewport. */
-function computerScrollToTest(): void {
+function computerScrollToTest(page: SharedPage): void {
     gatedIt('scroll_to brings a ref into view', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Scroll');
+        await page.run(async (tabId) => {
             const ref = await refByElementId(tabId, 'bottom');
             const data = expectOk(await getClient().callTool('computer', {
                 action: 'scroll_to', ref, tabId,
@@ -707,41 +688,61 @@ function computerScrollToTest(): void {
                 const inner = await readBackNumber(tabId, 'window.innerHeight');
                 return top >= 0 && top < inner;
             }, EFFECT_POLL);
-        }, `${getBaseUrl()}/scroll`);
+        });
     });
+}
+
+/** Runs a body with a tab showing the /click page: a shared page's `run`, or {@link newClickTab}. */
+type ClickTab = (body: (tabId: number) => Promise<void>) => Promise<void>;
+
+/**
+ * A {@link ClickTab} that opens a new tab on /click at `url` (a UNIQUE
+ * per-(tool,state) query token avoids identical-URL window collisions in the
+ * fast-path predicate) and waits for the page.
+ */
+function newClickTab(url: string): ClickTab {
+    return body => withTab(async (tabId) => {
+        await waitForTitle(tabId, 'E2E Click');
+        await body(tabId);
+    }, url);
+}
+
+/** The {@link ClickTab} of a shared /click page. */
+function sharedClickTab(page: SharedPage): ClickTab {
+    return body => page.run(body);
 }
 
 /**
  * Drive one mouse fast-path tool under one foreground state.
  *
- * Opens a fresh tab at `url` (a UNIQUE per-(tool,state) query token avoids
- * identical-URL window collisions in the fast-path predicate), waits for the
- * page, brings `pathCase.app` frontmost, issues the tool call, asserts the
- * method discriminator for the state, then runs `verify(tabId, data)` for the
- * success-field + side-effect checks.
+ * Gets a tab showing /click from `clickTab`, brings `pathCase.app` frontmost,
+ * issues the tool call, asserts the method discriminator for the state, then
+ * runs `verify(tabId, data)` for the success-field + side-effect checks.
  */
 async function runMousePathCase(
+    clickTab: ClickTab,
     pathCase: PathCase,
-    url: string,
     callArgs: (ref: string) => Record<string, unknown>,
     verify: (tabId: number, data: unknown) => Promise<void>
 ): Promise<void> {
-    await withTab(async (tabId) => {
-        await waitForTitle(tabId, 'E2E Click');
+    await clickTab(async (tabId) => {
         const ref = await refByElementId(tabId, 'clickme');
         const data = await computerUnder(pathCase, { ...callArgs(ref), tabId });
         expectPathMethod(data, pathCase.expectNative);
         await verify(tabId, data);
-    }, url);
+    });
 }
 
-/** hover(ref) → hovered:true, and the target saw mouseover / mouseenter / mousemove. */
+/**
+ * hover(ref) → hovered:true, and the target saw mouseover / mouseenter /
+ * mousemove. Each on a new tab: see "Shared pages" at the top of this file.
+ */
 function computerHoverTests(): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`hover over a ref fires mouseover/mouseenter/mousemove on it — ${pathCase.label}`, async () => {
             await runMousePathCase(
+                newClickTab(`${getBaseUrl()}/click?case=hover-${pathCase.app}`),
                 pathCase,
-                `${getBaseUrl()}/click?case=hover-${pathCase.app}`,
                 ref => ({ action: 'hover', ref }),
                 async (tabId, data) => {
                     expect((data as { hovered?: unknown }).hovered).toBe(true);
@@ -758,26 +759,30 @@ function computerHoverTests(): void {
 
 // ─── computer: click family (side-effect proven, BOTH paths) ─────────────────
 
-gatedDescribe('computer click family (e2e)', () => {
-    computerLeftClickTests();
-    computerDoubleClickTests();
-    computerRightClickTests();
-    computerTripleClickTests();
-    computerModifierTests();
-    computerDragTests();
-    computerDragRefRejectedTest();
+gatedDescribe('computer click family on one /click page (e2e)', () => {
+    const page = sharedPage({ path: '/click?group=click', title: 'E2E Click', reset: true });
+    const clickTab = sharedClickTab(page);
+    computerLeftClickTests(clickTab);
+    computerDoubleClickTests(clickTab);
+    computerRightClickTests(clickTab);
+    computerTripleClickTests(clickTab);
+    computerModifierTests(clickTab);
+    computerDragTests(page);
+    computerDragRefRejectedTest(page);
+    computerScreenshotCoordinatesTest(page);
+    computerMissingPositionalTest(page);
 });
 
 /**
  * left_click(ref) → prove the page counter incremented (load-bearing, true on
  * BOTH paths), under both foreground states.
  */
-function computerLeftClickTests(): void {
+function computerLeftClickTests(clickTab: ClickTab): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`left_click increments the page click counter — ${pathCase.label}`, async () => {
             await runMousePathCase(
+                clickTab,
                 pathCase,
-                `${getBaseUrl()}/click?case=left-${pathCase.app}`,
                 ref => ({ action: 'left_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -797,12 +802,12 @@ function computerLeftClickTests(): void {
 }
 
 /** double_click(ref) → the fixture's dblclick marker rises, under both states. */
-function computerDoubleClickTests(): void {
+function computerDoubleClickTests(clickTab: ClickTab): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`double_click fires a dblclick on the target — ${pathCase.label}`, async () => {
             await runMousePathCase(
+                clickTab,
                 pathCase,
-                `${getBaseUrl()}/click?case=double-${pathCase.app}`,
                 ref => ({ action: 'double_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -820,12 +825,12 @@ function computerDoubleClickTests(): void {
 }
 
 /** right_click(ref) → the fixture's contextmenu marker rises, under both states. */
-function computerRightClickTests(): void {
+function computerRightClickTests(clickTab: ClickTab): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`right_click fires a contextmenu on the target — ${pathCase.label}`, async () => {
             await runMousePathCase(
+                clickTab,
                 pathCase,
-                `${getBaseUrl()}/click?case=right-${pathCase.app}`,
                 ref => ({ action: 'right_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -855,12 +860,12 @@ function computerRightClickTests(): void {
  * triple_click(ref) → three `click` events, so the fixture's click counter
  * reaches 3. Under both foreground states.
  */
-function computerTripleClickTests(): void {
+function computerTripleClickTests(clickTab: ClickTab): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`triple_click yields three clicks on the counter — ${pathCase.label}`, async () => {
             await runMousePathCase(
+                clickTab,
                 pathCase,
-                `${getBaseUrl()}/click?case=triple-${pathCase.app}`,
                 ref => ({ action: 'triple_click', ref }),
                 async (tabId, data) => {
                     expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -981,13 +986,13 @@ async function expectModifierFlags(
 }
 
 /** `modifiers` reach the page on every event of the click family and drag, on both paths. */
-function computerModifierTests(): void {
+function computerModifierTests(clickTab: ClickTab): void {
     for(const modifierCase of MODIFIER_CASES) {
         for(const pathCase of PATH_CASES) {
             gatedIt(`${modifierCase.action} with modifiers "${modifierCase.modifiers}" sets the event flags — ${pathCase.label}`, async () => {
                 await runMousePathCase(
+                    clickTab,
                     pathCase,
-                    `${getBaseUrl()}/click?case=mod-${modifierCase.action}-${pathCase.app}`,
                     modifierCase.args,
                     async (tabId, data) => {
                         expect((data as { clicked?: unknown }).clicked).toBe(true);
@@ -1041,11 +1046,10 @@ async function expectDragLog(tabId: number, native: boolean): Promise<void> {
  * left_click_drag with COORDINATES (start + end), under both foreground states:
  * the page records the drag's start, intermediate moves and end.
  */
-function computerDragTests(): void {
+function computerDragTests(page: SharedPage): void {
     for(const pathCase of PATH_CASES) {
         gatedIt(`left_click_drag (coordinates) drags from start to end — ${pathCase.label}`, async () => {
-            await withTab(async (tabId) => {
-                await waitForTitle(tabId, 'E2E Click');
+            await page.run(async (tabId) => {
                 const data = await computerUnder(pathCase, {
                     action:           'left_click_drag',
                     start_coordinate: DRAG_START,
@@ -1055,7 +1059,7 @@ function computerDragTests(): void {
                 expectPathMethod(data, pathCase.expectNative);
                 expect(data.clicked).toBe(true);
                 await expectDragLog(tabId, pathCase.expectNative);
-            }, `${getBaseUrl()}/click?case=drag-${pathCase.app}`);
+            });
         });
     }
 }
@@ -1065,26 +1069,26 @@ function computerDragTests(): void {
  * `left_click_drag` carrying only a `ref` with `invalid_params` (it needs
  * `start_coordinate` + `coordinate`). Verifies the documented guard.
  */
-function computerDragRefRejectedTest(): void {
+function computerDragRefRejectedTest(page: SharedPage): void {
     gatedIt('left_click_drag with a ref is rejected (invalid_params)', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
+        await page.run(async (tabId) => {
             const ref = await refByElementId(tabId, 'clickme');
             const res = await getClient().callTool('computer', {
                 action: 'left_click_drag', ref, tabId,
             });
             expectToolError(res, 'invalid_params');
-        }, `${getBaseUrl()}/click?case=dragref`);
+        });
     });
 }
 
 // ─── computer: keyboard (always trusted OS input) ────────────────────────────
 
-gatedDescribe('computer keyboard (e2e)', () => {
-    computerTypeTests();
-    computerKeyTabTests();
-    computerKeyChordTests();
-    computerKeyRepeatTests();
+gatedDescribe('computer keyboard on one /modkeys page (e2e)', () => {
+    const page = sharedPage({ path: '/modkeys?group=keyboard', title: 'E2E Mod Keys', reset: true });
+    computerTypeTests(page);
+    computerKeyTabTests(page);
+    computerKeyChordTests(page);
+    computerKeyRepeatTests(page);
 });
 
 /** One key event as recorded by the /modkeys fixture. */
@@ -1244,19 +1248,11 @@ function keydownKeys(log: readonly KeyRecord[]): string[] {
     return log.filter(rec => rec.type === 'keydown').map(rec => rec.key);
 }
 
-/** Open /modkeys for one keyboard case and run `body` in it. */
-async function withKeysPage(keyCase: KeyboardCase, kind: string, body: (tabId: number) => Promise<void>): Promise<void> {
-    await withTab(async (tabId) => {
-        await waitForTitle(tabId, 'E2E Mod Keys');
-        await body(tabId);
-    }, `${getBaseUrl()}/modkeys?case=${kind}-${keyCase.app}`);
-}
-
 /** type → the text lands in the focused field, one trusted keydown/keypress per character. */
-function computerTypeTests(): void {
+function computerTypeTests(keysPage: SharedPage): void {
     for(const keyCase of KEYBOARD_CASES) {
         gatedIt(`type enters text into the focused field as trusted keystrokes — ${keyCase.label}`, async () => {
-            await withKeysPage(keyCase, 'type', async (tabId) => {
+            await keysPage.run(async (tabId) => {
                 const diag = await prepareK1(tabId, '', keyCase);
                 const data = await keyCall(diag, { action: 'type', text: 'hello', tabId });
                 expect({ typed: data.typed, method: data.method }).toEqual({ typed: true, method: 'native' });
@@ -1271,10 +1267,10 @@ function computerTypeTests(): void {
 }
 
 /** key "Tab" → a trusted Tab keydown in #k1 and focus moves to #k2. */
-function computerKeyTabTests(): void {
+function computerKeyTabTests(keysPage: SharedPage): void {
     for(const keyCase of KEYBOARD_CASES) {
         gatedIt(`key Tab moves focus to the next field — ${keyCase.label}`, async () => {
-            await withKeysPage(keyCase, 'tab', async (tabId) => {
+            await keysPage.run(async (tabId) => {
                 const diag = await prepareK1(tabId, '', keyCase);
                 const data = await keyCall(diag, { action: 'key', text: 'Tab', tabId });
                 expect({ pressed: data.pressed, repeat: data.repeat }).toEqual({ pressed: 'Tab', repeat: 1 });
@@ -1290,11 +1286,11 @@ function computerKeyTabTests(): void {
  * key "cmd+a" → a trusted keydown of "a" with `metaKey: true`, which selects
  * the field's text: typing then REPLACES it.
  */
-function computerKeyChordTests(): void {
+function computerKeyChordTests(keysPage: SharedPage): void {
     // Safari frontmost only: the contract promises a command-key chord takes effect only while Safari is the active app.
     for(const keyCase of KEYBOARD_CASES.filter(kc => kc.app === 'safari')) {
         gatedIt(`key cmd+a sends a meta chord that selects all — ${keyCase.label}`, async () => {
-            await withKeysPage(keyCase, 'chord', async (tabId) => {
+            await keysPage.run(async (tabId) => {
                 const diag = await prepareK1(tabId, 'abcdef', keyCase);
                 const data = await keyCall(diag, { action: 'key', text: 'cmd+a', tabId });
                 expect(data.pressed).toBe('cmd+a');
@@ -1318,10 +1314,10 @@ function computerKeyChordTests(): void {
 }
 
 /** key with `repeat: 3` → the key is pressed three times (three Backspaces delete three characters). */
-function computerKeyRepeatTests(): void {
+function computerKeyRepeatTests(keysPage: SharedPage): void {
     for(const keyCase of KEYBOARD_CASES) {
         gatedIt(`key with repeat presses the key that many times — ${keyCase.label}`, async () => {
-            await withKeysPage(keyCase, 'repeat', async (tabId) => {
+            await keysPage.run(async (tabId) => {
                 const diag = await prepareK1(tabId, 'abcdef', keyCase);
                 const data = await keyCall(diag, { action: 'key', text: 'Backspace', repeat: 3, tabId });
                 expect({ pressed: data.pressed, repeat: data.repeat }).toEqual({ pressed: 'Backspace', repeat: 3 });
@@ -1336,8 +1332,6 @@ function computerKeyRepeatTests(): void {
 // ─── computer: parameter-validation negatives ────────────────────────────────
 
 gatedDescribe('computer param validation (e2e)', () => {
-    computerMissingPositionalTest();
-    computerBadRefTest();
     computerOutsideViewportRefusedTest();
 });
 
@@ -1381,27 +1375,25 @@ async function expectOutsideViewportRefused(pathCase: PathCase, backTab: number,
  * dispatcher/handler param fault returned as a tool-level error envelope (NOT a
  * thrown SDK exception), so we assert via `errorCode`.
  */
-function computerMissingPositionalTest(): void {
+function computerMissingPositionalTest(page: SharedPage): void {
     gatedIt('left_click without ref or coordinate is invalid_params', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Click');
+        await page.run(async (tabId) => {
             const res = await getClient().callTool('computer', { action: 'left_click', tabId });
             expectToolError(res, 'invalid_params');
-        }, `${getBaseUrl()}/click?case=missing`);
+        });
     });
 }
 
 /**
  * scroll_to with a well-formed ref never issued in any tab → `ref_unknown`.
  */
-function computerBadRefTest(): void {
+function computerBadRefTest(page: SharedPage): void {
     gatedIt('scroll_to with a never-issued ref is ref_unknown', async () => {
-        await withTab(async (tabId) => {
-            await waitForTitle(tabId, 'E2E Scroll');
+        await page.run(async (tabId) => {
             const res = await getClient().callTool('computer', {
-                action: 'scroll_to', ref: await neverIssuedRef(tabId), tabId,
+                action: 'scroll_to', ref: NEVER_ISSUED_REF, tabId,
             });
             expectToolError(res, 'ref_unknown');
-        }, `${getBaseUrl()}/scroll`);
+        });
     });
 }

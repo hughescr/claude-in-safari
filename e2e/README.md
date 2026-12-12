@@ -134,12 +134,25 @@ hermetic:
   the page's focus state and key log.
 - A transient `tab_activation_lost` (multi-window contention) is **retried**
   a bounded number of times; still failing after the retries fails the test.
-- Per-tab console/network buffers **bleed** across navigations and cases; each
-  test opens its own tab via `withTab` and uses unique per-case tokens. Refs do
-  not bleed: a ref resolves only in the tab that issued it, numbers are never
+- Tests that use the same fixture page **share one loaded tab**: each such
+  group is its own `describe` with a `sharedPage(...)`
+  (`harness/shared-page.ts`). The first test of the group (in the seeded
+  order) opens and loads the page; each later one first checks, in one call,
+  that the tab still shows that loaded page and, for a page that records what
+  tests do to it, calls the page's `window.__e2eReset()`, which puts it back
+  as it loaded. A test that fails or times out leaves the next one a new tab
+  with a new load. Bun shuffles the tests inside a `describe` (`--seed 1` fixes
+  the order but it is not source order), so every shared test holds in any
+  order. Per-tab console/network buffers **bleed** across navigations and
+  cases, so a test that changes a buffer another test's assertion depends on,
+  navigates, opens other tabs, or is about how a load or a new tab starts,
+  keeps its own tab (`withTab`); the header of each file with shared pages
+  says which tests share and which do not. Refs do not
+  bleed: a ref resolves only in the tab that issued it, numbers are never
   reused (one high-water mark across all tabs), and a ref from before a
   navigation (unless back/forward restores that page) or from another tab is
-  `ref_stale`, never a silent match.
+  `ref_stale`, never a silent match. On a shared page an element keeps the
+  ref an earlier test's call gave it, so no test assumes a fresh numbering.
 - `tabs_context` returns **all** of your real Safari tabs; tests filter to their
   own tabId and never assert a total tab count.
 - One test navigates to `https://example.com`. The test file probes
@@ -167,12 +180,15 @@ e2e/
   harness/
     config.ts              binary-path resolution + timeout/host constants
     mcp-client.ts          E2EClient + ToolResult (the frozen client surface)
-    fixture-server.ts      loopback HTTP fixtures (no CSP, no-store) + routes
+    fixture-server.ts      loopback HTTP fixtures (no CSP, no-store) + routes,
+                           with a window.__e2eReset() on the pages tests share
     preflight.ts           preflight stages + failure categories + remediation
     context.ts             getClient/getBaseUrl/withTab + gatedDescribe/gatedIt/
                            gatedItUnless + foreground control
     assertions.ts          expectOk/expectToolError/pollUntil/readBack* helpers
-    page.ts                waitForTitle/refByElementId + shared poll budgets
+    page.ts                waitForTitle/refByElementId/NEVER_ISSUED_REF + shared
+                           poll budgets
+    shared-page.ts         sharedPage: one loaded fixture page per describe
     png.ts                 minimal PNG decoder for the screenshot/zoom checks
   tools/
     *.e2e.test.ts          the per-tool suites

@@ -4,8 +4,18 @@
  *
  * Both tools drain a per-tab capture buffer the extension fills as the page
  * runs. The fixtures (`/console`, `/network`) emit known markers at load time,
- * so each test navigates a FRESH tab, polls until the page-load side effects
- * have landed in the buffer, then drains and asserts on those markers.
+ * so each test reads a tab whose ONE load produced them, polls until the
+ * page-load side effects have landed in the buffer, then drains and asserts on
+ * those markers.
+ *
+ * Reading does not empty a buffer, so the cases that only read share one
+ * loaded page per fixture (`harness/shared-page.ts`). Kept on their own tab:
+ * `clear:true` (it empties the buffer the others read), the `*.foo.com`
+ * excludeHosts case (it adds requests to hosts other than the fixture's,
+ * which the literal-host case requires to be absent), and the cross-domain
+ * navigation case (it navigates). The shared /network page's `limit:1` case
+ * adds one request to the fixture's own host; no other case's assertion
+ * depends on its absence.
  *
  * Wire-shape facts these tests are built to (see
  * `src/extension/drains/handlers.ts`):
@@ -24,8 +34,9 @@
  *   - `limit: N` keeps the N MOST RECENT entries (both tools' `limit`
  *     descriptions).
  *   - Buffers PERSIST across navigation, including cross-domain (both tools'
- *     descriptions), and bleed between cases sharing a
- *     tab, so every case opens its own tab via `withTab`.
+ *     descriptions), and bleed between cases sharing a tab, so a case that
+ *     changes a buffer in a way another case's assertion depends on opens
+ *     its own tab via `withTab`.
  *   - `read_network_requests` is PAGE-INITIATED-ONLY: only the page's own
  *     `fetch`/`XHR` are captured — never the document/image subresource loads.
  *
@@ -46,6 +57,7 @@ import {
     getClient,
     withTab
 } from '../harness/context';
+import { sharedPage } from '../harness/shared-page';
 
 /** Per-call poll budget — generous for worker cold-launch + accept backoff. */
 const POLL = { timeoutMs: 45_000, intervalMs: 500 } as const;
@@ -258,10 +270,11 @@ function fetchEntryOf(entries: readonly NetworkEntry[]): NetworkEntry {
     return entry;
 }
 
-gatedDescribe('drains: read_console_messages', () => {
+gatedDescribe('drains: read_console_messages on one /console page', () => {
+    const page = sharedPage({ path: '/console?group=console', title: 'E2E Console' });
+
     gatedIt('captures log/info/warn/error entries with the E2E_* markers', async () => {
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
+        await page.run(async (tabId) => {
             const entries = await pollUntilConsoleReady(tabId);
 
             // Each expected marker is present on an entry carrying the matching
@@ -275,8 +288,7 @@ gatedDescribe('drains: read_console_messages', () => {
     });
 
     gatedIt('onlyErrors returns just the error entry (E2E_ERROR boom)', async () => {
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
+        await page.run(async (tabId) => {
             // Wait for the full buffer first, then read with onlyErrors.
             await pollUntilConsoleReady(tabId);
             const { messages } = await drainConsole(tabId, { onlyErrors: true });
@@ -291,6 +303,42 @@ gatedDescribe('drains: read_console_messages', () => {
         });
     });
 
+    gatedIt('limit:1 returns the most recent entry (E2E_ERROR boom, logged last)', async () => {
+        await page.run(async (tabId) => {
+            // Ensure the full buffer is populated before applying a limit, so a
+            // one-entry result reflects the param effect, not capture timing.
+            await pollUntilConsoleReady(tabId);
+
+            const { messages } = await drainConsole(tabId, { limit: 1 });
+
+            // The tail slice keeps the newest entry: the fixture logs
+            // log → info → warn → error, so it is the error line.
+            expect(messages).toHaveLength(1);
+            expect(messages[0]?.level).toBe('error');
+            expect(anyEntryHas(messages, 'E2E_ERROR boom')).toBe(true);
+        });
+    });
+
+    gatedIt('pattern is a regex filter: keeps the matching entries and drops the rest', async () => {
+        await page.run(async (tabId) => {
+            // Ensure the buffer is populated first, so a pattern-empty result can
+            // only mean "filtered out", not "not yet captured".
+            await pollUntilConsoleReady(tabId);
+
+            // An alternation, so only a regex match (not a substring match)
+            // keeps both the warn and the error line.
+            const { messages } = await drainConsole(tabId, { pattern: 'E2E_(WARN|ERROR)' });
+            expect(messages.every(entry => /E2E_(?:WARN|ERROR)/.test(joinArgs(entry)))).toBe(true);
+            expect(anyEntryHas(messages, 'E2E_WARN')).toBe(true);
+            expect(anyEntryHas(messages, 'E2E_ERROR boom')).toBe(true);
+            expect(anyEntryHas(messages, 'E2E_LOG')).toBe(false);
+            expect(anyEntryHas(messages, 'E2E_INFO')).toBe(false);
+        });
+    });
+});
+
+gatedDescribe('drains: read_console_messages', () => {
+    // Its own tab: it empties the buffer the shared /console page's cases read.
     gatedIt('clear:true reports cleared and a follow-up read drops the entries', async () => {
         await withTab(async (tabId) => {
             await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
@@ -310,49 +358,15 @@ gatedDescribe('drains: read_console_messages', () => {
             expect(after.messages).toEqual([]);
         });
     });
-
-    gatedIt('limit:1 returns the most recent entry (E2E_ERROR boom, logged last)', async () => {
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
-            // Ensure the full buffer is populated before applying a limit, so a
-            // one-entry result reflects the param effect, not capture timing.
-            await pollUntilConsoleReady(tabId);
-
-            const { messages } = await drainConsole(tabId, { limit: 1 });
-
-            // The tail slice keeps the newest entry: the fixture logs
-            // log → info → warn → error, so it is the error line.
-            expect(messages).toHaveLength(1);
-            expect(messages[0]?.level).toBe('error');
-            expect(anyEntryHas(messages, 'E2E_ERROR boom')).toBe(true);
-        });
-    });
-
-    gatedIt('pattern is a regex filter: keeps the matching entries and drops the rest', async () => {
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/console`, DOC_COMPLETE);
-            // Ensure the buffer is populated first, so a pattern-empty result can
-            // only mean "filtered out", not "not yet captured".
-            await pollUntilConsoleReady(tabId);
-
-            // An alternation, so only a regex match (not a substring match)
-            // keeps both the warn and the error line.
-            const { messages } = await drainConsole(tabId, { pattern: 'E2E_(WARN|ERROR)' });
-            expect(messages.every(entry => /E2E_(?:WARN|ERROR)/.test(joinArgs(entry)))).toBe(true);
-            expect(anyEntryHas(messages, 'E2E_WARN')).toBe(true);
-            expect(anyEntryHas(messages, 'E2E_ERROR boom')).toBe(true);
-            expect(anyEntryHas(messages, 'E2E_LOG')).toBe(false);
-            expect(anyEntryHas(messages, 'E2E_INFO')).toBe(false);
-        });
-    });
 });
 
-gatedDescribe('drains: read_network_requests', () => {
+gatedDescribe('drains: read_network_requests on one /network page', () => {
+    // The /network fixture fires one fetch + one XHR at load and sets
+    // window.__e2eNetDone once both settle: the page is ready on that flag.
+    const page = sharedPage({ path: '/network?group=network', title: 'E2E Network', ready: 'window.__e2eNetDone === true' });
+
     gatedIt('captures the page-initiated fetch and XHR to /echo', async () => {
-        await withTab(async (tabId) => {
-            // The /network fixture fires one fetch + one XHR at load and sets
-            // window.__e2eNetDone once both settle. Poll on that flag, then drain.
-            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+        await page.run(async (tabId) => {
             const requests = await pollUntilNetworkReady(tabId);
 
             const fetchEntry = requests.find(r => r.url.includes('E2E_FETCH'));
@@ -374,8 +388,7 @@ gatedDescribe('drains: read_network_requests', () => {
     });
 
     gatedIt('urlPattern filters to only the matching fetch', async () => {
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+        await page.run(async (tabId) => {
             // Wait until both requests are buffered (un-filtered), so a filtered
             // result reflects the urlPattern and not capture timing.
             await pollUntilNetworkReady(tabId);
@@ -394,8 +407,7 @@ gatedDescribe('drains: read_network_requests', () => {
         // and responseBody, "headers" omits responseBody, "none" omits both.
         // The /echo route is same-origin, answers JSON with a Content-Type,
         // and echoes the request's tag in its body.
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+        await page.run(async (tabId) => {
             await pollUntilNetworkReady(tabId);
 
             // ── details:'all' ── the fetch's body carries the echoed marker,
@@ -424,8 +436,7 @@ gatedDescribe('drains: read_network_requests', () => {
         // everything-wildcard support. Asserts two distinct filter arms:
         //   1. ["*"]          — matches every host, result must be empty.
         //   2. [<loopback>]   — literal loopback host, /echo entries excluded.
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
+        await page.run(async (tabId) => {
             const captured = await pollUntilNetworkReady(tabId);
             expect(captured.length).toBeGreaterThan(0);
 
@@ -442,6 +453,26 @@ gatedDescribe('drains: read_network_requests', () => {
         });
     });
 
+    gatedIt('limit:1 returns the most recent request', async () => {
+        // The `limit` description: `limit: N` returns the N most recent requests. The
+        // fixture's own fetch + XHR settle in either order, so a third request
+        // is made after both are captured: it is the newest.
+        await page.run(async (tabId) => {
+            await pollUntilNetworkReady(tabId);
+            await firePageFetches(tabId, [`${getBaseUrl()}/echo?tag=E2E_LAST`]);
+            await pollUntilRequestsWith(tabId, ['E2E_LAST']);
+
+            const one = await drainNetwork(tabId, { limit: 1 });
+            expect(one).toHaveLength(1);
+            expect(one[0]?.url).toContain('/echo?tag=E2E_LAST');
+        });
+    });
+});
+
+gatedDescribe('drains: read_network_requests', () => {
+    // Its own tab: its requests to other hosts would break the shared /network
+    // page's literal-host excludeHosts case, which needs every entry on the
+    // fixture's host.
     gatedIt('excludeHosts "*.foo.com" form drops every subdomain but not the apex (case-insensitive)', async () => {
         // The documented left-anchored wildcard. The page fetches /echo on two
         // subdomains and on the apex of `e2e-sub.localhost` (served by the
@@ -470,22 +501,7 @@ gatedDescribe('drains: read_network_requests', () => {
         });
     });
 
-    gatedIt('limit:1 returns the most recent request', async () => {
-        // The `limit` description: `limit: N` returns the N most recent requests. The
-        // fixture's own fetch + XHR settle in either order, so a third request
-        // is made after both are captured: it is the newest.
-        await withTab(async (tabId) => {
-            await navigateAndWait(tabId, `${getBaseUrl()}/network`, NET_DONE);
-            await pollUntilNetworkReady(tabId);
-            await firePageFetches(tabId, [`${getBaseUrl()}/echo?tag=E2E_LAST`]);
-            await pollUntilRequestsWith(tabId, ['E2E_LAST']);
-
-            const one = await drainNetwork(tabId, { limit: 1 });
-            expect(one).toHaveLength(1);
-            expect(one[0]?.url).toContain('/echo?tag=E2E_LAST');
-        });
-    });
-
+    // Its own tab: it navigates.
     gatedIt('the buffer persists across a cross-domain navigation', async () => {
         // The tool description: entries from before a navigation (including
         // cross-domain) stay readable until cleared (or the tab closes).

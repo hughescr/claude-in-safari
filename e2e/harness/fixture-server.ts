@@ -13,6 +13,11 @@
  * The routes and their on-page markers form the executable contract the
  * tool-test files assert against. Keep the markers stable: changing a marker
  * here is a breaking change for the tool tests.
+ *
+ * A page that records what tests do to it and is shared by several tests
+ * (`harness/shared-page.ts`) defines `window.__e2eReset()`, which puts it back
+ * as it loaded and returns "reset" (or, when it could not, what it left). A
+ * new recorded field must be cleared there too.
  */
 
 import { FIXTURE_BIND_HOST } from './config';
@@ -118,6 +123,26 @@ const FORM_HTML = htmlDoc(
     console.log('FORM_SUBMIT:' + json);
     window.__e2eFormSubmit = payload;
   });
+
+  // The page as it loaded: every control at its default (form.reset() fires
+  // no input/change), the mirrors and the event log empty.
+  window.__e2eReset = function () {
+    document.getElementById('form').reset();
+    mirror.textContent = '';
+    document.getElementById('result').textContent = '';
+    window.__e2eFormEvents = [];
+    delete window.__e2eFormSubmit;
+    if (document.activeElement && document.activeElement !== document.body) { document.activeElement.blur(); }
+    var state = [
+      nameEl.value,
+      document.getElementById('email').value,
+      document.getElementById('agree').checked,
+      document.getElementById('color').value,
+      document.getElementById('colors').selectedOptions.length
+    ];
+    var want = ['', '', false, 'red', 0];
+    return JSON.stringify(state) === JSON.stringify(want) ? 'reset' : 'form.reset() left ' + JSON.stringify(state);
+  };
 })();
 </script>`
 );
@@ -223,6 +248,21 @@ const CLICK_HTML = htmlDoc(
   ['mousedown', 'mousemove', 'mouseup'].forEach(function (type) {
     window.addEventListener(type, function (e) { window.__e2eDrag.push(record(e)); }, true);
   });
+
+  // The page as it loaded: counters, logs, selection, focus and scroll.
+  window.__e2eReset = function () {
+    window.__e2eClicks = 0;
+    window.__e2eDbl = 0;
+    window.__e2eCtx = 0;
+    window.__e2eMouse = [];
+    window.__e2eDrag = [];
+    countEl.textContent = '0';
+    logEl.textContent = '';
+    window.getSelection().removeAllRanges();
+    if (document.activeElement && document.activeElement !== document.body) { document.activeElement.blur(); }
+    window.scrollTo(0, 0);
+    return 'reset';
+  };
 })();
 </script>`
 );
@@ -251,6 +291,16 @@ const SCROLL_HTML = htmlDoc(
       window.__e2eMaxScrollX = window.scrollX;
     }
   }, { passive: true });
+
+  // The page as it loaded: scrolled to the origin.
+  window.__e2eReset = function () {
+    window.scrollTo(0, 0);
+    window.__e2eMaxScrollY = 0;
+    window.__e2eMaxScrollX = 0;
+    return window.scrollX === 0 && window.scrollY === 0
+      ? 'reset'
+      : 'scrollTo(0, 0) left ' + window.scrollX + ', ' + window.scrollY;
+  };
 })();
 </script>`
 );
@@ -266,6 +316,14 @@ const BATCH_HTML = htmlDoc(
   var bi = document.getElementById('bi');
   var br = document.getElementById('bresult');
   bi.addEventListener('input', function () { br.textContent = bi.value; });
+
+  // The page as it loaded: #bi and its mirror empty.
+  window.__e2eReset = function () {
+    if (document.activeElement && document.activeElement !== document.body) { document.activeElement.blur(); }
+    bi.value = '';
+    br.textContent = '';
+    return 'reset';
+  };
 })();
 </script>`
 );
@@ -373,6 +431,15 @@ const MODKEYS_HTML = htmlDoc(
       });
     }, true);
   });
+
+  // The page as it loaded: no field focused, both empty, no key recorded.
+  window.__e2eReset = function () {
+    if (document.activeElement && document.activeElement !== document.body) { document.activeElement.blur(); }
+    document.getElementById('k1').value = '';
+    document.getElementById('k2').value = '';
+    window.__e2eKeys = [];
+    return 'reset';
+  };
 })();
 </script>`
 );

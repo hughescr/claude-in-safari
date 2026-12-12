@@ -17,6 +17,16 @@ export interface PageNode {
     children:   PageNode[]
 }
 
+/**
+ * A well-formed ref no tab has ever been issued, so it is `ref_unknown`
+ * (above the ref mark), never `ref_stale`: the mark is the highest number
+ * issued in any tab, and it can never reach the largest exact integer. A
+ * fixed number, not one derived from a page's own refs: on a page shared by
+ * several tests the page's refs can be far below the mark (other tabs, and a
+ * timed-out walk's whole reserve, raise it).
+ */
+export const NEVER_ISSUED_REF = `ref_${Number.MAX_SAFE_INTEGER.toString()}`;
+
 /** Poll budget for a page that outlasted navigate's 10 s load wait. */
 export const READY_POLL = { timeoutMs: 20_000, intervalMs: 250 } as const;
 /** Poll budget for a page-side effect (listeners fire a tick after the call). */
