@@ -156,7 +156,7 @@ public entry-point per module; deeper paths are private.
    `app/Shared/Fragment.swift` that checks the golden fragments under
    `tests/contract/fragments/` (which `tests/contract/fragment-fixtures.test.ts`
    checks on the TS side). This is the cross-language drift gate.
-4. **Swift unit tests** (`xcodebuild test`, 821 tests across 40 suites) —
+4. **Swift unit tests** (`xcodebuild test`, 835 tests across 40 suites) —
    sources live under `app/Tests/{BridgeTests, SwiftIPCTests, UITests}/`,
    wired into the `ConnectorTests` xctest target via `project.yml` and the
    `ClaudeSafariConnector` scheme's `test` action. The
@@ -722,13 +722,21 @@ sandboxed-TCC permission model are documented in
   `src/extension/dom/snapshot-activity.ts`; the app groups it by tab (a
   `browser_batch` always grouped, a single call never), bounds it by
   construction — each entry at most `maxActivityEntryBytes` (600) encoded
-  bytes, the whole report at most `maxActivityBytes` (8,000), fewer entries
-  saying so through `total` / `note` — reserves its bytes in the text budget
-  BEFORE the result is fitted, and adds it, always inline, before `pageDiff`
+  bytes, the whole report at most `maxActivityBytes` (8,000): the complete
+  report when it fits, else each tab's kind from its cheapest form, fewer
+  entries saying so through `total` / `note` — reserves its bytes in the text
+  budget BEFORE the result is fitted (the `pageDiff` too, at the cheaper of
+  its inline and saved forms: `pageDiffReserve`, so the final reply holds
+  50,000), and adds it, always inline, before `pageDiff`
   (`app/ClaudeSafariConnector/PageActivity.swift`: `PageActivity.fitted`).
-  When the action throws, `runWithPageDiff` takes cursor-only hops and puts
-  the report in the error's `data` (`DispatchError.addingActivity`, fitted to
-  what `maxErrorTextBytes` leaves; a failing hop never replaces the error).
+  When the action throws a tool error, `runWithPageDiff` takes cursor-only
+  hops and puts the report in the error's `data` (`DispatchError.addingActivity`,
+  fitted to what `maxErrorTextBytes` leaves; a failing hop never replaces the
+  error, whose code, message and `requires` stay its own). Those hops are
+  diagnostic: `mayLaunch: false` (never launch Safari, send once, no retry or
+  hello re-send), all within `failureActivityDeadline` (3 s, on the injected
+  `failureActivitySleep`), and none at all after `browser_unavailable` /
+  `mailbox_timeout` (`isTransportFailure`).
   The interval is per tab, not per MCP session. Reading changes no buffer.
   See `docs/PROTOCOL.md` "Result data: console and request activity".
 - **Debug the Swift MCP server** — `app/ClaudeSafariConnector/MCPServer.swift`,

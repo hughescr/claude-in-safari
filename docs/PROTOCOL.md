@@ -893,6 +893,17 @@ file is written. In practice that is only a small `browser_batch` step that
 does not fit what is left of the budget (a result over the whole limit on
 its own would need hundreds of short top-level fields).
 
+The limit is on the final reply text, the dispatcher's own fields included.
+The [activity report](#result-data-console-and-request-activity) and the
+[page diff](#result-data-page-diff) are reserved before the result is
+fitted (the diff at the cheaper of its two forms: inline, or a saved copy's
+fields with a worst-case path), so the result is fitted into what they leave,
+and the diff then always has room for one of its forms. That one exception
+above is the only way a reply's text can run past 50,000 bytes. So a result
+that fits the limit on its own, such as a `javascript_tool` value the
+extension did not file, can still be filed by the app when the report and
+the diff take room.
+
 | Field                 | Type    | Meaning |
 |-----------------------|---------|---------|
 | `fullOutputPath`      | string  | Absolute path of the file. |
@@ -931,9 +942,11 @@ file was removed before the call returned: <path>`.
 
 **Errors.** A tool error carries no result to file, so its size is bounded
 instead, in one place (`ToolDispatcher.boundedErrorText` /
-`boundedErrorData`, `maxErrorTextBytes` = 4,000): the message, and `data`
-as JSON, are each cut at a code-point boundary to 4,000 UTF-8 bytes and end
-with `…[cut: N more bytes]`; cut `data` becomes that string. This applies to
+`boundedErrorData`, `maxErrorTextBytes` = 4,000): the message is cut at a
+code-point boundary so that it, with its `…[cut: N more bytes]` marker, is at
+most 4,000 UTF-8 bytes; `data` whose JSON is over 4,000 bytes becomes a
+string, its JSON text cut the same way so that the string's own JSON (its
+escapes and the marker included) is at most 4,000 bytes. This applies to
 a top-level error (`[code] message` text and `_meta.data`, built by
 `MCPServer.toolErrorResult`; the JSON-RPC `-32603` internal-error message
 too) and to a `browser_batch` error or stop entry's `error.message` and
@@ -1064,14 +1077,19 @@ values nested deeper than 6 levels become
 `"[Truncated]"`, cycles
 `"[Circular]"`, functions `"[Function: name]"`, bigints `"<n>n"`; dates,
 regexps and errors become strings or `{name, message}`. That serialised value
-is what is returned inline and what any file holds. The limit applies to the
+is what is returned inline and what any file holds. The extension's limit applies to the
 result actually sent, `{"result":<value>,"method":<method>}` (27 bytes more
 than the value's JSON for `eval`, 35 for `csp_fallback`): the page world
 returns a value whose own JSON is at most the limit (a cheap transfer guard),
 and the handler then checks the wrapped result with `exceedsInlineLimit` and,
-if it is over, turns it into the over-limit shape itself, so the app never
-has to file a `javascript_tool` result on its own. A result at most the limit
-is returned inline unchanged. Over it, both execution paths
+if it is over, turns it into the over-limit shape itself. A result at most the
+limit is returned by the extension unchanged; the app still files it (as its
+result's JSON, `.json`) when it does not fit what the call's
+[activity report](#result-data-console-and-request-activity) and
+[page diff](#result-data-page-diff) leave of the 50,000 bytes. A page
+expression that throws is not a tool error: the result is
+`{ "error": { "name", "message" }, "method" }`, and the activity report goes
+beside it like any result's. Over it, both execution paths
 (`method: "eval"` and `method: "csp_fallback"`) return no part of the value:
 
 ```json
@@ -1421,18 +1439,24 @@ diff, its `data` carrying the [console and request
 activity](#result-data-console-and-request-activity) report when there is
 one; cancellation propagates with no diff.
 
-**Size.** The result is fitted first ([Result data: inline result
-limit](#result-data-inline-result-limit)); `pageDiff` then goes into what is
-left of the same 50,000-byte text budget (`ToolDispatcher.attachPageDiff`),
-whatever its form (hunks, `(no changes when the call returned)`, a skip note, several tabs'
-sections), and for a batch only if the reply then stays within the
-58,000-byte batch ceiling. When it does not fit but is no larger than what a
-saved copy would add (the summary, a worst-case `pageDiffPath` and
-`pageDiffBytes`), it is sent anyway, since saving it would save nothing; in
-practice that is a single skip note or `(no changes when the call returned)`. Otherwise it is saved
-as `.txt` through the `.pageDiffs` store, and `pageDiff` becomes the
-one-line summary with `pageDiffPath` (absolute path) and `pageDiffBytes`
-(UTF-8 bytes) added. Whatever is sent is charged to the budget. For a batch
+**Size.** Before the result is fitted ([Result data: inline result
+limit](#result-data-inline-result-limit)), the diff's room is reserved in the
+same 50,000-byte text budget (`ToolDispatcher.pageDiffReserve`): the cheaper
+of its inline form and what a saved copy would add (the summary, a worst-case
+`pageDiffPath` and `pageDiffBytes`). After the result is fitted the
+reservation is given back and `pageDiff` goes into what is left
+(`ToolDispatcher.attachPageDiff`), whatever its form (hunks, `(no changes
+when the call returned)`, a skip note, several tabs' sections): inline when
+it fits, and for a batch only if the reply then stays within the 58,000-byte
+batch ceiling; inline also when it is no larger than a saved copy's fields
+(saving it would save nothing; the reservation was then this form, so it
+fits), in practice a single skip note or `(no changes when the call
+returned)`. Otherwise it is saved as `.txt` through the `.pageDiffs` store,
+and `pageDiff` becomes the one-line summary with `pageDiffPath` (absolute
+path) and `pageDiffBytes` (UTF-8 bytes) added, which fit what is left because
+the reservation was their worst case. A diff that cannot be saved becomes a
+skip note naming why, the reason cut to what is left. Whatever is sent is
+charged to the budget, and the reply's text stays within 50,000 bytes. For a batch
 this happens before the batch reply ceiling is checked, so the ceiling counts
 the `pageDiff` fields; a batch then over the ceiling is saved whole and its
 stand-in keeps them. `pageDiff`, `pageDiffPath` and `pageDiffBytes` are
@@ -1463,11 +1487,17 @@ ran:
   on a fetch, `abort()` on an XHR) is not a failure; a fetch aborted with a
   reason of the page's own rejects with that reason and is counted. Nor is a
   request that ended while its page was unloading (a link followed or a reload
-  cancels the old document's pending requests): the network shim watches the
-  window's `pagehide` (and `pageshow`, for a page restored from the
-  back/forward cache) and records such a request's `error` as `AbortError: the
-  page was unloading: <its own error>`, which `read_network_requests` also
-  shows.
+  cancels the old document's pending requests): such a request's `error` is
+  recorded as `AbortError: the page was unloading: <its own error>`, which
+  `read_network_requests` also shows. The page counts as unloading from a
+  trusted `pagehide` fired at the window until a trusted `pageshow` (a page
+  restored from the back/forward cache); a synthetic event dispatched by page
+  script, or one fired at an element, never marks it. Only a request that
+  ended with no response is rewritten: an XHR that ended by `error` with
+  status 0, or a fetch rejected with a network failure. A request that timed
+  out by its own timer (an XHR `timeout`, a `TimeoutError` such as from
+  `AbortSignal.timeout`), one the page aborted, and a fetch that threw
+  synchronously keep their own error, and a timeout is reported.
 
 Each field appears only when it has an entry; with nothing to report there
 is no field. A tab's value is `{entries, total?, note?}`: `entries` are the
@@ -1542,22 +1572,33 @@ interval shows up in this call's report, and a call can be given entries its
 own action did not cause. Each session's report covers its own interval; two
 sessions acting on one tab at the same time both report what happened.
 
-**A failed call.** A call whose action fails (a single call that throws, such
-as a `navigate` that times out or a `javascript_tool` whose page code
-throws) still gets its report, in the error's `data`, under the same field
-names and shapes (`consoleMessages` / `failedRequests`, the single-tab form):
-the call's tabs that have a cursor each get a cursor-only hop right after the
-failure (no tree walk and no diff, so a failed call has none of the page's
-snapshots), waiting at most 8 s each. The report is fitted to what
-`maxErrorTextBytes` (4,000) leaves after the error's own data, so the bound
-on error `data` never turns it into text; when no entry fits, or the data is
-not an object, there is no report. A failing hop never replaces the original
-error (the error reaches the client as it would without the report, minus the
-report); cancellation still propagates. An error that had no `data` slot
-(`mailbox_timeout`, `browser_unavailable`) gets one, with its code and
-message unchanged. A failed step of a `browser_batch` is not a failed call:
-the batch returns its stop entry, and its one report covers the batch up to
-the failure, like the diff.
+**A failed call.** A call whose action fails with a tool error (a single
+call that throws, such as a `form_input` on a stale ref, or a `navigate` to
+a URL the extension refuses) still gets its report, in the error's `data`,
+under the same field names and shapes (`consoleMessages` / `failedRequests`,
+the single-tab form): the call's tabs that have a cursor each get a
+cursor-only hop right after the failure (no tree walk and no diff, so a
+failed call has none of the page's snapshots). Those hops are diagnostic:
+each is sent at most once and never launches Safari (when Safari is not
+running nothing is sent; a send that fails is not retried and no startup
+hello re-sends it), and all of them together get at most 3 s
+(`ToolDispatcher.failureActivityDeadline`); a hop still running then is
+abandoned. After a failure that says Safari or the channel to it is gone or
+stuck (`browser_unavailable`, `mailbox_timeout`, such as a `navigate` that
+times out) no hop is sent at all, so such an error has no report. The report
+is fitted to what `maxErrorTextBytes` (4,000) leaves after the error's own
+data, so the bound on error `data` never turns it into text. When no entry
+fits, a kind still appears as `entries: []` with `total` and `note`, if that
+fits; when not even that fits, or the data is not an object, there is no
+report. A failing or abandoned hop never replaces the original error, and the
+error's code, message and `requires` are always its own (the error reaches
+the client as it would without the report, minus the report); cancellation
+still propagates. An error that had no `data` slot gets one. A
+`javascript_tool` whose page expression throws does not fail: its result is
+`{ error: { name, message }, method }`, and the report goes beside it, as for
+any result. A failed step of a `browser_batch` is not a failed call: the
+batch returns its stop entry, and its one report covers the batch up to the
+failure, like the diff.
 
 **Edge cases.** The buffers outlive navigation, so a page the action loaded
 is reported (the diff is skipped, the report is not). A tab closed by the
@@ -1578,22 +1619,26 @@ non-ASCII included, with the field names):
   an entry over it has its longest strings (`text`, `url`, `error`) cut, on a
   character boundary, to the most that fits, `…` marking a cut.
 - **Per reply**, over every tab and both kinds, at most 8,000 bytes
-  (`ToolDispatcher.maxActivityBytes`). When the entries do not fit, each kind
-  of each tab shows fewer of them: they are added one at a time in rounds (in
-  tab order, console before requests), and a kind that shows fewer than were
-  recorded says so with `total` (how many were recorded) and `note` (`first N
-  shown; use read_console_messages for the rest`, or `none shown; use …`).
-  When the tabs are so many that even a kind with no entry does not fit, the
-  last tabs' items of that kind are replaced by one summary item: `entries`
-  empty, `tabId` of the first of those tabs, `total` the sum of theirs, and
-  `note` `none shown for this tab and N more; use … for each`. A report that
-  fits nothing (an error's `data` with no room) is left out.
+  (`ToolDispatcher.maxActivityBytes`). The complete report is sent when it
+  fits. Otherwise each kind of each tab starts from its cheapest form (no
+  entries with `total` and `note`, or the fewest entries that cost no more,
+  such as one short entry that needs neither), and entries are added one at a
+  time in rounds (in tab order, console before requests); a kind that shows
+  fewer than were recorded says so with `total` (how many were recorded) and
+  `note` (`first N shown; use read_console_messages for the rest`, or `none
+  shown; use …`). When the tabs are so many that even those cheapest forms do
+  not fit, the last tabs' items of that kind are replaced by one summary item:
+  `entries` empty, `tabId` of the first of those tabs, `total` the sum of
+  theirs, and `note` `none shown for this tab and N more; use … for each`. A
+  report that fits nothing (an error's `data` with no room even for that) is
+  left out.
 
 The fields are measured and reserved in the reply's text budget before the
 result is fitted (`ToolDispatcher.postProcess`), so the result is fitted into
 what is left of the 50,000 bytes and the reply stays within them: a result
 that no longer fits is filed as usual and the fields stay inline beside the
-file fields. A `pageDiff` gets what is left after both. They are dispatcher
+file fields. The `pageDiff` is reserved beside them (see [Result data: page
+diff](#result-data-page-diff)), so it too fits what is left. They are dispatcher
 fields: a filed result, and a batch saved whole (whose stand-in is at most the
 8,000 bytes plus its own fields, however many tabs the batch read), keep
 them. The data is what `read_console_messages` and `read_network_requests`
@@ -1647,7 +1692,7 @@ graceful failures or partial results rather than wire-level errors.
 | **A page the extension cannot script (e.g. a bare-host redirect step)** | `navigate` (and the next DOM-reading or page-acting call on that tab) | Navigating to a *bare-host* URL with no path (e.g. `navigate({url: "https://dashboard.cloudflare.com"})`) can resolve onto a server-side interstitial or an out-of-process redirect that the WebKit content script cannot bind to. `navigate` itself returns `{ok: true, ...}` — the top-level frame loaded — but the *next* call that runs the extension's script in that tab (`read_page`, `find`, `get_page_text`, `javascript_tool`, `form_input`, `computer` page work) fails. Every such failure for a tab that still exists is one `internal_error`, built in one place (`callExecuteScript`, `src/shared/execute-script.ts`; a missing tab is still `tab_not_found`): `<tool>: Safari would not run the extension's script in tab N (<Safari's message>). The tab may show a page extensions cannot script (a browser page, an error page or a redirect step); navigate it to an ordinary page (for a bare host, a path under it, e.g. /login) and retry.` The connector does NOT auto-detect-and-retry: the failure surfaces only on the follow-up call, not at `navigate` time, and `navigate` only waits for the load (see "`navigate` load wait"), it does not probe the frame. **Workaround:** prefer the canonical *path-prefixed* URL — `https://dashboard.cloudflare.com/login` rather than the bare host — or re-`navigate` to a path under the same host (e.g. `/login`, `/home`) and retry. |
 | **Bg-page unload — best-effort persistence**  | All `ref`-based tools, `read_console_messages`, `read_network_requests` | Safari may unload the nonpersistent background page during idle periods. Refs themselves live in the page and are unaffected. The bg page persists the buffer state to `chrome.storage.local` on every mutation (debounced, ~1.5 s window) and on explicit flush triggers (native-port disconnect, `tabs.onRemoved`, `runtime.onSuspend`). The ref mark (one number for all tabs, `csc:refhwm:v1`) is not debounced: `find` / `read_page` write it through before returning and fail with `internal_error` when the write fails or does not finish within 4 s, so a number is never visible to the model before the mark covering it is stored (see "Allocation is serialised" under [`ref_id` namespace](#ref_id-namespace)). On wake-up, the bg page reads those snapshots back (`hydrateBackgroundState`; tool requests wait for it, at most 5 s). A narrow window exists where buffer mutations written after the last flush but before unload are lost — this is a best-effort persistence model. A number can be issued twice only if the bg page unloads at a bad moment: (1) a call whose mark write failed leaves numbers in its page that were never returned; if the unload comes before a later write stores a mark above them, the restored mark is below them, so another tab can be given the same numbers while that page still holds its own (a ref consumer that sees a higher counter writes it without waiting, which narrows but does not close that window); (2) a write that timed out may still land after a later, higher one, lowering the stored mark until the background writes the higher mark again, which it does as soon as the late write reports; (3) the bg page unloads (or is killed) in the middle of a `find` / `read_page` turn, after the injected call numbered elements in its page and before the mark covering them was stored (no ref from that turn was returned): the restored mark is below numbers that page holds. This includes the app re-sending the request to the restarted bg page: the re-sent call is given the restored, lower mark. In that same page it reissues nothing (the registry numbers above its own counter, and not at all once that counter is at or above the call's ceiling, in which case `find` leaves the matches out with `truncated` and `read_page` stops truncated), and its reply's counter raises the mark, stored before any ref is returned; but until a call in that tab reports the page's counter, a call in another tab can be given the restored mark and issue numbers that page already holds. No lease is written before the injected call runs (it would make ref numbers jump by `read_page`'s reserve, 106,484, after every bg-page unload), so this window stays open. **What the buffer snapshot holds:** console entries in full, and network entries *without* request or response bodies (`requestBody` strings, `responseBody`, and their `requestTruncated` / `responseTruncated` flags are dropped; a `requestBody` of `null`, meaning no body was sent, is kept). After a bg-page restart `read_network_requests` therefore returns restored entries with URL, status, headers and timing but no bodies — the same shape as `details: "headers"` / `"none"`; entries captured since the restart still carry bodies, as does everything while the page stays loaded. The snapshot is also capped at 4 MB (`DEFAULT_MAX_BYTES`) of serialized JSON: when it would be larger, the oldest entries across all tabs and both channels are dropped from the persisted copy (never from the live buffers), so the write fits Safari's 10 MB `storage.local` quota alongside the other keys. If a write is nevertheless rejected for quota (Safari does not credit the value being replaced against the quota, so a key already near the quota can never be overwritten), the bg page removes the stored value, then retries once with a snapshot pruned to at most half the rejected size; if that retry also fails, the key stays removed rather than keeping stale oversized data. Additionally, `gif_creator` recording state is not persisted (the encoder worker and a GIF of up to 50 MB do not fit the `storage.local` per-extension quota); an in-progress recording is silently abandoned on bg-page unload. |
 | **Element adopted into a same-origin iframe keeps its ref** | All `ref`-based tools | The registry is per document and walks only the top frame, but a ref names the element object. An element moved into a same-origin iframe with `adoptNode` still resolves by its ref (it is connected, in another document); its coordinates are then relative to the iframe, not the top-frame viewport. |
-| **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). Safari counts as running while the running-application list has it; when the list is empty, while the Safari process the app saw last is alive (`kill(pid, 0)`) and the kernel names it `Safari` (a live pid whose name the kernel does not give counts as gone or not Safari, as does one named otherwise; only when the kernel refuses to name processes at all, the lookup's `errno` logged once, does a live pid count by itself); and otherwise while the kernel's process table (`sysctl` `KERN_PROC`) has a process named `Safari` (`RunningApplicationProbe`). The list alone can leave a running Safari out for a moment while another process checks out of Launch Services (such as an `osascript` that sent an Apple Event, as it exits). If the process table cannot be read, an empty list with no live remembered pid reads as not running. The first answer from each source is logged once at `notice` (subsystem `com.rungie.claude-in-safari`, category `RunningApplicationProbe`). The native input paths read Safari's pid through the same probe. A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
+| **Cold-launch: first tool call may take 8–15 s**    | All tools routed via `dispatchMessage` (most tools)     | When Safari is not running, `dispatchMessage` returns an error on the first attempt. The dispatcher then opens Safari via `NSWorkspace`, waits up to **15 s** for the extension background page to send its proactive startup Hello (any startup Hello since the failed send, including one that arrived before the wait began), and then retries `dispatchMessage` up to **3 total attempts** inside `launchSafariAndRetryDispatch`. Between attempts a jittered sleep of **100–200 ms** is inserted; each attempt after the first is preceded by a short (up to **500 ms**) wait for a startup Hello since the previous failed attempt (non-fatal if it times out — the dispatch proceeds regardless). When the dispatcher finds Safari not running before the first send, its cold-launch pre-check also launches Safari and waits up to **25 s** for a startup Hello (any since just before it checked whether Safari was running, including one that arrived before the wait began) before the very first `dispatchMessage` call (separate from the retry path). Safari counts as running while the running-application list has it; when the list is empty, while the Safari process the app saw last is alive (`kill(pid, 0)`) and the kernel names it `Safari` (one it names otherwise is not Safari, and one it has no entry for is gone); and otherwise, also when that pid's one-process name lookup fails (a transient `EINTR`, say), while the kernel's table of the user's processes (`sysctl` `KERN_PROC_UID`) has a process named `Safari`, the remembered pid preferred, so a pid reused by another program never counts (`RunningApplicationProbe`). Only when that table cannot be read and the remembered pid is alive but could not be named does Safari count as running by liveness alone (logged once at `notice`); its pid is then unverified and never given to native input: keyboard actions fail with `browser_unavailable` (`Safari's process could not be identified …`) and the mouse fast path's predicate misses, so it falls back to synthetic events. The list alone can leave a running Safari out for a moment while another process checks out of Launch Services (such as an `osascript` that sent an Apple Event, as it exits). If the process table cannot be read, an empty list with no live remembered pid reads as not running. The first answer from each source is logged once at `notice` (subsystem `com.rungie.claude-in-safari`, category `RunningApplicationProbe`). The native input paths read Safari's pid through the same probe. A startup Hello that arrives after a request was sent re-sends it (at most twice; see "Sending" under Fragment layer). Total cold-launch round-trip is typically 8–15 s; subsequent calls on a warm Safari session are unaffected. Worst-case retry overhead on top of the 15 s initial launch wait: ~1.3 s (2 jitter sleeps × ~150 ms + 2 readiness re-checks × 500 ms). If the extension is not installed or not enabled the 25 s primary-path wait and all retry attempts time out, and the tool returns `browser_unavailable`. |
 | **Viewport coordinates assume page zoom = 100%**    | `computer` (`left_click`, `right_click`, `double_click`, `triple_click`, `left_click_drag`) | The viewport pixel coordinates the model supplies (and the ones it reads back from `read_page` / `find` element rects) are CSS pixels at the page's native zoom level. Mouse actions use `document.elementFromPoint(x, y)` and dispatch at the client coordinate, so the coordinate space is always the viewport (CSS pixels). Zoom level affects element positions but `elementFromPoint` operates in CSS pixels, so the coordinate supplied must match what `getBoundingClientRect()` returns (i.e. coordinates at the page's current zoom level). |
 | **JS resolve hop required for native dispatch paths** | `computer` (type, key, mouse fast-path) | The Swift dispatcher makes a JS `_resolveOnly` hop into the target tab's content world for two distinct purposes. (1) **Keyboard** (`type`, `key`): looks up the target tab's URL for `setSafariWindowFront(matchingTabURL:)`; required because a sandboxed macOS app cannot use Accessibility APIs to read another process's window geometry. If the hop fails, the dispatcher proceeds with input synthesis anyway — events still reach Safari via postToPid, just possibly to the wrong window in multi-window sessions. (2) **Mouse fast-path** (`left_click`, `right_click`, `double_click`, `triple_click`, `hover`, `scroll`): translates viewport coordinates to screen coordinates (by reading `window.screenX/Y` + chrome insets) and fetches the target tab URL for window-key verification. If this hop fails the fast-path gate misses and the tool falls back to the JS synthetic path. |
 | **`browser_batch` halts on first failure; `stoppedAt` reports where** | `browser_batch` | The batch executes actions sequentially and halts on the first failure, but the two failure kinds surface differently. A **runtime `ok: false` sub-action** breaks the batch at that entry: the failing entry IS recorded in the `results` array and the envelope carries `stoppedAt: number` (0-indexed position of the action where execution halted). By contrast, an **unknown sub-tool** fails the ENTIRE batch at the TOP LEVEL before any step runs (every name is checked first, so no step has acted): the reply is a tool error (`isError: true`, `_meta.code: "unknown_tool"`, `_meta.data: {tool, actionIndex}`) with NO `results` array and NO `stoppedAt` — the unknown tool is NOT recorded as a per-item `results` entry. For the runtime-failure case, `stoppedAt` is present **only when the batch did not run all actions to completion**, and when every action returns `ok: true` the field is absent. Use `stoppedAt` to recover and retry from the failing step without re-parsing the `results` tail for the boundary. |

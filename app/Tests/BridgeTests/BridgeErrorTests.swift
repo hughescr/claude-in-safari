@@ -30,6 +30,7 @@ final class BridgeErrorTests: XCTestCase {
 
     func testSafariNotRunningMapsToBrowserUnavailable() {
         XCTAssertEqual(BridgeError.safariNotRunning.errorCode, "browser_unavailable")
+        XCTAssertEqual(BridgeError.safariProcessUnverified.errorCode, "browser_unavailable")
     }
 
     func testDescriptionsAreNonEmpty() {
@@ -40,6 +41,7 @@ final class BridgeErrorTests: XCTestCase {
             .unsupportedKey("zz"),
             .invalidInput("nope"),
             .safariNotRunning,
+            .safariProcessUnverified,
         ]
         for err in cases {
             XCTAssertFalse(err.description.isEmpty, "\(err) has empty description")

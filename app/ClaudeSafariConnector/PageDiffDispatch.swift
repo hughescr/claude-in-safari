@@ -280,26 +280,67 @@ extension ToolDispatcher {
         return (result, report, activity)
     }
 
+    /// How long, in all, the diagnostic hops after a failed action may take:
+    /// 3 s, over every tab. They are sent with `mayLaunch: false` (once,
+    /// never launching Safari, no retry), each waits at most this long for
+    /// its response, and whatever is still running when it has passed is
+    /// abandoned (no report).
+    static let failureActivityDeadline: TimeInterval = 3
+
+    /// Whether the action's `error` says Safari or the channel to it is gone
+    /// or stuck (`browser_unavailable`, `mailbox_timeout`): then no
+    /// diagnostic hop is sent, since it could only wait for the same failure.
+    static func isTransportFailure(_ error: DispatchError) -> Bool {
+        error.code == .browserUnavailable || error.code == .mailboxTimeout
+    }
+
     /// `error` (the action's) with the activity report of the tabs that have
     /// a cursor in its `data`, under the same field names a result uses: a
-    /// cursor-only hop per tab (`takeActivity`, at most `snapshotTimeout`
-    /// each; no tree walk), reported for the interval up to now. The report
-    /// is fitted to what is left of `maxErrorTextBytes` after the error's own
-    /// data, the size `boundedErrorData` allows, so the bound never turns it
-    /// into text. A hop that fails gives no report; the original error is
-    /// always the one thrown, whatever happens here, except for cancellation,
-    /// which propagates.
+    /// cursor-only hop per tab (`takeActivity`, no tree walk; `mayLaunch:
+    /// false`), all of them within `failureActivityDeadline`, reported for
+    /// the interval up to now. No hop is sent after a transport failure
+    /// (`isTransportFailure`). The report is fitted to what is left of
+    /// `maxErrorTextBytes` after the error's own data, the size
+    /// `boundedErrorData` allows, so the bound never turns it into text. A
+    /// hop that fails or runs out of time gives no report; the original
+    /// error, with its code, message and `requires`, is always the one
+    /// thrown, whatever happens here, except for cancellation, which
+    /// propagates.
     private func errorWithActivity(_ error: DispatchError, cursors: [(tabId: Int64, cursor: JSONValue)],
                                    isBatch: Bool) async throws -> DispatchError {
-        guard !cursors.isEmpty else { return error }
-        var hops: [Int64: HopActivity] = [:]
-        for (tabId, cursor) in cursors {
-            hops[tabId] = try await takeActivity(tabId: tabId, since: cursor)
-        }
+        guard !cursors.isEmpty, !Self.isTransportFailure(error),
+              let hops = try await failureActivityHops(cursors) else { return error }
         guard let activity = Self.pageActivity(tabs: cursors.map(\.tabId), hops: hops, grouped: isBatch) else { return error }
         let ownBytes = error.data.map { MCPServer.jsonData($0).count } ?? "{}".utf8.count
         let room = min(activityByteLimit, Self.maxErrorTextBytes - ownBytes)
         return error.addingActivity(activity.fitted(limit: room))
+    }
+
+    /// The cursor-only hops of `errorWithActivity`, raced against
+    /// `failureActivityDeadline` on `failureActivitySleep`: their answers,
+    /// or nil when the deadline came first (the hops are then cancelled).
+    /// Cancellation of the call propagates.
+    private func failureActivityHops(_ cursors: [(tabId: Int64, cursor: JSONValue)]) async throws -> [Int64: HopActivity]? {
+        let deadline = Self.failureActivityDeadline
+        let sleep = failureActivitySleep
+        return try await withThrowingTaskGroup(of: [Int64: HopActivity]?.self) { group in
+            group.addTask {
+                var hops: [Int64: HopActivity] = [:]
+                for (tabId, cursor) in cursors {
+                    hops[tabId] = try await self.takeActivity(tabId: tabId, since: cursor, timeout: deadline, mayLaunch: false)
+                }
+                return hops
+            }
+            group.addTask {
+                try await sleep(UInt64(deadline * 1_000_000_000))
+                try Task.checkCancellation()
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { return nil }
+            if first == nil { pageDiffLogger.info("activity hops after a failed action ran out of time") }
+            return first
+        }
     }
 
     /// The "after" hops: a snapshot hop (carrying `_activitySince`) for each
@@ -449,35 +490,55 @@ extension ToolDispatcher {
         ]
     }
 
+    /// What `report` costs in the reply's text in its two forms: inline
+    /// (`pageDiff` as is) and saved (the fields a saved copy adds, with a
+    /// worst-case path).
+    private func pageDiffCosts(_ report: PageDiffReport) -> (inline: Int, standIn: Int) {
+        let inline = Self.fieldBytes(["pageDiff": .string(report.text)])
+        let standIn = Self.fieldBytes(Self.savedDiffFields(
+            report, path: worstCaseSavePath(label: "pageDiff", store: pageDiffStore), bytes: report.text.utf8.count))
+        return (inline, standIn)
+    }
+
+    /// The text bytes to reserve for `report` before the result is fitted:
+    /// the cheaper of its two forms (`pageDiffCosts`), so that once the
+    /// reservation is given back `attachPageDiff` always has room for one of
+    /// them. 0 with no report.
+    func pageDiffReserve(_ report: PageDiffReport?) -> Int {
+        guard let report else { return 0 }
+        let costs = pageDiffCosts(report)
+        return min(costs.inline, costs.standIn)
+    }
+
     /// Put the diff into the processed `result` (an object; anything else is
-    /// returned unchanged), after the result itself was fitted. Every form
+    /// returned unchanged), after the result itself was fitted and the diff's
+    /// reservation (`pageDiffReserve`) given back to `budget`. Every form
     /// (hunks, `(no changes)`, a skip note, several tabs' sections) is treated
-    /// alike, like a result in `fitText`: sent as `pageDiff` when it fits
-    /// what is left of the reply's text `budget` (and, for a batch, keeps the
-    /// reply within `batchReplyCeiling`); else, when it is no larger than the
-    /// fields a saved copy would add (with a worst-case path), sent anyway
-    /// since saving it would save nothing; else saved as `.txt` through
-    /// `pageDiffStore` in this call's scope, and `pageDiff` is its one-line
-    /// summary with `pageDiffPath` and `pageDiffBytes`. A diff that cannot be
-    /// saved becomes a skip note naming why. Whatever is sent is charged to
-    /// `budget`.
+    /// alike: sent as `pageDiff` when it fits what is left of the reply's text
+    /// `budget` (and, for a batch, keeps the reply within `batchReplyCeiling`),
+    /// or when it is no larger than a saved copy's fields (saving it would
+    /// save nothing; the reservation was then this form, so it fits the
+    /// budget, and a batch over the ceiling is saved whole anyway); else
+    /// saved as `.txt` through `pageDiffStore` in this call's scope, and
+    /// `pageDiff` is its one-line summary with `pageDiffPath` and
+    /// `pageDiffBytes`, which fit what is left because the reservation was
+    /// their worst case. A diff that cannot be saved becomes a skip note
+    /// naming why, its reason cut to what is left (dropped when even the note
+    /// alone does not fit). Whatever is sent is charged to `budget`.
     func attachPageDiff(_ report: PageDiffReport?, to result: JSONValue, toolName: String,
                         scope: SavedOutputStore.CallScope, budget: inout InlineTextBudget) -> JSONValue {
         guard let report, case var .object(fields) = result else { return result }
-        let inline: [String: JSONValue] = ["pageDiff": .string(report.text)]
-        let inlineCost = Self.fieldBytes(inline)
+        let costs = pageDiffCosts(report)
         var candidate = fields
-        candidate.merge(inline) { $1 }
-        let fitsBudget = inlineCost <= budget.limit - budget.used
+        candidate["pageDiff"] = .string(report.text)
+        let fitsBudget = costs.inline <= budget.room
         let fitsReply = toolName != Self.batchToolName
             || MCPServer.replyTextBytes(toolName: toolName, result: .object(candidate)) <= batchReplyCeiling
-        let bytes = report.text.utf8.count
-        let standInCost = Self.fieldBytes(Self.savedDiffFields(
-            report, path: worstCaseSavePath(label: "pageDiff", store: pageDiffStore), bytes: bytes))
-        if (fitsBudget && fitsReply) || inlineCost <= standInCost {
-            budget.charge(inlineCost)
+        if (fitsBudget && fitsReply) || costs.inline <= costs.standIn {
+            budget.charge(costs.inline)
             return .object(candidate)
         }
+        let bytes = report.text.utf8.count
         let added: [String: JSONValue]
         do {
             let url = try pageDiffStore.save(Data(report.text.utf8), stem: "pageDiff-\(pageDiffStore.nowMilliseconds)",
@@ -486,11 +547,29 @@ extension ToolDispatcher {
         } catch {
             let reason = (error as? SavedOutputStore.SaveError)?.message ?? String(describing: error)
             pageDiffLogger.error("page diff not saved: \(reason, privacy: .public)")
-            added = ["pageDiff": .string(PageDiff.skipped(
-                "the diff (\(PageDiff.grouped(bytes)) bytes) is over the reply-text limit and could not be saved: \(reason)"))]
+            added = ["pageDiff": .string(Self.unsavedDiffNote(bytes: bytes, reason: reason, room: budget.room))]
         }
         budget.charge(Self.fieldBytes(added))
         fields.merge(added) { $1 }
         return .object(fields)
+    }
+
+    /// The skip note of a diff of `bytes` bytes that could not be saved, its
+    /// `reason` cut on a character boundary (`…` marking a cut) so that the
+    /// `pageDiff` field costs at most `room`; without the reason when even
+    /// the note alone does not fit.
+    private static func unsavedDiffNote(bytes: Int, reason: String, room: Int) -> String {
+        func note(_ why: String) -> String {
+            PageDiff.skipped("the diff (\(PageDiff.grouped(bytes)) bytes) is over the reply-text limit and could not be saved"
+                + (why.isEmpty ? "" : ": \(why)"))
+        }
+        func cost(_ text: String) -> Int { fieldBytes(["pageDiff": .string(text)]) }
+        if cost(note(reason)) <= room { return note(reason) }
+        var low = 0, high = reason.count
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if cost(note(String(reason.prefix(middle)) + "…")) <= room { low = middle } else { high = middle - 1 }
+        }
+        return low == 0 ? note("") : note(String(reason.prefix(low)) + "…")
     }
 }

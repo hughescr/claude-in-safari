@@ -190,7 +190,16 @@ final class PageDiffDispatchTests: XCTestCase {
         dispatcher.pageReadStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
         dispatcher.pageDiffStore.directoryOverride = tmpDir.appendingPathComponent("page-diffs")
         dispatcher.pageDiffStore.nowOverride = Date(timeIntervalSince1970: 1_700_000_000)
+        dispatcher.failureActivitySleep = Self.untilCancelled
         return dispatcher
+    }
+
+    /// A sleep that returns only by throwing when its task is cancelled: the
+    /// diagnostic-hop deadline never passes unless a test says so.
+    static let untilCancelled: @Sendable (UInt64) async throws -> Void = { _ in
+        let stream = AsyncStream<Never> { _ in }
+        for await _ in stream {}
+        throw CancellationError()
     }
 
     private let checkbox = [
@@ -747,6 +756,88 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(pageDiff(result).map { $0.hasSuffix("saved to pageDiffPath, a temporary file]") }, true)
     }
 
+    /// The reviewer's case: a `javascript_tool` result that exactly fills
+    /// what one console warning leaves of 50,000 bytes, on a page the call
+    /// did not change. The diff's `(no changes …)` is reserved before the
+    /// result is fitted, so the result is filed and the final reply text,
+    /// diff included, stays within the limit.
+    func testDiffReservedBeforeTheResult_replyHoldsTheLimit() async throws {
+        let warning: JSONValue = .object(["entries": .array([.object(["level": .string("warn"), "text": .string("w")])])])
+        let activityCost = ToolDispatcher.fieldBytes(["consoleMessages": warning])
+        let empty = MCPServer.jsonData(.object(["result": .string(""), "method": .string("eval")])).count
+        let pad = ToolDispatcher.maxInlineTextBytes - activityCost - empty
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": warning]
+        fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "x", count: pad)), "method": .string("eval")])
+        let result = try await makeDispatcher(fake).call(name: "javascript_tool", params: .object([
+            "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)]))
+        XCTAssertEqual(pageDiff(result), "(no changes when the call returned)")
+        XCTAssertEqual(field(result, "consoleMessages"), warning)
+        XCTAssertNotNil(field(result, "fullOutputPath"), "the result no longer fits beside the reserved diff")
+        XCTAssertLessThanOrEqual(ToolDispatcher.replyTextBytes(of: result), ToolDispatcher.maxInlineTextBytes)
+    }
+
+    /// A large diff after a result that fills the budget: its saved form's
+    /// fields were reserved, so the reply with `pageDiffPath` stays within
+    /// the limit; a result one reservation smaller is sent whole.
+    func testSavedDiffFieldsAreReserved_replyHoldsTheLimit() async throws {
+        let big = (0..<400).map { "  {\"refId\":\"ref_\($0)\",\"name\":\"line \($0) \(String(repeating: "w", count: 100))\"}" }
+        var changed = big
+        for index in stride(from: 0, to: 400, by: 2) { changed[index] += " " }
+        func run(pad: Int) async throws -> JSONValue {
+            let fake = FakeExtension([7: [.page(Page(lines: big)), .page(Page(lines: changed))]])
+            fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "x", count: pad)), "method": .string("eval")])
+            return try await makeDispatcher(fake).call(name: "javascript_tool", params: .object([
+                "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)]))
+        }
+        let empty = MCPServer.jsonData(.object(["result": .string(""), "method": .string("eval")])).count
+        for (pad, filed) in [(ToolDispatcher.maxInlineTextBytes - empty, true), (ToolDispatcher.maxInlineTextBytes - empty - 400, false)] {
+            let result = try await run(pad: pad)
+            XCTAssertNotNil(field(result, "pageDiffPath"), "pad \(pad)")
+            XCTAssertEqual(field(result, "fullOutputPath") != nil, filed, "pad \(pad)")
+            XCTAssertLessThanOrEqual(ToolDispatcher.replyTextBytes(of: result), ToolDispatcher.maxInlineTextBytes, "pad \(pad)")
+        }
+    }
+
+    /// A diff that cannot be saved is a skip note whose reason is cut to what
+    /// is left, so the reply still holds the limit.
+    func testUnsavedDiffNote_isCutToWhatIsLeft() async throws {
+        let big = (0..<400).map { "  {\"refId\":\"ref_\($0)\",\"name\":\"line \($0) \(String(repeating: "w", count: 100))\"}" }
+        let fake = FakeExtension([7: [.page(Page(lines: big)), .page(Page(lines: big.map { $0 + " " }))]])
+        let empty = MCPServer.jsonData(.object(["result": .string(""), "method": .string("eval")])).count
+        fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "x", count: 1_000 - empty - 150)),
+                                                    "method": .string("eval")])
+        let dispatcher = try makeDispatcher(fake)
+        dispatcher.inlineTextLimit = 1_000
+        dispatcher.pageDiffStore.simulatedWriteErrnoForTest = ENOSPC
+        let result = try await dispatcher.call(name: "javascript_tool", params: .object([
+            "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)]))
+        let note = try XCTUnwrap(pageDiff(result))
+        XCTAssertTrue(note.hasPrefix("[diff skipped: the diff ("), note)
+        XCTAssertNil(field(result, "pageDiffPath"))
+        XCTAssertLessThanOrEqual(ToolDispatcher.replyTextBytes(of: result), 1_000)
+    }
+
+    /// The batch ceiling holds the same way: a batch whose one step fills
+    /// the budget, with a diff and a report, is within 58,000 bytes.
+    func testBatch_diffAndActivityReserved_replyHoldsTheCeiling() async throws {
+        let warning: JSONValue = .object(["entries": .array([.object(["level": .string("warn"), "text": .string("w")])])])
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": warning]
+        fake.results["javascript_tool"] = .object(["result": .string(String(repeating: "x", count: 49_800)), "method": .string("eval")])
+        let step: JSONValue = .object(["name": .string("javascript_tool"), "input": .object([
+            "action": .string("javascript_exec"), "text": .string("1"), "tabId": .int(7)])])
+        let result = try await makeDispatcher(fake).call(name: "browser_batch", params: .object(["actions": .array([step])]))
+        XCTAssertNotNil(field(result, "pageDiff"))
+        XCTAssertNotNil(field(result, "consoleMessages"))
+        XCTAssertLessThanOrEqual(MCPServer.replyTextBytes(toolName: "browser_batch", result: result),
+                                 ToolDispatcher.maxBatchReplyTextBytes)
+        XCTAssertLessThanOrEqual(MCPServer.replyTextBytes(toolName: "browser_batch", result: result),
+                                 ToolDispatcher.maxInlineTextBytes, "the step was fitted into what the diff and report left")
+    }
+
     /// The result itself is filed, and its diff fields stay in the reply.
     func testFiledResult_keepsTheDiffFields() async throws {
         let fake = FakeExtension([7: [.page(Page(lines: checkbox)), .page(Page(lines: checked))]])
@@ -949,6 +1040,48 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(ToolDispatcher.pageActivity(tabs: [12, 15], hops: [15: .init(.object(["consoleMessages": .object(boom)]))],
                                                    grouped: false),
                        ToolDispatcher.PageActivity(tabs: [.init(tabId: 15, fields: ["consoleMessages": .object(boom)])], grouped: false))
+    }
+
+    /// The reviewer's case: 100 tabs, each with one short warning, fit the
+    /// bound in full (about 5,300 bytes), so they are sent in full rather
+    /// than summarised; when they do not fit, each tab's kind starts from its
+    /// cheapest form (here the one short entry, cheaper than `total` and
+    /// `note`), so more tabs are listed than with the empty form.
+    func testActivity_manyTabs_completeReportFirst_thenCheapestForms() {
+        let warn: JSONValue = .object(["entries": .array([.object(["level": .string("warn"), "text": .string("w")])])])
+        let activity = ToolDispatcher.PageActivity(
+            tabs: (1...100).map { .init(tabId: Int64($0), fields: ["consoleMessages": warn]) }, grouped: true)
+        let complete: [String: JSONValue] = ["consoleMessages": .array((1...100).map { tab in
+            guard case var .object(obj) = warn else { return warn }
+            obj["tabId"] = .int(Int64(tab))
+            return .object(obj)
+        })]
+        XCTAssertLessThan(ToolDispatcher.fieldBytes(complete), ToolDispatcher.maxActivityBytes)
+        XCTAssertEqual(activity.fitted(limit: ToolDispatcher.maxActivityBytes), complete)
+
+        let tight = activity.fitted(limit: 3_000)
+        XCTAssertLessThanOrEqual(ToolDispatcher.fieldBytes(tight), 3_000)
+        guard case let .array(list)? = tight["consoleMessages"] else { return XCTFail("shape: \(tight)") }
+        let listed = list.filter { if case let .object(o) = $0 { return o["note"] == nil } else { return false } }
+        XCTAssertGreaterThan(listed.count, 40, "tabs shown in their cheapest form: one entry, no note")
+        guard case let .object(summary)? = list.last else { return XCTFail("no summary") }
+        XCTAssertEqual(summary["entries"], .array([]))
+        XCTAssertEqual(summary["total"], .int(Int64(100 - listed.count)))
+    }
+
+    /// An error with room for no entry still reports the kind with `entries:
+    /// []`, `total` and `note` when that fits; with no room even for that,
+    /// nothing.
+    func testActivity_noEntryFits_kindStaysWithTotalAndNote() {
+        let bulky = ToolDispatcher.boundedActivityEntry(.object(["level": .string("warn"),
+                                                                  "text": .string(String(repeating: "\u{1}🍎\"\\", count: 60))]))
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(bulky).count, ToolDispatcher.maxActivityEntryBytes)
+        let activity = ToolDispatcher.PageActivity(
+            tabs: [.init(tabId: 1, fields: ["consoleMessages": .object(["entries": .array([bulky])])])], grouped: false)
+        XCTAssertEqual(activity.fitted(limit: 100), ["consoleMessages": .object([
+            "entries": .array([]), "total": .int(1), "note": .string("none shown; use read_console_messages")
+        ])])
+        XCTAssertEqual(activity.fitted(limit: 20), [:])
     }
 
     // MARK: - Activity report size
@@ -1192,8 +1325,8 @@ final class PageDiffDispatchTests: XCTestCase {
         XCTAssertEqual(fake.activitySinceSent, [.string("cursor-1")])
     }
 
-    /// An error with no data gets an object of the report; one whose code
-    /// is not a `toolError` keeps its code and message.
+    /// An error with no data gets an object of the report, keeping its code,
+    /// message and `requires`.
     func testActivity_failedCall_errorWithoutData_andOtherErrorKinds() async throws {
         let fake = FakeExtension([:])
         fake.cursors = true
@@ -1206,15 +1339,65 @@ final class PageDiffDispatchTests: XCTestCase {
             XCTAssertEqual(error.data, .object(["consoleMessages": twoErrors]))
             XCTAssertEqual(error.requires, "native_bridge")
         }
-        fake.failures["navigate"] = .mailboxTimeout("Tool navigate did not respond within 30s")
+    }
+
+    /// After a transport failure (`mailbox_timeout`, `browser_unavailable`)
+    /// no diagnostic hop is sent: it could only wait for the same failure.
+    /// The error is thrown exactly as it was.
+    func testActivity_failedCall_transportFailure_sendsNoHop() async throws {
+        let failures: [ToolDispatcher.DispatchError] = [
+            .mailboxTimeout("Tool navigate did not respond within 30s"),
+            .browserUnavailable("Mailbox receive failed: gone"),
+            .toolError(.browserUnavailable, "Safari is not running. Launch Safari and try again.", "native_bridge", nil)
+        ]
+        for failure in failures {
+            let fake = FakeExtension([:])
+            fake.cursors = true
+            fake.activity[3] = ["consoleMessages": twoErrors]
+            fake.failures["navigate"] = failure
+            do {
+                _ = try await makeDispatcher(fake).call(name: "navigate", params: navigate(tab: 3))
+                XCTFail("expected the action's error")
+            } catch let error as ToolDispatcher.DispatchError {
+                XCTAssertEqual(error.code, failure.code)
+                XCTAssertEqual(error.message, failure.message)
+                XCTAssertEqual(error.requires, failure.requires)
+                XCTAssertNil(error.data)
+            }
+            XCTAssertEqual(fake.events, ["activity 3", "navigate"], "no hop after the failure (\(failure.code))")
+        }
+    }
+
+    /// The diagnostic hops after a failed action share one deadline: a hop
+    /// that does not answer in time is abandoned (cancelled), and the error is
+    /// thrown as it was, with no report.
+    func testActivity_failedCall_hopPastTheDeadlineIsAbandoned() async throws {
+        let fake = FakeExtension([7: [.page(Page(lines: checkbox))]])
+        fake.cursors = true
+        fake.activity[7] = ["consoleMessages": twoErrors]
+        fake.failures["form_input"] = .toolError(.refStale, "stale ref", nil, .object(["ref": .string("ref_3")]))
+        let dispatcher = try makeDispatcher(fake)
+        let answer = fake.handle
+        let abandoned = expectation(description: "the stuck hop is cancelled")
+        dispatcher.dispatchViaSafariOverride = { name, params in
+            if case let .object(obj) = params, obj["_activitySince"] != nil {
+                do { try await Self.untilCancelled(0) } catch { abandoned.fulfill(); throw error }
+            }
+            return try answer(name, params)
+        }
+        let deadlines = LockedBox<[UInt64]>([])
+        dispatcher.failureActivitySleep = { nanoseconds in deadlines.mutate { $0.append(nanoseconds) } }
         do {
-            _ = try await makeDispatcher(fake).call(name: "navigate", params: navigate(tab: 3))
+            _ = try await dispatcher.call(name: "form_input", params: formInput())
             XCTFail("expected the action's error")
         } catch let error as ToolDispatcher.DispatchError {
-            XCTAssertEqual(error.code, .mailboxTimeout)
-            XCTAssertEqual(error.message, "Tool navigate did not respond within 30s")
-            XCTAssertEqual(error.data, .object(["consoleMessages": twoErrors]))
+            XCTAssertEqual(error.code, .refStale)
+            XCTAssertEqual(error.message, "stale ref")
+            XCTAssertEqual(error.data, .object(["ref": .string("ref_3")]), "no report")
         }
+        await fulfillment(of: [abandoned], timeout: 5)
+        XCTAssertEqual(deadlines.value, [UInt64(ToolDispatcher.failureActivityDeadline * 1_000_000_000)])
+        XCTAssertEqual(ToolDispatcher.failureActivityDeadline, 3)
     }
 
     /// An error whose data is not an object, or whose hops report nothing, is

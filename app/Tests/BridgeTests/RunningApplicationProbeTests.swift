@@ -86,20 +86,67 @@ final class RunningApplicationProbeTests: XCTestCase {
         XCTAssertEqual(probe.read(), .listed(pid: 42))
     }
 
-    /// The kernel refuses to name processes at all (the lookup failed, its
-    /// errno recorded): the live pid counts by itself, and the refusal is
-    /// logged once.
-    func testRememberedPidTheKernelRefusesToNameCountsAsRunning() {
+    /// The one-pid name lookup of a live remembered pid fails (here a
+    /// transient `EINTR`) after the pid was reused by another program: the
+    /// table names it, so it is not counted, and it is forgotten.
+    func testRememberedPidWhoseNameLookupFailsIsSettledByTheTable() {
         let script = Script()
         let probe = script.makeProbe()
         script.listed = [42]
         _ = probe.read()
         script.listed = []
-        script.pidStates = [42: .aliveNameDenied(errno: EPERM)]
-        XCTAssertEqual(probe.read(), .unlistedButAlive(pid: 42))
-        XCTAssertEqual(probe.read(), .unlistedButAlive(pid: 42))
-        XCTAssertEqual(script.tableReads, 0)
-        XCTAssertEqual(script.logs.filter { $0.contains("refuses to name it (errno \(EPERM))") }.count, 1)
+        script.pidStates = [42: .aliveNameDenied(errno: EINTR)]
+        script.table = .processes([.init(pid: 42, name: "zsh")])
+        XCTAssertEqual(probe.read(), .notRunning)
+        XCTAssertFalse(probe.read().isRunning)
+        XCTAssertEqual(script.pidStateAsks, [42], "the reused pid is forgotten")
+        XCTAssertEqual(script.tableReads, 2)
+    }
+
+    /// The name lookup fails but the table has the remembered pid as the
+    /// application: running, with that pid (verified by the table).
+    func testRememberedPidWhoseNameLookupFailsIsConfirmedByTheTable() {
+        let script = Script()
+        let probe = script.makeProbe()
+        script.listed = [42]
+        _ = probe.read()
+        script.listed = []
+        script.pidStates = [42: .aliveNameDenied(errno: EINTR)]
+        script.table = .processes([safari(7), safari(42)])
+        XCTAssertEqual(probe.read(), .foundInKernelTable(pid: 42))
+        XCTAssertEqual(probe.read().pid, 42)
+    }
+
+    /// The name lookup fails and the table cannot be read either: the live
+    /// pid counts as running by liveness alone, but its pid is not given out
+    /// (input must not target a pid that may be another program's). Logged
+    /// once.
+    func testRememberedPidUnnamedWithADeniedTableIsRunningButGivesNoPid() {
+        let script = Script()
+        let probe = script.makeProbe()
+        script.listed = [42]
+        _ = probe.read()
+        script.listed = []
+        script.pidStates = [42: .aliveNameDenied(errno: EINTR)]
+        script.table = .denied(errno: EPERM)
+        XCTAssertEqual(probe.read(), .unverifiedAlive(pid: 42))
+        let reading = probe.read()
+        XCTAssertTrue(reading.isRunning)
+        XCTAssertNil(reading.pid)
+        XCTAssertEqual(script.logs.filter { $0.contains("its pid unverified") }.count, 1)
+        XCTAssertThrowsError(try SafariUIQueries.inputPid(from: reading)) { error in
+            XCTAssertEqual(error as? BridgeError, .safariProcessUnverified)
+        }
+    }
+
+    /// Native input takes only a verified pid; not running is its own error.
+    func testInputPidTakesOnlyAVerifiedPid() throws {
+        XCTAssertEqual(try SafariUIQueries.inputPid(from: .listed(pid: 5)), 5)
+        XCTAssertEqual(try SafariUIQueries.inputPid(from: .unlistedButAlive(pid: 6)), 6)
+        XCTAssertEqual(try SafariUIQueries.inputPid(from: .foundInKernelTable(pid: 7)), 7)
+        XCTAssertThrowsError(try SafariUIQueries.inputPid(from: .notRunning)) { error in
+            XCTAssertEqual(error as? BridgeError, .safariNotRunning)
+        }
     }
 
     /// The kernel names processes (it names others) but gives no name for the
@@ -224,8 +271,9 @@ final class RunningApplicationProbeTests: XCTestCase {
         XCTAssertEqual(script.makeProbe().read(), .notRunning)
     }
 
-    /// With a remembered pid the kernel's `kill` still answers without the
-    /// table.
+    /// With the table denied, a remembered pid the kernel names still answers
+    /// verified; one it cannot name counts only unverified; a gone one is not
+    /// running.
     func testDeniedTableStillConfirmsARememberedPid() {
         let script = Script()
         let probe = script.makeProbe()
@@ -234,8 +282,11 @@ final class RunningApplicationProbeTests: XCTestCase {
 
         script.listed = []
         script.table = .denied(errno: EPERM)
-        script.pidStates = [42: .aliveNameDenied(errno: EPERM)]
+        script.pidStates = [42: .alive(name: "Safari")]
         XCTAssertEqual(probe.read(), .unlistedButAlive(pid: 42))
+
+        script.pidStates = [42: .aliveNameDenied(errno: EPERM)]
+        XCTAssertEqual(probe.read(), .unverifiedAlive(pid: 42))
 
         script.pidStates = [42: .gone]
         XCTAssertEqual(probe.read(), .notRunning)

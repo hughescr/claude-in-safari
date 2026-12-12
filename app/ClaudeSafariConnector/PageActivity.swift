@@ -70,15 +70,18 @@ extension ToolDispatcher {
     }
 
     /// The cursor-only hop: `read_page` with `_activity: true` (and
-    /// `_activitySince` on the "after" hop), waiting at most
-    /// `snapshotTimeout`. It reads only the extension's capture buffers, on
-    /// a tab with or without a URL. A failure gives nothing; cancellation is
-    /// thrown.
-    func takeActivity(tabId: Int64, since: JSONValue?) async throws -> HopActivity {
+    /// `_activitySince` on the "after" hop), waiting at most `timeout`
+    /// (`snapshotTimeout` by default). It reads only the extension's capture
+    /// buffers, on a tab with or without a URL. `mayLaunch: false` sends it
+    /// at most once and never launches Safari (`dispatchViaSafari`). A
+    /// failure gives nothing; cancellation is thrown.
+    func takeActivity(tabId: Int64, since: JSONValue?, timeout: TimeInterval = snapshotTimeout,
+                      mayLaunch: Bool = true) async throws -> HopActivity {
         var hop: [String: JSONValue] = ["tabId": .int(tabId), "_activity": .bool(true)]
         if let since { hop["_activitySince"] = since }
         do {
-            return HopActivity(try await dispatchViaSafari(name: "read_page", params: .object(hop), timeout: Self.snapshotTimeout))
+            return HopActivity(try await dispatchViaSafari(name: "read_page", params: .object(hop), timeout: timeout,
+                                                           mayLaunch: mayLaunch))
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -117,6 +120,16 @@ extension ToolDispatcher {
             }
             if grouped { obj["tabId"] = .int(tabId) }
             return .object(obj)
+        }
+
+        /// How many entries the group's cheapest form shows: the fewest whose
+        /// rendering costs least (0 unless showing some, which drops the
+        /// `total` / `note` pair once all are shown, costs less). `tabId`
+        /// costs the same in every form, so it is left out of the comparison.
+        var cheapestShown: Int {
+            let costs = (0...entries.count).map { MCPServer.jsonData(rendered(shown: $0, grouped: false)).count }
+            let least = costs.min() ?? 0
+            return costs.firstIndex(of: least) ?? 0
         }
     }
 
@@ -186,14 +199,18 @@ extension ToolDispatcher {
         /// sent it (`{entries, total?, note?}`). Grouped (a batch, whatever
         /// the number of tabs): each kind an array of those objects with
         /// `tabId`, one per tab that has that kind. Each entry is cut to
-        /// `maxActivityEntryBytes`. When the entries do not fit `limit`, every
-        /// kind of a tab first gets the one entry of a round it still has, in
-        /// order, until the next does not fit (so no tab starves another); a
-        /// kind that shows fewer than it recorded says so with `total` and
-        /// `note`. When even a kind with no entry does not fit, the last tabs'
-        /// kinds are replaced by one summary element per kind (no entries,
-        /// the first of those tabs' `tabId`, the sum of their totals). Nothing
-        /// fits a `limit` too small for that: no fields.
+        /// `maxActivityEntryBytes`. The complete report is sent when it fits
+        /// `limit`. Otherwise each kind of a tab starts from its cheapest form
+        /// (no entries with `total` and `note`, or, when that costs more,
+        /// the fewest entries that cost no more, such as a single short entry
+        /// that needs neither); then every kind of a tab gets the one entry
+        /// of a round it still has, in order, until the next does not fit (so
+        /// no tab starves another); a kind that shows fewer than it recorded
+        /// says so with `total` and `note`. When even the cheapest forms do
+        /// not fit, the last tabs' kinds are replaced by one summary element
+        /// per kind (no entries, the first of those tabs' `tabId`, the sum of
+        /// their totals). Nothing fits a `limit` too small for that: no
+        /// fields.
         func fitted(limit: Int) -> [String: JSONValue] {
             let groups = tabs.flatMap { tab in
                 ToolDispatcher.activityFieldNames.compactMap { ActivityGroup(field: $0, tab: tab) }
@@ -209,7 +226,9 @@ extension ToolDispatcher {
                 }
                 return out
             }
-            var shown = Array(repeating: 0, count: groups.count)
+            let complete = render(groups.map(\.entries.count), kept: groups.count)
+            if ToolDispatcher.fieldBytes(complete) <= limit { return complete }
+            var shown = groups.map(\.cheapestShown)
             var kept = groups.count
             while kept >= 0, ToolDispatcher.fieldBytes(render(shown, kept: kept)) > limit { kept -= 1 }
             guard kept >= 0 else { return [:] }

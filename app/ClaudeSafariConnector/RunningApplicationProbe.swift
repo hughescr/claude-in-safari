@@ -29,16 +29,22 @@ import os.log
 ///  2. The list is empty, and the remembered pid is a live process
 ///     (`kill(pid, 0)`: success or `EPERM`) that the kernel names like the
 ///     application: running. A pid the kernel has handed to another program
-///     does not count, and neither does one whose name the kernel does not
-///     give while it gives names (the process is gone, or not the
-///     application). Only when the kernel refuses to name processes at all
-///     (the lookup fails, its errno recorded) does a live pid count by
-///     itself.
-///  3. Otherwise the kernel's process table is searched for a process of that
-///     name: found means running (its pid is remembered).
-///  4. Not found, or the table could not be read (the sandbox may deny it):
-///     not running. A denied table is the state before this rule existed — a
-///     miss with nothing remembered reads as not running.
+///     does not count, and neither does one the kernel has no entry for (the
+///     process is gone).
+///  3. Otherwise the kernel's process table of the user's processes is
+///     searched for a process of that name: found means running (its pid is
+///     remembered; the remembered pid wins when it is among them). This also
+///     settles a remembered pid that is alive but whose one-pid name lookup
+///     failed (a transient `EINTR`, say): the table names it, so a pid reused
+///     by another program is not counted.
+///  4. The table could not be read (the sandbox may deny it): a remembered
+///     pid that is alive but whose name lookup also failed counts as running
+///     by liveness alone, unverified (`unverifiedAlive`): its pid is not
+///     given out (`pid` is nil), so native input never targets a process that
+///     may not be the application. Otherwise not running: a denied table is
+///     the state before this rule existed — a miss with nothing remembered
+///     reads as not running.
+///  5. Not found in a table that was read: not running.
 ///
 /// The first answer from each source is logged once at `notice`.
 final class RunningApplicationProbe: @unchecked Sendable {
@@ -53,16 +59,24 @@ final class RunningApplicationProbe: @unchecked Sendable {
         /// The list left it out, and nothing was remembered or it was gone, but
         /// the kernel's process table has the application.
         case foundInKernelTable(pid: pid_t)
+        /// The list left it out, the remembered process is alive, but neither
+        /// its name lookup nor the process table could say what it is: counted
+        /// as running, its pid unverified and not given out.
+        case unverifiedAlive(pid: pid_t)
         /// None of the sources has it.
         case notRunning
 
-        /// The running process's id; nil when not running.
+        /// The running process's id, verified to be the application's; nil
+        /// when not running, or when the process is unverified.
         var pid: pid_t? {
             switch self {
             case .listed(let pid), .unlistedButAlive(let pid), .foundInKernelTable(let pid): return pid
-            case .notRunning: return nil
+            case .unverifiedAlive, .notRunning: return nil
             }
         }
+
+        /// Whether the application counts as running (verified or not).
+        var isRunning: Bool { self != .notRunning }
     }
 
     /// One process in the kernel's table.
@@ -150,6 +164,9 @@ final class RunningApplicationProbe: @unchecked Sendable {
             return .listed(pid: pid)
         }
         let known = lock.withLock { remembered }
+        // The remembered pid is alive, but its one-pid name lookup failed: the
+        // table decides what it is.
+        var unnamed: (pid: pid_t, errno: Int32)?
         if let known {
             switch pidState(known) {
             case .alive(let processName) where processName == executableName:
@@ -159,14 +176,11 @@ final class RunningApplicationProbe: @unchecked Sendable {
                 )
                 return .unlistedButAlive(pid: known)
             case .aliveNameDenied(let code):
-                noteSource(
-                    "remembered-pid-name-denied-\(code)",
-                    "\(name) is missing from the running-application list, and its process \(known) seen earlier is alive but the kernel refuses to name it (errno \(code)): counted as running"
-                )
-                return .unlistedButAlive(pid: known)
+                unnamed = (known, code)
             case .alive, .gone:
-                lock.withLock { if remembered == known { remembered = nil } }
+                break
             }
+            if unnamed == nil { forget(known) }
         }
         switch kernelTable() {
         case .processes(let processes):
@@ -175,18 +189,31 @@ final class RunningApplicationProbe: @unchecked Sendable {
                 lock.withLock { remembered = match.pid }
                 noteSource(
                     "kernel-table",
-                    "\(name) is missing from the running-application list and no earlier process is alive, but the kernel's process table has it (pid \(match.pid)): counted as running"
+                    "\(name) is missing from the running-application list and no earlier process is confirmed, but the kernel's process table has it (pid \(match.pid)): counted as running"
                 )
                 return .foundInKernelTable(pid: match.pid)
             }
+            if let known { forget(known) }
             return .notRunning
         case .denied(let code):
+            if let unnamed {
+                noteSource(
+                    "remembered-pid-unverified-\(unnamed.errno)-\(code)",
+                    "\(name) is missing from the running-application list; its process \(unnamed.pid) seen earlier is alive, but its name lookup failed (errno \(unnamed.errno)) and the kernel's process table cannot be read (errno \(code)): counted as running, its pid unverified"
+                )
+                return .unverifiedAlive(pid: unnamed.pid)
+            }
             noteSource(
                 "kernel-table-denied-\(code)",
                 "\(name) is missing from the running-application list and the kernel's process table cannot be read (errno \(code)): counted as not running"
             )
             return .notRunning
         }
+    }
+
+    /// Forget `pid` unless another reading has remembered a different one.
+    private func forget(_ pid: pid_t) {
+        lock.withLock { if remembered == pid { remembered = nil } }
     }
 
     /// Log the first answer of a source.

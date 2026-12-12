@@ -45,6 +45,13 @@ public enum BridgeError: Error, Equatable, Sendable {
     /// caller can distinguish from a permission denial.
     case safariNotRunning
 
+    /// Safari counts as running, but its process could not be identified
+    /// (`RunningApplicationProbe.Reading.unverifiedAlive`: the kernel would
+    /// neither name the remembered pid nor list its process table), so input
+    /// that targets Safari's pid was not sent: the pid may belong to another
+    /// program. Mapped to `browser_unavailable`.
+    case safariProcessUnverified
+
     /// A window operation could not tell which Safari window to act on, so
     /// it acted on none. Safari's AppleScript window ids are not the
     /// WebExtension window ids, so a window is identified by the URL of its
@@ -64,7 +71,7 @@ public enum BridgeError: Error, Equatable, Sendable {
         case .unsupportedKey,
              .invalidInput:
             return "invalid_params"
-        case .safariNotRunning:
+        case .safariNotRunning, .safariProcessUnverified:
             return "browser_unavailable"
         case .windowNotIdentified:
             return "tab_mismatch"
@@ -89,6 +96,9 @@ public enum BridgeError: Error, Equatable, Sendable {
             return "Invalid input: \(detail)"
         case .safariNotRunning:
             return "Safari is not running. Launch Safari and try again."
+        case .safariProcessUnverified:
+            return "Safari's process could not be identified (the kernel would not name it), so no input was sent. "
+                + "Try again."
         case .windowNotIdentified(let failure):
             return failure.message
         }

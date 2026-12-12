@@ -134,4 +134,25 @@ public enum SafariUIQueries {
         if let override = safariPidOverride { return override }
         return RunningApplicationProbe.safari.read().pid
     }
+
+    /// Safari's pid for input posted to it (`CGEvent.postToPid`): the
+    /// verified pid of one reading of `RunningApplicationProbe.safari`
+    /// (`inputPid(from:)`), or `safariPidOverride` when set (nil there is
+    /// `safariNotRunning`).
+    static func safariInputPid() throws -> pid_t {
+        if let override = safariPidOverride {
+            guard let pid = override else { throw BridgeError.safariNotRunning }
+            return pid
+        }
+        return try inputPid(from: RunningApplicationProbe.safari.read())
+    }
+
+    /// The pid input may target from `reading`: only a verified one. A Safari
+    /// that counts as running by liveness alone (`unverifiedAlive`) is
+    /// `safariProcessUnverified`, never its pid; not running is
+    /// `safariNotRunning`.
+    static func inputPid(from reading: RunningApplicationProbe.Reading) throws -> pid_t {
+        if let pid = reading.pid { return pid }
+        throw reading.isRunning ? BridgeError.safariProcessUnverified : BridgeError.safariNotRunning
+    }
 }

@@ -177,7 +177,7 @@ final class ToolDispatcher: @unchecked Sendable {
     /// moment, and every such miss cost a 25 s wait). Tests replace it so a
     /// listening mailbox never launches the real Safari.
     var isSafariRunning: () -> Bool = {
-        RunningApplicationProbe.safari.read().pid != nil
+        RunningApplicationProbe.safari.read().isRunning
     }
 
     /// Most times one request is re-sent because a startup hello arrived
@@ -229,6 +229,12 @@ final class ToolDispatcher: @unchecked Sendable {
     /// Production retains the jittered Task sleep; tests explicitly complete
     /// this seam without advancing wall-clock time.
     var retrySleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+
+    /// The clock of the diagnostic hops after a failed action
+    /// (`failureActivityDeadline`): it returns when that many nanoseconds have
+    /// passed, and the hops still running are then abandoned. Tests replace it
+    /// with one they complete by hand, or one that never returns.
+    var failureActivitySleep: (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
 
     /// Whether acting calls carry `pageDiff`, and acting and `navigate` calls
     /// the activity fields (`runWithPageDiff`). On in production. Test seam:
@@ -536,10 +542,13 @@ final class ToolDispatcher: @unchecked Sendable {
     /// construction, `maxActivityBytes` over every tab) are measured and
     /// reserved in that budget first, so the result is fitted into what is
     /// left of it; they are always inline (`attachPageActivity`), and a
-    /// result filed for lack of room keeps them. Last, the call's `pageDiff`
-    /// goes into what is left (`attachPageDiff`). For a batch this happens
-    /// before the reply ceiling is checked, so the ceiling counts those
-    /// fields too.
+    /// result filed for lack of room keeps them. The call's `pageDiff` is
+    /// reserved too, at the cheaper of its two forms (`pageDiffReserve`:
+    /// inline, or a saved copy's fields), so whichever form it then takes
+    /// fits; after the result is fitted the reservation is given back and
+    /// the diff goes into what is left (`attachPageDiff`). For a batch this
+    /// happens before the reply ceiling is checked, so the ceiling counts
+    /// those fields too.
     private func postProcess(toolName: String, params: JSONValue, result: JSONValue,
                              pageDiff: PageDiffReport? = nil, activity: PageActivity? = nil) throws -> JSONValue {
         let scope = SavedOutputStore.CallScope()
@@ -548,9 +557,11 @@ final class ToolDispatcher: @unchecked Sendable {
         var text = InlineTextBudget(limit: inlineTextLimit)
         let reported = activityFields(activity)
         text.charge(Self.fieldBytes(reported))
+        let diffReserve = pageDiffReserve(pageDiff)
+        text.charge(diffReserve)
         if toolName == "browser_batch",
-           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, activityFields: reported,
-                                        scope: scope, images: &images, text: &text) {
+           let batch = postProcessBatch(params: params, result: result, pageDiff: pageDiff, diffReserve: diffReserve,
+                                        activityFields: reported, scope: scope, images: &images, text: &text) {
             return batch
         }
         let step = postProcessStep(toolName: toolName, params: params, result: result, scope: scope,
@@ -561,7 +572,14 @@ final class ToolDispatcher: @unchecked Sendable {
         let (processed, goneError) = confirmSavedFiles(fitted, toolName: toolName, scope: scope)
         if let error = step.saveError ?? goneError { throw error }
         let withActivity = attachPageActivity(reported, to: processed)
-        return attachPageDiff(pageDiff, to: withActivity, toolName: toolName, scope: scope, budget: &text)
+        text.release(diffReserve)
+        let reply = attachPageDiff(pageDiff, to: withActivity, toolName: toolName, scope: scope, budget: &text)
+        let replyBytes = Self.replyTextBytes(of: reply)
+        if replyBytes > inlineTextLimit {
+            let limit = inlineTextLimit
+            logger.error("\(toolName, privacy: .public): reply of \(replyBytes) text bytes is over the \(limit)-byte limit")
+        }
+        return reply
     }
 
     // MARK: - Inline text budget
@@ -609,6 +627,15 @@ final class ToolDispatcher: @unchecked Sendable {
         mutating func charge(_ bytes: Int) {
             used += bytes
         }
+
+        /// Give back `bytes` charged earlier as a reservation (the page
+        /// diff's, held while the result is fitted).
+        mutating func release(_ bytes: Int) {
+            used -= bytes
+        }
+
+        /// What is left of the limit (negative when overrun).
+        var room: Int { limit - used }
     }
 
     /// What one result costs in the reply's text: the UTF-8 bytes of its
@@ -960,25 +987,45 @@ final class ToolDispatcher: @unchecked Sendable {
     // MARK: - Error size bound
 
     /// The most UTF-8 bytes of a tool error's message, and of its `data` as
-    /// JSON, that a reply carries (top-level errors and a `browser_batch`
-    /// error or stop entry). Longer text is cut at a code-point boundary and
-    /// ends with `…[cut: N more bytes]`.
+    /// JSON (as `MCPServer.jsonData` encodes it, escapes included), that a
+    /// reply carries (top-level errors and a `browser_batch` error or stop
+    /// entry). Longer text is cut at a code-point boundary and ends with
+    /// `…[cut: N more bytes]`, the marker counted inside the bound.
     static let maxErrorTextBytes = 4_000
 
-    /// `text` within `maxErrorTextBytes`, with a visible cut marker when cut.
+    /// `text` within `maxErrorTextBytes` UTF-8 bytes, cut marker included.
     /// The one bound for error text (`boundedErrorData` uses it too).
     static func boundedErrorText(_ text: String) -> String {
-        let (kept, cut) = prefix(text, maxUnits: maxErrorTextBytes, utf16: false)
-        guard cut else { return text }
-        return kept + "…[cut: \(text.utf8.count - kept.utf8.count) more bytes]"
+        boundedCut(text) { $0.utf8.count }
     }
 
     /// Error `data` whose JSON is at most `maxErrorTextBytes`, unchanged;
-    /// larger data becomes a string: its JSON text cut by `boundedErrorText`.
+    /// larger data becomes a string, its JSON text cut so that the string's
+    /// own JSON (escapes and cut marker included) is at most
+    /// `maxErrorTextBytes`.
     static func boundedErrorData(_ data: JSONValue) -> JSONValue {
         let json = String(decoding: MCPServer.jsonData(data), as: UTF8.self)
         guard json.utf8.count > maxErrorTextBytes else { return data }
-        return .string(boundedErrorText(json))
+        return .string(boundedCut(json) { MCPServer.jsonData(.string($0)).count })
+    }
+
+    /// `text` unchanged when `cost(text)` is at most `maxErrorTextBytes`;
+    /// else its longest leading part, cut on a code-point boundary, that with
+    /// the `…[cut: N more bytes]` marker costs at most that. `cost` grows by
+    /// at least one byte with each byte kept, which outweighs the marker's
+    /// count shrinking by at most one digit, so the search is monotone.
+    private static func boundedCut(_ text: String, cost: (String) -> Int) -> String {
+        guard cost(text) > maxErrorTextBytes else { return text }
+        func cut(keeping bytes: Int) -> String {
+            let (kept, _) = prefix(text, maxUnits: bytes, utf16: false)
+            return kept + "…[cut: \(text.utf8.count - kept.utf8.count) more bytes]"
+        }
+        var low = 0, high = min(text.utf8.count, maxErrorTextBytes)
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if cost(cut(keeping: middle)) <= maxErrorTextBytes { low = middle } else { high = middle - 1 }
+        }
+        return cut(keeping: low)
     }
 
     /// A `browser_batch` error or stop entry with its `error.message` and
@@ -1233,7 +1280,7 @@ final class ToolDispatcher: @unchecked Sendable {
     /// same layout `buildContentBlocks` sends) is measured, those fields
     /// included; over `batchReplyCeiling` the whole batch is saved to one
     /// file instead (`fileWholeBatch`), whose stand-in keeps them.
-    private func postProcessBatch(params: JSONValue, result: JSONValue, pageDiff: PageDiffReport?,
+    private func postProcessBatch(params: JSONValue, result: JSONValue, pageDiff: PageDiffReport?, diffReserve: Int,
                                   activityFields: [String: JSONValue], scope: SavedOutputStore.CallScope,
                                   images: inout InlineImageBudget, text: inout InlineTextBudget) -> JSONValue? {
         guard case var .object(batch) = result, case let .array(items)? = batch["results"] else {
@@ -1257,6 +1304,7 @@ final class ToolDispatcher: @unchecked Sendable {
         }
         batch["results"] = .array(confirmed)
         let withActivity = attachPageActivity(activityFields, to: .object(batch))
+        text.release(diffReserve)
         if case let .object(withDiff) = attachPageDiff(pageDiff, to: withActivity, toolName: Self.batchToolName,
                                                        scope: scope, budget: &text) {
             batch = withDiff
@@ -1560,7 +1608,15 @@ final class ToolDispatcher: @unchecked Sendable {
     /// `timeout` bounds the wait for the response (default `requestTimeout`,
     /// 30 s); the page-diff snapshot hop passes `snapshotTimeout` and a
     /// `gif_creator` `stop_recording` or `export` passes `gifDrainTimeout`.
-    func dispatchViaSafari(name: String, params: JSONValue, timeout: TimeInterval? = nil) async throws -> JSONValue {
+    ///
+    /// `mayLaunch: false` (the diagnostic hop after a failed action) sends
+    /// once or not at all: when Safari is not running nothing is sent
+    /// (`dispatchMessage` itself would launch it) and the call is
+    /// `browser_unavailable`; there is no cold-launch wait, no launch-and-retry
+    /// when the send fails (that is `browser_unavailable` too), and no
+    /// re-send on a startup hello.
+    func dispatchViaSafari(name: String, params: JSONValue, timeout: TimeInterval? = nil,
+                           mayLaunch: Bool = true) async throws -> JSONValue {
         let responseTimeout = timeout ?? requestTimeout
         // Test seam: the override replaces the entire IPC path.
         if let override = dispatchViaSafariOverride {
@@ -1604,9 +1660,12 @@ final class ToolDispatcher: @unchecked Sendable {
         // Safari launched (by anyone) right after that check, whose page sends
         // its startup hello before we park, still counts, instead of costing
         // the full 25 s wait.
+        if !mayLaunch, !isSafariRunning() {
+            throw DispatchError.browserUnavailable("Safari is not running; \(name) was not sent")
+        }
         let launchGeneration = mailbox.startupHelloGeneration
-        if Self.needsColdLaunchPreCheck(mailboxListening: mailbox.isListening,
-                                        safariRunning: isSafariRunning()) {
+        if mayLaunch, Self.needsColdLaunchPreCheck(mailboxListening: mailbox.isListening,
+                                                   safariRunning: isSafariRunning()) {
             logger.notice(
                 "Cold-launch pre-check: Safari not running (not in the running-application list, and no Safari process seen running since) — launching Safari and waiting up to 25s for a startup hello after generation \(launchGeneration, privacy: .public)"
             )
@@ -1692,7 +1751,9 @@ final class ToolDispatcher: @unchecked Sendable {
         logDispatch(id: id, fragments: userInfos.count, error: firstError, generation: firstGeneration, attempt: .first)
         if firstError is CancellationError { throw CancellationError() }
         let sentGeneration: UInt64
-        if let firstError {
+        if let firstError, !mayLaunch {
+            throw DispatchError.browserUnavailable("dispatchMessage failed: \(firstError.localizedDescription)")
+        } else if let firstError {
             // dispatchMessage failed — extension not installed/enabled or
             // Safari could not be launched. Launch Safari via NSWorkspace and
             // retry the whole fragment sequence up to 3 times with jitter (an
@@ -1716,17 +1777,17 @@ final class ToolDispatcher: @unchecked Sendable {
         // outlives this call. That await is prompt: every wait and send in
         // the re-sender ends at cancellation — a `dispatchMessage` already
         // handed to Safari still goes, but its completion is not awaited.
-        let resender = Task {
+        let resender = mayLaunch ? Task {
             await self.resendOnStartupHello(id: id, userInfos: userInfos, after: sentGeneration)
-        }
+        } : nil
         let outcome: Result<ToolResponse, Error>
         do {
             outcome = .success(try await response)
         } catch {
             outcome = .failure(error)
         }
-        resender.cancel()
-        await resender.value
+        resender?.cancel()
+        await resender?.value
 
         let resp: ToolResponse
         do {
@@ -2974,12 +3035,11 @@ final class ToolDispatcher: @unchecked Sendable {
     /// dispatch (e.g. unit tests, or warm-Safari paths after a recent
     /// quit) can still hit this — surface a clean
     /// `browser_unavailable` rather than letting `postToPid(0)` silently
-    /// fail.
+    /// fail. A Safari whose process could not be identified gives no pid
+    /// either (`BridgeError.safariProcessUnverified`), so keys never go to a
+    /// pid another program may have been given.
     private func requireSafariPid() throws -> pid_t {
-        guard let pid = SafariUIQueries.safariPid() else {
-            throw BridgeError.safariNotRunning
-        }
-        return pid
+        try SafariUIQueries.safariInputPid()
     }
 
     /// Check Accessibility (Input Monitoring for CGEvent purposes). The

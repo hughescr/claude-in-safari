@@ -1839,9 +1839,11 @@ final class SavedOutputStoreTests: XCTestCase {
         // 'a' then 3-byte '€'s: the cut never splits a character.
         let long = "a" + String(repeating: "€", count: limit)
         let bounded = ToolDispatcher.boundedErrorText(long)
-        let kept = "a" + String(repeating: "€", count: (limit - 1) / 3)
+        XCTAssertTrue(bounded.hasPrefix("a€€"), bounded)
+        let kept = String(bounded.prefix { $0 != "…" })
         XCTAssertEqual(bounded, kept + "…[cut: \(long.utf8.count - kept.utf8.count) more bytes]")
-        XCTAssertLessThanOrEqual(bounded.utf8.count, limit + 40)
+        XCTAssertLessThanOrEqual(bounded.utf8.count, limit, "the marker counts inside the bound")
+        XCTAssertGreaterThan(bounded.utf8.count, limit - 3 - 30, "no more is cut than the marker needs")
 
         let smallData: JSONValue = .object(["k": .string("v")])
         XCTAssertEqual(ToolDispatcher.boundedErrorData(smallData), smallData)
@@ -1849,7 +1851,20 @@ final class SavedOutputStoreTests: XCTestCase {
         guard case let .string(cut) = ToolDispatcher.boundedErrorData(bigData) else { return XCTFail("expected a string") }
         XCTAssertTrue(cut.hasPrefix(#"{"k":"xxx"#), cut)
         XCTAssertTrue(cut.hasSuffix(" more bytes]"), cut)
-        XCTAssertLessThanOrEqual(cut.utf8.count, limit + 40)
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(.string(cut)).count, limit)
+    }
+
+    /// The bound is hard: 4,001 ASCII characters stay within 4,000 bytes with
+    /// the marker, and data whose text re-escapes (quotes double in a JSON
+    /// string) stays within 4,000 bytes as the JSON the reply carries.
+    func testErrorBoundIsHardAfterTheMarkerAndReEscaping() {
+        let limit = ToolDispatcher.maxErrorTextBytes
+        XCTAssertEqual(ToolDispatcher.boundedErrorText(String(repeating: "a", count: limit + 1)).utf8.count <= limit, true)
+        let quoted: JSONValue = .object(["value": .string(String(repeating: "\"", count: limit))])
+        let bounded = ToolDispatcher.boundedErrorData(quoted)
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(bounded).count, limit)
+        let controls: JSONValue = .object(["v": .string(String(repeating: "\u{0001}🍎\\", count: 2_000))])
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(ToolDispatcher.boundedErrorData(controls)).count, limit)
     }
 
     func testTopLevelToolErrorIsBounded() {
@@ -1864,8 +1879,8 @@ final class SavedOutputStoreTests: XCTestCase {
               case let .string(data)? = meta["data"] else { return XCTFail("unexpected error result shape") }
         XCTAssertTrue(text.hasPrefix("[internal_error] mmm"), text)
         XCTAssertTrue(text.hasSuffix(" more bytes]"), text)
-        XCTAssertLessThanOrEqual(text.utf8.count, limit + 60)
-        XCTAssertLessThanOrEqual(data.utf8.count, limit + 40)
+        XCTAssertLessThanOrEqual(text.utf8.count, limit + "[internal_error] ".utf8.count)
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(.string(data)).count, limit)
         XCTAssertEqual(meta["requires"], .string("native_bridge"))
         XCTAssertEqual(result["isError"], .bool(true))
 
@@ -1899,8 +1914,8 @@ final class SavedOutputStoreTests: XCTestCase {
         }
         XCTAssertEqual(error["code"], .string("internal_error"))
         XCTAssertTrue(message.hasSuffix(" more bytes]"))
-        XCTAssertLessThanOrEqual(message.utf8.count, limit + 40)
-        XCTAssertLessThanOrEqual(data.utf8.count, limit + 40)
+        XCTAssertLessThanOrEqual(message.utf8.count, limit)
+        XCTAssertLessThanOrEqual(MCPServer.jsonData(.string(data)).count, limit)
     }
 
     // MARK: - Atomic appearance (S4)

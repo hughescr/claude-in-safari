@@ -195,6 +195,59 @@ final class StartupHelloResendTests: XCTestCase {
         await harness.mailbox.waitForTestState { $0.startupHelloWaiters == 0 && $0.responseWaiters == 0 }
     }
 
+    // MARK: - mayLaunch: false (the diagnostic hop after a failed action)
+
+    /// Safari not running: nothing is sent (`dispatchMessage` would launch
+    /// it), nothing is launched, no hello is awaited.
+    func testNoLaunchHop_safariNotRunning_sendsNothing() async throws {
+        let harness = try await makeHarness()
+        defer { harness.stop() }
+        harness.dispatcher.isSafariRunning = { false }
+        harness.dispatcher.openApplicationOverride = { XCTFail("Safari was launched"); return nil }
+        do {
+            _ = try await harness.dispatcher.dispatchViaSafari(name: "read_page", params: .object(["tabId": .int(1)]),
+                                                               timeout: 3, mayLaunch: false)
+            XCTFail("expected browser_unavailable")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.code, .browserUnavailable)
+        }
+        XCTAssertEqual(harness.recorder.userInfos.count, 0)
+        XCTAssertEqual(timeouts.count, 0, "no response deadline and no hello wait")
+    }
+
+    /// A failed send is not retried and launches nothing; a startup hello
+    /// that arrives while the response is awaited re-sends nothing; the
+    /// response wait is the hop's own timeout.
+    func testNoLaunchHop_failedSendIsNotRetried_andHelloDoesNotResend() async throws {
+        let failing = try await makeHarness(results: [NSError(domain: "SFErrorDomain", code: 1)])
+        defer { failing.stop() }
+        failing.dispatcher.openApplicationOverride = { XCTFail("Safari was launched"); return nil }
+        do {
+            _ = try await failing.dispatcher.dispatchViaSafari(name: "read_page", params: .object(["tabId": .int(1)]),
+                                                               timeout: 3, mayLaunch: false)
+            XCTFail("expected browser_unavailable")
+        } catch let error as ToolDispatcher.DispatchError {
+            XCTAssertEqual(error.code, .browserUnavailable)
+        }
+        XCTAssertEqual(failing.recorder.userInfos.count, 1, "one send, no retry")
+
+        let harness = try await makeHarness()
+        defer { harness.stop() }
+        let call = Task {
+            try await harness.dispatcher.dispatchViaSafari(name: "read_page", params: .object(["tabId": .int(1)]),
+                                                           timeout: 3, mayLaunch: false)
+        }
+        await harness.recorder.waitForCount(1)
+        await harness.mailbox.waitForTestState { $0.responseWaiters == 1 }
+        XCTAssertEqual((0..<timeouts.count).map { timeouts.delay($0) }, [3, 3], "each hop's own deadline, nothing else")
+        deliverHelloAndWait(harness, count: 1)
+        XCTAssertEqual(harness.recorder.userInfos.count, 1, "no re-send on the hello")
+        try respond(harness)
+        _ = try await call.value
+        XCTAssertEqual(harness.recorder.userInfos.count, 1)
+        await harness.mailbox.waitForTestState { $0.startupHelloWaiters == 0 && $0.responseWaiters == 0 }
+    }
+
     // MARK: - (b) directed hellos and heartbeats never trigger a re-send
 
     func testDirectedHelloAndHeartbeatDoNotResend() async throws {
@@ -531,7 +584,7 @@ final class StartupHelloResendTests: XCTestCase {
     private func assertSendsWithoutColdLaunchWait(probe: RunningApplicationProbe) async throws {
         let harness = try await makeHarness()
         defer { harness.stop() }
-        harness.dispatcher.isSafariRunning = { probe.read().pid != nil }
+        harness.dispatcher.isSafariRunning = { probe.read().isRunning }
         harness.dispatcher.openApplicationOverride = { XCTFail("Safari was launched"); return nil }
 
         let call = startCall(harness.dispatcher)
